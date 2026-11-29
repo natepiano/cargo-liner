@@ -5,9 +5,9 @@ use std::collections::HashMap;
 
 use rusqlite::Connection;
 
-use super::QueueError;
 use super::reply::Ticket;
-use super::reply::TicketWork;
+use super::reply::TicketKind;
+use super::request::QueueError;
 use super::state::PilotScope;
 use crate::constants::UNCOVERED;
 use crate::coverage::Cell;
@@ -22,9 +22,10 @@ use crate::rule_snapshot::RuleSnapshot;
 use crate::sites::Catalog;
 use crate::sites::Tier;
 
-pub(super) struct RankedWork<'a>(HashMap<&'a str, Family>);
+#[derive(Default)]
+pub(crate) struct RankedWork(HashMap<String, Family>);
 
-pub(super) enum RankAdmission {
+pub(crate) enum RankAdmission {
     Ready,
     WaitFor(Family),
 }
@@ -37,12 +38,12 @@ pub(super) struct RankInputs<'a> {
     pub(super) pins:       &'a RuleSnapshot,
 }
 
-impl<'a> RankedWork<'a> {
+impl RankedWork {
     pub(super) fn read(
         connection: &Connection,
         source: &mut FindingSource<'_>,
-        cells: &'a [Cell],
-        findings: &'a [OpenFinding],
+        cells: &[Cell],
+        findings: &[OpenFinding],
         input: RankInputs<'_>,
     ) -> Result<Self, QueueError> {
         let mut work = Self(HashMap::new());
@@ -93,7 +94,7 @@ impl<'a> RankedWork<'a> {
         Ok(work)
     }
 
-    pub(super) fn admits(&self, family: Family, path: &str) -> RankAdmission {
+    pub(crate) fn admits(&self, family: Family, path: &str) -> RankAdmission {
         if family != Family::Modules
             && let Some(&higher) = self.0.get(path)
             && family_rank(higher) < family_rank(family)
@@ -103,8 +104,8 @@ impl<'a> RankedWork<'a> {
         RankAdmission::Ready
     }
 
-    fn record(&mut self, path: &'a str, family: Family) {
-        let current = self.0.entry(path).or_insert(family);
+    fn record(&mut self, path: &str, family: Family) {
+        let current = self.0.entry(path.to_owned()).or_insert(family);
         if family_rank(family) < family_rank(*current) {
             *current = family;
         }
@@ -117,7 +118,7 @@ pub(super) fn in_scope(scopes: &HashMap<Family, PilotScope>, family: Family, mem
         .is_some_and(|scope| scope.includes(member))
 }
 
-const fn family_rank(family: Family) -> u8 {
+pub(crate) const fn family_rank(family: Family) -> u8 {
     match family {
         Family::Types => 0,
         Family::Values => 1,
@@ -126,27 +127,40 @@ const fn family_rank(family: Family) -> u8 {
     }
 }
 
-pub(super) fn order(tickets: &mut [Ticket], cells: &[Cell], scopes: &HashMap<Family, PilotScope>) {
-    let mut blocked = HashMap::<&str, usize>::new();
-    for cell in cells {
-        if cell.state.is_pending()
-            && cell.tier != Tier::D
-            && let RuleFamily::Known(family) = cell.family
-            && in_scope(scopes, family, &cell.member)
-        {
-            *blocked.entry(&cell.member).or_default() += 1;
+#[derive(Default)]
+pub(crate) struct BlockedCellCounts(HashMap<String, usize>);
+
+impl BlockedCellCounts {
+    pub(super) fn read(cells: &[Cell], scopes: &HashMap<Family, PilotScope>) -> Self {
+        let mut blocked = HashMap::<String, usize>::new();
+        for cell in cells {
+            if cell.state.is_pending()
+                && cell.tier != Tier::D
+                && let RuleFamily::Known(family) = cell.family
+                && in_scope(scopes, family, &cell.member)
+            {
+                *blocked.entry(cell.member.clone()).or_default() += 1;
+            }
         }
+        Self(blocked)
     }
-    tickets.sort_by_key(|ticket| {
-        let structure = matches!(ticket.work, TicketWork::Structure { .. });
+
+    pub(crate) fn order(
+        &self,
+        kind: TicketKind,
+        family: Family,
+        member: &str,
+    ) -> (bool, Reverse<usize>, u8) {
+        let structure = kind == TicketKind::Structure;
         let blocked = if structure {
-            blocked
-                .get(ticket.member.as_str())
-                .copied()
-                .unwrap_or_default()
+            self.0.get(member).copied().unwrap_or_default()
         } else {
             0
         };
-        (!structure, Reverse(blocked), family_rank(ticket.family))
-    });
+        (!structure, Reverse(blocked), family_rank(family))
+    }
+
+    pub(super) fn sort(&self, tickets: &mut [Ticket]) {
+        tickets.sort_by_key(|ticket| self.order(ticket.work.kind(), ticket.family, &ticket.member));
+    }
 }

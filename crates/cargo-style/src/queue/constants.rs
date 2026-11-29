@@ -1,7 +1,10 @@
-//! Limits for queue tickets.
+//! Queue protocol and ticket limits.
 
 // listed tickets
 pub(super) const LISTED_SITE_LIMIT: usize = 150;
+
+// protocol
+pub(crate) const SCHEMA: u32 = 1;
 
 // read tickets
 pub(super) const READ_FILE_FLOOR: usize = 10;

@@ -12,19 +12,19 @@ use crate::footprint::OpenTicketReservations;
 use crate::ledger_read::LedgerReadFailure;
 use crate::tip_view;
 
-pub(super) enum FileAvailability {
+pub(crate) enum FileAvailability {
     Free,
     Held(HolderKind),
 }
 
-pub(super) struct BusyFiles<'a> {
+pub(crate) struct BusyFiles<'a> {
     worktrees: HashSet<&'a str>,
     tickets:   OpenTicketReservations,
     board:     &'a [Reservation],
 }
 
 impl<'a> BusyFiles<'a> {
-    pub(super) fn read(
+    pub(crate) fn read(
         connection: &Connection,
         state: &'a QueueState,
         board: &'a [Reservation],
@@ -43,7 +43,7 @@ impl<'a> BusyFiles<'a> {
         })
     }
 
-    pub(super) fn availability(&self, path: &str) -> FileAvailability {
+    pub(crate) fn availability(&self, path: &str) -> FileAvailability {
         if self.worktrees.contains(path) {
             return FileAvailability::Held(HolderKind::Worktree);
         }

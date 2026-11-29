@@ -607,6 +607,7 @@ dependencies = [
  "fancy-regex",
  "gix",
  "libc",
+ "nix",
  "rayon",
  "regex",
  "rusqlite",

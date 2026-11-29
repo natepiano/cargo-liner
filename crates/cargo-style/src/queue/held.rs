@@ -6,7 +6,8 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use super::QueueError;
+use super::proposal_header::ProposalHeader;
+use super::request::QueueError;
 use crate::coverage::Cell;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -30,34 +31,11 @@ impl ProposalStatus {
             Err(error) if error.kind() == ErrorKind::NotFound => return Self::Absent,
             Err(_) => return Self::Unreadable,
         };
-        let mut lines = text.split(['\r', '\n']);
-        if lines.next().is_none_or(|line| line.trim() != "---") {
-            return Self::Closed;
+        if ProposalHeader::from(text.as_str()).values("status") == ["open"] {
+            Self::Open
+        } else {
+            Self::Closed
         }
-        let mut status = Vec::new();
-        let mut status_list = false;
-        for line in lines {
-            if line.trim() == "---" {
-                return if status == ["open"] {
-                    Self::Open
-                } else {
-                    Self::Closed
-                };
-            }
-            if !line.starts_with(char::is_whitespace) {
-                if let Some((key, value)) = line.split_once(':')
-                    && valid_key(key)
-                {
-                    status_list = key == "status";
-                    if status_list {
-                        status = values(value);
-                    }
-                }
-            } else if status_list && let Some(value) = line.trim_start().strip_prefix('-') {
-                status.extend(values(value));
-            }
-        }
-        Self::Closed
     }
 }
 
@@ -127,53 +105,4 @@ fn all_proposed<'a>(
         }
     }
     Ok(true)
-}
-
-fn valid_key(key: &str) -> bool {
-    key.starts_with(|character: char| character.is_ascii_alphabetic() || character == '_')
-        && key
-            .chars()
-            .all(|character| character.is_alphanumeric() || matches!(character, '-' | '_'))
-}
-
-fn values(raw: &str) -> Vec<&str> {
-    let text = raw.trim();
-    if text.starts_with('[') && !text.starts_with("[[") {
-        text.trim_matches(['[', ']'])
-            .split(',')
-            .map(plain)
-            .filter(|item| !item.is_empty())
-            .collect()
-    } else {
-        let item = plain(text);
-        if item.is_empty() {
-            Vec::new()
-        } else {
-            vec![item]
-        }
-    }
-}
-
-fn plain(raw: &str) -> &str {
-    let mut text = raw.trim();
-    if text.len() >= 2
-        && text.starts_with(['"', '\''])
-        && text.as_bytes().first() == text.as_bytes().last()
-    {
-        text = text[1..text.len() - 1].trim();
-    }
-    if let Some(link) = text
-        .strip_prefix("[[")
-        .and_then(|link| link.strip_suffix("]]"))
-    {
-        let (target, alias) = link.split_once('|').unwrap_or((link, ""));
-        if !target.contains(']') && !alias.contains(']') {
-            return if alias.is_empty() {
-                target.trim()
-            } else {
-                alias.trim()
-            };
-        }
-    }
-    text
 }

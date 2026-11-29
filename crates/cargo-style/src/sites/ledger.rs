@@ -33,7 +33,7 @@ pub(crate) enum SitesLedgerFailure {
 }
 
 /// One listed-site coordinate and its display text.
-#[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Serialize)]
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq, serde::Deserialize, Serialize)]
 pub(crate) struct ListedCoordinate {
     pub(crate) path: String,
     pub(super) line: usize,

@@ -24,10 +24,12 @@ mod finding_anchor;
 mod finding_source;
 mod footprint;
 mod git_objects;
+mod home_path;
 mod ledger_read;
 mod module_scan;
 mod module_sites;
 mod name_sites;
+mod next;
 mod original_site;
 mod outside_bindings;
 mod outside_mapping;
@@ -74,6 +76,7 @@ enum ReaderCommand {
     Coverage(IntoIter<OsString>),
     Facts,
     Finding(IntoIter<OsString>),
+    Next(IntoIter<OsString>),
     Queue(IntoIter<OsString>),
     Sites(IntoIter<OsString>),
     Version,
@@ -96,6 +99,7 @@ impl From<Vec<OsString>> for ReaderCommand {
             Some(argument) if argument == OsStr::new(FINDING_SUBCOMMAND) => {
                 Self::Finding(arguments)
             },
+            Some(argument) if argument == OsStr::new(next::SUBCOMMAND) => Self::Next(arguments),
             Some(argument) if argument == OsStr::new(queue::SUBCOMMAND) => Self::Queue(arguments),
             Some(argument) if argument == OsStr::new(SITES_SUBCOMMAND) => Self::Sites(arguments),
             _ => Self::Facts,
@@ -110,6 +114,7 @@ impl From<Vec<OsString>> for ReaderCommand {
 fn main() -> ExitCode {
     match ReaderCommand::from(std::env::args_os().skip(1).collect::<Vec<_>>()) {
         ReaderCommand::Coverage(arguments) => return coverage::run(arguments),
+        ReaderCommand::Next(arguments) => return next::run(arguments),
         ReaderCommand::Queue(arguments) => return queue::run(arguments),
         ReaderCommand::Version => {
             println!(

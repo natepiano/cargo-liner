@@ -1,6 +1,8 @@
 //! Read one ledger snapshot for finding proofs and ticket selection.
 
+mod constants;
 mod selection;
+pub(crate) mod tickets;
 
 use std::error::Error;
 use std::fmt::Display;
@@ -320,6 +322,16 @@ impl LedgerSnapshot<()> {
         path: &Path,
         mut read: impl FnMut(&Connection, &str) -> Result<R, E>,
     ) -> Result<R, E> {
+        Self::read_projection(path, |connection| {
+            let synced_tip = read_synced_tip(connection)?;
+            read(connection, &synced_tip)
+        })
+    }
+
+    pub(crate) fn read_projection<R, E: From<LedgerReadFailure>>(
+        path: &Path,
+        mut read: impl FnMut(&Connection) -> Result<R, E>,
+    ) -> Result<R, E> {
         let absolute = fs::canonicalize(path).map_err(|error| {
             if error.kind() == ErrorKind::NotFound {
                 LedgerReadFailure::Missing(path.to_owned())
@@ -355,14 +367,13 @@ impl LedgerSnapshot<()> {
     fn read_database<R, E: From<LedgerReadFailure>>(
         path: &Path,
         mode: DatabaseReadMode,
-        read: &mut impl FnMut(&Connection, &str) -> Result<R, E>,
+        read: &mut impl FnMut(&Connection) -> Result<R, E>,
     ) -> Result<R, E> {
         let mut connection =
             sqlite_read::open_read_only(path, mode).map_err(LedgerReadFailure::from)?;
         let snapshot = connection.transaction().map_err(LedgerReadFailure::from)?;
         check_schema(&snapshot)?;
-        let synced_tip = read_synced_tip(&snapshot)?;
-        let result = read(&snapshot, &synced_tip)?;
+        let result = read(&snapshot)?;
         snapshot.commit().map_err(LedgerReadFailure::from)?;
         Ok(result)
     }
@@ -406,22 +417,40 @@ fn one_integer(
     Ok(value)
 }
 
+pub(crate) enum StoredSync {
+    Absent,
+    Present {
+        tip:          String,
+        style_branch: String,
+    },
+}
+
 fn read_synced_tip(connection: &Connection) -> Result<String, LedgerReadFailure> {
-    let mut statement = connection.prepare("SELECT tip FROM sync WHERE id = 1")?;
-    let mut rows = statement.query([])?;
-    let Some(row) = rows.next()? else {
-        return Err(invalid_row("sync", "1", "tip", &"no synced tip"));
-    };
-    let tip: String = read_column(row, "sync", "1", "tip")?;
-    if !matches!(tip.len(), 40 | 64) || !tip.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(invalid_row(
-            "sync",
-            "1",
-            "tip",
-            &"expected a full Git object ID",
-        ));
+    match StoredSync::read(connection)? {
+        StoredSync::Absent => Err(invalid_row("sync", "1", "tip", &"no synced tip")),
+        StoredSync::Present { tip, .. } => Ok(tip),
     }
-    Ok(tip)
+}
+
+impl StoredSync {
+    pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
+        let mut statement = connection.prepare("SELECT tip,style_branch FROM sync WHERE id = 1")?;
+        let mut rows = statement.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(Self::Absent);
+        };
+        let tip: String = read_column(row, "sync", "1", "tip")?;
+        if !matches!(tip.len(), 40 | 64) || !tip.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(invalid_row(
+                "sync",
+                "1",
+                "tip",
+                &"expected a full Git object ID",
+            ));
+        }
+        let style_branch = read_column(row, "sync", "1", "style_branch")?;
+        Ok(Self::Present { tip, style_branch })
+    }
 }
 
 fn read_findings<T>(

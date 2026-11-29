@@ -11,7 +11,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from typing import Literal, TypedDict
+from typing import Literal, NotRequired, TypedDict
 from unittest.mock import patch
 
 from scripts.lib import berth_board
@@ -41,7 +41,8 @@ class Exclusion(TypedDict):
 class QueueCase(TypedDict):
     name: str
     exit_code: int
-    reply: dict[str, object]
+    reply: NotRequired[dict[str, object]]
+    diagnostic: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -368,7 +369,7 @@ def absent_at_base(root: Path) -> QueueCase:
     return queue_case(fixture_data, selection, tickets, cells, [excluded(rule, absent, "absent_at_base")])
 
 
-def held_site(fixture_data: Fixture, stored_proposal: Path) -> QueueCase:
+def held_site(fixture_data: Fixture, stored_proposal: Path, *, status: str = "status: open\n") -> QueueCase:
     rule = fixture_data.read_rule(scope="crate")
     held, remaining = source_path(ALPHA, "held"), source_path(ALPHA, "keep")
     fixture_data.write(held, SOURCE)
@@ -382,7 +383,7 @@ def held_site(fixture_data: Fixture, stored_proposal: Path) -> QueueCase:
         ledger.record(rule, held, old, pin, "held", ticket="outside", worker="fixture",
                       input_scope=style_ledger.DeclaredInputScope.RULE)
     proposal_body = f"style_findings: [{finding.finding_id}]\n---\n"
-    open_proposal = "---\nstatus: open\n" + proposal_body
+    open_proposal = "---\n" + status + proposal_body
     _ = proposal.write_text(open_proposal, encoding="utf-8")
     fixture_data.write(remaining, "fn changed() {}\n")
     tip = fixture_data.commit("Change only another file in the crate")
@@ -426,6 +427,25 @@ def release_branch_point(root: Path) -> QueueCase:
         "ledger_revision": "absent",
     }, case
     return case
+
+
+def missing_pushed_branch(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "missing-pushed-branch")
+    _ = fixture_data.read_rule()
+    fixture_data.write(source_path(ALPHA), SOURCE)
+    tip = fixture_data.start()
+    _ = git(fixture_data.repo, "remote", "add", "origin", str(fixture_data.repo))
+    _ = git(fixture_data.repo, "branch", "release", tip)
+    selection = replace(Selection(), branch_point="release")
+    write_state(fixture_data, selection)
+    expected = "origin exists but pushed branch point refs/remotes/origin/release cannot be resolved; fetch origin first"
+    try:
+        _ = style_ledger.pushed_branch_point_tip(fixture_data.repo, selection.branch_point)
+    except style_ledger.GitReadFailed as error:
+        assert str(error) == expected, str(error)
+    else:
+        raise AssertionError("Python accepted the missing pushed branch")
+    return QueueCase(name=fixture_data.root.name, exit_code=1, diagnostic=expected)
 
 
 def rank_wait(root: Path) -> QueueCase:
@@ -637,8 +657,13 @@ def main(root: Path, group: str) -> None:
             cases = [busy(root), unavailable(root), *empty_cases(root)]
         case "relative-proposal":
             cases = [held_site(fixture(root, "relative-proposal"), Path("proposals/held.md"))]
+        case "compact-status-list":
+            held = fixture(root, "held-compact-status-list")
+            cases = [held_site(held, held.proposals / "held.md", status="status:\n  -open\n")]
         case "branch-point":
             cases = [release_branch_point(root)]
+        case "missing-pushed-branch":
+            cases = [missing_pushed_branch(root)]
         case _:
             raise ValueError(f"unknown queue case group {group}")
     print(json.dumps(cases, ensure_ascii=False, sort_keys=True))

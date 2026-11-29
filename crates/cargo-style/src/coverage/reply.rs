@@ -63,7 +63,7 @@ impl StateCounts {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Cell {
     pub(crate) rule:   String,
     pub(crate) path:   String,

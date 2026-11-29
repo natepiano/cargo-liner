@@ -1,44 +1,62 @@
 //! Project coverage and select candidates for the requested unit.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::Connection;
 
-use super::QueueError;
 use super::busy::BusyFiles;
 use super::held;
+use super::ranking;
+use super::ranking::RankAdmission;
 use super::ranking::RankInputs;
 use super::ranking::RankedWork;
+use super::request::QueueError;
 use super::state::QueueState;
 use super::tickets;
 use super::tickets::CandidateQueue;
+use super::tickets::CellKeys;
 use super::tickets::TicketInputs;
 use crate::coverage;
 use crate::coverage::BaseJudgments;
+use crate::coverage::Cell;
 use crate::coverage::CellState;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::SelectionRows;
+use crate::rule_snapshot::Family;
+use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::sites::Catalog;
 use crate::sites::SiteProjection;
+use crate::sites::Tier;
 
-pub(super) struct Selection<'a> {
-    pub(super) state:   &'a QueueState,
-    pub(super) catalog: &'a Catalog,
-    pub(super) synced:  &'a str,
-    pub(super) unit:    &'a CommitResolution,
-    pub(super) busy:    &'a BusyFiles<'a>,
+pub(crate) struct Selection<'a> {
+    pub(crate) state:   &'a QueueState,
+    pub(crate) catalog: &'a Catalog,
+    pub(crate) synced:  &'a str,
+    pub(crate) unit:    &'a CommitResolution,
+    pub(crate) busy:    &'a BusyFiles<'a>,
+}
+
+pub(crate) struct SelectionWork {
+    pub(crate) queue:          CandidateQueue,
+    pub(crate) ranked:         RankedWork,
+    pub(crate) rank_notes:     BTreeMap<String, Family>,
+    pub(crate) blocked_crates: Vec<String>,
+    pub(crate) repeated:       Vec<Cell>,
+    pub(crate) pins:           RuleSnapshot,
 }
 
 impl Selection<'_> {
-    pub(super) fn candidates(
+    pub(crate) fn candidates(
         &self,
         connection: &Connection,
         source: &mut FindingSource<'_>,
         repo: &Path,
-    ) -> Result<CandidateQueue, QueueError> {
+    ) -> Result<SelectionWork, QueueError> {
         let tip = source.tip(self.synced)?;
         let sites = self.catalog.membership(
             repo,
@@ -88,7 +106,7 @@ impl Selection<'_> {
                 (judgments.repeated(connection, source, stale)?, absent)
             },
         };
-        CandidateQueue::read(
+        let queue = CandidateQueue::read(
             source,
             &cells,
             self.state,
@@ -101,6 +119,79 @@ impl Selection<'_> {
                 repeated: &repeated,
                 absent:   &absent,
             },
-        )
+        )?;
+        let rank_notes = rank_notes(self.state, &ranked, &cells);
+        let blocked_crates = blocked_crates(self.state, &cells, &held);
+        let repeated = cells
+            .iter()
+            .filter(|cell| repeated.contains(&(cell.rule.as_str(), cell.path.as_str())))
+            .cloned()
+            .collect();
+        Ok(SelectionWork {
+            queue,
+            ranked,
+            rank_notes,
+            blocked_crates,
+            repeated,
+            pins,
+        })
     }
+}
+
+fn rank_notes(state: &QueueState, ranked: &RankedWork, cells: &[Cell]) -> BTreeMap<String, Family> {
+    let families = &state.families;
+    families.iter().min_by_key(|&&family| ranking::family_rank(family))
+            .map_or_else(BTreeMap::new, |&family| {
+                cells.iter().filter(|cell| cell.state.is_pending()
+                    && state.in_pilot_scope(&cell.member)
+                    && matches!(cell.family, RuleFamily::Known(family) if families.contains(&family)))
+                    .filter_map(|cell| match ranked.admits(family, &cell.path) {
+                        RankAdmission::Ready => None,
+                        RankAdmission::WaitFor(higher) => Some((cell.path.clone(), higher)),
+                    }).collect()
+            })
+}
+
+#[derive(PartialEq, Eq)]
+enum StructureAdmission {
+    AllBlocked,
+    HasAvailableCell,
+}
+
+fn blocked_crates(state: &QueueState, cells: &[Cell], held: &CellKeys<'_>) -> Vec<String> {
+    let eligible = cells.iter().filter(|cell| {
+        cell.state.is_pending()
+            && state.in_pilot_scope(&cell.member)
+            && !held.contains(&(cell.rule.as_str(), cell.path.as_str()))
+    });
+    let families = &state.families;
+    let mut own = BTreeMap::<(&str, u8), StructureAdmission>::new();
+    let mut structure = BTreeMap::<&str, HashSet<&str>>::new();
+    for cell in eligible.clone().filter(|cell| cell.tier == Tier::D) {
+        let _ = structure
+            .entry(&cell.member)
+            .or_default()
+            .insert(&cell.path);
+    }
+    for cell in eligible {
+        if let RuleFamily::Known(family) = cell.family
+            && families.contains(&family)
+        {
+            let blocked = structure.get(cell.member.as_str()).is_some_and(|paths| {
+                cell.path == cell.member || paths.contains(cell.path.as_str())
+            });
+            let all_blocked = own
+                .entry((&cell.member, ranking::family_rank(family)))
+                .or_insert(StructureAdmission::AllBlocked);
+            if !blocked {
+                *all_blocked = StructureAdmission::HasAvailableCell;
+            }
+        }
+    }
+    own.into_iter()
+        .filter(|(_, admission)| *admission == StructureAdmission::AllBlocked)
+        .map(|((member, _), _)| member.to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }

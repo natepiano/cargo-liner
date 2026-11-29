@@ -5,17 +5,19 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 
-use super::QueueError;
 use super::busy::BusyFiles;
 use super::busy::FileAvailability;
 use super::constants::LISTED_SITE_LIMIT;
 use super::ranking;
+use super::ranking::BlockedCellCounts;
 use super::ranking::RankAdmission;
 use super::ranking::RankedWork;
 use super::reply::Exclusion;
 use super::reply::ExclusionReason;
+use super::reply::RuleCoordinate;
 use super::reply::Ticket;
 use super::reply::TicketWork;
+use super::request::QueueError;
 use super::slices;
 use super::slices::SliceKind;
 use super::state::QueueState;
@@ -36,7 +38,7 @@ pub(super) type CellKeys<'a> = HashSet<(&'a str, &'a str)>;
 pub(super) struct TicketInputs<'a> {
     pub(super) tip:      &'a RepositoryTip,
     pub(super) sites:    &'a SiteMembership,
-    pub(super) ranked:   &'a RankedWork<'a>,
+    pub(super) ranked:   &'a RankedWork,
     pub(super) busy:     &'a BusyFiles<'a>,
     pub(super) held:     &'a CellKeys<'a>,
     pub(super) repeated: &'a CellKeys<'a>,
@@ -44,9 +46,10 @@ pub(super) struct TicketInputs<'a> {
 }
 
 #[derive(Default)]
-pub(super) struct CandidateQueue {
-    pub(super) tickets:    Vec<Ticket>,
-    pub(super) exclusions: Vec<Exclusion>,
+pub(crate) struct CandidateQueue {
+    pub(crate) tickets:        Vec<Ticket>,
+    pub(super) exclusions:     Vec<Exclusion>,
+    pub(crate) blocked_counts: BlockedCellCounts,
 }
 
 #[derive(Default)]
@@ -132,7 +135,8 @@ impl CandidateQueue {
                     .any(|path| state.first_files.contains(path))
             });
         }
-        ranking::order(&mut result.tickets, cells, &state.family_pilot_scopes);
+        result.blocked_counts = BlockedCellCounts::read(cells, &state.family_pilot_scopes);
+        result.blocked_counts.sort(&mut result.tickets);
         Ok(result)
     }
 
@@ -172,11 +176,14 @@ impl CandidateQueue {
                 .collect::<BTreeSet<_>>();
             let sites = rules
                 .iter()
-                .flat_map(|rule| input.sites.coordinates(rule))
-                .filter(|site| {
+                .flat_map(|rule| input.sites.coordinates(rule).map(move |site| (rule, site)))
+                .filter(|(_, site)| {
                     files.contains(&site.path) && input.tip.crate_of(&site.path) == member
                 })
-                .cloned()
+                .map(|(rule, site)| RuleCoordinate {
+                    rule:       rule.clone(),
+                    coordinate: site.clone(),
+                })
                 .collect();
             self.tickets.push(Ticket {
                 family: Family::Modules,
@@ -355,6 +362,7 @@ fn listed_ticket(
         files,
         work: TicketWork::Listed {
             rule: rule.to_owned(),
+            rules: vec![rule.to_owned()],
             sites,
         },
     }

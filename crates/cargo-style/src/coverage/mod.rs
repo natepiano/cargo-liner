@@ -32,6 +32,7 @@ use constants::RULE_FLAG;
 use judgment::CellJudgmentPolicy;
 use judgment::CoveredTip;
 use judgment::JudgmentReader;
+use judgment::RepetitionTarget;
 use ledger::CoverageLedger;
 use ledger::StyleBranch;
 use lint::LintCoverage;
@@ -477,6 +478,36 @@ impl BaseJudgments<'_> {
         source: &mut FindingSource<'_>,
         stale_cells: impl Iterator<Item = &'a Cell>,
     ) -> Result<HashSet<(&'a str, &'a str)>, CoverageError> {
+        self.compare(connection, source, stale_cells, RepetitionTarget::Base)
+    }
+
+    pub(crate) fn changed_at_tip(
+        &self,
+        connection: &Connection,
+        source: &mut FindingSource<'_>,
+        cells: &[Cell],
+        pushed: &str,
+    ) -> Result<usize, CoverageError> {
+        let tip = source.tip(pushed)?;
+        self.compare(
+            connection,
+            source,
+            cells.iter(),
+            RepetitionTarget::ChangedAt {
+                commit: pushed,
+                tip:    &tip,
+            },
+        )
+        .map(|changed| changed.len())
+    }
+
+    fn compare<'a>(
+        &self,
+        connection: &Connection,
+        source: &mut FindingSource<'_>,
+        stale_cells: impl Iterator<Item = &'a Cell>,
+        target: RepetitionTarget<'_>,
+    ) -> Result<HashSet<(&'a str, &'a str)>, CoverageError> {
         let mut ledger = CoverageLedger::read(connection, self.synced)?;
         let branch = ledger.sync.style_branch.clone();
         let merged = match &branch {
@@ -503,7 +534,7 @@ impl BaseJudgments<'_> {
                 scope:    path.judgment_scope(cell.tier, rule.policy.input_scope),
                 family:   cell.family,
             };
-            if reader.repeats_at_base(&mut ledger, source, policy, &cell.path, &merged)? {
+            if reader.repeats_at_base(&mut ledger, source, policy, &cell.path, &merged, target)? {
                 let _ = repeated.insert((cell.rule.as_str(), cell.path.as_str()));
             }
         }

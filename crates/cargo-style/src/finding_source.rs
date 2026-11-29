@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -90,6 +91,8 @@ pub(crate) enum FindingSourceFailure {
     SourceEncoding(String),
     #[error("cannot read source at {path}")]
     AtPath { path: String, source: Box<Self> },
+    #[error("origin exists but pushed branch point {0} cannot be resolved; fetch origin first")]
+    MissingBranchPoint(String),
     #[error("cannot read repository tip {0}")]
     UnreadableTip(String),
     #[error("cannot read manifest at {path}")]
@@ -102,6 +105,10 @@ pub(crate) enum FindingSourceFailure {
     MissingPath { commit: String, path: String },
     #[error("git grep returned a path that is not UTF-8")]
     SearchPath(#[from] FromUtf8Error),
+    #[error("{0}")]
+    History(String),
+    #[error("cannot prepare the temporary pipeline snapshot")]
+    Snapshot(#[source] Error),
     #[error("cannot run git {command}")]
     GitStart {
         command: &'static str,
@@ -188,15 +195,28 @@ impl<'a> FindingSource<'a> {
     ) -> Result<&CommitResolution, FindingSourceFailure> {
         let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let remotes = successful("remote", git(self.repo, "remote", &[])?)?;
-        let namespace = if git_text("remote", &remotes)?
+        if git_text("remote", &remotes)?
             .lines()
             .any(|name| name == "origin")
         {
-            "refs/remotes/origin"
+            let reference = format!("refs/remotes/origin/{branch}");
+            match self.resolve_commit(&reference)? {
+                CommitResolution::Unresolved => {
+                    Err(FindingSourceFailure::MissingBranchPoint(reference))
+                },
+                tip @ CommitResolution::Resolved(_) => Ok(tip),
+            }
         } else {
-            "refs/heads"
-        };
-        self.resolve_commit(&format!("{namespace}/{branch}"))
+            self.resolve_unit_branch(branch)
+        }
+    }
+
+    pub(crate) fn resolve_unit_branch(
+        &mut self,
+        branch: &str,
+    ) -> Result<&CommitResolution, FindingSourceFailure> {
+        let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        self.resolve_commit(&format!("refs/heads/{branch}"))
     }
 
     pub(crate) fn resolve_commit(
@@ -416,6 +436,149 @@ impl<'a> FindingSource<'a> {
         let tip = Rc::new(tip);
         self.tips.insert(commit.to_owned(), Rc::clone(&tip));
         Ok(tip)
+    }
+
+    pub(crate) fn touched_since(
+        &self,
+        synced: &str,
+        pushed: &str,
+    ) -> Result<BTreeSet<String>, FindingSourceFailure> {
+        let range = format!("{synced}..{pushed}");
+        let output = git(
+            self.repo,
+            "log",
+            &[
+                "--format=",
+                "--name-status",
+                "-z",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-relative",
+                "--no-renames",
+                "--diff-merges=first-parent",
+                &range,
+                "--",
+            ],
+        )?;
+        if !output.stderr.is_empty() {
+            return Err(FindingSourceFailure::History(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        let bytes = successful("log", output)?;
+        let fields = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
+        if fields.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        if fields.len() == bytes.len() {
+            return Err(FindingSourceFailure::History(
+                "unterminated git name-status output".to_owned(),
+            ));
+        }
+        let mut paths = BTreeSet::new();
+        let mut fields = fields.split(|&byte| byte == b'\0');
+        while let Some(status) = fields.next() {
+            let status = status.trim_ascii_start();
+            if status.starts_with(b"R") || status.starts_with(b"C") {
+                return Err(FindingSourceFailure::History(
+                    "rename or copy in main range".to_owned(),
+                ));
+            }
+            let path = fields.next().filter(|path| !path.is_empty());
+            let Some(path) = path.filter(|_| matches!(status, b"A" | b"M" | b"D" | b"T")) else {
+                return Err(FindingSourceFailure::History(
+                    "unrecognized git name-status output".to_owned(),
+                ));
+            };
+            let _ = paths.insert(git_text("log", path)?.to_owned());
+        }
+        Ok(paths)
+    }
+
+    pub(crate) fn changes_since(
+        &self,
+        synced: &str,
+        base: &str,
+    ) -> Result<HashMap<String, String>, FindingSourceFailure> {
+        let range = format!("{synced}..{base}");
+        let output = git(
+            self.repo,
+            "log",
+            &[
+                "-z",
+                "--format=%x01%H",
+                "--name-only",
+                "--no-renames",
+                "--diff-merges=dense-combined",
+                &range,
+                "--",
+            ],
+        )?;
+        let bytes = successful("log", output)?;
+        let mut paths = HashMap::new();
+        let mut commit = "";
+        let mut first = false;
+        for field in git_text("log", &bytes)?.split('\0') {
+            if let Some(id) = field.strip_prefix('\x01') {
+                commit = id;
+                first = true;
+            } else if !field.is_empty() {
+                let path = if first {
+                    field.strip_prefix('\n').unwrap_or(field)
+                } else {
+                    field
+                };
+                first = false;
+                paths
+                    .entry(path.to_owned())
+                    .or_insert_with(|| commit.to_owned());
+            }
+        }
+        Ok(paths)
+    }
+
+    pub(crate) fn ticket_changed_paths(
+        &self,
+        base: &str,
+        end: &str,
+        excluded: &BTreeSet<String>,
+    ) -> Result<HashSet<String>, FindingSourceFailure> {
+        let base = format!("^{base}");
+        let excluded: Vec<_> = excluded.iter().map(|commit| format!("^{commit}")).collect();
+        let mut arguments = vec![
+            "--no-merges",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            "--format=",
+            end,
+            &base,
+        ];
+        arguments.extend(excluded.iter().map(String::as_str));
+        arguments.push("--");
+        let bytes = successful("log", git(self.repo, "log", &arguments)?)?;
+        if !bytes.is_empty() && !bytes.ends_with(b"\0") {
+            return Err(FindingSourceFailure::History(
+                "unreadable changed paths".to_owned(),
+            ));
+        }
+        Ok(git_text("log", &bytes)?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(crate) fn worktree_contains(
+        worktree: &Path,
+        commit: &str,
+    ) -> Result<bool, FindingSourceFailure> {
+        let answer = git(
+            worktree,
+            "merge-base",
+            &["--is-ancestor", "--", commit, "HEAD"],
+        )?;
+        Ok(answer.status.success())
     }
 
     pub(crate) fn changed_paths(
@@ -654,7 +817,7 @@ impl NamingMatches {
     }
 }
 
-fn git(
+pub(crate) fn git(
     repo: &Path,
     command: &'static str,
     arguments: &[&str],
@@ -668,7 +831,10 @@ fn git(
         .map_err(|source| FindingSourceFailure::GitStart { command, source })
 }
 
-fn successful(command: &'static str, output: Output) -> Result<Vec<u8>, FindingSourceFailure> {
+pub(crate) fn successful(
+    command: &'static str,
+    output: Output,
+) -> Result<Vec<u8>, FindingSourceFailure> {
     if output.status.success() {
         return Ok(output.stdout);
     }
@@ -710,7 +876,10 @@ fn grep_reported_missing_blob(stderr: &[u8], search: NamingSearch) -> bool {
     })
 }
 
-fn git_text<'a>(command: &'static str, bytes: &'a [u8]) -> Result<&'a str, FindingSourceFailure> {
+pub(crate) fn git_text<'a>(
+    command: &'static str,
+    bytes: &'a [u8],
+) -> Result<&'a str, FindingSourceFailure> {
     std::str::from_utf8(bytes).map_err(|source| FindingSourceFailure::GitText { command, source })
 }
 

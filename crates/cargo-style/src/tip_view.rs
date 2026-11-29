@@ -100,6 +100,10 @@ impl RepositoryTip {
         })
     }
 
+    pub(crate) fn crates(&self) -> impl Iterator<Item = &str> {
+        self.crates.iter().map(String::as_str)
+    }
+
     pub(crate) fn crate_of(&self, path: &str) -> &str {
         self.crates
             .iter()

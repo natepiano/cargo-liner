@@ -22,9 +22,12 @@ const UNIT: &str = "101";
 
 #[derive(Deserialize)]
 struct QueueCase {
-    name:      String,
-    exit_code: i32,
-    reply:     Value,
+    name:       String,
+    exit_code:  i32,
+    #[serde(default)]
+    reply:      Value,
+    #[serde(default)]
+    diagnostic: String,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -53,8 +56,18 @@ fn queue_opens_the_relative_proposal_path_from_the_ledger() -> TestResult<()> {
 }
 
 #[test]
+fn queue_keeps_a_site_held_when_status_uses_a_compact_list() -> TestResult<()> {
+    compare_group("compact-status-list")
+}
+
+#[test]
 fn queue_observes_the_pushed_production_branch_point() -> TestResult<()> {
     compare_group("branch-point")
+}
+
+#[test]
+fn queue_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
+    compare_group("missing-pushed-branch")
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
@@ -102,6 +115,7 @@ fn compare_case(root: &Path, case: QueueCase) -> TestResult<()> {
         name,
         exit_code,
         mut reply,
+        diagnostic: expected_diagnostic,
     } = case;
     let directory = root.join(&name);
     let repo = directory.join("repo");
@@ -129,11 +143,19 @@ fn compare_case(root: &Path, case: QueueCase) -> TestResult<()> {
         Some(exit_code),
         "{name}: {diagnostic}"
     );
-    assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
-    let mut actual: Value = serde_json::from_slice(&output.stdout)?;
-    sort_exclusions(&mut actual);
-    sort_exclusions(&mut reply);
-    assert_eq!(actual, reply, "{name}");
+    if expected_diagnostic.is_empty() {
+        assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
+        let mut actual: Value = serde_json::from_slice(&output.stdout)?;
+        sort_exclusions(&mut actual);
+        sort_exclusions(&mut reply);
+        assert_eq!(actual, reply, "{name}");
+    } else {
+        assert!(
+            diagnostic.contains(&expected_diagnostic),
+            "{name}: {diagnostic}"
+        );
+        assert!(output.stdout.is_empty(), "{name} returned a reply");
+    }
     let mut after = BTreeMap::new();
     read_entries(&directory, &mut after)?;
     assert!(

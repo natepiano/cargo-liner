@@ -43,6 +43,15 @@ pub(super) struct JudgmentReader<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum RepetitionTarget<'a> {
+    Base,
+    ChangedAt {
+        commit: &'a str,
+        tip:    &'a RepositoryTip,
+    },
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct CellJudgmentPolicy<'a> {
     pub(super) identity: &'a str,
     pub(super) scope:    InputScope,
@@ -159,6 +168,7 @@ impl<'a> JudgmentReader<'a> {
         policy: CellJudgmentPolicy<'_>,
         path: &str,
         merged: &str,
+        target: RepetitionTarget<'_>,
     ) -> Result<bool, CoverageError> {
         let rows = ledger.judgments(policy.identity, path)?;
         let removals = self.removals(source, &rows)?;
@@ -191,7 +201,23 @@ impl<'a> JudgmentReader<'a> {
                 scope:             policy.scope,
                 family:            policy.family,
             };
-            return self.comparison.matches(source, path, comparison);
+            if !self.comparison.matches(source, path, comparison)? {
+                return Ok(false);
+            }
+            return match target {
+                RepetitionTarget::Base => Ok(true),
+                RepetitionTarget::ChangedAt { commit, tip } => {
+                    let changed = JudgmentComparison {
+                        judgment: row,
+                        historical_commit: &judged,
+                        covered_commit: commit,
+                        tip,
+                        scope: policy.scope,
+                        family: policy.family,
+                    };
+                    Ok(!self.comparison.matches(source, path, changed)?)
+                },
+            };
         }
         Ok(false)
     }

@@ -1,6 +1,8 @@
 //! Write the ordered tickets and exclusions for one unit.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::io::Write as _;
 
 use serde::Serialize;
 use serde::Serializer;
@@ -19,17 +21,17 @@ pub(super) struct Reply<'a> {
 }
 
 #[derive(Serialize)]
-pub(super) struct Observation<'a> {
-    pub(super) main_tip:        ObservedTip<'a>,
-    pub(super) synced_tip:      ObservedTip<'a>,
-    pub(super) unit_tip:        ObservedTip<'a>,
-    pub(super) rule_pins:       BTreeMap<&'a str, &'a str>,
-    pub(super) ledger_revision: LedgerRevision,
+pub(crate) struct Observation<'a> {
+    pub(crate) main_tip:        ObservedTip<'a>,
+    pub(crate) synced_tip:      ObservedTip<'a>,
+    pub(crate) unit_tip:        ObservedTip<'a>,
+    pub(crate) rule_pins:       BTreeMap<&'a str, &'a str>,
+    pub(crate) ledger_revision: LedgerRevision,
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
-pub(super) enum ObservedTip<'a> {
+pub(crate) enum ObservedTip<'a> {
     Commit(&'a str),
     Unavailable,
 }
@@ -52,26 +54,44 @@ pub(super) enum Prerequisite<'a> {
     Board { reason: &'a str },
 }
 
-pub(super) struct Ticket {
-    pub(super) family: Family,
-    pub(super) member: String,
-    pub(super) files:  Vec<String>,
-    pub(super) work:   TicketWork,
+#[derive(Clone)]
+pub(crate) struct Ticket {
+    pub(crate) family: Family,
+    pub(crate) member: String,
+    pub(crate) files:  Vec<String>,
+    pub(crate) work:   TicketWork,
 }
 
-pub(super) enum TicketWork {
+#[derive(Clone)]
+pub(crate) enum TicketWork {
     Read {
         rules: Vec<String>,
     },
     Listed {
         rule:  String,
+        rules: Vec<String>,
         sites: Vec<ListedCoordinate>,
     },
     Structure {
         rules: Vec<String>,
-        sites: Vec<ListedCoordinate>,
+        sites: Vec<RuleCoordinate>,
         cells: Vec<(String, String)>,
     },
+}
+
+#[derive(Clone, serde::Deserialize)]
+pub(crate) struct RuleCoordinate {
+    pub(super) rule:       String,
+    #[serde(flatten)]
+    pub(crate) coordinate: ListedCoordinate,
+}
+
+#[derive(Serialize)]
+struct SiteReply<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    rule:       &'a str,
+    #[serde(flatten)]
+    coordinate: &'a ListedCoordinate,
 }
 
 #[derive(Serialize)]
@@ -83,20 +103,57 @@ struct TicketReply<'a> {
     files:  &'a [String],
     rules:  &'a [String],
     rule:   &'a str,
-    sites:  &'a [ListedCoordinate],
+    sites:  Vec<SiteReply<'a>>,
     cells:  &'a [(String, String)],
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Eq, PartialEq, serde::Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum TicketKind {
+pub(crate) enum TicketKind {
     Read,
     Listed,
     Structure,
+    Proposal,
+}
+
+impl TicketKind {
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Listed => "listed",
+            Self::Structure => "structure",
+            Self::Proposal => "proposal",
+        }
+    }
+}
+
+impl TicketWork {
+    pub(crate) const fn kind(&self) -> TicketKind {
+        match self {
+            Self::Read { .. } => TicketKind::Read,
+            Self::Listed { .. } => TicketKind::Listed,
+            Self::Structure { .. } => TicketKind::Structure,
+        }
+    }
+
+    pub(crate) fn rules(&self) -> &[String] {
+        match self {
+            Self::Read { rules } | Self::Listed { rules, .. } | Self::Structure { rules, .. } => {
+                rules
+            },
+        }
+    }
+
+    pub(crate) fn listed_rule(&self) -> &str {
+        match self {
+            Self::Listed { rule, .. } => rule,
+            _ => "",
+        }
+    }
 }
 
 #[derive(Serialize)]
-pub(super) struct Exclusion {
+pub(crate) struct Exclusion {
     pub(super) rule:   String,
     pub(super) path:   String,
     pub(super) reason: ExclusionReason,
@@ -104,7 +161,7 @@ pub(super) struct Exclusion {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub(super) enum ExclusionReason {
+pub(crate) enum ExclusionReason {
     HeldUnchangedSite,
     JudgedAtBase,
     AbsentAtBase,
@@ -117,7 +174,7 @@ pub(super) enum ExclusionReason {
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum HolderKind {
+pub(crate) enum HolderKind {
     BoardReservation,
     Worktree,
     OpenTicket,
@@ -132,37 +189,68 @@ impl<'a> From<&'a CommitResolution> for ObservedTip<'a> {
     }
 }
 
-impl Serialize for Ticket {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut reply = TicketReply {
-            kind:   TicketKind::Read,
+pub(crate) struct TicketWithSiteRules(pub(crate) Ticket);
+
+#[derive(Clone, Copy)]
+enum SiteFields {
+    Coordinate,
+    WithRule,
+}
+
+impl Ticket {
+    fn reply(&self, fields: SiteFields) -> TicketReply<'_> {
+        let site = |rule, coordinate| SiteReply {
+            rule: match fields {
+                SiteFields::Coordinate => "",
+                SiteFields::WithRule => rule,
+            },
+            coordinate,
+        };
+        let (sites, cells) = match &self.work {
+            TicketWork::Read { .. } => (Vec::new(), [].as_slice()),
+            TicketWork::Listed { rule, sites, .. } => (
+                sites
+                    .iter()
+                    .map(|coordinate| site(rule.as_str(), coordinate))
+                    .collect(),
+                [].as_slice(),
+            ),
+            TicketWork::Structure { sites, cells, .. } => (
+                sites
+                    .iter()
+                    .map(|item| site(item.rule.as_str(), &item.coordinate))
+                    .collect(),
+                cells.as_slice(),
+            ),
+        };
+        TicketReply {
+            kind: self.work.kind(),
             family: self.family,
             member: &self.member,
-            files:  &self.files,
-            rules:  &[],
-            rule:   "",
-            sites:  &[],
-            cells:  &[],
-        };
-        match &self.work {
-            TicketWork::Read { rules } => reply.rules = rules,
-            TicketWork::Listed { rule, sites } => {
-                reply.kind = TicketKind::Listed;
-                reply.rules = std::slice::from_ref(rule);
-                reply.rule = rule;
-                reply.sites = sites;
-            },
-            TicketWork::Structure {
-                rules,
-                sites,
-                cells,
-            } => {
-                reply.kind = TicketKind::Structure;
-                reply.rules = rules;
-                reply.sites = sites;
-                reply.cells = cells;
-            },
+            files: &self.files,
+            rules: self.work.rules(),
+            rule: self.work.listed_rule(),
+            sites,
+            cells,
         }
-        reply.serialize(serializer)
     }
+}
+
+impl Serialize for Ticket {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.reply(SiteFields::Coordinate).serialize(serializer)
+    }
+}
+
+impl Serialize for TicketWithSiteRules {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.reply(SiteFields::WithRule).serialize(serializer)
+    }
+}
+
+pub(crate) fn write_line(line: &[u8]) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(line)?;
+    stdout.write_all(b"\n")?;
+    Ok(())
 }
