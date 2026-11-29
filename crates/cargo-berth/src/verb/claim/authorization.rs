@@ -92,7 +92,7 @@ pub(super) fn validate_answer(
         })
         .map(Reservation::id);
     TransactionValidation::Append(Box::new(JournalOperation::Answer {
-        reservation_id,
+        subject: reservation_id.into(),
         scopes,
         authorizations,
     }))

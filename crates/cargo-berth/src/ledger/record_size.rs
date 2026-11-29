@@ -146,6 +146,10 @@ impl<'input> From<&'input JournalOperation> for CallerJournalInput<'input> {
             | JournalOperation::ConsumeForcedIntegrationPermit { .. }
             | JournalOperation::Bypass { .. }
             | JournalOperation::RebindWorktree { .. }
+            | JournalOperation::SelectSessionReservation { .. }
+            | JournalOperation::ClearSessionSelection { .. }
+            | JournalOperation::RebindSessionReservation { .. }
+            | JournalOperation::DelegatePhaseReservation { .. }
             | JournalOperation::RelocateWorktree { .. } => Self::None,
         }
     }

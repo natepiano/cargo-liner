@@ -51,6 +51,7 @@ use crate::ids::ReservationId;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
 use crate::ledger;
+use crate::ledger::AnswerSubject;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
@@ -109,7 +110,6 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::FirstTouchSessionReservationMapping;
 use crate::session::HarnessSessionIdentity;
-use crate::session::PreparedSessionMappingPublication;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionReservationIdentity;
 use crate::verb::refusal;
@@ -1369,7 +1369,6 @@ fn transact_first_touch(
                         coordination_run_id,
                         reservation_selection,
                         &worktree_context,
-                        PreparedSessionMappingPublication::Unchanged,
                     )
                 },
             )
@@ -1377,7 +1376,6 @@ fn transact_first_touch(
     {
         return output;
     }
-    let selection = std::cell::RefCell::new(PreparedSessionMappingPublication::Unchanged);
     let execution = ledger.transact_with_committed_action_and_consume_locked_outcome(
         validation_context.worktree_id,
         coordination_run_id,
@@ -1387,18 +1385,16 @@ fn transact_first_touch(
                 prepared_claim.clone(),
                 validation_context,
             );
-            *selection.borrow_mut() = match &validation {
+            match validation {
                 CommittedActionValidation::Reject(FirstTouchClaimRejection::AlreadyHeld {
                     acquisition,
                     session_mapping: AlreadyHeldSessionMapping::PublishSelectedReservation,
-                }) => session::PreparedSessionMappingPublication::prepare_selection(
-                    &worktree_context.ledger_directory(),
-                    coordination_run_id,
-                    acquisition.reservation_id,
-                ),
-                _ => PreparedSessionMappingPublication::Unchanged,
-            };
-            validation
+                }) => CommittedActionValidation::SelectSession {
+                    reservation_id: acquisition.reservation_id,
+                    action:         *acquisition,
+                },
+                validation => validation,
+            }
         },
         Ok::<_, Infallible>,
         |outcome| {
@@ -1407,7 +1403,6 @@ fn transact_first_touch(
                 coordination_run_id,
                 reservation_selection,
                 &worktree_context,
-                selection.replace(PreparedSessionMappingPublication::Unchanged),
             )
         },
     );
@@ -1488,7 +1483,6 @@ fn first_touch_execution_from_outcome(
     coordination_run_id: CoordinationRunId,
     reservation_selection: CheckReservationSelection,
     worktree_context: &WorktreeContext,
-    selection: PreparedSessionMappingPublication,
 ) -> Result<FirstTouchClaimExecution, ClaimError> {
     match outcome {
         LedgerCommittedActionOutcome::Appended {
@@ -1513,7 +1507,11 @@ fn first_touch_execution_from_outcome(
                     SessionIdentityMappingPublication::LeftUnmapped
                 },
                 AlreadyHeldSessionMapping::PublishSelectedReservation => {
-                    selection.publish(&worktree_context.ledger_directory())
+                    publish_selected_reservation(
+                        worktree_context,
+                        coordination_run_id,
+                        output.reservation_id,
+                    )
                 },
             };
             let session_mapping_publication =
@@ -1671,13 +1669,13 @@ fn claim_execution_from_outcome(
     } = publication;
     // An answer acquired no reservation, so there is no run marker to publish for it.
     if let JournalOperation::Answer {
-        reservation_id,
+        subject,
         scopes,
         authorizations,
     } = &event.operation
     {
         return ClaimExecution::Answered {
-            reservation_id: *reservation_id,
+            reservation_id: subject.reservation_id(),
             blockers: authorization::answered_blockers(authorizations),
             scopes: scopes.clone(),
             answer_policy,
@@ -3183,48 +3181,15 @@ fn acquire_named(
         repository_trunk,
     };
     let intent = NamedClaimIntent::from_policy(&context.answer_policy);
-    let selection = std::cell::RefCell::new(PreparedSessionMappingPublication::Unchanged);
     let result = ledger.transact_with_committed_action_and_consume_locked_outcome(
         actor.worktree_id,
         actor.coordination_run_id,
-        |state| {
-            *selection.borrow_mut() = session::PreparedSessionMappingPublication::prepare_selection(
-                &context.worktree_context.ledger_directory(),
-                context.run_validation.actor_run_id(),
-                reservation_id,
-            );
-            match validate_named(&state, reservation_id, scopes.clone(), &context, intent) {
-                Ok(validation) => validation,
-                Err(rejection) => CommittedActionValidation::Reject(rejection),
-            }
+        |state| match validate_named(&state, reservation_id, scopes.clone(), &context, intent) {
+            Ok(validation) => validation,
+            Err(rejection) => CommittedActionValidation::Reject(rejection),
         },
         Ok::<_, Infallible>,
-        |mut outcome| {
-            match &mut outcome {
-                LedgerCommittedActionOutcome::Appended {
-                    output,
-                    session_mapping_publication,
-                }
-                | LedgerCommittedActionOutcome::AlreadySatisfied {
-                    output,
-                    session_mapping_publication,
-                } if matches!(
-                    (intent, output.kind),
-                    (_, ReservationAcquisitionKind::Answered)
-                        | (
-                            NamedClaimIntent::ExplicitAnswer,
-                            ReservationAcquisitionKind::AlreadyHeld
-                        )
-                ) =>
-                {
-                    *session_mapping_publication = selection
-                        .replace(PreparedSessionMappingPublication::Unchanged)
-                        .publish(&context.worktree_context.ledger_directory());
-                },
-                _ => {},
-            }
-            consume_named(outcome, &context, &config, intent)
-        },
+        |outcome| consume_named(outcome, &context, &config, intent),
     );
     match result {
         Ok(execution) => {
@@ -3237,7 +3202,7 @@ fn acquire_named(
     }
 }
 
-/// Publish the explicit selection before releasing the mutation lock.
+/// Report the result and publish the marker before releasing the mutation lock.
 fn consume_named(
     outcome: LedgerCommittedActionOutcome<ClaimRejection, CommittedReservationAcquisition>,
     context: &ClaimValidationContext,
@@ -3364,7 +3329,7 @@ fn validate_named(
         );
         return Ok(CommittedActionValidation::AppendWithPrerequisites {
             prerequisites: vec![JournalOperation::Answer {
-                reservation_id: Some(id),
+                subject: Some(id).into(),
                 scopes,
                 authorizations: authorizations.clone(),
             }],
@@ -3378,16 +3343,36 @@ fn validate_named(
             NamedAuthorization::Acquire(ConflictAuthorization::NoConflict)
         ) || ordering_is_already_satisfied(&authorization, state, id, context.path_case))
     {
-        return Ok(CommittedActionValidation::AlreadySatisfied(acquisition(
-            ReservationAcquisitionKind::AlreadyHeld,
-            scopes,
-        )));
+        let action = acquisition(ReservationAcquisitionKind::AlreadyHeld, scopes);
+        return Ok(if matches!(intent, NamedClaimIntent::ExplicitAnswer) {
+            CommittedActionValidation::SelectSession {
+                reservation_id: id,
+                action,
+            }
+        } else {
+            CommittedActionValidation::AlreadySatisfied(action)
+        });
     }
-    let (operation, kind, acquired_scopes) = mutation(selected, scopes, additions, authorization);
+    let (operation, kind, acquired_scopes) =
+        mutation(selected, scopes, additions, authorization, intent);
     Ok(CommittedActionValidation::AppendChecked {
         operation: Box::new(checked_claim_operation(state, operation)?),
         action:    acquisition(kind, acquired_scopes),
     })
+}
+
+fn publish_selected_reservation(
+    worktree_context: &WorktreeContext,
+    run: CoordinationRunId,
+    reservation: ReservationId,
+) -> SessionIdentityMappingPublication {
+    match session::current_process_harness_session() {
+        HarnessSessionIdentity::Available { .. } => session::republish_current_selection(
+            &worktree_context.ledger_directory(),
+            session::SessionReservationIdentity::new(run, reservation),
+        ),
+        HarnessSessionIdentity::Unavailable => SessionIdentityMappingPublication::Published,
+    }
 }
 
 /// Match each scope against answers recorded for this exact reservation and edge.
@@ -3440,7 +3425,7 @@ fn ordering_is_already_satisfied(
                                 path_case,
                             ),
                             JournalOperation::Answer {
-                                reservation_id: Some(reservation_id),
+                                subject: AnswerSubject::Bound { reservation_id, .. },
                                 authorizations,
                                 ..
                             } if *reservation_id == id => {
@@ -3511,6 +3496,17 @@ enum NamedClaimIntent {
 }
 
 impl NamedClaimIntent {
+    const fn selects_session(self, kind: ReservationAcquisitionKind) -> bool {
+        matches!(
+            (self, kind),
+            (_, ReservationAcquisitionKind::Answered)
+                | (
+                    Self::ExplicitAnswer,
+                    ReservationAcquisitionKind::AlreadyHeld
+                )
+        )
+    }
+
     const fn from_policy(policy: &ClaimAnswerPolicy<OverlapAuthorizationRequest>) -> Self {
         match policy {
             ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent)
@@ -3575,6 +3571,7 @@ fn mutation(
     scopes: ReservationScopeSet,
     additions: Vec<ReservationScope>,
     authorization: NamedAuthorization,
+    intent: NamedClaimIntent,
 ) -> (
     JournalOperation,
     ReservationAcquisitionKind,
@@ -3599,7 +3596,15 @@ fn mutation(
             };
             (
                 JournalOperation::Answer {
-                    reservation_id: Some(selected.id()),
+                    subject: AnswerSubject::Bound {
+                        reservation_id:   selected.id(),
+                        selected_session: match session::current_process_harness_session() {
+                            HarnessSessionIdentity::Available {
+                                harness_session_id, ..
+                            } if intent.selects_session(kind) => Some(harness_session_id),
+                            _ => None,
+                        },
+                    },
                     scopes: scopes.clone(),
                     authorizations,
                 },

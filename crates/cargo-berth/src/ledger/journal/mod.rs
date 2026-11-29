@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::ReplayPosition;
 use super::compaction::SupersededExtents;
 use super::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use super::constants::COORDINATION_RUN_ENVIRONMENT;
@@ -161,6 +162,14 @@ impl JournalEvent {
 
     /// Return the durable identity of this journal fact.
     pub(crate) const fn event_id(&self) -> EventId { self.event_id }
+
+    /// Return the session recorded when this event was appended.
+    pub(crate) const fn harness_session(&self) -> Option<&HarnessSessionId> {
+        match &self.resolved_session {
+            ResolvedSessionAtMutation::Available { session_id } => Some(session_id),
+            ResolvedSessionAtMutation::Unrecorded | ResolvedSessionAtMutation::Unavailable => None,
+        }
+    }
 
     /// Return when this journal fact was recorded.
     pub(crate) const fn recorded_at(&self) -> &RecordedAt { &self.at }
@@ -455,6 +464,17 @@ declare_journal_operations! {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub(crate) enum JournalOperation {
+    /// Select an existing reservation for a harness session.
+    SelectSessionReservation {
+        session_id: HarnessSessionId,
+        reservation_id: ReservationId,
+    },
+    /// Clear a session's selection without transferring ownership.
+    ClearSessionSelection { session_id: HarnessSessionId },
+    /// Record that the director assigned its source acquisition to a phase.
+    DelegatePhaseReservation { delegation: Box<session::PhaseDelegation> },
+    /// Select a target reservation and record the durable move receipt.
+    RebindSessionReservation { receipt: Box<session::RebindReceipt> },
     /// Acquire a new reservation and any conflict answer that authorized it.
     Claim {
         /// The newly issued reservation identity.
@@ -645,11 +665,9 @@ pub(crate) enum JournalOperation {
     /// no path from any lane: it only authorizes the answering worktree's edits on the answered
     /// scopes.
     Answer {
-        /// The explicitly selected reservation, or the acting run's oldest active reservation
-        /// in the answering worktree for an ordinary claim. Absent when an ordinary answer
-        /// had no active reservation. Replay binds every recorded answer to this endpoint.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reservation_id: Option<ReservationId>,
+        /// The reservation and any session selection that accompany this answer.
+        #[serde(flatten)]
+        subject: AnswerSubject,
         /// The paths the claim named.
         scopes:         ReservationScopeSet,
         /// One answer per holder, each bound to the overlap observed under the ledger lock.
@@ -775,6 +793,143 @@ pub(crate) enum JournalOperation {
 }
 }
 
+/// The endpoint of an answer and any selection it makes durable.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(try_from = "AnswerSubjectWire", into = "AnswerSubjectWire")]
+pub(crate) enum AnswerSubject {
+    /// An answer without an active reservation.
+    Unbound,
+    /// An answer attached to an active reservation.
+    Bound {
+        reservation_id:   ReservationId,
+        selected_session: Option<HarnessSessionId>,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+struct AnswerSubjectWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reservation_id:   Option<ReservationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected_session: Option<HarnessSessionId>,
+}
+
+impl AnswerSubject {
+    pub(crate) const fn reservation_id(&self) -> Option<ReservationId> {
+        match self {
+            Self::Unbound => None,
+            Self::Bound { reservation_id, .. } => Some(*reservation_id),
+        }
+    }
+}
+
+impl From<Option<ReservationId>> for AnswerSubject {
+    fn from(reservation_id: Option<ReservationId>) -> Self {
+        reservation_id.map_or(Self::Unbound, |reservation_id| Self::Bound {
+            reservation_id,
+            selected_session: None,
+        })
+    }
+}
+
+impl TryFrom<AnswerSubjectWire> for AnswerSubject {
+    type Error = &'static str;
+
+    fn try_from(wire: AnswerSubjectWire) -> Result<Self, Self::Error> {
+        match (wire.reservation_id, wire.selected_session) {
+            (Some(reservation_id), selected_session) => Ok(Self::Bound {
+                reservation_id,
+                selected_session,
+            }),
+            (None, None) => Ok(Self::Unbound),
+            (None, Some(_)) => Err("an unbound answer cannot select a session"),
+        }
+    }
+}
+
+impl From<AnswerSubject> for AnswerSubjectWire {
+    fn from(subject: AnswerSubject) -> Self {
+        match subject {
+            AnswerSubject::Unbound => Self {
+                reservation_id:   None,
+                selected_session: None,
+            },
+            AnswerSubject::Bound {
+                reservation_id,
+                selected_session,
+            } => Self {
+                reservation_id: Some(reservation_id),
+                selected_session,
+            },
+        }
+    }
+}
+
+/// The complete journal prefix represented by a session index.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub(crate) struct SessionJournalPosition {
+    device:     u64,
+    inode:      u64,
+    end:        u64,
+    generation: ProjectionGeneration,
+}
+
+impl SessionJournalPosition {
+    pub(crate) fn is_current(self, directory: &Path) -> bool {
+        fs::metadata(directory.join(super::constants::JOURNAL_FILE_NAME)).is_ok_and(|metadata| {
+            self.device == metadata.dev()
+                && self.inode == metadata.ino()
+                && self.end == metadata.len()
+        })
+    }
+
+    pub(crate) fn with_replay(self, replay: ReplayPosition) -> Self {
+        Self {
+            end: u64::from(replay.end_offset),
+            generation: replay.generation,
+            ..self
+        }
+    }
+}
+
+/// Fold the records that follow the index's journal position.
+pub(crate) fn read_session_journal(
+    directory: &Path,
+    position: Option<SessionJournalPosition>,
+    mut apply: impl FnMut(JournalEvent),
+) -> Result<SessionJournalPosition, JournalError> {
+    let mut journal = File::open(directory.join(super::constants::JOURNAL_FILE_NAME))?;
+    let metadata = journal.metadata()?;
+    let device = metadata.dev();
+    let inode = metadata.ino();
+    let start = position
+        .filter(|position| {
+            position.device == device && position.inode == inode && position.end <= metadata.len()
+        })
+        .map_or(0, |position| position.end);
+    let previous_generation = position.map_or_else(
+        || ProjectionGeneration::from(0),
+        |position| position.generation,
+    );
+    let mut generation = previous_generation;
+    journal.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    journal.read_to_end(&mut bytes)?;
+    let complete = decode_complete_records(&bytes, 1, |event, _| {
+        generation = generation.max(event.projection_generation());
+        if position.is_none() || event.projection_generation() > previous_generation {
+            apply(event);
+        }
+    })?;
+    let complete = u64::try_from(complete).map_err(JournalError::JournalTooLarge)?;
+    Ok(SessionJournalPosition {
+        device,
+        inode,
+        end: start + complete,
+        generation,
+    })
+}
+
 /// Who chose a record's size, and therefore who can act on its being too large.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RecordCeiling {
@@ -835,6 +990,10 @@ impl JournalOperation {
             | Self::RetireCyclicOrderingEdge { .. }
             | Self::ForcedIntegrationPermit { .. }
             | Self::ConsumeForcedIntegrationPermit { .. }
+            | Self::SelectSessionReservation { .. }
+            | Self::ClearSessionSelection { .. }
+            | Self::RebindSessionReservation { .. }
+            | Self::DelegatePhaseReservation { .. }
             | Self::Bypass { .. } => true,
             Self::Widen { authorization, .. } => match authorization {
                 ConflictAuthorization::Enrollment { .. }
@@ -2486,11 +2645,14 @@ pub(super) enum JournalReplaySourceStatus {
     ReplacedOrShortened,
 }
 
+#[cfg(test)]
+type AppendSync = Box<dyn Fn(&File) -> std::io::Result<()> + Send + Sync>;
+
 /// The journal file opened at its fixed ledger path.
 pub(super) struct Journal {
     path:        PathBuf,
     #[cfg(test)]
-    append_sync: fn(&File) -> std::io::Result<()>,
+    append_sync: AppendSync,
 }
 
 /// Validated newline-terminated journal records, encoded before acquisition.
@@ -2530,7 +2692,7 @@ impl Journal {
             Self {
                 path:                     path.to_owned(),
                 #[cfg(test)]
-                append_sync:              File::sync_all,
+                append_sync:              Box::new(File::sync_all),
             },
             initialization_state,
         ))
@@ -2542,13 +2704,16 @@ impl Journal {
         Ok(Self {
             path:                     path.to_owned(),
             #[cfg(test)]
-            append_sync:              File::sync_all,
+            append_sync:              Box::new(File::sync_all),
         })
     }
 
     #[cfg(test)]
-    pub(super) fn set_append_sync_for_test(&mut self, sync: fn(&File) -> std::io::Result<()>) {
-        self.append_sync = sync;
+    pub(super) fn set_append_sync_for_test(
+        &mut self,
+        sync: impl Fn(&File) -> std::io::Result<()> + Send + Sync + 'static,
+    ) {
+        self.append_sync = Box::new(sync);
     }
 
     /// Replay every complete record and repair one incomplete final record.
@@ -2658,6 +2823,12 @@ impl Journal {
         self.append_prepared(&PreparedJournalAppend::encode(events)?)
     }
 
+    /// Confirm durability after an interrupted append left a complete record.
+    pub(super) fn sync(&self) -> Result<(), JournalError> {
+        File::options().write(true).open(&self.path)?.sync_all()?;
+        Ok(())
+    }
+
     /// Persist exactly the validated records prepared before acquisition.
     pub(super) fn append_prepared(
         &self,
@@ -2675,7 +2846,7 @@ impl Journal {
             .write_all(&prepared.records)
             .map_err(JournalAppendError::WriteOrSync)?;
         #[cfg(test)]
-        let sync = self.append_sync;
+        let sync = &self.append_sync;
         #[cfg(not(test))]
         let sync = File::sync_all;
         sync(&journal_file).map_err(JournalAppendError::WriteOrSync)

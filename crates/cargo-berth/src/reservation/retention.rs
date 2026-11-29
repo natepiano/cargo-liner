@@ -1426,6 +1426,10 @@ impl ReservationFacts {
             | JournalOperation::RetireCyclicOrderingEdge { .. }
             | JournalOperation::ForcedIntegrationPermit { .. }
             | JournalOperation::ConsumeForcedIntegrationPermit { .. }
+            | JournalOperation::SelectSessionReservation { .. }
+            | JournalOperation::ClearSessionSelection { .. }
+            | JournalOperation::RebindSessionReservation { .. }
+            | JournalOperation::DelegatePhaseReservation { .. }
             | JournalOperation::Bypass { .. } => Ok(()),
         }
     }

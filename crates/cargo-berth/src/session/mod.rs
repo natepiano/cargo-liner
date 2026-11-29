@@ -1,6 +1,7 @@
 //! Durable harness-session identity mappings beside the shared journal.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Display;
@@ -18,18 +19,33 @@ use serde::Deserialize;
 use serde::Serialize;
 use uuid::Uuid;
 
+mod rebind;
 mod reservation_command;
 
+pub(crate) use rebind::DelegationDecision;
+pub(crate) use rebind::PhaseDelegation;
+pub(crate) use rebind::RebindDecision;
+pub(crate) use rebind::RebindError;
+pub(crate) use rebind::RebindReceipt;
+pub(crate) use rebind::RebindRequest;
+pub(crate) use rebind::RebindStatus;
+pub(crate) use rebind::delegate as delegate_phase;
+pub(crate) use rebind::execute as execute_rebind;
+pub(crate) use rebind::query as query_rebind;
 pub(crate) use reservation_command::command_directory;
 pub(crate) use reservation_command::select_owned_reservation;
 
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
+use crate::ledger;
+use crate::ledger::AnswerSubject;
 use crate::ledger::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use crate::ledger::ClaimSource;
 use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
+use crate::ledger::ReplayPosition;
+use crate::ledger::SessionJournalPosition;
 use crate::ledger::publication;
 use crate::reservation::MergeExtent;
 use crate::reservation::ReservationRunStatus;
@@ -66,8 +82,8 @@ pub(crate) fn with_test_harness_session<Output>(
 }
 
 /// One harness session identifier supplied to a single command invocation.
-#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(try_from = "String", into = "String")]
 pub(crate) struct HarnessSessionId(String);
 
 impl HarnessSessionId {
@@ -201,9 +217,19 @@ pub(crate) fn current_process_harness_session() -> HarnessSessionIdentity {
 impl FromStr for HarnessSessionId {
     type Err = InvalidHarnessSessionId;
 
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        validate_harness_identifier(value).map(|()| Self(value.to_owned()))
+    fn from_str(value: &str) -> Result<Self, Self::Err> { value.to_owned().try_into() }
+}
+
+impl TryFrom<String> for HarnessSessionId {
+    type Error = InvalidHarnessSessionId;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate_harness_identifier(&value).map(|()| Self(value))
     }
+}
+
+impl From<HarnessSessionId> for String {
+    fn from(session_id: HarnessSessionId) -> Self { session_id.0 }
 }
 
 /// Accept one identifier a harness hook payload supplied.
@@ -389,6 +415,22 @@ struct SessionIdentityStore {
     /// Active reservations claimed by each resolved session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     owned_reservations: BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    journal_position:   Option<SessionJournalPosition>,
+}
+
+#[derive(Serialize)]
+struct SessionEntries<'entries> {
+    identities:         &'entries BTreeMap<HarnessSessionId, SessionReservationIdentity>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    owned_reservations:
+        &'entries BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
+}
+
+enum SessionReplay {
+    Complete,
+    PreserveLegacy(BTreeSet<HarnessSessionId>),
+    ExplicitSelections,
 }
 
 impl SessionIdentityStore {
@@ -401,12 +443,7 @@ impl SessionIdentityStore {
                 identity,
                 origin,
             } => {
-                if matches!(origin, SelectionOrigin::Claim) {
-                    self.owned_reservations
-                        .entry(session.clone())
-                        .or_default()
-                        .insert(identity.reservation_id, identity.coordination_run_id);
-                }
+                self.record_ownership(&session, identity, origin);
                 self.identities.insert(session, identity);
             },
             SessionMappingChange::Retire(retired) => {
@@ -417,6 +454,23 @@ impl SessionIdentityStore {
                 self.identities
                     .retain(|_, identity| !retired.contains(&identity.reservation_id));
             },
+            SessionMappingChange::Clear(session) => {
+                self.identities.remove(&session);
+            },
+        }
+    }
+
+    fn record_ownership(
+        &mut self,
+        session: &HarnessSessionId,
+        identity: SessionReservationIdentity,
+        origin: SelectionOrigin,
+    ) {
+        if matches!(origin, SelectionOrigin::Claim) {
+            self.owned_reservations
+                .entry(session.clone())
+                .or_default()
+                .insert(identity.reservation_id, identity.coordination_run_id);
         }
     }
 }
@@ -487,10 +541,19 @@ pub(crate) fn command_selection_needs_publication(ledger_directory: &Path) -> bo
     let Some(selected) = reservation_command::selected_identity(ledger_directory) else {
         return false;
     };
-    !matches!(
-        published_first_touch_mapping(ledger_directory),
-        FirstTouchSessionReservationMapping::Mapped(published) if published == selected
-    )
+    let HarnessSessionIdentity::Available {
+        harness_session_id, ..
+    } = HarnessSessionId::from_current_process()
+    else {
+        return true;
+    };
+    let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
+    !SessionIdentityStore::read_for_removal(&mapping_path).is_ok_and(|store| {
+        store.identities.get(&harness_session_id) == Some(&selected)
+            && store
+                .journal_position
+                .is_some_and(|position| position.is_current(ledger_directory))
+    })
 }
 
 fn published_first_touch_mapping(ledger_directory: &Path) -> FirstTouchSessionReservationMapping {
@@ -501,9 +564,8 @@ fn published_first_touch_mapping(ledger_directory: &Path) -> FirstTouchSessionRe
         return FirstTouchSessionReservationMapping::HarnessSessionUnavailable;
     };
     let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
-    fs::read(&mapping_path)
+    SessionIdentityStore::read_for_removal(&mapping_path)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<SessionIdentityStore>(&bytes).ok())
         .and_then(|store| store.identities.get(&harness_session_id).copied())
         .map_or(
             FirstTouchSessionReservationMapping::AvailableSessionWithoutMapping,
@@ -540,8 +602,13 @@ pub(crate) fn republish_current_selection(
 pub(crate) enum PreparedSessionMappingPublication {
     Unchanged,
     LeftUnmapped,
-    Ready { bytes: Vec<u8> },
-    Unavailable { diagnostic: String },
+    Ready {
+        bytes:    Vec<u8>,
+        position: Option<SessionJournalPosition>,
+    },
+    Unavailable {
+        diagnostic: String,
+    },
 }
 
 /// One journal fact's effect on the disposable harness-session index.
@@ -554,40 +621,68 @@ enum SessionMappingChange {
         origin:   SelectionOrigin,
     },
     Retire(Vec<ReservationId>),
+    Clear(HarnessSessionId),
 }
 
 /// The journal operation that selected a reservation for a session.
+#[derive(Clone, Copy)]
 enum SelectionOrigin {
     /// The session claimed the reservation, so the session owns it.
     Claim,
-    /// The session widened a reservation that it already selected.
-    Widen,
+    /// The session selected a reservation. Its owner stays the same.
+    Selection,
 }
 
 impl SessionMappingChange {
     fn select(
+        session: Option<&HarnessSessionId>,
         run: CoordinationRunId,
         reservation_id: ReservationId,
         origin: SelectionOrigin,
     ) -> Self {
-        match HarnessSessionId::from_current_process() {
-            HarnessSessionIdentity::Available {
-                harness_session_id, ..
-            } => Self::Select {
-                session: harness_session_id,
-                identity: SessionReservationIdentity::new(run, reservation_id),
-                origin,
-            },
-            HarnessSessionIdentity::Unavailable => Self::Unchanged,
-        }
+        session.map_or(Self::Unchanged, |session| Self::Select {
+            session: session.clone(),
+            identity: SessionReservationIdentity::new(run, reservation_id),
+            origin,
+        })
     }
 
     fn for_event(event: &JournalEvent) -> Self {
-        Self::for_operation(&event.operation, event.actor.run)
+        Self::for_operation(&event.operation, event.actor.run, event.harness_session())
     }
 
-    fn for_operation(operation: &JournalOperation, run: CoordinationRunId) -> Self {
+    fn for_operation(
+        operation: &JournalOperation,
+        run: CoordinationRunId,
+        session: Option<&HarnessSessionId>,
+    ) -> Self {
         match operation {
+            JournalOperation::SelectSessionReservation {
+                session_id,
+                reservation_id,
+            }
+            | JournalOperation::Answer {
+                subject:
+                    AnswerSubject::Bound {
+                        reservation_id,
+                        selected_session: Some(session_id),
+                    },
+                ..
+            } => Self::select(
+                Some(session_id),
+                run,
+                *reservation_id,
+                SelectionOrigin::Selection,
+            ),
+            JournalOperation::ClearSessionSelection { session_id } => {
+                Self::Clear(session_id.clone())
+            },
+            JournalOperation::RebindSessionReservation { receipt } => Self::select(
+                Some(receipt.session()),
+                run,
+                receipt.target(),
+                SelectionOrigin::Selection,
+            ),
             JournalOperation::Claim {
                 source: ClaimSource::Enrolled | ClaimSource::Cover { .. },
                 ..
@@ -595,15 +690,15 @@ impl SessionMappingChange {
             JournalOperation::Claim {
                 source: ClaimSource::PlanShrink,
                 ..
-            } => match HarnessSessionId::from_current_process() {
-                HarnessSessionIdentity::Available { .. } => Self::LeaveUnmapped,
-                HarnessSessionIdentity::Unavailable => Self::Unchanged,
+            } => match session {
+                Some(_) => Self::LeaveUnmapped,
+                None => Self::Unchanged,
             },
             JournalOperation::Claim { reservation_id, .. } => {
-                Self::select(run, *reservation_id, SelectionOrigin::Claim)
+                Self::select(session, run, *reservation_id, SelectionOrigin::Claim)
             },
             JournalOperation::Widen { reservation_id, .. } => {
-                Self::select(run, *reservation_id, SelectionOrigin::Widen)
+                Self::select(session, run, *reservation_id, SelectionOrigin::Selection)
             },
             JournalOperation::Checkpoint { reservation_id, .. }
             | JournalOperation::Release { reservation_id, .. }
@@ -636,12 +731,57 @@ impl SessionMappingChange {
         match self {
             Self::Unchanged => Some(PreparedSessionMappingPublication::Unchanged),
             Self::LeaveUnmapped => Some(PreparedSessionMappingPublication::LeftUnmapped),
-            Self::Select { .. } | Self::Retire(_) => None,
+            Self::Select { .. } | Self::Retire(_) | Self::Clear(_) => None,
         }
     }
 }
 
+/// The journal records that prevent a compacted replay from restoring an older selection.
+#[derive(Default)]
+pub(crate) struct SessionCompactionRoots {
+    pub(crate) reservations: BTreeSet<ReservationId>,
+    pub(crate) retirements:  BTreeSet<usize>,
+}
+
+pub(crate) fn compaction_roots(events: &[JournalEvent]) -> SessionCompactionRoots {
+    let mut selections = BTreeMap::new();
+    let mut retirements = BTreeMap::new();
+    for (ordinal, event) in events.iter().enumerate() {
+        match SessionMappingChange::for_event(event) {
+            SessionMappingChange::Select {
+                session, identity, ..
+            } => {
+                selections.insert(session, (identity.reservation_id(), ordinal));
+            },
+            SessionMappingChange::Retire(reservations) => {
+                retirements.extend(reservations.into_iter().map(|id| (id, ordinal)));
+            },
+            SessionMappingChange::Clear(session) => {
+                selections.remove(&session);
+            },
+            SessionMappingChange::Unchanged | SessionMappingChange::LeaveUnmapped => {},
+        }
+    }
+    let mut roots = SessionCompactionRoots::default();
+    for (id, selected_at) in selections.into_values() {
+        roots.reservations.insert(id);
+        if let Some(&retired_at) = retirements
+            .get(&id)
+            .filter(|&&ordinal| ordinal > selected_at)
+        {
+            roots.retirements.insert(retired_at);
+        }
+    }
+    roots
+}
+
 impl PreparedSessionMappingPublication {
+    pub(crate) fn recover_index(
+        ledger_directory: &Path,
+    ) -> Result<Self, SessionIdentityStoreError> {
+        Self::read_store(ledger_directory).map(|store| Self::encode(&store))
+    }
+
     /// Fold a complete append's consequences without publishing before its journal facts.
     pub(crate) fn prepare(ledger_directory: &Path, events: &[JournalEvent]) -> Self {
         let mut store = None;
@@ -650,40 +790,91 @@ impl PreparedSessionMappingPublication {
             match change.publication_without_write() {
                 Some(publication @ Self::LeftUnmapped) => without_write = publication,
                 Some(_) => {},
-                None => store
-                    .get_or_insert_with(|| Self::read_store(ledger_directory))
-                    .apply(change),
+                None => match store.get_or_insert_with(|| Self::read_store(ledger_directory)) {
+                    Ok(store) => store.apply(change),
+                    Err(error) => {
+                        return Self::Unavailable {
+                            diagnostic: error.to_string(),
+                        };
+                    },
+                },
             }
         }
-        store.as_ref().map_or(without_write, Self::encode)
+        match store {
+            Some(Ok(store)) => Self::encode(&store),
+            _ => without_write,
+        }
     }
 
-    fn read_store(ledger_directory: &Path) -> SessionIdentityStore {
+    fn read_store(
+        ledger_directory: &Path,
+    ) -> Result<SessionIdentityStore, SessionIdentityStoreError> {
         SessionIdentityStore::read_for_update(
+            ledger_directory,
             &ledger_directory.join(SessionIdentityStore::FILE_NAME),
         )
     }
 
     fn encode(store: &SessionIdentityStore) -> Self {
-        serde_json::to_vec(store).map_or_else(
+        let entries = SessionEntries {
+            identities:         &store.identities,
+            owned_reservations: &store.owned_reservations,
+        };
+        serde_json::to_vec(&entries).map_or_else(
             |error| Self::Unavailable {
                 diagnostic: SessionIdentityStoreError::Encoding(error).to_string(),
             },
-            |bytes| Self::Ready { bytes },
+            |bytes| Self::Ready {
+                bytes,
+                position: store.journal_position,
+            },
         )
     }
 
-    /// Publish once, after the append and its source session version were checked under lock.
+    /// Publish the recovered index at its replayed position.
     pub(crate) fn publish(self, ledger_directory: &Path) -> SessionIdentityMappingPublication {
+        self.publish_at(ledger_directory, None)
+    }
+
+    /// Stamp the prepared entries with the position of the durable append.
+    pub(crate) fn publish_after_append(
+        self,
+        ledger_directory: &Path,
+        replay: ReplayPosition,
+    ) -> SessionIdentityMappingPublication {
+        self.publish_at(ledger_directory, Some(replay))
+    }
+
+    fn publish_at(
+        self,
+        ledger_directory: &Path,
+        replay: Option<ReplayPosition>,
+    ) -> SessionIdentityMappingPublication {
         match self {
             Self::Unchanged => SessionIdentityMappingPublication::Published,
             Self::LeftUnmapped => SessionIdentityMappingPublication::LeftUnmapped,
-            Self::Ready { bytes } => SessionIdentityStore::publish_bytes(
-                &bytes,
-                ledger_directory,
-                &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-            )
-            .into(),
+            Self::Ready {
+                mut bytes,
+                position,
+            } => {
+                let result = (|| {
+                    if let Some(position) = position {
+                        let position =
+                            replay.map_or(position, |replay| position.with_replay(replay));
+                        bytes.truncate(bytes.len() - 1);
+                        bytes.extend_from_slice(b",\"journal_position\":");
+                        serde_json::to_writer(&mut bytes, &position)
+                            .map_err(SessionIdentityStoreError::Encoding)?;
+                        bytes.push(b'}');
+                    }
+                    SessionIdentityStore::publish_bytes(
+                        &bytes,
+                        ledger_directory,
+                        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
+                    )
+                })();
+                result.into()
+            },
             Self::Unavailable { diagnostic } => {
                 SessionIdentityMappingPublication::Unavailable { diagnostic }
             },
@@ -691,67 +882,38 @@ impl PreparedSessionMappingPublication {
     }
 }
 
-/// A session-only mutation bound to the publication it read before acquiring the lock.
+/// A removal prepared from the journal and its session index.
 pub(crate) enum PreparedCurrentSessionRemoval {
-    UnavailableSession {
-        version: SessionMappingVersion,
-    },
-    Absent {
-        version: SessionMappingVersion,
-    },
+    UnavailableSession,
+    AlreadyAbsent(PreparedSessionMappingPublication),
     Removal {
-        version: SessionMappingVersion,
-        bytes:   Vec<u8>,
+        run:         CoordinationRunId,
+        operation:   Box<JournalOperation>,
+        publication: PreparedSessionMappingPublication,
     },
 }
 
 impl PreparedCurrentSessionRemoval {
     pub(crate) fn prepare(ledger_directory: &Path) -> Result<Self, SessionIdentityStoreError> {
-        let version =
-            SessionMappingVersion::read(ledger_directory).map_err(SessionIdentityStoreError::Io)?;
         let HarnessSessionIdentity::Available {
             harness_session_id, ..
         } = HarnessSessionId::from_current_process()
         else {
-            return Ok(Self::UnavailableSession { version });
+            return Ok(Self::UnavailableSession);
         };
-        let mut store = SessionIdentityStore::read_for_removal(
-            &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-        )?;
-        if store.identities.remove(&harness_session_id).is_none() {
-            return Ok(Self::Absent { version });
-        }
-        let bytes = serde_json::to_vec(&store).map_err(SessionIdentityStoreError::Encoding)?;
-        Ok(Self::Removal { version, bytes })
-    }
-
-    pub(crate) fn still_current(&self, ledger_directory: &Path) -> std::io::Result<bool> {
-        let version = match self {
-            Self::UnavailableSession { version }
-            | Self::Absent { version }
-            | Self::Removal { version, .. } => version,
+        let mut store = PreparedSessionMappingPublication::read_store(ledger_directory)?;
+        let Some(identity) = store.identities.remove(&harness_session_id) else {
+            return Ok(Self::AlreadyAbsent(
+                PreparedSessionMappingPublication::encode(&store),
+            ));
         };
-        Ok(*version == SessionMappingVersion::read(ledger_directory)?)
-    }
-
-    pub(crate) fn publish(
-        self,
-        ledger_directory: &Path,
-    ) -> Result<CurrentSessionMappingRemoval, SessionIdentityStoreError> {
-        match self {
-            Self::UnavailableSession { .. } => {
-                Ok(CurrentSessionMappingRemoval::CurrentSessionUnavailable)
-            },
-            Self::Absent { .. } => Ok(CurrentSessionMappingRemoval::AlreadyAbsent),
-            Self::Removal { bytes, .. } => {
-                SessionIdentityStore::publish_bytes(
-                    &bytes,
-                    ledger_directory,
-                    &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-                )?;
-                Ok(CurrentSessionMappingRemoval::Removed)
-            },
-        }
+        Ok(Self::Removal {
+            run:         identity.coordination_run_id(),
+            operation:   Box::new(JournalOperation::ClearSessionSelection {
+                session_id: harness_session_id,
+            }),
+            publication: PreparedSessionMappingPublication::encode(&store),
+        })
     }
 }
 
@@ -764,22 +926,47 @@ impl PreparedSessionMappingPublication {
         operations: &[JournalOperation],
     ) -> Vec<Self> {
         let mut store = None;
+        let identity = HarnessSessionId::from_current_process();
+        let session = match &identity {
+            HarnessSessionIdentity::Available {
+                harness_session_id, ..
+            } => Some(harness_session_id),
+            HarnessSessionIdentity::Unavailable => None,
+        };
         operations
             .iter()
             .map(|operation| {
-                let change = SessionMappingChange::for_operation(operation, run);
+                let change = SessionMappingChange::for_operation(operation, run, session);
                 if let Some(publication) = change.publication_without_write() {
                     return publication;
                 }
                 let store = store.get_or_insert_with(|| Self::read_store(ledger_directory));
-                store.apply(change);
-                Self::encode(store)
+                match store {
+                    Ok(store) => {
+                        store.apply(change);
+                        Self::encode(store)
+                    },
+                    Err(error) => Self::Unavailable {
+                        diagnostic: error.to_string(),
+                    },
+                }
             })
             .collect()
     }
+}
 
-    /// Prepare an explicit selection while its ledger decision is still unlocked.
-    pub(crate) fn prepare_selection(
+/// The index publication for an existing or changed selection.
+pub(crate) enum PreparedSessionSelection {
+    Current(PreparedSessionMappingPublication),
+    Change {
+        operation:   Box<JournalOperation>,
+        publication: PreparedSessionMappingPublication,
+    },
+}
+
+impl PreparedSessionSelection {
+    /// Read the effective selection while the caller holds the ledger lock.
+    pub(crate) fn prepare(
         ledger_directory: &Path,
         coordination_run_id: CoordinationRunId,
         reservation_id: ReservationId,
@@ -788,25 +975,173 @@ impl PreparedSessionMappingPublication {
             harness_session_id, ..
         } = HarnessSessionId::from_current_process()
         else {
-            return Self::Unchanged;
+            return Self::Current(PreparedSessionMappingPublication::Unchanged);
         };
-        let mut store = Self::read_store(ledger_directory);
-        store.identities.insert(
-            harness_session_id,
-            SessionReservationIdentity::new(coordination_run_id, reservation_id),
-        );
-        Self::encode(&store)
+        let mut store = match PreparedSessionMappingPublication::read_store(ledger_directory) {
+            Ok(store) => store,
+            Err(error) => {
+                return Self::Current(PreparedSessionMappingPublication::Unavailable {
+                    diagnostic: error.to_string(),
+                });
+            },
+        };
+        let identity = SessionReservationIdentity::new(coordination_run_id, reservation_id);
+        if store.identities.get(&harness_session_id) == Some(&identity) {
+            return Self::Current(PreparedSessionMappingPublication::encode(&store));
+        }
+        store
+            .identities
+            .insert(harness_session_id.clone(), identity);
+        Self::Change {
+            operation:   Box::new(JournalOperation::SelectSessionReservation {
+                session_id: harness_session_id,
+                reservation_id,
+            }),
+            publication: PreparedSessionMappingPublication::encode(&store),
+        }
     }
 }
 
 impl SessionIdentityStore {
     const FILE_NAME: &'static str = "session-identities.json";
 
-    fn read_for_update(path: &Path) -> Self {
-        fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    fn read_for_update(directory: &Path, path: &Path) -> Result<Self, SessionIdentityStoreError> {
+        let (mut store, replay) = match fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice::<Self>(&bytes) {
+                Ok(store) => {
+                    let replay = if store.journal_position.is_some() {
+                        SessionReplay::Complete
+                    } else {
+                        SessionReplay::ExplicitSelections
+                    };
+                    (store, replay)
+                },
+                Err(_) => return Self::recover_bad_entries(directory, &bytes),
+            },
+            Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::IsADirectory) => {
+                (Self::default(), SessionReplay::Complete)
+            },
+            Err(error) => return Err(SessionIdentityStoreError::Io(error)),
+        };
+        store.advance(directory, replay)?;
+        Ok(store)
+    }
+
+    fn advance(
+        &mut self,
+        directory: &Path,
+        mut replay: SessionReplay,
+    ) -> Result<(), SessionIdentityStoreError> {
+        self.journal_position = Some(
+            ledger::read_session_journal(directory, self.journal_position, |event| {
+                let change = SessionMappingChange::for_event(&event);
+                let selection = match &event.operation {
+                    JournalOperation::SelectSessionReservation { session_id, .. }
+                    | JournalOperation::ClearSessionSelection { session_id }
+                    | JournalOperation::Answer {
+                        subject:
+                            AnswerSubject::Bound {
+                                selected_session: Some(session_id),
+                                ..
+                            },
+                        ..
+                    } => Some(session_id),
+                    JournalOperation::RebindSessionReservation { receipt } => {
+                        Some(receipt.session())
+                    },
+                    _ => None,
+                };
+                match &mut replay {
+                    SessionReplay::Complete => self.apply(change),
+                    SessionReplay::ExplicitSelections if selection.is_some() => self.apply(change),
+                    SessionReplay::ExplicitSelections => {},
+                    SessionReplay::PreserveLegacy(sessions) => {
+                        if let Some(session) = selection {
+                            sessions.remove(session);
+                        }
+                        match change {
+                            SessionMappingChange::Select {
+                                session,
+                                identity,
+                                origin,
+                            } if sessions.contains(&session) => {
+                                self.record_ownership(&session, identity, origin);
+                            },
+                            change => self.apply(change),
+                        }
+                    },
+                }
+            })
+            .map_err(|error| SessionIdentityStoreError::Io(std::io::Error::other(error)))?,
+        );
+        Ok(())
+    }
+
+    fn recover_bad_entries(
+        directory: &Path,
+        bytes: &[u8],
+    ) -> Result<Self, SessionIdentityStoreError> {
+        let mut salvaged = Self::salvage(bytes);
+        if salvaged.journal_position.is_some() {
+            // The valid cached entries may include a selection made before journalling.
+            // Recover missing entries first. Apply only newer records to the saved entries.
+            let mut rebuilt = Self::default();
+            rebuilt.advance(directory, SessionReplay::Complete)?;
+            rebuilt.identities.extend(salvaged.identities);
+            for (session, reservations) in salvaged.owned_reservations {
+                rebuilt
+                    .owned_reservations
+                    .entry(session)
+                    .or_default()
+                    .extend(reservations);
+            }
+            rebuilt.journal_position = salvaged.journal_position;
+            rebuilt.advance(directory, SessionReplay::Complete)?;
+            return Ok(rebuilt);
+        }
+        let preserved = salvaged.identities.keys().cloned().collect();
+        salvaged.advance(directory, SessionReplay::PreserveLegacy(preserved))?;
+        Ok(salvaged)
+    }
+
+    fn salvage(bytes: &[u8]) -> Self {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return Self::default();
+        };
+        let identities = value["identities"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(session, identity)| {
+                Some((
+                    session.parse().ok()?,
+                    serde_json::from_value(identity.clone()).ok()?,
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let owned_reservations = value["owned_reservations"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(session, owned)| {
+                let entries = owned
+                    .as_object()?
+                    .iter()
+                    .filter_map(|(id, run)| {
+                        Some((id.parse().ok()?, serde_json::from_value(run.clone()).ok()?))
+                    })
+                    .collect::<BTreeMap<_, _>>();
+                (!entries.is_empty()).then_some((session.parse().ok()?, entries))
+            })
+            .collect();
+        let journal_position = value
+            .get("journal_position")
+            .and_then(|position| serde_json::from_value(position.clone()).ok());
+        Self {
+            identities,
+            owned_reservations,
+            journal_position,
+        }
     }
 
     fn read_for_removal(path: &Path) -> Result<Self, SessionIdentityStoreError> {

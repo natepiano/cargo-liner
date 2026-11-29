@@ -89,6 +89,10 @@ impl FinishedHistory {
             | JournalOperation::ConsumeForcedIntegrationPermit { .. }
             | JournalOperation::Bypass { .. }
             | JournalOperation::RebindWorktree { .. }
+            | JournalOperation::SelectSessionReservation { .. }
+            | JournalOperation::ClearSessionSelection { .. }
+            | JournalOperation::RebindSessionReservation { .. }
+            | JournalOperation::DelegatePhaseReservation { .. }
             | JournalOperation::RelocateWorktree { .. } => Vec::new(),
         };
         let mut changes = Vec::new();
@@ -304,6 +308,7 @@ impl ExpiredHistory {
         kept_extents: &[bool],
         now: &RecordedAt,
         repository_root: &Path,
+        session_roots: &BTreeSet<ReservationId>,
     ) -> Result<Self, Error> {
         let Ok(reservations) = &replay.reservations else {
             return Ok(Self {
@@ -325,6 +330,7 @@ impl ExpiredHistory {
             .difference(&candidates)
             .copied()
             .collect::<BTreeSet<_>>();
+        retained.extend(session_roots.intersection(&known));
         let mut incident_references = HashMap::new();
         for incident in reservations.incursion_incidents() {
             let refs = reservation_references(&serde_json::to_value(incident)?, &known);
@@ -351,6 +357,16 @@ impl ExpiredHistory {
                 ))
             })
             .collect::<Result<Vec<_>, Error>>()?;
+        for (event, references) in events.iter().zip(&references) {
+            if matches!(
+                event.operation,
+                JournalOperation::RebindSessionReservation { .. }
+                    | JournalOperation::DelegatePhaseReservation { .. }
+            ) {
+                // A receipt needs its source acquisition and target lifecycle on every retry.
+                retained.extend(references);
+            }
+        }
         // Keep the final record to preserve the monotonic generation even if its owner expired.
         // A record that refers to a root is already kept by the dependency closure.
         let final_roots = references

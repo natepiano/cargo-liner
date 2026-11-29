@@ -25,6 +25,9 @@ use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use cargo_berth_test_support::SECOND_RUN;
 
+#[path = "support/session_rebind.rs"]
+mod session_rebind;
+
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
 
@@ -2733,6 +2736,15 @@ fn identity_clear_session_removes_only_the_current_mapping() {
     );
     assert!(mappings["identities"].get(first_session).is_none());
     assert!(mappings["identities"].get(second_session).is_some());
+    let journal = fs::read_to_string(repository.path().join(JOURNAL_PATH))
+        .expect("journal should read after removal");
+    let removals: Vec<serde_json::Value> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("journal event"))
+        .filter(|event: &serde_json::Value| event["op"] == "clear_session_selection")
+        .collect();
+    assert_eq!(removals.len(), 1);
+    assert_eq!(removals[0]["session_id"], first_session);
 
     let unavailable = run_berth(repository.path(), ["identity", "clear-session", "--json"]);
     let unavailable_envelope = json_output(&unavailable);
@@ -2750,6 +2762,143 @@ fn identity_clear_session_removes_only_the_current_mapping() {
         unavailable_envelope["message"]
             .as_str()
             .is_some_and(|message| message.contains("CARGO_BERTH_SESSION_ID"))
+    );
+}
+
+#[test]
+fn session_index_recovery_preserves_unrelated_selections_and_ownership() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let first_session = "first-recoverable-session";
+    let second_session = "second-recoverable-session";
+    for (session, scope) in [
+        (first_session, "file:first-session.txt"),
+        (second_session, "file:second-session.txt"),
+    ] {
+        let claim = run_berth_with_session(
+            root,
+            &["claim", scope, "--run", FIRST_RUN, "--json"],
+            session,
+        );
+        assert!(claim.status.success(), "{claim:?}");
+    }
+    let index = root.join(SESSION_MAPPING_PATH);
+    let original: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("original index")).expect("index JSON");
+    fs::write(&index, b"{broken").expect("damage index");
+    let cleared = run_berth_with_session(
+        root,
+        &["identity", "clear-session", "--json"],
+        first_session,
+    );
+    assert!(cleared.status.success(), "{cleared:?}");
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("recovered index")).expect("index JSON");
+    assert_eq!(
+        recovered["identities"],
+        serde_json::json!({
+            (second_session): original["identities"][second_session].clone()
+        })
+    );
+    assert_eq!(
+        recovered["owned_reservations"],
+        original["owned_reservations"]
+    );
+}
+
+#[test]
+fn a_bad_index_entry_keeps_valid_legacy_entries() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let retained = "legacy-session";
+    let cleared = "clear-legacy-session";
+    let first = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
+    let second = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
+    let record = |reservation_id| {
+        serde_json::json!({
+            "coordination_run_id": FIRST_RUN, "reservation_id": reservation_id
+        })
+    };
+    let index = root.join(SESSION_MAPPING_PATH);
+    let contents = serde_json::json!({
+        "identities": {
+            (retained): record(first),
+            (cleared): record(second),
+            "damaged": "invalid mapping"
+        },
+        "owned_reservations": {
+            (retained): { (first): FIRST_RUN, "invalid reservation id": FIRST_RUN }
+        }
+    });
+    fs::write(&index, contents.to_string()).expect("write legacy index");
+    let output = run_berth_with_session(root, &["identity", "clear-session", "--json"], cleared);
+    assert!(output.status.success(), "{output:?}");
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("recovered index")).expect("index JSON");
+    assert_eq!(
+        recovered["identities"],
+        serde_json::json!({ (retained): record(first) })
+    );
+    assert_eq!(
+        recovered["owned_reservations"],
+        serde_json::json!({
+            (retained): { (first): FIRST_RUN }
+        })
+    );
+}
+
+#[test]
+fn recovery_keeps_an_index_only_selection_after_the_index_gains_a_journal_position() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let legacy = "legacy-index-selection";
+    let peer = "peer-index-selection";
+    let unrelated = "unrelated-index-selection";
+    for (session, scope) in [(legacy, "file:first"), (peer, "file:second")] {
+        let claim = run_berth_with_session(
+            root,
+            &["claim", scope, "--run", FIRST_RUN, "--json"],
+            session,
+        );
+        assert!(claim.status.success(), "{claim:?}");
+    }
+    let index = root.join(SESSION_MAPPING_PATH);
+    let mut legacy_index: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("index")).expect("index JSON");
+    legacy_index
+        .as_object_mut()
+        .expect("index object")
+        .remove("journal_position");
+    legacy_index["identities"][legacy] = legacy_index["identities"][peer].clone();
+    fs::write(&index, legacy_index.to_string()).expect("write legacy selection");
+    let claim = run_berth_with_session(
+        root,
+        &["claim", "file:unrelated", "--run", FIRST_RUN, "--json"],
+        unrelated,
+    );
+    assert!(claim.status.success(), "{claim:?}");
+    let stamped: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("index")).expect("index JSON");
+    assert!(stamped["journal_position"].is_object());
+    assert_eq!(
+        stamped["identities"][legacy],
+        legacy_index["identities"][legacy]
+    );
+    let mut damaged = stamped.clone();
+    damaged["identities"][unrelated] = serde_json::json!("invalid");
+    fs::write(&index, damaged.to_string()).expect("damage one entry");
+    let cleared = run_berth_with_session(
+        root,
+        &["identity", "clear-session", "--json"],
+        "unknown-session",
+    );
+    assert!(cleared.status.success(), "{cleared:?}");
+    let recovered: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("index")).expect("index JSON");
+    assert_eq!(recovered["identities"], stamped["identities"]);
+    assert_eq!(
+        recovered["owned_reservations"],
+        stamped["owned_reservations"]
     );
 }
 

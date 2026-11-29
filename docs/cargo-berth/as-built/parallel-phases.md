@@ -181,3 +181,26 @@ Key end-to-end tests:
 - **Integrated evidence and the `Release` go into one transaction** because the evidence must come before the release in replay order, and one transaction lets a post-merge release finish in one call.
 - **An unavailable extent gets its own payload variant** because an empty `pending_paths` list would read as nothing pending. The distinct `checkpointed_pending_paths_unavailable` and `resnapshotted_pending_paths_unavailable` statuses keep the envelope `outstanding` while saying that the paths are unknown. An observed empty list omits the pending-path clause from the message.
 - **The Overview table reuses `BoardReservationSnapshot` rows** so that its cells cannot drift from the Reservations pane and JSON. Session labels stay out of serialization because they are a display aid read from the session store, not ledger state.
+
+## Journalled session selection
+
+The journal records the harness session that acquires a reservation. An
+explicit selection adds `select_session_reservation` when it changes the
+selection. Clearing it adds `clear_session_selection`. These operations leave
+ownership unchanged. Session index recovery uses journal facts and preserves
+valid legacy entries. It uses each record's session identity.
+
+`identity rebind` selects an active reservation for the phase session and
+appends a receipt. It leaves both reservations and their owners unchanged.
+The source needs a direct phase claim, a recorded director assignment, or an
+earlier receipt. Use `identity delegate-phase` to record a director assignment
+when the phase accepts the claim. A sibling phase's recorded or selected
+reservation cannot serve as the source or target.
+The target must belong to the source run and the invoking checkout.
+The reservation must cover every required path from the phase's `files`.
+
+The phase controller holds the phase lock across admission and completion.
+cargo-berth takes the ledger lock before the session publication lock.
+The durable rebind event commits the selection. The session index follows
+that event. The phase controller uses the receipt for its checkout and log
+publication. A later release supersedes the receipt's binding.

@@ -111,6 +111,9 @@ use crate::session;
 use crate::session::CurrentSessionMappingRemoval;
 use crate::session::HarnessSessionIdentity;
 use crate::session::HarnessSessionSource;
+use crate::session::PhaseDelegation;
+use crate::session::RebindReceipt;
+use crate::session::RebindStatus;
 use crate::session::SessionIdentityMappingPublication;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
@@ -736,6 +739,14 @@ declare_output_contract_metadata! {
         SessionMappingCleared => ("session_mapping_cleared", Clear);
         /// No harness-session identifier selected a mapping to remove.
         SessionMappingUnavailable => ("session_mapping_unavailable", UsageError);
+        /// The director assigned the source reservation to the phase.
+        PhaseDelegationRecorded => ("phase_delegation_recorded", Clear);
+        /// No rebind event has this operation ID.
+        SessionRebindUncommitted => ("session_rebind_uncommitted", Clear);
+        /// The rebind committed and the target remains active.
+        SessionRebindCommitted => ("session_rebind_committed", Clear);
+        /// The rebind committed and its binding is no longer current.
+        SessionRebindSuperseded => ("session_rebind_superseded", UsageError);
         /// A user disposition answered one outstanding incursion incident.
         IncursionResolved => ("incursion_resolved", Clear);
     }
@@ -1290,7 +1301,7 @@ struct RenewPayload {
 }
 
 /// Typed outcomes returned by `identity`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "identity_payload")]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum IdentityPayload {
@@ -1300,6 +1311,14 @@ pub(crate) enum IdentityPayload {
     SessionMappingAlreadyAbsent,
     /// The process supplied no usable harness session identifier.
     CurrentSessionUnavailable,
+    /// The source assignment is durable.
+    Delegated { delegation: Box<PhaseDelegation> },
+    /// No receipt exists for the operation ID.
+    Uncommitted,
+    /// The journal contains the receipt and the target remains active.
+    Committed { receipt: Box<RebindReceipt> },
+    /// The journal contains the historical receipt.
+    Superseded { receipt: Box<RebindReceipt> },
 }
 
 impl From<CurrentSessionMappingRemoval> for IdentityPayload {
@@ -2886,6 +2905,64 @@ impl OutputEnvelope {
         }
     }
 
+    /// Report a durable assignment of a director's reservation to a phase.
+    pub(crate) fn phase_delegation(delegation: PhaseDelegation) -> Self {
+        Self::identity_mutation(
+            OutputStatus::PhaseDelegationRecorded,
+            BerthExit::Clear,
+            "The director assigned the source reservation to the phase.",
+            IdentityPayload::Delegated {
+                delegation: Box::new(delegation),
+            },
+        )
+    }
+
+    /// Report the rebind receipt and its current status.
+    pub(crate) fn session_rebind(rebind: RebindStatus) -> Self {
+        let (status, exit_code, message, payload) = match rebind {
+            RebindStatus::Uncommitted => (
+                OutputStatus::SessionRebindUncommitted,
+                BerthExit::Clear,
+                "The journal has no receipt for this operation ID.",
+                IdentityPayload::Uncommitted,
+            ),
+            RebindStatus::Committed { receipt } => (
+                OutputStatus::SessionRebindCommitted,
+                BerthExit::Clear,
+                "The rebind committed and its target is active.",
+                IdentityPayload::Committed { receipt },
+            ),
+            RebindStatus::Superseded { receipt } => (
+                OutputStatus::SessionRebindSuperseded,
+                BerthExit::UsageError,
+                "The rebind committed, but its binding is no longer current.",
+                IdentityPayload::Superseded { receipt },
+            ),
+        };
+        Self::identity_mutation(status, exit_code, message, payload)
+    }
+
+    fn identity_mutation(
+        status: OutputStatus,
+        exit_code: BerthExit,
+        message: &str,
+        payload: IdentityPayload,
+    ) -> Self {
+        Self {
+            output_contract_version: OUTPUT_CONTRACT_VERSION,
+            maintenance_notice: MaintenanceNotice::None,
+            automatic_release_notices: Vec::new(),
+            verb: CommandVerb::Identity,
+            status,
+            exit_code,
+            reservations: Vec::new(),
+            blocked_by: Vec::new(),
+            message: message.to_owned(),
+            presentation: EnvelopePresentation::NotProvided,
+            payload: OutputPayload::from_facts(OutputFacts::Identity(payload)),
+        }
+    }
+
     /// Build a claim rejection that names every foreign holder and who chooses the answer.
     pub(crate) fn blocked_claim(
         conflicts: Vec<ReservationConflict>,
@@ -3187,6 +3264,10 @@ impl OutputEnvelope {
             | OutputStatus::Retargeted
             | OutputStatus::SessionMappingCleared
             | OutputStatus::SessionMappingUnavailable
+            | OutputStatus::PhaseDelegationRecorded
+            | OutputStatus::SessionRebindUncommitted
+            | OutputStatus::SessionRebindCommitted
+            | OutputStatus::SessionRebindSuperseded
             | OutputStatus::IncursionResolved => PostCommitRendering::Warning(format!(
                 "cargo-berth could not complete the post-commit drift check. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
             )),
