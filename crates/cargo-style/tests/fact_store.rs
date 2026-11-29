@@ -2,6 +2,8 @@
 
 #[path = "../src/cache_constants.rs"]
 mod cache_constants;
+#[path = "support/git_command.rs"]
+mod git_command;
 #[path = "support/process.rs"]
 mod process;
 #[path = "../src/state_directory.rs"]
@@ -16,8 +18,8 @@ use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
+use git_command::git_input;
 use process::TestResult;
-use process::git_input;
 use process::start;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;

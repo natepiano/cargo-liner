@@ -1,4 +1,6 @@
-//! Read the ledger rows that a finding proof needs.
+//! Read one ledger snapshot for finding proofs and ticket selection.
+
+mod selection;
 
 use std::error::Error;
 use std::fmt::Display;
@@ -14,6 +16,9 @@ use rusqlite::Row;
 use rusqlite::types::FromSql;
 use serde::Serialize;
 
+pub(crate) use self::selection::OpenFinding;
+pub(crate) use self::selection::OpenFindingState;
+pub(crate) use self::selection::SelectionRows;
 use crate::applied_tickets::AppliedTickets;
 use crate::applied_tickets::BuildComparison;
 use crate::binding;
@@ -254,21 +259,29 @@ impl LedgerSnapshot<HeldRename> {
 impl LedgerSnapshot<HeldSite, Vec<BuiltRow>> {
     pub(crate) fn read_sites(path: &Path, ids: &[String]) -> Result<Self, LedgerReadFailure> {
         Self::read_findings_snapshot(path, |connection, tip| {
-            let mut tickets = AppliedTickets::new(connection, tip);
-            let mut sites = SiteRows::prepare(connection)?;
-            let findings = read_findings(connection, ids, |row, id| {
-                let finding = read_rename(connection, row, id, &mut tickets)?;
-                let original = read_original(row, id, &finding.ticket, &finding.anchor.evidence)?;
-                let site = sites.read(id, &finding.ticket, &finding.anchor.path, original)?;
-                let relocation = RelocationEvidence::read(row, id)?;
-                Ok(HeldSite {
-                    finding,
-                    site,
-                    relocation,
-                })
-            })?;
-            Ok((findings, read_built(connection)?))
+            Self::read_sites_in(connection, tip, ids)
         })
+    }
+
+    pub(crate) fn read_sites_in(
+        connection: &Connection,
+        tip: &str,
+        ids: &[String],
+    ) -> Result<FindingRead<HeldSite, Vec<BuiltRow>>, LedgerReadFailure> {
+        let mut tickets = AppliedTickets::new(connection, tip);
+        let mut sites = SiteRows::prepare(connection)?;
+        let findings = read_findings(connection, ids, |row, id| {
+            let finding = read_rename(connection, row, id, &mut tickets)?;
+            let original = read_original(row, id, &finding.ticket, &finding.anchor.evidence)?;
+            let site = sites.read(id, &finding.ticket, &finding.anchor.path, original)?;
+            let relocation = RelocationEvidence::read(row, id)?;
+            Ok(HeldSite {
+                finding,
+                site,
+                relocation,
+            })
+        })?;
+        Ok((findings, read_built(connection)?))
     }
 }
 
@@ -278,16 +291,7 @@ impl<T, B> LedgerSnapshot<T, B> {
         findings: impl Fn(&Connection, &str) -> Result<FindingRead<T, B>, LedgerReadFailure>,
     ) -> Result<Self, LedgerReadFailure> {
         LedgerSnapshot::read(path, |connection, synced_tip| {
-            let ledger_revision = if has_table(connection, "ledger_revision")? {
-                let revision = one_integer(connection, "ledger_revision", "revision")?;
-                LedgerRevision::Revision(
-                    revision
-                        .try_into()
-                        .map_err(|error| invalid_row("ledger_revision", "1", "revision", &error))?,
-                )
-            } else {
-                LedgerRevision::Absent
-            };
+            let ledger_revision = LedgerRevision::read(connection)?;
             let (findings, beside) = findings(connection, synced_tip)?;
             Ok(Self {
                 synced_tip: synced_tip.to_owned(),
@@ -296,6 +300,18 @@ impl<T, B> LedgerSnapshot<T, B> {
                 beside,
             })
         })
+    }
+}
+
+impl LedgerRevision {
+    pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
+        if !has_table(connection, "ledger_revision")? {
+            return Ok(Self::Absent);
+        }
+        let revision = one_integer(connection, "ledger_revision", "revision")?;
+        Ok(Self::Revision(revision.try_into().map_err(|error| {
+            invalid_row("ledger_revision", "1", "revision", &error)
+        })?))
     }
 }
 

@@ -1,9 +1,6 @@
 //! Compare coverage with the Python ledger on private Git and SQLite fixtures.
 
-#[expect(
-    dead_code,
-    reason = "coverage fixtures come from the Python oracle, so the Git helpers stay unused"
-)]
+#[path = "support/parity.rs"]
 mod support;
 #[path = "support/wal.rs"]
 mod wal;

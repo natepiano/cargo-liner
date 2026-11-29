@@ -5,6 +5,8 @@ use std::path::Path;
 
 use rusqlite::Connection;
 use rusqlite::Error;
+use rusqlite::Row;
+use serde::Serialize;
 
 use super::catalog::Catalog;
 use super::catalog::Rule;
@@ -31,11 +33,23 @@ pub(crate) enum SitesLedgerFailure {
 }
 
 /// One listed-site coordinate and its display text.
-#[derive(Ord, PartialOrd, Eq, PartialEq)]
-pub(super) struct ListedCoordinate {
-    pub(super) path: String,
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq, Serialize)]
+pub(crate) struct ListedCoordinate {
+    pub(crate) path: String,
     pub(super) line: usize,
     pub(super) text: String,
+}
+
+impl ListedCoordinate {
+    pub(super) fn read(row: &Row<'_>, column: usize) -> Result<Self, Error> {
+        let line: i64 = row.get(column + 1)?;
+        Ok(Self {
+            path: row.get(column)?,
+            line: usize::try_from(line)
+                .map_err(|_| Error::IntegralValueOutOfRange(column + 1, line))?,
+            text: row.get(column + 2)?,
+        })
+    }
 }
 
 pub(super) enum ListedHistory {
@@ -71,13 +85,7 @@ impl SitesLedger {
                 ListedHistory::UseLegacy(
                     statement
                         .query_map([rule.id.as_str(), synced_tip.as_str()], |row| {
-                            let line: i64 = row.get(1)?;
-                            Ok(ListedCoordinate {
-                                path: row.get(0)?,
-                                line: usize::try_from(line)
-                                    .map_err(|_| Error::IntegralValueOutOfRange(1, line))?,
-                                text: row.get(2)?,
-                            })
+                            ListedCoordinate::read(row, 0)
                         })?
                         .collect::<Result<_, _>>()?,
                 )

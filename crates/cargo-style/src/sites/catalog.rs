@@ -13,6 +13,8 @@ use serde::Serialize;
 use super::frontmatter;
 use super::frontmatter::Field;
 use super::frontmatter::Fields;
+use crate::blob_reader::BlobReader;
+use crate::rule_snapshot;
 use crate::rule_snapshot::CandidateSurface;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -38,11 +40,15 @@ pub(crate) struct RulePolicy {
 }
 
 pub(crate) struct Rule {
-    pub(crate) id:      String,
-    pub(crate) pin:     String,
-    pub(crate) reach:   Reach,
-    pub(crate) policy:  RulePolicy,
-    pub(super) listing: Listing,
+    pub(crate) id:        String,
+    pub(crate) pin:       String,
+    pub(crate) reach:     Reach,
+    pub(crate) policy:    RulePolicy,
+    pub(super) listing:   Listing,
+    pub(crate) mechanism: String,
+    pub(crate) identity:  String,
+    path:                 PathBuf,
+    origin:               Origin,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
@@ -257,6 +263,8 @@ impl Catalog {
             .filter(|rule| rule.policy.tier != Tier::Unclassified)
     }
 
+    pub(crate) fn rules(&self) -> impl Iterator<Item = &Rule> { self.rules.iter() }
+
     pub(super) fn listing_pins(&self) -> impl Iterator<Item = (&str, &str)> {
         self.rules
             .iter()
@@ -306,6 +314,7 @@ impl Rule {
         let text = std::str::from_utf8(&bytes).map_err(|error| fail(error.to_string()))?;
         let fields = frontmatter::parse(text).map_err(fail)?;
         let (policy, listing) = classify(&fields, origin, &path).map_err(fail)?;
+        let mechanism = scalar(&fields, "mechanism", "").map_err(fail)?.to_owned();
         let pin = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
             .map_err(|error| fail(error.to_string()))?
             .to_string();
@@ -319,7 +328,36 @@ impl Rule {
             reach: reach.clone(),
             policy,
             listing,
+            mechanism,
+            identity: rule_snapshot::judgment_identity(text)
+                .map_err(|error| fail(error.to_string()))?,
+            path,
+            origin,
         })
+    }
+
+    pub(crate) fn historical_identity(&self, pin: &str) -> String {
+        self.read_historical_identity(pin).unwrap_or_default()
+    }
+
+    fn read_historical_identity(&self, pin: &str) -> Option<String> {
+        if pin.len() != 40
+            || !pin
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return None;
+        }
+        let root = self
+            .path
+            .ancestors()
+            .skip(1)
+            .find(|path| path.join(".git").exists())?;
+        let bytes = BlobReader::open(root).ok()?.raw_bytes(pin).ok()??;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let fields = frontmatter::parse(text).ok()?;
+        let _ = classify(&fields, self.origin, &self.path).ok()?;
+        rule_snapshot::judgment_identity(text).ok()
     }
 }
 

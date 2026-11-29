@@ -13,10 +13,6 @@ pub(crate) const SITES_SUBCOMMAND: &str = "sites";
 // protocol
 pub(super) const SITES_REPLY_SCHEMA: u32 = 1;
 
-// site identity
-/// Lowercase hexadecimal digits, indexed by a 4-bit value.
-pub(super) const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
 // display text
 /// Python keeps the first 200 characters of a site's stripped display text.
 pub(super) const DISPLAY_LIMIT: usize = 200;

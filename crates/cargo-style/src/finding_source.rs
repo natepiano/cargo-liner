@@ -86,6 +86,8 @@ pub(crate) enum FindingSourceFailure {
     UndecodableSyncedTree(String),
     #[error("cannot find source blob {0}")]
     MissingBlob(String),
+    #[error("source blob {0} is not UTF-8")]
+    SourceEncoding(String),
     #[error("cannot read source at {path}")]
     AtPath { path: String, source: Box<Self> },
     #[error("cannot read repository tip {0}")]
@@ -120,7 +122,7 @@ pub(crate) enum FindingSourceFailure {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CommitResolution {
     Resolved(String),
     Unresolved,
@@ -178,6 +180,23 @@ impl<'a> FindingSource<'a> {
             changes: HashMap::new(),
             names: HashMap::new(),
         })
+    }
+
+    pub(crate) fn resolve_branch_point(
+        &mut self,
+        branch: &str,
+    ) -> Result<&CommitResolution, FindingSourceFailure> {
+        let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+        let remotes = successful("remote", git(self.repo, "remote", &[])?)?;
+        let namespace = if git_text("remote", &remotes)?
+            .lines()
+            .any(|name| name == "origin")
+        {
+            "refs/remotes/origin"
+        } else {
+            "refs/heads"
+        };
+        self.resolve_commit(&format!("{namespace}/{branch}"))
     }
 
     pub(crate) fn resolve_commit(
@@ -422,6 +441,39 @@ impl<'a> FindingSource<'a> {
             },
         };
         Ok(Rc::clone(paths))
+    }
+
+    pub(crate) fn paths_deleted_since(
+        &self,
+        synced: &str,
+        base: &str,
+    ) -> Result<HashSet<String>, FindingSourceFailure> {
+        let range = format!("{synced}...{base}");
+        let output = git(
+            self.repo,
+            "diff",
+            &[
+                "-z",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=D",
+                &range,
+                "--",
+            ],
+        )?;
+        let bytes = successful("diff", output)?;
+        Ok(git_text("diff", &bytes)?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    pub(crate) fn line_count(&mut self, blob: &str) -> Result<usize, FindingSourceFailure> {
+        match self.source(blob)? {
+            SourceText::Utf8(source) => Ok(source.lines.count()),
+            SourceText::NotUtf8(_) => Err(FindingSourceFailure::SourceEncoding(blob.to_owned())),
+        }
     }
 
     pub(crate) fn text(&mut self, blob: &str) -> Result<&str, FindingSourceFailure> {

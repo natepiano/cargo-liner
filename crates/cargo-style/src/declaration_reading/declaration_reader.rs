@@ -53,6 +53,16 @@ pub(crate) struct DeclarationAnswer {
     approvals:     Vec<ReadAnswer>,
 }
 
+impl DeclarationAnswer {
+    pub(crate) const fn eligible_to_file(&self) -> bool {
+        matches!(
+            self.site_evidence,
+            FilingEvidence::Site(OriginalSite::Unchanged { .. })
+                | FilingEvidence::WithoutHistory { .. }
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DeclarationFailure {
     #[error(transparent)]

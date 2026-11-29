@@ -103,7 +103,7 @@ pub(crate) fn admit(
             item_identity:        mapped.item_identity,
             declaration_position: mapped.declaration_position,
             current_path:         finding.anchor.path.clone(),
-            source_fingerprint:   facts::source_digest(&current)?,
+            source_fingerprint:   facts::source_digest(&current),
             edit_mapping:         mapped.edit_mapping,
         }),
         CurrentAdmission::Refused(PresenceRefusal::Blocked(binding)) => {

@@ -8,17 +8,22 @@ use super::catalog::CoverageRule;
 use super::membership::CoverageComponent;
 use super::membership::CoveredPath;
 use crate::ledger_read::LedgerRevision;
+use crate::rule_snapshot::RuleFamily;
 use crate::sites::RuleInputScope;
 use crate::sites::Tier;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum CellState {
+pub(crate) enum CellState {
     Open,
     Stale,
     Current,
     #[serde(rename = "awaiting merge")]
     AwaitingMerge,
+}
+
+impl CellState {
+    pub(crate) const fn is_pending(self) -> bool { matches!(self, Self::Open | Self::Stale) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,14 +64,14 @@ impl StateCounts {
 }
 
 #[derive(Serialize)]
-pub(super) struct Cell {
-    pub(super) rule:   String,
-    pub(super) path:   String,
+pub(crate) struct Cell {
+    pub(crate) rule:   String,
+    pub(crate) path:   String,
     #[serde(rename = "crate")]
-    pub(super) member: String,
-    pub(super) tier:   Tier,
-    pub(super) family: Option<&'static str>,
-    pub(super) state:  CellState,
+    pub(crate) member: String,
+    pub(crate) tier:   Tier,
+    pub(crate) family: RuleFamily,
+    pub(crate) state:  CellState,
 }
 
 #[derive(Clone, Serialize)]
@@ -106,9 +111,9 @@ impl Serialize for CellProjection {
 #[derive(Serialize)]
 pub(super) struct CoverageReport<'a> {
     #[serde(skip_serializing_if = "CellProjection::is_counts_only")]
-    cells:    CellProjection,
-    rules:    Vec<RuleCounts<'a>>,
-    families: Vec<FamilyCounts>,
+    pub(super) cells: CellProjection,
+    rules:            Vec<RuleCounts<'a>>,
+    families:         Vec<FamilyCounts>,
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +171,7 @@ impl<'a> CoverageTotals<'a> {
                 path: path.path.to_owned(),
                 member: path.member.to_owned(),
                 tier: component.tier(),
-                family: tally.rule.family_name(),
+                family: tally.rule.policy.family,
                 state,
             });
         }

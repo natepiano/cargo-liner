@@ -1,4 +1,6 @@
-//! Read rule identities supplied by the caller.
+//! Compare rule identities from a supplied snapshot or the native catalog.
+
+mod identity;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -6,10 +8,14 @@ use std::io::BufReader;
 use std::path::Path;
 
 use serde::Deserialize;
+use serde::Serialize;
 
+pub(crate) use self::identity::judgment_identity;
 use crate::constants::UNCOVERED;
+use crate::sites::Catalog;
+use crate::sites::Tier;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct RuleDefinition {
     tier:       String,
     family:     RuleFamily,
@@ -18,7 +24,7 @@ struct RuleDefinition {
     identities: HashMap<String, JudgmentIdentity>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Family {
     Names,
@@ -47,7 +53,7 @@ impl Family {
     pub(crate) const fn is_line_local(self) -> bool { matches!(self, Self::Names | Self::Values) }
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum RuleFamily {
     Known(Family),
@@ -70,14 +76,14 @@ pub(crate) enum Surface {
     Unclassified,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 enum JudgmentIdentity {
     Valid(String),
     Unavailable,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub(crate) struct RuleSnapshot {
     rules: HashMap<String, RuleDefinition>,
 }
@@ -101,6 +107,58 @@ pub(crate) enum PinComparison {
 impl RuleSnapshot {
     pub(crate) fn read(path: &Path) -> Result<Self, RuleSnapshotFailure> {
         Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+    }
+
+    pub(crate) fn from_catalog(
+        catalog: &Catalog,
+        historical_pins: &HashMap<String, Vec<String>>,
+    ) -> Self {
+        let rules = catalog
+            .rules()
+            .map(|rule| {
+                let mut identities = HashMap::new();
+                for pin in historical_pins.get(&rule.id).into_iter().flatten() {
+                    if pin != &rule.pin {
+                        let identity = rule.historical_identity(pin);
+                        let _ = identities.insert(pin.clone(), JudgmentIdentity::Valid(identity));
+                    }
+                }
+                let _ = identities.insert(
+                    rule.pin.clone(),
+                    JudgmentIdentity::Valid(rule.identity.clone()),
+                );
+                let tier = match rule.policy.tier {
+                    Tier::A => "A",
+                    Tier::B => "B",
+                    Tier::C => "C",
+                    Tier::D => "D",
+                    Tier::E => "E",
+                    Tier::Unclassified => "unclassified",
+                };
+                (
+                    rule.id.clone(),
+                    RuleDefinition {
+                        tier: tier.to_owned(),
+                        family: rule.policy.family,
+                        surface: rule.policy.surface,
+                        blob: rule.pin.clone(),
+                        identities,
+                    },
+                )
+            })
+            .collect();
+        Self { rules }
+    }
+
+    pub(crate) fn current_text_matches(
+        &self,
+        rule: &str,
+        pin: &str,
+    ) -> Result<bool, RuleSnapshotFailure> {
+        let base = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
+        self.rules.get(base).map_or(Ok(false), |definition| {
+            definition.matches(base, pin, &definition.blob)
+        })
     }
 
     pub(crate) fn current_family(

@@ -10,6 +10,7 @@ mod membership;
 mod reply;
 
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::collections::btree_map::Entry;
 use std::ffi::OsString;
 use std::io;
@@ -32,13 +33,14 @@ use judgment::CellJudgmentPolicy;
 use judgment::CoveredTip;
 use judgment::JudgmentReader;
 use ledger::CoverageLedger;
+use ledger::StyleBranch;
 use lint::LintCoverage;
 use lint::LintTool;
 use membership::CellMembership;
 use membership::CoverageComponent;
+use membership::CoveredPath;
 use reply::CellPresentation;
 use reply::CellProjection;
-use reply::CellState;
 use reply::CoverageAnswer;
 use reply::CoverageReply;
 use reply::CoverageReport;
@@ -48,6 +50,8 @@ use reply::Observation;
 use reply::RuleTally;
 use rusqlite::Connection;
 
+pub(crate) use self::reply::Cell;
+pub(crate) use self::reply::CellState;
 use crate::constants::CHECKOUT_FLAG;
 use crate::constants::FINDING_RULES_FLAG;
 use crate::constants::UNCOVERED;
@@ -63,6 +67,8 @@ use crate::rule_snapshot::RuleSnapshotFailure;
 use crate::sites::Catalog;
 use crate::sites::CatalogFailure;
 use crate::sites::CheckoutSource;
+use crate::sites::SiteMembership;
+use crate::sites::SiteProjection;
 use crate::sites::SitesFailure;
 use crate::sites::Tier;
 
@@ -100,17 +106,29 @@ enum ReplyDetail {
 }
 
 struct CoverageRequest {
-    repo:         PathBuf,
-    ledger:       PathBuf,
-    rules:        PathBuf,
-    checkout:     CheckoutSource,
+    repo:     PathBuf,
+    ledger:   PathBuf,
+    rules:    PathBuf,
+    checkout: CheckoutSource,
+    filter:   CoverageFilter,
+}
+
+struct CoverageFilter {
     rule_filter:  RuleFilter,
     crate_filter: CrateFilter,
     detail:       ReplyDetail,
 }
 
+#[derive(Clone, Copy)]
+struct CoverageInputs<'a> {
+    catalog: &'a CoverageCatalog,
+    native:  &'a Catalog,
+    pins:    &'a RuleSnapshot,
+    sites:   &'a SiteMembership,
+}
+
 #[derive(Debug, thiserror::Error)]
-enum CoverageError {
+pub(crate) enum CoverageError {
     #[error(
         "usage: cargo style coverage --repo <path> --ledger <ledger.sqlite> --rules <rules.json> [--checkout <path>] [--rule <id>] [--crate <path>] [--cells]"
     )]
@@ -165,8 +183,6 @@ enum CoverageError {
     },
     #[error("cannot encode the lint configuration as UTF-8")]
     LintEncoding(#[source] FromUtf8Error),
-    #[error("cannot encode the lint configuration digest")]
-    LintDigestEncoding(#[source] std::fmt::Error),
     #[error("cannot encode coverage data")]
     Encode(#[from] serde_json::Error),
     #[error("cannot write the coverage reply")]
@@ -220,9 +236,11 @@ impl CoverageRequest {
             ledger,
             rules,
             checkout,
-            rule_filter,
-            crate_filter,
-            detail,
+            filter: CoverageFilter {
+                rule_filter,
+                crate_filter,
+                detail,
+            },
         })
     }
 
@@ -239,6 +257,44 @@ impl CoverageRequest {
             .map_err(CoverageError::Output)
     }
 
+    fn reply(
+        &self,
+        ledger: CoverageLedger<'_>,
+        catalog: &CoverageCatalog,
+        native: &Catalog,
+        pins: &RuleSnapshot,
+    ) -> Result<Vec<u8>, CoverageError> {
+        let synced_tip = ledger.sync.commit.clone();
+        let mut source = FindingSource::open(&self.repo)?;
+        let tip = source.tip(&synced_tip)?;
+        let sites = native.membership(
+            &self.repo,
+            ledger.connection,
+            &synced_tip,
+            &mut source,
+            &tip,
+            SiteProjection::Paths,
+        )?;
+        let inputs = CoverageInputs {
+            catalog,
+            native,
+            pins,
+            sites: &sites,
+        };
+        let coverage =
+            CoverageAnswer::Available(self.filter.report(ledger, &mut source, inputs)?);
+        Ok(serde_json::to_vec(&CoverageReply {
+            schema: COVERAGE_REPLY_SCHEMA,
+            observed: Observation {
+                synced_tip:      &synced_tip,
+                ledger_revision: LedgerRevision::Absent,
+            },
+            coverage,
+        })?)
+    }
+}
+
+impl CoverageFilter {
     fn selected_rules<'a>(
         &self,
         catalog: &'a CoverageCatalog,
@@ -281,42 +337,22 @@ impl CoverageRequest {
         }
     }
 
-    fn reply(
-        &self,
-        ledger: CoverageLedger<'_>,
-        catalog: &CoverageCatalog,
-        native: &Catalog,
-        pins: &RuleSnapshot,
-    ) -> Result<Vec<u8>, CoverageError> {
-        let synced_tip = ledger.sync.commit.clone();
-        let coverage =
-            CoverageAnswer::Available(self.report(ledger, &synced_tip, catalog, native, pins)?);
-        Ok(serde_json::to_vec(&CoverageReply {
-            schema: COVERAGE_REPLY_SCHEMA,
-            observed: Observation {
-                synced_tip:      &synced_tip,
-                ledger_revision: LedgerRevision::Absent,
-            },
-            coverage,
-        })?)
-    }
-
     fn report<'a>(
         &self,
         mut ledger: CoverageLedger<'_>,
-        synced_tip: &str,
-        catalog: &'a CoverageCatalog,
-        native: &Catalog,
-        pins: &RuleSnapshot,
+        source: &mut FindingSource<'_>,
+        inputs: CoverageInputs<'a>,
     ) -> Result<CoverageReport<'a>, CoverageError> {
-        let mut source = FindingSource::open(&self.repo)?;
+        let CoverageInputs {
+            catalog,
+            native,
+            pins,
+            sites,
+        } = inputs;
+        let synced_commit = ledger.sync.commit.clone();
+        let synced_tip = synced_commit.as_str();
         let tip = source.tip(synced_tip)?;
-        let sites =
-            native.membership(&self.repo, ledger.connection, synced_tip, &mut source, &tip)?;
-        let membership = CellMembership {
-            tip:   &tip,
-            sites: &sites,
-        };
+        let membership = CellMembership { tip: &tip, sites };
         let rules = self.selected_rules(catalog, native)?;
         let TreeBlobs::Listed(entries) = source.tree(synced_tip)? else {
             return Err(FindingSourceFailure::UndecodableSyncedTree(synced_tip.to_owned()).into());
@@ -345,7 +381,7 @@ impl CoverageRequest {
             let mut tally = RuleTally::new(identity, rule);
             let cell_evidence = read_cell_evidence(
                 &mut lints,
-                &mut source,
+                source,
                 ledger.connection,
                 &entries,
                 &tree,
@@ -382,7 +418,7 @@ impl CoverageRequest {
                                     .judgment_scope(component.tier(), rule.policy.input_scope),
                                 family:   rule.policy.family,
                             };
-                            judgments.cell(&mut ledger, &mut source, policy, path.path)?
+                            judgments.cell(&mut ledger, source, policy, path.path)?
                         },
                     };
                     totals.record(&mut tally, &component, path, state, held, presentation);
@@ -391,6 +427,87 @@ impl CoverageRequest {
             totals.finish_rule(tally, discoveries.len());
         }
         Ok(totals.finish())
+    }
+}
+
+pub(crate) fn project_cells(
+    connection: &Connection,
+    synced_tip: &str,
+    source: &mut FindingSource<'_>,
+    native: &Catalog,
+    pins: &RuleSnapshot,
+    sites: &SiteMembership,
+) -> Result<Vec<Cell>, CoverageError> {
+    let catalog = CoverageCatalog {
+        rules: native
+            .classified_rules()
+            .map(|rule| (rule.id.clone(), CoverageRule::from_native(rule)))
+            .collect(),
+    };
+    let filter = CoverageFilter {
+        rule_filter:  RuleFilter::All,
+        crate_filter: CrateFilter::WholeRepository,
+        detail:       ReplyDetail::WithCells,
+    };
+    let inputs = CoverageInputs {
+        catalog: &catalog,
+        native,
+        pins,
+        sites,
+    };
+    let ledger = CoverageLedger::read(connection, synced_tip)?;
+    let report = filter.report(ledger, source, inputs)?;
+    Ok(match report.cells {
+        CellProjection::IncludeCells(cells) => cells,
+        CellProjection::CountsOnly => Vec::new(),
+    })
+}
+
+pub(crate) struct BaseJudgments<'a> {
+    pub(crate) synced:  &'a str,
+    pub(crate) base:    &'a str,
+    pub(crate) catalog: &'a Catalog,
+    pub(crate) pins:    &'a RuleSnapshot,
+}
+
+impl BaseJudgments<'_> {
+    pub(crate) fn repeated<'a>(
+        &self,
+        connection: &Connection,
+        source: &mut FindingSource<'_>,
+        stale_cells: impl Iterator<Item = &'a Cell>,
+    ) -> Result<HashSet<(&'a str, &'a str)>, CoverageError> {
+        let mut ledger = CoverageLedger::read(connection, self.synced)?;
+        let branch = ledger.sync.style_branch.clone();
+        let merged = match &branch {
+            StyleBranch::Saved(branch) => judgment::branch_commit(source, branch)?,
+            StyleBranch::Unspecified => self.synced.to_owned(),
+        };
+        let tip = source.tip(self.base)?;
+        let covered = CoveredTip {
+            commit: self.base,
+            tip:    &tip,
+            branch: &branch,
+        };
+        let mut reader = JudgmentReader::new(covered, self.pins);
+        let mut repeated = HashSet::new();
+        for cell in stale_cells {
+            let base_rule = cell.rule.strip_suffix(UNCOVERED).unwrap_or(&cell.rule);
+            let rule = self.catalog.rule(base_rule)?;
+            let path = CoveredPath {
+                path:   &cell.path,
+                member: &cell.member,
+            };
+            let policy = CellJudgmentPolicy {
+                identity: &cell.rule,
+                scope:    path.judgment_scope(cell.tier, rule.policy.input_scope),
+                family:   cell.family,
+            };
+            if reader.repeats_at_base(&mut ledger, source, policy, &cell.path, &merged)? {
+                let _ = repeated.insert((cell.rule.as_str(), cell.path.as_str()));
+            }
+        }
+        Ok(repeated)
     }
 }
 

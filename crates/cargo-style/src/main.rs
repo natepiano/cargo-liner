@@ -32,6 +32,7 @@ mod original_site;
 mod outside_bindings;
 mod outside_mapping;
 mod outside_rename;
+mod queue;
 mod relocation_ledger;
 mod rename_admission;
 mod rename_applied;
@@ -73,6 +74,7 @@ enum ReaderCommand {
     Coverage(IntoIter<OsString>),
     Facts,
     Finding(IntoIter<OsString>),
+    Queue(IntoIter<OsString>),
     Sites(IntoIter<OsString>),
     Version,
 }
@@ -94,6 +96,7 @@ impl From<Vec<OsString>> for ReaderCommand {
             Some(argument) if argument == OsStr::new(FINDING_SUBCOMMAND) => {
                 Self::Finding(arguments)
             },
+            Some(argument) if argument == OsStr::new(queue::SUBCOMMAND) => Self::Queue(arguments),
             Some(argument) if argument == OsStr::new(SITES_SUBCOMMAND) => Self::Sites(arguments),
             _ => Self::Facts,
         }
@@ -107,6 +110,7 @@ impl From<Vec<OsString>> for ReaderCommand {
 fn main() -> ExitCode {
     match ReaderCommand::from(std::env::args_os().skip(1).collect::<Vec<_>>()) {
         ReaderCommand::Coverage(arguments) => return coverage::run(arguments),
+        ReaderCommand::Queue(arguments) => return queue::run(arguments),
         ReaderCommand::Version => {
             println!(
                 "cargo-style {} protocol {PROTOCOL_VERSION}",

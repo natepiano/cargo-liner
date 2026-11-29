@@ -345,7 +345,7 @@ pub(crate) fn python_json_digest(value: &impl Serialize) -> Result<String, Error
 }
 
 pub(crate) fn python_serialized_json_digest(serialized: &str) -> Result<String, Error> {
-    source_digest(&python_ascii_json(serialized)?)
+    Ok(source_digest(&python_ascii_json(serialized)?))
 }
 
 pub(crate) fn python_ascii_json(serialized: &str) -> Result<String, Error> {
@@ -365,15 +365,16 @@ pub(crate) fn python_ascii_json(serialized: &str) -> Result<String, Error> {
     Ok(ascii)
 }
 
-pub(crate) fn source_digest(text: &str) -> Result<String, Error> {
-    let mut hexadecimal = String::new();
-    for byte in Sha256::digest(text.as_bytes()) {
-        write!(hexadecimal, "{byte:02x}")
-            .map_err(std::io::Error::other)
-            .map_err(Error::io)?;
-    }
-    Ok(hexadecimal)
+pub(crate) fn hexadecimal(bytes: &[u8]) -> String {
+    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+    bytes
+        .iter()
+        .flat_map(|byte| [byte >> 4, byte & 0x0f])
+        .map(|nibble| char::from(HEX_DIGITS[usize::from(nibble)]))
+        .collect()
 }
+
+pub(crate) fn source_digest(text: &str) -> String { hexadecimal(&Sha256::digest(text.as_bytes())) }
 
 /// Python `len(text.replace("\r\n", "\n").replace("\r", "\n").splitlines())`.
 fn line_count(text: &[char]) -> usize {

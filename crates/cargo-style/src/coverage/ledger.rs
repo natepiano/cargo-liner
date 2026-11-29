@@ -119,7 +119,10 @@ pub(super) struct CoverageLedger<'a> {
 }
 
 impl<'a> CoverageLedger<'a> {
-    fn read(connection: &'a Connection, commit: &str) -> Result<Self, LedgerReadFailure> {
+    pub(super) fn read(
+        connection: &'a Connection,
+        commit: &str,
+    ) -> Result<Self, LedgerReadFailure> {
         let branch: String =
             connection.query_row("SELECT style_branch FROM sync WHERE id=1", [], |row| {
                 row.get(0)

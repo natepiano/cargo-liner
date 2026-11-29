@@ -1,5 +1,6 @@
 //! Handle the `finding` command and write its single JSON reply.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::io::Error;
@@ -7,6 +8,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
+use rusqlite::Connection;
 use serde::Serialize;
 
 use super::constants::FINDING_LEDGER_FLAG;
@@ -333,6 +335,35 @@ struct RuleFindingReader {
     relocation:   RelocationReader,
     outside:      OutsideReader,
     declarations: DeclarationReader,
+}
+
+pub(crate) fn eligible_filing_sites(
+    connection: &Connection,
+    source: &mut FindingSource<'_>,
+    tip: &str,
+    ids: &[String],
+    rules: &RuleSnapshot,
+) -> Result<HashSet<String>, FindingFailure> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let (findings, built) = LedgerSnapshot::read_sites_in(connection, tip, ids)?;
+    let mut reader = RuleFindingReader {
+        site:         SiteReader::new(rules.clone()),
+        relocation:   RelocationReader::default(),
+        outside:      OutsideReader::default(),
+        declarations: DeclarationReader::new(ApprovalSnapshot::default(), built),
+    };
+    let mut eligible = std::collections::HashSet::new();
+    for (id, finding) in ids.iter().zip(findings) {
+        if let FindingLookup::Held(finding) = finding {
+            let (_, answers) = reader.prove(&finding, tip, source)?;
+            if answers.declaration.eligible_to_file() {
+                let _ = eligible.insert(id.clone());
+            }
+        }
+    }
+    Ok(eligible)
 }
 
 impl RuleFindingReader {
