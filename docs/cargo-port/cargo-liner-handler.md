@@ -1410,3 +1410,29 @@ The copies are deleted. No source changes.
 - `crates/cargo-berth/src/` — `cli.rs`, `output.rs`, `board/answers.rs`, `edge/declaration.rs`, `edge/graph.rs`, `reservation/retention.rs`, `verb/check.rs`, `verb/claim/acquisition.rs`, `verb/claim/authorization.rs`
 - `docs/cargo-berth/as-built/` — `json-contract.md`, `parallel-phases.md`, `phase-reservations.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`
 
+
+### Phase 64 — cargo-liner builds on Rust 1.100.1  · status: todo
+
+#### Work Order
+
+**Goal:** the workspace builds, lints and tests on Rust 1.100.1. This is step 1 of the toolchain move. Source: List item 673 (producer dwight). nate said go on 2026-11-29 about 14:00 EST. It goes before all other handler work.
+
+**Spec:**
+1. Port cargo-mend to the rustc 1.100.1 compiler API. It has 18 compile errors now. The rustc 1.97 port was 57 lines in 5 files.
+2. Set `rust-toolchain.toml` and `.github/workflows/ci.yml` to 1.100.1.
+3. Fix the new clippy lints in the workspace.
+4. cargo 1.100 puts integration test binaries in `target/debug/build/<crate>/<hash>/out/`. `fixture_cache_root` (`cargo-berth-test-support/src/repository_template.rs:52`) then misses `target/tmp`. Fix it in `fixture_cache_root`.
+
+**Constraints:**
+- Base: main e697eda9e.
+- Do not alter an existing test if you can avoid it. An altered test holds the merge. Tell the showrunner before you alter one.
+- Do not publish cargo-mend to crates.io. That step waits for nate.
+- No test may take one second or more.
+
+**Files:** `crates/cargo-mend/`, `crates/cargo-berth-test-support/`, `rust-toolchain.toml`, `.github/workflows/ci.yml`, and clippy fixes in any workspace crate.
+
+**Workers:** 1 writer.
+
+**Verification:**
+- `verify.sh check`, `verify.sh lint` and `verify.sh test` for the workspace on 1.100.1.
+- cargo-liner CI: Mend Check, Clippy and Build green; no new test failure. The Test Suite is red today for another reason (cargo-tile shim test, run 46205479479).
