@@ -34,6 +34,15 @@ pub(crate) struct DecisionFinding {
     pub(crate) state:        DecisionFindingState,
     pub(crate) followed_at:  String,
     pub(crate) observation:  JudgmentObservation,
+    pub(crate) kind:         FindingKind,
+}
+
+/// The change a finding asks for, as the `held_findings.kind` column stores it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FindingKind {
+    Rename,
+    Type,
+    Restructure,
 }
 
 pub(crate) enum JudgmentObservation {
@@ -71,7 +80,7 @@ impl DecisionRows {
 
     pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
         let mut statement = connection.prepare(
-            "SELECT h.finding_id,h.rule,h.rule_blob,h.path,h.line,h.text,h.ticket,h.proposal,
+            "SELECT h.finding_id,h.rule,h.rule_blob,h.path,h.line,h.text,h.ticket,h.proposal,h.kind,
                     h.build_ticket,h.state,h.followed_at,h.created_at,h.updated_at,h.withdrawn_by,
                     h.duplicate_of,h.declaration_gone_at,w.rule_blob AS rule_body,u.unfolded_at
              FROM held_findings h
@@ -127,7 +136,14 @@ impl DecisionFinding {
             "withdrawn" => DecisionFindingState::Withdrawn(Withdrawal::read(row, &proposal)?),
             state => return Err(invalid_row("held_findings", &id, "state", &state)),
         };
+        let kind = match row.get::<_, String>("kind")?.as_str() {
+            "rename" => FindingKind::Rename,
+            "type" => FindingKind::Type,
+            "restructure" => FindingKind::Restructure,
+            kind => return Err(invalid_row("held_findings", &id, "kind", &kind)),
+        };
         Ok(Self {
+            kind,
             line: read_finding_line(row, &id)?,
             id,
             state,

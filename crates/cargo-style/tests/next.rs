@@ -174,6 +174,9 @@ enum Effect {
         issue:  String,
         parent: String,
     },
+    Start {
+        issue: String,
+    },
     Renumber,
 }
 
@@ -287,13 +290,32 @@ fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
 }
 
 #[test]
-fn next_reports_decisions_not_ported() -> TestResult<()> {
+fn next_builds_approved_decisions() -> TestResult<()> {
     compare_groups([
-        "approved-decision-boundary",
-        "queued-proposal-boundary",
-        "build-turn-boundary",
+        "approved-decision-build",
+        "queued-proposal-build",
+        "build-turn-structure-wait",
         "queued-reads-with-decisions",
     ])
+}
+
+#[test]
+fn next_fills_decision_batches_to_their_limits() -> TestResult<()> {
+    compare_groups([
+        "decision-batch-files",
+        "decision-batch-lines",
+        "decision-batch-secondary-rule",
+    ])
+}
+
+#[test]
+fn next_drops_extra_tickets_for_a_queued_proposal() -> TestResult<()> {
+    compare_group("queued-proposal-drops-extras")
+}
+
+#[test]
+fn next_keeps_waits_and_queued_structure_on_a_build_turn() -> TestResult<()> {
+    compare_groups(["build-turn-saved-waits", "build-turn-queued-structure"])
 }
 
 #[test]
@@ -763,7 +785,7 @@ impl Projection {
                     );
                     self.ticket_counter = value;
                 },
-                Effect::TicketAdd { row } => self.add_ticket(row)?,
+                Effect::TicketAdd { row } => self.add_ticket(row, &updated_at)?,
                 Effect::TicketAssign { ticket, branch } => {
                     let row = self.queued_ticket(&ticket)?;
                     let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
@@ -826,6 +848,7 @@ impl Projection {
                         parent,
                     ]);
                 },
+                Effect::Start { issue } => self.decision_commands.push(vec!["start".into(), issue]),
                 Effect::Renumber => self.decision_commands.push(vec!["renumber".into()]),
             }
         }
@@ -872,7 +895,7 @@ impl Projection {
         Ok(())
     }
 
-    fn add_ticket(&mut self, mut row: Map<String, Value>) -> TestResult<()> {
+    fn add_ticket(&mut self, mut row: Map<String, Value>, updated_at: &str) -> TestResult<()> {
         let id = row
             .get("id")
             .and_then(Value::as_str)
@@ -883,12 +906,23 @@ impl Projection {
             self.ticket_counter,
             "ticket_add counter"
         );
+        let _ = row.remove("proposals");
+        let finding_ids: Vec<String> = match row.get("finding_ids") {
+            Some(ids) => serde_json::from_value(ids.clone())?,
+            None => Vec::new(),
+        };
+        for finding_id in &finding_ids {
+            let finding = self.finding(finding_id)?;
+            finding.build_ticket.clone_from(&id);
+            finding.updated_at = updated_at.into();
+        }
+        let proposal = row.remove("proposal").unwrap_or_else(|| json!(""));
         row.extend([
             ("state".into(), json!("queued")),
             ("branch".into(), json!("")),
             ("checkpoint".into(), json!("")),
-            ("proposal".into(), json!("")),
-            ("finding_ids".into(), json!([])),
+            ("proposal".into(), proposal),
+            ("finding_ids".into(), json!(finding_ids)),
         ]);
         assert!(
             self.tickets.insert(id, row).is_none(),

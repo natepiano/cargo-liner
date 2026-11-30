@@ -17,10 +17,12 @@ pub(crate) enum FileAvailability {
     Held(HolderKind),
 }
 
+#[derive(Clone)]
 pub(crate) struct BusyFiles<'a> {
-    worktrees: HashSet<&'a str>,
-    tickets:   OpenTicketReservations,
-    board:     &'a [Reservation],
+    worktrees:        HashSet<&'a str>,
+    tickets:          OpenTicketReservations,
+    board:            &'a [Reservation],
+    queued_structure: HashSet<String>,
 }
 
 impl<'a> BusyFiles<'a> {
@@ -40,7 +42,16 @@ impl<'a> BusyFiles<'a> {
             worktrees,
             tickets: OpenTicketReservations::read(connection, unit)?,
             board,
+            queued_structure: HashSet::new(),
         })
+    }
+
+    /// Hold the unit's queued structure paths too, as the structure read of a build turn does.
+    pub(crate) fn with_queued_structure(&self, paths: HashSet<String>) -> Self {
+        Self {
+            queued_structure: paths,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn availability(&self, path: &str) -> FileAvailability {
@@ -49,6 +60,9 @@ impl<'a> BusyFiles<'a> {
         }
         if self.tickets.contains(path) {
             return FileAvailability::Held(HolderKind::OpenTicket);
+        }
+        if self.queued_structure.contains(path) {
+            return FileAvailability::Held(HolderKind::QueuedStructure);
         }
         if self.board.iter().any(|item| item.blocks(path)) {
             return FileAvailability::Held(HolderKind::BoardReservation);

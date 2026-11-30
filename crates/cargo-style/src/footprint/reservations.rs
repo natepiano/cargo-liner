@@ -60,7 +60,7 @@ enum ReservationRole {
     CheckpointEdit,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct OpenTicketReservations {
     pub(crate) paths: HashSet<String>,
     roots:            HashSet<String>,

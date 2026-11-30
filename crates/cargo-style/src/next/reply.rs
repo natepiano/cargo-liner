@@ -40,7 +40,6 @@ pub(super) enum NextOutcome {
     Resume {
         ticket: String,
     },
-    DecisionsNotPorted,
     Unavailable {
         prerequisite: Prerequisite,
     },
@@ -133,6 +132,10 @@ pub(super) enum Effect {
     Refresh {
         issue:  PathBuf,
         parent: String,
+    },
+    /// Mark a decision as being built (`proposal_issue.py start`).
+    Start {
+        issue: PathBuf,
     },
     Renumber,
 }

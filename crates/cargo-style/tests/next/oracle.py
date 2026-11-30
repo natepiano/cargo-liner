@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 from types import FrameType
+from typing import Concatenate
 from unittest.mock import patch
 
 from declaration import evidence_fields, outcome_fields
@@ -31,7 +32,7 @@ from scripts.lib import berth_board
 from scripts.production import proposal_issue, staff, unit_config
 from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_unit_location, isolated_staff_file, recorded_showrunner
-from scripts.style import rules, style_config, style_ledger, style_plan, style_proposals
+from scripts.style import mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
 from scripts.style.add_style import NoStyleProduction
 from scripts.style.ledger_test_support import write_style_units
 from scripts.style.style_plan_test_support import CLASS_RULES
@@ -49,6 +50,7 @@ TICKET_FIELDS = ("id", "unit", "kind", "family", "crate", "files", "rules", "rul
                  "cells", "rule_blobs", "state", "branch", "proposal", "finding_ids", "checkpoint")
 SELECTION_FIELDS = ("kind", "family", "crate", "files", "rules", "rule", "sites", "cells")
 INSERT_FIELDS = ("id", "unit", *SELECTION_FIELDS, "rule_blobs")
+PROPOSAL_FIELDS = ("proposal", "proposals", "finding_ids")
 Board = berth_board.Board | berth_board.BoardUnavailable
 
 
@@ -67,6 +69,26 @@ def point_unit(unit: str, repo: Path) -> None:
 def ticket_value(ticket: style_ledger.TicketRecord) -> dict[str, object]:
     reading = dict(ticket)
     return {key: reading[key] for key in TICKET_FIELDS}
+
+
+def proposal_value(ledger: style_ledger.Ledger, identity: str) -> dict[str, object]:
+    """The decision columns that a proposal ticket reply carries."""
+    ticket = ledger.ticket_get(identity)
+    if ticket["kind"] != "proposal":
+        return {}
+    return {"proposal": ticket["proposal"], "proposals": [str(issue) for issue in ledger.ticket_proposals(identity)],
+            "finding_ids": ticket["finding_ids"]}
+
+
+def stamped[**P](method: Callable[Concatenate[style_ledger.Ledger, P], None],
+                 effects: "Effects") -> Callable[Concatenate[style_ledger.Ledger, P], None]:
+    """Run a ledger write on the replay clock of its effect, as next.rs does."""
+
+    def call(ledger: style_ledger.Ledger, *args: P.args, **kwargs: P.kwargs) -> None:
+        with patch.object(style_ledger, "_now", return_value=finding_effect_stamp(len(effects.values))):
+            method(ledger, *args, **kwargs)
+
+    return call
 
 
 def pending_path(repo: Path) -> Path:
@@ -102,7 +124,8 @@ class Effects:
                 self.values.append({"kind": "advance_ticket_counter", "value": int(result)})
             case "ticket_add" if isinstance(ledger := locals_.get("self"), style_ledger.Ledger):
                 row = ticket_value(ledger.ticket_get(locals_["id"]))
-                self.values.append({"kind": "ticket_add", "row": {key: row[key] for key in INSERT_FIELDS}})
+                self.values.append({"kind": "ticket_add", "row": {**{key: row[key] for key in INSERT_FIELDS},
+                                                                  **proposal_value(ledger, locals_["id"])}})
             case "ticket_assign" if isinstance(locals_.get("self"), style_ledger.Ledger):
                 self.values.append({"kind": "ticket_assign", "ticket": locals_["id"], "branch": locals_["branch"]})
             case "ticket_drop" if isinstance(locals_.get("self"), style_ledger.Ledger):
@@ -222,17 +245,6 @@ class Case:
         return tip
 
 
-class DecisionBoundary(Enum):
-    COMPLETE = "complete"
-    BUILDABLE = "buildable"
-    BUILD_TURN = "build_turn"
-    QUEUED_PROPOSAL = "queued_proposal"
-
-
-class DecisionBoundaryReached(Exception):
-    """The next write belongs to S5 build."""
-
-
 class Reconciliation(Enum):
     RUN = "run"
     FINISHED = "finished"
@@ -240,7 +252,6 @@ class Reconciliation(Enum):
 
 @dataclass
 class DecisionRun:
-    boundary: DecisionBoundary = DecisionBoundary.COMPLETE
     former: tuple[Path, ...] = ()
     reconciliation: Reconciliation = Reconciliation.RUN
     stores: tuple[Path, ...] = field(init=False, default=())
@@ -362,10 +373,16 @@ class DecisionRun:
                 original_drop(ledger, identity)
 
         def command(*args: str) -> None:
-            action, issue, flag, reason = args
-            assert (action, flag) == ("close", "--reason"), args
             self.commands.append(list(args))
-            effects.values.append({"kind": "close", "issue": issue, "reason": reason})
+            match args:
+                case ("close", issue, "--reason", reason):
+                    effects.values.append({"kind": "close", "issue": issue, "reason": reason})
+                case ("start", issue):
+                    effects.values.append({"kind": "start", "issue": issue})
+                case _:
+                    raise AssertionError(args)
+
+        add = stamped(style_ledger.Ledger.ticket_add, effects)
 
         def refresh(writer: style_proposals.DecisionWriter, issue: Issue) -> None:
             original_refresh(writer, issue)
@@ -380,40 +397,12 @@ class DecisionRun:
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "follow_declarations", follow))
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "decline_findings", decline))
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "ticket_drop", drop))
+        _ = stack.enter_context(patch.object(style_ledger.Ledger, "ticket_add", add))
         _ = stack.enter_context(patch.object(style_proposals.DecisionWriter, "refresh", refresh))
         _ = stack.enter_context(patch.object(style_proposals, "proposal_command", command))
         _ = stack.enter_context(patch.object(style_proposals, "renumber", renumber))
         if self.reconciliation is Reconciliation.FINISHED:
             _ = stack.enter_context(patch.object(style_ledger.Ledger, "withdraw_superseded"))
-        self.stop_before_build(stack)
-
-    def stop_before_build(self, stack: ExitStack) -> None:
-        last_kind = style_ledger.Ledger.last_issued_ticket_kind
-        assign = style_ledger.Ledger.ticket_assign
-
-        def before_batch(*_args: object, **_kwargs: object) -> None:
-            raise DecisionBoundaryReached
-
-        def before_turn(ledger: style_ledger.Ledger, unit: str) -> object:
-            kind = last_kind(ledger, unit)
-            assert kind == "structure", kind
-            raise DecisionBoundaryReached
-
-        def before_assignment(ledger: style_ledger.Ledger, identity: str, branch: str) -> None:
-            if ledger.ticket_get(identity)["kind"] == "proposal":
-                assert ledger.ticket_get(identity)["finding_ids"], identity
-                raise DecisionBoundaryReached
-            assign(ledger, identity, branch)
-
-        match self.boundary:
-            case DecisionBoundary.COMPLETE:
-                pass
-            case DecisionBoundary.BUILDABLE:
-                _ = stack.enter_context(patch.object(style_plan, "fill_decision_batch", before_batch))
-            case DecisionBoundary.BUILD_TURN:
-                _ = stack.enter_context(patch.object(style_ledger.Ledger, "last_issued_ticket_kind", before_turn))
-            case DecisionBoundary.QUEUED_PROPOSAL:
-                _ = stack.enter_context(patch.object(style_ledger.Ledger, "ticket_assign", before_assignment))
 
 
 def run_projection(repo: Path, database: Path, decision: DecisionRun | None) -> dict[str, object]:
@@ -513,8 +502,9 @@ def outcome_value(result: style_plan.NextPhase, repo: Path, database: Path,
         case style_plan.PhaseWritten(ticket_id=identity):
             with style_ledger.Ledger(repo, database, access=style_ledger.LedgerAccess.READ_ONLY) as ledger:
                 saved = ledger.ticket_get(identity)
+                decisions = proposal_value(ledger, identity)
             row = ticket_value(saved)
-            selected = {key: row[key] for key in SELECTION_FIELDS}
+            selected = {**{key: row[key] for key in SELECTION_FIELDS}, **decisions}
             return {"status": "selected", "ticket": {**selected, "id": identity,
                     "origin": "retained" if identity in before["tickets"] else "new",
                     "base": saved["base"]}}
@@ -550,6 +540,7 @@ def state_value(case: Case) -> None:
     state["worktree"] = str(case.repo)
     state["proposals_folder"] = str(case.fixture.proposals)
     state["production_id"] = production_owner(case.unit).id
+    state["mechanical_rules"] = sorted({name for entry in mechanical_classes.classes() for name in entry.rules})
     if (text := pending_value(pending_path(case.repo))) is not None:
         state["pending_sync"] = text.strip()
     if case.second_board is not None:
@@ -611,8 +602,6 @@ def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun
         sys.setprofile(effects.trace)
         try:
             result = style_plan._next_phase(UNIT_NAME, plan, repo, style_plan.NoWorkerDispatch())
-        except DecisionBoundaryReached:
-            outcome = {"status": "decisions_not_ported"}
         except style_ledger.LedgerError as error:
             if expected != "refusal" or reason not in str(error):
                 raise
@@ -1124,6 +1113,15 @@ def decision_case(root: Path, unit: str, name: str, *, members: tuple[str, ...] 
     return case, case.fixture.read_rule()
 
 
+# A new proposal ticket ends with these effects; a retained one only assigns and starts.
+NEW_PROPOSAL = ("advance_ticket_counter", "ticket_add", "ticket_assign", "start", "clear_sync_wait")
+RETAINED_PROPOSAL = ("ticket_assign", "start", "clear_sync_wait")
+
+
+def effect_kinds(reply: dict[str, object]) -> list[str]:
+    return [effect["kind"] for effect in reply["effects"]]
+
+
 def assert_effects(reply: dict[str, object], *kinds: str) -> None:
     actual = [effect["kind"] for effect in reply["effects"]]
     assert actual[:len(kinds)] == list(kinds), (reply["name"], actual, kinds, reply["notes"])
@@ -1149,11 +1147,6 @@ def eligibility_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dic
                                            approved=name != "unapproved-decision", former=former)
         if former:
             _ = issue.write_text(issue.read_text().replace(f"production_id: {production_owner(unit).id}", f"proposed_by: {moved}"))
-        expected = "selected"
-        boundary = DecisionBoundary.COMPLETE
-        if name in ("owned-decision", "former-store", "stale-finding"):
-            expected = "decisions_not_ported"
-            boundary = DecisionBoundary.BUILDABLE
         if name == "stale-finding":
             rule_path = rule.removeprefix("local:")
             _ = advance_tip(case, {rule_path: (case.repo / rule_path).read_text() + "\nA new rule body.\n"})
@@ -1162,7 +1155,7 @@ def eligibility_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dic
             case.fixture.judgment(rule, KEEP, tip)
         # The Python caller owns reconciliation before native selection starts.
         reconciliation = Reconciliation.FINISHED if name == "stale-finding" else Reconciliation.RUN
-        reply = select(case, expected, decision=DecisionRun(boundary, former, reconciliation))
+        reply = select(case, "selected", decision=DecisionRun(former, reconciliation))
         assert str(issue) in reply["before"]["decision_files"], reply
         assert reply["after"]["findings"][finding.finding_id]["state"] == "filed"
         cases.append(reply)
@@ -1182,11 +1175,9 @@ def follow_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str
         issue, findings = write_decision(case, rule, tip, sites, anchored=True, body=name != "missing-generated-body")
         moved = name in ("moved-declaration", "missing-generated-body")
         after_tip = advance_tip(case, {DESTINATION: DECLARATION} if moved else {}, (KEEP,))
-        boundary = DecisionBoundary.BUILDABLE if name in ("moved-declaration", "withdrawal-refreshes") else DecisionBoundary.COMPLETE
-        expected = "decisions_not_ported" if boundary is DecisionBoundary.BUILDABLE else "selected"
-        if boundary is DecisionBoundary.BUILDABLE:
+        if name in ("moved-declaration", "withdrawal-refreshes"):
             case.set_rule_link_origin()
-        reply = select(case, expected, decision=DecisionRun(boundary))
+        reply = select(case, "selected", decision=DecisionRun())
         after = reply["after"]
         row = after["findings"][next(finding.finding_id for finding in findings if finding.path == KEEP)]
         if name == "moved-declaration":
@@ -1223,8 +1214,8 @@ def awaiting_rename_case(root: Path, unit: str) -> list[dict[str, object]]:
         _ = connection.execute("UPDATE held_findings SET build_ticket='' WHERE finding_id=?", (finding.finding_id,))
     case.selection = replace(case.selection, board=case.board(KEEP))
     case.set_rule_link_origin()
-    run = DecisionRun(DecisionBoundary.BUILDABLE)
-    reply = select(case, "decisions_not_ported", decision=run)
+    run = DecisionRun()
+    reply = select(case, "selected", decision=run)
     assert run.declarations[finding.finding_id] == {"status": "rename_awaiting_approval"}, run.declarations
     assert_effects(reply, "follow_declarations", "refresh", "ticket_drop")
     assert any(row["finding_id"] == finding.finding_id and row["declaration"] == {"status": "rename_awaiting_approval"}
@@ -1389,9 +1380,8 @@ def blocked_decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> lis
         if name == "unsynced-file":
             case.fixture.write(KEEP, "pub fn unmerged() {}\n")
             _ = case.fixture.commit("Change a decision member on the unit branch")
-        expected = {"rank-exempt-binding": "decisions_not_ported", "pending-structure": "structure_wait"}.get(name, "selected")
-        boundary = DecisionBoundary.BUILDABLE if name == "rank-exempt-binding" else DecisionBoundary.COMPLETE
-        reply = select(case, expected, decision=DecisionRun(boundary))
+        expected = "structure_wait" if name == "pending-structure" else "selected"
+        reply = select(case, expected, decision=DecisionRun())
         if name != "rank-exempt-binding":
             reason = {"outside-scope": "outside pilot scope", "pending-structure": "structure work",
                       "busy-file": f"{KEEP} busy", "unsynced-file": "not in the synced tip",
@@ -1642,16 +1632,17 @@ def site_after_queue_drop_case(root: Path, unit: str) -> list[dict[str, object]]
         (outcome,) = ledger.declaration_reading((identity,), lambda _: True).outcomes
         assert isinstance(outcome, style_ledger.KeptForOpenBuild), outcome
     case.set_rule_link_origin()
-    reply = select(case, "decisions_not_ported", decision=DecisionRun(DecisionBoundary.BUILDABLE))
+    reply = select(case, "selected", decision=DecisionRun())
     assert reply["board_reads"] == 1, reply
-    assert reply["effects"] == [{"kind": "ticket_drop", "ticket": "7",
-                                 "reason": f"{identity} {KEEP} changed since it was judged"}], reply
+    assert reply["effects"][0] == {"kind": "ticket_drop", "ticket": "7",
+                                   "reason": f"{identity} {KEEP} changed since it was judged"}, reply
+    assert effect_kinds(reply) == ["ticket_drop", *NEW_PROPOSAL], reply
     assert [(note["kind"], note["outcome"]["declaration"]["status"]) for note in reply["notes"]] == [
         ("follow", "kept_for_open_build"),
     ], reply
     before, after = (reply[state]["findings"][identity] for state in ("before", "after"))
     assert (before["path"], before["build_ticket"]) == (KEEP, "7"), before
-    assert (after["path"], after["state"], after["build_ticket"]) == (KEEP, "filed", ""), after
+    assert (after["path"], after["state"], after["build_ticket"]) == (KEEP, "filed", "8"), after
     return [reply]
 
 
@@ -1702,8 +1693,8 @@ def queued_rank_after_follow_cases(root: Path, unit: str) -> list[dict[str, obje
             assert style_proposals.ranked_below_unit("names", ALPHA, scopes)
             assert not style_proposals.ranked_work(ledger, ledger.cells(), scopes).waits("names")
         case.set_rule_link_origin()
-        run = DecisionRun() if sibling else DecisionRun(DecisionBoundary.QUEUED_PROPOSAL)
-        reply = select(case, "selected" if sibling else "decisions_not_ported", decision=run)
+        run = DecisionRun()
+        reply = select(case, "selected", decision=run)
         assert run.declarations[identity]["status"] == "finding_site", run.declarations
         before, after = (reply[state]["findings"][identity] for state in ("before", "after"))
         assert (before["path"], before["line"], before["followed_at"], before["build_ticket"]) == (KEEP, field.line, "", "7")
@@ -1722,8 +1713,8 @@ def queued_rank_after_follow_cases(root: Path, unit: str) -> list[dict[str, obje
         else:
             assert isinstance(proof, style_ledger.UnchangedSite), proof
             assert after["build_ticket"] == "7", after
-            assert reply["after"]["tickets"]["7"]["state"] == "queued", reply
-            assert [effect["kind"] for effect in reply["effects"]] == ["follow_declarations", "refresh"], reply
+            assert reply["after"]["tickets"]["7"]["state"] == "assigned", reply
+            assert effect_kinds(reply) == ["follow_declarations", "refresh", *RETAINED_PROPOSAL], reply
         replies.append(reply)
     return replies
 
@@ -1789,10 +1780,10 @@ def candidates_after_follow_case(root: Path, unit: str) -> list[dict[str, object
     _, (finding,) = write_decision(case, names, base, (FindingInput(KEEP, 2, "old: u32,"),), anchored=True)
     tip = advance_tip(case, {KEEP: SOURCE, OTHER: DECLARATION})
     case.set_rule_link_origin()
-    reply = select(case, "decisions_not_ported", decision=DecisionRun(DecisionBoundary.BUILDABLE))
+    reply = select(case, "selected", decision=DecisionRun())
     after = reply["after"]["findings"][finding.finding_id]
     assert (after["path"], after["line"], after["followed_at"]) == (OTHER, 2, tip), after
-    assert [effect["kind"] for effect in reply["effects"]] == ["follow_declarations", "refresh"], reply
+    assert effect_kinds(reply) == ["follow_declarations", "refresh", *NEW_PROPOSAL], reply
     assert [note["kind"] for note in reply["notes"]] == ["follow"], reply
     return [reply]
 
@@ -1833,13 +1824,13 @@ def stale_structure_after_follow_case(root: Path, unit: str) -> list[dict[str, o
         assert OTHER in style_plan.structure_blocked_files(ledger, eligible), eligible
 
     case.set_rule_link_origin()
-    reply = select(case, "decisions_not_ported", decision=DecisionRun(DecisionBoundary.BUILDABLE))
+    reply = select(case, "selected", decision=DecisionRun())
     before, after = (reply[state]["findings"][finding.finding_id] for state in ("before", "after"))
     assert (before["path"], after["path"], after["line"], after["followed_at"]) == (keep, OTHER, 2, tip), (before, after)
     assert reply["after"]["findings"][old.finding_id]["state"] == "waived", reply
     assert reply["after"]["judgments"] == reply["before"]["judgments"], reply
     assert reply["board_reads"] == 1, reply
-    assert [effect["kind"] for effect in reply["effects"]] == ["follow_declarations", "refresh"], reply
+    assert effect_kinds(reply) == ["follow_declarations", "refresh", *NEW_PROPOSAL], reply
     assert [note["kind"] for note in reply["notes"]] == ["follow"], reply
     reference = case.fixture.root / "reference"
     with style_ledger.Ledger(reference / "repo", reference / "state/repo/ledger.sqlite",
@@ -1888,8 +1879,7 @@ def followed_site_removal_cases(root: Path, unit: str) -> list[dict[str, object]
             (outcome,) = ledger.declaration_reading((finding.finding_id,), lambda _: True).outcomes
             assert isinstance(outcome, style_ledger.DeclarationMoved) and outcome.path == OTHER, outcome
         case.set_rule_link_origin()
-        expected = "selected" if name == "destination-removal-in-tip" else "decisions_not_ported"
-        reply = select(case, expected, decision=DecisionRun(DecisionBoundary.BUILDABLE))
+        reply = select(case, "selected", decision=DecisionRun())
         assert_effects(reply, "follow_declarations", "refresh")
         moved = reply["after"]["findings"][finding.finding_id]
         assert (moved["path"], moved["line"], moved["followed_at"]) == (OTHER, 2, tip), moved
@@ -1900,7 +1890,7 @@ def followed_site_removal_cases(root: Path, unit: str) -> list[dict[str, object]
         else:
             assert isinstance(proof, style_ledger.UnchangedSite) and proof.path == OTHER, proof
             assert [note["kind"] for note in reply["notes"]] == ["follow"], reply
-            assert [effect["kind"] for effect in reply["effects"]] == ["follow_declarations", "refresh"], reply
+            assert effect_kinds(reply) == ["follow_declarations", "refresh", *NEW_PROPOSAL], reply
         replies.append(reply)
     return replies
 
@@ -1921,8 +1911,7 @@ class StoredDecisionSite:
         for path in (KEEP, OTHER):
             self.case.fixture.judgment(self.values, path, tip)
         self.case.set_rule_link_origin()
-        expected = "selected" if refusal else "decisions_not_ported"
-        reply = select(self.case, expected, decision=DecisionRun(DecisionBoundary.BUILDABLE))
+        reply = select(self.case, "selected", decision=DecisionRun())
         proof = reference_site(self.case, self.finding.finding_id, tip)
         if refusal:
             assert proof == style_ledger.NeedsJudgment(refusal), proof
@@ -2120,7 +2109,7 @@ def spaced_test_attribute_case(root: Path, unit: str) -> list[dict[str, object]]
         waits = style_proposals.ranked_work(ledger, ledger.cells(), case.selection.family_scopes).waits("values")
         assert waits[KEEP].higher == "types", waits
         assert style_proposals.RankExemptions(ledger, tip).allows(finding, "values")
-    reply = select(case, "decisions_not_ported", decision=DecisionRun(DecisionBoundary.BUILDABLE))
+    reply = select(case, "selected", decision=DecisionRun())
     assert {"kind": "rank_wait", "path": KEEP, "higher_family": "types"} in reply["notes"], reply
     assert reply["after"]["findings"][finding.finding_id]["state"] == "filed", reply
     return [reply]
@@ -2178,13 +2167,10 @@ def decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[s
         case.fixture.write(OTHER, SOURCE)
         structure = case.fixture.regex_rule("structure", "D", "modules", "sample") if name == "build-turn" else ""
         tip = case.start()
-        boundary = DecisionBoundary.BUILDABLE
-        expected = "decisions_not_ported"
         if name == "legacy-proposal":
             case.queue("7", KEEP, rule)
             with closing(sqlite3.connect(case.fixture.database)) as connection, connection:
                 _ = connection.execute("UPDATE tickets SET kind='proposal' WHERE id='7'")
-            boundary, expected = DecisionBoundary.COMPLETE, "selected"
         else:
             moved_issue, _ = write_decision(case, rule, tip, (FindingInput(KEEP, 2, "old: u32,"),), anchored=True, name="moved")
             if name == "approved-decision":
@@ -2196,7 +2182,6 @@ def decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[s
                 with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
                     ledger.ticket_add("7", unit, "proposal", "names", ALPHA, [OTHER], [rule],
                                       proposal=str(issue), finding_ids=(finding.finding_id,))
-                boundary = DecisionBoundary.QUEUED_PROPOSAL
             elif name == "queued-read-waits":
                 case.queue("7", OTHER, rule)
             elif name == "build-turn":
@@ -2205,9 +2190,9 @@ def decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[s
                                       cells=((structure, OTHER),))
                     ledger.ticket_assign("7", BRANCH)
                     ledger.ticket_drop("7")
-                boundary = DecisionBoundary.BUILD_TURN
             case.set_rule_link_origin()
-        reply = select(case, expected, decision=DecisionRun(boundary))
+        # The build turn finds the moved declaration's file under open structure work, so the refill waits.
+        reply = select(case, "structure_wait" if name == "build-turn" else "selected", decision=DecisionRun())
         if name == "legacy-proposal":
             assert {"kind": "made_before_decisions", "ticket": "7"} in reply["notes"]
             assert reply["after"]["tickets"]["7"]["state"] == "queued"
@@ -2215,6 +2200,117 @@ def decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[s
             assert_effects(reply, "follow_declarations", "refresh")
             if name == "queued-read-waits":
                 assert reply["effects"][2] == {"kind": "ticket_drop", "ticket": "7", "reason": "approved findings await build"}
+        replies.append(reply)
+    return replies
+
+
+def padded(lines: int) -> str:
+    """Return SOURCE grown to the given line count, so batch line limits apply."""
+    return SOURCE + "// padding\n" * (lines - 1)
+
+
+def decision_batch_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, object]]:
+    replies = []
+    for name in names:
+        case, rule = decision_case(root, unit, name)
+        restructure = name == "structure-file-cap"
+        files = {
+            "structure-file-cap": {source_path(ALPHA, f"part{index}"): SOURCE for index in range(7)},
+            "read-line-cap": {source_path(ALPHA, f"part{index}"): padded(2000) for index in range(3)},
+            "oversized-first-file": {source_path(ALPHA, "big"): padded(6000), source_path(ALPHA, "small"): SOURCE},
+        }[name]
+        for path, source in files.items():
+            case.fixture.write(path, source)
+        tip = case.start()
+        kind: style_ledger.FindingKind = "restructure" if restructure else "type"
+        _, findings = write_decision(case, rule, tip, tuple(
+            FindingInput(path, 1, SOURCE.strip(), kind) for path in files))
+        reply = select(case, "selected", decision=DecisionRun())
+        ticket = reply["outcome"]["ticket"]
+        expected = {"structure-file-cap": sorted(files)[:6], "read-line-cap": sorted(files)[:2],
+                    "oversized-first-file": [source_path(ALPHA, "big")]}[name]
+        assert (ticket["kind"], ticket["files"]) == ("proposal", expected), ticket
+        assert len(ticket["finding_ids"]) == len(expected) < len(findings), ticket
+        assert effect_kinds(reply) == list(NEW_PROPOSAL), reply
+        replies.append(reply)
+    return replies
+
+
+def secondary_rule_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, primary = decision_case(root, unit, "secondary-rule-on-primary-file")
+    case.fixture.write(OTHER, SOURCE)
+    secondary = case.fixture.read_rule("names_two")
+    tip = case.start()
+    first, (kept,) = write_decision(case, primary, tip, (FindingInput(KEEP, 1, SOURCE.strip()),))
+    second, secondary_findings = write_decision(
+        case, secondary, tip, (FindingInput(KEEP, 1, SOURCE.strip()), FindingInput(OTHER, 1, SOURCE.strip())),
+        name="second")
+    (shared,) = (finding for finding in secondary_findings if finding.path == KEEP)
+    (outside,) = (finding for finding in secondary_findings if finding.path == OTHER)
+    reply = select(case, "selected", decision=DecisionRun())
+    ticket = reply["outcome"]["ticket"]
+    assert (ticket["files"], ticket["proposal"], ticket["proposals"]) == ([KEEP], str(first), [str(first), str(second)]), ticket
+    assert ticket["finding_ids"] == sorted((kept.finding_id, shared.finding_id)), ticket
+    assert reply["after"]["findings"][outside.finding_id]["build_ticket"] == "", reply
+    assert effect_kinds(reply) == [*NEW_PROPOSAL[:3], "start", "start", "clear_sync_wait"], reply
+    return [reply]
+
+
+def queued_proposal_extras_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-proposal-drops-extras")
+    case.fixture.write(OTHER, SOURCE)
+    tip = case.start()
+    issue, (finding,) = write_decision(case, rule, tip, (FindingInput(OTHER, 1, SOURCE.strip()),))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("7", unit, "proposal", "names", ALPHA, [OTHER], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+    case.queue("8", KEEP, rule)
+    reply = select(case, "selected", decision=DecisionRun())
+    selected = reply["outcome"]["ticket"]["id"]
+    dropped = "8" if selected == "7" else "7"
+    assert {"kind": "ticket_drop", "ticket": dropped, "reason": "files busy"} in reply["effects"], reply
+    assert reply["after"]["tickets"][dropped]["state"] == "dropped", reply
+    return [reply]
+
+
+def build_turn_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, object]]:
+    replies = []
+    third = source_path(ALPHA, "third")
+    for name in names:
+        case, rule = decision_case(root, unit, name)
+        queued_structure = name == "build-turn-queued-structure"
+        if queued_structure:
+            case.use("names", "modules")
+        case.fixture.write(OTHER, SOURCE)
+        case.fixture.write(third, SOURCE)
+        structure = case.fixture.regex_rule("structure", "D", "modules", "sample")
+        tip = case.start()
+        for path in (KEEP, third) if queued_structure else (KEEP, OTHER, third):
+            case.fixture.judgment(structure, path, tip)
+        _ = write_decision(case, rule, tip, (FindingInput(KEEP, 1, SOURCE.strip()),))
+        with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+            ledger.ticket_add("7", unit, "structure", "modules", ALPHA, [KEEP], [structure], cells=((structure, KEEP),))
+            ledger.ticket_assign("7", BRANCH)
+            ledger.ticket_drop("7")
+            assert ledger.last_issued_ticket_kind(unit) == "structure"
+            if queued_structure:
+                ledger.ticket_add("9", unit, "structure", "modules", ALPHA, [OTHER], [structure],
+                                  cells=((structure, OTHER),))
+        # The board holds the decision's file, so the decision waits and the turn reaches the other work.
+        case.selection = replace(case.selection, board=case.board(KEEP))
+        if queued_structure:
+            reply = select(case, "selected", decision=DecisionRun())
+            ticket = reply["outcome"]["ticket"]
+            assert (ticket["id"], ticket["kind"], ticket["origin"]) == ("9", "structure", "retained"), ticket
+        else:
+            case.fixture.judgment(rule, OTHER, tip)
+            case.queue("8", OTHER, rule)
+            _ = case.main_change(OTHER)
+            reply = select(case, "selected", decision=DecisionRun())
+            ticket = reply["outcome"]["ticket"]
+            # A coverage turn returns the queued read's sync wait; the build turn saves it and reads the free file.
+            assert (ticket["kind"], ticket["files"], ticket["origin"]) == ("read", [third], "new"), ticket
+            assert reply["after"]["tickets"]["8"]["state"] == "queued", reply
         replies.append(reply)
     return replies
 
@@ -2249,9 +2345,7 @@ def decision_store_cases(root: Path, unit: str) -> list[dict[str, object]]:
         if name == "decision-in-former-store":
             assert approved == [issue], approved
             file_store_finding(case, issue, rule, tip)
-            state_value(case)
-            cases.append({"name": name, "unit": unit, "expectation": "outcome_only",
-                          "outcome": {"status": "decisions_not_ported"}})
+            cases.append(store_decision(case, folder))
         else:
             assert approved == [], approved
             cases.append(select(case, "selected"))
@@ -2295,16 +2389,18 @@ def legacy_decision_store_cases(root: Path, unit: str) -> list[dict[str, object]
     doc = root / "production.md"
     case, issue = legacy_decision_fixture(root, unit, "legacy-decision-for-moved-unit", former, moved)
     assert approved_store_paths(case, doc) == [issue]
-    state_value(case)
     selected, _ = legacy_decision_fixture(
         root, unit, "legacy-decision-for-foreign-proposer", production_owner(unit).id, former)
     assert approved_store_paths(selected, doc) == []
-    return [decision_not_ported(case), select(selected, "selected")]
+    return [store_decision(case, issue.parent), select(selected, "selected")]
 
 
-def decision_not_ported(case: Case, staff_source: str | dict[str, str] = "local") -> dict[str, object]:
-    return {"name": case.fixture.root.name, "unit": case.unit, "expectation": "outcome_only",
-            "outcome": {"status": "decisions_not_ported"}, "staff_source": staff_source}
+def store_decision(case: Case, folder: Path, staff_source: str | dict[str, str] = "local") -> dict[str, object]:
+    """Build the store's approved decision; the staff source only changes where native next reads staff."""
+    reply = select(case, "selected", decision=DecisionRun((folder,)))
+    assert reply["outcome"]["ticket"]["kind"] == "proposal", reply
+    reply["staff_source"] = staff_source
+    return reply
 
 
 def visitor_staff_case(root: Path, unit: str) -> list[dict[str, object]]:
@@ -2318,12 +2414,13 @@ def visitor_staff_case(root: Path, unit: str) -> list[dict[str, object]]:
     with patch.dict(os.environ, {"STAFF_FILE": str(staff_file)}):
         assert staff.snapshot().by_id(staff.StaffId("visitor")) is None
         assert approved_store_paths(case, root / "production.md") == [issue]
-    return [decision_not_ported(case, "case_file")]
+        return [store_decision(case, issue.parent, "case_file")]
 
 
 def remote_staff_cases(root: Path, unit: str) -> list[dict[str, object]]:
     former, moved = moved_proposer(root, unit)
     cases = []
+    approved: list[tuple[Case, Path, str | dict[str, str]]] = []
     for name in ("legacy-decision-from-natedev", "staff-authority-unreachable",
                  "host-override-uses-natedev", "missing-remote-staff-config", "named-home-remote-staff-config",
                  "empty-home-remote-staff-config"):
@@ -2406,7 +2503,9 @@ def remote_staff_cases(root: Path, unit: str) -> list[dict[str, object]]:
                               "exit_code": 1, "diagnostic": ["natedev not reached"], "staff_source": "remote"})
             else:
                 assert approved_store_paths(case, root / "production.md") == [issue]
-                cases.append(decision_not_ported(case, staff_source))
+                approved.append((case, issue.parent, staff_source))
+    # The local staff file holds the rows the remote snapshot sends, so Python builds each decision locally.
+    cases.extend(store_decision(case, folder, staff_source) for case, folder, staff_source in approved)
     return cases
 
 
@@ -2459,9 +2558,15 @@ SPLIT_ORACLE_GROUPS = {
     "idle-structure": partial(idle_cases, names=("structure-wait",)),
     "idle-style-branch": partial(idle_cases, names=("merge-style", "unit-needs-tip")),
     "idle-family-and-board": partial(idle_cases, names=("board-unavailable", "family-idle")),
-    "approved-decision-boundary": partial(decision_cases, names=("approved-decision",)),
-    "queued-proposal-boundary": partial(decision_cases, names=("queued-proposal",)),
-    "build-turn-boundary": partial(decision_cases, names=("build-turn",)),
+    "approved-decision-build": partial(decision_cases, names=("approved-decision",)),
+    "queued-proposal-build": partial(decision_cases, names=("queued-proposal",)),
+    "build-turn-structure-wait": partial(decision_cases, names=("build-turn",)),
+    "decision-batch-files": partial(decision_batch_cases, names=("structure-file-cap",)),
+    "decision-batch-lines": partial(decision_batch_cases, names=("read-line-cap", "oversized-first-file")),
+    "decision-batch-secondary-rule": secondary_rule_case,
+    "queued-proposal-drops-extras": queued_proposal_extras_case,
+    "build-turn-saved-waits": partial(build_turn_cases, names=("build-turn-sync-wait",)),
+    "build-turn-queued-structure": partial(build_turn_cases, names=("build-turn-queued-structure",)),
     "queued-reads-with-decisions": partial(decision_cases, names=("queued-read-waits", "legacy-proposal")),
     "decision-owner-and-family": partial(eligibility_cases, names=("owned-decision", "other-family")),
     "decision-former-store": partial(eligibility_cases, names=("former-store",)),

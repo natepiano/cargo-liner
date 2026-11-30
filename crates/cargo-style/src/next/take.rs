@@ -8,6 +8,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use super::checkpoint::OpenTicketFootprints;
+use super::decision_work::DecisionBatch;
 use super::decision_work::DecisionLoop;
 use super::decision_work::DecisionProjection;
 use super::decision_work::DecisionSelection;
@@ -40,6 +41,7 @@ use crate::queue::ranking;
 use crate::queue::reply::Ticket;
 use crate::queue::reply::TicketKind;
 use crate::queue::reply::TicketWithSiteRules;
+use crate::queue::reply::TicketWork;
 use crate::queue::request::QueueError;
 use crate::queue::selection::Selection;
 use crate::queue::selection::SelectionInputs;
@@ -47,6 +49,35 @@ use crate::queue::selection::SelectionWork;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::sites::Catalog;
+
+/// The kind of refill this turn runs.
+pub(super) enum Turn {
+    /// The first wait a ticket meets ends the refill.
+    Coverage,
+    /// The last issued ticket was structure work: each wait is saved, and every candidate goes first.
+    Build { saved: Vec<NextOutcome> },
+}
+
+impl Turn {
+    /// Return the wait on a coverage turn. Save it on a build turn.
+    fn hold(&mut self, wait: NextOutcome) -> Option<NextOutcome> {
+        match self {
+            Self::Coverage => Some(wait),
+            Self::Build { saved } => {
+                saved.push(wait);
+                None
+            },
+        }
+    }
+
+    /// The first wait a build turn saved, in the order the refill met them.
+    fn first_saved(&mut self) -> Option<NextOutcome> {
+        match self {
+            Self::Coverage => None,
+            Self::Build { saved } => saved.drain(..).next(),
+        }
+    }
+}
 
 pub(super) struct TicketSelection<'a, 'repo> {
     pub(super) connection:   &'a Connection,
@@ -70,6 +101,7 @@ pub(super) struct TicketSelection<'a, 'repo> {
     pub(super) notes:        &'a mut Vec<Note>,
     pub(super) decisions:    &'a mut DecisionProjection,
     pub(super) unclassified: usize,
+    pub(super) turn:         Turn,
 }
 
 impl<'repo> TicketSelection<'_, 'repo> {
@@ -116,7 +148,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         if has_build_work
             && decisions::last_issued_structure(self.connection, &self.state.queue.unit.staff_id)?
         {
-            return Ok(NextOutcome::DecisionsNotPorted);
+            self.turn = Turn::Build { saved: Vec::new() };
         }
         let candidates = self.coverage_since(before_follow, candidates)?;
         if has_build_work {
@@ -132,7 +164,8 @@ impl<'repo> TicketSelection<'_, 'repo> {
         if !queued.is_empty() {
             self.decision_selection().reload_members(&mut work);
         }
-        if self.state.queue.families.contains(&Family::Modules)
+        if matches!(self.turn, Turn::Coverage)
+            && self.state.queue.families.contains(&Family::Modules)
             && let Some(outcome @ NextOutcome::Selected { .. }) = self.take_reads(
                 candidates
                     .iter()
@@ -161,6 +194,11 @@ impl<'repo> TicketSelection<'_, 'repo> {
         if matches!(decisions.renumber, RenumberAfterClose::Required) {
             self.effects.push(Effect::Renumber);
         }
+        if matches!(self.turn, Turn::Build { .. }) {
+            let candidates = self.coverage_since(before_loop, candidates)?;
+            let wait = decisions.wait.into_outcome();
+            return self.finish_build_turn(deferred, candidates, wait, &work, &mut sites);
+        }
         if let Some(outcome) = self.take_queued(&deferred, &work, &mut sites)? {
             return Ok(outcome);
         }
@@ -178,27 +216,94 @@ impl<'repo> TicketSelection<'_, 'repo> {
         self.idle()
     }
 
+    /// Take the rest of a build turn: queued structure, structure reads, deferred tickets, then reads.
+    fn finish_build_turn(
+        &mut self,
+        mut deferred: Vec<&StoredTicket>,
+        candidates: Vec<Ticket>,
+        decision_wait: Option<NextOutcome>,
+        work: &DecisionWork,
+        sites: &mut RuleFindingReader,
+    ) -> Result<NextOutcome, QueueError> {
+        if let Some(wait) = decision_wait {
+            let _ = self.turn.hold(wait);
+        }
+        let candidates = if self.state.queue.families.contains(&Family::Modules) {
+            let structure: Vec<_>;
+            (structure, deferred) = deferred
+                .into_iter()
+                .partition(|ticket| ticket.kind == TicketKind::Structure);
+            if let Some(outcome) = self.take_queued(&structure, work, sites)? {
+                return Ok(outcome);
+            }
+            let busy = self
+                .busy
+                .with_queued_structure(self.queued_structure_paths()?);
+            let candidates = self.ranked(&busy)?.queue.tickets;
+            if let Some(outcome) = self.take_reads(
+                candidates
+                    .iter()
+                    .filter(|ticket| ticket.work.kind() == TicketKind::Structure),
+            )? {
+                return Ok(outcome);
+            }
+            candidates
+        } else {
+            candidates
+        };
+        if let Some(outcome) = self.take_queued(&deferred, work, sites)? {
+            return Ok(outcome);
+        }
+        if let Some(outcome) = self.take_reads(candidates.iter())? {
+            return Ok(outcome);
+        }
+        match self.turn.first_saved() {
+            Some(wait) => Ok(wait),
+            None if candidates.is_empty() => self.idle(),
+            None => Ok(NextOutcome::NoWork {
+                families: Vec::new(),
+            }),
+        }
+    }
+
+    /// The unit's queued structure paths that no drop in this refill released.
+    fn queued_structure_paths(&self) -> Result<HashSet<String>, QueueError> {
+        let mut paths = HashSet::new();
+        for ticket in self.queued.iter().filter(|ticket| {
+            ticket.kind == TicketKind::Structure && !self.dropped.contains(&ticket.id)
+        }) {
+            paths.extend(ticket.assignment_paths(self.connection)?);
+        }
+        Ok(paths)
+    }
+
+    /// Rank the coverage candidates again with the projected findings.
+    fn ranked(&mut self, busy: &BusyFiles<'_>) -> Result<SelectionWork, QueueError> {
+        let findings = self.decisions.open_findings();
+        Selection {
+            state: &self.state.queue,
+            catalog: self.catalog,
+            synced: self.synced,
+            unit: self.unit,
+            busy,
+        }
+        .select(
+            self.connection,
+            self.source,
+            self.inputs,
+            &findings,
+            FilingSites::Projected(self.decisions.projected_sites()),
+        )
+    }
+
     fn coverage_since(
         &mut self,
         before: usize,
         candidates: Vec<Ticket>,
     ) -> Result<Vec<Ticket>, QueueError> {
         if self.effects[before..].iter().any(Effect::changes_findings) {
-            let findings = self.decisions.open_findings();
-            let work = Selection {
-                state:   &self.state.queue,
-                catalog: self.catalog,
-                synced:  self.synced,
-                unit:    self.unit,
-                busy:    self.busy,
-            }
-            .select(
-                self.connection,
-                self.source,
-                self.inputs,
-                &findings,
-                FilingSites::Projected(self.decisions.projected_sites()),
-            )?;
+            let busy = self.busy;
+            let work = self.ranked(busy)?;
             self.work.structure_files = work.structure_files;
             self.work.repeated = work.repeated;
             self.work.blocked_crates = work.blocked_crates;
@@ -214,6 +319,12 @@ impl<'repo> TicketSelection<'_, 'repo> {
         candidates: &[Ticket],
         work: &DecisionWork,
     ) -> Result<(Vec<&'a StoredTicket>, Vec<&'a StoredTicket>), QueueError> {
+        if matches!(self.turn, Turn::Build { .. }) {
+            return Ok(queued
+                .iter()
+                .copied()
+                .partition(|ticket| ticket.kind == TicketKind::Proposal));
+        }
         let Some(first) = queued.first() else {
             return Ok((Vec::new(), Vec::new()));
         };
@@ -254,23 +365,23 @@ impl<'repo> TicketSelection<'_, 'repo> {
         sites: &mut RuleFindingReader,
     ) -> Result<NextOutcome, QueueError> {
         let counts = &self.work.queue.blocked_counts;
-        let primary = decisions
-            .candidates
-            .iter()
-            .min_by_key(|candidate| {
-                counts.order(candidate.kind, candidate.family, &candidate.member)
-            })
-            .expect("a buildable decision");
+        let mut ordered: Vec<_> = decisions.candidates.iter().collect();
+        ordered.sort_by_key(|candidate| {
+            counts.order(candidate.kind, candidate.family, &candidate.member)
+        });
+        let primary = ordered[0];
         let priority = counts.order(primary.kind, primary.family, &primary.member);
+        let coverage = matches!(self.turn, Turn::Coverage);
         let earlier: Vec<_> = deferred
             .iter()
             .copied()
-            .filter(|ticket| self.ticket_order(ticket) < priority)
+            .filter(|ticket| coverage && self.ticket_order(ticket) < priority)
             .collect();
         if let Some(outcome) = self.take_queued(&earlier, work, sites)? {
             return Ok(outcome);
         }
-        if primary.kind != TicketKind::Structure
+        if coverage
+            && primary.kind != TicketKind::Structure
             && let Some(outcome @ NextOutcome::Selected { .. }) =
                 self.take_reads(candidates.iter().filter(|ticket| {
                     ticket.work.kind() != TicketKind::Structure
@@ -280,7 +391,63 @@ impl<'repo> TicketSelection<'_, 'repo> {
         {
             return Ok(outcome);
         }
-        Ok(NextOutcome::DecisionsNotPorted)
+        let family = primary.family;
+        ordered.retain(|candidate| candidate.family == family);
+        let batch = self.decision_selection().fill_batch(&ordered, family)?;
+        Ok(self.add_proposal(batch, family, &decisions.renumber)?)
+    }
+
+    /// Add and assign one proposal ticket for the batch, and start each of its decisions.
+    fn add_proposal(
+        &mut self,
+        batch: DecisionBatch,
+        family: Family,
+        renumber: &RenumberAfterClose,
+    ) -> Result<NextOutcome, QueueError> {
+        let value = tickets::next_id(self.connection)?;
+        let id = value.to_string();
+        let ticket = Ticket {
+            family,
+            member: batch.member.clone(),
+            files: batch.files.clone(),
+            work: TicketWork::Proposal {
+                rules:     batch.rules.clone(),
+                decisions: batch.proposal_decisions(),
+            },
+        };
+        self.add_ticket(value, &ticket)?;
+        self.effects.extend(
+            batch
+                .decisions
+                .into_iter()
+                .map(|issue| Effect::Start { issue }),
+        );
+        if matches!(renumber, RenumberAfterClose::Required) {
+            self.effects.push(Effect::Renumber);
+        }
+        Ok(self.selected(&id, ticket, TicketOrigin::New))
+    }
+
+    /// Record a new ticket and its assignment.
+    fn add_ticket(&mut self, value: i64, ticket: &Ticket) -> Result<(), QueueError> {
+        let id = value.to_string();
+        let mut rule_blobs = BTreeMap::new();
+        for rule in ticket.work.rules() {
+            let canonical = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
+            let pin = &self.catalog.rule(canonical)?.pin;
+            let _ = rule_blobs.insert(rule.clone(), pin.clone());
+        }
+        self.effects.push(Effect::AdvanceTicketCounter { value });
+        self.effects.push(Effect::TicketAdd {
+            row: NewTicket {
+                id: id.clone(),
+                unit: self.state.queue.unit.staff_id.clone(),
+                selection: TicketWithSiteRules(ticket.clone()),
+                rule_blobs,
+            },
+        });
+        self.assign(&id);
+        Ok(())
     }
 
     fn ticket_order(&self, ticket: &StoredTicket) -> (bool, std::cmp::Reverse<usize>, u8) {
@@ -322,8 +489,18 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 } else {
                     Ok(QueuedEditPaths::default())
                 };
+            if scoped
+                && matches!(self.turn, Turn::Build { .. })
+                && self.peers.first().is_some()
+                && !edits.uncertain.is_empty()
+            {
+                continue;
+            }
             if scoped && let Some(wait) = self.queued_checkpoint(&files, &edits, &main_edits)? {
-                return Ok(Some(wait));
+                if let Some(wait) = self.turn.hold(wait) {
+                    return Ok(Some(wait));
+                }
+                continue;
             }
             let ranked = if scoped && edits.uncertain.is_empty() {
                 self.decision_selection()
@@ -346,23 +523,27 @@ impl<'repo> TicketSelection<'_, 'repo> {
                     Ok(main_edits) => files.extend(main_edits.files),
                     Err(error) => {
                         let label = sync::ticket_label(ticket.kind, &ticket.member, &ticket.rule);
-                        return Ok(Some(NextOutcome::sync_wait(
+                        let wait = NextOutcome::sync_wait(
                             0,
                             format!(
                                 "{label}: touched set unknown: cannot read selected footprint at main: {}",
                                 crate::error_chain(&error)
                             ),
-                        )));
+                        );
+                        if let Some(wait) = self.turn.hold(wait) {
+                            return Ok(Some(wait));
+                        }
+                        continue;
                     },
                 }
                 if let Some(wait) =
                     self.changed
                         .ticket_wait(ticket.kind, &ticket.member, &ticket.rule, &files)
                 {
-                    return Ok(Some(wait.into()));
-                }
-                if ticket.kind == TicketKind::Proposal {
-                    return Ok(Some(NextOutcome::DecisionsNotPorted));
+                    if let Some(wait) = self.turn.hold(wait.into()) {
+                        return Ok(Some(wait));
+                    }
+                    continue;
                 }
                 return self.assign_queued(ticket).map(Some);
             }
@@ -429,13 +610,25 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 .iter()
                 .filter(|extra| extra.id != ticket.id && extra.family == ticket.family)
             {
-                if extra.kind == TicketKind::Proposal && ticket.kind == TicketKind::Structure {
+                if matches!(
+                    (ticket.kind, extra.kind),
+                    (TicketKind::Structure, TicketKind::Proposal)
+                        | (TicketKind::Proposal, TicketKind::Structure)
+                ) {
                     continue;
                 }
                 if !self.dropped.contains(&extra.id) && !self.wait_for_destination(extra)? {
                     self.drop_ticket(extra, "files busy".to_owned());
                 }
             }
+        }
+        if ticket.kind == TicketKind::Proposal {
+            self.effects.extend(
+                ticket
+                    .issues()
+                    .into_iter()
+                    .map(|issue| Effect::Start { issue }),
+            );
         }
         Ok(self.selected(&ticket.id, ticket.selection()?, TicketOrigin::Retained))
     }
@@ -447,7 +640,9 @@ impl<'repo> TicketSelection<'_, 'repo> {
         let mut overlap = None;
         for ticket in candidates {
             if let Some(wait) = self.peers.check(&ticket.files)? {
-                overlap = Some(wait.into());
+                if let Some(wait) = self.turn.hold(wait.into()) {
+                    overlap = Some(wait);
+                }
                 continue;
             }
             let kind = ticket.work.kind();
@@ -470,7 +665,10 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 .changed
                 .ticket_wait(kind, &ticket.member, rule, &ticket.files)
             {
-                return Ok(Some(wait.into()));
+                if let Some(wait) = self.turn.hold(wait.into()) {
+                    return Ok(Some(wait));
+                }
+                continue;
             }
             if let Some(retained) = self.queued.iter().find(|queued| {
                 !self.dropped.contains(&queued.id)
@@ -489,24 +687,12 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 )));
             }
             let value = tickets::next_id(self.connection)?;
-            let id = value.to_string();
-            let mut rule_blobs = BTreeMap::new();
-            for rule in ticket.work.rules() {
-                let canonical = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
-                let pin = &self.catalog.rule(canonical)?.pin;
-                let _ = rule_blobs.insert(rule.clone(), pin.clone());
-            }
-            self.effects.push(Effect::AdvanceTicketCounter { value });
-            self.effects.push(Effect::TicketAdd {
-                row: NewTicket {
-                    id: id.clone(),
-                    unit: self.state.queue.unit.staff_id.clone(),
-                    selection: TicketWithSiteRules(ticket.clone()),
-                    rule_blobs,
-                },
-            });
-            self.assign(&id);
-            return Ok(Some(self.selected(&id, ticket.clone(), TicketOrigin::New)));
+            self.add_ticket(value, ticket)?;
+            return Ok(Some(self.selected(
+                &value.to_string(),
+                ticket.clone(),
+                TicketOrigin::New,
+            )));
         }
         Ok(overlap)
     }

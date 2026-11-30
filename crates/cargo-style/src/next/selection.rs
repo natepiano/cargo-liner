@@ -20,6 +20,7 @@ use super::state::NextState;
 use super::sync;
 use super::sync::MainChanges;
 use super::take::TicketSelection;
+use super::take::Turn;
 use crate::finding::FilingSites;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -219,7 +220,7 @@ impl<'a> Refill<'a> {
             };
 
             match outcome {
-                NextOutcome::MergeWait { .. } | NextOutcome::DecisionsNotPorted => {
+                NextOutcome::MergeWait { .. } => {
                     return Ok(outcome);
                 },
                 NextOutcome::Selected { .. } => {
@@ -363,6 +364,7 @@ impl<'a> Refill<'a> {
             notes: &mut self.notes,
             decisions,
             unclassified,
+            turn: Turn::Coverage,
         };
         selection.take()
     }

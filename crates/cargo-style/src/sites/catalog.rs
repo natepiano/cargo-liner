@@ -47,8 +47,18 @@ pub(crate) struct Rule {
     pub(super) listing:   Listing,
     pub(crate) mechanism: String,
     pub(crate) identity:  String,
+    pub(crate) mode:      ProposalMode,
     path:                 PathBuf,
     origin:               Origin,
+}
+
+/// How a rule's findings are proposed, from its `mode` field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProposalMode {
+    /// `mode: propose`: every finding is a restructure proposal.
+    Restructure,
+    /// Each finding is proposed as its own kind.
+    FindingKind,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
@@ -317,6 +327,11 @@ impl Rule {
         let fields = frontmatter::parse(text).map_err(fail)?;
         let (policy, listing) = classify(&fields, origin, &path).map_err(fail)?;
         let mechanism = scalar(&fields, "mechanism", "").map_err(fail)?.to_owned();
+        let mode = if scalar(&fields, "mode", "").map_err(fail)? == "propose" {
+            ProposalMode::Restructure
+        } else {
+            ProposalMode::FindingKind
+        };
         let pin = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
             .map_err(|error| fail(error.to_string()))?
             .to_string();
@@ -331,6 +346,7 @@ impl Rule {
             policy,
             listing,
             mechanism,
+            mode,
             identity: rule_snapshot::judgment_identity(text)
                 .map_err(|error| fail(error.to_string()))?,
             path,

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::path::PathBuf;
 use std::io::Write as _;
 
 use serde::Serialize;
@@ -77,6 +78,19 @@ pub(crate) enum TicketWork {
         sites: Vec<RuleCoordinate>,
         cells: Vec<(String, String)>,
     },
+    Proposal {
+        rules:     Vec<String>,
+        decisions: ProposalDecisions,
+    },
+}
+
+/// The approved decisions a `TicketWork::Proposal` builds, as the `tickets.proposal`,
+/// `ticket_proposals` and `tickets.finding_ids` columns store them.
+#[derive(Clone, Serialize)]
+pub(crate) struct ProposalDecisions {
+    pub(crate) proposal:    PathBuf,
+    pub(crate) proposals:   Vec<PathBuf>,
+    pub(crate) finding_ids: Vec<String>,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -105,6 +119,8 @@ struct TicketReply<'a> {
     rule:   &'a str,
     sites:  Vec<SiteReply<'a>>,
     cells:  &'a [(String, String)],
+    #[serde(flatten)]
+    decisions: Option<&'a ProposalDecisions>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, serde::Deserialize, Serialize)]
@@ -133,14 +149,16 @@ impl TicketWork {
             Self::Read { .. } => TicketKind::Read,
             Self::Listed { .. } => TicketKind::Listed,
             Self::Structure { .. } => TicketKind::Structure,
+            Self::Proposal { .. } => TicketKind::Proposal,
         }
     }
 
     pub(crate) fn rules(&self) -> &[String] {
         match self {
-            Self::Read { rules } | Self::Listed { rules, .. } | Self::Structure { rules, .. } => {
-                rules
-            },
+            Self::Read { rules }
+            | Self::Listed { rules, .. }
+            | Self::Structure { rules, .. }
+            | Self::Proposal { rules, .. } => rules,
         }
     }
 
@@ -178,6 +196,7 @@ pub(crate) enum HolderKind {
     BoardReservation,
     Worktree,
     OpenTicket,
+    QueuedStructure,
 }
 
 impl<'a> From<&'a CommitResolution> for ObservedTip<'a> {
@@ -207,7 +226,7 @@ impl Ticket {
             coordinate,
         };
         let (sites, cells) = match &self.work {
-            TicketWork::Read { .. } => (Vec::new(), [].as_slice()),
+            TicketWork::Read { .. } | TicketWork::Proposal { .. } => (Vec::new(), [].as_slice()),
             TicketWork::Listed { rule, sites, .. } => (
                 sites
                     .iter()
@@ -232,6 +251,12 @@ impl Ticket {
             rule: self.work.listed_rule(),
             sites,
             cells,
+            decisions: match &self.work {
+                TicketWork::Proposal { decisions, .. } => Some(decisions),
+                TicketWork::Read { .. } | TicketWork::Listed { .. } | TicketWork::Structure { .. } => {
+                    None
+                },
+            },
         }
     }
 }

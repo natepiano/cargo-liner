@@ -8,7 +8,7 @@ pub(crate) mod ranking;
 pub(crate) mod reply;
 pub(crate) mod request;
 pub(crate) mod selection;
-mod slices;
+pub(crate) mod slices;
 pub(crate) mod state;
 pub(crate) mod tickets;
 

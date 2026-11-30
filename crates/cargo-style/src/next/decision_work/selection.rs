@@ -147,10 +147,22 @@ enum DecisionReading {
     ApprovalLost,
 }
 
-pub(in crate::next) struct DecisionCandidate {
+/// The work order of one approved decision, for the queued tickets it can come before.
+pub(in crate::next) struct DecisionPriority {
     pub(in crate::next) kind:   TicketKind,
     pub(in crate::next) family: Family,
     pub(in crate::next) member: String,
+}
+
+pub(in crate::next) struct DecisionCandidate {
+    pub(in crate::next) kind:     TicketKind,
+    pub(in crate::next) family:   Family,
+    pub(in crate::next) member:   String,
+    /// The decision and its catalog rule, as Python `BuildableDecision.issue` and `definition`.
+    pub(in crate::next) issue:    PathBuf,
+    pub(in crate::next) rule:     String,
+    /// The buildable finding ids of `member`, in path order.
+    pub(in crate::next) findings: Vec<String>,
 }
 
 impl DecisionProjection {
@@ -240,7 +252,7 @@ impl DecisionProjection {
             .collect()
     }
 
-    fn finding(&self, id: &str) -> &DecisionFinding {
+    pub(super) fn finding(&self, id: &str) -> &DecisionFinding {
         self.rows
             .findings
             .iter()
@@ -592,7 +604,7 @@ impl DecisionSelection<'_, '_> {
     pub(in crate::next) fn approved_priorities(
         &mut self,
         work: &DecisionWork,
-    ) -> Result<Vec<DecisionCandidate>, QueueError> {
+    ) -> Result<Vec<DecisionPriority>, QueueError> {
         if work.members.is_empty() {
             return Ok(Vec::new());
         }
@@ -603,7 +615,7 @@ impl DecisionSelection<'_, '_> {
                 let first = self.decisions.finding(members.ids.first()?);
                 let rule = self.catalog.rule(base_rule(&members.decision.rule));
                 Some(
-                    rule.map(|rule| DecisionCandidate {
+                    rule.map(|rule| DecisionPriority {
                         kind:   if rule.policy.tier == Tier::D {
                             TicketKind::Structure
                         } else {
@@ -839,7 +851,7 @@ impl DecisionSelection<'_, '_> {
             TicketKind::Proposal
         };
         let mut waits = BTreeMap::new();
-        let mut available = BTreeMap::new();
+        let mut available: Vec<DecisionCandidate> = Vec::new();
         let mut footprints = Vec::new();
         for (path, ids) in free {
             let footprint = self.decision_footprint(work, &path, &ids, edits, &mut waits)?;
@@ -850,21 +862,30 @@ impl DecisionSelection<'_, '_> {
         finding_waits(self.notes, &decision.path, waits);
         for (path, footprint) in footprints {
             let member = tip.crate_of(&path);
+            let ids = footprint.ids.clone();
             let wait =
                 self.decision_ticket_wait(decision, member, footprint, main_edits.as_deref_mut())?;
             if matches!(wait, DecisionWait::None) {
-                let _ = available
-                    .entry(member.to_owned())
-                    .or_insert(DecisionCandidate {
+                if let Some(candidate) = available
+                    .iter_mut()
+                    .find(|candidate| candidate.member == member)
+                {
+                    candidate.findings.extend(ids);
+                } else {
+                    available.push(DecisionCandidate {
                         kind,
                         family: decision.family,
                         member: member.to_owned(),
+                        issue: decision.path.clone(),
+                        rule: base_rule(&decision.rule).to_owned(),
+                        findings: ids,
                     });
+                }
             } else if matches!(result.wait, DecisionWait::None) {
                 result.wait = wait;
             }
         }
-        result.candidates.extend(available.into_values());
+        result.candidates.extend(available);
         Ok(())
     }
 

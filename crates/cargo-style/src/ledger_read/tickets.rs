@@ -1,6 +1,7 @@
 //! Read refill tickets and their saved inputs.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use rusqlite::Connection;
 use rusqlite::Row;
@@ -9,6 +10,7 @@ use serde::Deserialize;
 use super::LedgerReadFailure;
 use super::constants::TICKET_COLUMNS;
 use super::invalid_row;
+use crate::queue::reply::ProposalDecisions;
 use crate::queue::reply::RuleCoordinate;
 use crate::queue::reply::Ticket;
 use crate::queue::reply::TicketKind;
@@ -35,6 +37,8 @@ pub(crate) struct StoredTicket {
     pub(crate) finding_ids: Vec<String>,
     sites:                  Vec<RuleCoordinate>,
     cells:                  Vec<(String, String)>,
+    proposal:               String,
+    proposals:              Vec<PathBuf>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize)]
@@ -58,7 +62,7 @@ impl UnitTickets {
             queued: Vec::new(),
         };
         while let Some(row) = rows.next()? {
-            let ticket = StoredTicket::read(row)?;
+            let ticket = StoredTicket::read(connection, row)?;
             if ticket.state == TicketState::Queued {
                 tickets.queued.push(ticket);
             } else {
@@ -77,7 +81,7 @@ impl StoredTicket {
         let Some(row) = rows.next()? else {
             return Err(invalid_row("tickets", id, "id", &"unknown ticket"));
         };
-        Self::read(row)
+        Self::read(connection, row)
     }
 
     pub(crate) fn predecessor_commits(
@@ -95,8 +99,17 @@ impl StoredTicket {
         Ok(commits)
     }
 
-    fn read(row: &Row<'_>) -> Result<Self, LedgerReadFailure> {
+    fn read(connection: &Connection, row: &Row<'_>) -> Result<Self, LedgerReadFailure> {
         let id: String = row.get("id")?;
+        let proposal: String = row.get("proposal")?;
+        let mut statement = connection
+            .prepare_cached("SELECT proposal FROM ticket_proposals WHERE ticket=?1 ORDER BY proposal")?;
+        let mut proposals = statement
+            .query_map([&id], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if proposals.is_empty() && !proposal.is_empty() {
+            proposals.push(PathBuf::from(&proposal));
+        }
         Ok(Self {
             kind: text_field(row, "kind", &id)?,
             family: text_field(row, "family", &id)?,
@@ -111,6 +124,8 @@ impl StoredTicket {
             finding_ids: json_field(row, "finding_ids", &id)?,
             sites: json_field(row, "sites", &id)?,
             cells: json_field(row, "cells", &id)?,
+            proposal,
+            proposals,
             id,
         })
     }
@@ -134,8 +149,13 @@ impl StoredTicket {
                 sites: self.sites.clone(),
                 cells: self.cells.clone(),
             },
-            TicketKind::Proposal => {
-                return Err(invalid_row("tickets", &self.id, "kind", &"proposal ticket"));
+            TicketKind::Proposal => TicketWork::Proposal {
+                rules:     self.rules.clone(),
+                decisions: ProposalDecisions {
+                    proposal:    PathBuf::from(&self.proposal),
+                    proposals:   self.proposals.clone(),
+                    finding_ids: self.finding_ids.clone(),
+                },
             },
         };
         Ok(Ticket {
@@ -144,6 +164,18 @@ impl StoredTicket {
             files: self.files.clone(),
             work,
         })
+    }
+
+    /// Every decision the ticket builds, the primary decision first, as `ticket_origin` issues.
+    pub(crate) fn issues(&self) -> Vec<PathBuf> {
+        std::iter::once(PathBuf::from(&self.proposal))
+            .chain(
+                self.proposals
+                    .iter()
+                    .filter(|issue| issue.as_os_str() != self.proposal.as_str())
+                    .cloned(),
+            )
+            .collect()
     }
 
     pub(crate) fn assignment_paths(

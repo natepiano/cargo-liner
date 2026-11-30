@@ -277,7 +277,7 @@ fn located_line(row: &DecisionFinding, lines: &[&str]) -> usize {
     line
 }
 
-fn rule_stem(rule: &str) -> &str {
+pub(super) fn rule_stem(rule: &str) -> &str {
     let path = rule.split_once(':').map_or("", |(_, path)| path);
     std::path::Path::new(path)
         .file_stem()

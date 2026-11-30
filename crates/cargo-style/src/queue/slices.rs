@@ -14,15 +14,16 @@ use crate::tip_view;
 use crate::tip_view::RepositoryTip;
 
 #[derive(Clone, Copy)]
-pub(super) enum SliceKind {
+pub(crate) enum SliceKind {
     Read,
     Structure,
 }
 
-struct Limits {
-    files: usize,
-    lines: usize,
-    floor: usize,
+/// The file and line caps of one ticket, as Python `BatchLimits`.
+pub(crate) struct Limits {
+    pub(crate) files: usize,
+    pub(crate) lines: usize,
+    floor:            usize,
 }
 
 impl From<SliceKind> for Limits {

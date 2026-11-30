@@ -1,5 +1,6 @@
 //! Read the production inputs for one refill.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -22,6 +23,8 @@ pub(super) struct NextState {
     pub(super) proposals_folder: ProposalsFolder,
     #[serde(default)]
     pub(super) production_id:    String,
+    /// The catalog rule names of `mechanical_classes.toml`.
+    pub(super) mechanical_rules: BTreeSet<String>,
     #[serde(default)]
     second_board:                SecondBoard,
 }
