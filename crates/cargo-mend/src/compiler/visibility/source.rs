@@ -177,7 +177,8 @@ pub(super) const fn item_kind_label(item_kind: ItemKind<'_>) -> Option<&'static 
         | ItemKind::ForeignMod { .. }
         | ItemKind::GlobalAsm { .. }
         | ItemKind::Impl(..)
-        | ItemKind::Macro(..) => None,
+        | ItemKind::Macro(..)
+        | ItemKind::TestBinderConstraints { .. } => None,
     }
 }
 
@@ -203,14 +204,6 @@ pub(super) fn real_file_path(tcx: TyCtxt<'_>, span: Span) -> Option<PathBuf> {
     let source_map = tcx.sess.source_map();
     let source_file = source_map.lookup_char_pos(span.lo()).file;
     real_file_path_from_name(source_file.name.clone())
-}
-
-pub(super) fn use_item_contains_glob(tcx: TyCtxt<'_>, span: Span) -> Result<bool> {
-    let snippet =
-        tcx.sess.source_map().span_to_snippet(span).map_err(|err| {
-            anyhow!("failed to extract use item snippet for span {span:?}: {err:?}")
-        })?;
-    Ok(snippet.contains('*'))
 }
 
 pub(super) fn visibility_text(tcx: TyCtxt<'_>, visibility_span: Span) -> Result<Option<String>> {

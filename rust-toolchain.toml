@@ -1,6 +1,6 @@
 # CI and the dev machines use one toolchain. Move this pin in its own change.
 [toolchain]
-channel = "1.99.1"
+channel = "1.100.1"
 components = [
   "clippy",
   "llvm-tools-preview",

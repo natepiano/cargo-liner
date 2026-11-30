@@ -349,17 +349,16 @@ impl Ticker {
     fn ages_moved(&mut self, app: &App, unix_now: u64) -> bool {
         let was_observed = !matches!(self.display_time.body, BodyDisplayTime::Unobserved);
         let changed = match self.display_time.body {
-            BodyDisplayTime::Unobserved => true,
             BodyDisplayTime::Observed { at, .. } if at == unix_now => return false,
             BodyDisplayTime::Observed {
                 at,
                 next: TextChange::At(next),
-            } => {
-                if unix_now >= at && unix_now < next {
-                    return false;
-                }
-                true
-            },
+            } if (at..next).contains(&unix_now) => return false,
+            BodyDisplayTime::Unobserved
+            | BodyDisplayTime::Observed {
+                next: TextChange::At(_),
+                ..
+            } => true,
             BodyDisplayTime::Observed {
                 next: TextChange::Static,
                 ..

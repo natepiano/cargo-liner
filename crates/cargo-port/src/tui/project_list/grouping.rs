@@ -295,8 +295,7 @@ pub(super) fn replace_workspace_members(
             .path()
             .strip_prefix(ws.path())
             .ok()
-            .map(scan::normalize_workspace_path)
-            .unwrap_or_default();
+            .map_or_default(scan::normalize_workspace_path);
         let subdir = relative.split('/').next().unwrap_or("").to_string();
         let group_name = if inline_dirs.contains(&subdir) || !relative.contains('/') {
             String::new()

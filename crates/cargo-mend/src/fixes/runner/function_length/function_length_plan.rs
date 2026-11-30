@@ -239,7 +239,7 @@ impl FunctionLengthPlan {
                             path:  path.clone(),
                             range: function.range.clone(),
                         },
-                        name: function.name.clone(),
+                        name: function.name,
                         lines: formatted.lines,
                         limit,
                     });

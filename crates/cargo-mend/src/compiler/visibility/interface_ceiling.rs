@@ -157,7 +157,7 @@ fn interface_components<'tcx>(
         .collect();
     for assoc_def_id in tcx.associated_item_def_ids(impl_def) {
         match tcx.def_kind(*assoc_def_id) {
-            DefKind::AssocTy | DefKind::AssocConst { .. } => components.push(
+            DefKind::AssocTy | DefKind::AssocConst => components.push(
                 tcx.type_of(*assoc_def_id)
                     .instantiate_identity()
                     .skip_normalization(),

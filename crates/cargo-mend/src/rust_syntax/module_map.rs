@@ -628,7 +628,7 @@ impl ModuleWalk<'_> {
             };
             let module_name = declaration.ident.unraw().to_string();
             let mut module_path = module.module_path.clone();
-            module_path.push(module_name.clone());
+            module_path.push(module_name);
             let child = Declared {
                 module_path,
                 builds: match module.builds {
