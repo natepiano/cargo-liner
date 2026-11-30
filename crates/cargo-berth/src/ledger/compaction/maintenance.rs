@@ -474,6 +474,7 @@ mod tests {
     use std::time::Instant;
     use std::time::SystemTime;
 
+    use serde_json::Value;
     use uuid::Uuid;
 
     use super::CompactionRefusalMarker;
@@ -494,6 +495,7 @@ mod tests {
     use crate::ledger::handle::Ledger;
     use crate::ledger::history::FinishedHistory;
     use crate::ledger::journal::Journal;
+    use crate::ledger::journal::JournalOperation;
     use crate::ledger::journal::JournalReplay;
     use crate::ledger::lock::MutationLock;
 
@@ -623,12 +625,12 @@ mod tests {
             .paths
             .directory
             .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
-        let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        let mut saved: Value = serde_json::from_slice(&fs::read(&marker)?)?;
         assert!(saved.is_object());
         if let Some(planned_at) = saved.get_mut("planned_at") {
             *planned_at = serde_json::to_value(SystemTime::UNIX_EPOCH)?;
         }
-        saved["test_sentinel"] = serde_json::Value::Bool(true);
+        saved["test_sentinel"] = Value::Bool(true);
         let saved = serde_json::to_vec(&saved)?;
         fs::write(&marker, &saved)?;
         age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
@@ -652,14 +654,14 @@ mod tests {
             .paths
             .directory
             .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
-        let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&marker)?)?;
+        let mut saved: Value = serde_json::from_slice(&fs::read(&marker)?)?;
         assert!(saved.is_object());
-        saved["test_sentinel"] = serde_json::Value::Bool(true);
+        saved["test_sentinel"] = Value::Bool(true);
         let saved = serde_json::to_vec(&saved)?;
         fs::write(&marker, &saved)?;
         age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
 
-        let operation = crate::ledger::journal::JournalOperation::Renew {
+        let operation = JournalOperation::Renew {
             reservation_id: expired,
         };
         fixtures::append(ledger, &operation)?;
