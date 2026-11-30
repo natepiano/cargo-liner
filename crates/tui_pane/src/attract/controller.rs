@@ -383,8 +383,8 @@ impl AnimationSizing {
 
 /// The attract screen's state between frames.
 ///
-/// `P` is where its frame-log lines and timings go: the app's own
-/// [`FrameProbe`], or [`NoProbe`](crate::NoProbe) for none.
+/// `P` selects the [`FrameProbe`] for log lines and frame timings.
+/// Use [`NoProbe`](crate::NoProbe) to skip logging and timing.
 pub struct Attract<P: FrameProbe> {
     /// Keeps the captured desktop up to date on a worker thread.
     monitor:                   BackdropMonitor,

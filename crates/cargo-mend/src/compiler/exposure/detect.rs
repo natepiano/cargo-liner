@@ -770,7 +770,7 @@ pub(in crate::compiler) fn impl_item_is_exposed_by_exported_self_type(
 ) -> Result<Option<VisibilityReach>> {
     if !matches!(
         ctx.tcx.def_kind(item_def_id),
-        DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy
+        DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy
     ) {
         return Ok(None);
     }
@@ -1310,7 +1310,7 @@ fn resolve_active_declaration(
     };
     let source_byte_position = source_byte_position(source, outward_declaration.identifier_span)?;
     let canonical_source_file = ctx.module_sources.canonical_source_file(source_file);
-    let (active_module, _, _) = ctx.tcx.hir_get_module(LocalModId::new_unchecked(module));
+    let (active_module, _) = ctx.tcx.hir_get_module(LocalModId::new_unchecked(module));
     for item_id in active_module.item_ids {
         let declaration_item = ctx.tcx.hir_item(*item_id);
         let local_def_id = declaration_item.owner_id.def_id;
@@ -1350,10 +1350,8 @@ const fn declaration_kind_compatibility(
 ) -> DeclarationKindCompatibility {
     if matches!(
         (outward_declaration_kind, def_kind),
-        (
-            visitor::OutwardDeclarationKind::Const,
-            DefKind::Const { .. }
-        ) | (visitor::OutwardDeclarationKind::Enum, DefKind::Enum)
+        (visitor::OutwardDeclarationKind::Const, DefKind::Const)
+            | (visitor::OutwardDeclarationKind::Enum, DefKind::Enum)
             | (visitor::OutwardDeclarationKind::Function, DefKind::Fn)
             | (
                 visitor::OutwardDeclarationKind::Static,

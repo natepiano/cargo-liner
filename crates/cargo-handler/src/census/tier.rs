@@ -488,7 +488,7 @@ impl PacerHistory {
         let mut changes: Vec<(u64, ServiceTier)> = fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str::<PacerState>(&text).ok())
-            .map(|state| {
+            .map_or_default(|state| {
                 state
                     .history
                     .iter()
@@ -496,8 +496,7 @@ impl PacerHistory {
                         Some((unix_seconds(at)?, ServiceTier::from(tier.as_str())))
                     })
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         changes.sort_by_key(|(at, _)| *at);
         Self { changes }
     }

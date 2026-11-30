@@ -2,6 +2,8 @@
 
 #![expect(clippy::expect_used, reason = "tests panic on unexpected values")]
 
+use std::convert::Infallible;
+
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -101,7 +103,7 @@ struct UndrawnSettingsHost {
 
 impl crate::AppContext for UndrawnSettingsHost {
     type AppPaneId = ();
-    type ToastAction = crate::NoToastAction;
+    type ToastAction = Infallible;
 
     fn framework(&self) -> &crate::Framework<Self> { &self.framework }
     fn framework_mut(&mut self) -> &mut crate::Framework<Self> { &mut self.framework }

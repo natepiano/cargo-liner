@@ -137,8 +137,7 @@ fn build_lint_rows(
         .start
         .checked_sub(1)
         .and_then(|above| runs.get(above))
-        .map(|run| super::super::format_date(&run.started_at))
-        .unwrap_or_default();
+        .map_or_default(|run| super::super::format_date(&run.started_at));
 
     for (row_index, lint_run) in window.clone().zip(&runs[window.clone()]) {
         #[cfg(test)]
