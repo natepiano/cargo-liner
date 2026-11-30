@@ -2,7 +2,7 @@
 //!
 //! Stamps the binary with the git commit and a per-build id that mend's
 //! findings cache is keyed on, records the sysroot the driver was built
-//! against, and on Unix points the linker and runtime loader at the
+//! against, records the rustc release, and on Unix points the linker and runtime loader at the
 //! `librustc_driver` and LLVM shared libraries that `rustc_private` needs.
 
 use std::env;
@@ -15,7 +15,13 @@ use std::process::Command;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
-const TOOLCHAIN_ENVIRONMENT: [&str; 3] = ["RUSTC", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
+#[path = "src/rustc_release.rs"]
+mod rustc_release;
+
+use rustc_release::RUSTC_BIN;
+use rustc_release::RUSTC_ENV;
+
+const TOOLCHAIN_ENVIRONMENT: [&str; 3] = [RUSTC_ENV, "RUSTUP_HOME", "RUSTUP_TOOLCHAIN"];
 
 pub(crate) fn main() {
     // Cargo reruns this script when a watched path changes.
@@ -45,12 +51,14 @@ pub(crate) fn main() {
 }
 
 fn configure_compiler() -> Result<(), String> {
-    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let rustc = env::var_os(RUSTC_ENV).unwrap_or_else(|| RUSTC_BIN.into());
     let sysroot = build_sysroot(&rustc)?;
+    let release = rustc_release::read(&rustc)?;
     // Cargo reruns this script if a move removes the recorded compiler path.
-    let recorded_rustc = sysroot.join("bin").join(format!("rustc{EXE_SUFFIX}"));
+    let recorded_rustc = sysroot.join("bin").join(format!("{RUSTC_BIN}{EXE_SUFFIX}"));
     println!("cargo:rerun-if-changed={}", recorded_rustc.display());
     println!("cargo:rustc-env=MEND_BUILD_SYSROOT={}", sysroot.display());
+    println!("cargo:rustc-env=MEND_BUILD_RUSTC_RELEASE={release}");
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     configure_unix_rpath(&sysroot)?;
