@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::convert::Infallible;
 
 use super::*;
 use crate::ColorMode;
@@ -78,7 +79,7 @@ fn a_shifted_summary_returns_only_the_frame_its_buffer_paints()
     }
     impl crate::AppContext for ToastFrameApp {
         type AppPaneId = ();
-        type ToastAction = crate::NoToastAction;
+        type ToastAction = Infallible;
         fn framework(&self) -> &crate::Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut crate::Framework<Self> { &mut self.framework }
     }

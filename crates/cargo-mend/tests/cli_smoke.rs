@@ -415,8 +415,8 @@ fn build_info_flag_prints_build_metadata_and_exits_successfully() {
 
 #[test]
 fn build_script_watches_source_and_manifest_for_build_id_updates() {
-    // Cargo saves the build script's stdout beside OUT_DIR.
-    let output = include_str!(concat!(env!("OUT_DIR"), "/../output"));
+    // Cargo saves the build script's stdout in the sibling run directory.
+    let output = include_str!(concat!(env!("OUT_DIR"), "/../run/stdout"));
     for path in ["src", "Cargo.toml"] {
         let directive = format!("cargo:rerun-if-changed={path}");
         assert!(

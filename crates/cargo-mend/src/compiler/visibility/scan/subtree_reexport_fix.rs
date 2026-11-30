@@ -10,12 +10,10 @@ use rustc_hir::Attribute;
 use rustc_hir::HirId;
 use rustc_hir::Item;
 use rustc_hir::ItemKind;
-use rustc_hir::UseKind;
-use rustc_hir::UsePath;
 use rustc_hir::attrs::AttributeKind;
 use rustc_hir::def::DefKind;
-use rustc_middle::metadata::ModChild;
-use rustc_middle::metadata::Reexport;
+use rustc_middle::middle::resolve::ModChild;
+use rustc_middle::middle::resolve::Reexport;
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::Visibility;
 use rustc_span::BytePos;
@@ -25,7 +23,6 @@ use rustc_span::Span;
 use rustc_span::Symbol;
 use rustc_span::def_id::CRATE_DEF_ID;
 use rustc_span::def_id::CRATE_MOD_ID;
-use rustc_span::def_id::DefId;
 use rustc_span::def_id::LocalDefId;
 use rustc_span::def_id::LocalModId;
 use rustc_span::def_id::ModId;
@@ -36,6 +33,8 @@ use crate::compiler::persistence::StoredAncestorReexport;
 use crate::compiler::persistence::StoredAncestorReexportInsertion;
 use crate::compiler::persistence::StoredFinding;
 use crate::compiler::persistence::StoredSubtreeReexportFixFact;
+use crate::compiler::visibility::import::Import;
+use crate::compiler::visibility::import::ImportKind;
 use crate::compiler::visibility::source;
 use crate::reporting::ModuleForm;
 use crate::reporting::ReexportVisibility;
@@ -52,8 +51,7 @@ pub(super) enum PathWalk {
 /// A `pub_use_outside_subtree` re-export, as the check resolved it.
 pub(super) struct SubtreeReexport<'a, 'hir> {
     pub item:          &'a Item<'hir>,
-    pub path:          &'a UsePath<'hir>,
-    pub use_kind:      UseKind,
+    pub import:        &'a Import<'hir>,
     pub owner_module:  LocalDefId,
     pub source_module: LocalDefId,
     pub path_walk:     PathWalk,
@@ -209,16 +207,12 @@ pub(super) fn classify(
     reexport: &SubtreeReexport<'_, '_>,
     crate_root_file: &Path,
 ) -> Result<SubtreeReexportFix, NoFixReason> {
-    let exported_name = match reexport.use_kind {
-        UseKind::Glob => return Err(NoFixReason::Glob),
-        UseKind::ListStem => return Err(NoFixReason::Unresolved),
-        UseKind::Single(ident) => ident,
+    let exported_name = match reexport.import.kind {
+        ImportKind::Glob => return Err(NoFixReason::Glob),
+        ImportKind::Named(ident) => ident,
     };
-    let last_path_segment = reexport
-        .path
-        .segments
-        .last()
-        .ok_or(NoFixReason::Unresolved)?;
+    let path = reexport.import.path();
+    let last_path_segment = path.segments.last().ok_or(NoFixReason::Unresolved)?;
     if last_path_segment.ident.name != exported_name.name {
         return Err(NoFixReason::Rename);
     }
@@ -255,8 +249,7 @@ pub(super) fn classify(
     )?;
     Ok(SubtreeReexportFix {
         exported_name: exported_name.to_string(),
-        written_path: reexport
-            .path
+        written_path: path
             .segments
             .iter()
             .map(|segment| segment.ident.to_string())
@@ -324,7 +317,8 @@ fn source_bindings<'tcx>(
 ) -> Result<NonEmptySourceBindings<'tcx>, NoFixReason> {
     let children = tcx.module_children_local(reexport.source_module);
     let bindings = reexport
-        .path
+        .import
+        .path()
         .res
         .present_items()
         .map(|res| {
@@ -400,7 +394,7 @@ fn ancestor_reexport(
     target_scope: LocalDefId,
     crate_root_file: &Path,
 ) -> Result<StoredAncestorReexport, NoFixReason> {
-    let use_visibility = tcx.local_visibility(reexport.item.owner_id.def_id);
+    let use_visibility = tcx.local_visibility(reexport.import.def_id);
     // `ancestor_reexport` receives an unexported `reexport.owner_module`, so a
     // crate-wide `target_scope` already holds every caller.
     let callers_inside_target_scope = target_scope == CRATE_DEF_ID
@@ -478,14 +472,12 @@ fn visibility_at(
     tcx: TyCtxt<'_>,
     reexport_visibility: ReexportVisibility,
     module: LocalDefId,
-) -> Visibility<DefId> {
+) -> Visibility<LocalModId> {
     match reexport_visibility {
         ReexportVisibility::Public => Visibility::Public,
-        ReexportVisibility::Crate => Visibility::Restricted(CRATE_DEF_ID.to_def_id()),
-        ReexportVisibility::Parent => {
-            Visibility::Restricted(tcx.parent_module_from_def_id(module).to_def_id())
-        },
-        ReexportVisibility::Private => Visibility::Restricted(module.to_def_id()),
+        ReexportVisibility::Crate => Visibility::Restricted(CRATE_MOD_ID),
+        ReexportVisibility::Parent => Visibility::Restricted(tcx.parent_module_from_def_id(module)),
+        ReexportVisibility::Private => Visibility::Restricted(LocalModId::new_unchecked(module)),
     }
 }
 
@@ -496,7 +488,7 @@ fn ancestor_binding(
     common_ancestor: LocalDefId,
     name: Symbol,
     bindings: &NonEmptySourceBindings<'_>,
-    intended: Visibility<DefId>,
+    intended: Visibility<LocalModId>,
 ) -> Result<AncestorBinding, NoFixReason> {
     let children = tcx.module_children_local(common_ancestor);
     let mut explicit = Vec::new();
@@ -580,7 +572,7 @@ fn insertion_anchor(
     module: LocalDefId,
     crate_root_file: &Path,
 ) -> Result<InsertionAnchor, NoFixReason> {
-    let (hir_module, item_span, _) = tcx.hir_get_module(LocalModId::new_unchecked(module));
+    let (hir_module, item_span) = tcx.hir_get_module(LocalModId::new_unchecked(module));
     let placement = ModulePlacement::for_module(module, item_span, hir_module.spans.inner_span);
     let file = placement.source_file(tcx, hir_module.spans.inner_span, crate_root_file)?;
     let source_map = tcx.sess.source_map();
@@ -657,7 +649,7 @@ fn line_indent(source_map: &SourceMap, position: BytePos) -> Result<String, NoFi
 }
 
 fn module_form(tcx: TyCtxt<'_>, module: LocalDefId) -> ModuleForm {
-    let (hir_module, item_span, _) = tcx.hir_get_module(LocalModId::new_unchecked(module));
+    let (hir_module, item_span) = tcx.hir_get_module(LocalModId::new_unchecked(module));
     ModulePlacement::for_module(module, item_span, hir_module.spans.inner_span).form()
 }
 
@@ -665,7 +657,7 @@ fn module_form(tcx: TyCtxt<'_>, module: LocalDefId) -> ModuleForm {
 mod tests {
     use rustc_hir::def::DefKind;
     use rustc_hir::def::Res;
-    use rustc_middle::metadata::ModChild;
+    use rustc_middle::middle::resolve::ModChild;
     use rustc_middle::ty::Visibility;
     use rustc_span::BytePos;
     use rustc_span::Ident;

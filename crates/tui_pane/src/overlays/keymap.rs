@@ -297,6 +297,8 @@ const fn keymap_capture_keys<Ctx: AppContext>(_: KeyBind, _: &mut Ctx) {}
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use crossterm::event::KeyCode;
 
     use super::KeymapCaptureCommand;
@@ -319,7 +321,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = crate::NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

@@ -337,13 +337,14 @@ fn select_framework_overlay_row<Ctx: AppContext>(
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::convert::Infallible;
+
     use ratatui::layout::Rect;
 
     use super::*;
     use crate::FocusedPane;
     use crate::HitTestRegistry;
     use crate::ModalHit;
-    use crate::NoToastAction;
     use crate::TABLE_CELL;
     use crate::TileAction;
     use crate::TileContent;
@@ -390,7 +391,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
 

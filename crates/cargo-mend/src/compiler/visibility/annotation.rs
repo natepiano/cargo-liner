@@ -215,13 +215,14 @@ impl VisibilityReach {
         )
     }
 
-    /// Ported from rustc's `Visibility::is_at_least`, removed in 1.97.
-    /// Public reaches require public visibility; restricted reaches require accessibility
-    /// from their boundary. Keep rustc's `is_public` / `is_accessible_from` semantics.
+    /// A restricted reach dominates another when its boundary contains the other boundary.
     pub(super) fn dominance(self, other: Self, tcx: TyCtxt<'_>) -> ReachDominance {
-        let accessible = match other.0 {
-            Visibility::Public => self.0.is_public(),
-            Visibility::Restricted(boundary) => self.0.is_accessible_from(boundary, tcx),
+        let accessible = match (self.0, other.0) {
+            (Visibility::Public, _) => true,
+            (Visibility::Restricted(_), Visibility::Public) => false,
+            (Visibility::Restricted(outer), Visibility::Restricted(inner)) => {
+                tcx.is_descendant_of(inner, outer)
+            },
         };
         if accessible {
             ReachDominance::Dominates

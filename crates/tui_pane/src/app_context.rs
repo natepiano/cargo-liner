@@ -31,9 +31,8 @@ pub trait AppContext: Sized {
     /// Domain payload attached to a toast and dispatched on Enter
     /// while focused.
     ///
-    /// Apps that do not need toast activation set this to
-    /// [`NoToastAction`] and inherit the default
-    /// [`Self::handle_toast_action`] body.
+    /// Set this to [`std::convert::Infallible`] when the app has no toast activation.
+    /// Use the default [`Self::handle_toast_action`] in that case.
     type ToastAction: Clone + 'static;
 
     /// Borrow the framework state owned by this app.
@@ -53,10 +52,6 @@ pub trait AppContext: Sized {
 
     /// Handle a toast activation payload.
     ///
-    /// Default body is a no-op for apps that use [`NoToastAction`].
+    /// The default body does nothing. Apps without toast activation can use it.
     fn handle_toast_action(&mut self, _: Self::ToastAction) {}
 }
-
-/// Uninhabited filler for apps that have no toast activation.
-#[derive(Clone, Debug)]
-pub enum NoToastAction {}

@@ -187,11 +187,7 @@ impl HttpClient {
     /// live-refresh behaviour of the `/rate_limit` endpoint is still
     /// visible during debug.
     pub(crate) fn rate_limit(&self) -> GitHubRateLimit {
-        let real = self
-            .rate_limit
-            .lock()
-            .map(|state| *state)
-            .unwrap_or_default();
+        let real = self.rate_limit.lock().map_or_default(|state| *state);
         match self.github_quota_mode() {
             GithubQuotaMode::Real => real,
             GithubQuotaMode::Synthetic { reset_at } => GitHubRateLimit {
