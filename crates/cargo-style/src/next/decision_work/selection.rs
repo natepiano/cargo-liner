@@ -53,6 +53,8 @@ use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::decisions::JudgmentObservation;
+use crate::ledger_read::held::HeldRow;
+use crate::ledger_read::held::HeldState;
 use crate::ledger_read::read_needs;
 use crate::ledger_read::tickets::StoredTicket;
 use crate::ledger_read::tickets::TicketState;
@@ -173,6 +175,31 @@ impl DecisionProjection {
             held: HashMap::new(),
             built: BuiltHistory::default(),
             closed: BTreeSet::new(),
+        }
+    }
+
+    /// Give each held row the path, line and state that this turn's follow and waive effects
+    /// leave in the ledger, as Python reads the phase inputs after it writes the effects.
+    pub(in crate::next) fn project_held(&self, rows: &mut [HeldRow]) {
+        let positions = self.rows.positions();
+        for row in rows {
+            let Some(finding) = positions
+                .get(row.finding_id.as_str())
+                .map(|&position| &self.rows.findings[position])
+            else {
+                continue;
+            };
+            row.path.clone_from(&finding.path);
+            row.line = finding.line;
+            row.state = match &finding.state {
+                DecisionFindingState::Unfiled => HeldState::Unfiled,
+                DecisionFindingState::Filed => HeldState::Filed {
+                    proposal: finding.proposal.to_string_lossy().into_owned(),
+                },
+                DecisionFindingState::Built => HeldState::Built,
+                DecisionFindingState::Waived => HeldState::Waived,
+                DecisionFindingState::Withdrawn(_) => HeldState::Withdrawn,
+            };
         }
     }
 

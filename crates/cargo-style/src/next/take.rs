@@ -15,6 +15,7 @@ use super::decision_work::DecisionSelection;
 use super::decision_work::DecisionWork;
 use super::decision_work::QueuedEditPaths;
 use super::decision_work::RenumberAfterClose;
+use super::phase_data::PhaseRequest;
 use super::reply::Effect;
 use super::reply::NewTicket;
 use super::reply::NextOutcome;
@@ -425,7 +426,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         if matches!(renumber, RenumberAfterClose::Required) {
             self.effects.push(Effect::Renumber);
         }
-        Ok(self.selected(&id, ticket, TicketOrigin::New))
+        self.selected(&id, ticket, TicketOrigin::New)
     }
 
     /// Record a new ticket and its assignment.
@@ -630,7 +631,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                     .map(|issue| Effect::Start { issue }),
             );
         }
-        Ok(self.selected(&ticket.id, ticket.selection()?, TicketOrigin::Retained))
+        self.selected(&ticket.id, ticket.selection()?, TicketOrigin::Retained)
     }
 
     fn take_reads<'a>(
@@ -684,7 +685,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                     &retained.id,
                     retained.selection()?,
                     TicketOrigin::Retained,
-                )));
+                )?));
             }
             let value = tickets::next_id(self.connection)?;
             self.add_ticket(value, ticket)?;
@@ -692,7 +693,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 &value.to_string(),
                 ticket.clone(),
                 TicketOrigin::New,
-            )));
+            )?));
         }
         Ok(overlap)
     }
@@ -833,19 +834,38 @@ impl<'repo> TicketSelection<'_, 'repo> {
         }
     }
 
-    fn selected(&self, id: &str, ticket: Ticket, origin: TicketOrigin) -> NextOutcome {
+    /// Select the ticket with the inputs of the phase that the plan writes for it.
+    fn selected(
+        &mut self,
+        id: &str,
+        ticket: Ticket,
+        origin: TicketOrigin,
+    ) -> Result<NextOutcome, QueueError> {
         let base = match self.unit {
             CommitResolution::Resolved(base) => base,
             CommitResolution::Unresolved => self.synced,
         };
-        NextOutcome::Selected {
+        let phase = PhaseRequest {
+            connection: self.connection,
+            catalog: self.catalog,
+            source: &mut *self.source,
+            inputs: self.inputs,
+            id,
+            ticket: &ticket,
+            base,
+            origin,
+            projection: self.decisions,
+        }
+        .read()?;
+        Ok(NextOutcome::Selected {
             ticket: SelectedTicket {
                 id: id.to_owned(),
                 selection: TicketWithSiteRules(ticket),
                 base: base.to_owned(),
                 origin,
+                phase,
             },
-        }
+        })
     }
 }
 

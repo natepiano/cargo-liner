@@ -3,11 +3,11 @@
 use std::ops::RangeInclusive;
 
 use super::constants::CFG_TEST;
-use super::constants::CFG_TEST_WORDS;
 use super::item_scan::BodyClose;
 use super::item_scan::FollowingBody;
 use super::item_scan::ItemScanner;
 use super::item_scan::Position;
+use crate::constants::CFG_TEST_WORDS;
 use crate::tokenizer;
 use crate::word_syntax;
 

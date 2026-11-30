@@ -13,6 +13,7 @@ use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::SourceText;
 use crate::tip_view;
 use crate::tip_view::RepositoryTip;
+use crate::tip_view::join_repo;
 use crate::word_syntax;
 
 pub(crate) enum FileModule {
@@ -143,14 +144,6 @@ impl DeclarationSource {
 impl DeclarationFile {
     fn plain_links(&self) -> &PlainLinks {
         self.links.get_or_init(|| plain_module_links(&self.words))
-    }
-}
-
-fn join_repo(directory: &str, name: &str) -> String {
-    if matches!(directory, "." | "") {
-        name.to_owned()
-    } else {
-        format!("{directory}/{name}")
     }
 }
 

@@ -1,11 +1,13 @@
 //! Read refill tickets and their saved inputs.
 
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
 use rusqlite::Row;
 use serde::Deserialize;
+use serde::Serialize;
 
 use super::LedgerReadFailure;
 use super::constants::TICKET_COLUMNS;
@@ -182,17 +184,10 @@ impl StoredTicket {
         &self,
         connection: &Connection,
     ) -> Result<HashSet<String>, LedgerReadFailure> {
-        let mut yielded = connection.prepare("SELECT path FROM ticket_yields WHERE ticket=?1")?;
-        let yielded = yielded
-            .query_map([&self.id], |row| row.get::<_, String>(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
-        let mut widened =
-            connection.prepare("SELECT path FROM ticket_widened_paths WHERE ticket=?1")?;
-        let paths = widened
-            .query_map([&self.id], |row| row.get::<_, String>(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
-        Ok(paths
+        let yielded = yielded_paths(connection, &self.id)?;
+        Ok(widened_paths(connection, &self.id)?
             .into_iter()
+            .map(|widened| widened.path)
             .chain(
                 self.files
                     .iter()
@@ -201,6 +196,81 @@ impl StoredTicket {
             )
             .collect())
     }
+}
+
+/// One `ticket_widened_paths` row: a path outside the findings that a proposal ticket edits.
+#[derive(Serialize)]
+pub(crate) struct WidenedPath {
+    pub(crate) path:       String,
+    pub(crate) reason:     String,
+    pub(crate) widened_by: String,
+    pub(crate) widened_at: String,
+}
+
+/// The ticket's widened paths, in path order.
+pub(crate) fn widened_paths(
+    connection: &Connection,
+    id: &str,
+) -> Result<Vec<WidenedPath>, LedgerReadFailure> {
+    let mut statement = connection.prepare_cached(
+        "SELECT path, reason, widened_by, widened_at FROM ticket_widened_paths
+         WHERE ticket=?1 ORDER BY path",
+    )?;
+    let widened = statement
+        .query_map([id], |row| {
+            Ok(WidenedPath {
+                path:       row.get(0)?,
+                reason:     row.get(1)?,
+                widened_by: row.get(2)?,
+                widened_at: row.get(3)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(widened)
+}
+
+/// The paths that the ticket yielded to another ticket.
+pub(crate) fn yielded_paths(
+    connection: &Connection,
+    id: &str,
+) -> Result<HashSet<String>, LedgerReadFailure> {
+    let mut statement = connection.prepare_cached("SELECT path FROM ticket_yields WHERE ticket=?1")?;
+    let yielded = statement
+        .query_map([id], |row| row.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(yielded)
+}
+
+/// The rule pins that the ticket row stores, by rule.
+pub(crate) fn rule_blobs(
+    connection: &Connection,
+    id: &str,
+) -> Result<BTreeMap<String, String>, LedgerReadFailure> {
+    let mut statement = connection.prepare_cached("SELECT rule_blobs FROM tickets WHERE id=?1")?;
+    let mut rows = statement.query([id])?;
+    let Some(row) = rows.next()? else {
+        return Err(invalid_row("tickets", id, "id", &"unknown ticket"));
+    };
+    json_field(row, "rule_blobs", id)
+}
+
+/// The pinned rule text that the ledger stores for the blob.
+pub(crate) fn rule_text(
+    connection: &Connection,
+    blob: &str,
+) -> Result<PinnedText, LedgerReadFailure> {
+    let mut statement = connection.prepare_cached("SELECT text FROM rule_texts WHERE blob=?1")?;
+    let mut rows = statement.query([blob])?;
+    Ok(match rows.next()? {
+        Some(row) => PinnedText::Stored(row.get(0)?),
+        None => PinnedText::Missing,
+    })
+}
+
+/// Whether the ledger stores a pinned rule text.
+pub(crate) enum PinnedText {
+    Stored(Vec<u8>),
+    Missing,
 }
 
 pub(crate) fn next_id(connection: &Connection) -> Result<i64, LedgerReadFailure> {

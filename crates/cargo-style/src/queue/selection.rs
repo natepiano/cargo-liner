@@ -65,6 +65,12 @@ pub(crate) struct SelectionInputs {
 
 impl SelectionInputs {
     pub(crate) fn findings(&self) -> &[OpenFinding] { &self.rows.findings }
+
+    /// The synced tip that the selection read.
+    pub(crate) fn tip(&self) -> &RepositoryTip { &self.tip }
+
+    /// The listed sites at the synced tip.
+    pub(crate) const fn sites(&self) -> &SiteMembership { &self.sites }
 }
 
 impl Selection<'_> {

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, closing, redirect_stdout
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from errno import ENOENT
 from enum import Enum
@@ -19,8 +19,8 @@ import socket
 import sqlite3
 import subprocess
 import sys
-from types import FrameType
-from typing import Concatenate
+from types import FrameType, MappingProxyType
+from typing import Concatenate, TypedDict, cast
 from unittest.mock import patch
 
 from declaration import evidence_fields, outcome_fields
@@ -34,6 +34,7 @@ from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_unit_location, isolated_staff_file, recorded_showrunner
 from scripts.style import mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
 from scripts.style.add_style import NoStyleProduction
+from scripts.style.approved_renames import OuterBindingBlocked, OuterBindingUnproved
 from scripts.style.ledger_test_support import write_style_units
 from scripts.style.style_plan_test_support import CLASS_RULES
 from scripts.style.unit_files import UnitWorktree
@@ -496,8 +497,52 @@ def configure(case: Case, repo: Path, doc: Path) -> Path:
     return plan
 
 
+def held_value(finding: style_ledger.HeldFinding) -> dict[str, object]:
+    """The fields of a held finding that phase_text reads."""
+    blocked = finding.rename_disposition
+    return {
+        "finding_id": finding.finding_id, "rule": finding.rule, "path": finding.path, "line": finding.line,
+        "text": finding.text, "kind": finding.kind, "before": finding.before, "after": finding.after,
+        "proposal": str(finding.state.proposal) if isinstance(finding.state, style_ledger.Filed) else None,
+        "rename_block": blocked.reason if isinstance(blocked, OuterBindingBlocked | OuterBindingUnproved) else None,
+    }
+
+
+@dataclass
+class PhaseInputs:
+    """Record the inputs that write_phase passes to phase_text, by ticket id."""
+
+    values: dict[str, dict[str, object]] = field(default_factory=dict)
+
+    def phase_text(self, ticket: style_ledger.TicketRecord, texts: tuple[style_ledger.PinnedRuleText, ...], plan: Path,
+                   context: str, held_findings: tuple[style_ledger.HeldFinding, ...] = (),
+                   file_windows: Mapping[str, tuple[style_plan.ReadWindow, ...]] = MappingProxyType({}),
+                   crate_targets: style_plan.CrateTargets = style_plan.CrateTargets.LIBRARY,
+                   proposal_cells: tuple[style_ledger.ProposalCell, ...] = (),
+                   waived_findings: tuple[style_ledger.HeldFinding, ...] = (),
+                   review_scope: style_plan.ReviewScope = style_plan.ReviewScope.PRODUCTION,
+                   needs_by_finding: Mapping[str, tuple[str, ...]] = MappingProxyType({})) -> str:
+        self.values[ticket["id"]] = {
+            "rule_texts": [{"rule": text.rule_id, "blob": text.blob, "text": text.text.decode()} for text in texts],
+            "crate_targets": crate_targets.value,
+            "read_windows": {path: [{"start": window.start, "end": window.end} for window in windows]
+                             for path, windows in file_windows.items()},
+            "held_findings": [held_value(finding) for finding in held_findings],
+            "waived_findings": [held_value(finding) for finding in waived_findings],
+            "proposal_cells": [{"rule": cell.rule, "path": cell.path} for cell in proposal_cells],
+            "review_scope": review_scope.value,
+            "finding_needs": {identity: list(paths) for identity, paths in needs_by_finding.items()},
+            "widened": [dict(widened) for widened in ticket["widened"]],
+        }
+        return ORIGINAL_PHASE_TEXT(ticket, texts, plan, context, held_findings, file_windows, crate_targets,
+                                   proposal_cells, waived_findings, review_scope, needs_by_finding)
+
+
+ORIGINAL_PHASE_TEXT = style_plan.phase_text
+
+
 def outcome_value(result: style_plan.NextPhase, repo: Path, database: Path,
-                  before: dict[str, object]) -> dict[str, object]:
+                  before: dict[str, object], phases: PhaseInputs) -> dict[str, object]:
     match result:
         case style_plan.PhaseWritten(ticket_id=identity):
             with style_ledger.Ledger(repo, database, access=style_ledger.LedgerAccess.READ_ONLY) as ledger:
@@ -507,7 +552,7 @@ def outcome_value(result: style_plan.NextPhase, repo: Path, database: Path,
             selected = {**{key: row[key] for key in SELECTION_FIELDS}, **decisions}
             return {"status": "selected", "ticket": {**selected, "id": identity,
                     "origin": "retained" if identity in before["tickets"] else "new",
-                    "base": saved["base"]}}
+                    "base": saved["base"], "phase": phases.values[identity]}}
         case style_plan.Resumed(ticket_id=identity):
             return {"status": "resume", "ticket": identity}
         case style_plan.WaitingForMerge():
@@ -576,6 +621,7 @@ def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun
                 "synced_tip": synced[0] if synced else None, "unit_tip": git(repo, "rev-parse", BRANCH),
                 "rule_pins": {rule.rule_id: rule.blob for rule in rules.load_rules(repo)}, "ledger_revision": "absent"}
     effects = Effects(pending_path(repo))
+    phases = PhaseInputs()
     output = StringIO()
     boards = iter((case.selection.board, case.second_board if case.second_board is not None else case.selection.board))
     board_reads = 0
@@ -595,6 +641,7 @@ def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun
           patch.object(style_plan, "family_pilot_scopes", return_value=case.selection.family_scopes),
           patch.object(style_plan, "unit_file_holders", return_value=case.selection.holders),
           patch.object(berth_board, "read_board", side_effect=read_board),
+          patch.object(style_plan, "phase_text", side_effect=phases.phase_text),
           redirect_stdout(output), ExitStack() as stack):
         if decision is not None:
             decision.record(stack, effects)
@@ -609,7 +656,7 @@ def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun
             return {"name": case.fixture.root.name, "unit": case.unit, "expectation": "refusal",
                     "exit_code": 1, "diagnostic": [reason]}
         else:
-            outcome = outcome_value(result, repo, database, before)
+            outcome = outcome_value(result, repo, database, before, phases)
         finally:
             sys.setprofile(previous)
     after = run_projection(repo, database, decision)
@@ -2548,6 +2595,186 @@ def missing_branch_case(root: Path, unit: str) -> list[dict[str, object]]:
              "exit_code": 1, "diagnostic": [refusal["diagnostic"]]}]
 
 
+# A file longer than one read window, with a top-level test module at its end.
+LONG_SOURCE = "".join(f"fn item_{index}() {{}}\n" for index in range(640)) + "#[cfg(test)]\nmod tests {\n    fn check() {}\n}\n"
+TEST_DECLARATION = "#[cfg(test)]\nmod tests {\n    pub struct Parent {\n        old: u32,\n    }\n}\n"
+
+
+class PhaseWindow(TypedDict):
+    start: int
+    end: int
+
+
+class PhaseFindingValue(TypedDict):
+    finding_id: str
+
+
+class PhaseCell(TypedDict):
+    rule: str
+    path: str
+
+
+class PhaseWidened(TypedDict):
+    path: str
+
+
+class PhaseValue(TypedDict):
+    """The phase inputs of a selected ticket, as PhaseInputs records them."""
+
+    crate_targets: str
+    read_windows: dict[str, list[PhaseWindow]]
+    held_findings: list[PhaseFindingValue]
+    waived_findings: list[PhaseFindingValue]
+    proposal_cells: list[PhaseCell]
+    review_scope: str
+    finding_needs: dict[str, list[str]]
+    widened: list[PhaseWidened]
+
+
+def phase_phase(reply: dict[str, object]) -> PhaseValue:
+    outcome = cast(dict[str, object], reply["outcome"])
+    ticket = cast(dict[str, object], outcome["ticket"])
+    return cast(PhaseValue, ticket["phase"])
+
+
+def phase_read_cases(root: Path, unit: str) -> list[dict[str, object]]:
+    """A read ticket on a long file with a test module, a binary-only crate and a workspace root."""
+    cases: list[dict[str, object]] = []
+    long = Case(fixture(root, "phase-long-file"), unit)
+    _ = long.fixture.read_rule()
+    long.fixture.write(KEEP, LONG_SOURCE)
+    _ = long.start()
+    reply = select(long, "selected")
+    assert len(phase_phase(reply)["read_windows"][KEEP]) > 1, reply
+    cases.append(reply)
+    binary = Case(fixture(root, "phase-binary-only"), unit)
+    _ = binary.fixture.read_rule()
+    binary.fixture.write(source_path(ALPHA, "main"), SOURCE)
+    _ = binary.start()
+    reply = select(binary, "selected")
+    assert phase_phase(reply)["crate_targets"] == "binary-only", reply
+    cases.append(reply)
+    workspace = Case(fixture(root, "phase-workspace-root"), unit)
+    _ = workspace.fixture.read_rule()
+    workspace.fixture.write("Cargo.toml", '[workspace]\nmembers = ["."]\n')
+    workspace.fixture.write("src/lib.rs", SOURCE)
+    _ = workspace.start()
+    reply = select(workspace, "selected")
+    assert phase_phase(reply)["crate_targets"] == "no-package", reply
+    cases.append(reply)
+    return cases
+
+
+def phase_structure_case(root: Path, unit: str) -> list[dict[str, object]]:
+    """A structure ticket with a held finding, a waived finding and a manifest rule."""
+    case = Case(fixture(root, "phase-structure-held-waived"), unit)
+    case.use("modules")
+    rule = case.fixture.regex_rule("structure", "D", "modules", "sample")
+    manifest = case.fixture.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest")
+    case.fixture.write(KEEP, "// sample\n" + SOURCE)
+    case.fixture.write(OTHER, SOURCE)
+    tip = case.start()
+    manifest_path = f"{ALPHA}/Cargo.toml"
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("7", unit, "structure", "modules", ALPHA, [KEEP], [rule, manifest],
+                          cells=((rule, KEEP), (manifest, ALPHA)))
+        pins = {item.rule_id: item.blob for item in rules.load_rules(case.repo)}
+        held = ledger.hold(rule, KEEP, 1, "// sample", "restructure", "// sample", "// moved", pins[rule], "7")
+        waived = ledger.hold(manifest, manifest_path, 1, "[package]", "restructure", "[package]", "[package]\n",
+                             pins[manifest], "7")
+        ledger.waive_held(waived.finding_id, style_ledger.WaiveByPerson("fixture"))
+        outside = ledger.hold(rule, OTHER, 1, "fn sample() {}", "restructure", "fn", "pub fn", pins[rule], "7")
+        ledger.waive_held(outside.finding_id, style_ledger.WaiveByPerson("fixture"))
+    del tip
+    reply = select(case, "selected")
+    phase = phase_phase(reply)
+    assert [item["finding_id"] for item in phase["held_findings"]] == [held.finding_id], reply
+    assert [item["finding_id"] for item in phase["waived_findings"]] == [waived.finding_id], reply
+    return [reply]
+
+
+def queued_phase_proposal(case: Case, unit: str, files: list[str], ticket_rules: list[str],
+                          sites: tuple[FindingInput, ...]) -> tuple[str, ...]:
+    """Queue proposal ticket 7 for the findings of an approved decision, and return their ids."""
+    rule = ticket_rules[0]
+    tip = case.start()
+    issue, findings = write_decision(case, rule, tip, sites, anchored=True, judge_clean=True)
+    case.set_rule_link_origin()
+    identities = tuple(finding.finding_id for finding in findings)
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("7", unit, "proposal", "names", ALPHA, files, ticket_rules,
+                          proposal=str(issue), finding_ids=identities)
+    return identities
+
+
+def phase_proposal_cases(root: Path, unit: str) -> list[dict[str, object]]:
+    """Proposal tickets: cells with a yielded file and a tier B rule without a site, a test-only review, a blocked
+    need and a widened path."""
+    cases: list[dict[str, object]] = []
+    keep = source_path(ALPHA, "keep")
+
+    cells = Case(fixture(root, "phase-proposal-cells"), unit)
+    rule = cells.fixture.read_rule()
+    listed = cells.fixture.regex_rule("listed", "B", "names", "old")
+    third = source_path(ALPHA, "third")
+    cells.fixture.write(KEEP, "mod keep;\nmod other;\nmod third;\n")
+    cells.fixture.write(keep, DECLARATION)
+    cells.fixture.write(OTHER, "pub struct Other {\n    value: u32,\n}\n")
+    cells.fixture.write(third, "pub struct Third {\n    count: u32,\n}\n")
+    tip = cells.start()
+    issue, read = write_decision(cells, rule, tip, (FindingInput(keep, 2, "old: u32,"),
+                                                    FindingInput(OTHER, 2, "value: u32,"),
+                                                    FindingInput(third, 2, "count: u32,")), anchored=True)
+    second, held = write_decision(cells, listed, tip, (FindingInput(keep, 2, "old: u32,"),), name="listed",
+                                  anchored=True)
+    cells.set_rule_link_origin()
+    with style_ledger.Ledger(cells.repo, cells.fixture.database) as ledger:
+        ledger.ticket_add("7", unit, "proposal", "names", ALPHA, [keep, OTHER, third], [rule, listed],
+                          proposal=str(issue), proposals=(second,),
+                          finding_ids=tuple(finding.finding_id for finding in (*read, *held)))
+    with closing(sqlite3.connect(cells.fixture.database)) as connection, connection:
+        _ = connection.execute("INSERT INTO ticket_yields VALUES ('7', ?, ?)", (third, STAMP))
+    reply = select(cells, "selected", decision=DecisionRun())
+    assert {(cell["rule"], cell["path"]) for cell in phase_phase(reply)["proposal_cells"]} == {
+        (rule, keep), (rule, OTHER), (listed, keep)}, reply
+    cases.append(reply)
+
+    test_only = Case(fixture(root, "phase-test-only"), unit)
+    rule = test_only.fixture.read_rule()
+    test_only.fixture.write(KEEP, "mod keep;\n")
+    test_only.fixture.write(keep, TEST_DECLARATION)
+    _ = queued_phase_proposal(test_only, unit, [keep], [rule], (FindingInput(keep, 4, "old: u32,"),))
+    reply = select(test_only, "selected", decision=DecisionRun())
+    assert phase_phase(reply)["review_scope"] == "test-only", reply
+    cases.append(reply)
+
+    blocked = Case(fixture(root, "phase-blocked-need"), unit)
+    rule = blocked.fixture.read_rule()
+    blocked.fixture.write(KEEP, "mod keep;\nmod other;\n")
+    blocked.fixture.write(keep, DECLARATION)
+    blocked.fixture.write(OTHER, SOURCE)
+    (identity,) = queued_phase_proposal(blocked, unit, [keep], [rule], (FindingInput(keep, 2, "old: u32,"),))
+    with closing(sqlite3.connect(blocked.fixture.database)) as connection, connection:
+        _ = connection.execute("INSERT INTO blocked_finding_needs VALUES (?, ?)", (identity, OTHER))
+    reply = select(blocked, "selected", decision=DecisionRun())
+    assert phase_phase(reply)["finding_needs"] == {identity: [OTHER]}, reply
+    cases.append(reply)
+
+    widened = Case(fixture(root, "phase-widened"), unit)
+    rule = widened.fixture.read_rule()
+    widened.fixture.write(KEEP, "mod keep;\nmod other;\n")
+    widened.fixture.write(keep, DECLARATION)
+    widened.fixture.write(OTHER, SOURCE)
+    _ = queued_phase_proposal(widened, unit, [keep], [rule], (FindingInput(keep, 2, "old: u32,"),))
+    with style_ledger.Ledger(widened.repo, widened.fixture.database) as ledger:
+        _ = ledger.ticket_widen("7", (OTHER,), "the caller moves too", "fixture", frozenset)
+    reply = select(widened, "selected", decision=DecisionRun())
+    phase = phase_phase(reply)
+    assert [item["path"] for item in phase["widened"]] == [OTHER] and phase["review_scope"] == "production", reply
+    cases.append(reply)
+    return cases
+
+
 SPLIT_ORACLE_GROUPS = {
     "resume-capacity": partial(resume_cases, names=("at-limit",)),
     "resume-pending-sync": partial(resume_cases, names=("pending-merged", "pending-unmerged")),
@@ -2645,6 +2872,8 @@ def main(root: Path, group: str) -> None:
                  "visitor-staff": visitor_staff_case, "remote-staff": remote_staff_cases,
                  "unsupported-staff-schema": unsupported_staff_schema_case,
                  "merged-predecessor-reference": merged_predecessor_reference_case,
+                 "phase-read": phase_read_cases, "phase-structure": phase_structure_case,
+                 "phase-proposal": phase_proposal_cases,
                  **SPLIT_ORACLE_GROUPS}
         print(json.dumps(build[group](root, str(holder.id)), ensure_ascii=False, sort_keys=True))
 

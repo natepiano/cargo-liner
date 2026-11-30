@@ -354,6 +354,14 @@ impl Rule {
         })
     }
 
+    /// The rule file that the catalog read.
+    pub(crate) fn path(&self) -> &Path { &self.path }
+
+    /// Whether the rule lists its sites from a `candidates` block.
+    pub(crate) const fn has_candidates(&self) -> bool {
+        matches!(self.listing, Listing::Candidates(_))
+    }
+
     pub(crate) fn historical_identity(&self, pin: &str) -> String {
         self.read_historical_identity(pin).unwrap_or_default()
     }
@@ -377,6 +385,14 @@ impl Rule {
         let _ = classify(&fields, self.origin, &self.path).ok()?;
         rule_snapshot::judgment_identity(text).ok()
     }
+}
+
+/// Whether a pinned rule text declares a tier D rule with `input_scope: manifest`.
+pub(crate) fn declares_manifest_scope(text: &str) -> bool {
+    frontmatter::parse(text).is_ok_and(|fields| {
+        values(&fields, "tier").is_ok_and(|tier| tier == ["D"])
+            && values(&fields, "input_scope").is_ok_and(|scope| scope == ["manifest"])
+    })
 }
 
 fn load_directory(

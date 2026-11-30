@@ -29,6 +29,7 @@ use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
+use crate::next::PhaseDataFailure;
 use crate::rule_snapshot::RuleSnapshotFailure;
 use crate::sites::Catalog;
 use crate::sites::CatalogFailure;
@@ -69,6 +70,8 @@ pub(crate) enum QueueError {
     Finding(#[from] FindingFailure),
     #[error(transparent)]
     Rules(#[from] RuleSnapshotFailure),
+    #[error(transparent)]
+    Phase(#[from] PhaseDataFailure),
     #[error("{0}")]
     Assignment(String),
     #[error("cannot read staff record {path}")]

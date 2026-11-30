@@ -2,6 +2,7 @@
 
 mod constants;
 pub(crate) mod decisions;
+pub(crate) mod held;
 mod selection;
 pub(crate) mod tickets;
 

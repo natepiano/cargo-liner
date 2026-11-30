@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use super::phase_data::PhaseData;
 use super::sync::MainChanges;
 use crate::declaration_reading::DeclarationAnswer;
 use crate::finding_anchor::FindingAnchor;
@@ -80,9 +81,10 @@ pub(super) struct SelectedTicket {
     pub(super) selection: TicketWithSiteRules,
     pub(super) base:      String,
     pub(super) origin:    TicketOrigin,
+    pub(super) phase:     PhaseData,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum TicketOrigin {
     New,

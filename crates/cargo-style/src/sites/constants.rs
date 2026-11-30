@@ -95,7 +95,6 @@ pub(super) const ESCAPED_CHAR_LIMIT: usize = 12;
 
 // test spans
 pub(super) const CFG_TEST: &str = "#[cfg(test)]";
-pub(super) const CFG_TEST_WORDS: [&str; 7] = ["#", "[", "cfg", "(", "test", ")", "]"];
 
 // type sites
 pub(super) const UNIT_SUFFIXES: &[&str] = &[

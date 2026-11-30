@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use crate::constants::CFG_TEST_WORDS;
 use crate::tokenizer::Token;
 use crate::tokenizer::TokenKind;
 
@@ -250,6 +251,53 @@ pub(crate) fn code_item_starts(words: &[String]) -> BTreeSet<usize> {
         .flat_map(|(start, end)| start + 1..end)
         .collect();
     item_starts(words).difference(&in_macros).copied().collect()
+}
+
+/// The word range of each item that an outer attribute of exactly `#[cfg(test)]` gates, as
+/// Python `cfg_test_items` reads it: from the first outer attribute of the item to the end of its
+/// body, or to its `;` when no body comes first.
+pub(crate) fn cfg_test_items(words: &[String]) -> Vec<(usize, usize)> {
+    let ends = delimiter_ends(words);
+    let starts = code_item_starts(words);
+    let outer: Vec<_> = attribute_spans(words)
+        .into_iter()
+        .filter(|&(start, _)| word(words, start + 1) != "!")
+        .collect();
+    let mut items = Vec::new();
+    let mut index = 0;
+    while index < outer.len() {
+        let first = index;
+        while index + 1 < outer.len() && outer[index + 1].0 == outer[index].1 {
+            index += 1;
+        }
+        let stack = &outer[first..=index];
+        index += 1;
+        let gated = stack
+            .iter()
+            .any(|&(begin, end)| words[begin..end].iter().eq(CFG_TEST_WORDS.iter()));
+        if !starts.contains(&stack[0].0) || !gated {
+            continue;
+        }
+        let mut cursor = stack[stack.len() - 1].1;
+        while cursor < words.len() && !matches!(word(words, cursor), "{" | ";" | ")" | "]" | "}") {
+            // A `;` or `{` in a paren or bracket, as in `-> [u8; 4]`, is not the item's own.
+            cursor = if matches!(word(words, cursor), "(" | "[") {
+                ends.get(&cursor).map_or(words.len(), |&end| end) + 1
+            } else {
+                cursor + 1
+            };
+        }
+        match word(words, cursor) {
+            ";" => items.push((stack[0].0, cursor + 1)),
+            "{" => {
+                if let Some(&end) = ends.get(&cursor) {
+                    items.push((stack[0].0, end + 1));
+                }
+            },
+            _ => {},
+        }
+    }
+    items
 }
 
 /// The first body brace after a name, or the word count for a declaration.

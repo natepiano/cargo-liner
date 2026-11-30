@@ -225,6 +225,15 @@ pub(crate) fn under(path: &str, directory: &str) -> bool {
             .is_some_and(|part| part.starts_with('/'))
 }
 
+/// Join a repository directory and a name, as Python `PurePosixPath(directory) / name` does.
+pub(crate) fn join_repo(directory: &str, name: &str) -> String {
+    if matches!(directory, "." | "") {
+        name.to_owned()
+    } else {
+        format!("{directory}/{name}")
+    }
+}
+
 fn parent(path: &str) -> &str {
     path.rsplit_once('/')
         .map_or(".", |(directory, _)| directory)

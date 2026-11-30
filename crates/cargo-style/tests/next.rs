@@ -260,6 +260,19 @@ enum Entry {
 fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
 
 #[test]
+fn next_reads_read_windows_and_crate_targets() -> TestResult<()> { compare_group("phase-read") }
+
+#[test]
+fn next_reads_structure_held_and_waived_findings() -> TestResult<()> {
+    compare_group("phase-structure")
+}
+
+#[test]
+fn next_reads_proposal_cells_scope_needs_and_widened_paths() -> TestResult<()> {
+    compare_group("phase-proposal")
+}
+
+#[test]
 fn next_drops_or_keeps_queued_tickets() -> TestResult<()> { compare_group("queued") }
 
 #[test]
