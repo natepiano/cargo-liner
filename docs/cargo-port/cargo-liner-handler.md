@@ -1428,3 +1428,22 @@ The copies are deleted. No source changes.
 - `crates/tui_pane/` — `app_context.rs`, `runner/app.rs`, `lib.rs`, `CHANGELOG.md`, callers and tests
 - `crates/cargo-berth-test-support/src/repository_template.rs`; clippy fixes in `crates/cargo-tile/`, `crates/cargo-handler/`, `crates/cargo-port/`, `crates/cargo-berth/`
 - `rust-toolchain.toml`, `.github/workflows/ci.yml`, `Cargo.lock`, `docs/tui_pane/as-built/app-template.md`
+
+### Phase 65 — natedev cargo-mend reports the same findings as CI mend  · status: todo
+
+#### Work Order
+
+**Goal:** a mend run on natedev reports every finding that CI mend reports on the same tree. Source: cargo-liner (showrunner) 2026-11-30 00:15 EST, item 673: "Six real findings that one mend reports and another does not is a mend defect. Find the cause."
+
+**Facts:**
+1. hana CI run 46336407592 on hana c0e7beaa67, mend 6479dddd, `cargo mend --fail-on-warn`: 6 warnings (5 prefer-module-import, 1 inline-path-qualified-type).
+2. natedev, the installed 11-27 mend (9254b3a31), `cargo mend --all-targets --workspace --fail-on-warn` on a fresh copy of c0e7beaa67 that rebuilt every hana unit: "No findings."
+3. Ruled out by source: target flags (display only), the cross-compilation intersection (other rules), and the rule code (same in both revs).
+
+**Spec:**
+1. Run 6479dddd on natedev on the same hana copy. Find whether the rev or the environment (CI shell `nix develop .#ci`, `cargo install --locked --git` build, natedev binary provenance) causes the difference.
+2. Fix the cause in cargo-mend. Add a test that fails before the fix.
+
+**Workers:** 1 writer.
+
+**Verification:** check, lint and test for cargo-mend; the fixed mend reports the 6 findings on hana c0e7beaa67 on natedev.
