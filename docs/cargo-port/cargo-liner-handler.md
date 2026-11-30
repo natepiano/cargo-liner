@@ -1429,26 +1429,17 @@ The copies are deleted. No source changes.
 - `crates/cargo-berth-test-support/src/repository_template.rs`; clippy fixes in `crates/cargo-tile/`, `crates/cargo-handler/`, `crates/cargo-port/`, `crates/cargo-berth/`
 - `rust-toolchain.toml`, `.github/workflows/ci.yml`, `Cargo.lock`, `docs/tui_pane/as-built/app-template.md`
 
-### Phase 65 — natedev cargo-mend reports the same findings as CI mend  · status: todo
+### Phase 65 — natedev cargo-mend reports the same findings as CI mend  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a mend run on natedev reports every finding that CI mend reports on the same tree. Source: cargo-liner (showrunner) 2026-11-30 00:15 EST, item 673: "Six real findings that one mend reports and another does not is a mend defect. Find the cause."
-
-**Facts:**
-1. hana CI run 46336407592 on hana c0e7beaa67, mend 6479dddd, `cargo mend --fail-on-warn`: 6 warnings (5 prefer-module-import, 1 inline-path-qualified-type).
-2. natedev, the installed 11-27 mend (9254b3a31), `cargo mend --all-targets --workspace --fail-on-warn` on a fresh copy of c0e7beaa67 that rebuilt every hana unit: "No findings."
-3. Ruled out by source: target flags (display only), the cross-compilation intersection (other rules), and the rule code (same in both revs).
-4. Second case (bevy_brp, 2026-11-30 01:45 EST): on hana tree b44d1d198e88b470a98842e75bbd8b86c9ce062c (base 2208a245aa; `git -C /home/natepiano/rust/hana archive b44d1d198e | tar -x -C <folder>`), the Mac mend reports 3 prefer-module-import findings at `hana_conduit/tests/rig/rig_look.rs:59-61`; the natedev mend reports "No findings". Logs: `/session/worktree-2/run/50f5784c-a749-4256-9a30-d32fd448c3af/detached_runs/20261130T002248-874835-1c91@01a228ad-a71d-7981-a9a8-bdd713d8cb9f.log` (Mac, lines 31-604) and `.../20261129T233108-3433480-36cc@01a228ad-a71d-7981-a9a8-bdd713d8cb9f.log` (natedev, lines 40-80).
-5. Mac mend is e697eda9e, natedev mend is 9254b3a31, both on rustc 1.99.1. No cargo-mend commit lies between them. So the revision and the rustc are ruled out for this case; the host or state on disk (mend reports in the target folder, reused by natedev copies) is left.
-
-**Spec:**
-1. Run the natedev mend source on a fresh hana copy with an empty target folder, for both cases (CI c0e7beaa67 and the bevy_brp tree). First test state on disk, then the host. Then run 6479dddd on natedev on the same hana copy. Also run the main mend 5c1006789 (1.100.1; hana CI builds this rev) on tree b44d1d198e, and report if it gives the 3 rig_look.rs:59-61 findings (hana asks, showrunner 2026-11-30 01:49 EST). Find whether the rev or the environment (CI shell `nix develop .#ci`, `cargo install --locked --git` build, natedev binary provenance) causes the difference.
-2. Fix the cause in cargo-mend. Add a test that fails before the fix.
-
-**Workers:** 1 writer.
-
-**Verification:** check, lint and test for cargo-mend; the fixed mend reports the 6 findings on hana c0e7beaa67 on natedev.
+- No cargo-mend change. The showrunner closed the phase at 2026-11-30 03:56 EST.
+- bevy_brp case (hana tree b44d1d198e): the natedev "No findings" run was `verify.sh lint` with `--fix`. Mend fixed its lint copy, rescanned the copy and printed "No findings" (correct for the copy).
+- verify.sh's return step (`mac_test/fix_return.py`) withheld `crates/hana_conduit/tests/rig/rig_look.rs`, held by reservation 01a1fa52 (spacetime-praxis), printed "not written", and returned success. So the tree kept the 3 prefer-module-import findings under a pass.
+- That exit 0 is the tested design (`test_verify_lint_berth_copy.py` `test_foreign_fix_is_reported_and_not_written`). The showrunner routed the change to the builds team; it needs nate's word.
+- Stale target state is ruled out: mend accepts a saved report only when build, schema and config match, and `mend-analyzing` holds progress markers only.
+- Clean-target run of the installed natedev mend (9254b3a31) on b44d1d198e: `` summary: 3 mend warnings - 3 fixable with `cargo mend --fix` ``, all at `rig_look.rs:59-61`.
+- CI case (c0e7beaa67): not reproduced separately before the close.
 
 ### Phase 66 — cargo-mend checks each tree with the tree's own rustc  · status: done
 
