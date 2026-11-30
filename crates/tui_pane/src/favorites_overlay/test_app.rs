@@ -3,6 +3,7 @@
 //! the favorites scope, and the save and open globals under the TOML
 //! names the [`FavoritesHost`] contract asks for.
 
+use std::convert::Infallible;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -39,7 +40,6 @@ use crate::Mode;
 use crate::MovingBandPane;
 use crate::MovingTextPane;
 use crate::NoProbe;
-use crate::NoToastAction;
 use crate::Pane;
 use crate::PixelatePane;
 use crate::SettingStep;
@@ -99,7 +99,7 @@ impl Globals<TestApp> for TestGlobalAction {
 }
 
 /// Where the test app would keep its files.
-pub(super) enum TestIdentity {}
+pub(super) struct TestIdentity(Infallible);
 
 impl AppIdentity for TestIdentity {
     const BINARY_NAME: &'static str = "tui-pane-favorites-test";
@@ -187,7 +187,7 @@ pub(super) fn keymap_from(toml: &str) -> Keymap<TestApp> {
 
 impl AppContext for TestApp {
     type AppPaneId = TestPaneId;
-    type ToastAction = NoToastAction;
+    type ToastAction = Infallible;
 
     fn framework(&self) -> &Framework<Self> { &self.framework }
 

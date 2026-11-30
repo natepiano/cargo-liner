@@ -1,5 +1,6 @@
 //! Optional startup milestones and census stage timings.
 
+use std::convert::Infallible;
 use std::fs::OpenOptions;
 use std::io::Stdout;
 use std::io::Write;
@@ -88,7 +89,7 @@ pub(crate) fn startup_local_answer(rows: &[AgentRow]) {
 
 /// Startup milestones supplied by the terminal runner's existing probe hooks.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum StartupProbe {}
+pub(crate) struct StartupProbe(Infallible);
 
 impl FrameProbe for StartupProbe {
     type Output = Stdout;

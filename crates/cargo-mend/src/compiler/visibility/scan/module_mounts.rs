@@ -25,7 +25,7 @@ pub(super) fn collect_module_mounts(
         let Ok(module_path) = subtree_reexport_fix::module_path(ty_ctxt, module_def_id) else {
             return;
         };
-        let (hir_module, _, _) = ty_ctxt.hir_get_module(module);
+        let (hir_module, _) = ty_ctxt.hir_get_module(module);
         let module_file = if module_def_id == CRATE_DEF_ID {
             Some(crate_root_file.to_path_buf())
         } else {

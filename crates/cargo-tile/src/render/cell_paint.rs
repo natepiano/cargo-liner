@@ -1175,7 +1175,7 @@ mod cell_paint_tests {
                     "only changed cell sources need painting"
                 );
             });
-            let mut fresh = original.clone();
+            let mut fresh = original;
             render::frame_draw_contents_and_values(
                 &mut fresh,
                 &cells.roster,

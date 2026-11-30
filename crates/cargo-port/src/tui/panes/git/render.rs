@@ -494,8 +494,7 @@ fn pull_request_status_text(section: &PullRequestSection) -> String {
                 let fetched = section
                     .fetched_at
                     .as_deref()
-                    .map(|ts| format!("; fetched {ts}"))
-                    .unwrap_or_default();
+                    .map_or_default(|ts| format!("; fetched {ts}"));
                 format!("stale pull requests: {}{fetched}", reason.label())
             },
         ),
@@ -1907,8 +1906,7 @@ fn remote_row_line(
     let push_suffix = row
         .push_annotation
         .as_deref()
-        .map(|annotation| format!("  {annotation}"))
-        .unwrap_or_default();
+        .map_or_default(|annotation| format!("  {annotation}"));
     let name = left_column(&row.name, layout.remote_name);
     let leading = match layout.mode {
         SyncTableMode::Compact => name,

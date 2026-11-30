@@ -169,6 +169,7 @@ fn dispatch_settings_key<A: TerminalApp>(app: &mut A, keymap: &Keymap<A>, key_bi
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::convert::Infallible;
     use std::path::PathBuf;
     use std::rc::Rc;
 
@@ -192,7 +193,6 @@ mod tests {
     use crate::KeymapEditContext;
     use crate::KeymapUiContext;
     use crate::NoProbe;
-    use crate::NoToastAction;
     use crate::SettingStep;
     use crate::SettingsHost;
     use crate::SettingsNavigation;
@@ -211,7 +211,7 @@ mod tests {
         }
     }
 
-    enum TestIdentity {}
+    struct TestIdentity(Infallible);
 
     impl AppIdentity for TestIdentity {
         const BINARY_NAME: &'static str = "runner-test";
@@ -258,7 +258,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
 

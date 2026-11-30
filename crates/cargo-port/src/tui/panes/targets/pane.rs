@@ -513,12 +513,10 @@ fn build_rows(
                 match entry.source.kind {
                     TargetSourceKind::Worktree => worktree_sources
                         .binary_search_by(|source| source.as_str().cmp(entry.source.label()))
-                        .map(|index| fitted[index].clone())
-                        .unwrap_or_default(),
+                        .map_or_default(|index| fitted[index].clone()),
                     TargetSourceKind::WorkspaceRoot | TargetSourceKind::Member => package_sources
                         .binary_search_by(|source| source.as_str().cmp(entry.source.label()))
-                        .map(|index| package_labels[index].clone())
-                        .unwrap_or_default(),
+                        .map_or_default(|index| package_labels[index].clone()),
                 },
                 layout,
             )
