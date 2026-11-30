@@ -384,11 +384,9 @@ fn binds_for<Ctx: KeymapEditContext>(
         GLOBAL_SCOPE => global_binds::<Ctx>(keymap, action_key),
         NAVIGATION_SCOPE => NavAction::from_toml_key(action_key)
             .zip(keymap.navigation())
-            .map(|(action, scope_map)| scope_map.display_keys_for(action).to_vec())
-            .unwrap_or_default(),
+            .map_or_default(|(action, scope_map)| scope_map.display_keys_for(action).to_vec()),
         OVERLAY_SCOPE => OverlayAction::from_toml_key(action_key)
-            .map(|action| keymap.overlay().display_keys_for(action).to_vec())
-            .unwrap_or_default(),
+            .map_or_default(|action| keymap.overlay().display_keys_for(action).to_vec()),
         _ => pane_binds(ctx, keymap, scope, action_key),
     };
     key_sequences
@@ -427,8 +425,7 @@ fn pane_binds<Ctx: KeymapEditContext>(
     ctx.keymap_pane_display_order()
         .iter()
         .find(|id| keymap.scope_toml_name_for(**id) == Some(scope))
-        .map(|id| keymap.keys_for_toml_key(*id, action_key))
-        .unwrap_or_default()
+        .map_or_default(|id| keymap.keys_for_toml_key(*id, action_key))
 }
 
 /// Render binds as a TOML value: a bare string for one, an array for
@@ -454,6 +451,7 @@ fn toml_value(key_sequences: &[KeySequence]) -> String {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::convert::Infallible;
     use std::path::PathBuf;
 
     use super::KeymapEditContext;
@@ -469,7 +467,6 @@ mod tests {
     use crate::KeyBind;
     use crate::Keymap;
     use crate::KeymapUiContext;
-    use crate::NoToastAction;
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     enum TestPaneId {
@@ -490,7 +487,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

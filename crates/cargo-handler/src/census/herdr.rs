@@ -834,15 +834,12 @@ fn process_address(pid: u32) -> HerdrAddress {
             true,
             ProcessRefreshKind::nothing().with_environ(UpdateKind::Always),
         );
-        system
-            .process(pid)
-            .map(|p| {
-                p.environ()
-                    .iter()
-                    .map(|v| v.to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
+        system.process(pid).map_or_default(|p| {
+            p.environ()
+                .iter()
+                .map(|v| v.to_string_lossy().into_owned())
+                .collect()
+        })
     };
     environment
         .iter()

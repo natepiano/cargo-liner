@@ -13,6 +13,8 @@
     reason = "tests should panic on unexpected values"
 )]
 
+use std::convert::Infallible;
+
 use crossterm::event::KeyCode;
 use ratatui::text::Span;
 use tui_pane::AppContext;
@@ -64,7 +66,7 @@ struct App {
 
 impl AppContext for App {
     type AppPaneId = AppPaneId;
-    type ToastAction = tui_pane::NoToastAction;
+    type ToastAction = Infallible;
 
     fn framework(&self) -> &Framework<Self> { &self.framework }
     fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

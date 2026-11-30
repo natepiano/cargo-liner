@@ -2,9 +2,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use rustc_hir::Item;
-use rustc_hir::ItemKind;
 use rustc_hir::PathSegment;
-use rustc_hir::UseKind;
 use rustc_hir::def::DefKind;
 use rustc_hir::def::Res;
 use rustc_middle::ty::TyCtxt;
@@ -18,6 +16,8 @@ use super::subtree_reexport_fix::PathWalk;
 use super::subtree_reexport_fix::SubtreeReexport;
 use crate::compiler::constants::PRELUDE_MODULE_NAME;
 use crate::compiler::persistence::FindingsSink;
+use crate::compiler::visibility::import::Import;
+use crate::compiler::visibility::import::ImportKind;
 use crate::compiler::visibility::source;
 use crate::config::DiagnosticCode;
 use crate::reporting::ExactBoundarySpelling;
@@ -44,9 +44,10 @@ struct EnteredModule {
 /// Records the finding in `sink`, and for a re-export `--fix` can rewrite a
 /// `StoredSubtreeReexportFixFact` at the finding's position; otherwise the
 /// finding's help names why no automatic fix applies.
-pub(super) fn record(
+pub(super) fn record<'hir>(
     ty_ctxt: TyCtxt<'_>,
-    item: &Item<'_>,
+    item: &Item<'hir>,
+    import: &Import<'hir>,
     file_path: &Path,
     crate_root_file: &Path,
     findings_sink: &mut FindingsSink,
@@ -56,17 +57,10 @@ pub(super) fn record(
     if item.span.from_expansion() {
         return Ok(());
     }
-    let ItemKind::Use(path, use_kind) = item.kind else {
-        return Ok(());
-    };
-    if matches!(use_kind, UseKind::ListStem) {
-        return Ok(());
-    }
     let owner_module: LocalDefId = ty_ctxt
         .parent_module_from_def_id(item.owner_id.def_id)
         .into();
-    match ImportReach::for_visibility(ty_ctxt.local_visibility(item.owner_id.def_id), owner_module)
-    {
+    match ImportReach::for_visibility(ty_ctxt.local_visibility(import.def_id), owner_module) {
         ImportReach::Private => return Ok(()),
         ImportReach::Reexport => {},
     }
@@ -76,9 +70,10 @@ pub(super) fn record(
     }
     // `module_segments` excludes the last segment of a single import, which names
     // an item; a glob names the module it opens with every segment.
-    let module_segments = match use_kind {
-        UseKind::Glob => path.segments,
-        _ => path
+    let path = import.path();
+    let module_segments = match import.kind {
+        ImportKind::Glob => path.segments,
+        ImportKind::Named(_) => path
             .segments
             .split_last()
             .map_or(&[][..], |(_, prefix)| prefix),
@@ -100,8 +95,7 @@ pub(super) fn record(
         ty_ctxt,
         &SubtreeReexport {
             item,
-            path,
-            use_kind,
+            import,
             owner_module,
             source_module,
             path_walk: entered.path_walk,
@@ -120,7 +114,7 @@ pub(super) fn record(
     let finding = source::build_finding(
         ty_ctxt,
         file_path,
-        item.span,
+        import.span,
         FindingParams {
             severity: Severity::Error,
             diagnostic_code: DiagnosticCode::PubUseOutsideSubtree,

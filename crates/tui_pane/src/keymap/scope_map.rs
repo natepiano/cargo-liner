@@ -94,9 +94,7 @@ impl<A: Copy + Eq + Hash> ScopeMap<A> {
     /// keymap-overlay help screen renders these.
     #[must_use]
     pub fn display_key_for(&self, action: A) -> String {
-        self.key_for(action)
-            .map(KeySequence::display)
-            .unwrap_or_default()
+        self.key_for(action).map_or_default(KeySequence::display)
     }
 
     /// All keys bound to `action`, insertion order. The bar's `Single`

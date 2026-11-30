@@ -4,6 +4,7 @@
 //! the themes directory by.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt::Formatter;
 #[cfg(test)]
 use std::path::Path;
@@ -38,7 +39,7 @@ use crate::constants::PROBE_TIMEOUT;
 use crate::constants::TEST_CONFIG_ROOT;
 
 /// cargo-handler's identity for the framework's config and runner paths.
-pub(crate) enum CargoHandler {}
+pub(crate) struct CargoHandler(Infallible);
 
 /// In a test build, `AppIdentity` resolves `config.toml`, `themes/` and
 /// `keymap.toml` under `TEST_CONFIG_ROOT` instead of the OS config directory.
