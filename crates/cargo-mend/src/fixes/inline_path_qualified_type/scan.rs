@@ -479,6 +479,7 @@ mod tests {
             &path,
             &module_map,
             &sources,
+            &BTreeSet::new(),
         )
     }
 
