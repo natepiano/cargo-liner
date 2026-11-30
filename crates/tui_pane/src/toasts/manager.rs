@@ -220,6 +220,7 @@ impl<Ctx: AppContext> Toasts<Ctx> {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::convert::Infallible;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -233,7 +234,6 @@ mod tests {
     use crate::Framework;
     use crate::KeyBind;
     use crate::KeyOutcome;
-    use crate::NoToastAction;
     use crate::PaneFocusState;
     use crate::ToastDuration;
     use crate::ToastTaskId;
@@ -261,7 +261,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

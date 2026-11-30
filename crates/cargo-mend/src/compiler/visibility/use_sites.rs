@@ -35,7 +35,6 @@ use rustc_hir::TraitItem;
 use rustc_hir::TraitRef;
 use rustc_hir::Ty;
 use rustc_hir::TyKind;
-use rustc_hir::UseKind;
 use rustc_hir::def::CtorOf;
 use rustc_hir::def::DefKind;
 use rustc_hir::def::Res;
@@ -66,6 +65,9 @@ use super::VisibilityAudience;
 use super::annotation;
 use super::annotation::VisibilityReach;
 use super::annotation::VisibilitySyntax;
+use super::import;
+use super::import::Import;
+use super::import::ImportKind;
 use super::source;
 use crate::compiler::facade::FacadeSpellingAgreement;
 use crate::compiler::facade::ParentFacadeSpelling;
@@ -847,7 +849,7 @@ impl SubjectNormalizer<'_> {
         match self.tcx.def_kind(target) {
             DefKind::Variant | DefKind::Ctor(CtorOf::Struct, _) => self.tcx.parent(target),
             DefKind::Ctor(CtorOf::Variant, _) => self.tcx.parent(self.tcx.parent(target)),
-            DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy
+            DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy
                 if matches!(
                     self.tcx.associated_item(target).container,
                     AssocContainer::InherentImpl
@@ -1165,7 +1167,7 @@ impl<'tcx> UseSiteCollector<'_, 'tcx> {
         }
         for assoc_def_id in self.tcx.associated_item_def_ids(impl_def) {
             match self.tcx.def_kind(*assoc_def_id) {
-                DefKind::AssocTy | DefKind::AssocConst { .. } => {
+                DefKind::AssocTy | DefKind::AssocConst => {
                     let assoc_type = self
                         .tcx
                         .type_of(*assoc_def_id)
@@ -1279,7 +1281,7 @@ impl<'tcx> UseSiteCollector<'_, 'tcx> {
                 let inputs_and_output = signature.skip_binder().inputs_and_output;
                 self.record_reachable_component_types(reach, self_adt, inputs_and_output);
             },
-            DefKind::Const { .. } | DefKind::Static { .. } | DefKind::AssocConst { .. } => {
+            DefKind::Const | DefKind::Static { .. } | DefKind::AssocConst => {
                 let declared_type = self
                     .tcx
                     .type_of(def_id)
@@ -1543,19 +1545,24 @@ impl<'tcx> Visitor<'tcx> for UseSiteCollector<'_, 'tcx> {
                 .parent_module_from_def_id(item.owner_id.def_id)
                 .to_def_id();
         }
-        if let Visibility::Restricted(scope) = self.tcx.local_visibility(item.owner_id.def_id)
-            && let ItemKind::Use(path, UseKind::Single(_)) = item.kind
-        {
-            let visibility_scope = scope.to_def_id();
-            let reference = if visibility_scope == self.current_module {
-                UseSiteReference::PrivateImport
-            } else {
-                UseSiteReference::RestrictedImport
-            };
-            self.record_path_modules(path, visibility_scope, reference);
-            for resolution in path.res.present_items() {
-                if let Res::Def(_, target) = resolution {
-                    self.record_import_target(target, visibility_scope, reference);
+        if let ItemKind::Use(tree) = item.kind {
+            for import in import::bindings(tree, item.owner_id.def_id, item.span) {
+                if let Visibility::Restricted(scope) = self.tcx.local_visibility(import.def_id)
+                    && matches!(import.kind, ImportKind::Named(_))
+                {
+                    let visibility_scope = scope.to_def_id();
+                    let reference = if visibility_scope == self.current_module {
+                        UseSiteReference::PrivateImport
+                    } else {
+                        UseSiteReference::RestrictedImport
+                    };
+                    let path = import.path();
+                    self.record_path_modules(&path, visibility_scope, reference);
+                    for resolution in path.res.present_items() {
+                        if let Res::Def(_, target) = resolution {
+                            self.record_import_target(target, visibility_scope, reference);
+                        }
+                    }
                 }
             }
         }
@@ -1738,8 +1745,8 @@ pub(super) fn reexport_index(tcx: TyCtxt<'_>) -> ReexportIndex {
         {
             continue;
         }
-        let base_occurrence = ReexportOccurrence {
-            use_def_id: item.owner_id.def_id,
+        let occurrence = |use_def_id| ReexportOccurrence {
+            use_def_id,
             owner_module,
             visibility,
             facade_spelling: visibility_decision.spelling,
@@ -1752,52 +1759,23 @@ pub(super) fn reexport_index(tcx: TyCtxt<'_>) -> ReexportIndex {
         };
 
         match item.kind {
-            ItemKind::Use(path, UseKind::Single(alias)) => {
-                let mut occurrence = base_occurrence;
-                occurrence.alias = Some(alias.name.to_string());
-                occurrence.export_names.push(alias.name.to_string());
-                for resolution in path.res.present_items() {
-                    let Res::Def(_, target) = resolution else {
-                        continue;
-                    };
-                    let subject = resolved_named_use_subject(
-                        &index,
+            ItemKind::Use(tree) => {
+                for import in import::bindings(tree, item.owner_id.def_id, item.span) {
+                    insert_use_occurrence(
+                        &mut index,
                         &mut normalizer,
-                        tcx,
-                        owner_module,
-                        path,
-                        target,
+                        &import,
+                        occurrence(import.def_id),
                     );
-                    index
-                        .direct_use_subjects
-                        .entry(item.owner_id.def_id)
-                        .or_insert(subject);
-                    index.insert_named(subject, occurrence.clone());
-                }
-            },
-            ItemKind::Use(path, UseKind::Glob) => {
-                let mut occurrence = base_occurrence;
-                occurrence.use_kind = FacadeUseKind::Glob;
-                for resolution in path.res.present_items() {
-                    let Res::Def(def_kind, container) = resolution else {
-                        continue;
-                    };
-                    if matches!(def_kind, DefKind::Mod | DefKind::Enum) {
-                        let mut container_occurrence = occurrence.clone();
-                        container_occurrence.export_names = glob_export_names(tcx, container);
-                        if !container.is_local() {
-                            index
-                                .direct_use_subjects
-                                .entry(item.owner_id.def_id)
-                                .or_insert(container);
-                            index.insert_named(container, container_occurrence.clone());
-                        }
-                        index.insert_glob(container, container_occurrence);
-                    }
                 }
             },
             ItemKind::ExternCrate(..) => {
-                insert_extern_crate_occurrence(&mut index, tcx, item, base_occurrence);
+                insert_extern_crate_occurrence(
+                    &mut index,
+                    tcx,
+                    item,
+                    occurrence(item.owner_id.def_id),
+                );
             },
             _ => {},
         }
@@ -1814,6 +1792,58 @@ pub(super) fn reexport_index(tcx: TyCtxt<'_>) -> ReexportIndex {
     }
 
     index
+}
+
+fn insert_use_occurrence(
+    index: &mut ReexportIndex,
+    normalizer: &mut SubjectNormalizer<'_>,
+    import: &Import<'_>,
+    mut occurrence: ReexportOccurrence,
+) {
+    let tcx = normalizer.tcx;
+    let path = import.path();
+    match import.kind {
+        ImportKind::Named(alias) => {
+            occurrence.alias = Some(alias.name.to_string());
+            occurrence.export_names.push(alias.name.to_string());
+            for resolution in path.res.present_items() {
+                let Res::Def(_, target) = resolution else {
+                    continue;
+                };
+                let subject = resolved_named_use_subject(
+                    index,
+                    normalizer,
+                    tcx,
+                    occurrence.owner_module,
+                    &path,
+                    target,
+                );
+                index
+                    .direct_use_subjects
+                    .entry(import.def_id)
+                    .or_insert(subject);
+                index.insert_named(subject, occurrence.clone());
+            }
+        },
+        ImportKind::Glob => {
+            occurrence.use_kind = FacadeUseKind::Glob;
+            for resolution in path.res.present_items() {
+                let Res::Def(DefKind::Mod | DefKind::Enum, container) = resolution else {
+                    continue;
+                };
+                let mut container_occurrence = occurrence.clone();
+                container_occurrence.export_names = glob_export_names(tcx, container);
+                if !container.is_local() {
+                    index
+                        .direct_use_subjects
+                        .entry(import.def_id)
+                        .or_insert(container);
+                    index.insert_named(container, container_occurrence.clone());
+                }
+                index.insert_glob(container, container_occurrence);
+            }
+        },
+    }
 }
 
 fn glob_export_names(tcx: TyCtxt<'_>, container: DefId) -> Vec<String> {
@@ -2025,6 +2055,7 @@ mod tests {
     use rustc_driver::Compilation;
     use rustc_hir::ItemKind;
     use rustc_hir::UseKind;
+    use rustc_hir::UseTree;
     use rustc_hir::def::DefKind;
     use rustc_hir::def::Res;
     use rustc_interface::interface::Compiler;
@@ -2151,7 +2182,7 @@ mod tests {
             output.display().to_string(),
         ];
         let mut callbacks = IndexAssertions::default();
-        rustc_driver::catch_with_exit_code(|| {
+        let _ = rustc_driver::catch_with_exit_code(|| {
             rustc_driver::run_compiler(&arguments, &mut callbacks);
         });
 
@@ -2610,7 +2641,11 @@ mod tests {
     fn foreign_reexport_target(tcx: TyCtxt<'_>) -> Result<DefId> {
         for item_id in tcx.hir_crate_items(()).free_items() {
             let item = tcx.hir_item(item_id);
-            let ItemKind::Use(path, UseKind::Single(alias)) = item.kind else {
+            let ItemKind::Use(UseTree {
+                prefix: path,
+                kind: UseKind::Single(alias),
+            }) = item.kind
+            else {
                 continue;
             };
             if alias.name.as_str() != "ForeignError" {

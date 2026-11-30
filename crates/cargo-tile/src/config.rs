@@ -3,6 +3,7 @@
 //! `tui_pane` finds that file, the keymap file and the themes directory
 //! by.
 
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,7 +33,7 @@ use crate::constants::FLAG_MARK;
 use crate::constants::MAX_FADE_SECONDS;
 
 /// cargo-tile's identity for the framework's config and runner paths.
-pub(crate) enum CargoTile {}
+pub(crate) struct CargoTile(Infallible);
 
 impl AppIdentity for CargoTile {
     const BINARY_NAME: &'static str = BINARY_NAME;
@@ -344,7 +345,7 @@ mod tests {
 
     #[test]
     fn loading_legacy_hidden_commands_retires_the_saved_key() {
-        enum SavedCargoTile {}
+        struct SavedCargoTile(Infallible);
         impl AppIdentity for SavedCargoTile {
             const BINARY_NAME: &'static str = CargoTile::BINARY_NAME;
             const CONFIG_DIRNAME: &'static str = CargoTile::CONFIG_DIRNAME;

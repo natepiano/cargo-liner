@@ -1,5 +1,6 @@
 //! Fallback status-line coverage measured from the actual rendered cells.
 #![expect(clippy::expect_used, reason = "render fixture setup must succeed")]
+use std::convert::Infallible;
 use std::sync::Arc;
 
 use ratatui::Terminal;
@@ -14,7 +15,6 @@ use crate::Framework;
 use crate::FrameworkOverlayId;
 use crate::Globals;
 use crate::Keymap;
-use crate::NoToastAction;
 use crate::ScanIndicator;
 use crate::ShortcutState;
 use crate::StatusLine;
@@ -32,7 +32,7 @@ struct BarApp {
 }
 impl AppContext for BarApp {
     type AppPaneId = PaneId;
-    type ToastAction = NoToastAction;
+    type ToastAction = Infallible;
     fn framework(&self) -> &Framework<Self> { &self.framework }
     fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }
 }

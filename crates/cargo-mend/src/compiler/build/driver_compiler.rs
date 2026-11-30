@@ -12,9 +12,9 @@ use anyhow::anyhow;
 use anyhow::ensure;
 
 use crate::compiler::constants::PASSTHROUGH_RUSTC_WRAPPER_ENV;
-use crate::compiler::constants::RUSTC_BIN;
-use crate::compiler::constants::RUSTC_ENV;
 use crate::compiler::constants::RUSTC_WORKSPACE_WRAPPER_ENV;
+use crate::rustc_release::RUSTC_BIN;
+use crate::rustc_release::RUSTC_ENV;
 
 /// The compiler shared by all driver commands in one mend process.
 pub(super) struct DriverCompiler {
@@ -101,9 +101,9 @@ mod tests {
     use crate::compiler::constants::CARGO_BIN;
     use crate::compiler::constants::CARGO_SUBCOMMAND_CHECK;
     use crate::compiler::constants::PASSTHROUGH_RUSTC_WRAPPER_ENV;
-    use crate::compiler::constants::RUSTC_BIN;
-    use crate::compiler::constants::RUSTC_ENV;
     use crate::compiler::constants::RUSTC_WORKSPACE_WRAPPER_ENV;
+    use crate::rustc_release::RUSTC_BIN;
+    use crate::rustc_release::RUSTC_ENV;
 
     // Exceed a pipe buffer so a loader failure cannot appear as a successful write.
     #[cfg(unix)]

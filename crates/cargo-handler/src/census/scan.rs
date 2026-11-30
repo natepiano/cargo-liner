@@ -871,10 +871,9 @@ impl LocalScanner {
 
     fn session_records(&self) -> Vec<SessionRecord> {
         startup_log::startup_stage("sessions", || {
-            self.home
-                .as_deref()
-                .map(|home| read_sessions(&home.join(CLAUDE_DIRNAME).join(CLAUDE_SESSIONS_DIRNAME)))
-                .unwrap_or_default()
+            self.home.as_deref().map_or_default(|home| {
+                read_sessions(&home.join(CLAUDE_DIRNAME).join(CLAUDE_SESSIONS_DIRNAME))
+            })
         })
     }
 
@@ -909,15 +908,13 @@ impl LocalScanner {
         // The pacer's state is read only while some Codex runs.
         let pacer = home
             .filter(|_| processes.iter().any(ProcessEntry::is_codex))
-            .map(|home| PacerHistory::read(&home.join(CODEX_PACER_STATE)))
-            .unwrap_or_default();
+            .map_or_default(|home| PacerHistory::read(&home.join(CODEX_PACER_STATE)));
         let service_tiers = startup_log::startup_stage("codex_service_tiers", || {
             self.attach_codex_tiers(processes, &pacer, rows)
         });
         let transcripts = startup_log::startup_stage("transcript_discovery", || {
             home.map(|home| home.join(CLAUDE_DIRNAME).join(PROJECTS_DIRNAME))
-                .map(|projects| self.find_transcripts(&projects, processes, sessions))
-                .unwrap_or_default()
+                .map_or_default(|projects| self.find_transcripts(&projects, processes, sessions))
         });
         let now = unix_now();
         startup_log::startup_stage("transcript_launchers", || {
@@ -3050,8 +3047,7 @@ impl CurrentProcessNames {
             .output()
             .ok()
             .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-            .unwrap_or_default();
+            .map_or_default(|output| String::from_utf8_lossy(&output.stdout).into_owned());
         Self(
             names
                 .lines()

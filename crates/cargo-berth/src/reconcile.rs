@@ -901,8 +901,7 @@ fn cross_target_predecessor_evidence(
                     let tip = reachability.for_ancestor(protected_tip);
                     let proof_commits = reservations
                         .reservation(predecessor_id)
-                        .map(crate::reservation::Reservation::target_proof_commits)
-                        .unwrap_or_default();
+                        .map_or_default(crate::reservation::Reservation::target_proof_commits);
                     let proofs = proof_commits
                         .iter()
                         .map(|commit| reachability.for_ancestor(commit))
@@ -7159,7 +7158,7 @@ mod tests {
             );
             let extent = match observed {
                 Ok(protection) => {
-                    serial_observed.insert(key.clone(), protection.extent.clone());
+                    serial_observed.insert(key, protection.extent.clone());
                     protection.extent
                 },
                 Err(failure) => reservation.merge_extent().unavailable(failure),
