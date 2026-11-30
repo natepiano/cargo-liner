@@ -1502,3 +1502,26 @@ The copies are deleted. No source changes.
 **Workers:** none (no-worker mode); the director builds it.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac; the alone timing of the named set, with its loads.
+
+### Phase 68 — the edit hook accepts the phase identity that holds the issuing worktree  · status: todo
+
+#### Work Order
+
+**Goal:** a director with two worktrees edits a file in either one without a refusal. Source: cargo-liner (showrunner) 2026-11-30 11:24 EST, high priority (it blocks spacetime praxis): "the hook accepts the phase identity that holds the file, or it offers a recovery that works. Never offer clear-session as a recovery here." It ranks before Phase 67.
+
+**Facts:**
+1. praxis (director 0edf4098) has its home worktree (Phase 10) and a p11 worktree (Phase 11). Its harness session maps to the p11 reservation.
+2. An Edit in the home worktree gives `session_worktree_mismatch` (`coordination_identity.rs` `validate_session_mapping`).
+3. The rejection offers two recoveries. `cargo-berth check` rerun in p11 exits 5, because the file is in the home worktree. `identity clear-session` is banned: on 2026-11-26 it opened the duplicate reservation 01a21918.
+4. A claim under `CARGO_BERTH_SESSION_ID=<session>.phase-10` succeeds (reservation 01a1fa52). The edit hook gets only the bare harness session id, so it never sees that phase identity.
+5. The session store (`session/mod.rs` `SessionIdentityStore`) keeps each identity's mapping and its owned active reservations.
+
+**Spec:**
+1. When the session mapping names a reservation active in another worktree, the edit check reads the session's phase identities (`<session>.phase-<id>`) in the session store.
+2. If exactly one of them maps to a reservation active for its run in the issuing worktree, the edit check uses that reservation. The edit is recorded against it, not against the session's own mapping.
+3. With no such phase identity, the refusal stays. It offers no `clear-session` recovery, and it offers the holding-worktree rerun only when the path is inside the holding worktree. It names the claim under a phase identity in the issuing worktree as the recovery.
+4. Add tests: the phase identity edit passes and records against the phase reservation; the refusal without a phase identity offers only recoveries that work.
+
+**Workers:** none (no-worker mode); the director builds it.
+
+**Verification:** check, lint and test for cargo-berth on natedev and the Mac.
