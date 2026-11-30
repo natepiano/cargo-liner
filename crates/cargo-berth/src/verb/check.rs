@@ -1197,7 +1197,7 @@ mod cost_tests {
             },
         ])?;
         let answer = JournalOperation::Answer {
-            reservation_id: None,
+            subject:        crate::ledger::AnswerSubject::Unbound,
             scopes:         scopes.clone(),
             authorizations: vec![
                 crate::answer::ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps },

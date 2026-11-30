@@ -1026,12 +1026,12 @@ fn named_claim_after_attaches_only_to_the_selected_phase() {
 }
 
 #[test]
-fn named_claim_reuses_before_edge_and_repeats_without_journalling() {
+fn named_claim_reuses_before_edge_and_journals_one_remap() {
     assert_repeated_named_ordering_widens_and_replays("--before");
 }
 
 #[test]
-fn named_claim_reuses_after_edge_and_repeats_without_journalling() {
+fn named_claim_reuses_after_edge_and_journals_one_remap() {
     assert_repeated_named_ordering_widens_and_replays("--after");
 }
 
@@ -1288,6 +1288,7 @@ fn named_claim_all_held_answer_survives_replay_and_moves_the_director_mapping() 
     let appended = &events[before.len()..];
     assert_eq!(appended.len(), 1);
     assert_eq!(appended[0]["op"], "answer");
+    assert_eq!(appended[0]["selected_session"], DIRECTOR_SESSION);
     assert_eq!(appended[0]["reservation_id"], fixture.r16);
     assert_eq!(appended[0]["authorizations"][0]["kind"], "sequence");
     assert_eq!(
@@ -1365,6 +1366,17 @@ fn named_claim_replace_keeps_the_siblings_ordering_edge() {
         !waiting.iter().any(|entry| entry["edge_id"] == own_edge),
         "R16's replaced edge must no longer hold integration"
     );
+    assert_director_mapping(root, &fixture.r16);
+}
+
+#[test]
+fn repeated_named_claim_keeps_the_same_selection_without_appending() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--after", &[]));
+    let before = journal_events(root);
+    assert_success(&fixture.answer(&fixture.r16, "--after", &[]));
+    assert_eq!(journal_events(root), before);
     assert_director_mapping(root, &fixture.r16);
 }
 
@@ -1716,20 +1728,6 @@ fn assert_repeated_named_ordering_widens_and_replays(flag: &str) {
     )["edge_id"]
         .clone();
     assert_success(&fixture.claim_extra_path(flag));
-    let checked = run_berth_with_session(
-        root,
-        &[
-            "check",
-            "file:extra.rs",
-            "--reservation",
-            &fixture.r16,
-            "--json",
-        ],
-        DIRECTOR_SESSION,
-    );
-    assert_success(&checked);
-    assert_eq!(json(&checked)["status"], "clear");
-
     // Discard the snapshot: the reused edge must authorize the new scope on journal replay too.
     fs::remove_file(root.join(".git/cargo-berth/reservations.json")).expect("force replay");
     let board = phase_board(root);
@@ -1764,15 +1762,16 @@ fn assert_repeated_named_ordering_widens_and_replays(flag: &str) {
     assert_success(&replayed_check);
     assert_eq!(json(&replayed_check)["status"], "clear");
 
-    // Selection publication is required even when the claim appends no journal record.
     fixture.map_director_to_r15();
-    let _ = phase_board(root);
-    let before = fs::read(root.join(JOURNAL_PATH)).expect("settled journal bytes");
+    let before = journal_events(root);
     assert_success(&fixture.claim_extra_path(flag));
-    assert_eq!(
-        fs::read(root.join(JOURNAL_PATH)).expect("repeated journal bytes"),
-        before
-    );
+    let after = journal_events(root);
+    assert!(after.starts_with(&before));
+    assert_eq!(after.len(), before.len() + 1);
+    let selection = after.last().expect("session selection");
+    assert_eq!(selection["op"], "select_session_reservation");
+    assert_eq!(selection["session_id"], DIRECTOR_SESSION);
+    assert_eq!(selection["reservation_id"], fixture.r16);
     assert_director_mapping(root, &fixture.r16);
 }
 

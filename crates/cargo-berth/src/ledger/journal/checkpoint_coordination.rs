@@ -3,6 +3,7 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::AnswerSubject;
 use super::CanonicalWorktreeRoot;
 use super::ClaimHeadSnapshot;
 use super::ClaimSource;
@@ -133,7 +134,7 @@ impl CheckpointCoordinationRecord {
                 },
                 JournalOperation::Widen { .. }
                 | JournalOperation::Answer {
-                    reservation_id: Some(_),
+                    subject: AnswerSubject::Bound { .. },
                     ..
                 }
                 | JournalOperation::Sequence { .. }

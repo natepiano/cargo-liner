@@ -28,6 +28,7 @@ use crate::edge::OrderingReason;
 use crate::ids::EdgeId;
 use crate::ids::EventId;
 use crate::ids::ReservationId;
+use crate::ledger::AnswerSubject;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::OrderingDirection;
@@ -334,7 +335,7 @@ pub(super) fn board_overlap_answers(
             )?,
             // `JournalOperation::Answer` without a `reservation_id` has no answering row to list.
             JournalOperation::Answer {
-                reservation_id: Some(reservation_id),
+                subject: AnswerSubject::Bound { reservation_id, .. },
                 authorizations,
                 ..
             } => authorizations.iter().try_for_each(|authorization| {
@@ -530,7 +531,7 @@ impl<'operation> ReservationAnswers<'operation> {
 fn reservation_answers(operation: &JournalOperation) -> ReservationAnswers<'_> {
     match operation {
         JournalOperation::Answer {
-            reservation_id: Some(reservation_id),
+            subject: AnswerSubject::Bound { reservation_id, .. },
             authorizations,
             ..
         } => ReservationAnswers::Bound {
@@ -538,7 +539,7 @@ fn reservation_answers(operation: &JournalOperation) -> ReservationAnswers<'_> {
             authorizations,
         },
         JournalOperation::Answer {
-            reservation_id: None,
+            subject: AnswerSubject::Unbound,
             ..
         } => ReservationAnswers::Unbound,
         _ => match operation.acquisition_authorization() {
@@ -811,6 +812,7 @@ mod tests {
     use crate::config::Enrollment;
     use crate::ids::EdgeId;
     use crate::ids::ReservationId;
+    use crate::ledger::AnswerSubject;
     use crate::ledger::CommittedActionValidation;
     use crate::ledger::JournalOperation;
     use crate::ledger::Ledger;
@@ -920,7 +922,7 @@ mod tests {
         let actor = fixture.main_actor();
         let blocker = fixture.claim(&actor, "shared.rs", ConflictAuthorization::NoConflict)?;
         let operation = JournalOperation::Answer {
-            reservation_id: None,
+            subject:        AnswerSubject::Unbound,
             scopes:         ReservationScopeSet::try_from(vec![ReservationScope {
                 path: "shared.rs".parse()?,
                 kind: ScopeKind::File,

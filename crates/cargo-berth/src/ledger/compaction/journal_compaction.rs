@@ -39,6 +39,7 @@ use crate::ledger::projection::Projection;
 use crate::ledger::projection::ProjectionError;
 use crate::ledger::replay_checkpoint::ReplayCheckpoint;
 use crate::reservation::ReservationReplayError;
+use crate::session;
 
 /// What one journal compaction did.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -431,14 +432,25 @@ impl CompactionPlan {
             .map(serde_json::from_slice)
             .collect::<Result<Vec<JournalEvent>, _>>()
             .map_err(LedgerError::JournalEncoding)?;
+        let roots = session::compaction_roots(&events);
         let kept_extents = merge_extent_observations
             .into_iter()
             .zip(0_u64..)
-            .map(|(observation, ordinal)| replay.superseded.keeps(ordinal, observation))
+            .enumerate()
+            .map(|(index, (observation, ordinal))| {
+                roots.retirements.contains(&index) || replay.superseded.keeps(ordinal, observation)
+            })
             .collect::<Vec<_>>();
-        let expired = ExpiredHistory::of(&replay, &events, &kept_extents, now, repository_root)
-            .map_err(LedgerError::JournalEncoding)?;
-        if replay.superseded.droppable_bytes == 0 && expired.is_empty() {
+        let expired = ExpiredHistory::of(
+            &replay,
+            &events,
+            &kept_extents,
+            now,
+            repository_root,
+            &roots.reservations,
+        )
+        .map_err(LedgerError::JournalEncoding)?;
+        if kept_extents.iter().all(|keep| *keep) && expired.is_empty() {
             return Ok(CompactionPlanning::Unchanged(expired.basis));
         }
         let original = JournalRecords {
@@ -717,6 +729,84 @@ mod tests {
                 "retained dependency keeps all historical integration witnesses and scoped-patch evidence"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_keeps_the_retirement_of_the_last_selected_reservation()
+    -> Result<(), Box<dyn Error>> {
+        let template = journal::fold_sequence_events()?
+            .into_iter()
+            .find(|event| matches!(event.operation, JournalOperation::Claim { .. }))
+            .ok_or("claim fixture")?;
+        let session = "compaction-session".parse()?;
+        let first = ReservationId::new();
+        let released = ReservationId::new();
+        let expired = ReservationId::new();
+        let old: RecordedAt = "2020-01-01T00:00:00.000Z".parse()?;
+        let mut events = Vec::new();
+        for id in [first, released, expired] {
+            let mut operation = template.operation.clone();
+            if let JournalOperation::Claim {
+                reservation_id,
+                authorization,
+                ..
+            } = &mut operation
+            {
+                *reservation_id = id;
+                **authorization = ConflictAuthorization::NoConflict;
+            }
+            let owner = (id == first).then(|| Clone::clone(&session));
+            let mut claim = crate::session::with_test_harness_session(owner, || {
+                JournalEvent::for_operation(
+                    template.actor.clone(),
+                    ProjectionGeneration::from(0),
+                    operation,
+                )
+            });
+            claim.at = old.clone();
+            events.push(claim);
+            if id == first {
+                continue;
+            }
+            if id == released {
+                let mut selected = template.clone();
+                selected.event_id = EventId::new();
+                selected.operation = JournalOperation::SelectSessionReservation {
+                    session_id:     session.clone(),
+                    reservation_id: id,
+                };
+                events.push(selected);
+            }
+            let mut release = template.clone();
+            release.event_id = EventId::new();
+            release.at = old.clone();
+            release.operation = fixtures::operation(&serde_json::json!({
+                "op": "release", "reservation_id": id,
+                "disposition": {"kind": "retired_orphan", "evidence": "expired fixture"}
+            }))?;
+            events.push(release);
+        }
+        let mut anchor = template;
+        anchor.event_id = EventId::new();
+        anchor.operation = JournalOperation::Renew {
+            reservation_id: first,
+        };
+        events.push(anchor);
+        for (index, event) in events.iter_mut().enumerate() {
+            event.projection_generation = ProjectionGeneration::from(u64::try_from(index)? + 1);
+        }
+        let fixture = CompactionFixture::holding(events)?;
+        fixture.ledger.compact_journal()?;
+        let replay = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        let reservations = replay.reservations?;
+        assert!(reservations.reservation(first).is_ok());
+        assert!(reservations.reservation(released).is_ok());
+        assert!(reservations.reservation(expired).is_err());
+        assert!(replay.coordination_events.iter().any(|event| matches!(
+            &event.operation,
+            JournalOperation::SelectSessionReservation { reservation_id, .. } if *reservation_id == released
+        )));
         Ok(())
     }
 
