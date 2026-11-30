@@ -1465,7 +1465,7 @@ Runs before Phase 65 (showrunner 2026-11-30 00:25 EST).
 1. `cargo-mend` reads the tree's rustc version before any other work: `rustc -vV` in the invocation folder, so the rustup pin applies.
 2. When the version equals the build rustc version, mend runs as now.
 3. Otherwise it runs `cargo-mend-<version>` from the folder of its own executable, with the same arguments, and exits with its status.
-4. When that binary is missing, mend stops with one line that names the tree's rustc version, the missing binary and the install command. It never checks with the wrong rustc.
+4. When that binary is missing, mend runs as now with its build rustc, with the same exit code and findings. It prints one stderr line that names the missing build and its install command. This keeps the Phase 2l behavior that nate checked: a tree pinned to another release passes with no E0514 (showrunner 2026-11-30 00:39 EST).
 5. The dispatch runs only in the cargo subcommand entry. The driver and wrapper modes never dispatch. A versioned binary never dispatches again.
 6. `build.rs` records the build rustc version next to `MEND_BUILD_SYSROOT`.
 7. README: the install steps for two builds.
@@ -1477,4 +1477,4 @@ Runs before Phase 65 (showrunner 2026-11-30 00:25 EST).
 
 **Workers:** 1 writer.
 
-**Verification:** check, lint and test for cargo-mend. Tests cover: same version runs, other version runs the named binary, missing binary fails with the stop line. No test spends seconds.
+**Verification:** check, lint and test for cargo-mend. Tests cover: same version runs, other version runs the named binary, missing binary runs as now and prints the stderr line. The Phase 2l smoke tests stay unchanged. No test spends seconds.
