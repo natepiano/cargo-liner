@@ -498,6 +498,7 @@ fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
 )]
 mod tests {
     use std::collections::HashSet;
+    use std::convert::Infallible;
     use std::fs;
 
     use chrono::DateTime;
@@ -1153,7 +1154,7 @@ future_parameter = 41
         assert!(path.is_dir());
     }
 
-    enum TestIdentity {}
+    struct TestIdentity(Infallible);
 
     impl AppIdentity for TestIdentity {
         const BINARY_NAME: &'static str = "favorites-test";

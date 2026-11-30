@@ -1047,49 +1047,50 @@ The copies are deleted. No source changes.
 - The new row fails before the fix and passes after it.
 - No changed test takes one second or more.
 
-### Phase 51 — a release of merged work frees its board slot  · status: todo
+### Phase 51 — a release of merged work frees its board slot  · status: done
+
+#### As-built
+
+- A release of a reservation whose own work is on its target frees the slot. The first release and a resnapshot never move the protected tip onto a commit that recorded boundaries prove is another reservation's work.
+- A reservation whose protected tip reaches its target releases itself in the reconciliation transaction, with no 24 h activity wait. The edit retry sees the release in the retained replay.
+- Ownership uses the current journal: claim starts at the observed HEAD, checkpoints, protected tips and Git ancestry. There is no commit ownership record. Ambiguous ownership (two claims at one start, a mixed history) keeps the reservation protected.
+- Pending work that a later live reservation holds does not keep an earlier reservation outstanding. A missing target never settles a partial landing.
+- By ruling 3, an uncheckpointed commit outside the reservation's scope does not hold the slot once the protected tip is on the target.
+
+**Files:**
+- `crates/cargo-berth/src/reservation/phase_boundary.rs` — ownership boundaries from the journal and ancestry.
+- `crates/cargo-berth/src/verb/release.rs` — first-release tip choice and the resnapshot guard.
+- `crates/cargo-berth/src/reconcile.rs`, `crates/cargo-berth/src/reservation/evidence.rs` — self-release on an integrated tip and pending-work settlement.
+- `crates/cargo-berth/tests/lifecycle.rs`, `crates/cargo-berth/tests/board.rs` — the `01a1e826` and `01a1e968` rows and the ownership rows.
+
+**Binds later work:** Phase 51b owns the remaining interleaved-history cases. Never release a reservation on ambiguous ownership.
+
+**Gotchas:** Declined as unlikely for one user: B rebases a commit that A already merged; A's next release can then retain B's original commit.
+
+### Phase 51b — a release never takes another reservation's work in an interleaved history  · status: todo
 
 #### Work Order
 
-**Goal:** a reservation whose work is on its target frees its board slot when it is released, or when its protected tip reaches the target. A release never protects commits that are not the reservation's own work. Source: the showrunner, 2026-11-20, from a spacetime showrunner report.
+**Goal:** close the five closure-review cases that Phase 51 moved here by the landing rule. Source: Phase 51 closure review pass 3, 2026-11-25.
 
 **Spec:**
-1. The fault, from the hana_catalyst worktrees on 2026-11-20 (`maximum_reservations = 128`):
-   - The board was full, and every claim got `reservation_limit_reached`.
-   - The fps reservation `01a1e826-4107-7e13-8d24-b9a8d4054d1d` held fps Phase 1. That work merged into spacetime as `6404721d79`.
-   - `cargo-berth release 01a1e826-4107-7e13-8d24-b9a8d4054d1d` printed "now retains protected tip c25d254610...; pending paths: ... (29 paths)". The status became outstanding and still counted as live.
-   - The release took a new snapshot at the branch tip `c25d254610`, which also holds unmerged Phase 2 work. The release extended the protection.
-   - The board now shows `01a1e826` as `released_after_checkpoint`, protected tip `c25d254610f9f7c5d145cd1503bdb423ff5d87df`, merge extent protected against target `9ba7507245bb5ee72c660ab8a882de34cd9d7ef0`.
-2. Second case: the spacetime-server reservation `01a1e968-c074-7d80-b520-9b9edd026988` (Phase 2, merged). A plain release took a snapshot of the unmerged tip `6eb35ba526`. After `release --keep-work`, it reads `released_after_checkpoint`, `kept_on_branch`.
-3. Today only `resolve <id> --integrated-as <sha>` frees a merged reservation. A holder does not release itself when its tip reaches the target. `01a1f522` released itself only after 24 h with no owner activity.
-4. First write a cargo-berth test that reproduces the `01a1e826` case and fails before the fix. Name the function and the value that pick the new tip. A lead: `checkpoint_operation` in `crates/cargo-berth/src/verb/release.rs` takes `protected_tip` from `git::reservation_checkpoint_commits`.
-5. The showrunner's ruling:
-   - A release of a reservation whose work is on its target frees the slot at once.
-   - A release never moves the protected tip onto commits that are not the reservation's own work.
-   - A reservation whose protected tip becomes an ancestor of its target releases itself at once, with no 24 h activity wait.
-6. Add the second case as a row of the same test.
-7. Background: `~/.claude/projects/-home-natepiano-rust-hana/memory/cargo-berth-coordination.md` records the same behavior. Read it only.
+1. B claims `b.rs`, commits R and stays active. A claims `a.rs` at R in the same checkout. B commits Q, and A commits P on Q. A's first release must not retain Q (`reservation/phase_boundary.rs`, the older-claim skip).
+2. B commits Q in another checkout. A takes an authorized overlap at S with `--head Q`, merges Q and commits P. A's first release must not retain Q (`verb/release.rs`, the foreign-commit check uses the supplied start).
+3. A checkpoints P and has a pending edit. B claims while HEAD is P. A commits Q, and the target takes only P. Q is A's work, and A must not be released (`reservation/phase_boundary.rs`, B's end at the shared HEAD).
+4. A full landing with a deleted target settles against `main` (`reconcile.rs`, test `tests/board.rs:200` requires it). Decide with the showrunner whether a missing target keeps the reservation and its alert; it is baseline behavior.
+5. Restore the gate test check of board evidence with pending edits (`tests/gate.rs`, the restore of `src` before the board check).
+6. Write each case as a failing test first.
 
-**Constraints from prior phases:**
-- `RetainedReservationSet::apply_evidence` skips `target_proof_commits` for `ProtectedTipAncestor` revalidations after release. Keep the released tip and earlier proof commits available to `cross_target_predecessor_evidence`.
-- Phase 56b passes the edit check's `Ledger` into `reconcile_for_check`. Keep automatic releases in that reconciliation transaction so the edit retry sees them in the retained replay.
+**Constraints from prior phases:** Keep the Phase 51 rulings and the ownership rule: ambiguous ownership keeps the reservation protected.
 
 **Files:**
-- `crates/cargo-berth/src/verb/release.rs` — the release and checkpoint tip choice
-- `crates/cargo-berth/src/git/` — `reservation_checkpoint_commits` and reachability
-- `crates/cargo-berth/src/reservation/` — the live count and the self-release on an integrated tip
-- `crates/cargo-berth/src/reconcile.rs` — when reconcile owns the self-release
-- `crates/cargo-berth/tests/lifecycle.rs` — the release test
+- `crates/cargo-berth/src/reservation/phase_boundary.rs`, `crates/cargo-berth/src/verb/release.rs`, `crates/cargo-berth/src/reconcile.rs`, `crates/cargo-berth/tests/`
 
 **Workers:** 1 writer.
-- `impl`: all files.
-
-**State:** none.
 
 **Verification:**
 - `verify.sh check cargo-berth`, `verify.sh test cargo-berth`, `verify.sh lint cargo-berth`.
-- The new test fails before the fix and passes after it.
-- No changed test takes one second or more.
+- Each new test fails before the fix. No changed test takes 1 s or more.
 
 ### Phase 52 — a Mac handler sees each config change at once, also under load  · status: todo
 
@@ -1165,34 +1166,16 @@ The copies are deleted. No source changes.
 
 **Ruled out:** "any glob blocks the import" — it dropped the finding in 1032 of 2344 hana files; a whole-file word scan for the `inline_path_qualified_type` footprint — it blocks `crate::a::Foo::new()` beside an inline `crate::a::Foo`.
 
-### Phase 55 — a cargo-berth hold answer names only paths in the holder's scope  · status: todo
+### Phase 55 — a cargo-berth hold answer names only paths in the holder's scope  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** when cargo-berth refuses a write because another reservation holds a path, it names a holder only for paths in that holder's scope. Source: the style unit via the showrunner, 2026-11-23.
+- No cargo-berth change. cargo-berth's edit check matches a foreign holder by its merge extent (`Reservation::protection_in_worktree`, `reservation/record.rs`). That extent held no coverage path.
+- The fault is in the mac_test write-back filter under `~/.claude`. `scripts/lib/berth_board.py` reads only the declared `scopes` and drops the merge extent. `scripts/mac_test/fix_return.py` `hold_filter` then matched the holder's declared `tree:crates/cargo-style` against the coverage files.
+- A read-only probe reproduced the exact message. With the recorded merge scopes, the filter kept all four files.
+- Routed to the showrunner on 2026-11-25 for the `~/.claude` owner: read the board's merge extent, match foreign holders by it, and add a regression in `scripts/mac_test/test_fix_return.py`.
 
-**Spec:**
-1. The fault: a mac_test write-back step in worktree `style/s4-sites-regex` or `s4-coverage` said: "not written: crates/cargo-style/src/coverage/{comparison,ledger,lint,mod}.rs is held by reservation 01a1f42e-39a1-7450-a4f3-3f4f92384784 (refs/heads/style-s3-footprint)".
-2. That reservation was outstanding and merge-protected at tip c2000830d. None of its 25 merge scopes holds a coverage path (`cargo-berth board --reservation 01a1f42e-39a1-7450-a4f3-3f4f92384784 --json`).
-3. Find the cause in cargo-berth: which hold rule matched these paths, and why. Fix it so the hold answer, and the hold itself, follow the holder's scope. If the hold is correct by design, make the answer name the rule that holds the path.
-4. Add a test with a merge-protected reservation and a path outside its scopes. The write is not refused for that holder.
-
-**Constraints from prior phases:**
-- `AnswerRecord` authorizes edits through `OverlapCoverage`. The reservation holds the scopes. `JournalReplay::coordination_events` keeps the full `ConflictAuthorization` for each answer.
-- In Phase 56b, `check::decide` reads the current reservation view through `Ledger::with_validated_reservations`. Keep holder selection on that view and pass the same ledger to `refusal::record`.
-
-**Files:**
-- `crates/cargo-berth/src/` — the hold check and its answer, found in step 3
-
-**Workers:** 1 writer.
-- `impl`: all files.
-
-**State:** none.
-
-**Verification:**
-- `verify.sh check cargo-berth`, `verify.sh test cargo-berth`, `verify.sh lint cargo-berth`.
-- The new test fails before the fix and passes after it.
-- No changed test takes one second or more.
+**Binds later work:** A tool that reads `cargo-berth board` matches a foreign holder by its merge extent, not by its declared scopes.
 
 ### Phase 56 — a cargo-berth hook call no longer decodes the whole replay checkpoint  · status: done
 
@@ -1293,31 +1276,32 @@ The copies are deleted. No source changes.
 
 **Gotchas:** Nextest flagged a process leak in the unchanged gate test `rewrite_marker_progress_preserves_completed_subjects_across_stale_preflights`. Review found no cause in Phase 56d.
 
-### Phase 56e — a cargo-berth edit check of an unreserved file costs under about 150 ms  · status: todo
+### Phase 56e — a cargo-berth edit check and the gate read only live reservations  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** the `pre-tool-use` edit check of a file no reservation holds costs under 150 ms CPU on the Mac release, median of 3, with the same hook answers. Source: the Phase 56d seeded measure (showrunner ruling, 2026-11-24).
-
-**Spec:**
-1. The baseline is the Phase 56d final seeded Mac release measure: 41 live worktrees, 123 reservations. Its report is `${SESSION_DIR}/phases/56d/impl_report.md`, section "Seeded Mac release measurements".
-2. In Phase 56d, a scoped edit cost about 290 ms: `acquire_first_touch` about 177 ms (it decodes incidents and coordination, about 61 ms and 14.9 MB), the first `decide` about 85 ms (reservation decode about 71 ms and 12.2 MB), and two `observe_edit_path` calls about 58 ms and 35 ms.
-3. The append transaction loads incidents and coordination only when the tail or the observation needs them. Use types, so that an unread part cannot be queried.
-4. Cut the other top costs at their cause: the second `observe_edit_path` call, and the reservation decode if it is still the largest cost. A checkpoint format change needs a design to the showrunner first.
-5. Report median CPU and read bytes for the scoped edit, the full-observation edit and the gate. Use three Mac release runs in alternating pairs on the seeded sample, before and after.
-
-**Constraints from prior phases:**
-- Keep the Phase 56b, 56c and 56d constraints. The Phase 56d As-built names them.
-- One reconciliation path. A path-limited observation never settles a holder. The allow or refuse answer equals the full-status answer.
+- Replay checkpoint format 6 has seven parts: core, live reservations and answers, settled reservations, incidents, ordering, other coordination and maintenance. A version 5 file, or a version 6 file without `claim_ids`, rebuilds through normal publication.
+- The core holds the required `claim_ids` in claim order. Each claim id is stored once. Ordering records take the next core id, and a missing or unused id is refused.
+- The edit check and the gate decode only the core and the live part, also with a claim in the journal tail. A tail claim that reuses a checkpoint id goes to complete replay, which refuses it with `DuplicateClaim`.
+- The scoped append reads no incidents or maintenance. The scoped validator gets `LiveReservationFacts`, which has only live queries. Planned settlements go to the complete transaction.
+- Only the checkpoint decoder builds `CheckpointReservationParts`. It owns the live, settled and incident parts of one checkpoint. Completion consumes it, then replays the tail.
+- Trust assumption: a decoded checkpoint holds every settled reservation and incident. A corrupted checkpoint file is out of scope.
+- Mac release, seeded sample (41 worktrees, 123 reservations), median of 3 alternating pairs:
+  - At load about 18: scoped edit 208.2 → 117.8 ms CPU, gate 76.1 → 37.5 ms. The full edit rose 444.4 → 477.5 ms.
+  - At load 21.9–24.2: scoped edit 307.3 → 205.9 ms, gate with a tail claim 105.0 → 59.6 ms.
+- Part sizes on that sample: live 3.9 MB, settled 8.3 MB, incidents 7.9 MB, ordering 5.1 MB, other coordination 2.0 MB.
 
 **Files:**
-- `crates/cargo-berth/src/` — files the profile identifies.
+- `crates/cargo-berth/src/ledger/replay_checkpoint.rs` — format 6 parts, `claim_ids`, `CheckpointReservationParts`, the gate and migration tests.
+- `crates/cargo-berth/src/ledger/journal/checkpoint_coordination.rs` — ordering records without claim ids, and their restore from the core ids. `ledger/journal.rs` moved to `ledger/journal/mod.rs`.
+- `crates/cargo-berth/src/ledger/handle.rs` — the scoped append and the deferred replay.
+- `crates/cargo-berth/src/reservation/retention.rs` — `LiveReservationFacts` and its tail fold.
+- `crates/cargo-berth/src/verb/claim/acquisition.rs` — the scoped validator on live facts.
+- `crates/cargo-berth/src/edge/graph.rs` — the edge graph from the split coordination parts.
 
-**Workers:** 1 writer.
+**Binds later work:** A query that needs settled reservations or incidents uses complete replay. Never add a settled query to `LiveReservationFacts`. A new checkpoint fact goes into one part only.
 
-**Verification:**
-- `verify.sh check cargo-berth`, `verify.sh test cargo-berth`, `verify.sh lint cargo-berth`.
-- No changed test takes 1 s or more.
+**Gotchas:** The full edit costs about 33 ms more, because it rebuilds the reservation and coordination vectors from the parts. Nextest marked `foreign_active_reservation_cannot_checkpoint_the_invoking_head` leaky in the final suite.
 
 ### Phase 57 — mend --fix names each fix it applies  · status: todo
 

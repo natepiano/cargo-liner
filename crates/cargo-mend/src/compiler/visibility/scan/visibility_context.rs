@@ -336,7 +336,7 @@ mod counter_tests {
             report_path: persistence::report_path_for_metadata(&output),
             result: None,
         };
-        rustc_driver::catch_with_exit_code(|| {
+        let _ = rustc_driver::catch_with_exit_code(|| {
             rustc_driver::run_compiler(&arguments, &mut callbacks);
         });
 
@@ -609,7 +609,7 @@ mod state_tests {
             report: persistence::report_path_for_metadata(&output),
             result: None,
         };
-        rustc_driver::catch_with_exit_code(|| {
+        let _ = rustc_driver::catch_with_exit_code(|| {
             rustc_driver::run_compiler(&arguments, &mut callbacks);
         });
         callbacks.result.context("state assertions did not run")?

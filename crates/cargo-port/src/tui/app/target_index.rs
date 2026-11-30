@@ -101,14 +101,13 @@ impl TargetDirIndex {
         let excluded: HashSet<&AbsolutePath> = exclude.iter().collect();
         self.by_target_dir
             .get(target_dir)
-            .map(|members| {
+            .map_or_default(|members| {
                 members
                     .iter()
                     .filter(|m| !excluded.contains(&m.project_root))
                     .map(|m| &m.project_root)
                     .collect()
             })
-            .unwrap_or_default()
     }
 
     fn evict_from_bucket(&mut self, target_dir: &AbsolutePath, project_root: &AbsolutePath) {
