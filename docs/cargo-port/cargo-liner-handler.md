@@ -1447,3 +1447,34 @@ The copies are deleted. No source changes.
 **Workers:** 1 writer.
 
 **Verification:** check, lint and test for cargo-mend; the fixed mend reports the 6 findings on hana c0e7beaa67 on natedev.
+
+### Phase 66 — cargo-mend checks each tree with the tree's own rustc  · status: todo
+
+Runs before Phase 65 (showrunner 2026-11-30 00:25 EST).
+
+#### Work Order
+
+**Goal:** a mend run checks each tree with the rustc that the tree pins, and never with another rustc. Source: cargo-liner (showrunner) 2026-11-30 00:20 EST: "A mend must check each tree with the tree's own rustc; it must never check with the wrong one. Every later toolchain move needs this too."
+
+**Facts:**
+1. `DriverCompiler::configure` (`compiler/build/driver_compiler.rs`) sets `RUSTC` to the rustc of mend's own build sysroot (`MEND_BUILD_SYSROOT` from `build.rs`). The tree's `rust-toolchain.toml` does not select the compiler.
+2. The 11-27 mend (built on 1.99.1) checks a 1.100.1 cargo-liner tree with rustc 1.99.1. The ported `crates/cargo-mend/src/compiler` code then fails with 24 errors (log `/tmp/claude/unit/d7820739-0dcf-4c55-a275-39f03fa1baf4/lint_after_rust_1_100.log`).
+3. hana pins 1.99.1. cargo-liner main pins 1.100.1. Both machines must hold both builds.
+
+**Spec:**
+1. `cargo-mend` reads the tree's rustc version before any other work: `rustc -vV` in the invocation folder, so the rustup pin applies.
+2. When the version equals the build rustc version, mend runs as now.
+3. Otherwise it runs `cargo-mend-<version>` from the folder of its own executable, with the same arguments, and exits with its status.
+4. When that binary is missing, mend stops with one line that names the tree's rustc version, the missing binary and the install command. It never checks with the wrong rustc.
+5. The dispatch runs only in the cargo subcommand entry. The driver and wrapper modes never dispatch. A versioned binary never dispatches again.
+6. `build.rs` records the build rustc version next to `MEND_BUILD_SYSROOT`.
+7. README: the install steps for two builds.
+
+**Install (showrunner, both machines, after the merge):**
+1. `cargo install --path crates/cargo-mend` from a 1.100.1 checkout installs `cargo-mend`.
+2. Copy it as `cargo-mend-1.100.1`.
+3. Build the same source with `cargo +1.99.1` and install it as `cargo-mend-1.99.1`.
+
+**Workers:** 1 writer.
+
+**Verification:** check, lint and test for cargo-mend. Tests cover: same version runs, other version runs the named binary, missing binary fails with the stop line. No test spends seconds.
