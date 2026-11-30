@@ -1503,7 +1503,7 @@ The copies are deleted. No source changes.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac; the alone timing of the named set, with its loads.
 
-### Phase 68 — the edit hook accepts the phase identity that holds the issuing worktree  · status: todo
+### Phase 68 — the edit hook accepts the phase identity that holds the issuing worktree  · status: done
 
 #### Work Order
 
