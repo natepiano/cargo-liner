@@ -6,6 +6,7 @@
 //! `&Framework<Self>` — both types compile only when implemented
 //! together.
 
+use core::convert::Infallible;
 use core::hash::Hash;
 
 use crate::FocusedPane;
@@ -59,4 +60,4 @@ pub trait AppContext: Sized {
 
 /// Uninhabited filler for apps that have no toast activation.
 #[derive(Clone, Debug)]
-pub enum NoToastAction {}
+pub struct NoToastAction(Infallible);

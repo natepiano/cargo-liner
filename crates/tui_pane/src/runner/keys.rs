@@ -211,7 +211,7 @@ mod tests {
         }
     }
 
-    enum TestIdentity {}
+    struct TestIdentity(std::convert::Infallible);
 
     impl AppIdentity for TestIdentity {
         const BINARY_NAME: &'static str = "runner-test";

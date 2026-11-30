@@ -2,6 +2,7 @@
 //! itself, [`PollWork`] for the work it folds in on every pass, and
 //! [`FrameProbe`] for timing the loop.
 
+use std::convert::Infallible;
 use std::io;
 use std::io::Stdout;
 use std::path::PathBuf;
@@ -183,7 +184,7 @@ pub trait FrameProbe {
 /// A [`FrameProbe`] that times nothing and writes straight to standard
 /// output.
 #[derive(Clone, Copy, Debug)]
-pub enum NoProbe {}
+pub struct NoProbe(Infallible);
 
 impl FrameProbe for NoProbe {
     type Output = Stdout;

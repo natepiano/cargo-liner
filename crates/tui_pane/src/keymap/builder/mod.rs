@@ -1455,7 +1455,7 @@ mod tests {
             let path = temp_dir.path().join("keymap.toml");
             std::fs::write(&path, toml).expect("write toml");
             let keymap = Keymap::<TestApp>::builder()
-                .load_toml(path.clone())
+                .load_toml(path)
                 .expect("load_toml must succeed")
                 .register_overlay()
                 .expect("overlay must register")

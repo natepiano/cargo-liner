@@ -490,11 +490,7 @@ fn narrow_worktree_table_keeps_its_title_and_branch_with_a_remote() -> anyhow::R
                     ahead_behind: Comparison::NotCompared,
                 })
                 .collect(),
-            remotes: RemoteRows::Listed(if with_remote {
-                vec![remote.clone()]
-            } else {
-                vec![]
-            }),
+            remotes: RemoteRows::Listed(if with_remote { vec![remote] } else { vec![] }),
             ..GitData::default()
         };
         app.panes.git.set_content(data);

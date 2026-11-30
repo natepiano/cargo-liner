@@ -99,7 +99,7 @@ impl Globals<TestApp> for TestGlobalAction {
 }
 
 /// Where the test app would keep its files.
-pub(super) enum TestIdentity {}
+pub(super) struct TestIdentity(std::convert::Infallible);
 
 impl AppIdentity for TestIdentity {
     const BINARY_NAME: &'static str = "tui-pane-favorites-test";

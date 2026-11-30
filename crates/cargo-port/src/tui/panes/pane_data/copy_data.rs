@@ -133,12 +133,11 @@ fn git_field_copy_value(data: &GitData, field: DetailField) -> String {
         DetailField::Pinned => data
             .submodule_ctx
             .as_ref()
-            .map(|context| match &context.pinned_commit {
+            .map_or_default(|context| match &context.pinned_commit {
                 PinnedCommit::Sha(sha) => sha.clone(),
                 PinnedCommit::Unreadable => GIT_UNREADABLE_LABEL.to_string(),
                 PinnedCommit::Absent => String::new(),
-            })
-            .unwrap_or_default(),
+            }),
         _ => field.git_value(data),
     }
 }

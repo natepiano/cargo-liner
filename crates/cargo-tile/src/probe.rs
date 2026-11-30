@@ -13,6 +13,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io;
@@ -426,7 +427,7 @@ impl<W: Write> Write for Counted<W> {
 /// loop is a [`frame`], each [`FramePhase`] is [`timed`] into its own
 /// column, and the terminal's output is [`Counted`] once the setup has
 /// been written.
-pub(crate) enum FrameLog {}
+pub(crate) struct FrameLog(Infallible);
 
 impl FrameProbe for FrameLog {
     type Output = BufWriter<Counted<Stdout>>;

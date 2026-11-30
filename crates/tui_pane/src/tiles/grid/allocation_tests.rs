@@ -1435,8 +1435,7 @@ fn a_cell_leaving_a_column_that_stays_closes_onto_its_floor() {
         &HeightSnap::Off,
     )
     .last()
-    .map(|piece| piece.placement.frame.clip())
-    .unwrap_or_default();
+    .map_or_default(|piece| piece.placement.frame.clip());
     assert_eq!(closed.height, 1, "only its edge remains");
     assert_eq!(
         closed.y,
