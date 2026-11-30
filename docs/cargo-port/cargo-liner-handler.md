@@ -1443,7 +1443,7 @@ The copies are deleted. No source changes.
 5. Mac mend is e697eda9e, natedev mend is 9254b3a31, both on rustc 1.99.1. No cargo-mend commit lies between them. So the revision and the rustc are ruled out for this case; the host or state on disk (mend reports in the target folder, reused by natedev copies) is left.
 
 **Spec:**
-1. Run the natedev mend source on a fresh hana copy with an empty target folder, for both cases (CI c0e7beaa67 and the bevy_brp tree). First test state on disk, then the host. Then run 6479dddd on natedev on the same hana copy. Find whether the rev or the environment (CI shell `nix develop .#ci`, `cargo install --locked --git` build, natedev binary provenance) causes the difference.
+1. Run the natedev mend source on a fresh hana copy with an empty target folder, for both cases (CI c0e7beaa67 and the bevy_brp tree). First test state on disk, then the host. Then run 6479dddd on natedev on the same hana copy. Also run the main mend 5c1006789 (1.100.1; hana CI builds this rev) on tree b44d1d198e, and report if it gives the 3 rig_look.rs:59-61 findings (hana asks, showrunner 2026-11-30 01:49 EST). Find whether the rev or the environment (CI shell `nix develop .#ci`, `cargo install --locked --git` build, natedev binary provenance) causes the difference.
 2. Fix the cause in cargo-mend. Add a test that fails before the fix.
 
 **Workers:** 1 writer.
