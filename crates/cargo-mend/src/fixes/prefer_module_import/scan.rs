@@ -548,8 +548,7 @@ fn drop_colliding_candidates(
             &naming_tokens,
             rewritten_ranges
                 .get(absolute_module)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
+                .map_or_default(Vec::as_slice),
         )
     };
     module_to_functions.retain(|_, functions| {

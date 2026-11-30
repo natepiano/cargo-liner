@@ -9,6 +9,7 @@
     reason = "the unwind test forces a failure after creating its fixture"
 )]
 
+use std::convert::Infallible;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 
@@ -34,7 +35,7 @@ use crate::theme;
 const REJECTED_FILE: &str = "broken-default-dark.toml";
 
 // This identity supplies fixture appearance defaults without reading the real configuration.
-enum ThemeNoteFixture {}
+struct ThemeNoteFixture(Infallible);
 
 fn theme_directory() -> TempDir {
     let dir = tempfile::tempdir().expect("theme directory");

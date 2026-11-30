@@ -1,5 +1,9 @@
 // `BUILD_INFO_UNKNOWN` is the fallback for unavailable build metadata.
 pub(crate) const BUILD_INFO_UNKNOWN: &str = "unknown";
+pub(crate) const BUILD_RUSTC_RELEASE: &str = env!("MEND_BUILD_RUSTC_RELEASE");
+
+pub(crate) const TOOLCHAIN_DISPATCH_ENV: &str = "MEND_TOOLCHAIN_DISPATCHED";
+pub(crate) const VERSIONED_MEND_PREFIX: &str = "cargo-mend-";
 
 // `FINGERPRINT_HEX_WIDTH` sets the width of hexadecimal fingerprints.
 pub(crate) const FINGERPRINT_HEX_WIDTH: usize = 16;

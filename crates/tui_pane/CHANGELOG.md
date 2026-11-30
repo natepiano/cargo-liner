@@ -44,6 +44,7 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ### Changed
 
+- **Breaking:** Replace `NoToastAction` with `std::convert::Infallible`. `NoProbe` is now a unit struct and still implements `FrameProbe`.
 - Rename the display hold state to `Updates::Paused`.
 - **Breaking:** Rename `CellClick` to `CellPointer` for press and wheel input.
 - **Breaking:** `TileGrid::draw_cell_view` takes `&mut self`, so it can record the drawn tile for input.

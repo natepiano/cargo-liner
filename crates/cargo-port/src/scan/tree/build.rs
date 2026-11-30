@@ -122,8 +122,7 @@ fn group_members_new(
                 .path()
                 .strip_prefix(workspace_path)
                 .ok()
-                .map(normalize_workspace_path)
-                .unwrap_or_default();
+                .map_or_default(normalize_workspace_path);
             let subdir = relative.split('/').next().unwrap_or("").to_string();
             if inline_dirs.contains(&subdir) || !relative.contains('/') {
                 String::new()

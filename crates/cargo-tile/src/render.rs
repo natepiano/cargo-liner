@@ -8172,8 +8172,7 @@ fn paint_command_reading(
     let reading = groups
         .iter()
         .find(|group| group.heading == DirectoryHeading::Lead)
-        .map(|group| group.rows.as_slice())
-        .unwrap_or_default();
+        .map_or_default(|group| group.rows.as_slice());
     let owners: Vec<_> = reading
         .iter()
         .copied()

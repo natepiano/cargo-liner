@@ -138,19 +138,16 @@ impl HttpClient {
         });
 
         // Decode `GqlRunNode` values and index their check runs by `database_id`.
-        let jobs = data
-            .as_object()
-            .map(|obj| {
-                obj.iter()
-                    .filter(|(key, _)| key.starts_with(GITHUB_GRAPHQL_RUN_ALIAS_PREFIX))
-                    .filter_map(|(_, val)| {
-                        let gql_run_node: GqlRunNode = serde_json::from_value(val.clone()).ok()?;
-                        let check_runs = gql_run_node.check_suite?.check_runs.nodes;
-                        Some((gql_run_node.database_id, check_runs))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let jobs = data.as_object().map_or_default(|obj| {
+            obj.iter()
+                .filter(|(key, _)| key.starts_with(GITHUB_GRAPHQL_RUN_ALIAS_PREFIX))
+                .filter_map(|(_, val)| {
+                    let gql_run_node: GqlRunNode = serde_json::from_value(val.clone()).ok()?;
+                    let check_runs = gql_run_node.check_suite?.check_runs.nodes;
+                    Some((gql_run_node.database_id, check_runs))
+                })
+                .collect()
+        });
 
         (Some((jobs, repo_meta_info)), signal)
     }

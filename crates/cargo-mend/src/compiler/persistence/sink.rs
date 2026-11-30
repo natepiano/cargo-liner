@@ -74,8 +74,7 @@ impl UseSiteIndex {
     pub(in crate::compiler) fn callers(&self, target_def_path: &str) -> BTreeSet<String> {
         self.0
             .get(target_def_path)
-            .map(|entry| entry.callers.keys().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|entry| entry.callers.keys().cloned().collect())
     }
 
     /// Flatten to the persisted form: one record per distinct pair, in a
