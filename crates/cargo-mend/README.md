@@ -154,30 +154,54 @@ stability guarantee and `cargo-mend` is sensitive to the exact rustc version use
 `cargo-mend` links against the compiler internals of the toolchain that builds it.
 Build each release with a compatible rustc version:
 
-| `cargo-mend`  | rustc     |
-|---------------|-----------|
-| 0.22.2+       | 1.99      |
-| 0.17-0.22.1   | 1.97-1.98 |
-| 0.16.x        | 1.96      |
+| `cargo-mend`  | rustc                       |
+|---------------|-----------------------------|
+| 0.23.0-dev    | 1.100 (from 5c1006789 on)   |
+| 0.23.0-dev    | 1.99 (45362603b and before) |
+| 0.22.2–0.22.x | 1.99                        |
+| 0.17-0.22.1   | 1.97-1.98                   |
+| 0.16.x        | 1.96                        |
 
 Install the `rustc-dev` component, then install `cargo-mend` with the stable toolchain and
 `RUSTC_BOOTSTRAP=1`.
 
-Projects can pin a different Rust release in `rust-toolchain.toml`.
-For analysis and fix validation, mend sets Cargo's `RUSTC` to the rustc executable in its build sysroot.
-Workspace members and dependencies then use the same compiler as mend's linked `rustc_driver`.
-The build sysroot must still contain `bin/rustc`; mend reports that folder if the compiler is missing.
-Commands without the mend driver, including `cargo fix` for compiler fixes, keep the project's compiler.
-
-Cargo reuses artifacts when the compiler version matches the project's version.
-When the versions differ, Cargo builds another set of dependency artifacts under separate hashes in the same target directory.
-This can increase the first run's time and disk use.
+Mend runs `rustc -vV` from `PATH` in the current directory to read the release that rustup selects.
+If the release differs from the build release, mend runs `cargo-mend-<release>` from its executable directory.
+If the matching executable is missing, Mend prints an install notice and uses its build rustc.
+For analysis and fix validation, the selected build uses the rustc in its build sysroot.
 
 ```bash
 rustup component add rustc-dev
 RUSTC_BOOTSTRAP=1 cargo +stable install --path .
 RUSTC_BOOTSTRAP=1 cargo +stable install cargo-mend --version <VERSION>
 ```
+
+### Install builds for Rust 1.100.1 and 1.99.1
+
+1. Install `rustc-dev` for both toolchains.
+
+   ```bash
+   rustup component add rustc-dev --toolchain 1.100.1
+   rustup component add rustc-dev --toolchain 1.99.1
+   ```
+
+2. From the Rust 1.100.1 checkout, install `cargo-mend` and copy it with the release name.
+
+   ```bash
+   mend_root="${CARGO_HOME:-$HOME/.cargo}"
+   RUSTC_BOOTSTRAP=1 cargo install --path crates/cargo-mend --root "$mend_root"
+   cp "$mend_root/bin/cargo-mend" "$mend_root/bin/cargo-mend-1.100.1"
+   ```
+
+3. From a checkout of commit `45362603b` (the last commit on Rust 1.99.1), install into a temporary directory. Copy the build next to `cargo-mend`.
+
+   ```bash
+   staging_dir=$(mktemp -d)
+   RUSTC_BOOTSTRAP=1 cargo +1.99.1 install --path crates/cargo-mend --root "$staging_dir"
+   cp "$staging_dir/bin/cargo-mend" "$mend_root/bin/cargo-mend-1.99.1"
+   ```
+
+The Rust 1.100.1 source uses compiler APIs that Rust 1.99.1 does not provide.
 
 ## Usage
 

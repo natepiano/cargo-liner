@@ -1,11 +1,13 @@
 use std::time::Duration;
 
+pub(super) use crate::rustc_release::RUSTC_BIN;
+pub(super) use crate::rustc_release::RUSTC_ENV;
+
 // `ANALYZING_DIR_NAME` names the directory for in-flight analysis markers.
 pub(super) const ANALYZING_DIR_NAME: &str = "mend-analyzing";
 
-// `CARGO_BIN` and `RUSTC_BIN` name the executables invoked by the driver.
+// `CARGO_BIN` names the Cargo executable invoked by the driver.
 pub(super) const CARGO_BIN: &str = "cargo";
-pub(super) const RUSTC_BIN: &str = "rustc";
 
 // `BUILD_ID_FALLBACK` and `GIT_HASH_FALLBACK` replace unavailable build fingerprint components.
 pub(super) const BUILD_ID_FALLBACK: &str = "nobuild";
@@ -79,7 +81,6 @@ pub(crate) const DRIVER_ENV: &str = "MEND_DRIVER";
 pub(super) const DRIVER_ENV_ENABLED: &str = "1";
 pub(super) const PACKAGE_ROOT_ENV: &str = "CARGO_MANIFEST_DIR";
 pub(super) const PASSTHROUGH_RUSTC_WRAPPER_ENV: &str = "MEND_PASSTHROUGH_RUSTC_WRAPPER";
-pub(super) const RUSTC_ENV: &str = "RUSTC";
 pub(super) const RUSTC_WORKSPACE_WRAPPER_ENV: &str = "RUSTC_WORKSPACE_WRAPPER";
 pub(super) const SCOPE_FINGERPRINT_ENV: &str = "MEND_SCOPE_FINGERPRINT";
 pub(super) const TOOLCHAIN_PROBES_ENV: &str = "MEND_TOOLCHAIN_PROBES";
