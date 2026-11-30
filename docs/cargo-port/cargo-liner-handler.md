@@ -1450,7 +1450,7 @@ The copies are deleted. No source changes.
 
 **Verification:** check, lint and test for cargo-mend; the fixed mend reports the 6 findings on hana c0e7beaa67 on natedev.
 
-### Phase 66 — cargo-mend checks each tree with the tree's own rustc  · status: todo
+### Phase 66 — cargo-mend checks each tree with the tree's own rustc  · status: done
 
 Runs before Phase 65 (showrunner 2026-11-30 00:25 EST).
 
