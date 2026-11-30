@@ -1014,38 +1014,20 @@ The copies are deleted. No source changes.
 
 **Ruled out:** Using a sibling's scope to satisfy a named acquisition.
 
-### Phase 50 — mend shortens a path beside a built-in attribute it does not list  · status: todo
+### Phase 50 — mend shortens a path beside a built-in attribute it does not list  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a built-in attribute in a block, such as `#[link(name = "c")]` on an `extern` block, does not stop `cargo mend --fix` from shortening the paths in that block. Source: review finding F012 of the Phase 47 change, held for its own phase at the repair-round cap. A mend bug always gets a phase.
-
-**Spec:**
-1. The fault: `BlockBindings::collect` (`crates/cargo-mend/src/fixes/inline_path_qualified_type/block_bindings.rs`) treats an attribute that is not in `BUILT_IN_ATTRIBUTES` as a possible macro. It then returns `BlockBindings::Unknown`, so mend leaves every site in the block. `#[link(name = "c")]` on an `extern` block is one case: `std::time::Duration` beside it does not shorten. This is a missed fix only. Mend never writes a wrong import here.
-2. Make `BUILT_IN_ATTRIBUTES.names` the complete list from the Rust Reference built-in attributes index (https://doc.rust-lang.org/reference/attributes.html#built-in-attributes-index). Keep it one named constant. An attribute that is not on the list still counts as a possible macro.
-3. Add `#[link(name = "c")]` on the `unsafe extern "C"` block of `unbound_first_segment` in `BLOCK_BINDINGS_SOURCE`. That fixture is the positive control: `inline_type_fix_leaves_paths_with_block_bindings` asserts that `std::time::Duration` shortens. The assert fails before the fix.
-4. Add a unit table in the `block_bindings.rs` tests: blocks with built-in attributes give `BlockBinding::Absent` for an unbound first segment. Include the `#[link(name = "c")]` `extern` block row; it fails before the fix.
-
-**Constraints from prior phases:**
-- `meta_binding` matches an attribute by `meta.path().get_ident()`, and a path with more than one segment gives `MayBind`. The Reference index lists two-segment entries in the `diagnostic` namespace (`diagnostic::on_unimplemented`, `diagnostic::do_not_recommend`). Match those on the full path.
-- `derive` and `cfg_attr` keep their own checks in `meta_binding`: `derive` accepts only `BUILT_IN_ATTRIBUTES.derives`, and `cfg_attr` checks each attribute after its predicate. A new name goes to the `_ => true` arm.
-- The existing unit test `item_macros_can_bind_the_first_path_segment` holds only `MayBind` rows. Keep it.
-- A fixture that builds a proc-macro crate takes over 1 s on the Mac. Do not add one.
-- The import-hiding checks of other mend fixes (`NamingTokens` in `facade_redirect/source_text.rs`, `ModuleImports::collides` with `RewrittenPaths`, the macro-body footprint in `inline_path_qualified_type/visitor.rs`) are not part of this change.
+- `BUILT_IN_ATTRIBUTES.names` in `block_bindings.rs` is the full Rust Reference built-in attributes index, in one constant.
+- `diagnostic::on_unimplemented` and `diagnostic::do_not_recommend` match on the full path. Every other multi-segment path gives `MayBind`.
+- `meta_binding` checks the inner attribute of `#[unsafe(...)]`, for example `#[unsafe(no_mangle)]`.
+- `derive` and `cfg_attr` keep their own checks.
 
 **Files:**
-- `crates/cargo-mend/src/fixes/inline_path_qualified_type/block_bindings.rs`
-- `crates/cargo-mend/tests/diagnostics/import_fixes.rs` — `BLOCK_BINDINGS_SOURCE`, the positive control
+- `crates/cargo-mend/src/fixes/inline_path_qualified_type/block_bindings.rs` — the full list, the `unsafe(...)` inner check, and the unit table `built_in_attributes_leave_the_first_path_segment_unbound`.
+- `crates/cargo-mend/tests/diagnostics/import_fixes.rs` — `#[link(name = "c")]` on the `unsafe extern "C"` block of `BLOCK_BINDINGS_SOURCE`, the positive control.
 
-**Workers:** 1 writer.
-- `impl`: all files.
-
-**State:** none.
-
-**Verification:**
-- `verify.sh check cargo-mend`, `verify.sh test cargo-mend`, `verify.sh lint cargo-mend`.
-- The new row fails before the fix and passes after it.
-- No changed test takes one second or more.
+**Ruled out:** a crate can rename an extern crate to `diagnostic` under `#![no_implicit_prelude]`. Mend still treats `diagnostic::*` as built-in. This case is unlikely for a single user, so it stays.
 
 ### Phase 51 — a release of merged work frees its board slot  · status: done
 
@@ -1067,60 +1049,67 @@ The copies are deleted. No source changes.
 
 **Gotchas:** Declined as unlikely for one user: B rebases a commit that A already merged; A's next release can then retain B's original commit.
 
-### Phase 51b — a release never takes another reservation's work in an interleaved history  · status: todo
+### Phase 51b — a release never takes another reservation's work in an interleaved history  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** close the five closure-review cases that Phase 51 moved here by the landing rule. Source: Phase 51 closure review pass 3, 2026-11-25.
-
-**Spec:**
-1. B claims `b.rs`, commits R and stays active. A claims `a.rs` at R in the same checkout. B commits Q, and A commits P on Q. A's first release must not retain Q (`reservation/phase_boundary.rs`, the older-claim skip).
-2. B commits Q in another checkout. A takes an authorized overlap at S with `--head Q`, merges Q and commits P. A's first release must not retain Q (`verb/release.rs`, the foreign-commit check uses the supplied start).
-3. A checkpoints P and has a pending edit. B claims while HEAD is P. A commits Q, and the target takes only P. Q is A's work, and A must not be released (`reservation/phase_boundary.rs`, B's end at the shared HEAD).
-4. A full landing with a deleted target settles against `main` (`reconcile.rs`, test `tests/board.rs:200` requires it). Decide with the showrunner whether a missing target keeps the reservation and its alert; it is baseline behavior.
-5. Restore the gate test check of board evidence with pending edits (`tests/gate.rs`, the restore of `src` before the board check).
-6. Write each case as a failing test first.
-
-**Constraints from prior phases:** Keep the Phase 51 rulings and the ownership rule: ambiguous ownership keeps the reservation protected.
+- A first release checks the commit range from the holder's observed claim HEAD to the candidate tip. A path in an earlier live reservation's scope, or pending work of an outstanding or kept checkpoint from the same checkout, makes the candidate ambiguous, and the reservation stays active.
+- The foreign-commit check starts at the observed claim HEAD, also when the claim used `--head`. Direct release and reconciliation use the same selector. An import proof (`git/paths.rs`) admits a merged foreign commit only on a linear candidate with the correct merge-parent direction.
+- A later claim proves ownership of a suffix only when it owns the suffix paths exclusively. A claim at the protected tip alone proves nothing.
+- Kept work after a checkpoint is the typed `KeptWork` state (`reservation/lifecycle.rs`): a known tip, a plan hold transfer, or unknown. Fold format 9 rebuilds older replay checkpoints; legacy replay finds a hold transfer only from a `PlanShrink` claim with a `Reconciliation` release.
+- A known kept tip gets its own Git ref before the release appends; a failed ref write aborts the append. Reconciliation deletes the ref after it sees the kept tip on its target.
+- A plan hold transfer does not block the next phase checkpoint. Unknown kept work, or a missing kept object, blocks the same-checkout checkpoint.
+- A full landing with a missing target still settles against `main` (baseline, `tests/board.rs:200`).
 
 **Files:**
-- `crates/cargo-berth/src/reservation/phase_boundary.rs`, `crates/cargo-berth/src/verb/release.rs`, `crates/cargo-berth/src/reconcile.rs`, `crates/cargo-berth/tests/`
+- `crates/cargo-berth/src/reservation/phase_boundary.rs` — first-checkpoint tip, same-checkout guard, suffix ownership.
+- `crates/cargo-berth/src/reservation/lifecycle.rs`, `crates/cargo-berth/src/reservation/retention.rs` — `KeptWork` and its replay.
+- `crates/cargo-berth/src/verb/release.rs`, `crates/cargo-berth/src/ledger/handle.rs`, `crates/cargo-berth/src/git/refs.rs` — kept-tip record and ref.
+- `crates/cargo-berth/src/reconcile.rs` — kept-tip ref cleanup and the shared selector.
+- `crates/cargo-berth/tests/lifecycle.rs`, `crates/cargo-berth/tests/hooks.rs`, `crates/cargo-berth/tests/gate.rs` — interleaved-history, hold-transfer, pruned-tip and gate-retry rows.
 
-**Workers:** 1 writer.
+**Binds later work:** Never treat an absent object as excluded work. A kept-tip ref lives until its tip is on the target.
 
-**Verification:**
-- `verify.sh check cargo-berth`, `verify.sh test cargo-berth`, `verify.sh lint cargo-berth`.
-- Each new test fails before the fix. No changed test takes 1 s or more.
+**Gotchas:** Gate fixtures run refusal, predecessor release, landing and retry in one repository; Nextest starts the fixture cache empty.
 
-### Phase 52 — a Mac handler sees each config change at once, also under load  · status: todo
+**Ruled out:** a checkpoint fallback when the kept tip is missing (it can include foreign work); declined as unlikely for one user: a branch switch with a `--no-ff` merge of the holder's commit, and shared rebases.
 
-#### Work Order
+### Phase 51c — repository fixtures and kept releases leave no stale state  · status: done
 
-**Goal:** on the Mac, cargo-handler applies a change to a watched config file within 500 ms at any load, and never misses one. Source: the showrunner, 2026-11-21: "A config change that arrives 2 s late or never is a wrong result."
+#### As-built
 
-**Spec:**
-1. The fault, from phase ci1 (commit 47f4b125b): a raw FSEvents probe at Mac load 34.49 on 12 CPUs did 16 atomic renames. 6 reached the callback within 500 ms, 2 after about 2 s, and 8 not within 2.5 s. A notify trace in `config_watch.rs` showed the same gap before the reader channel. The fault is in OS delivery through FSEvents, not in the handler.
-2. First write a Mac reproduction that fails on main: a repeated atomic replacement of a watched config file under load, with the 500 ms limit. The ci1 opt-in native Mac watcher test is the start point.
-3. Fix it at the cause. A lead: notify's `macos_kqueue` feature, which watches the file descriptor and does not use FSEvents. The workspace `notify` entry is shared, so a feature change also reaches cargo-port: measure the cargo-port watchers too, or limit the change to cargo-handler. Name the choice and the reason.
-4. CPU cost ranks first. Measure the CPU of an idle Mac handler (and an idle Mac cargo-port, if it changes) before and after the change: 3 or more pairs, median change and spread.
-5. After the fix, make the native Mac watcher test a default test again, and keep it under 1 s.
+- Repository fixtures never reuse a recorded gate result outside Nextest; a standalone run builds fresh observations.
+- The other-checkout first-checkpoint guard checks the recorded checkpoint and the kept tip (identical tips once). A missing kept object still blocks the checkpoint.
+- Compaction keeps a kept release while a live reservation has a different or unrecorded target. It drops one only when the kept ref is absent and Git proves the kept tip and any recorded checkpoint reached the release target (`ledger/history.rs`).
+- The journal separates an open failure from a write or sync failure. A kept release whose append fails at open deletes its kept-tip ref, if the ref still points to the prepared tip. After a write or sync failure the ref stays, because replay can still accept the release.
 
 **Files:**
-- `Cargo.toml` and `crates/cargo-handler/Cargo.toml` — the notify features
-- `crates/cargo-handler/src/config_watch.rs` — the config watcher
-- `crates/cargo-handler/src/render/word_click_tests.rs` — the native watcher test
-- `crates/cargo-port/src/watcher/` and `crates/cargo-port/Cargo.toml` — only if the feature reaches cargo-port
+- `crates/cargo-berth/src/reservation/phase_boundary.rs` — the other-checkout guard.
+- `crates/cargo-berth/src/ledger/history.rs`, `crates/cargo-berth/src/ledger/compaction/` — kept-release retention.
+- `crates/cargo-berth/src/ledger/handle.rs`, `crates/cargo-berth/src/ledger/journal/mod.rs`, `crates/cargo-berth/src/git/refs.rs` — append failure kinds and ref cleanup.
+- `crates/cargo-berth/tests/lifecycle.rs`, `crates/cargo-berth/tests/gate.rs`, `crates/cargo-berth/tests/recorded_templates.rs` — the regression rows.
 
-**Workers:** 1 writer.
-- `impl`: all files.
+**Gotchas:** A kept ref with no recorded release only keeps a commit alive; deleting a ref whose release replay can accept strands the release.
 
-**State:** none.
+**Ruled out:** declined as unlikely for one user: a fetch that rewrites the upstream while compaction runs.
 
-**Verification:**
-- `verify.sh check`, `verify.sh test` and `verify.sh lint` for cargo-handler, and for cargo-port when it changes, on the Mac and on natedev.
-- The reproduction fails on main and passes after the fix.
-- The idle CPU pairs show no increase, or the reply names the cost.
-- No changed test takes one second or more.
+### Phase 52 — a Mac handler sees each config change at once, also under load  · status: done
+
+#### As-built
+
+- On macOS, `config_watch/macos.rs` watches the config file through kqueue directly (`kqueue` 1.2.1, a macOS-only handler dependency). It registers the new inode before it reads a replacement. The workspace `notify` features do not change, so cargo-port keeps its notify backend.
+- A symlink entry keeps its directory watches when the target is missing. The file watch re-arms when the target returns.
+- `config_watch/word_highlight_updates.rs` keeps the parser and the delivery channel. On drop it closes a stop socket that wakes kqueue, then joins the reader.
+- The native watcher tests in `render/word_click_tests.rs` run by default on macOS: 16 atomic replacements, symlink target replacements, a target moved aside and restored, and a moved config directory. The slowest takes 0.058 s.
+- Main failed only for a symlink target outside the watched directory. The plain path passed 192 stressed replacements.
+- Cost: idle Mac handler CPU rose by a median of 0.00476 percentage points over three pairs (range +0.00237 to +0.00793).
+
+**Files:**
+- `Cargo.toml`, `Cargo.lock`, `crates/cargo-handler/Cargo.toml` — the kqueue dependency
+- `crates/cargo-handler/src/config_watch/mod.rs`, `macos.rs` (new), `word_highlight_updates.rs` (was `config_watch.rs`)
+- `crates/cargo-handler/src/render/word_click_tests.rs`
+
+**Ruled out:** two replacements that revert the file before the reader runs publish no change. The final contents are correct.
 
 ### Phase 53 — cargo-berth hooks stop rewriting the whole replay checkpoint  · status: done
 
@@ -1303,65 +1292,39 @@ The copies are deleted. No source changes.
 
 **Gotchas:** The full edit costs about 33 ms more, because it rebuilds the reservation and coordination vectors from the parts. Nextest marked `foreign_active_reservation_cannot_checkpoint_the_invoking_head` leaky in the final suite.
 
-### Phase 57 — mend --fix names each fix it applies  · status: todo
+### Phase 57 — mend --fix names each fix it applies  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** after `mend --fix`, the output names the file and line of each fix it applied, so a reader can check each fix without a second run. Source: the showrunner, 2026-11-23.
-
-**Spec:**
-1. The fault (hana lint copy, 2026-11-23): mend printed only `mend: applied 11 import fix(es)` and `No findings.` No line named a file or a line, so a second run without `--fix` was needed to find the 11 fixes.
-2. After the count notice, print one line per applied fix: the path, the line, the finding kind, and the text before and after where it is short. Use the location the finding had before the fix.
-3. Apply this to every fix kind the count notice names (import fixes, annotation rewrites, `pub use` fixes).
-4. Keep the count notice as it is. A run that applies no fix prints no new line.
-
-**Files:**
-- `crates/cargo-mend/src/reporting/outcome.rs` — the count notice (`"import fix(es)"`)
-- `crates/cargo-mend/src/fixes/runner/apply.rs` and `crates/cargo-mend/src/fixes/runner/chain.rs` — apply and validate the fix passes
-- `crates/cargo-mend/src/fixes/imports/import_scan.rs` — the validated fix set and the edit writer
-- `crates/cargo-mend/tests/diagnostics/import_fixes.rs` — the output test for applied fixes
-
-**Workers:** 1 writer.
-- `impl`: all files.
-
-**State:** none.
-
-**Verification:**
-- `verify.sh check cargo-mend`, `verify.sh test cargo-mend`, `verify.sh lint cargo-mend`.
-- A test applies two fixes in two files and checks one output line for each, with its path and line.
-- No changed test takes one second or more.
-
-### Phase 58 — mend keeps its findings in blocks with assert and other macros that bind no name  · status: todo
-
-#### Work Order
-
-**Goal:** mend reports a qualified path in a block that holds a standard macro which binds no name, such as `assert!`. It skips the block only for a macro that can bind a name. Source: the hana mend check, 2026-11-23 (research at `${SESSION_DIR}/tmp/mend-hana-research.md`).
-
-**Spec:**
-1. The fault, part 1 (Phase 47, 105aec11c): `BlockBindings::collect` returns `Unknown` for any block with a statement macro (`Stmt::Macro` or `Expr::Macro`). `lookup` then returns `MayBind` for every name in that block, and `check_path` drops the path. So nearly every qualified path in a test fn body gets no finding. On hana init/catalyst 6147f7fcd9 this also changed which sites mend saw, so the count of fixes changed from 0 to 11.
-2. The fault, part 2 (Phase 54, f19a0c2a9): `record_macro_footprint` adds a PascalCase path start in a macro body to `bare_type_names`. `find_collision_names` then blocks the import, also when the name in the macro resolves to the same item through an existing import. Example: `TooltipPhase` in an `assert_eq!` body in `crates/hana_diegetic/src/widgets/tooltip/placement/screen.rs` (lines 1270-1271) blocks a correct fix at line 124.
-3. Fix part 1: name the standard macros that bind no name in the block (`assert`, `assert_eq`, `assert_ne`, `debug_assert*`, `panic`, `unreachable`, `todo`, `print*`, `eprint*`, `format`, `write*`, `vec`, `matches`, and the `log` and `tracing` macros). A block with only these macros keeps its bindings `Known`. Any other macro keeps `Unknown`.
-4. Fix part 2: a macro-body name does not block the import when the new import names the same item that the name resolves to in that scope.
-5. Keep the Phase 47 positive control (`unbound_first_segment` in `BLOCK_BINDINGS_SOURCE`, `tests/diagnostics/import_fixes.rs`) and the Phase 54 glob tests passing.
-
-**Constraints from prior phases:**
-- In a scope with a glob, a new module binding collides only if the file uses the name outside the rewritten paths. Include macro bodies in this check. Blocking all glob scopes dropped the finding in 1,032 of 2,344 Hana files.
+- After the count notice, `mend --fix` prints one detail line per applied fix: the path, the line, the finding kind, and the short text before and after. A snippet is 80 bytes or less (`reporting/constants.rs`); a snippet with control characters or backticks is left out.
+- `reporting/outcome.rs` stores the finding location and the edit text. Each detail pairs a location with the edit made in that same file, so a facade fix shows the caller rewrite, the facade deletion and the visibility change on their own lines.
+- `fixes/imports/chain_edits.rs` (new) maps each edit of a re-export chain to the original source. A chain reports only the final edits written to disk.
+- `fixes/runner/apply.rs` publishes details after validation. `chain.rs` keeps them across chain steps and drops them for restored proposals.
+- Import fixes, annotation rewrites and `pub use` fixes record their finding location. The count notice keeps its format. A run with no applied fix prints no detail line.
+- `tests/diagnostics/import_fixes.rs` checks two fixes in two files, one line each. `pub_use_fixes.rs` checks the facade details and the chain deletion.
 
 **Files:**
-- `crates/cargo-mend/src/` — `BlockBindings` (Phase 47) and the macro footprint and collision check (Phase 54); the writer names the exact files
+- `crates/cargo-mend/src/reporting/` — `outcome.rs`, `constants.rs`, `mod.rs`; `src/main.rs`
+- `crates/cargo-mend/src/fixes/runner/` — `apply.rs`, `chain.rs`, `combine.rs`, `notices.rs`, `session_snapshot.rs`
+- `crates/cargo-mend/src/fixes/imports/` — `chain_edits.rs` (new), `import_scan.rs`, `scan.rs`, `module_imports.rs`, `mod.rs`
+- The fix scanners that record locations: `facade_redirect/`, `imports_at_top/`, `inline_path_qualified_type/process.rs`, `prefer_module_import/`, `pub_use_fixes/`, `subtree_reexport/`, `field_visibility.rs`, `narrow_pub_crate.rs`, `restricted_annotation.rs`, `unused_pub.rs`
+- `crates/cargo-mend/tests/diagnostics/` — `import_fixes.rs`, `pub_use_fixes.rs`, `pub_use_outside_subtree_fixes.rs`
 
-**Workers:** 1 writer.
-- `impl`: all files.
+### Phase 58 — mend keeps its findings in blocks with assert and other macros that bind no name  · status: done
 
-**State:** none.
+#### As-built
 
-**Verification:**
-- `verify.sh check cargo-mend`, `verify.sh test cargo-mend`, `verify.sh lint cargo-mend`.
-- A fixture test: a qualified path in a test fn with `assert!` gets its finding and fix.
-- A fixture test: a block with an unknown macro (a `macro_rules!` that binds a name) still skips the path.
-- A fixture test: a name in an `assert_eq!` body that resolves to the same item does not block the import.
-- No changed test takes one second or more.
-- Phase 54 must be on main first, because part 2 changes Phase 54 code.
+- `inline_path_qualified_type/macro_bindings.rs` lists each standard macro that binds no name once, with its allowed crate roots (`assert*`, `debug_assert*`, `panic`, `unreachable`, `todo`, `print*`, `eprint*`, `format`, `write*`, `vec`, `matches`, and the `log` and `tracing` macros). A block with only these macros keeps its bindings `Known` (`block_bindings.rs`). Any other macro keeps `Unknown`.
+- `macro_targets.rs` resolves a name in a macro body through explicit imports, globs, extern crates, and the crate root of the target that owns the file. The name blocks the new import only when it resolves to another item.
+- A declaration whose attributes are all built-in inert attributes (`doc`, `derive`, `allow`, `must_use`, `repr` and similar) keeps its known name. An attribute macro or `cfg` makes it unknown.
+- `process.rs` checks item names in the module that gets the import, so an inline test module with its own `Widget` gets no second `Widget` import.
+- Fixtures in `scan.rs` cover each case. The Phase 47 positive control and the Phase 54 glob tests stay.
+
+**Files:**
+- `crates/cargo-mend/src/fixes/inline_path_qualified_type/macro_bindings.rs`, `macro_targets.rs` (new), `block_bindings.rs`, `process.rs`, `scan.rs`, `scope.rs`, `visitor.rs`, `mod.rs`
+- `crates/cargo-mend/src/rust_syntax/module_map.rs`
+
+**Ruled out:** a PascalCase name captured by a format string, and a user `assert!` macro defined in another file. Both are unlikely for a single user, so they stay.
 
 ### Phase 59 — mend finds rustc after its toolchain folder moves  · status: done
 
@@ -1379,3 +1342,71 @@ The copies are deleted. No source changes.
 **Gotchas:** A same-version switch can keep the old build output while the old compiler remains. Mend uses the compiler that matches its linked libraries.
 
 **Ruled out:** Two Cargo builds in the regression test exceed the one-second test limit.
+
+### Phase 60 — a cargo-berth claim retry reports a publication only after it is durable  · status: done
+
+#### As-built
+
+- `ledger/publication.rs` holds the shared durable publication: write and sync a temporary file, replace the destination, then sync the directory.
+- The held-path check (`HeldCheckAcquisition::publish`, called from `verb/check.rs`) republishes the coordination-run marker and any required session index before it reports `published`.
+- A failed write or sync reports `unavailable` with its diagnostic.
+- A `PlanShrink` hold under a harness session reports `left_unmapped`. With no harness session, it reports `published`, because no entry is needed.
+- The fast check path takes no ledger mutation lock. `HeldCheckAcquisition` keeps its committed acquisition in a box for Clippy's large-variant lint.
+- `docs/cargo-berth/generated/output-contract.json` and the as-built pages `check-under-load.md`, `json-contract.md`, `phase-reservations.md` and `worktree-coordination.md` describe the new behavior.
+
+**Files:**
+- `crates/cargo-berth/src/ledger/publication.rs`, `ledger/mod.rs`, `ledger/worktree_context.rs` — durable publication.
+- `crates/cargo-berth/src/session/mod.rs` — session index publication and the `left_unmapped` report.
+- `crates/cargo-berth/src/verb/check.rs`, `verb/claim/acquisition.rs`, `output.rs` — the held-path publication.
+
+**Ruled out:** a lock-free check can restore the marker while a concurrent release removes the last reservation. The locked path publishes the marker outside the lock too. It is unlikely for a single user, so it stays.
+
+### Phase 61 — no cargo-berth test folder goes into /dev/shm  · status: done
+
+#### As-built
+
+- `crates/cargo-berth/tests/check-test-scratch.sh` has no /dev/shm selection. The scratch parent is the run's own target tmp folder, `${profile%/*}/tmp/cargo-berth-templates/private`. `CARGO_BERTH_TEST_SCRATCH_PARENT` stays as the override.
+- `tests/temporary_directories.rs` has no `memory-full` mode and no `shared_shell_scripts_restore_across_filesystems`. The cross-filesystem copy code stays, because the override can name another filesystem.
+- `scratch_wrapper_names_leaks_and_preserves_clean_panics` checks the default parent with no override in the `tmp` case, and a distinct override in the other cases. It takes under 0.5 s.
+- `git grep -n /dev/shm -- crates/cargo-berth docs/cargo-berth` finds nothing. The shared fixture cache location did not change.
+
+**Files:**
+- `crates/cargo-berth/tests/check-test-scratch.sh`
+- `crates/cargo-berth/tests/temporary_directories.rs`
+
+### Phase 62 — mend adds no import through a macro import that has the crate's name  · status: done
+
+#### As-built
+
+- `selection/metadata.rs` keeps each package's dependency names and aliases from the Cargo metadata (`PackageMetadata::dependency_names`).
+- `inline_path_qualified_type/scan.rs` gives those names to the resolver. `scope.rs` checks whether a named import exists in the module.
+- `absolutize_import_path` (`process.rs`) marks a path as ambiguous when a module import has a known crate name as its last segment. The fix leaves an ambiguous path unchanged.
+- With `use anyhow::anyhow;`, `anyhow::Error` stays as it is. With `use std::fmt;`, `fmt::Display` still becomes `std::fmt::Display`.
+- The fixture `macro_import_does_not_redirect_a_crate_path` in `tests/diagnostics/inline_path_fixes.rs` covers the crate's macro, a local macro with the same name, and the `fmt::Display` control. It failed before the fix and takes about 0.2 s.
+
+**Files:**
+- `crates/cargo-mend/src/selection/metadata.rs` — dependency names.
+- `crates/cargo-mend/src/fixes/inline_path_qualified_type/process.rs`, `scan.rs`, `scope.rs` — the ambiguity check.
+- `crates/cargo-mend/tests/diagnostics/inline_path_fixes.rs` — the regression fixture.
+
+**Ruled out:** the package's own lib name is not in the crate names, and Cargo metadata can omit a dependency's custom lib name. A path through such a name can still get a bad import, and mend then rolls back its fixes. It is unlikely for a single user, so it stays.
+
+### Phase 63 — a cargo-berth reservation move is a journalled rebind with a receipt  · status: done
+
+#### As-built
+
+- Session selections, clears, delegations and rebinds are journal facts (`ledger/journal/mod.rs`, `ledger/history.rs`). The session index is derived from them and records the journal position it holds.
+- `session/mod.rs` replays the journal into the index. Index recovery keeps every valid entry: one bad entry drops no other entry, and a legacy index-only selection stays.
+- `session/rebind.rs` (new) holds the three new verbs: `identity delegate-phase`, `identity rebind` and `identity rebind-receipt`. A receipt is committed, superseded or uncommitted.
+- `ledger/handle.rs` applies a rebind under the ledger lock. It checks authority, lifecycle, checkout and scopes. A run ID or a name suffix alone gives no authority. Different arguments for one operation ID fail.
+- Selection and clear retries after a failed index replacement repair the index and append no second record (`verb/claim/acquisition.rs`).
+- `ledger/compaction/journal_compaction.rs` keeps the records that hold each current selection and each receipt.
+- Known limit: after a failed index replacement, the check fast path for a peer-owned reservation can republish the stale index. It needs an index write failure plus a reselect of a peer-owned reservation.
+- Tests: `tests/support/session_rebind.rs` (new), `tests/answers.rs`, `tests/parallel_phases.rs`, `tests/overlap.rs`.
+
+**Files:**
+- `crates/cargo-berth/src/session/` — `mod.rs`, `rebind.rs` (new)
+- `crates/cargo-berth/src/ledger/` — `handle.rs`, `history.rs`, `mod.rs`, `record_size.rs`, `ordering_repair.rs`, `journal/mod.rs`, `journal/checkpoint_coordination.rs`, `compaction/journal_compaction.rs`
+- `crates/cargo-berth/src/` — `cli.rs`, `output.rs`, `board/answers.rs`, `edge/declaration.rs`, `edge/graph.rs`, `reservation/retention.rs`, `verb/check.rs`, `verb/claim/acquisition.rs`, `verb/claim/authorization.rs`
+- `docs/cargo-berth/as-built/` — `json-contract.md`, `parallel-phases.md`, `phase-reservations.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`
+

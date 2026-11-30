@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -6,6 +7,7 @@ use anyhow::Context;
 use anyhow::Result;
 use walkdir::WalkDir;
 
+use super::macro_targets::MacroTargets;
 use super::process;
 use super::process::OccurrenceResolutionContext;
 use super::scope;
@@ -33,11 +35,17 @@ pub(crate) fn scan_selection(
 ) -> Result<InlinePathScan> {
     let mut all_findings = Vec::new();
     let mut all_fixes = Vec::new();
+    let empty_dependency_names = BTreeSet::new();
     for package_root in &selection.package_roots {
         let source_root = package_root.join(SOURCE_DIR_SRC);
         if !source_root.is_dir() {
             continue;
         }
+        let dependency_names = selection
+            .packages
+            .iter()
+            .find(|package| &package.root == package_root)
+            .map_or(&empty_dependency_names, |package| &package.dependency_names);
         let module_map = parsed_sources.module_map(&source_root);
         for entry in WalkDir::new(&source_root)
             .into_iter()
@@ -55,6 +63,7 @@ pub(crate) fn scan_selection(
                 path,
                 &module_map,
                 parsed_sources,
+                dependency_names,
             )?;
             all_findings.extend(findings);
             all_fixes.extend(fixes);
@@ -74,6 +83,7 @@ fn scan_file(
     path: &Path,
     module_map: &ModuleMap,
     parsed_sources: &ParsedSources,
+    dependency_names: &BTreeSet<String>,
 ) -> Result<(Vec<Finding>, Vec<UseFix>)> {
     let Some(base_module_path) = module_map.scannable_module_path(source_root, path)? else {
         return Ok((Vec::new(), Vec::new()));
@@ -102,7 +112,7 @@ fn scan_file(
     let mut visitor = InlinePathVisitor {
         occurrences:            Vec::new(),
         bare_type_names:        BTreeSet::new(),
-        mod_depth:              0,
+        macro_type_names:       BTreeMap::new(),
         generic_scopes:         Vec::new(),
         conditional_attributes: ConditionalAttributes::default(),
     };
@@ -118,11 +128,16 @@ fn scan_file(
         .to_string_lossy()
         .replace('\\', "/");
 
-    let resolve_ctx = OccurrenceResolutionContext { scopes: &scopes };
+    let resolve_ctx = OccurrenceResolutionContext {
+        scopes: &scopes,
+        dependency_names,
+    };
     let resolved = visitor
         .occurrences
         .iter()
-        .map(|occurrence| process::resolve_occurrence(occurrence, &resolve_ctx, &indexed))
+        .filter_map(|occurrence| {
+            process::resolve_occurrence(occurrence, &resolve_ctx, &indexed).transpose()
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut findings = Vec::new();
     let mut fixes = Vec::new();
@@ -131,9 +146,15 @@ fn scan_file(
     let ctx = resolve_ctx.analyze_collisions(
         path,
         &display_path,
-        &visitor.occurrences,
         &resolved,
         &visitor.bare_type_names,
+        &MacroTargets {
+            names: &visitor.macro_type_names,
+            module_map,
+            source_file: path,
+            parsed_sources,
+            source: &indexed,
+        },
     );
     let import_attribute_plan = process::plan_import_attributes(&resolved);
 
@@ -153,18 +174,22 @@ fn scan_file(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
     use std::process::Command;
     use std::process::Output;
 
+    use anyhow::Context as _;
     use anyhow::anyhow;
     use tempfile::TempDir;
 
     use crate::config::DiagnosticCode;
     use crate::fixes::imports;
     use crate::fixes::imports::ImportSource;
+    use crate::fixes::imports::UseFix;
+    use crate::reporting::Finding;
     use crate::reporting::Report;
     use crate::rust_syntax::ParsedSources;
     use crate::selection::Selection;
@@ -173,6 +198,18 @@ mod tests {
     const ABSOLUTE_SHADOWED_SOURCE: &str = "use other::std;\nfn f(_: ::std::time::Duration) {}\n";
     const ABSOLUTE_DURATION_PATH: &str = "::std::time::Duration";
     const ABSOLUTE_DURATION_IMPORT: &str = "use ::std::time::Duration;";
+    const EXTERNAL_MACRO_SOURCE: &str = "
+        fn timeout(_: std::time::Duration) {}
+
+        mod tests {
+            use std::time::Duration;
+
+            #[test]
+            fn duration() {
+                assert_eq!(Duration::from_secs(1).as_secs(), 1);
+            }
+        }
+    ";
 
     #[test]
     fn absolute_paths_keep_external_identity_and_complete_highlight() -> anyhow::Result<()> {
@@ -181,8 +218,14 @@ mod tests {
         std::fs::write(&path, ABSOLUTE_SHADOWED_SOURCE)?;
         let sources = ParsedSources::default();
         let module_map = sources.module_map(dir.path());
-        let (findings, fixes) =
-            super::scan_file(dir.path(), dir.path(), &path, &module_map, &sources)?;
+        let (findings, fixes) = super::scan_file(
+            dir.path(),
+            dir.path(),
+            &path,
+            &module_map,
+            &sources,
+            &BTreeSet::new(),
+        )?;
         assert_eq!(findings.len(), 1);
         assert!(
             fixes
@@ -214,12 +257,247 @@ mod tests {
             let sources = ParsedSources::default();
             let module_map = sources.module_map(dir.path());
             let before = ImportSource::construction_count();
-            let (findings, fixes) =
-                super::scan_file(dir.path(), dir.path(), &path, &module_map, &sources)?;
+            let (findings, fixes) = super::scan_file(
+                dir.path(),
+                dir.path(),
+                &path,
+                &module_map,
+                &sources,
+                &BTreeSet::new(),
+            )?;
             assert_eq!(ImportSource::construction_count() - before, 1);
             assert!(findings.is_empty());
             assert!(fixes.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn assertion_keeps_the_inline_type_finding_and_fix() -> anyhow::Result<()> {
+        for (import, statement) in [
+            ("", "assert!(true);"),
+            ("", "std::debug_assert_eq!(1, 1);"),
+            ("", "log::info!(\"ready\");"),
+            ("use tracing::trace;", "trace!(\"ready\");"),
+        ] {
+            let source = format!(
+                "
+            {import}
+            #[test]
+            fn timeout() {{
+                {statement}
+                let _timeout: std::time::Duration = Default::default();
+            }}
+        "
+            );
+            assert_inline_type_fix(
+                &[("lib.rs", &source)],
+                "lib.rs",
+                "use std::time::Duration;",
+                "Duration",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn macro_that_imports_a_module_keeps_the_qualified_type() -> anyhow::Result<()> {
+        for name in ["import_clock", "assert"] {
+            let source = format!(
+                "
+            macro_rules! {name} {{
+                () => {{ use std::time as clock; }};
+            }}
+            fn timeout() {{
+                {name}!();
+                let _timeout: clock::Duration = Default::default();
+            }}
+        "
+            );
+            let (findings, fixes) = scan_inline_type_fixture(&[("lib.rs", &source)], "lib.rs")?;
+            assert!(findings.is_empty(), "{source}");
+            assert!(fixes.is_empty(), "{source}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assertion_with_a_reexport_keeps_the_import_of_the_same_type() -> anyhow::Result<()> {
+        let library = "
+            mod tooltip {
+                mod declaration {
+                    #[derive(Debug, PartialEq)]
+                    pub(super) enum TooltipPhase { Visible }
+                }
+                use declaration::TooltipPhase;
+                mod placement { mod screen; }
+            }
+        ";
+        let screen = "
+            fn resolve(_: super::super::declaration::TooltipPhase) {}
+
+            #[cfg(test)]
+            mod tests {
+                use crate::tooltip::TooltipPhase;
+
+                #[test]
+                fn visibility() {
+                    assert_eq!(TooltipPhase::Visible, TooltipPhase::Visible);
+                }
+            }
+        ";
+        let screen_path = "tooltip/placement/screen.rs";
+        assert_inline_type_fix(
+            &[("lib.rs", library), (screen_path, screen)],
+            screen_path,
+            "use crate::tooltip::declaration::TooltipPhase;",
+            "TooltipPhase",
+        )
+    }
+
+    #[test]
+    fn inline_module_declaration_blocks_a_duplicate_import() -> anyhow::Result<()> {
+        let source = "
+            mod other { pub(super) struct Widget; }
+
+            mod tests {
+                struct Widget;
+
+                #[test]
+                fn fixture() {
+                    assert!(true);
+                    let _: crate::other::Widget;
+                }
+            }
+
+            mod consumer {
+                fn accept(_: crate::other::Widget) {}
+            }
+        ";
+        assert_inline_type_fix(
+            &[("lib.rs", source)],
+            "lib.rs",
+            "use crate::other::Widget;",
+            "Widget",
+        )
+    }
+
+    #[test]
+    fn macro_uses_the_same_external_type_in_a_child_module() -> anyhow::Result<()> {
+        assert_inline_type_fix(
+            &[("lib.rs", EXTERNAL_MACRO_SOURCE)],
+            "lib.rs",
+            "use std::time::Duration;",
+            "Duration",
+        )
+    }
+
+    #[test]
+    fn macro_uses_the_owning_library_root_beside_a_binary() -> anyhow::Result<()> {
+        assert_inline_type_fix(
+            &[
+                ("lib.rs", EXTERNAL_MACRO_SOURCE),
+                ("main.rs", "fn main() {}"),
+            ],
+            "lib.rs",
+            "use std::time::Duration;",
+            "Duration",
+        )
+    }
+
+    #[test]
+    fn macro_uses_the_same_type_through_a_parent_glob() -> anyhow::Result<()> {
+        let types = "
+            pub(super) struct Widget;
+            impl Widget { pub(super) const VALUE: u8 = 1; }
+        ";
+        let source = "
+            mod types;
+            use types::Widget;
+
+            mod tests {
+                use super::*;
+
+                #[test]
+                fn widget() {
+                    let _: super::types::Widget;
+                    assert_eq!(Widget::VALUE, 1);
+                }
+            }
+        ";
+        assert_inline_type_fix(
+            &[("lib.rs", source), ("types.rs", types)],
+            "lib.rs",
+            "use super::types::Widget;",
+            "Widget",
+        )
+    }
+
+    #[test]
+    fn macro_uses_a_documented_type_with_derives_through_a_parent_glob() -> anyhow::Result<()> {
+        let source = "
+            mod parent {
+                /// A widget.
+                #[derive(Debug, PartialEq)]
+                pub(crate) struct Widget;
+
+                mod tests {
+                    use super::*;
+
+                    #[test]
+                    fn widget() {
+                        let _: crate::parent::Widget;
+                        assert_eq!(Widget, Widget);
+                    }
+                }
+            }
+        ";
+        assert_inline_type_fix(
+            &[("lib.rs", source)],
+            "lib.rs",
+            "use crate::parent::Widget;",
+            "Widget",
+        )
+    }
+
+    fn scan_inline_type_fixture(
+        fixture_sources: &[(&str, &str)],
+        scan_path: &str,
+    ) -> anyhow::Result<(Vec<Finding>, Vec<UseFix>)> {
+        let directory = tempfile::tempdir()?;
+        for (relative_path, text) in fixture_sources {
+            let path = directory.path().join(relative_path);
+            fs::create_dir_all(path.parent().context("fixture file has no parent")?)?;
+            fs::write(path, text)?;
+        }
+        let path = directory.path().join(scan_path);
+        let sources = ParsedSources::default();
+        let module_map = sources.module_map(directory.path());
+        super::scan_file(
+            directory.path(),
+            directory.path(),
+            &path,
+            &module_map,
+            &sources,
+            &BTreeSet::new(),
+        )
+    }
+
+    fn assert_inline_type_fix(
+        fixture_sources: &[(&str, &str)],
+        scan_path: &str,
+        import: &str,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        let (findings, fixes) = scan_inline_type_fixture(fixture_sources, scan_path)?;
+        assert_eq!(findings.len(), 1, "{scan_path}");
+        assert_eq!(
+            findings[0].diagnostic_code,
+            DiagnosticCode::InlinePathQualifiedType
+        );
+        assert_eq!(fixes.len(), 2, "{scan_path}");
+        assert!(fixes.iter().any(|fix| fix.replacement.trim() == import));
+        assert!(fixes.iter().any(|fix| fix.replacement == name));
         Ok(())
     }
 
@@ -263,8 +541,14 @@ mod tests {
         std::fs::write(&path, &text)?;
         let sources = ParsedSources::default();
         let module_map = sources.module_map(dir.path());
-        let (findings, fixes) =
-            super::scan_file(dir.path(), dir.path(), &path, &module_map, &sources)?;
+        let (findings, fixes) = super::scan_file(
+            dir.path(),
+            dir.path(),
+            &path,
+            &module_map,
+            &sources,
+            &BTreeSet::new(),
+        )?;
         assert_eq!(findings.len(), expected_findings, "{text}");
         assert_eq!(fixes.is_empty(), expected_findings == 0, "{text}");
         Ok(())
@@ -284,8 +568,14 @@ mod tests {
             let sources = ParsedSources::default();
             let module_map = sources.module_map(dir.path());
             let before = ImportSource::construction_count();
-            let (findings, fixes) =
-                super::scan_file(dir.path(), dir.path(), &path, &module_map, &sources)?;
+            let (findings, fixes) = super::scan_file(
+                dir.path(),
+                dir.path(),
+                &path,
+                &module_map,
+                &sources,
+                &BTreeSet::new(),
+            )?;
             assert_eq!(ImportSource::construction_count() - before, 1);
             assert_eq!(findings.len(), 256);
             assert!(!fixes.is_empty());
@@ -308,8 +598,14 @@ mod tests {
         let sources = ParsedSources::default();
         let module_map = sources.module_map(dir.path());
         let before = ImportSource::construction_count();
-        let (findings, fixes) =
-            super::scan_file(dir.path(), dir.path(), &path, &module_map, &sources)?;
+        let (findings, fixes) = super::scan_file(
+            dir.path(),
+            dir.path(),
+            &path,
+            &module_map,
+            &sources,
+            &BTreeSet::new(),
+        )?;
         assert_eq!(ImportSource::construction_count() - before, 1);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].source_line, line);

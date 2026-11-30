@@ -661,8 +661,7 @@ fn project_pull_request_section(app: &App, path: &Path) -> PullRequestSection {
         .project_list
         .fetch_url_for(path)
         .and_then(|url| ci::parse_owner_repo(&url))
-        .map(|repo| app.net.github.pr_check_poll_numbers(&repo))
-        .unwrap_or_default();
+        .map_or_default(|repo| app.net.github.pr_check_poll_numbers(&repo));
     repository.map_or_else(
         || PullRequestSection {
             state: PullRequestSectionState::Loading,
@@ -1096,12 +1095,8 @@ mod git_field_tests {
                             remotes: RemoteList::Unreadable,
                             ..RepoInfo::default()
                         });
-                        let after = draw_pull_request_frame(
-                            &mut app,
-                            finished.clone(),
-                            expected,
-                            dimensions,
-                        )?;
+                        let after =
+                            draw_pull_request_frame(&mut app, finished, expected, dimensions)?;
                         assert_eq!(
                             finished_frame, after,
                             "unreadable remotes retain the finished frame"

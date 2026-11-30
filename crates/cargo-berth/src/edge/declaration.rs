@@ -4,6 +4,7 @@ use super::EdgeReplayError;
 use super::OrderingCycle;
 use crate::answer::ConflictAuthorization;
 use crate::ids::EventId;
+use crate::ledger::AnswerSubject;
 use crate::ledger::JournalOperation;
 use crate::ledger::ReplayedLedgerState;
 
@@ -66,13 +67,13 @@ fn introduces_ordering(operation: &JournalOperation) -> bool {
         JournalOperation::Claim { authorization, .. } => authorization_adds_edges(authorization),
         JournalOperation::Widen { authorization, .. } => authorization_adds_edges(authorization),
         JournalOperation::Answer {
-            reservation_id: Some(_),
+            subject: AnswerSubject::Bound { .. },
             authorizations,
             ..
         } => authorizations.iter().any(authorization_adds_edges),
         JournalOperation::Sequence { .. } | JournalOperation::ResolveDefer { .. } => true,
         JournalOperation::Answer {
-            reservation_id: None,
+            subject: AnswerSubject::Unbound,
             ..
         }
         | JournalOperation::MergeExtentObserved { .. }
@@ -98,6 +99,10 @@ fn introduces_ordering(operation: &JournalOperation) -> bool {
         | JournalOperation::ConsumeForcedIntegrationPermit { .. }
         | JournalOperation::Bypass { .. }
         | JournalOperation::RebindWorktree { .. }
+        | JournalOperation::SelectSessionReservation { .. }
+        | JournalOperation::ClearSessionSelection { .. }
+        | JournalOperation::RebindSessionReservation { .. }
+        | JournalOperation::DelegatePhaseReservation { .. }
         | JournalOperation::RelocateWorktree { .. } => false,
     }
 }

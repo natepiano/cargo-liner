@@ -103,8 +103,7 @@ fn copy_selected_value(app: &mut App, clipboard: &mut impl ClipboardBackend) {
         .overlays
         .sccache_pane
         .selected_copy_value()
-        .map(|target| target.label.clone())
-        .unwrap_or_default();
+        .map_or_default(|target| target.label.clone());
     match clipboard.write_clipboard(&payload.text) {
         Ok(()) => app.show_timed_toast("Copy", format!("Copied {label}")),
         Err(reason) if reason.is_unavailable() => {

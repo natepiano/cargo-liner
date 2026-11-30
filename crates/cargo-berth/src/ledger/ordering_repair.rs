@@ -1,5 +1,6 @@
 //! Explicit, append-only retirement of one cycle-closing ordering relationship.
 
+use super::AnswerSubject;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
 use super::error::LedgerError;
 use super::error::LedgerTransactionError;
@@ -121,7 +122,7 @@ fn claim_origin(
         JournalOperation::Claim { reservation_id, .. }
         | JournalOperation::Widen { reservation_id, .. }
         | JournalOperation::Answer {
-            reservation_id: Some(reservation_id),
+            subject: AnswerSubject::Bound { reservation_id, .. },
             ..
         } => *reservation_id,
         _ => return Ok(OrderingClaimOrigin::Standalone),

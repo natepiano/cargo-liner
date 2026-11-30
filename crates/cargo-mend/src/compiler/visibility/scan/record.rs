@@ -1486,7 +1486,7 @@ enum FacadeCapability {
 fn facade_is_possible(ctx: &VisibilityContext<'_, '_>, def_id: LocalDefId) -> FacadeCapability {
     if matches!(
         ctx.tcx.def_kind(def_id),
-        DefKind::AssocFn | DefKind::AssocConst { .. } | DefKind::AssocTy | DefKind::Field
+        DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy | DefKind::Field
     ) {
         return FacadeCapability::Impossible;
     }

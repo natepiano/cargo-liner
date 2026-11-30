@@ -39,6 +39,7 @@ use crate::ids::EdgeId;
 use crate::ids::EventId;
 use crate::ids::ProjectionGeneration;
 use crate::ids::ReservationId;
+use crate::ledger::AnswerSubject;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::OrderingDirection;
@@ -246,7 +247,7 @@ impl OrderingGraph {
                     self.apply_authorization(*reservation_id, authorization, event_id)?;
                 },
                 JournalOperation::Answer {
-                    reservation_id: Some(reservation_id),
+                    subject: AnswerSubject::Bound { reservation_id, .. },
                     authorizations,
                     ..
                 } => {
@@ -310,13 +311,17 @@ impl OrderingGraph {
                 | JournalOperation::ConsumeForcedIntegrationPermit { .. }
                 | JournalOperation::Bypass { .. }
                 | JournalOperation::RebindWorktree { .. }
+                | JournalOperation::SelectSessionReservation { .. }
+                | JournalOperation::ClearSessionSelection { .. }
+                | JournalOperation::RebindSessionReservation { .. }
+            | JournalOperation::DelegatePhaseReservation { .. }
                 | JournalOperation::MergeExtentObserved { .. }
                 | JournalOperation::HolderMergeExtentObserved { .. }
                 | JournalOperation::RelocateWorktree { .. }
                 // `JournalOperation::Answer` with no `reservation_id` has no requester endpoint,
                 // so it holds nothing at integration.
                 | JournalOperation::Answer {
-                    reservation_id: None,
+                    subject: AnswerSubject::Unbound,
                     ..
                 } => {},
             }
@@ -442,7 +447,7 @@ impl OrderingGraph {
                     source:         reservation.source().clone(),
                     purpose:        reservation.purpose().clone(),
                     scopes:         reservation.scopes().clone(),
-                    lifecycle:      reservation.lifecycle().clone(),
+                    lifecycle:      reservation.lifecycle().presentation(),
                     subject:        integration_subject,
                 })
             })

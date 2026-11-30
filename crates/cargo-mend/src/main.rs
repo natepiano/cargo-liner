@@ -19,7 +19,9 @@ mod constants;
 mod fixes;
 mod reporting;
 mod rust_syntax;
+mod rustc_release;
 mod selection;
+mod toolchain_dispatch;
 
 #[cfg(test)]
 mod diagnostic_tests;
@@ -44,6 +46,7 @@ use config::FixApplication;
 use config::OperationMode;
 use config::WarningPolicy;
 use constants::BUILD_INFO_UNKNOWN;
+use constants::BUILD_RUSTC_RELEASE;
 use fixes::MendRunner;
 use reporting::BuildOutcome;
 use reporting::CARGO_TERM_COLOR_ALWAYS;
@@ -71,6 +74,11 @@ use selection::Selection;
 fn main() -> ExitCode {
     if env::var_os(DRIVER_ENV).is_some() {
         return compiler::driver_main();
+    }
+
+    if let Err(error) = toolchain_dispatch::dispatch() {
+        eprintln!("mend: {error:#}");
+        return ExitCode::from(EXIT_CODE_ERROR);
     }
 
     match run() {
@@ -108,7 +116,8 @@ fn build_info_text() -> String {
         "cargo-mend {version}\n\
          git_hash: {git_hash}\n\
          build_id: {build_id}\n\
-         build_sysroot: {build_sysroot}"
+         build_sysroot: {build_sysroot}\n\
+         build_rustc_release: {BUILD_RUSTC_RELEASE}"
     )
 }
 
@@ -354,7 +363,7 @@ fn render_outcome(
     }
 
     if let Some(notice) = outcome.notice.as_ref() {
-        eprintln!("{}", notice.render());
+        eprintln!("{}", notice.render_with_fixes(&selection.analysis_root));
     }
 
     Ok(())

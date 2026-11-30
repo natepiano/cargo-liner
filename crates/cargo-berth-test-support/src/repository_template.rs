@@ -53,10 +53,18 @@ pub(crate) fn fixture_cache_root(executable: &Path) -> PathBuf {
     let directory = executable
         .parent()
         .expect("fixture executable should have a directory");
-    let profile = if directory.file_name().is_some_and(|name| name == "deps") {
+    let profile = if directory.ends_with("deps") {
         directory
             .parent()
             .expect("test executable should have a profile directory")
+    } else if directory.ends_with("out")
+        && let Some(profile) = directory
+            .ancestors()
+            .nth(3)
+            .filter(|build| build.ends_with("build"))
+            .and_then(Path::parent)
+    {
+        profile
     } else {
         directory
     };
