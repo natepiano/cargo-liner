@@ -1526,7 +1526,7 @@ The copies are deleted. No source changes.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac.
 
-### Phase 69 — release proves a phase checkpoint beside an older active claim of the same run  · status: todo
+### Phase 69 — release proves a phase checkpoint beside other live claims of the same checkout  · status: todo
 
 #### Work Order
 
@@ -1539,12 +1539,14 @@ The copies are deleted. No source changes.
 4. The Phase 13 claim was `no_conflict` and its widens were `existing_answers_cover_every_overlap`, because claims of one run do not conflict.
 5. `phase_boundary.rs` `excludes_earlier_work` refuses any range path that an earlier `Active` claim of the same checkout overlaps, so `first_checkpoint_tip` returns `AmbiguousCheckpoint`.
 6. A checkpoint release of 01a1f095 is refused too: it has more than one later live claim in the checkout.
+7. Second case (hana, 2026-11-30 17:50 EST, not urgent): 01a22b43 (widget Phase 27) and 01a22b48 (widget Phase 44) in `/home/natepiano/worktrees/hana/widget/faces` both have `phase_start_head` 2208a245aa. The branch then fast-forwarded to init 46bbe517d7, and the checkpoints fce8e379e and 62fb6ad9b sit on top. Release of each exits 5 (`no_facts`, "Cannot prove a separate checkpoint"). `same_checkout_checkpoint_tip` refuses a live claim whose start equals this one's ("A shared start gives no evidence"). Hana closes both with `--integrated-as` after merge, so nothing waits on this case.
 
 **Spec:**
 1. Find from the ledger which paths of the range each claim owns, and why the two scopes share them.
 2. Make release prove the checkpoint for this case. The proof must still refuse work that the older claim made in the range.
 3. If the older reservation has no work left, give a release path for it that records the truth (not `--abandon` or `--keep-work`).
-4. Add tests built from the spacetime facts: the Phase 13 release succeeds; a range with the older claim's own commit is still refused.
+4. Make release prove each checkpoint of two claims with a shared start, when each claim's commits touch only its own scope. Commits brought in by a fast-forward to the target are not phase work.
+5. Add tests built from both cases: the spacetime Phase 13 release succeeds; each widget release succeeds; a range with the other claim's own commit is still refused.
 
 **Workers:** none while no-worker mode is on; the director builds it.
 
