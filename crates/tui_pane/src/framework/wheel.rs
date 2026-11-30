@@ -64,13 +64,14 @@ pub fn wheel_framework_overlay<Ctx: SettingsHost>(
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::convert::Infallible;
+
     use ratatui::layout::Rect;
 
     use super::*;
     use crate::AppContext;
     use crate::FocusedPane;
     use crate::Framework;
-    use crate::NoToastAction;
     use crate::SettingStep;
 
     struct TestHost<'a> {
@@ -80,7 +81,7 @@ mod tests {
 
     impl AppContext for TestHost<'_> {
         type AppPaneId = ();
-        type ToastAction = NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

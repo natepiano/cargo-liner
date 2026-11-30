@@ -6,6 +6,8 @@
 //! against accidental breakage when the trait or re-export layout
 //! shifts.
 
+use std::convert::Infallible;
+
 use crossterm::event::KeyCode;
 use crossterm::event::KeyModifiers;
 use tui_pane::Action;
@@ -146,7 +148,7 @@ struct CrossCrateApp {
 
 impl AppContext for CrossCrateApp {
     type AppPaneId = CrossCratePaneId;
-    type ToastAction = tui_pane::NoToastAction;
+    type ToastAction = Infallible;
 
     fn framework(&self) -> &Framework<Self> { &self.framework }
     fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

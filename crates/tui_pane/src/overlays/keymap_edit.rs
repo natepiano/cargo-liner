@@ -451,6 +451,7 @@ fn toml_value(key_sequences: &[KeySequence]) -> String {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::convert::Infallible;
     use std::path::PathBuf;
 
     use super::KeymapEditContext;
@@ -466,7 +467,6 @@ mod tests {
     use crate::KeyBind;
     use crate::Keymap;
     use crate::KeymapUiContext;
-    use crate::NoToastAction;
 
     #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     enum TestPaneId {
@@ -487,7 +487,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

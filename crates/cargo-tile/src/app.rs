@@ -1,6 +1,7 @@
 //! `App`: the state the framework borrows itself back through, per
 //! [`AppContext`].
 
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::rc::Rc;
 #[cfg(feature = "attract")]
@@ -31,7 +32,6 @@ use tui_pane::Keymap;
 use tui_pane::KeymapEditContext;
 use tui_pane::KeymapError;
 use tui_pane::KeymapUiContext;
-use tui_pane::NoToastAction;
 use tui_pane::ScrollDirection;
 use tui_pane::SettingStep;
 use tui_pane::SettingsFileSpec;
@@ -356,7 +356,7 @@ impl App {
 
 impl AppContext for App {
     type AppPaneId = AppPaneId;
-    type ToastAction = NoToastAction;
+    type ToastAction = Infallible;
 
     fn framework(&self) -> &Framework<Self> { &self.framework }
 

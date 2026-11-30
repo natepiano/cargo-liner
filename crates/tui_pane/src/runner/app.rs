@@ -2,7 +2,6 @@
 //! itself, [`PollWork`] for the work it folds in on every pass, and
 //! [`FrameProbe`] for timing the loop.
 
-use std::convert::Infallible;
 use std::io;
 use std::io::Stdout;
 use std::path::PathBuf;
@@ -37,8 +36,8 @@ pub trait TerminalApp: KeymapEditContext + SettingsHost + 'static {
     /// message the runner prints and is the executable a restart falls
     /// back to.
     type Identity: AppIdentity;
-    /// How the loop's frames are timed and its output counted.
-    /// [`NoProbe`] where nothing is.
+    /// Select how the runner measures frames and counts output.
+    /// Use [`NoProbe`] to write frames without measurements.
     type Probe: FrameProbe;
 
     /// The bindings in force.
@@ -181,10 +180,9 @@ pub trait FrameProbe {
     fn trace() {}
 }
 
-/// A [`FrameProbe`] that times nothing and writes straight to standard
-/// output.
+/// A [`FrameProbe`] that writes frames to standard output without measuring them.
 #[derive(Clone, Copy, Debug)]
-pub struct NoProbe(Infallible);
+pub struct NoProbe;
 
 impl FrameProbe for NoProbe {
     type Output = Stdout;

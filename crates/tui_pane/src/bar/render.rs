@@ -145,6 +145,7 @@ mod tests {
     //! `EditState` reachable through the in-crate test scaffolding plus
     //! focused-Toasts.
 
+    use std::convert::Infallible;
     use std::path::PathBuf;
 
     use crossterm::event::KeyCode;
@@ -197,7 +198,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = crate::NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

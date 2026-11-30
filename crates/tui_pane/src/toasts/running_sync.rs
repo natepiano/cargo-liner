@@ -117,6 +117,8 @@ fn start_running_toast<Ctx: AppContext>(
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::convert::Infallible;
+
     use super::*;
 
     struct TestApp {
@@ -125,7 +127,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = ();
-        type ToastAction = crate::NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &crate::Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut crate::Framework<Self> { &mut self.framework }

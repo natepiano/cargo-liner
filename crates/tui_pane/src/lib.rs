@@ -76,7 +76,6 @@ pub use app_config::TileView;
 pub use app_config::install_theme;
 pub use app_config::install_theme_with_parser;
 pub use app_context::AppContext;
-pub use app_context::NoToastAction;
 pub use app_settings::AppConfig;
 pub use app_settings::FrameworkSetting;
 pub use app_settings::LIST_SEPARATOR;
