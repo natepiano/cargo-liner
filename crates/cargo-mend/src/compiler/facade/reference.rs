@@ -482,7 +482,7 @@ fn module_byte_range_in_file(
     module: LocalModId,
     source_file: &Path,
 ) -> Option<Range<usize>> {
-    let (_, span, _) = tcx.hir_get_module(module);
+    let (_, span) = tcx.hir_get_module(module);
     span_byte_range_in_file(tcx, span, source_file)
 }
 

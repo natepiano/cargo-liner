@@ -693,11 +693,7 @@ pub fn handle_ci_runs_key(app: &mut App, event: &KeyEvent) {
 }
 
 fn handle_ci_enter(app: &App) {
-    let visible_runs = app
-        .ci
-        .content()
-        .map(|data| data.runs.clone())
-        .unwrap_or_default();
+    let visible_runs = app.ci.content().map_or_default(|data| data.runs.clone());
     let cursor_pos = app.ci.viewport.pos();
     if let Some(run) = visible_runs.get(cursor_pos) {
         open_url(&run.url);
