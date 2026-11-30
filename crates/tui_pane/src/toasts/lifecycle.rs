@@ -208,8 +208,7 @@ impl<Ctx: AppContext> Toasts<Ctx> {
     #[must_use]
     pub fn tracked_item_count(&self, toast_task_id: ToastTaskId) -> usize {
         self.toast_for_task(toast_task_id)
-            .map(|toast| toast.tracked_items.len())
-            .unwrap_or_default()
+            .map_or_default(|toast| toast.tracked_items.len())
     }
 
     /// Mark tracked items missing from `active_keys` as completed.

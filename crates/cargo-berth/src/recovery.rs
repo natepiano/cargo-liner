@@ -270,18 +270,18 @@ fn execute_every_incursion_resolution(
                     return ReconciliationValidation::Reject(RecoveryRejection::Replay(error));
                 },
             };
-            let incident_ids = reservations
-                .reservation(reservation_id)
-                .map(|reservation| {
-                    reservations
-                        .incursion_incidents_of_coordination_identity(reservation)
-                        .filter(|incident| {
-                            matches!(incident.status(), IncursionIncidentStatus::Outstanding)
-                        })
-                        .map(IncursionIncident::id)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
+            let incident_ids =
+                reservations
+                    .reservation(reservation_id)
+                    .map_or_default(|reservation| {
+                        reservations
+                            .incursion_incidents_of_coordination_identity(reservation)
+                            .filter(|incident| {
+                                matches!(incident.status(), IncursionIncidentStatus::Outstanding)
+                            })
+                            .map(IncursionIncident::id)
+                            .collect::<Vec<_>>()
+                    });
             if incident_ids.is_empty() {
                 return ReconciliationValidation::Reject(
                     RecoveryRejection::NoOutstandingIncursion(reservation_id),

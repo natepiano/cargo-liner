@@ -3,6 +3,8 @@
     clippy::expect_used,
     reason = "render fixtures fail immediately on setup errors"
 )]
+use std::convert::Infallible;
+
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -18,7 +20,6 @@ use crate::Framework;
 use crate::GlobalShortcutsPane;
 use crate::Globals;
 use crate::Keymap;
-use crate::NoToastAction;
 use crate::PaneFocusState;
 use crate::support::contrast;
 
@@ -27,7 +28,7 @@ struct ShortcutApp {
 }
 impl AppContext for ShortcutApp {
     type AppPaneId = ();
-    type ToastAction = NoToastAction;
+    type ToastAction = Infallible;
     fn framework(&self) -> &Framework<Self> { &self.framework }
     fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }
 }

@@ -39,6 +39,8 @@ pub trait Navigation<Ctx: AppContext>: 'static {
 
 #[cfg(test)]
 mod tests {
+    use std::convert::Infallible;
+
     use super::Navigation;
     use crate::AppContext;
     use crate::FocusedPane;
@@ -56,7 +58,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = crate::NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

@@ -409,7 +409,7 @@ fn collect_module_items(
         };
         let module_name = item_mod.ident.unraw().to_string();
         let mut child_module_path = module_path.to_vec();
-        child_module_path.push(module_name.clone());
+        child_module_path.push(module_name);
         if let Some((_, child_items)) = &item_mod.content {
             for child_module_directories in module_directories.inside_inline_module(item_mod) {
                 collect_module_items(

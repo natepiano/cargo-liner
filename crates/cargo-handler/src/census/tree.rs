@@ -257,8 +257,7 @@ pub(super) fn attach_children(
                 .collect();
             let mut nodes = table
                 .get(&row.pid)
-                .map(|process| walker.agent_nodes(process, 0, &mut visited))
-                .unwrap_or_default();
+                .map_or_default(|process| walker.agent_nodes(process, 0, &mut visited));
             nodes.extend(sessions.iter().map(|session| Node {
                 work_id:      WorkIdentity::Legacy,
                 activity:     AgentActivity::Idle,

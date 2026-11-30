@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The defaults are `markers = ["@generated", "AUTOMATICALLY GENERATED"]` and `header_lines = 5`.
 
 ### Changed
+- Select the cargo-mend build that matches the tree's rustc release. Use the current build with an install notice if the matching build is missing.
 - Diagnostic rule tests call production scans and compiler callbacks directly. CLI tests retain actual Cargo fix and validation calls.
 
 ### Fixed

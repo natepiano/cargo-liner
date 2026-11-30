@@ -2,6 +2,8 @@
 
 #![expect(clippy::expect_used, reason = "test grid placements must exist")]
 
+use std::convert::Infallible;
+
 use ratatui::layout::Position;
 use ratatui::layout::Rect;
 
@@ -9,7 +11,6 @@ use super::*;
 use crate::FocusedPane;
 use crate::HitTestRegistry;
 use crate::ModalHit;
-use crate::NoToastAction;
 use crate::TileAction;
 use crate::TileContent;
 use crate::TileFill;
@@ -40,7 +41,7 @@ struct ClickHost {
 
 impl AppContext for ClickHost {
     type AppPaneId = PaneId;
-    type ToastAction = NoToastAction;
+    type ToastAction = Infallible;
     fn framework(&self) -> &Framework<Self> { &self.framework }
     fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }
 }

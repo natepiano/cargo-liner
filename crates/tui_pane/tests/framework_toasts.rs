@@ -11,6 +11,7 @@
 )]
 
 use std::cell::Cell;
+use std::convert::Infallible;
 
 use crossterm::event::KeyCode;
 use tui_pane::AppContext;
@@ -64,7 +65,7 @@ pub struct TestApp {
 
 impl AppContext for TestApp {
     type AppPaneId = TestPaneId;
-    type ToastAction = tui_pane::NoToastAction;
+    type ToastAction = Infallible;
 
     fn framework(&self) -> &Framework<Self> { &self.framework }
     fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }

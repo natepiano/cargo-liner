@@ -16013,7 +16013,7 @@ mod tests {
                 .active_now()
                 .iter()
                 .find(|toast| toast.title() == "Lints")
-                .map(|toast| {
+                .map_or_default(|toast| {
                     toast
                         .tracked_items()
                         .iter()
@@ -16023,7 +16023,6 @@ mod tests {
                         .map(|item| item.label.clone())
                         .collect::<Vec<_>>()
                 })
-                .unwrap_or_default()
         }
 
         #[test]

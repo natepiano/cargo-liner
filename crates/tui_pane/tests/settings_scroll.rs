@@ -7,6 +7,7 @@
 )]
 mod tests {
     use std::collections::BTreeSet;
+    use std::convert::Infallible;
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -21,7 +22,6 @@ mod tests {
     use tui_pane::GlobalAction;
     use tui_pane::Keymap;
     use tui_pane::NavAction;
-    use tui_pane::NoToastAction;
     use tui_pane::PaneFocusState;
     use tui_pane::SettingsLineTarget;
     use tui_pane::SettingsPane;
@@ -37,7 +37,7 @@ mod tests {
 
     impl AppContext for SettingsApp {
         type AppPaneId = ();
-        type ToastAction = NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
 
