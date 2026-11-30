@@ -19,7 +19,6 @@ use rustc_span::def_id::LOCAL_CRATE;
 use super::analyzing::AnalyzingMarker;
 use super::constants::CARGO_PRIMARY_PACKAGE_ENV;
 use super::constants::PASSTHROUGH_RUSTC_WRAPPER_ENV;
-use super::constants::RUSTC_BIN;
 use super::settings::DriverSettings;
 use super::sweep_counters;
 use super::toolchain_probes;
@@ -27,6 +26,7 @@ use super::toolchain_probes::ProbeInvocation;
 use super::visibility;
 use super::visibility::FindingsPersistence;
 use crate::reporting::EXIT_CODE_ERROR;
+use crate::rustc_release::RUSTC_BIN;
 
 #[cfg(test)]
 mod fixture;

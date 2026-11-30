@@ -1,8 +1,5 @@
 use std::time::Duration;
 
-pub(super) use crate::rustc_release::RUSTC_BIN;
-pub(super) use crate::rustc_release::RUSTC_ENV;
-
 // `ANALYZING_DIR_NAME` names the directory for in-flight analysis markers.
 pub(super) const ANALYZING_DIR_NAME: &str = "mend-analyzing";
 
