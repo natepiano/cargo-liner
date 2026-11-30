@@ -278,8 +278,8 @@ impl ProgressWhen {
 /// is also the shape `cargo tile` reads a captured run's progress out of.
 impl Display for UnitCounter {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let filled = (PROGRESS_BAR_WIDTH.saturating_mul(self.done) / self.total.get())
-            .min(PROGRESS_BAR_WIDTH);
+        let filled =
+            (PROGRESS_BAR_WIDTH.saturating_mul(self.done) / self.total).min(PROGRESS_BAR_WIDTH);
         let head = match filled {
             0 => "",
             _ if self.done >= self.total.get() => PROGRESS_BAR_FILL,

@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use cargo_metadata::Message;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -738,14 +739,16 @@ fn prepare_fresh_cache_units(root: &Path) -> Vec<PathBuf> {
         .output()
         .expect("prepare fresh Cargo units");
     assert!(output.status.success(), "{output:?}");
-    fs::read_dir(root.join("target/debug/deps"))
-        .expect("read artifacts")
-        .map(|entry| entry.expect("read artifact").path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "rmeta")
-        })
-        .map(|path| path.with_extension("mend.json"))
+    Message::parse_stream(output.stdout.as_slice())
+        .filter_map(
+            |message| match message.expect("read Cargo artifact messages") {
+                Message::CompilerArtifact(artifact) => Some(artifact.filenames),
+                _ => None,
+            },
+        )
+        .flatten()
+        .filter(|path| path.extension() == Some("rmeta"))
+        .map(|path| path.into_std_path_buf().with_extension("mend.json"))
         .collect()
 }
 

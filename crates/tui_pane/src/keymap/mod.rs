@@ -681,6 +681,7 @@ impl<Ctx: AppContext + 'static> core::fmt::Debug for Keymap<Ctx> {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::convert::Infallible;
     use std::fs;
 
     use crossterm::event::KeyCode;
@@ -732,7 +733,7 @@ mod tests {
 
     impl AppContext for TestApp {
         type AppPaneId = TestPaneId;
-        type ToastAction = crate::NoToastAction;
+        type ToastAction = Infallible;
 
         fn framework(&self) -> &Framework<Self> { &self.framework }
         fn framework_mut(&mut self) -> &mut Framework<Self> { &mut self.framework }
