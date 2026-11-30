@@ -1452,31 +1452,14 @@ The copies are deleted. No source changes.
 
 ### Phase 66 — cargo-mend checks each tree with the tree's own rustc  · status: done
 
-Runs before Phase 65 (showrunner 2026-11-30 00:25 EST).
+#### As-built
 
-#### Work Order
+- `cargo mend` reads the tree's rustc release with one `rustc -vV` call on PATH (the rustup pin applies; `RUSTC` is not read), before any other work (`src/toolchain_dispatch.rs`, `src/rustc_release.rs`).
+- A different release runs `cargo-mend-<release>` from the folder of `current_exe` with the same arguments (exec on Unix). An environment marker stops a second dispatch. Driver and wrapper modes never dispatch.
+- A missing `cargo-mend-<release>` runs as before with the build rustc, with the same exit code and findings, and prints one stderr notice with the install command. This keeps the Phase 2l behavior (showrunner 2026-11-30 00:39 EST).
+- `build.rs` records `MEND_BUILD_RUSTC_RELEASE`; `--build-info` shows it.
+- Install: `cargo-mend` and `cargo-mend-1.100.1` from main; `cargo-mend-1.99.1` from 45362603b (the 1.100.1 source does not build on 1.99.1). README gives the steps.
+- Test edit: the `tests/moved_toolchain.rs` rustc shim also answers `-vV`; every assertion stays. The Phase 2l smoke tests are unchanged.
+- Commit: 719034e81 (checkpoint), merged to main as c4ad061ac.
 
-**Goal:** a mend run checks each tree with the rustc that the tree pins, and never with another rustc. Source: cargo-liner (showrunner) 2026-11-30 00:20 EST: "A mend must check each tree with the tree's own rustc; it must never check with the wrong one. Every later toolchain move needs this too."
-
-**Facts:**
-1. `DriverCompiler::configure` (`compiler/build/driver_compiler.rs`) sets `RUSTC` to the rustc of mend's own build sysroot (`MEND_BUILD_SYSROOT` from `build.rs`). The tree's `rust-toolchain.toml` does not select the compiler.
-2. The 11-27 mend (built on 1.99.1) checks a 1.100.1 cargo-liner tree with rustc 1.99.1. The ported `crates/cargo-mend/src/compiler` code then fails with 24 errors (log `/tmp/claude/unit/d7820739-0dcf-4c55-a275-39f03fa1baf4/lint_after_rust_1_100.log`).
-3. hana pins 1.99.1. cargo-liner main pins 1.100.1. Both machines must hold both builds.
-
-**Spec:**
-1. `cargo-mend` reads the tree's rustc version before any other work: `rustc -vV` in the invocation folder, so the rustup pin applies.
-2. When the version equals the build rustc version, mend runs as now.
-3. Otherwise it runs `cargo-mend-<version>` from the folder of its own executable, with the same arguments, and exits with its status.
-4. When that binary is missing, mend runs as now with its build rustc, with the same exit code and findings. It prints one stderr line that names the missing build and its install command. This keeps the Phase 2l behavior that nate checked: a tree pinned to another release passes with no E0514 (showrunner 2026-11-30 00:39 EST).
-5. The dispatch runs only in the cargo subcommand entry. The driver and wrapper modes never dispatch. A versioned binary never dispatches again.
-6. `build.rs` records the build rustc version next to `MEND_BUILD_SYSROOT`.
-7. README: the install steps for two builds.
-
-**Install (showrunner, both machines, after the merge):**
-1. `cargo install --path crates/cargo-mend` from a 1.100.1 checkout installs `cargo-mend`.
-2. Copy it as `cargo-mend-1.100.1`.
-3. Build 45362603b (the last main on 1.99.1) with `cargo +1.99.1` into a temporary root, and copy it as `cargo-mend-1.99.1`. The 1.100.1 source uses compiler APIs that 1.99.1 does not have (review pass 1), so one source cannot build both. A later mend fix reaches the 1.99.1 build only by a backport onto 45362603b.
-
-**Workers:** 1 writer.
-
-**Verification:** check, lint and test for cargo-mend. Tests cover: same version runs, other version runs the named binary, missing binary runs as now and prints the stderr line. The Phase 2l smoke tests stay unchanged. No test spends seconds.
+**Files:** `crates/cargo-mend/` — `build.rs`, `src/main.rs`, `src/toolchain_dispatch.rs` (new), `src/rustc_release.rs` (new), `src/constants.rs`, `src/compiler/constants.rs`, `tests/moved_toolchain.rs`, `README.md`, `CHANGELOG.md`
