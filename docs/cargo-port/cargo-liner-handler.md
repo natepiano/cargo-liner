@@ -1411,28 +1411,20 @@ The copies are deleted. No source changes.
 - `docs/cargo-berth/as-built/` — `json-contract.md`, `parallel-phases.md`, `phase-reservations.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`
 
 
-### Phase 64 — cargo-liner builds on Rust 1.100.1  · status: todo
+### Phase 64 — cargo-liner builds on Rust 1.100.1  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** the workspace builds, lints and tests on Rust 1.100.1. This is step 1 of the toolchain move. Source: List item 673 (producer dwight). nate said go on 2026-11-29 about 14:00 EST. It goes before all other handler work.
+- `rust-toolchain.toml` and `.github/workflows/ci.yml` pin Rust 1.100.1.
+- cargo-mend uses the rustc 1.100.1 compiler API. `compiler/visibility/import.rs` (new) keeps the warning spans of a grouped import and each glob in it, so a grouped `pub use child::{*};` still gives `wildcard_parent_pub_use` on the `pub use` line.
+- `fixture_cache_root` (`cargo-berth-test-support/src/repository_template.rs`) finds `target/tmp` for both Cargo 1.100 test binary layouts.
+- tui_pane: the public `NoToastAction` is removed. Apps use `std::convert::Infallible` as their `ToastAction`. `NoProbe` is a unit struct. The CHANGELOG marks this as a breaking change.
+- Clippy fixes in cargo-mend, tui_pane, cargo-tile, cargo-handler, cargo-port and cargo-berth. No allow or expect line is added.
+- Test edits keep their assertions: 3 for the new compiler API and Cargo output paths, 15 for lint, and the cargo-mend fresh-cache fixture (`tests/diagnostics/rendering.rs`), which reads `.rmeta` paths from Cargo's artifact JSON.
+- Commits: c90841b67 (early cargo-mend commit for item 673), 3d0048d45 (checkpoint).
 
-**Spec:**
-1. Port cargo-mend to the rustc 1.100.1 compiler API. It has 18 compile errors now. The rustc 1.97 port was 57 lines in 5 files.
-2. Set `rust-toolchain.toml` and `.github/workflows/ci.yml` to 1.100.1.
-3. Fix the new clippy lints in the workspace.
-4. cargo 1.100 puts integration test binaries in `target/debug/build/<crate>/<hash>/out/`. `fixture_cache_root` (`cargo-berth-test-support/src/repository_template.rs:52`) then misses `target/tmp`. Fix it in `fixture_cache_root`.
-
-**Constraints:**
-- Base: main e697eda9e.
-- Do not alter an existing test if you can avoid it. An altered test holds the merge. Tell the showrunner before you alter one.
-- Do not publish cargo-mend to crates.io. That step waits for nate.
-- No test may take one second or more.
-
-**Files:** `crates/cargo-mend/`, `crates/cargo-berth-test-support/`, `rust-toolchain.toml`, `.github/workflows/ci.yml`, and clippy fixes in any workspace crate.
-
-**Workers:** 1 writer.
-
-**Verification:**
-- `verify.sh check`, `verify.sh lint` and `verify.sh test` for the workspace on 1.100.1.
-- cargo-liner CI: Mend Check, Clippy and Build green; no new test failure. The Test Suite is red today for another reason (cargo-tile shim test, run 46205479479).
+**Files:**
+- `crates/cargo-mend/` — `compiler/` (visibility, facade, exposure, persistence, build), `fixes/`, `rust_syntax/module_map.rs`, `tests/cli_smoke.rs`, `tests/diagnostics/allowances.rs`, `tests/diagnostics/rendering.rs`
+- `crates/tui_pane/` — `app_context.rs`, `runner/app.rs`, `lib.rs`, `CHANGELOG.md`, callers and tests
+- `crates/cargo-berth-test-support/src/repository_template.rs`; clippy fixes in `crates/cargo-tile/`, `crates/cargo-handler/`, `crates/cargo-port/`, `crates/cargo-berth/`
+- `rust-toolchain.toml`, `.github/workflows/ci.yml`, `Cargo.lock`, `docs/tui_pane/as-built/app-template.md`
