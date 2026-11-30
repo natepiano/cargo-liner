@@ -17,7 +17,12 @@ mod build_script;
 
 const TEST_TOOLCHAIN: &str = "MEND_TEST_MOVED_TOOLCHAIN";
 const TEST_HOST: &str = "test-host";
-const RUSTC_SHIM: &str = "#!/bin/sh\nreadlink \"$MEND_TEST_MOVED_TOOLCHAIN\"\n";
+const RUSTC_SHIM: &str = r#"#!/bin/sh
+case "$1" in
+    -vV) printf '%s\n' 'release: 1.100.1' ;;
+    *) readlink "$MEND_TEST_MOVED_TOOLCHAIN" ;;
+esac
+"#;
 
 #[test]
 fn moved_toolchain_refreshes_cached_sysroot_and_rpaths() -> Result<()> {
