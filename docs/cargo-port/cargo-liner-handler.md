@@ -1517,11 +1517,35 @@ The copies are deleted. No source changes.
 5. The session store (`session/mod.rs` `SessionIdentityStore`) keeps each identity's mapping and its owned active reservations.
 
 **Spec:**
-1. When the session mapping names a reservation active in another worktree, the edit check reads the session's phase identities (`<session>.phase-<id>`) in the session store.
+1. When the session mapping names a reservation that is not active in the issuing worktree (active in another worktree, released or absent), the edit check reads the session's phase identities (`<session>.phase-<id>`) in the session store.
 2. If exactly one of them maps to a reservation active for its run in the issuing worktree, the edit check uses that reservation. The edit is recorded against it, not against the session's own mapping.
-3. With no such phase identity, the refusal stays. It offers no `clear-session` recovery, and it offers the holding-worktree rerun only when the path is inside the holding worktree. It names the claim under a phase identity in the issuing worktree as the recovery.
+3. With no such phase identity, the refusal stays. It offers no `clear-session` recovery and no holding-worktree rerun, because an edited path is always in the issuing worktree. Its one recovery is the claim under a phase identity in the issuing worktree.
 4. Add tests: the phase identity edit passes and records against the phase reservation; the refusal without a phase identity offers only recoveries that work.
 
 **Workers:** none (no-worker mode); the director builds it.
+
+**Verification:** check, lint and test for cargo-berth on natedev and the Mac.
+
+### Phase 69 — release proves a phase checkpoint beside an older active claim of the same run  · status: todo
+
+#### Work Order
+
+**Goal:** a phase reservation releases at its checkpoint when an older active reservation of the same coordination run, in the same worktree, holds some of the same paths. Source: cargo-liner (showrunner) 2026-11-30 16:36 EST, from spacetime: `cargo-berth release 01a2287a-ffbc-7823-a941-6b887fff42ff --json` exits 5, "Cannot prove a separate checkpoint". lfo needs this checkpoint for item 841. It runs after Phase 68 and before Phase 67.
+
+**Facts (hana ledger, read 2026-11-30 16:45 EST):**
+1. 01a2287a (spacetime Phase 13) was claimed 2026-11-29 at head 6a94d5fe. Its checkpoint commit is edf9b4faa5, with 29 changed paths.
+2. 01a1f095 was claimed 2026-11-18 in the same worktree under the same coordination run. It is still `Active`. No session maps to it now. Answers and widens kept adding paths to it until 2026-11-30.
+3. 18 of the 29 Phase 13 paths are also in the 01a1f095 scope, for example `Cargo.lock`, `crates/hana/src/main.rs` and `.github/workflows/ci.yml`.
+4. The Phase 13 claim was `no_conflict` and its widens were `existing_answers_cover_every_overlap`, because claims of one run do not conflict.
+5. `phase_boundary.rs` `excludes_earlier_work` refuses any range path that an earlier `Active` claim of the same checkout overlaps, so `first_checkpoint_tip` returns `AmbiguousCheckpoint`.
+6. A checkpoint release of 01a1f095 is refused too: it has more than one later live claim in the checkout.
+
+**Spec:**
+1. Find from the ledger which paths of the range each claim owns, and why the two scopes share them.
+2. Make release prove the checkpoint for this case. The proof must still refuse work that the older claim made in the range.
+3. If the older reservation has no work left, give a release path for it that records the truth (not `--abandon` or `--keep-work`).
+4. Add tests built from the spacetime facts: the Phase 13 release succeeds; a range with the older claim's own commit is still refused.
+
+**Workers:** none while no-worker mode is on; the director builds it.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac.
