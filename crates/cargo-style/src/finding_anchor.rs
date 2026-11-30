@@ -28,7 +28,7 @@ pub(crate) enum NeedsJudgmentReason {
 }
 
 /// The result of checking a held finding's source history and coordinate.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum FindingAnchor {
     Anchored(ResolvedAnchor),

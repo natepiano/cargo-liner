@@ -21,7 +21,7 @@ use crate::tip_view;
 /// The user's answer on one decision file.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Answer {
+pub(crate) enum Answer {
     Approved,
     Declined,
     Unanswered,
@@ -66,13 +66,22 @@ pub(crate) struct ReadAnswers {
     answers: BTreeMap<String, Answer>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct ReadAnswer {
     path:   String,
     answer: Answer,
 }
 
 impl ApprovalSnapshot {
+    pub(crate) fn from_observed(decisions: impl IntoIterator<Item = (String, Answer)>) -> Self {
+        Self {
+            decisions: decisions
+                .into_iter()
+                .map(|(path, answer)| (normalized(&path), answer))
+                .collect(),
+        }
+    }
+
     pub(crate) fn read(path: &Path) -> Result<Self, ApprovalFailure> {
         let text = fs::read(path).map_err(|source| ApprovalFailure::Read {
             path: path.to_owned(),

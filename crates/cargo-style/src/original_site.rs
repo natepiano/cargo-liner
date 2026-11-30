@@ -59,6 +59,10 @@ pub(crate) struct SourceCoordinate {
 
 impl SourceCoordinate {
     pub(crate) const fn new(path: String, line: usize) -> Self { Self { path, line } }
+
+    pub(crate) fn path(&self) -> &str { &self.path }
+
+    pub(crate) const fn line(&self) -> usize { self.line }
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -21,19 +21,20 @@ pub(crate) struct UnitTickets {
 }
 
 pub(crate) struct StoredTicket {
-    pub(crate) id:         String,
-    pub(crate) kind:       TicketKind,
-    pub(crate) family:     Family,
-    pub(crate) member:     String,
-    pub(crate) files:      Vec<String>,
-    pub(crate) rules:      Vec<String>,
-    pub(crate) rule:       String,
-    pub(crate) state:      TicketState,
-    pub(crate) base:       String,
-    pub(crate) checkpoint: String,
-    pub(crate) branch:     String,
-    sites:                 Vec<RuleCoordinate>,
-    cells:                 Vec<(String, String)>,
+    pub(crate) id:          String,
+    pub(crate) kind:        TicketKind,
+    pub(crate) family:      Family,
+    pub(crate) member:      String,
+    pub(crate) files:       Vec<String>,
+    pub(crate) rules:       Vec<String>,
+    pub(crate) rule:        String,
+    pub(crate) state:       TicketState,
+    pub(crate) base:        String,
+    pub(crate) checkpoint:  String,
+    pub(crate) branch:      String,
+    pub(crate) finding_ids: Vec<String>,
+    sites:                  Vec<RuleCoordinate>,
+    cells:                  Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Deserialize)]
@@ -107,6 +108,7 @@ impl StoredTicket {
             base: row.get("base")?,
             checkpoint: row.get("checkpoint")?,
             branch: row.get("branch")?,
+            finding_ids: json_field(row, "finding_ids", &id)?,
             sites: json_field(row, "sites", &id)?,
             cells: json_field(row, "cells", &id)?,
             id,

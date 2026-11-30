@@ -3,10 +3,17 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::Path;
 
 use rusqlite::Connection;
 
 use super::checkpoint::OpenTicketFootprints;
+use super::decision_work::DecisionLoop;
+use super::decision_work::DecisionProjection;
+use super::decision_work::DecisionSelection;
+use super::decision_work::DecisionWork;
+use super::decision_work::QueuedEditPaths;
+use super::decision_work::RenumberAfterClose;
 use super::reply::Effect;
 use super::reply::NewTicket;
 use super::reply::NextOutcome;
@@ -18,20 +25,24 @@ use super::sync;
 use super::sync::MainChanges;
 use crate::constants::UNCOVERED;
 use crate::coverage::BaseJudgments;
+use crate::finding::FilingSites;
+use crate::finding::RuleFindingReader;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::footprint::TicketReservation;
 use crate::ledger_read::LedgerReadFailure;
+use crate::ledger_read::decisions;
 use crate::ledger_read::tickets;
 use crate::ledger_read::tickets::StoredTicket;
 use crate::queue::busy::BusyFiles;
 use crate::queue::busy::FileAvailability;
 use crate::queue::ranking;
-use crate::queue::ranking::RankAdmission;
 use crate::queue::reply::Ticket;
 use crate::queue::reply::TicketKind;
 use crate::queue::reply::TicketWithSiteRules;
 use crate::queue::request::QueueError;
+use crate::queue::selection::Selection;
+use crate::queue::selection::SelectionInputs;
 use crate::queue::selection::SelectionWork;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -42,9 +53,12 @@ pub(super) struct TicketSelection<'a, 'repo> {
     pub(super) state:        &'a NextState,
     pub(super) catalog:      &'a Catalog,
     pub(super) source:       &'a mut FindingSource<'repo>,
+    pub(super) repo:         &'a Path,
+    pub(super) main:         &'a CommitResolution,
     pub(super) peers:        &'a OpenTicketFootprints,
     pub(super) busy:         &'a BusyFiles<'a>,
     pub(super) work:         SelectionWork,
+    pub(super) inputs:       &'a SelectionInputs,
     pub(super) changed:      &'a MainChanges,
     pub(super) unsynced:     HashMap<String, String>,
     pub(super) synced:       &'a str,
@@ -54,41 +68,69 @@ pub(super) struct TicketSelection<'a, 'repo> {
     pub(super) dropped:      &'a mut HashSet<String>,
     pub(super) effects:      &'a mut Vec<Effect>,
     pub(super) notes:        &'a mut Vec<Note>,
+    pub(super) decisions:    &'a mut DecisionProjection,
     pub(super) unclassified: usize,
 }
 
-impl TicketSelection<'_, '_> {
+impl<'repo> TicketSelection<'_, 'repo> {
+    fn decision_selection(&mut self) -> DecisionSelection<'_, 'repo> {
+        DecisionSelection {
+            connection: self.connection,
+            state:      self.state,
+            catalog:    self.catalog,
+            source:     self.source,
+            repo:       self.repo,
+            main:       self.main,
+            peers:      self.peers,
+            busy:       self.busy,
+            work:       &self.work,
+            pins:       &self.inputs.pins,
+            changed:    self.changed,
+            unsynced:   &self.unsynced,
+            synced:     self.synced,
+            unit:       self.unit,
+            dropped:    self.dropped,
+            effects:    self.effects,
+            notes:      self.notes,
+            decisions:  self.decisions,
+        }
+    }
+
     pub(super) fn take(&mut self) -> Result<NextOutcome, QueueError> {
         let candidates = std::mem::take(&mut self.work.queue.tickets);
+        let before_follow = self.effects.len();
         let mut queued = self
             .queued
             .iter()
             .filter(|ticket| {
                 self.state.queue.families.contains(&ticket.family)
                     && !self.dropped.contains(&ticket.id)
+                    && (ticket.kind != TicketKind::Proposal || !ticket.finding_ids.is_empty())
             })
             .collect::<Vec<_>>();
-        let counts = &self.work.queue.blocked_counts;
-        let order =
-            |ticket: &&StoredTicket| counts.order(ticket.kind, ticket.family, &ticket.member);
-        queued.sort_by_key(order);
-        let deferred = queued.first().map_or(0, |first| {
-            let priority = candidates
+        let mut work = self.decision_selection().prepare_decisions(&queued)?;
+        let has_build_work = !work.pending.is_empty()
+            || queued
                 .iter()
-                .filter(|candidate| {
-                    candidate.family == Family::Modules
-                        || (first.kind != TicketKind::Structure
-                            && ranking::family_rank(candidate.family)
-                                < ranking::family_rank(first.family))
-                })
-                .map(|ticket| counts.order(ticket.work.kind(), ticket.family, &ticket.member))
-                .min();
-            priority.map_or(queued.len(), |priority| {
-                queued.partition_point(|ticket| order(ticket) <= priority)
-            })
-        });
-        if let Some(outcome) = self.take_queued(&queued[..deferred])? {
+                .any(|ticket| ticket.kind == TicketKind::Proposal);
+        if has_build_work
+            && decisions::last_issued_structure(self.connection, &self.state.queue.unit.staff_id)?
+        {
+            return Ok(NextOutcome::DecisionsNotPorted);
+        }
+        let candidates = self.coverage_since(before_follow, candidates)?;
+        if has_build_work {
+            work.structure
+                .extend(std::mem::take(&mut self.work.structure_files));
+        }
+        let mut sites = self.decision_selection().stored_site_reader();
+        queued.sort_by_key(|ticket| self.ticket_order(ticket));
+        let (immediate, deferred) = self.defer_queued(&queued, &candidates, &work)?;
+        if let Some(outcome) = self.take_queued(&immediate, &work, &mut sites)? {
             return Ok(outcome);
+        }
+        if !queued.is_empty() {
+            self.decision_selection().reload_members(&mut work);
         }
         if self.state.queue.families.contains(&Family::Modules)
             && let Some(outcome @ NextOutcome::Selected { .. }) = self.take_reads(
@@ -99,19 +141,33 @@ impl TicketSelection<'_, '_> {
         {
             return Ok(outcome);
         }
-        self.notes
-            .extend(
-                self.work
-                    .rank_notes
-                    .iter()
-                    .map(|(path, &higher_family)| Note::RankWait {
-                        path: path.clone(),
-                        higher_family,
-                    }),
-            );
-        if let Some(outcome) = self.take_queued(&queued[deferred..])? {
+        let mut rank_notes = std::mem::take(&mut self.work.rank_notes);
+        self.decision_selection()
+            .decision_rank_notes(&work, &mut rank_notes);
+        self.notes.extend(
+            rank_notes
+                .into_iter()
+                .map(|(path, higher_family)| Note::RankWait {
+                    path,
+                    higher_family,
+                }),
+        );
+        let before_loop = self.effects.len();
+        let decisions = self.decision_selection().decision_loop(&work, &mut sites)?;
+        if !decisions.candidates.is_empty() {
+            let candidates = self.coverage_since(before_loop, candidates)?;
+            return self.take_before_build(&deferred, &candidates, &work, decisions, &mut sites);
+        }
+        if matches!(decisions.renumber, RenumberAfterClose::Required) {
+            self.effects.push(Effect::Renumber);
+        }
+        if let Some(outcome) = self.take_queued(&deferred, &work, &mut sites)? {
             return Ok(outcome);
         }
+        if let Some(wait) = decisions.wait.into_outcome() {
+            return Ok(wait);
+        }
+        let candidates = self.coverage_since(before_loop, candidates)?;
         if !candidates.is_empty() {
             return Ok(self
                 .take_reads(candidates.iter())?
@@ -122,63 +178,266 @@ impl TicketSelection<'_, '_> {
         self.idle()
     }
 
-    fn take_queued(&mut self, queued: &[&StoredTicket]) -> Result<Option<NextOutcome>, QueueError> {
+    fn coverage_since(
+        &mut self,
+        before: usize,
+        candidates: Vec<Ticket>,
+    ) -> Result<Vec<Ticket>, QueueError> {
+        if self.effects[before..].iter().any(Effect::changes_findings) {
+            let findings = self.decisions.open_findings();
+            let work = Selection {
+                state:   &self.state.queue,
+                catalog: self.catalog,
+                synced:  self.synced,
+                unit:    self.unit,
+                busy:    self.busy,
+            }
+            .select(
+                self.connection,
+                self.source,
+                self.inputs,
+                &findings,
+                FilingSites::Projected(self.decisions.projected_sites()),
+            )?;
+            self.work.structure_files = work.structure_files;
+            self.work.repeated = work.repeated;
+            self.work.blocked_crates = work.blocked_crates;
+            Ok(work.queue.tickets)
+        } else {
+            Ok(candidates)
+        }
+    }
+
+    fn defer_queued<'a>(
+        &mut self,
+        queued: &[&'a StoredTicket],
+        candidates: &[Ticket],
+        work: &DecisionWork,
+    ) -> Result<(Vec<&'a StoredTicket>, Vec<&'a StoredTicket>), QueueError> {
+        let Some(first) = queued.first() else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        let approved = self.decision_selection().approved_priorities(work)?;
+        let counts = &self.work.queue.blocked_counts;
+        let coverage = candidates.iter().filter(|candidate| {
+            candidate.family == Family::Modules
+                || first.kind != TicketKind::Structure
+                    && ranking::family_rank(candidate.family) < ranking::family_rank(first.family)
+        });
+        let has_structure = coverage
+            .clone()
+            .any(|candidate| candidate.work.kind() == TicketKind::Structure);
+        let priority =
+            coverage
+                .filter(|candidate| {
+                    candidate.work.kind() == TicketKind::Structure
+                        || !has_pending(&candidate.files, work)
+                })
+                .map(|ticket| counts.order(ticket.work.kind(), ticket.family, &ticket.member))
+                .chain(approved.iter().map(|candidate| {
+                    counts.order(candidate.kind, candidate.family, &candidate.member)
+                }))
+                .min();
+        Ok(queued.iter().copied().partition(|ticket| {
+            !(ticket.kind == TicketKind::Proposal && has_structure
+                || (ticket.kind == TicketKind::Structure || !has_pending(&ticket.files, work))
+                    && priority.is_some_and(|priority| priority < self.ticket_order(ticket)))
+        }))
+    }
+
+    fn take_before_build(
+        &mut self,
+        deferred: &[&StoredTicket],
+        candidates: &[Ticket],
+        work: &DecisionWork,
+        decisions: DecisionLoop,
+        sites: &mut RuleFindingReader,
+    ) -> Result<NextOutcome, QueueError> {
+        let counts = &self.work.queue.blocked_counts;
+        let primary = decisions
+            .candidates
+            .iter()
+            .min_by_key(|candidate| {
+                counts.order(candidate.kind, candidate.family, &candidate.member)
+            })
+            .expect("a buildable decision");
+        let priority = counts.order(primary.kind, primary.family, &primary.member);
+        let earlier: Vec<_> = deferred
+            .iter()
+            .copied()
+            .filter(|ticket| self.ticket_order(ticket) < priority)
+            .collect();
+        if let Some(outcome) = self.take_queued(&earlier, work, sites)? {
+            return Ok(outcome);
+        }
+        if primary.kind != TicketKind::Structure
+            && let Some(outcome @ NextOutcome::Selected { .. }) =
+                self.take_reads(candidates.iter().filter(|ticket| {
+                    ticket.work.kind() != TicketKind::Structure
+                        && ranking::family_rank(ticket.family)
+                            < ranking::family_rank(primary.family)
+                }))?
+        {
+            return Ok(outcome);
+        }
+        Ok(NextOutcome::DecisionsNotPorted)
+    }
+
+    fn ticket_order(&self, ticket: &StoredTicket) -> (bool, std::cmp::Reverse<usize>, u8) {
+        self.work
+            .queue
+            .blocked_counts
+            .order(ticket.kind, ticket.family, &ticket.member)
+    }
+
+    fn take_queued(
+        &mut self,
+        queued: &[&StoredTicket],
+        work: &DecisionWork,
+        sites: &mut RuleFindingReader,
+    ) -> Result<Option<NextOutcome>, QueueError> {
         for ticket in queued {
             if self.dropped.contains(&ticket.id) {
                 continue;
             }
             let scoped = self.state.queue.in_pilot_scope(&ticket.member);
-            if scoped && let Some(wait) = self.peers.check(&ticket.files)? {
+            let ids = self.decision_selection().queued_names(ticket)?;
+            let mut files = ticket.files.clone();
+            let edits = if scoped && ticket.kind == TicketKind::Proposal {
+                let base = self.unit;
+                let edits = self.decision_selection().queued_edit_paths(&ids, base)?;
+                files.extend(ticket.assignment_paths(self.connection)?);
+                files.extend(edits.files.iter().cloned());
+                if files.iter().any(|path| work.structure.contains(path)) {
+                    continue;
+                }
+                edits
+            } else {
+                QueuedEditPaths::default()
+            };
+            let main = self.main;
+            let main_edits =
+                if scoped && ticket.kind == TicketKind::Proposal && self.changed.moved() {
+                    self.decision_selection().queued_edit_paths(&ids, main)
+                } else {
+                    Ok(QueuedEditPaths::default())
+                };
+            if scoped && let Some(wait) = self.queued_checkpoint(&files, &edits, &main_edits)? {
                 return Ok(Some(wait));
             }
-            let ranked = self.rank_reason(ticket);
+            let ranked = if scoped && edits.uncertain.is_empty() {
+                self.decision_selection()
+                    .queued_rank_reason(ticket, &ids, work, sites)?
+            } else {
+                None
+            };
+            let awaits_build = scoped
+                && !matches!(ticket.kind, TicketKind::Proposal | TicketKind::Structure)
+                && has_pending(&ticket.files, work);
             if scoped
-                && ranked.is_empty()
-                && ticket
-                    .files
+                && edits.uncertain.is_empty()
+                && ranked.is_none()
+                && !awaits_build
+                && files
                     .iter()
                     .all(|path| matches!(self.busy.availability(path), FileAvailability::Free))
             {
-                if let Some(wait) = self.changed.ticket_wait(
-                    ticket.kind,
-                    &ticket.member,
-                    &ticket.rule,
-                    &ticket.files,
-                ) {
-                    return Ok(Some(wait));
+                match main_edits {
+                    Ok(main_edits) => files.extend(main_edits.files),
+                    Err(error) => {
+                        let label = sync::ticket_label(ticket.kind, &ticket.member, &ticket.rule);
+                        return Ok(Some(NextOutcome::sync_wait(
+                            0,
+                            format!(
+                                "{label}: touched set unknown: cannot read selected footprint at main: {}",
+                                crate::error_chain(&error)
+                            ),
+                        )));
+                    },
                 }
-                self.check_assignment(ticket)?;
-                self.assign(&ticket.id);
-                if self.state.open_tickets <= 1 {
-                    for extra in self
-                        .queued
-                        .iter()
-                        .filter(|extra| extra.id != ticket.id && extra.family == ticket.family)
-                    {
-                        if !self.dropped.contains(&extra.id) && !self.wait_for_destination(extra)? {
-                            self.drop_ticket(extra, "files busy".to_owned());
-                        }
-                    }
+                if let Some(wait) =
+                    self.changed
+                        .ticket_wait(ticket.kind, &ticket.member, &ticket.rule, &files)
+                {
+                    return Ok(Some(wait.into()));
                 }
-                return Ok(Some(self.selected(
-                    &ticket.id,
-                    ticket.selection()?,
-                    TicketOrigin::Retained,
-                )));
+                if ticket.kind == TicketKind::Proposal {
+                    return Ok(Some(NextOutcome::DecisionsNotPorted));
+                }
+                return self.assign_queued(ticket).map(Some);
             }
             if scoped && self.wait_for_destination(ticket)? {
                 continue;
             }
             let reason = if !scoped {
                 "outside pilot scope".to_owned()
-            } else if ranked.is_empty() {
-                "files busy".to_owned()
+            } else if let Some(path) = edits.uncertain.first() {
+                format!("{path} has a path attribute the rename gate cannot read")
             } else {
-                ranked
+                ranked.unwrap_or_else(|| {
+                    if awaits_build {
+                        "approved findings await build"
+                    } else {
+                        "files busy"
+                    }
+                    .to_owned()
+                })
             };
             self.drop_ticket(ticket, reason);
         }
         Ok(None)
+    }
+
+    fn queued_checkpoint(
+        &self,
+        files: &[String],
+        edits: &QueuedEditPaths,
+        main_edits: &Result<QueuedEditPaths, QueueError>,
+    ) -> Result<Option<NextOutcome>, QueueError> {
+        let Some(peer) = self.peers.first() else {
+            return Ok(None);
+        };
+        if !edits.uncertain.is_empty() {
+            return Err(QueueError::Assignment(
+                "selected footprint is uncertain".to_owned(),
+            ));
+        }
+        let main_edits = main_edits
+            .as_ref()
+            .map_err(|error| QueueError::Assignment(crate::error_chain(error)))?;
+        if !main_edits.uncertain.is_empty() {
+            return Ok(Some(peer.wait(
+                "footprint unknown: selected footprint at main is uncertain".to_owned(),
+            )));
+        }
+        let checkpoint_files = files
+            .iter()
+            .chain(&main_edits.files)
+            .cloned()
+            .collect::<Vec<_>>();
+        self.peers
+            .check(&checkpoint_files)
+            .map(|wait| wait.map(Into::into))
+    }
+
+    fn assign_queued(&mut self, ticket: &StoredTicket) -> Result<NextOutcome, QueueError> {
+        self.check_assignment(ticket)?;
+        self.assign(&ticket.id);
+        if self.state.open_tickets <= 1 {
+            for extra in self
+                .queued
+                .iter()
+                .filter(|extra| extra.id != ticket.id && extra.family == ticket.family)
+            {
+                if extra.kind == TicketKind::Proposal && ticket.kind == TicketKind::Structure {
+                    continue;
+                }
+                if !self.dropped.contains(&extra.id) && !self.wait_for_destination(extra)? {
+                    self.drop_ticket(extra, "files busy".to_owned());
+                }
+            }
+        }
+        Ok(self.selected(&ticket.id, ticket.selection()?, TicketOrigin::Retained))
     }
 
     fn take_reads<'a>(
@@ -188,7 +447,7 @@ impl TicketSelection<'_, '_> {
         let mut overlap = None;
         for ticket in candidates {
             if let Some(wait) = self.peers.check(&ticket.files)? {
-                overlap = Some(wait);
+                overlap = Some(wait.into());
                 continue;
             }
             let kind = ticket.work.kind();
@@ -211,7 +470,7 @@ impl TicketSelection<'_, '_> {
                 .changed
                 .ticket_wait(kind, &ticket.member, rule, &ticket.files)
             {
-                return Ok(Some(wait));
+                return Ok(Some(wait.into()));
             }
             if let Some(retained) = self.queued.iter().find(|queued| {
                 !self.dropped.contains(&queued.id)
@@ -264,7 +523,7 @@ impl TicketSelection<'_, '_> {
                 synced: self.synced,
                 base,
                 catalog: self.catalog,
-                pins: &self.work.pins,
+                pins: &self.inputs.pins,
             };
             for &family in &self.state.queue.families {
                 let own = self
@@ -302,19 +561,6 @@ impl TicketSelection<'_, '_> {
         }
     }
 
-    fn rank_reason(&self, ticket: &StoredTicket) -> String {
-        ticket
-            .files
-            .iter()
-            .find_map(|path| match self.work.ranked.admits(ticket.family, path) {
-                RankAdmission::WaitFor(higher) => {
-                    Some(format!("{path} has open {} work", family_name(higher)))
-                },
-                RankAdmission::Ready => None,
-            })
-            .unwrap_or_default()
-    }
-
     fn wait_for_destination(&mut self, ticket: &StoredTicket) -> Result<bool, QueueError> {
         let Some(reason) = self.assignment_overlap(ticket)? else {
             return Ok(false);
@@ -332,7 +578,9 @@ impl TicketSelection<'_, '_> {
     }
 
     fn assignment_overlap(&self, ticket: &StoredTicket) -> Result<Option<String>, QueueError> {
-        let paths = ticket.assignment_paths(self.connection)?;
+        let mut paths = ticket.assignment_paths(self.connection)?;
+        let needs = self.decisions.assignment_needs(self.connection, ticket)?;
+        paths.extend(needs.iter().cloned());
         let roots = if ticket.kind == TicketKind::Structure && ticket.files.is_empty() {
             vec![ticket.member.as_str()]
         } else {
@@ -344,17 +592,30 @@ impl TicketSelection<'_, '_> {
                 ticket.id
             )));
         }
-        let mut statement = self.connection.prepare(
-            "SELECT id FROM tickets WHERE unit<>?1 AND state IN ('assigned','checkpointed') ORDER BY created_at,id",
-        ).map_err(LedgerReadFailure::from)?;
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT id,unit FROM tickets WHERE id<>?1 AND state IN ('assigned','checkpointed')
+             ORDER BY unit=?2,created_at,id",
+            )
+            .map_err(LedgerReadFailure::from)?;
         let mut rows = statement
-            .query([&self.state.queue.unit.staff_id])
+            .query([&ticket.id, &self.state.queue.unit.staff_id])
             .map_err(LedgerReadFailure::from)?;
         while let Some(row) = rows.next().map_err(LedgerReadFailure::from)? {
             let holder: String = row.get(0).map_err(LedgerReadFailure::from)?;
+            let unit: String = row.get(1).map_err(LedgerReadFailure::from)?;
+            let (paths, roots) = if unit == self.state.queue.unit.staff_id {
+                if needs.is_empty() {
+                    continue;
+                }
+                (&needs, &[][..])
+            } else {
+                (&paths, roots.as_slice())
+            };
             let mut overlap = TicketReservation::read(self.connection, &holder)?
                 .reserved
-                .overlaps(&paths, &roots)
+                .overlaps(paths, roots)
                 .into_iter()
                 .collect::<Vec<_>>();
             if !overlap.is_empty() {
@@ -381,6 +642,9 @@ impl TicketSelection<'_, '_> {
             reason,
         });
         let _ = self.dropped.insert(ticket.id.clone());
+        if ticket.kind == TicketKind::Proposal {
+            self.decisions.release(&ticket.id);
+        }
     }
 
     fn selected(&self, id: &str, ticket: Ticket, origin: TicketOrigin) -> NextOutcome {
@@ -399,11 +663,15 @@ impl TicketSelection<'_, '_> {
     }
 }
 
-const fn family_name(family: Family) -> &'static str {
+pub(super) const fn family_name(family: Family) -> &'static str {
     match family {
         Family::Names => "names",
         Family::Values => "values",
         Family::Types => "types",
         Family::Modules => "modules",
     }
+}
+
+fn has_pending(files: &[String], work: &DecisionWork) -> bool {
+    files.iter().any(|path| work.pending.contains(path))
 }

@@ -9,7 +9,8 @@ use rusqlite::Connection;
 use super::checkpoint;
 use super::checkpoint::OpenTicketFootprints;
 use super::constants::SUBCOMMAND;
-use super::decisions;
+use super::decision_work::DecisionProjection;
+use super::decisions::DecisionFiles;
 use super::reply::Effect;
 use super::reply::NextOutcome;
 use super::reply::Note;
@@ -19,11 +20,13 @@ use super::state::NextState;
 use super::sync;
 use super::sync::MainChanges;
 use super::take::TicketSelection;
+use crate::finding::FilingSites;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
 use crate::ledger_read::StoredSync;
+use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::tickets::TicketState;
 use crate::ledger_read::tickets::UnitTickets;
 use crate::queue;
@@ -35,6 +38,7 @@ use crate::queue::reply::TicketKind;
 use crate::queue::request::QueueError;
 use crate::queue::request::UnitRequest;
 use crate::queue::selection::Selection;
+use crate::queue::selection::SelectionInputs;
 use crate::queue::state::Board;
 use crate::sites::Catalog;
 use crate::sites::Tier;
@@ -52,6 +56,8 @@ struct Refill<'a> {
     dropped:      HashSet<String>,
     effects:      Vec<Effect>,
     notes:        Vec<Note>,
+    decisions:    Option<DecisionProjection>,
+    inputs:       Option<SelectionInputs>,
 }
 
 impl<'a> Refill<'a> {
@@ -87,6 +93,8 @@ impl<'a> Refill<'a> {
             dropped: HashSet::new(),
             effects: Vec::new(),
             notes: Vec::new(),
+            decisions: None,
+            inputs: None,
         })
     }
 
@@ -273,19 +281,19 @@ impl<'a> Refill<'a> {
             ));
         };
         let families = &self.state.queue.families;
-        if self
-            .tickets
-            .queued
-            .iter()
-            .any(|ticket| ticket.kind == TicketKind::Proposal && families.contains(&ticket.family))
-            || decisions::approved(
-                &self.state.proposals_folder,
-                &self.state.production_id,
-                self.catalog,
-                families,
-            )?
-        {
-            return Ok(NextOutcome::DecisionsNotPorted);
+        for ticket in &self.tickets.queued {
+            if families.contains(&ticket.family)
+                && ticket.kind == TicketKind::Proposal
+                && ticket.finding_ids.is_empty()
+                && !self.dropped.contains(&ticket.id)
+            {
+                self.notes.push(Note::MadeBeforeDecisions {
+                    ticket: ticket.id.clone(),
+                });
+            }
+        }
+        if self.decisions.is_none() {
+            self.decisions = Some(self.read_decisions()?);
         }
         if let CommitResolution::Resolved(unit) = &self.unit
             && !source.is_ancestor(synced, unit)?
@@ -308,24 +316,42 @@ impl<'a> Refill<'a> {
                 families: Vec::new(),
             });
         }
-        let work = Selection {
+        let selection = Selection {
             state: &self.state.queue,
             catalog: self.catalog,
             synced,
             unit: &self.unit,
             busy,
+        };
+        if self.inputs.is_none() {
+            self.inputs = Some(selection.read_inputs(self.connection, source, &request.repo)?);
         }
-        .candidates(self.connection, source, &request.repo)?;
-        let unsynced = sync::unsynced_changes(source, &self.unit, synced)?;
         let unclassified = self.unclassified();
+        let inputs = self.inputs.as_ref().expect("coverage inputs initialized");
+        let decisions = self.decisions.as_mut().expect("decision view initialized");
+        let projected;
+        let (findings, filing) = if self.effects.iter().any(Effect::changes_findings) {
+            projected = decisions.open_findings();
+            (
+                projected.as_slice(),
+                FilingSites::Projected(decisions.projected_sites()),
+            )
+        } else {
+            (inputs.findings(), FilingSites::Ledger)
+        };
+        let work = selection.select(self.connection, source, inputs, findings, filing)?;
+        let unsynced = sync::unsynced_changes(source, &self.unit, synced)?;
         let mut selection = TicketSelection {
             connection: self.connection,
             state: self.state,
             catalog: self.catalog,
             source,
+            repo: &request.repo,
+            main: &self.main,
             peers,
             busy,
             work,
+            inputs,
             changed: &self.changed,
             unsynced,
             synced,
@@ -335,9 +361,24 @@ impl<'a> Refill<'a> {
             dropped: &mut self.dropped,
             effects: &mut self.effects,
             notes: &mut self.notes,
+            decisions,
             unclassified,
         };
         selection.take()
+    }
+
+    fn read_decisions(&self) -> Result<DecisionProjection, QueueError> {
+        let files = DecisionFiles::read(self.state, self.catalog)?;
+        let needs_rows = !files.approved.is_empty()
+            || self.tickets.queued.iter().any(|ticket| {
+                self.state.queue.families.contains(&ticket.family) && !ticket.finding_ids.is_empty()
+            });
+        let rows = if needs_rows {
+            DecisionRows::read(self.connection)?
+        } else {
+            DecisionRows::default()
+        };
+        Ok(DecisionProjection::new(files, rows))
     }
 
     fn unclassified(&self) -> usize {

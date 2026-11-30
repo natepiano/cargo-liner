@@ -13,6 +13,7 @@ use crate::constants::UNCOVERED;
 use crate::coverage::Cell;
 use crate::coverage::CellState;
 use crate::finding;
+use crate::finding::FilingSites;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::OpenFinding;
 use crate::ledger_read::OpenFindingState;
@@ -36,6 +37,7 @@ pub(super) struct RankInputs<'a> {
     pub(super) scopes:     &'a HashMap<Family, PilotScope>,
     pub(super) native:     &'a Catalog,
     pub(super) pins:       &'a RuleSnapshot,
+    pub(super) filing:     FilingSites<'a>,
 }
 
 impl RankedWork {
@@ -85,6 +87,7 @@ impl RankedWork {
             input.synced_tip,
             &unfiled,
             input.pins,
+            input.filing,
         )?;
         for (finding, family) in eligible {
             if matches!(finding.state, OpenFindingState::Filed(_)) || filing.contains(&finding.id) {

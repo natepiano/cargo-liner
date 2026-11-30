@@ -19,11 +19,19 @@ pub(super) struct NextState {
     #[serde(default)]
     pub(super) pending_sync:     PendingSync,
     #[serde(default)]
-    pub(super) proposals_folder: PathBuf,
+    pub(super) proposals_folder: ProposalsFolder,
     #[serde(default)]
     pub(super) production_id:    String,
     #[serde(default)]
     second_board:                SecondBoard,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+pub(super) enum ProposalsFolder {
+    Configured(PathBuf),
+    #[default]
+    Absent,
 }
 
 #[derive(Default, Deserialize)]

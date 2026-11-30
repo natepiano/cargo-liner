@@ -18,7 +18,7 @@ pub(crate) struct QueueState {
     pub(crate) unit:                Unit,
     pub(crate) branch_point:        String,
     pub(crate) families:            Vec<Family>,
-    pub(super) family_pilot_scopes: HashMap<Family, PilotScope>,
+    pub(crate) family_pilot_scopes: HashMap<Family, PilotScope>,
     pub(super) first_files:         HashSet<String>,
     pub(crate) board:               Board,
     pub(super) unit_file_holders:   HashMap<String, HashSet<String>>,
@@ -38,7 +38,7 @@ pub(crate) enum PilotScope {
 }
 
 impl PilotScope {
-    pub(super) fn includes(&self, member: &str) -> bool {
+    pub(crate) fn includes(&self, member: &str) -> bool {
         match self {
             Self::AllCrates => true,
             Self::Crates { crates } => crates.contains(member),

@@ -1,6 +1,7 @@
 //! Read one ledger snapshot for finding proofs and ticket selection.
 
 mod constants;
+pub(crate) mod decisions;
 mod selection;
 pub(crate) mod tickets;
 
@@ -45,6 +46,7 @@ pub(crate) struct LedgerSnapshot<T, B = ()> {
 }
 
 /// One held finding in state `built`, as its built rename reads it.
+#[derive(Clone)]
 pub(crate) struct BuiltRow {
     pub(crate) id:       String,
     pub(crate) path:     String,
@@ -87,12 +89,14 @@ pub(crate) struct HeldRename {
     pub(crate) comparison: BuildComparison,
 }
 
+#[derive(Clone)]
 pub(crate) struct FindingEdit {
     pub(crate) kind:   FindingKind,
     pub(crate) before: String,
     pub(crate) after:  String,
 }
 
+#[derive(Clone)]
 pub(crate) enum FindingKind {
     Rename,
     Restructure,
@@ -122,7 +126,7 @@ impl From<String> for FindingKind {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(untagged)]
 pub(crate) enum FindingFollow {
     NotFollowed {},
@@ -133,7 +137,7 @@ pub(crate) enum FindingFollow {
     },
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct FindingSourceHistory {
     anchor_commit:        String,
     judging:              Vec<[String; 2]>,
@@ -270,11 +274,22 @@ impl LedgerSnapshot<HeldSite, Vec<BuiltRow>> {
         tip: &str,
         ids: &[String],
     ) -> Result<FindingRead<HeldSite, Vec<BuiltRow>>, LedgerReadFailure> {
+        Ok((
+            Self::read_site_rows_in(connection, tip, ids)?,
+            read_built(connection)?,
+        ))
+    }
+
+    pub(crate) fn read_site_rows_in(
+        connection: &Connection,
+        tip: &str,
+        ids: &[String],
+    ) -> Result<Vec<FindingLookup<HeldSite>>, LedgerReadFailure> {
         let mut tickets = AppliedTickets::new(connection, tip);
         let mut sites = SiteRows::prepare(connection)?;
-        let findings = read_findings(connection, ids, |row, id| {
+        read_findings(connection, ids, |row, id| {
             let finding = read_rename(connection, row, id, &mut tickets)?;
-            let original = read_original(row, id, &finding.ticket, &finding.anchor.evidence)?;
+            let original = finding.original_judgment();
             let site = sites.read(id, &finding.ticket, &finding.anchor.path, original)?;
             let relocation = RelocationEvidence::read(row, id)?;
             Ok(HeldSite {
@@ -282,8 +297,44 @@ impl LedgerSnapshot<HeldSite, Vec<BuiltRow>> {
                 site,
                 relocation,
             })
-        })?;
-        Ok((findings, read_built(connection)?))
+        })
+    }
+}
+
+impl HeldRename {
+    fn original_judgment(&self) -> OriginalJudgment {
+        if !self.history.anchor_commit().is_empty() {
+            OriginalJudgment::Recorded(self.history.anchor_commit().to_owned())
+        } else if matches!(self.anchor.evidence, AnchorEvidence::Followed(_)) {
+            OriginalJudgment::PriorTicket(
+                self.history.judging_commits().map(str::to_owned).collect(),
+            )
+        } else {
+            OriginalJudgment::Anchor
+        }
+    }
+
+    fn follow_to(&mut self, path: &str, line: usize, tip: &str, read: &str) {
+        self.follow = FindingFollow::Followed {
+            commit:    tip.to_owned(),
+            from_path: std::mem::replace(&mut self.anchor.path, path.to_owned()),
+            from_line: i64::try_from(std::mem::replace(&mut self.anchor.line, line))
+                .unwrap_or_default(),
+        };
+        self.anchor.evidence = AnchorEvidence::Followed(tip.to_owned());
+        self.history.previous_site_commit = read.to_owned();
+    }
+}
+
+impl HeldSite {
+    pub(crate) fn follow_to(&mut self, path: &str, line: usize, tip: &str, read: &str) {
+        self.finding.follow_to(path, line, tip, read);
+        self.site.original = self.finding.original_judgment();
+    }
+
+    pub(crate) fn resolve(&mut self) {
+        self.relocation.finding = crate::relocation_ledger::RelocationFindingState::Closed;
+        self.site.state = crate::site_ledger::FindingState::Closed;
     }
 }
 
@@ -551,7 +602,7 @@ fn read_judging(row: &Row<'_>, ticket: &str) -> Result<[String; 2], LedgerReadFa
 }
 
 /// The built findings in Python `_held_rows` order.
-fn read_built(connection: &Connection) -> Result<Vec<BuiltRow>, LedgerReadFailure> {
+pub(crate) fn read_built(connection: &Connection) -> Result<Vec<BuiltRow>, LedgerReadFailure> {
     let mut statement = connection.prepare(
         "SELECT h.finding_id, h.path, h.line, h.kind, h.before, h.after, h.proposal, \
                 h.ticket, h.followed_at, h.followed_from, h.followed_from_line, \
@@ -579,7 +630,10 @@ fn read_built(connection: &Connection) -> Result<Vec<BuiltRow>, LedgerReadFailur
     Ok(built)
 }
 
-fn read_needs(connection: &Connection, id: &str) -> Result<Vec<String>, LedgerReadFailure> {
+pub(crate) fn read_needs(
+    connection: &Connection,
+    id: &str,
+) -> Result<Vec<String>, LedgerReadFailure> {
     let sql = if has_table(connection, "blocked_finding_needs")? {
         "SELECT path FROM finding_needs WHERE finding_id = ?1 \
          UNION SELECT path FROM blocked_finding_needs WHERE finding_id = ?1 ORDER BY path"
@@ -658,34 +712,6 @@ fn read_evidence(row: &Row<'_>, id: &str) -> Result<AnchorEvidence, LedgerReadFa
         return Ok(AnchorEvidence::Judging(JudgingRevisions(revisions)));
     }
     Ok(AnchorEvidence::NoJudgingTicket)
-}
-
-fn read_original(
-    row: &Row<'_>,
-    id: &str,
-    ticket: &str,
-    anchor: &AnchorEvidence,
-) -> Result<OriginalJudgment, LedgerReadFailure> {
-    match anchor {
-        AnchorEvidence::Recorded(commit) => Ok(OriginalJudgment::Recorded(commit.clone())),
-        AnchorEvidence::Judging(_) | AnchorEvidence::NoJudgingTicket => {
-            Ok(OriginalJudgment::Anchor)
-        },
-        AnchorEvidence::Followed(_) => {
-            let recorded = read_revision(row, "held_findings", id, "anchor_commit")?;
-            if !recorded.is_empty() {
-                return Ok(OriginalJudgment::Recorded(recorded));
-            }
-            let mut commits = Vec::new();
-            for column in ["checkpoint", "base"] {
-                let commit: Option<String> = read_column(row, "tickets", ticket, column)?;
-                if let Some(commit) = commit.filter(|commit| !commit.is_empty()) {
-                    commits.push(commit);
-                }
-            }
-            Ok(OriginalJudgment::PriorTicket(commits))
-        },
-    }
 }
 
 pub(crate) fn read_revision(

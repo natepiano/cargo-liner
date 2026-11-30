@@ -8,6 +8,7 @@ mod ledger;
 mod lint;
 mod membership;
 mod reply;
+mod superseding;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -611,3 +612,5 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
         },
     }
 }
+pub(crate) use self::superseding::NewerJudgment;
+pub(crate) use self::superseding::SupersedingJudgments;

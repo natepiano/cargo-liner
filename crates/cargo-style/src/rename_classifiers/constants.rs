@@ -8,6 +8,12 @@ pub(super) const RUST_FILE: &str = r"(?:[A-Za-z0-9_-]+/)*[A-Za-z_][A-Za-z0-9_]*\
 pub(super) const RENAME_FILE_PAIR: &str = r"(?P<old_quote>`?)(?P<old>{file})\k<old_quote>\s+to\s+(?P<new_quote>`?)(?P<new>{file})\k<new_quote>(?=\z|\s|[;,:)]|\.(?:\s|\z))";
 pub(super) const RENAME_VERB: &str = r"rename\s+(?:(?:the\s+)?(?:compan[iİı]on\s+)?f[iİı]le\s+)?";
 pub(super) const FILE_INSTRUCTION_VERB: &str = r"\A(?:rename|move|relocate)\s+";
+pub(super) const MOVE_DESTINATION: &str = concat!(
+    r"(?:\A|[.;]{space}+)(?:(?:Create|Add) (?:a new f[iİı]le |the f[iİı]le |f[iİı]le )?",
+    r"|(?:Move|Spl[iİı]t|Extract|Place) (?:[^\n.;]|\.(?!{space}|\z))+? ",
+    r"(?:[iİı]nto|to|[iİı]n) (?:a new f[iİı]le |the f[iİı]le |f[iİı]le )?)",
+    r"`?({file})`?(?=\z|{space}|[;,:)]|\.(?:{space}|\z))",
+);
 pub(super) const SENTENCE_SEPARATOR: &str = r"\s*[.;]\s+";
 pub(super) const PAIR_SEPARATOR: &str = r"(?:\s*,\s*(?:(?:and|plus)\s+)?|\s+(?:and|plus)\s+)";
 pub(super) const RENAME_DESCRIPTION: &str = r"\A\s+\(the type [iİı]t holds\)";

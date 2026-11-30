@@ -92,6 +92,10 @@ pub(crate) const PUNCTUATION_SINGLES: &str = "{}()[];:,.<>!&|+*/%=-?#@'$^~";
 /// The token value that the Python reader gives a block comment with no end.
 pub(crate) const UNTERMINATED_COMMENT: &str = "unterminated comment";
 
+// revision display
+pub(crate) const SHORT_COMMIT_WIDTH: usize = 7;
+pub(crate) const SHORT_RULE_BLOB_WIDTH: usize = 8;
+
 // rule components
 pub(crate) const UNCOVERED: &str = "#uncovered";
 

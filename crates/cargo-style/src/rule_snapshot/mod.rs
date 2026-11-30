@@ -213,6 +213,18 @@ impl RuleSnapshot {
             },
         )
     }
+
+    pub(crate) fn same_history(
+        &self,
+        rule: &str,
+        first: &str,
+        second: &str,
+    ) -> Result<bool, RuleSnapshotFailure> {
+        let base = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
+        self.rules.get(base).map_or(Ok(false), |definition| {
+            definition.matches(base, first, second)
+        })
+    }
 }
 
 impl RuleDefinition {

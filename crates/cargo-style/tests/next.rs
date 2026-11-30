@@ -14,6 +14,8 @@ use std::process::Output;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use serde::Deserialize;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
@@ -67,10 +69,60 @@ enum ExpectedResult {
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
 struct Projection {
-    tickets:        BTreeMap<String, Map<String, Value>>,
-    sync_waits:     BTreeSet<String>,
-    pending_sync:   PendingSync,
-    ticket_counter: i64,
+    tickets:           BTreeMap<String, Map<String, Value>>,
+    sync_waits:        BTreeSet<String>,
+    pending_sync:      PendingSync,
+    ticket_counter:    i64,
+    #[serde(default)]
+    findings:          BTreeMap<String, FindingRow>,
+    #[serde(default)]
+    judgments:         JudgmentsById,
+    #[serde(default)]
+    decision_commands: Vec<Vec<String>>,
+    #[serde(default)]
+    decision_files:    BTreeMap<PathBuf, Vec<u8>>,
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct FindingRow {
+    path:                 String,
+    line:                 usize,
+    state:                String,
+    build_ticket:         String,
+    followed_at:          String,
+    followed_from:        String,
+    followed_from_line:   i64,
+    followed_from_commit: String,
+    declaration_gone_at:  String,
+    waive_provenance:     String,
+    waived_by:            String,
+    updated_at:           String,
+    built_at:             String,
+    person_read_by:       String,
+}
+
+#[derive(Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "BTreeMap<String, JudgmentRow>")]
+struct JudgmentsById(BTreeMap<i64, JudgmentRow>);
+
+impl TryFrom<BTreeMap<String, JudgmentRow>> for JudgmentsById {
+    type Error = std::num::ParseIntError;
+
+    fn try_from(rows: BTreeMap<String, JudgmentRow>) -> Result<Self, Self::Error> {
+        rows.into_iter()
+            .map(|(id, row)| Ok((id.parse()?, row)))
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+}
+
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+struct JudgmentRow {
+    rule:           String,
+    path:           String,
+    verdict:        String,
+    verdict_detail: String,
+    recorded_at:    String,
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -83,14 +135,116 @@ enum PendingSync {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Effect {
-    AdvanceTicketCounter { value: i64 },
-    TicketAdd { row: Map<String, Value> },
-    TicketAssign { ticket: String, branch: String },
-    TicketDrop { ticket: String },
-    WaitForSync { unit: String },
-    ClearSyncWait { unit: String },
-    WritePendingSync { target: String },
+    AdvanceTicketCounter {
+        value: i64,
+    },
+    TicketAdd {
+        row: Map<String, Value>,
+    },
+    TicketAssign {
+        ticket: String,
+        branch: String,
+    },
+    TicketDrop {
+        ticket: String,
+    },
+    WaitForSync {
+        unit: String,
+    },
+    ClearSyncWait {
+        unit: String,
+    },
+    WritePendingSync {
+        target: String,
+    },
     DeletePendingSync,
+    FollowDeclarations {
+        tip:      String,
+        outcomes: Vec<FollowedFinding>,
+    },
+    Waive {
+        finding_ids: Vec<String>,
+        reason:      String,
+    },
+    Close {
+        issue:  String,
+        reason: String,
+    },
+    Refresh {
+        issue:  String,
+        parent: String,
+    },
+    Renumber,
+}
+
+#[derive(Deserialize)]
+struct FollowedFinding {
+    finding_id:    String,
+    anchor:        Anchor,
+    declaration:   FollowOutcome,
+    site_evidence: SiteProof,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum Anchor {
+    Anchored { commit: String },
+    NeedsJudgment,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum FollowOutcome {
+    DeclarationMoved { path: String, line: usize },
+    DeclarationRemoved,
+    DeclarationRenamed { path: String, line: usize },
+    FindingSite,
+    DeclarationNotRead,
+    DeclarationInPlace,
+    DeclaredInSeveralFiles,
+    DeclaredInAnotherCrate,
+    DeclarationGoneFromFile,
+    RenameAwaitingApproval,
+    KeptForOpenBuild,
+    TraitIdentityUncertain,
+    OutsideRenameUnresolved,
+    StatementNotFollowed,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum SiteProof {
+    Unchanged {
+        site: SiteCoordinate,
+    },
+    #[serde(other)]
+    UnchangedNotProved,
+}
+
+#[derive(Deserialize)]
+struct SiteCoordinate {
+    path: String,
+    line: usize,
+}
+
+struct DecisionReplay<'a> {
+    checkout: &'a Path,
+    root:     &'a Path,
+    case:     &'a Path,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum DecisionReplayEffect<'a> {
+    Refresh {
+        issue:  &'a str,
+        parent: &'a str,
+    },
+    Waive {
+        finding_ids: &'a [String],
+        reason:      &'a str,
+        updated_at:  &'a str,
+    },
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -106,21 +260,221 @@ fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare
 fn next_drops_or_keeps_queued_tickets() -> TestResult<()> { compare_group("queued") }
 
 #[test]
-fn next_resumes_assigned_tickets_at_capacity() -> TestResult<()> { compare_group("resume") }
+fn next_resumes_assigned_tickets_at_capacity() -> TestResult<()> {
+    compare_groups(["resume-capacity", "resume-pending-sync"])
+}
 
 #[test]
 fn next_waits_for_checkpoint_footprints() -> TestResult<()> { compare_group("merge") }
 
 #[test]
-fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> { compare_group("sync") }
-
-#[test]
-fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
-    compare_group("idle")
+fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
+    compare_groups([
+        "sync-tip-state",
+        "sync-main-changes",
+        "sync-unit-file",
+        "sync-second-board",
+    ])
 }
 
 #[test]
-fn next_reports_decisions_not_ported() -> TestResult<()> { compare_group("decisions") }
+fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
+    compare_groups([
+        "idle-structure",
+        "idle-style-branch",
+        "idle-family-and-board",
+    ])
+}
+
+#[test]
+fn next_reports_decisions_not_ported() -> TestResult<()> {
+    compare_groups([
+        "approved-decision-boundary",
+        "queued-proposal-boundary",
+        "build-turn-boundary",
+        "queued-reads-with-decisions",
+    ])
+}
+
+#[test]
+fn next_selects_only_eligible_decisions() -> TestResult<()> {
+    compare_groups([
+        "decision-owner-and-family",
+        "decision-former-store",
+        "decision-approval-and-pin",
+    ])
+}
+
+#[test]
+fn next_reports_and_applies_declaration_follow_effects() -> TestResult<()> {
+    compare_groups([
+        "follow-moved-declaration",
+        "follow-withdrawals",
+        "follow-missing-body",
+        "follow-unapproved-rename",
+    ])
+}
+
+#[test]
+fn next_keeps_unresolved_declarations_filed() -> TestResult<()> {
+    compare_groups([
+        "left-several-files",
+        "left-another-crate",
+        "left-missing-declaration",
+    ])
+}
+
+#[test]
+fn next_waives_only_settled_decision_findings() -> TestResult<()> {
+    compare_groups([
+        "decision-waive-absent-sites",
+        "decision-waive-later-judgment",
+        "decision-waive-held-judgment",
+    ])
+}
+
+#[test]
+fn next_checks_scope_rank_and_footprint_for_decisions() -> TestResult<()> {
+    compare_groups([
+        "decision-scope-and-rank",
+        "decision-rank-exemption",
+        "decision-structure-and-busy",
+        "decision-unsynced-and-footprint",
+    ])
+}
+
+#[test]
+fn next_returns_decision_checkpoint_and_sync_waits() -> TestResult<()> {
+    compare_group("decision-wait")
+}
+
+#[test]
+fn next_checks_queued_structure_with_an_approved_finding() -> TestResult<()> {
+    compare_group("queued-structure-decision")
+}
+
+#[test]
+fn next_waits_for_a_queued_proposal_reference_added_on_main() -> TestResult<()> {
+    compare_group("queued-proposal-main-reference")
+}
+
+#[test]
+fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
+    compare_group("waiver-releases-rank")
+}
+
+#[test]
+fn next_waits_for_a_reserved_split_destination_named_in_the_finding() -> TestResult<()> {
+    compare_group("reserved-split-destination")
+}
+
+#[test]
+fn next_keeps_a_followed_finding_after_its_queued_proposal_drops() -> TestResult<()> {
+    compare_group("drop-keeps-followed-finding")
+}
+
+#[test]
+fn next_follows_a_released_finding_on_the_second_board_read() -> TestResult<()> {
+    compare_group("follow-after-queue-drop")
+}
+
+#[test]
+fn next_rechecks_site_evidence_after_dropping_a_lower_rank_ticket() -> TestResult<()> {
+    compare_group("site-after-queue-drop")
+}
+
+#[test]
+fn next_checks_the_followed_site_before_taking_a_queued_proposal() -> TestResult<()> {
+    compare_group("queued-rank-after-follow")
+}
+
+#[test]
+fn next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult<()> {
+    compare_group("queued-proposal-blocked-need")
+}
+
+#[test]
+fn next_reports_rank_waits_at_a_followed_path() -> TestResult<()> {
+    compare_group("rank-notes-after-follow")
+}
+
+#[test]
+fn next_selects_coverage_on_a_path_released_by_follow() -> TestResult<()> {
+    compare_group("coverage-after-follow")
+}
+
+#[test]
+fn next_selects_a_decision_candidate_at_a_free_followed_path() -> TestResult<()> {
+    compare_group("candidates-after-follow")
+}
+
+#[test]
+fn next_admits_a_decision_when_follow_holds_the_stale_structure_cell() -> TestResult<()> {
+    compare_group("stale-structure-after-follow")
+}
+
+#[test]
+fn next_checks_removal_history_at_a_followed_destination() -> TestResult<()> {
+    compare_group("followed-site-removals")
+}
+
+#[test]
+fn next_checks_a_stored_finding_against_its_commit_history() -> TestResult<()> {
+    compare_groups([
+        "stored-site-divergent-history",
+        "stored-site-removal-and-legacy-history",
+    ])
+}
+
+#[test]
+fn next_checks_the_holding_judgment_for_a_stored_finding() -> TestResult<()> {
+    compare_groups([
+        "stored-site-holder-pin-and-fingerprint",
+        "stored-site-holder-ancestry",
+        "stored-site-holder-removal",
+        "stored-site-manifest-inputs",
+        "stored-site-explicit-inputs",
+        "stored-site-file-scope",
+    ])
+}
+
+#[test]
+fn next_checks_rule_pins_and_generations_for_a_stored_finding() -> TestResult<()> {
+    compare_group("stored-site-pins")
+}
+
+#[test]
+fn next_reports_rank_for_a_released_finding_without_a_pending_cell() -> TestResult<()> {
+    compare_group("rank-after-queue-drop")
+}
+
+#[test]
+fn next_keeps_the_values_exemption_in_a_spaced_test_attribute() -> TestResult<()> {
+    compare_group("spaced-test-attribute")
+}
+
+#[test]
+fn next_uses_rank_order_for_decision_rank_notes() -> TestResult<()> {
+    compare_group("decision-rank-order")
+}
+
+#[test]
+fn next_skips_a_decision_when_the_rule_link_cannot_be_read() -> TestResult<()> {
+    compare_group("refresh-without-origin")
+}
+
+#[test]
+fn next_uses_the_original_finding_path_for_rank_when_the_queue_is_empty() -> TestResult<()> {
+    compare_group("rank-before-unqueued-follow")
+}
+
+#[test]
+fn next_replays_build_fields_for_a_renamed_declaration() -> TestResult<()> {
+    compare_groups([
+        "followed-rename-new-build-time",
+        "followed-rename-saved-build-time",
+    ])
+}
 
 #[test]
 fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
@@ -173,6 +527,10 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
     compare_group("ticket-counter")
 }
 
+fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
+    groups.into_iter().try_for_each(compare_group)
+}
+
 fn compare_group(group: &str) -> TestResult<()> {
     let ParityCheckout::Enabled(checkout) = parity_checkout() else {
         return Ok(());
@@ -180,20 +538,8 @@ fn compare_group(group: &str) -> TestResult<()> {
     let fixture = fixture_tempdir("cargo-style-next-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
-    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/queue");
     let output = output_with_input(
-        FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
-            .env("HOME", root.join("home"))
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONPATH", helpers)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        oracle_command(&checkout, root)?
             .arg("-")
             .arg(root)
             .arg(group),
@@ -210,12 +556,31 @@ fn compare_group(group: &str) -> TestResult<()> {
         "Python returned no next cases for {group}"
     );
     for case in cases {
-        compare_case(root, case)?;
+        compare_case(&checkout, root, case)?;
     }
     Ok(())
 }
 
-fn compare_case(root: &Path, case: NextCase) -> TestResult<()> {
+fn oracle_command(checkout: &Path, root: &Path) -> TestResult<FixtureCommand> {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let helpers = env::join_paths([tests.join("queue"), tests.join("oracle")])?;
+    let mut command = FixtureCommand::new(checkout.join("scripts/lib/py"));
+    command
+        .current_dir(checkout)
+        .env("HOME", root.join("home"))
+        .env("XDG_CACHE_HOME", root.join("python-cache"))
+        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+        .env("CONF_DIR", root.join("config"))
+        .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+        .env("STYLE_TEST_READER_SOURCE", "python")
+        .env("PYTHONPATH", helpers)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    Ok(command)
+}
+
+fn compare_case(checkout: &Path, root: &Path, case: NextCase) -> TestResult<()> {
     let NextCase {
         name,
         unit,
@@ -293,8 +658,18 @@ fn compare_case(root: &Path, case: NextCase) -> TestResult<()> {
             assert_eq!(observed, expected_observed, "{name} observed data");
             assert_eq!(effects, Value::Array(expected), "{name} effects");
             assert_eq!(notes, Value::Array(expected_notes), "{name} notes");
+            before.assert_decision_files()?;
             let effects = serde_json::from_value::<Vec<Effect>>(effects)?;
-            assert_eq!(before.apply(effects)?, *after, "{name} final state");
+            let replay = DecisionReplay {
+                checkout,
+                root,
+                case: &directory,
+            };
+            assert_eq!(
+                before.apply(effects, &replay)?,
+                *after,
+                "{name} final state"
+            );
         },
         ExpectedResult::OutcomeOnly { outcome } => {
             assert_eq!(Value::Object(reply), outcome, "{name} outcome");
@@ -364,8 +739,22 @@ fn configure_staff(
 }
 
 impl Projection {
-    fn apply(mut self, effects: Vec<Effect>) -> TestResult<Self> {
-        for effect in effects {
+    fn assert_decision_files(&self) -> TestResult<()> {
+        for (path, bytes) in &self.decision_files {
+            assert_eq!(
+                &fs::read(path)?,
+                bytes,
+                "{} before selection",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn apply(mut self, effects: Vec<Effect>, replay: &DecisionReplay<'_>) -> TestResult<Self> {
+        for (index, effect) in effects.into_iter().enumerate() {
+            // Match the replay clock in next/oracle.py.
+            let updated_at = format!("2100-01-01T00:00:00.{index:06}+00:00");
             match effect {
                 Effect::AdvanceTicketCounter { value } => {
                     assert!(
@@ -374,29 +763,7 @@ impl Projection {
                     );
                     self.ticket_counter = value;
                 },
-                Effect::TicketAdd { mut row } => {
-                    let id = row
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .ok_or("ticket_add has no id")?
-                        .to_owned();
-                    assert_eq!(
-                        id.parse::<i64>()?,
-                        self.ticket_counter,
-                        "ticket_add counter"
-                    );
-                    row.extend([
-                        ("state".into(), json!("queued")),
-                        ("branch".into(), json!("")),
-                        ("checkpoint".into(), json!("")),
-                        ("proposal".into(), json!("")),
-                        ("finding_ids".into(), json!([])),
-                    ]);
-                    assert!(
-                        self.tickets.insert(id, row).is_none(),
-                        "ticket_add repeated an id"
-                    );
-                },
+                Effect::TicketAdd { row } => self.add_ticket(row)?,
                 Effect::TicketAssign { ticket, branch } => {
                     let row = self.queued_ticket(&ticket)?;
                     let branch = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
@@ -404,7 +771,7 @@ impl Projection {
                     row["branch"] = json!(format!("refs/heads/{branch}"));
                 },
                 Effect::TicketDrop { ticket } => {
-                    self.queued_ticket(&ticket)?["state"] = json!("dropped");
+                    self.drop_ticket(&ticket, &updated_at)?;
                 },
                 Effect::WaitForSync { unit } => {
                     let _ = self.sync_waits.insert(unit);
@@ -422,9 +789,118 @@ impl Projection {
                     );
                     self.pending_sync = PendingSync::Absent;
                 },
+                Effect::FollowDeclarations { tip, outcomes } => {
+                    for reading in outcomes {
+                        let row = self.finding(&reading.finding_id)?;
+                        row.follow(&tip, reading, &updated_at)?;
+                    }
+                },
+                Effect::Waive {
+                    finding_ids,
+                    reason,
+                } => self.waive(replay, &finding_ids, &reason, &updated_at)?,
+                Effect::Close { issue, reason } => {
+                    self.decision_commands.push(vec![
+                        "close".into(),
+                        issue,
+                        "--reason".into(),
+                        reason,
+                    ]);
+                },
+                Effect::Refresh { issue, parent } => {
+                    let saved = self
+                        .decision_files
+                        .get_mut(Path::new(&issue))
+                        .ok_or_else(|| format!("missing decision {issue}"))?;
+                    *saved = replay.apply(
+                        DecisionReplayEffect::Refresh {
+                            issue:  &issue,
+                            parent: &parent,
+                        },
+                        &self.findings,
+                    )?;
+                    self.decision_commands.push(vec![
+                        "refresh".into(),
+                        issue,
+                        "--parent".into(),
+                        parent,
+                    ]);
+                },
+                Effect::Renumber => self.decision_commands.push(vec!["renumber".into()]),
             }
         }
         Ok(self)
+    }
+
+    fn drop_ticket(&mut self, ticket: &str, updated_at: &str) -> TestResult<()> {
+        let row = self.queued_ticket(ticket)?;
+        row["state"] = json!("dropped");
+        if row["kind"] == "proposal" {
+            for finding in self.findings.values_mut() {
+                if finding.state == "filed" && finding.build_ticket == ticket {
+                    finding.build_ticket.clear();
+                    finding.updated_at = updated_at.into();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn waive(
+        &mut self,
+        replay: &DecisionReplay<'_>,
+        finding_ids: &[String],
+        reason: &str,
+        updated_at: &str,
+    ) -> TestResult<()> {
+        self.judgments = replay.apply(
+            DecisionReplayEffect::Waive {
+                finding_ids,
+                reason,
+                updated_at,
+            },
+            &self.findings,
+        )?;
+        for id in finding_ids {
+            let row = self.finding(id)?;
+            row.state = "waived".into();
+            row.waive_provenance = "ledger".into();
+            row.waived_by = "ledger".into();
+            row.updated_at = updated_at.into();
+            row.built_at.clear();
+        }
+        Ok(())
+    }
+
+    fn add_ticket(&mut self, mut row: Map<String, Value>) -> TestResult<()> {
+        let id = row
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("ticket_add has no id")?
+            .to_owned();
+        assert_eq!(
+            id.parse::<i64>()?,
+            self.ticket_counter,
+            "ticket_add counter"
+        );
+        row.extend([
+            ("state".into(), json!("queued")),
+            ("branch".into(), json!("")),
+            ("checkpoint".into(), json!("")),
+            ("proposal".into(), json!("")),
+            ("finding_ids".into(), json!([])),
+        ]);
+        assert!(
+            self.tickets.insert(id, row).is_none(),
+            "ticket_add repeated an id"
+        );
+        Ok(())
+    }
+
+    fn finding(&mut self, id: &str) -> TestResult<&mut FindingRow> {
+        self.findings
+            .get_mut(id)
+            .ok_or_else(|| format!("missing finding {id}").into())
     }
 
     fn queued_ticket(&mut self, id: &str) -> TestResult<&mut Map<String, Value>> {
@@ -434,6 +910,79 @@ impl Projection {
             .ok_or_else(|| format!("missing ticket {id}"))?;
         assert_eq!(row.get("state"), Some(&json!("queued")), "ticket {id}");
         Ok(row)
+    }
+}
+
+impl DecisionReplay<'_> {
+    fn apply<T: DeserializeOwned>(
+        &self,
+        effect: DecisionReplayEffect<'_>,
+        findings: &BTreeMap<String, FindingRow>,
+    ) -> TestResult<T> {
+        let output = output_with_input(
+            oracle_command(self.checkout, self.root)?
+                .arg("-")
+                .arg(self.case)
+                .arg("replay-effect")
+                .arg(serde_json::to_string(&json!({
+                    "effect": effect,
+                    "findings": findings,
+                }))?),
+            ORACLE,
+        )?;
+        assert!(
+            output.status.success(),
+            "Python decision replay in {}: {}",
+            self.case.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+}
+
+impl FindingRow {
+    fn follow(&mut self, tip: &str, reading: FollowedFinding, updated_at: &str) -> TestResult<()> {
+        let (path, line) = match reading.declaration {
+            FollowOutcome::DeclarationMoved { path, line } => (path, line),
+            FollowOutcome::DeclarationRenamed { path, line } => {
+                self.state = "built".into();
+                if self.built_at.is_empty() {
+                    self.built_at = updated_at.into();
+                }
+                self.person_read_by.clear();
+                (path, line)
+            },
+            FollowOutcome::FindingSite => match reading.site_evidence {
+                SiteProof::Unchanged { site } => (site.path, site.line),
+                SiteProof::UnchangedNotProved => return Ok(()),
+            },
+            FollowOutcome::DeclarationRemoved => {
+                self.state = "withdrawn".into();
+                self.declaration_gone_at = tip.into();
+                self.updated_at = updated_at.into();
+                return Ok(());
+            },
+            FollowOutcome::DeclarationNotRead
+            | FollowOutcome::DeclarationInPlace
+            | FollowOutcome::DeclaredInSeveralFiles
+            | FollowOutcome::DeclaredInAnotherCrate
+            | FollowOutcome::DeclarationGoneFromFile
+            | FollowOutcome::RenameAwaitingApproval
+            | FollowOutcome::KeptForOpenBuild
+            | FollowOutcome::TraitIdentityUncertain
+            | FollowOutcome::OutsideRenameUnresolved
+            | FollowOutcome::StatementNotFollowed => return Ok(()),
+        };
+        let Anchor::Anchored { commit } = reading.anchor else {
+            return Err("cannot project a follow without an anchor".into());
+        };
+        self.followed_from = std::mem::replace(&mut self.path, path);
+        self.followed_from_line = i64::try_from(self.line)?;
+        self.followed_from_commit = commit;
+        self.line = line;
+        self.followed_at = tip.into();
+        self.updated_at = updated_at.into();
+        Ok(())
     }
 }
 

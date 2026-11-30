@@ -44,10 +44,11 @@ pub(super) fn unchanged<'a>(
     synced: &str,
     cells: &'a [Cell],
     rows: &SelectionRows,
+    findings: &[OpenFinding],
     pins: &RuleSnapshot,
 ) -> Result<HashSet<(&'a str, &'a str)>, QueueError> {
     let mut by_cell = HashMap::<(&str, &str), Vec<&OpenFinding>>::new();
-    for finding in &rows.findings {
+    for finding in findings {
         by_cell
             .entry((&finding.rule, &finding.path))
             .or_default()

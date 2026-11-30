@@ -13,6 +13,7 @@ use super::built;
 use super::built::BuiltFailure;
 use super::built::BuiltRename;
 use super::outcome::DeclarationOutcome;
+use super::outcome::FilingEligibility;
 use super::outcome::FilingEvidence;
 use super::outcome::OutsideEvidence;
 use crate::finding_anchor::FindingAnchor;
@@ -46,20 +47,31 @@ pub(crate) struct DeclarationInput<'a> {
     pub(crate) same:          &'a SameDeclaration,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct DeclarationAnswer {
-    declaration:   DeclarationOutcome,
-    site_evidence: FilingEvidence,
-    approvals:     Vec<ReadAnswer>,
+    pub(crate) declaration: DeclarationOutcome,
+    site_evidence:          FilingEvidence,
+    approvals:              Vec<ReadAnswer>,
 }
 
 impl DeclarationAnswer {
-    pub(crate) const fn eligible_to_file(&self) -> bool {
-        matches!(
-            self.site_evidence,
+    pub(crate) const fn unchanged_site(&self) -> Option<&crate::original_site::SourceCoordinate> {
+        match &self.site_evidence {
+            FilingEvidence::Site(OriginalSite::Unchanged { site, .. })
+                if matches!(self.declaration, DeclarationOutcome::FindingSite) =>
+            {
+                Some(site)
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn filing_eligibility(&self) -> FilingEligibility {
+        match self.site_evidence {
             FilingEvidence::Site(OriginalSite::Unchanged { .. })
-                | FilingEvidence::WithoutHistory { .. }
-        )
+            | FilingEvidence::WithoutHistory { .. } => FilingEligibility::Eligible,
+            _ => FilingEligibility::Refused,
+        }
     }
 }
 

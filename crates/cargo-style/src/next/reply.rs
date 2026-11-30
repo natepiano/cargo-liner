@@ -1,10 +1,13 @@
 //! Describe the next outcome and the writes that produce it.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::Serialize;
 
 use super::sync::MainChanges;
+use crate::declaration_reading::DeclarationAnswer;
+use crate::finding_anchor::FindingAnchor;
 use crate::queue::reply::Observation;
 use crate::queue::reply::TicketWithSiteRules;
 use crate::rule_snapshot::Family;
@@ -90,14 +93,64 @@ pub(super) enum TicketOrigin {
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Effect {
-    AdvanceTicketCounter { value: i64 },
-    TicketDrop { ticket: String, reason: String },
-    TicketAssign { ticket: String, branch: String },
-    TicketAdd { row: NewTicket },
-    WaitForSync { unit: String },
-    ClearSyncWait { unit: String },
-    WritePendingSync { target: String },
+    AdvanceTicketCounter {
+        value: i64,
+    },
+    TicketDrop {
+        ticket: String,
+        reason: String,
+    },
+    TicketAssign {
+        ticket: String,
+        branch: String,
+    },
+    TicketAdd {
+        row: NewTicket,
+    },
+    WaitForSync {
+        unit: String,
+    },
+    ClearSyncWait {
+        unit: String,
+    },
+    WritePendingSync {
+        target: String,
+    },
     DeletePendingSync,
+    FollowDeclarations {
+        finding_ids: Vec<String>,
+        tip:         String,
+        outcomes:    Vec<FollowedFinding>,
+    },
+    Waive {
+        finding_ids: Vec<String>,
+        reason:      String,
+    },
+    Close {
+        issue:  PathBuf,
+        reason: String,
+    },
+    Refresh {
+        issue:  PathBuf,
+        parent: String,
+    },
+    Renumber,
+}
+
+#[derive(Clone, Serialize)]
+pub(super) struct FollowedFinding {
+    pub(super) finding_id:      String,
+    pub(super) anchor:          FindingAnchor,
+    #[serde(flatten)]
+    pub(super) answer:          DeclarationAnswer,
+    #[serde(skip)]
+    pub(super) outside_refusal: Option<String>,
+}
+
+impl Effect {
+    pub(super) const fn changes_findings(&self) -> bool {
+        matches!(self, Self::FollowDeclarations { .. } | Self::Waive { .. })
+    }
 }
 
 #[derive(Serialize)]
@@ -125,6 +178,38 @@ pub(super) enum Note {
     AssignmentWait {
         ticket: String,
         reason: String,
+    },
+    Follow {
+        finding_id: String,
+        path:       String,
+        line:       usize,
+        outcome:    Box<DeclarationAnswer>,
+    },
+    DecisionSkip {
+        issue:  PathBuf,
+        reason: String,
+    },
+    DecisionClose {
+        issue:  PathBuf,
+        reason: String,
+    },
+    DecisionWait {
+        issue:  PathBuf,
+        reason: String,
+    },
+    FindingWait {
+        issue:  PathBuf,
+        path:   String,
+        count:  usize,
+        reason: String,
+    },
+    DecisionWaive {
+        issue:  PathBuf,
+        count:  usize,
+        reason: String,
+    },
+    MadeBeforeDecisions {
+        ticket: String,
     },
 }
 

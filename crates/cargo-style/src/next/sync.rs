@@ -24,6 +24,14 @@ pub(super) enum MainChanges {
     Unread,
 }
 
+pub(super) struct TicketSyncWait {
+    reason: String,
+}
+
+impl From<TicketSyncWait> for NextOutcome {
+    fn from(wait: TicketSyncWait) -> Self { Self::sync_wait(0, wait.reason) }
+}
+
 impl MainChanges {
     pub(super) fn read(
         source: &mut FindingSource<'_>,
@@ -64,7 +72,7 @@ impl MainChanges {
         member: &str,
         rule: &str,
         files: &[String],
-    ) -> Option<NextOutcome> {
+    ) -> Option<TicketSyncWait> {
         if kind == TicketKind::Structure {
             return None;
         }
@@ -84,10 +92,9 @@ impl MainChanges {
             let _ = write!(message, " +{}", paths.len() - 3);
         }
         let label = ticket_label(kind, member, rule);
-        Some(NextOutcome::sync_wait(
-            0,
-            format!("{label}: main touched {message}"),
-        ))
+        Some(TicketSyncWait {
+            reason: format!("{label}: main touched {message}"),
+        })
     }
 }
 

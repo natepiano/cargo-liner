@@ -48,6 +48,12 @@ pub(crate) struct Footprint {
     uncertain: Vec<String>,
 }
 
+impl Footprint {
+    pub(crate) fn files(&self) -> &[String] { &self.files }
+
+    pub(crate) fn uncertain(&self) -> &[String] { &self.uncertain }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FootprintError {
     #[error(transparent)]
@@ -163,7 +169,10 @@ impl<'a> FootprintReader<'a> {
             FindingChange::QualifiedRename { old } => {
                 self.add_qualified_paths(source, old, &mut files)?;
             },
-            FindingChange::ModuleOwners => self.add_owners(source, path, &mut files)?,
+            FindingChange::ModuleOwners => {
+                self.add_owners(source, path, &mut files)?;
+                self.add_split_destinations(source, finding, &mut files)?;
+            },
             FindingChange::RecordedPaths => {},
         }
         for need in &finding.needs {
@@ -173,6 +182,31 @@ impl<'a> FootprintReader<'a> {
             files:     files.paths,
             uncertain: uncertain.paths,
         })
+    }
+
+    fn add_split_destinations(
+        &self,
+        source: &mut FindingSource<'_>,
+        finding: &HeldRename,
+        files: &mut FootprintPaths,
+    ) -> Result<(), FootprintError> {
+        let base = self.commits.last().expect("the footprint has a synced tip");
+        let mut existing = Vec::new();
+        for path in self
+            .classifiers
+            .split_destinations(&finding.anchor.path, &finding.edit)
+            .map_err(FootprintError::classify_finding)?
+        {
+            if source.blob(base, &path)?.is_some() {
+                existing.push(path);
+            } else {
+                files.add(&path);
+            }
+        }
+        for path in existing {
+            files.add(&path);
+        }
+        Ok(())
     }
 
     fn add_move_sites(

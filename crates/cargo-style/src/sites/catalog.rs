@@ -245,6 +245,8 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn global_rule_root(&self) -> &Path { Path::new(&self.global) }
+
     pub(crate) fn rule(&self, id: &str) -> Result<&Rule, CatalogFailure> {
         self.rules
             .iter()

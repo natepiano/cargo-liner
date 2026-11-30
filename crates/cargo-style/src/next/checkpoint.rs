@@ -31,6 +31,23 @@ pub(super) struct WaitingCheckpoint {
     crates: Vec<String>,
 }
 
+pub(super) struct CheckpointWait {
+    ticket:     String,
+    checkpoint: String,
+    reason:     String,
+}
+
+impl From<CheckpointWait> for NextOutcome {
+    fn from(wait: CheckpointWait) -> Self {
+        Self::MergeWait {
+            ticket:     wait.ticket,
+            checkpoint: wait.checkpoint,
+            reason:     wait.reason,
+            families:   Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum CheckpointAdmission {
     ExactTip,
@@ -64,7 +81,7 @@ impl OpenTicketFootprints {
 
     pub(super) fn first(&self) -> Option<&WaitingCheckpoint> { self.0.first() }
 
-    pub(super) fn check(&self, files: &[String]) -> Result<Option<NextOutcome>, QueueError> {
+    pub(super) fn check(&self, files: &[String]) -> Result<Option<CheckpointWait>, QueueError> {
         if self.0.is_empty() {
             return Ok(None);
         }
@@ -75,7 +92,7 @@ impl OpenTicketFootprints {
         for ticket in &self.0 {
             let overlap = overlap(&ticket.files, &selected, &ticket.crates)?;
             if !overlap.is_empty() {
-                return Ok(Some(ticket.wait(format!("overlap: {}", joined(overlap)))));
+                return Ok(Some(ticket.block(format!("overlap: {}", joined(overlap)))));
             }
         }
         Ok(None)
@@ -152,8 +169,14 @@ impl WaitingCheckpoint {
         })
     }
 
-    pub(super) fn wait(&self, reason: String) -> NextOutcome {
-        NextOutcome::merge_wait(&self.id, &self.commit, reason)
+    pub(super) fn wait(&self, reason: String) -> NextOutcome { self.block(reason).into() }
+
+    pub(super) fn block(&self, reason: String) -> CheckpointWait {
+        CheckpointWait {
+            ticket: self.id.clone(),
+            checkpoint: self.commit.clone(),
+            reason,
+        }
     }
 }
 
