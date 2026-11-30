@@ -1473,7 +1473,7 @@ Runs before Phase 65 (showrunner 2026-11-30 00:25 EST).
 **Install (showrunner, both machines, after the merge):**
 1. `cargo install --path crates/cargo-mend` from a 1.100.1 checkout installs `cargo-mend`.
 2. Copy it as `cargo-mend-1.100.1`.
-3. Build the same source with `cargo +1.99.1` and install it as `cargo-mend-1.99.1`.
+3. Build 45362603b (the last main on 1.99.1) with `cargo +1.99.1` into a temporary root, and copy it as `cargo-mend-1.99.1`. The 1.100.1 source uses compiler APIs that 1.99.1 does not have (review pass 1), so one source cannot build both. A later mend fix reaches the 1.99.1 build only by a backport onto 45362603b.
 
 **Workers:** 1 writer.
 
