@@ -52,6 +52,12 @@ use crate::reservation::ReservationRunStatus;
 
 static CURRENT_PROCESS_HARNESS_SESSION: OnceLock<HookHarnessSessionSelection> = OnceLock::new();
 
+/// The phase identity an edit hook adopted for its issuing worktree, set at most once.
+static EDIT_HOOK_PHASE_SESSION: OnceLock<HarnessSessionId> = OnceLock::new();
+
+/// The text that joins a harness session to the label of one of its phase identities.
+pub(crate) const PHASE_SESSION_INFIX: &str = ".phase-";
+
 #[cfg(test)]
 thread_local! {
     static TEST_HARNESS_SESSION: std::cell::RefCell<Option<HarnessSessionIdentity>> = const {
@@ -105,6 +111,12 @@ impl HarnessSessionId {
         #[cfg(test)]
         if let Some(identity) = TEST_HARNESS_SESSION.with_borrow(Clone::clone) {
             return identity;
+        }
+        if let Some(phase_session) = EDIT_HOOK_PHASE_SESSION.get() {
+            return HarnessSessionIdentity::Available {
+                harness_session_id: phase_session.clone(),
+                source:             HarnessSessionSource::CargoBerthEnvironment,
+            };
         }
         match CURRENT_PROCESS_HARNESS_SESSION.get() {
             Some(HookHarnessSessionSelection::Session {
@@ -203,6 +215,86 @@ impl HookHarnessSessionSelection {
 /// wins, and a hook process makes exactly one before any reservation lookup.
 pub(crate) fn select_current_process_harness_session(selection: HookHarnessSessionSelection) {
     std::mem::drop(CURRENT_PROCESS_HARNESS_SESSION.set(selection));
+}
+
+/// Name the phase identity `<session>.phase-<label>` of one harness session.
+fn phase_session(
+    harness_session_id: &HarnessSessionId,
+    label: &str,
+) -> Result<HarnessSessionId, InvalidHarnessSessionId> {
+    format!(
+        "{}{PHASE_SESSION_INFIX}{label}",
+        harness_session_id.as_str()
+    )
+    .parse()
+}
+
+/// The current harness session's phase identity for one label.
+///
+/// It is `Unavailable` when this process runs under no harness session, or when the label
+/// cannot form a harness session id.
+pub(crate) fn current_phase_session(label: &str) -> HarnessSessionIdentity {
+    let HarnessSessionIdentity::Available {
+        harness_session_id,
+        source,
+    } = HarnessSessionId::from_current_process()
+    else {
+        return HarnessSessionIdentity::Unavailable;
+    };
+    phase_session(&harness_session_id, label).map_or(
+        HarnessSessionIdentity::Unavailable,
+        |phase_session| HarnessSessionIdentity::Available {
+            harness_session_id: phase_session,
+            source,
+        },
+    )
+}
+
+/// Run this edit hook under the one phase identity that holds its issuing worktree.
+///
+/// A director's session maps to the reservation it claimed last, which can be in another
+/// worktree or released. A phase identity `<session>.phase-<label>` of the same session that maps
+/// to a reservation active in the issuing worktree is the identity the edit belongs to. With
+/// exactly one such identity, this process runs under it from here on, so each later
+/// lookup, first touch and journal record names it.
+pub(crate) fn adopt_phase_session_for_edit(
+    ledger_directory: &Path,
+    holds_issuing_worktree: impl Fn(SessionReservationIdentity) -> bool,
+) {
+    let HarnessSessionIdentity::Available {
+        harness_session_id, ..
+    } = HarnessSessionId::from_current_process()
+    else {
+        return;
+    };
+    let Ok(store) = SessionIdentityStore::read_for_removal(
+        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
+    ) else {
+        return;
+    };
+    let prefix = format!("{}{PHASE_SESSION_INFIX}", harness_session_id.as_str());
+    let mut holders = store
+        .identities
+        .into_iter()
+        .filter(|(session, identity)| {
+            session.as_str().starts_with(&prefix) && holds_issuing_worktree(*identity)
+        })
+        .map(|(session, _)| session);
+    if let (Some(phase_session), None) = (holders.next(), holders.next()) {
+        adopt_edit_hook_phase_session(phase_session);
+    }
+}
+
+fn adopt_edit_hook_phase_session(phase_session: HarnessSessionId) {
+    #[cfg(test)]
+    if TEST_HARNESS_SESSION.with_borrow(Option::is_some) {
+        TEST_HARNESS_SESSION.replace(Some(HarnessSessionIdentity::Available {
+            harness_session_id: phase_session,
+            source:             HarnessSessionSource::CargoBerthEnvironment,
+        }));
+        return;
+    }
+    std::mem::drop(EDIT_HOOK_PHASE_SESSION.set(phase_session));
 }
 
 /// The harness session this process runs under and who named it, or that it has none.

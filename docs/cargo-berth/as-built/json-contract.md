@@ -751,6 +751,10 @@ alternatives are:
   `["cargo-berth", "identity", "clear-session", "--json"]` and whose `cwd` is
   `issuing_root`. After it succeeds, the caller starts a separate harness
   session, claims work in that checkout, and reruns the rejected command.
+- `claim_under_phase_identity`, whose command is `["env",
+  "CARGO_BERTH_SESSION_ID=<session>.phase-<issuing-worktree-id>"]` followed by
+  the edit hook's check argv, and whose `cwd` is `issuing_root`. It claims the
+  edited path under the session's phase identity for that worktree.
 
 A stale session mapping has only `clear_session_mapping`; a stale marker has
 only `reconcile_and_sweep_marker`; a worktree held by another run has only
@@ -766,6 +770,16 @@ private command. Its mismatch response therefore supplies only
 original Git command. If the original process argv contains an argument that is
 not text, `rerun_from_holding_worktree` is omitted and the mismatch response
 supplies only the always-runnable `claim_separately_here` action.
+
+An edit hook's mismatch response has only `claim_under_phase_identity`. The
+edited path is in the issuing worktree, so a rerun in the holding worktree
+checks another file, and clearing the session mapping strands the session's
+other phase. When the session's mapped reservation is not active in the issuing
+worktree (active in another worktree, released or absent), the edit hook first
+looks for a phase identity
+`<session>.phase-<label>` of the same session that maps to a reservation active
+in the issuing worktree. With exactly one, the edit runs under that identity
+and records against its reservation.
 
 `cargo-berth identity clear-session --json` returns `verb = "identity"` and
 `payload.kind = "identity"`. A removed or already-absent mapping returns
