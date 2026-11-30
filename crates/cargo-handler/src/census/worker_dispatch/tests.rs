@@ -1778,7 +1778,7 @@ fn review_launchers_without_a_lens_and_with_slot_or_pool_fold_into_the_exact_sea
             directory.path().display()
         );
         let arguments = command_words(&literal).expect("literal review argv");
-        let text = drawn_observed_sender(literal.clone(), arguments.clone());
+        let text = drawn_observed_sender(literal, arguments.clone());
         assert!(
             !text.contains("prompt preparation and delivery"),
             "{flags}: {text}"

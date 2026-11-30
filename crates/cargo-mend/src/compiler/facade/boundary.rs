@@ -178,7 +178,7 @@ impl ModuleSourceMap {
                     tcx.parent_module_from_def_id(module_def_id).into(),
                 );
             }
-            let (hir_module, _, _) = tcx.hir_get_module(module);
+            let (hir_module, _) = tcx.hir_get_module(module);
             if let Some(source_file) =
                 module_source_map.canonical_span_file(tcx, hir_module.spans.inner_span)
             {

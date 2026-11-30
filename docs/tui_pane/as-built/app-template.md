@@ -90,7 +90,7 @@ the desktop behind the window for the attract screen.
 
 | trait | what `App` supplies |
 | --- | --- |
-| `AppContext` | the `Framework`; `ToastAction = NoToastAction` |
+| `AppContext` | the `Framework` and `ToastAction = std::convert::Infallible` |
 | `SettingsHost` | `step_setting`, which calls `settings::cycle` |
 | `KeymapUiContext` | the inline error, and `APP_PANE_DISPLAY_ORDER` |
 | `KeymapEditContext` | `AppGlobals`, `KEYMAP_TOML_HEADER`, the keymap path, the inline error's set and clear, and `reload_keymap` |
@@ -184,8 +184,7 @@ in makes the compiler name every site that has to handle it.
 - **Command-line options.** `Cli` is `struct Cli {}`, and `Cli::run`
   destructures it with `let Self {} = self;`, so an added option has to be
   handled there.
-- **Toast actions.** `ToastAction = NoToastAction`. Toasts themselves are
-  drawn: `u` with nothing to undo shows `Nothing to undo`.
+- **Toast actions.** `ToastAction = std::convert::Infallible`. Press `u` with nothing to undo to see the `Nothing to undo` toast.
 - **A frame probe.** `Probe = NoProbe`, and `Attract` is
   `tui_pane::Attract<NoProbe>`, so no frame log is kept.
 - **Hover.** `HitTestRegistry::viewport_mut` returns `None`: the grid tracks
