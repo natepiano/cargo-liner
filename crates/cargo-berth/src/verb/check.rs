@@ -571,6 +571,8 @@ mod cost_tests {
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
     use crate::ledger;
+    use crate::ledger::AnswerSubject;
+    use crate::ledger::ClaimSource;
     use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
     use crate::ledger::JournalOperation;
     use crate::ledger::Ledger;
@@ -584,7 +586,9 @@ mod cost_tests {
     use crate::reservation::MergeExtent;
     use crate::reservation::ReservationRunStatus;
     use crate::scope::DeclaredReservationScopeSet;
+    use crate::scope::PathCase;
     use crate::session;
+    use crate::session::HarnessSessionId;
     use crate::test_work::WorkCounter;
 
     const TEST_COMPACTION_THRESHOLD_BYTES: u64 = 1;
@@ -668,7 +672,7 @@ mod cost_tests {
             .head_object_id()?
             .clone();
         run_git(root, &["switch", "--quiet", "-c", "phase"])?;
-        let harness_session_id: session::HarnessSessionId = "plan-owner".parse()?;
+        let harness_session_id: HarnessSessionId = "plan-owner".parse()?;
         let claimed = session::with_test_harness_session(Some(harness_session_id.clone()), || {
             edit_check(root, HELD_PATH)
         })?;
@@ -680,7 +684,7 @@ mod cost_tests {
             .find_map(|event| match &event.operation {
                 JournalOperation::Claim {
                     reservation_id,
-                    source: ledger::ClaimSource::FirstTouch,
+                    source: ClaimSource::FirstTouch,
                     ..
                 } => Some((&event.actor, *reservation_id)),
                 _ => None,
@@ -1188,7 +1192,7 @@ mod cost_tests {
     ) -> Result<(), Box<dyn Error>> {
         let scopes =
             DeclaredReservationScopeSet::parse(vec![PathBuf::from(HELD_PATH)], ScopeKind::File)?
-                .into_minimal_antichain(crate::scope::PathCase::Sensitive);
+                .into_minimal_antichain(PathCase::Sensitive);
         let overlaps = crate::answer::AuthorizedOverlapSet::try_from(vec![
             crate::answer::AuthorizedOverlap {
                 reservation_id: fixture.holder_reservation_id()?,
@@ -1197,7 +1201,7 @@ mod cost_tests {
             },
         ])?;
         let answer = JournalOperation::Answer {
-            subject:        crate::ledger::AnswerSubject::Unbound,
+            subject:        AnswerSubject::Unbound,
             scopes:         scopes.clone(),
             authorizations: vec![
                 crate::answer::ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps },
@@ -1213,7 +1217,7 @@ mod cost_tests {
                         &scopes,
                         run,
                         identity.worktree_id,
-                        crate::scope::PathCase::Sensitive,
+                        PathCase::Sensitive,
                     )
                 })
             })
