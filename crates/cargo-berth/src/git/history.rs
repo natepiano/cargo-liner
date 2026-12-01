@@ -3,9 +3,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use gix::ObjectId;
+
 use super::error::GitError;
 use super::object::CommitObjectResolution;
 use super::read;
+use super::read::CommitRepositoryReader;
 use super::read::GitReadRequirement;
 use super::read::RepositoryRead;
 use crate::ids::GitObjectId;
@@ -14,10 +17,13 @@ use crate::test_work;
 #[cfg(test)]
 use crate::test_work::Work;
 
+/// Each commit's parents, for every commit reachable from the walked tips.
+pub(super) type ParentLinks = HashMap<GitObjectId, Vec<GitObjectId>>;
+
 /// A resolved tip and all of its reachable parent links.
 pub(super) struct CommitHistory {
     pub(super) target:  GitObjectId,
-    pub(super) parents: HashMap<GitObjectId, Vec<GitObjectId>>,
+    pub(super) parents: ParentLinks,
 }
 
 /// Exact objects and ordinary refs use the same compatibility boundary as other reads.
@@ -27,7 +33,7 @@ pub(super) fn read(
 ) -> Result<RepositoryRead<CommitHistory>, GitError> {
     #[cfg(test)]
     test_work::record(Work::HistoryRead);
-    let reader = read::CommitRepositoryReader::new(root);
+    let reader = CommitRepositoryReader::new(root);
     let target = match reader.commit(expression)? {
         RepositoryRead::InProcess(CommitObjectResolution::Resolved(target)) => target,
         RepositoryRead::InProcess(_) => {
@@ -37,6 +43,53 @@ pub(super) fn read(
         },
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
+    Ok(match walk_parents(&reader, vec![object_id(&target)?])? {
+        RepositoryRead::InProcess(parents) => {
+            RepositoryRead::InProcess(CommitHistory { target, parents })
+        },
+        RepositoryRead::GitRequired(reason) => RepositoryRead::GitRequired(reason),
+    })
+}
+
+/// Read the parent links reachable from exact commit tips. A missing tip is skipped, as
+/// `rev-list --ignore-missing` skips it.
+pub(super) fn read_tips(
+    root: &Path,
+    tips: &[&GitObjectId],
+) -> Result<RepositoryRead<ParentLinks>, GitError> {
+    #[cfg(test)]
+    test_work::record(Work::HistoryRead);
+    let reader = CommitRepositoryReader::new(root);
+    let mut object_ids = Vec::with_capacity(tips.len());
+    for tip in tips {
+        match reader.commit(&tip.to_string())? {
+            RepositoryRead::InProcess(CommitObjectResolution::Resolved(commit)) => {
+                object_ids.push(object_id(&commit)?);
+            },
+            RepositoryRead::InProcess(CommitObjectResolution::Missing) => {},
+            // Git reports a tip that names no commit; keep its error.
+            RepositoryRead::InProcess(
+                CommitObjectResolution::Ambiguous | CommitObjectResolution::WrongType { .. },
+            ) => {
+                return Ok(RepositoryRead::GitRequired(
+                    GitReadRequirement::RevisionExpression,
+                ));
+            },
+            RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+        }
+    }
+    walk_parents(&reader, object_ids)
+}
+
+fn object_id(commit: &GitObjectId) -> Result<ObjectId, GitError> {
+    ObjectId::from_hex(commit.to_string().as_bytes())
+        .map_err(|error| read::failure("read history object id", error))
+}
+
+fn walk_parents(
+    reader: &CommitRepositoryReader<'_>,
+    object_ids: Vec<ObjectId>,
+) -> Result<RepositoryRead<ParentLinks>, GitError> {
     let repository = match reader.repository()? {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(*reason)),
@@ -50,10 +103,8 @@ pub(super) fn read(
             GitReadRequirement::HistoryOverrides,
         ));
     }
-    let object_id = gix::ObjectId::from_hex(target.to_string().as_bytes())
-        .map_err(|error| read::failure("read history object id", error))?;
     let walk = repository
-        .rev_walk([object_id])
+        .rev_walk(object_ids)
         .all()
         .map_err(|error| read::failure("prepare history walk", error))?;
     let mut parents = HashMap::new();
@@ -75,17 +126,21 @@ pub(super) fn read(
             .collect::<Result<Vec<GitObjectId>, _>>()?;
         parents.insert(id, links);
     }
-    Ok(RepositoryRead::InProcess(CommitHistory { target, parents }))
+    Ok(RepositoryRead::InProcess(parents))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::ParentLinks;
     use super::read;
+    use super::read_tips;
     use crate::git::command;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
+    use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::git::read::GitReadRequirement;
     use crate::git::read::RepositoryRead;
+    use crate::ids::GitObjectId;
 
     #[test]
     fn history_walk_uses_existing_commit_graph_parent_links() -> FixtureResult {
@@ -133,16 +188,23 @@ mod tests {
         };
         let output = command::git_output(fixture.root(), ["rev-list", "--parents", "HEAD"])?;
         assert!(output.status.success(), "{output:?}");
-        let text = String::from_utf8(output.stdout)?;
-        let mut expected = std::collections::HashMap::new();
+        assert_eq!(
+            history.parents,
+            parent_links(&String::from_utf8(output.stdout)?)?
+        );
+        Ok(())
+    }
+
+    /// Parse `rev-list --parents` output into each commit's parents.
+    fn parent_links(text: &str) -> FixtureResult<ParentLinks> {
+        let mut links = ParentLinks::new();
         for line in text.lines() {
             let mut fields = line.split_whitespace();
             let id = fields.next().ok_or("missing history object")?.parse()?;
             let parents = fields.map(str::parse).collect::<Result<Vec<_>, _>>()?;
-            expected.insert(id, parents);
+            links.insert(id, parents);
         }
-        assert_eq!(history.parents, expected);
-        Ok(())
+        Ok(links)
     }
 
     #[test]
@@ -162,6 +224,40 @@ mod tests {
         )?;
         assert!(matches!(
             read(fixture.root(), "HEAD")?,
+            RepositoryRead::GitRequired(GitReadRequirement::HistoryOverrides)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn tip_history_matches_git_and_skips_a_missing_tip() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = fixture.phase_start_head.clone();
+        fixture.git(&["checkout", "--quiet", "-b", "side"])?;
+        fixture.write("side", "side\n")?;
+        let side = fixture.commit("side")?;
+        fixture.git(&["checkout", "--quiet", "main"])?;
+        fixture.write("main", "main\n")?;
+        let main = fixture.commit("main")?;
+        let missing = UNAVAILABLE_OBJECT_ID.parse::<GitObjectId>()?;
+        let RepositoryRead::InProcess(parents) =
+            read_tips(fixture.root(), &[&side, &missing, &main])?
+        else {
+            return Err("exact commit tips should use the in-process walk".into());
+        };
+        let arguments = ["rev-list", "--ignore-missing", "--parents", "--stdin"].map(String::from);
+        let output = command::git_output_dynamic_with_input(
+            fixture.root(),
+            &arguments,
+            format!("{side}\n{missing}\n{main}\n").as_bytes(),
+        )?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(parents, parent_links(&String::from_utf8(output.stdout)?)?);
+        assert!(parents.contains_key(&base));
+
+        std::fs::write(fixture.root().join(".git/info/grafts"), format!("{main}\n"))?;
+        assert!(matches!(
+            read_tips(fixture.root(), &[&main])?,
             RepositoryRead::GitRequired(GitReadRequirement::HistoryOverrides)
         ));
         Ok(())

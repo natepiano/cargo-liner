@@ -3433,14 +3433,8 @@ fn board_git_cost_separates_each_scaling_dimension() {
             .lines()
             .filter(|line| *line == "rev-list --ignore-missing --parents --stdin")
             .count(),
-        1
-    );
-    assert_eq!(
-        trace
-            .lines()
-            .filter(|line| *line == "rev-list --parents --ignore-missing --stdin")
-            .count(),
-        1
+        0,
+        "ordinary predecessor and ahead/behind ancestry is read in process"
     );
 }
 

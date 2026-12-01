@@ -1471,7 +1471,9 @@ fn delete_reservation_retention_and_prune(repository_root: &Path, reservation_id
         repository_root,
         &["reflog", "expire", "--expire=now", "--all"],
     );
-    git(repository_root, &["gc", "--prune=now"]);
+    // These fixtures create loose objects. Prune the unreachable commit directly;
+    // `gc` also repacks reachable history and starts about 30 more Git processes.
+    git(repository_root, &["prune", "--expire=now"]);
 }
 
 impl TracedDrift {
