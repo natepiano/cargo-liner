@@ -895,7 +895,7 @@ pub(crate) fn reachable_commits(
         .collect()
 }
 
-/// Compute every worktree head's live relationship to trunk with one git invocation.
+/// Compute every worktree head's live relationship to trunk with one parent walk.
 pub(crate) fn ahead_behind_for_heads(
     repository_root: &Path,
     trunk: &GitObjectId,
@@ -904,31 +904,10 @@ pub(crate) fn ahead_behind_for_heads(
     if worktree_heads.is_empty() {
         return Vec::new();
     }
-    let input =
-        std::iter::once(trunk)
-            .chain(worktree_heads)
-            .fold(String::new(), |mut input, object_id| {
-                let _ = writeln!(input, "{object_id}");
-                input
-            });
-    let arguments = [
-        GIT_REV_LIST_COMMAND.to_owned(),
-        GIT_PARENTS_ARG.to_owned(),
-        GIT_IGNORE_MISSING_ARG.to_owned(),
-        GIT_STDIN_ARG.to_owned(),
-    ];
-    let Ok(output) =
-        command::git_output_dynamic_with_input(repository_root, &arguments, input.as_bytes())
-    else {
-        return vec![AheadBehind::Unavailable; worktree_heads.len()];
-    };
-    if !output.status.success() {
-        return vec![AheadBehind::Unavailable; worktree_heads.len()];
-    }
-    let Ok(output) = String::from_utf8(output.stdout) else {
-        return vec![AheadBehind::Unavailable; worktree_heads.len()];
-    };
-    let Ok(commit_ancestry_graph) = CommitAncestryGraph::try_from(output.as_str()) else {
+    let tips = std::iter::once(trunk)
+        .chain(worktree_heads)
+        .collect::<Vec<_>>();
+    let Ok(commit_ancestry_graph) = tip_ancestry_graph(repository_root, &tips) else {
         return vec![AheadBehind::Unavailable; worktree_heads.len()];
     };
     if !commit_ancestry_graph.contains(trunk) {
@@ -1332,34 +1311,8 @@ pub(crate) fn incursion_range_commits(
     anchors: &[GitObjectId],
     target: &GitObjectId,
 ) -> Result<Vec<HashSet<GitObjectId>>, GitError> {
-    let requested_objects = std::iter::once(target)
-        .chain(anchors)
-        .cloned()
-        .collect::<Vec<_>>();
-    let input = requested_objects
-        .iter()
-        .fold(String::new(), |mut input, object_id| {
-            let _ = writeln!(input, "{object_id}");
-            input
-        });
-    let arguments = [
-        GIT_REV_LIST_COMMAND.to_owned(),
-        GIT_IGNORE_MISSING_ARG.to_owned(),
-        GIT_PARENTS_ARG.to_owned(),
-        GIT_STDIN_ARG.to_owned(),
-    ];
-    let output = error::completed_git_command(
-        command::git_output_dynamic_with_input(repository_root, &arguments, input.as_bytes())
-            .into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_LIST_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let output_text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
-    let commit_ancestry_graph = CommitAncestryGraph::try_from(output_text.as_str())?;
+    let tips = std::iter::once(target).chain(anchors).collect::<Vec<_>>();
+    let commit_ancestry_graph = tip_ancestry_graph(repository_root, &tips)?;
     let target_history = commit_ancestry_graph.ancestors_including(target);
     Ok(anchors
         .iter()
@@ -1426,33 +1379,13 @@ pub(crate) fn descendant_commits(
     if predecessors.is_empty() {
         return Ok(Vec::new());
     }
-    let input = predecessors
+    let tips = predecessors
         .iter()
-        .fold(String::new(), |mut input, predecessor| {
-            let _ = writeln!(input, "{}", predecessor.protected_tip);
-            for successor_head in predecessor.successor_heads {
-                let _ = writeln!(input, "{successor_head}");
-            }
-            input
-        });
-    let arguments = [
-        GIT_REV_LIST_COMMAND.to_owned(),
-        GIT_IGNORE_MISSING_ARG.to_owned(),
-        GIT_PARENTS_ARG.to_owned(),
-        GIT_STDIN_ARG.to_owned(),
-    ];
-    let output = error::completed_git_command(
-        command::git_output_dynamic_with_input(repository_root, &arguments, input.as_bytes())
-            .into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_LIST_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let output_text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
-    let commit_ancestry_graph = CommitAncestryGraph::try_from(output_text.as_str())?;
+        .flat_map(|predecessor| {
+            std::iter::once(predecessor.protected_tip).chain(predecessor.successor_heads)
+        })
+        .collect::<Vec<_>>();
+    let commit_ancestry_graph = tip_ancestry_graph(repository_root, &tips)?;
     Ok(predecessors
         .iter()
         .map(|predecessor| {
@@ -1489,6 +1422,51 @@ pub(crate) fn descendant_commits(
             )
         })
         .collect())
+}
+
+/// Read the parent links reachable from exact tips in one walk. Git walks only the
+/// histories that the in-process reader leaves to Git.
+fn tip_ancestry_graph(
+    repository_root: &Path,
+    tips: &[&GitObjectId],
+) -> Result<CommitAncestryGraph, GitError> {
+    match history::read_tips(repository_root, tips)? {
+        RepositoryRead::InProcess(parents_by_commit) => Ok(CommitAncestryGraph {
+            parents_by_commit,
+            ..CommitAncestryGraph::default()
+        }),
+        RepositoryRead::GitRequired(requirement) => {
+            requirement.execute(|| git_tip_ancestry_graph(repository_root, tips))
+        },
+    }
+}
+
+fn git_tip_ancestry_graph(
+    repository_root: &Path,
+    tips: &[&GitObjectId],
+) -> Result<CommitAncestryGraph, GitError> {
+    let input = tips.iter().fold(String::new(), |mut input, tip| {
+        let _ = writeln!(input, "{tip}");
+        input
+    });
+    let arguments = [
+        GIT_REV_LIST_COMMAND.to_owned(),
+        GIT_IGNORE_MISSING_ARG.to_owned(),
+        GIT_PARENTS_ARG.to_owned(),
+        GIT_STDIN_ARG.to_owned(),
+    ];
+    let output = error::completed_git_command(
+        command::git_output_dynamic_with_input(repository_root, &arguments, input.as_bytes())
+            .into(),
+    )?;
+    if !output.status.success() {
+        return Err(GitError::CommandFailed {
+            command: GIT_REV_LIST_COMMAND,
+            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let output_text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
+    CommitAncestryGraph::try_from(output_text.as_str())
 }
 
 /// The three outcomes of `git merge-base --is-ancestor`.

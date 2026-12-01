@@ -1471,7 +1471,9 @@ fn delete_reservation_retention_and_prune(repository_root: &Path, reservation_id
         repository_root,
         &["reflog", "expire", "--expire=now", "--all"],
     );
-    git(repository_root, &["gc", "--prune=now"]);
+    // These fixtures create loose objects. Prune the unreachable commit directly;
+    // `gc` also repacks reachable history and starts about 30 more Git processes.
+    git(repository_root, &["prune", "--expire=now"]);
 }
 
 impl TracedDrift {
@@ -3010,7 +3012,7 @@ fn post_commit_uses_same_run_and_worktree_reservations_as_coverage() {
         &["commit", "-m", "first reservation work"],
     );
 
-    assert!(committed.status.success());
+    assert!(committed.status.success(), "{committed:?}");
     assert_eq!(committed.stderr, [] as [u8; 0]);
     let journal = journal_text(repository.path());
     assert!(!journal.contains(&format!(
@@ -3069,7 +3071,7 @@ fn an_answered_incursion_covers_a_sibling_claimed_after_the_answer() {
     git(repository.path(), &["add", "first.txt", "second.txt"]);
     let committed = git_output(repository.path(), &["commit", "-m", "both reservations"]);
 
-    assert!(committed.status.success());
+    assert!(committed.status.success(), "{committed:?}");
     let warning = String::from_utf8_lossy(&committed.stderr);
     assert!(
         !warning.to_lowercase().contains("incursion"),
@@ -4605,7 +4607,7 @@ fn markerless_post_commit_reports_every_incursion_without_ambiguous_widens() {
     );
     let warning = String::from_utf8_lossy(&committed.stderr);
 
-    assert!(committed.status.success());
+    assert!(committed.status.success(), "{committed:?}");
     assert!(
         warning.contains(&first_id),
         "markerless hook warning: {warning}"
@@ -5257,7 +5259,7 @@ fn post_commit_reports_ambiguous_attribution_and_honors_bypass_before_corruption
         .expect("outside path should write");
     git(repository.path(), &["add", "outside.txt"]);
     let committed = git_output(repository.path(), &["commit", "-m", "outside both"]);
-    assert!(committed.status.success());
+    assert!(committed.status.success(), "{committed:?}");
     let warning = String::from_utf8_lossy(&committed.stderr);
     assert!(warning.contains(&first_id));
     assert!(warning.contains(&second_id));

@@ -264,7 +264,8 @@ const PENDING_BYPASS_PREFIX: &str = "cargo-berth-pending-bypass-";
 /// lacks. Every branch path read is those two invocations. Authorship also reads the
 /// locally available upstream once per distinct integration target.
 /// In-process repository reads also discover Git's installation configuration once per process.
-const POST_COMMIT_ENGINE_GIT_PROCESS_CEILING: usize = 5;
+/// Ancestry walks read parent links in process, so they start no `rev-list`.
+const POST_COMMIT_ENGINE_GIT_PROCESS_CEILING: usize = 4;
 
 const RAW_GIT_BEHAVIOR_ENVIRONMENT: &str = "CARGO_BERTH_TEST_RAW_GIT_BEHAVIOR";
 
