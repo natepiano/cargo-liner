@@ -1552,7 +1552,7 @@ The copies are deleted. No source changes.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac.
 
-### Phase 70 — release proves a checkpoint beside an orphaned claim in another worktree  · status: todo
+### Phase 70 — release proves a checkpoint beside an orphaned claim in another worktree  · status: done
 
 #### Work Order
 
@@ -1568,6 +1568,27 @@ The copies are deleted. No source changes.
 2. A claim with no recorded head after its start has no work in the range.
 3. `Unknown` liveness still refuses.
 4. Add tests: a release beside an orphaned claim with no work succeeds; a release beside an orphaned claim whose recorded work is in the range is still refused.
+
+**Workers:** none while no-worker mode is on; the director builds it.
+
+**Verification:** check, lint and test for cargo-berth on natedev and the Mac.
+
+### Phase 71 — release proves a checkpoint beside a kept release that recorded no tip  · status: todo
+
+#### Work Order
+
+**Goal:** a phase reservation releases at its checkpoint when another worktree holds a kept-on-branch release with no recorded kept tip. Source: handler-unit 2026-11-30 23:00 EST, found at the Phase 70 release (exit 5); approved by cargo-liner (showrunner) 23:03 EST. It is built on Phase 70 and before Phase 67. Merge order: 68, 69, 70, 71, 67.
+
+**Facts (journals and code, read 2026-11-30 22:55 EST):**
+1. A kept release journaled without `kept_work` and `kept_work_tip` loads as `KeptWork::Unknown` (`JournalRelease::from`).
+2. `PendingWork::from` maps `KeptWork::Unknown` to `PendingWork::Unknown`. `first_checkpoint_tip` includes that release as foreign work, and `resolved_tip` returns `AmbiguousCheckpoint`. So one such release in another worktree refuses every first-checkpoint release.
+3. cargo-liner has 3 such releases: 01a1d15a, 01a1d40a and 01a1d88f (2026-11-13 and 2026-11-14, handler home worktree). hana has 123 (117 by command, 6 by reconciliation).
+4. `ledger/history.rs` retains a `KeptWork::Unknown` release forever, so the refusal does not end by itself.
+
+**Spec:**
+1. A kept release with no recorded tip proves its work by the head of its merge extent at release (`MergeExtent::last_observed_key`). With no observation, it uses its claim start. This is the Phase 70 rule for a claim without a checkout.
+2. The release proof checks that tip for disjointness as it does for a known kept tip.
+3. Add tests: a release beside a tipless kept release with no work in the range succeeds; a release beside one whose recorded work is in the range is still refused.
 
 **Workers:** none while no-worker mode is on; the director builds it.
 
