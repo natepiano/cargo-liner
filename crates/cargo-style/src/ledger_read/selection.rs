@@ -9,7 +9,7 @@ use super::LedgerReadFailure;
 use super::invalid_row;
 use super::read_column;
 use super::read_revision;
-use crate::constants::UNCOVERED;
+use crate::rule_snapshot;
 
 pub(crate) struct SelectionRows {
     pub(crate) findings:        Vec<OpenFinding>,
@@ -116,8 +116,9 @@ fn historical_pins(
     let mut pins = HashMap::<String, Vec<String>>::new();
     while let Some(row) = rows.next()? {
         let rule: String = row.get(0)?;
-        let base = rule.strip_suffix(UNCOVERED).unwrap_or(&rule);
-        pins.entry(base.to_owned()).or_default().push(row.get(1)?);
+        pins.entry(rule_snapshot::base_rule(&rule).to_owned())
+            .or_default()
+            .push(row.get(1)?);
     }
     for history in pins.values_mut() {
         history.sort_unstable();

@@ -21,10 +21,10 @@ use super::request::QueueError;
 use super::slices;
 use super::slices::SliceKind;
 use super::state::QueueState;
-use crate::constants::UNCOVERED;
 use crate::coverage::Cell;
 use crate::coverage::CellState;
 use crate::finding_source::FindingSource;
+use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::sites::ListedCoordinate;
@@ -345,8 +345,8 @@ fn cell_file(cell: &Cell) -> String {
 }
 
 fn name_bindings(rule: &str) -> bool {
-    let base = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
-    base.rsplit('/').next() == Some("name-bindings-to-match-parameters.md")
+    rule_snapshot::base_rule(rule).rsplit('/').next()
+        == Some("name-bindings-to-match-parameters.md")
 }
 
 fn listed_ticket(

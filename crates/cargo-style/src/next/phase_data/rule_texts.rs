@@ -7,10 +7,10 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::PhaseDataFailure;
-use crate::constants::UNCOVERED;
 use crate::ledger_read::tickets;
 use crate::ledger_read::tickets::PinnedText;
 use crate::next::reply::TicketOrigin;
+use crate::rule_snapshot;
 use crate::sites::Catalog;
 
 /// One rule of the ticket with the text of its pin.
@@ -38,7 +38,12 @@ impl PinnedRuleText {
         let pins = match origin {
             TicketOrigin::New => rules
                 .iter()
-                .map(|rule| Ok((rule.clone(), catalog.rule(canonical(rule))?.pin.clone())))
+                .map(|rule| {
+                    Ok((
+                        rule.clone(),
+                        catalog.rule(rule_snapshot::base_rule(rule))?.pin.clone(),
+                    ))
+                })
                 .collect::<Result<BTreeMap<_, _>, PhaseDataFailure>>()?,
             TicketOrigin::Retained => tickets::rule_blobs(connection, id)?,
         };
@@ -52,7 +57,7 @@ impl PinnedRuleText {
                 let bytes = match (tickets::rule_text(connection, blob)?, origin) {
                     (PinnedText::Stored(bytes), _) => bytes,
                     (PinnedText::Missing, TicketOrigin::New) => {
-                        let path = catalog.rule(canonical(rule))?.path();
+                        let path = catalog.rule(rule_snapshot::base_rule(rule))?.path();
                         fs::read(path).map_err(|error| PhaseDataFailure::RuleFile {
                             path: path.to_owned(),
                             error,
@@ -74,6 +79,3 @@ impl PinnedRuleText {
             .collect()
     }
 }
-
-/// The catalog rule of a ticket rule: an `#uncovered` rule reads its partial rule's text.
-fn canonical(rule: &str) -> &str { rule.strip_suffix(UNCOVERED).unwrap_or(rule) }

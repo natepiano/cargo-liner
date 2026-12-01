@@ -17,10 +17,10 @@ use super::decision_staff::MemberKind;
 use super::decision_staff::Parent;
 use super::state::NextState;
 use super::state::ProposalsFolder;
-use crate::constants::UNCOVERED;
 use crate::declaration_reading::Answer;
 use crate::queue::proposal_header::ProposalHeader;
 use crate::queue::request::QueueError;
+use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::sites::Catalog;
@@ -208,10 +208,7 @@ impl<'a> DecisionStore<'a> {
             return None;
         }
         let rule = header.value("style_rule");
-        let definition = self
-            .catalog
-            .rule(rule.strip_suffix(UNCOVERED).unwrap_or(rule))
-            .ok()?;
+        let definition = self.catalog.rule(rule_snapshot::base_rule(rule)).ok()?;
         let RuleFamily::Known(family) = definition.policy.family else {
             return None;
         };
