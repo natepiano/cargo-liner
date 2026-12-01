@@ -21,6 +21,7 @@ use super::PaneId;
 use super::PendingCiFetch;
 use super::PendingExampleRun;
 use super::TargetEntry;
+use crate::config::EdgeScroll;
 use crate::lint;
 use crate::lint::ArchiveSizeLookup;
 use crate::project;
@@ -211,7 +212,7 @@ fn worktree_launch_path_context(
 }
 
 fn root_label(app: &App, node_index: usize) -> Option<String> {
-    let include_non_rust = app.config.include_non_rust().includes_non_rust();
+    let include_non_rust = bool::from(app.config.include_non_rust());
     app.project_list
         .resolved_root_labels(include_non_rust)
         .get(node_index)
@@ -329,7 +330,7 @@ fn edge_scroll_probe(
     focused: FocusedPane<AppPaneId>,
     app: &App,
 ) -> Option<(EdgeAdvance, usize)> {
-    if !app.config.edge_scroll().advances_pane() {
+    if app.config.edge_scroll() == EdgeScroll::Stops {
         return None;
     }
     let advance = match action {
@@ -369,7 +370,7 @@ fn list_cursor(focused: FocusedPane<AppPaneId>, app: &App) -> Option<usize> {
 }
 
 fn navigate_project_list(app: &mut App, action: NavAction) {
-    let include_non_rust = app.config.include_non_rust().includes_non_rust();
+    let include_non_rust = bool::from(app.config.include_non_rust());
     match action {
         NavAction::Up => app.project_list.move_up(),
         NavAction::Down => app.project_list.move_down(),

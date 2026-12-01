@@ -147,7 +147,7 @@ impl App {
             if let Some(path) = selected_path {
                 self.project_list.select_project_in_tree(
                     path.as_path(),
-                    self.config.include_non_rust().includes_non_rust(),
+                    bool::from(self.config.include_non_rust()),
                 );
             }
             self.sync_selected_project();

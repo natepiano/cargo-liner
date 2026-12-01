@@ -18,7 +18,7 @@ use crate::tui::render;
 
 impl App {
     pub(in crate::tui) fn ensure_visible_rows_cached(&mut self) {
-        let include_non_rust = self.config.include_non_rust().includes_non_rust();
+        let include_non_rust = bool::from(self.config.include_non_rust());
         self.project_list.recompute_visibility(include_non_rust);
     }
 
@@ -39,7 +39,7 @@ impl App {
             presentation:     presentation.width_inputs(),
             summary_bytes:    self.project_list.visible_disk_total(),
             visible_rows:     self.visible_rows().to_vec(),
-            include_non_rust: self.config.include_non_rust().includes_non_rust(),
+            include_non_rust: bool::from(self.config.include_non_rust()),
             lint_enabled:     self.config.lint_enabled().into(),
             storage:          self.project_list.project_storage(),
         };
@@ -48,7 +48,7 @@ impl App {
         }
         let root_labels = self
             .project_list
-            .resolved_root_labels(self.config.include_non_rust().includes_non_rust());
+            .resolved_root_labels(bool::from(self.config.include_non_rust()));
         let widths = panes::compute_project_list_widths(
             &self.project_list,
             &self.scan.manifest_metadata,

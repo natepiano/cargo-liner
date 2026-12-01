@@ -1463,7 +1463,7 @@ fn project_row_presentations_for(
     let sorted = &ctx.project_list.cached_root_sorted;
     let root_labels = ctx
         .project_list
-        .resolved_root_labels(ctx.config.include_non_rust().includes_non_rust());
+        .resolved_root_labels(bool::from(ctx.config.include_non_rust()));
     let rows: Vec<_> = visible_rows
         .iter()
         .copied()

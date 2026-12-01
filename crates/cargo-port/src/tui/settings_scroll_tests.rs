@@ -17,6 +17,8 @@ use tui_pane::ThemeRegistry;
 use super::SettingOption;
 use super::selected_setting;
 use super::selection_index_for_setting;
+use crate::config::NavigationKeys;
+use crate::config::ScrollDirection;
 use crate::tui::app::App;
 use crate::tui::input;
 use crate::tui::render;
@@ -44,7 +46,7 @@ fn the_overlay_selected_row_meets_contrast() {
     let target = selection_index_for_setting(&app, SettingOption::NavigationKeys)
         .expect("navigation keys setting");
     app.framework.settings_pane.select_row(target);
-    let expected_row = if app.config.navigation_keys().uses_vim() {
+    let expected_row = if app.config.navigation_keys() == NavigationKeys::ArrowsAndVim {
         "▶ Vim nav keys < ON >"
     } else {
         "▶ Vim nav keys < OFF >"
@@ -145,7 +147,7 @@ fn settings_scroll_wheel_cancels_an_edit_before_enter_on_another_setting() {
         key(&mut app, KeyCode::Char(character));
     }
     let area = app.framework.settings_pane.viewport().content_area();
-    let wheel_down = if app.config.invert_scroll().is_inverted() {
+    let wheel_down = if app.config.invert_scroll() == ScrollDirection::Inverted {
         MouseEventKind::ScrollUp
     } else {
         MouseEventKind::ScrollDown

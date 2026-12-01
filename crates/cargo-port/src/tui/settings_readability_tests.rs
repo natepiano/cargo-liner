@@ -11,6 +11,7 @@ use super::input;
 use super::settings;
 use super::settings::SettingOption;
 use super::test_support;
+use crate::config::ScrollDirection;
 
 fn select_setting(app: &mut App, setting: SettingOption) -> anyhow::Result<Buffer> {
     input::handle_event(
@@ -102,7 +103,7 @@ fn phase4e_selected_settings_use_one_readable_ink() -> anyhow::Result<()> {
             );
         }
     }
-    let toggle = if app.config.invert_scroll().is_inverted() {
+    let toggle = if app.config.invert_scroll() == ScrollDirection::Inverted {
         "ON"
     } else {
         "OFF"

@@ -186,16 +186,8 @@ impl AppBuilder<Channeled> {
         startup_services.install_theme_state(
             theme_registry,
             initial_theme,
-            inputs
-                .cargo_port_config
-                .appearance
-                .focused_pane_tint
-                .is_enabled(),
-            inputs
-                .cargo_port_config
-                .appearance
-                .transparent
-                .is_transparent(),
+            inputs.cargo_port_config.appearance.focused_pane_tint.into(),
+            inputs.cargo_port_config.appearance.transparent.into(),
         );
         let config_path_resolution = config::config_path();
         let keymap_path_resolution = keymap::keymap_path();

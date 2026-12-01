@@ -231,7 +231,7 @@ pub(super) fn probe_project(dir: &Path, non_rust: NonRustInclusion) -> Option<Ro
     if cargo_toml.exists() {
         return scan::discover_project_item(dir);
     }
-    if non_rust.includes_non_rust() && dir.join(GIT_DIR).is_dir() {
+    if non_rust == NonRustInclusion::Include && dir.join(GIT_DIR).is_dir() {
         return Some(NonRust(project::from_git_dir(dir)));
     }
     None

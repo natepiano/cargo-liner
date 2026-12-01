@@ -225,7 +225,7 @@ impl KeymapEditContext for App {
         action_key: &str,
         key_sequence: &KeySequence,
     ) -> bool {
-        self.config.navigation_keys().uses_vim()
+        self.config.navigation_keys() == NavigationKeys::ArrowsAndVim
             && keymap_ui::is_generated_vim_extra(scope, action_key, key_sequence)
     }
 }

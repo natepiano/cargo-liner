@@ -349,7 +349,7 @@ pub(super) fn phase1_discover(
                     continue;
                 }
 
-                if non_rust.includes_non_rust()
+                if non_rust == NonRustInclusion::Include
                     && entry.path().join(GIT_DIR).is_dir()
                     && !entry.path().join(CARGO_TOML).exists()
                 {

@@ -714,17 +714,17 @@ pub(super) fn settings_table_from_config(
     )?;
     set_invert_scroll(
         &mut table,
-        cargo_port_config.mouse.invert_scroll.is_inverted(),
+        bool::from(cargo_port_config.mouse.invert_scroll),
     )?;
     set_include_non_rust(
         &mut table,
-        cargo_port_config.tui.include_non_rust.includes_non_rust(),
+        bool::from(cargo_port_config.tui.include_non_rust),
     )?;
-    set_navigation_keys(&mut table, cargo_port_config.tui.navigation_keys.uses_vim())?;
-    set_edge_scroll(
+    set_navigation_keys(
         &mut table,
-        cargo_port_config.tui.edge_scroll.advances_pane(),
+        bool::from(cargo_port_config.tui.navigation_keys),
     )?;
+    set_edge_scroll(&mut table, bool::from(cargo_port_config.tui.edge_scroll))?;
     set_ci_run_count(&mut table, i64::from(cargo_port_config.tui.ci_run_count))?;
     set_editor(&mut table, &cargo_port_config.tui.editor)?;
     set_terminal_command(&mut table, &cargo_port_config.tui.terminal_command)?;
@@ -766,11 +766,8 @@ pub(super) fn settings_table_from_config(
         &mut table,
         i64::from(cargo_port_config.cpu.medium_utilization_max_percent),
     )?;
-    set_lints_enabled(&mut table, cargo_port_config.lint.enabled.is_enabled())?;
-    set_lint_on_discovery(
-        &mut table,
-        cargo_port_config.lint.on_discovery.is_immediate(),
-    )?;
+    set_lints_enabled(&mut table, bool::from(cargo_port_config.lint.enabled))?;
+    set_lint_on_discovery(&mut table, bool::from(cargo_port_config.lint.on_discovery))?;
     write_string_array(
         &mut table,
         "lint",
@@ -793,11 +790,11 @@ pub(super) fn settings_table_from_config(
     set_appearance_dark_theme(&mut table, &cargo_port_config.appearance.dark_theme)?;
     set_focused_pane_tint(
         &mut table,
-        cargo_port_config.appearance.focused_pane_tint.is_enabled(),
+        bool::from(cargo_port_config.appearance.focused_pane_tint),
     )?;
     set_transparent(
         &mut table,
-        cargo_port_config.appearance.transparent.is_transparent(),
+        bool::from(cargo_port_config.appearance.transparent),
     )?;
     Ok(table)
 }
@@ -865,7 +862,7 @@ fn write_string_array(
 
 fn get_invert_scroll(table: &Table) -> bool {
     read_bool(table, "mouse", "invert_scroll")
-        .unwrap_or_else(|| default_config().mouse.invert_scroll.is_inverted())
+        .unwrap_or_else(|| bool::from(default_config().mouse.invert_scroll))
 }
 
 fn set_invert_scroll(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -874,7 +871,7 @@ fn set_invert_scroll(table: &mut Table, value: bool) -> Result<(), SettingsError
 
 fn get_include_non_rust(table: &Table) -> bool {
     read_bool(table, "tui", "include_non_rust")
-        .unwrap_or_else(|| default_config().tui.include_non_rust.includes_non_rust())
+        .unwrap_or_else(|| bool::from(default_config().tui.include_non_rust))
 }
 
 fn set_include_non_rust(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -883,7 +880,7 @@ fn set_include_non_rust(table: &mut Table, value: bool) -> Result<(), SettingsEr
 
 fn get_navigation_keys(table: &Table) -> bool {
     read_bool(table, "tui", "navigation_keys")
-        .unwrap_or_else(|| default_config().tui.navigation_keys.uses_vim())
+        .unwrap_or_else(|| bool::from(default_config().tui.navigation_keys))
 }
 
 fn set_navigation_keys(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -892,7 +889,7 @@ fn set_navigation_keys(table: &mut Table, value: bool) -> Result<(), SettingsErr
 
 fn get_edge_scroll(table: &Table) -> bool {
     read_bool(table, "tui", "edge_scroll")
-        .unwrap_or_else(|| default_config().tui.edge_scroll.advances_pane())
+        .unwrap_or_else(|| bool::from(default_config().tui.edge_scroll))
 }
 
 fn set_edge_scroll(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -1063,8 +1060,7 @@ fn set_cpu_medium_utilization_max(table: &mut Table, value: i64) -> Result<(), S
 }
 
 fn get_lints_enabled(table: &Table) -> bool {
-    read_bool(table, "lint", "enabled")
-        .unwrap_or_else(|| default_config().lint.enabled.is_enabled())
+    read_bool(table, "lint", "enabled").unwrap_or_else(|| bool::from(default_config().lint.enabled))
 }
 
 fn set_lints_enabled(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -1073,7 +1069,7 @@ fn set_lints_enabled(table: &mut Table, value: bool) -> Result<(), SettingsError
 
 fn get_lint_on_discovery(table: &Table) -> bool {
     read_bool(table, "lint", "on_discovery")
-        .unwrap_or_else(|| default_config().lint.on_discovery.is_immediate())
+        .unwrap_or_else(|| bool::from(default_config().lint.on_discovery))
 }
 
 fn set_lint_on_discovery(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -1207,7 +1203,7 @@ fn set_appearance_dark_theme(table: &mut Table, value: &str) -> Result<(), Setti
 
 fn get_focused_pane_tint(table: &Table) -> bool {
     read_bool(table, "appearance", "focused_pane_tint")
-        .unwrap_or_else(|| default_config().appearance.focused_pane_tint.is_enabled())
+        .unwrap_or_else(|| bool::from(default_config().appearance.focused_pane_tint))
 }
 
 fn set_focused_pane_tint(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -1216,7 +1212,7 @@ fn set_focused_pane_tint(table: &mut Table, value: bool) -> Result<(), SettingsE
 
 fn get_transparent(table: &Table) -> bool {
     read_bool(table, "appearance", "transparent")
-        .unwrap_or_else(|| default_config().appearance.transparent.is_transparent())
+        .unwrap_or_else(|| bool::from(default_config().appearance.transparent))
 }
 
 fn set_transparent(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -1303,12 +1299,12 @@ fn appearance_settings_rows(cargo_port_config: &CargoPortConfig) -> Vec<Settings
         (
             Some(SettingOption::FocusedPaneTint),
             "Focused pane tint".to_string(),
-            on_off(cargo_port_config.appearance.focused_pane_tint.is_enabled()),
+            on_off(bool::from(cargo_port_config.appearance.focused_pane_tint)),
         ),
         (
             Some(SettingOption::Transparent),
             "Transparent".to_string(),
-            on_off(cargo_port_config.appearance.transparent.is_transparent()),
+            on_off(bool::from(cargo_port_config.appearance.transparent)),
         ),
     ]
 }
@@ -1319,22 +1315,22 @@ fn general_settings_rows(app: &App, cargo_port_config: &CargoPortConfig) -> Vec<
         (
             Some(SettingOption::InvertScroll),
             "Invert scroll".to_string(),
-            on_off(app.config.invert_scroll().is_inverted()),
+            on_off(bool::from(app.config.invert_scroll())),
         ),
         (
             Some(SettingOption::IncludeNonRust),
             "Non-Rust projects".to_string(),
-            on_off(app.config.include_non_rust().includes_non_rust()),
+            on_off(bool::from(app.config.include_non_rust())),
         ),
         (
             Some(SettingOption::NavigationKeys),
             "Vim nav keys".to_string(),
-            on_off(app.config.navigation_keys().uses_vim()),
+            on_off(bool::from(app.config.navigation_keys())),
         ),
         (
             Some(SettingOption::EdgeScroll),
             "Edge scroll advances pane".to_string(),
-            on_off(app.config.edge_scroll().advances_pane()),
+            on_off(bool::from(app.config.edge_scroll())),
         ),
         (
             Some(SettingOption::CiRunCount),
@@ -1440,7 +1436,7 @@ fn lint_settings_rows(app: &App, cargo_port_config: &CargoPortConfig) -> Vec<Set
         (
             Some(SettingOption::LintOnDiscovery),
             "Lint on discovery".to_string(),
-            on_off(cargo_port_config.lint.on_discovery.is_immediate()),
+            on_off(bool::from(cargo_port_config.lint.on_discovery)),
         ),
         (
             Some(SettingOption::LintProjects),
@@ -1482,7 +1478,7 @@ fn parse_lint_cache_size(value: &str) -> Result<String, String> {
 }
 
 fn toggle_vim_mode(app: &mut App) {
-    if !app.config.navigation_keys().uses_vim() {
+    if !bool::from(app.config.navigation_keys()) {
         // `keymap_ui::vim_mode_conflicts` checks h/j/k/l bindings before
         // `toggle_vim_mode` enables Vim navigation.
         let conflicts = keymap_ui::vim_mode_conflicts(app);
@@ -1495,7 +1491,7 @@ fn toggle_vim_mode(app: &mut App) {
             return;
         }
     }
-    let next = !app.config.navigation_keys().uses_vim();
+    let next = !bool::from(app.config.navigation_keys());
     let _ = save_app_setting_with_toast(app, |table| set_navigation_keys(table, next));
 }
 
@@ -1749,34 +1745,29 @@ fn handle_settings_adjust_key(app: &mut App, key: KeyCode, setting: Option<Setti
 fn flip_toggle(app: &mut App, setting: SettingOption) {
     match setting {
         SettingOption::InvertScroll => {
-            let next = !app.config.invert_scroll().is_inverted();
+            let next = !bool::from(app.config.invert_scroll());
             let _ = save_app_setting_with_toast(app, |table| set_invert_scroll(table, next));
         },
         SettingOption::NavigationKeys => toggle_vim_mode(app),
         SettingOption::EdgeScroll => {
-            let next = !app.config.edge_scroll().advances_pane();
+            let next = !bool::from(app.config.edge_scroll());
             let _ = save_app_setting_with_toast(app, |table| set_edge_scroll(table, next));
         },
         SettingOption::IncludeNonRust => {
-            let next = !app.config.include_non_rust().includes_non_rust();
+            let next = !bool::from(app.config.include_non_rust());
             let _ = save_app_setting_with_toast(app, |table| set_include_non_rust(table, next));
         },
         SettingOption::LintsEnabled => toggle_lints(app),
         SettingOption::LintOnDiscovery => {
-            let next = !app.config.current().lint.on_discovery.is_immediate();
+            let next = !bool::from(app.config.current().lint.on_discovery);
             let _ = save_app_setting_with_toast(app, |table| set_lint_on_discovery(table, next));
         },
         SettingOption::FocusedPaneTint => {
-            let next = !app
-                .config
-                .current()
-                .appearance
-                .focused_pane_tint
-                .is_enabled();
+            let next = !bool::from(app.config.current().appearance.focused_pane_tint);
             let _ = save_app_setting_with_toast(app, |table| set_focused_pane_tint(table, next));
         },
         SettingOption::Transparent => {
-            let next = !app.config.current().appearance.transparent.is_transparent();
+            let next = !bool::from(app.config.current().appearance.transparent);
             let _ = save_app_setting_with_toast(app, |table| set_transparent(table, next));
         },
         SettingOption::CacheRoot
@@ -2142,7 +2133,7 @@ pub(super) fn handle_settings_text_command(app: &mut App, command: SettingsComma
 }
 
 fn toggle_lints(app: &mut App) {
-    let enabled = !app.config.current().lint.enabled.is_enabled();
+    let enabled = !bool::from(app.config.current().lint.enabled);
     if !save_app_setting(app, |table| set_lints_enabled(table, enabled)) {
         return;
     }

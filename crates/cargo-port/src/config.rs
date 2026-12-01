@@ -112,10 +112,6 @@ pub enum NonRustInclusion {
     Exclude,
 }
 
-impl NonRustInclusion {
-    pub(crate) const fn includes_non_rust(self) -> bool { matches!(self, Self::Include) }
-}
-
 impl From<bool> for NonRustInclusion {
     fn from(b: bool) -> Self { if b { Self::Include } else { Self::Exclude } }
 }
@@ -131,10 +127,6 @@ pub enum ScrollDirection {
     #[default]
     Normal,
     Inverted,
-}
-
-impl ScrollDirection {
-    pub(crate) const fn is_inverted(self) -> bool { matches!(self, Self::Inverted) }
 }
 
 impl From<bool> for ScrollDirection {
@@ -157,10 +149,6 @@ pub enum DiscoveryLint {
     Deferred,
 }
 
-impl DiscoveryLint {
-    pub(crate) const fn is_immediate(self) -> bool { matches!(self, Self::Immediate) }
-}
-
 impl From<bool> for DiscoveryLint {
     fn from(b: bool) -> Self { if b { Self::Immediate } else { Self::Deferred } }
 }
@@ -176,10 +164,6 @@ pub enum NavigationKeys {
     #[default]
     ArrowsOnly,
     ArrowsAndVim,
-}
-
-impl NavigationKeys {
-    pub(crate) const fn uses_vim(self) -> bool { matches!(self, Self::ArrowsAndVim) }
 }
 
 impl From<bool> for NavigationKeys {
@@ -206,10 +190,6 @@ pub enum EdgeScroll {
     AdvancesPane,
 }
 
-impl EdgeScroll {
-    pub(crate) const fn advances_pane(self) -> bool { matches!(self, Self::AdvancesPane) }
-}
-
 impl From<bool> for EdgeScroll {
     fn from(enabled: bool) -> Self {
         if enabled {
@@ -231,10 +211,6 @@ pub enum LintIndicator {
     Enabled,
     #[default]
     Disabled,
-}
-
-impl LintIndicator {
-    pub(crate) const fn is_enabled(self) -> bool { matches!(self, Self::Enabled) }
 }
 
 impl From<bool> for LintIndicator {
@@ -260,10 +236,6 @@ pub enum FocusedPaneTint {
     Disabled,
 }
 
-impl FocusedPaneTint {
-    pub(crate) const fn is_enabled(self) -> bool { matches!(self, Self::Enabled) }
-}
-
 impl From<bool> for FocusedPaneTint {
     fn from(enabled: bool) -> Self {
         if enabled {
@@ -285,10 +257,6 @@ pub enum Transparency {
     #[default]
     Transparent,
     Solid,
-}
-
-impl Transparency {
-    pub(crate) const fn is_transparent(self) -> bool { matches!(self, Self::Transparent) }
 }
 
 impl From<bool> for Transparency {
@@ -314,10 +282,6 @@ pub enum GitHubRateLimitMode {
     Normal,
 }
 
-impl GitHubRateLimitMode {
-    pub(crate) const fn is_forced(self) -> bool { matches!(self, Self::Forced) }
-}
-
 impl From<bool> for GitHubRateLimitMode {
     fn from(forced: bool) -> Self { if forced { Self::Forced } else { Self::Normal } }
 }
@@ -334,10 +298,6 @@ pub enum WorkspaceMemberInclusion {
     Include,
     #[default]
     Exclude,
-}
-
-impl WorkspaceMemberInclusion {
-    const fn includes(self) -> bool { matches!(self, Self::Include) }
 }
 
 impl From<bool> for WorkspaceMemberInclusion {
@@ -376,10 +336,6 @@ pub struct CratesIoReleaseGroupConfig {
 }
 
 impl CratesIoReleaseGroupConfig {
-    pub(crate) const fn includes_workspace_members(&self) -> bool {
-        self.workspace_members.includes()
-    }
-
     pub(crate) fn toast_label(&self) -> &str {
         if self.label.is_empty() {
             &self.representative
@@ -1220,7 +1176,9 @@ fn normalize_crates_io_release_groups(
             }
         }
 
-        if !release_group.includes_workspace_members() && release_group.members.is_empty() {
+        if release_group.workspace_members == WorkspaceMemberInclusion::Exclude
+            && release_group.members.is_empty()
+        {
             return Err(format!(
                 "{group_field} must enable workspace_members or list at least one member"
             ));
