@@ -1455,7 +1455,7 @@ The copies are deleted. No source changes.
 
 **Files:** `crates/cargo-mend/` — `build.rs`, `src/main.rs`, `src/toolchain_dispatch.rs` (new), `src/rustc_release.rs` (new), `src/constants.rs`, `src/compiler/constants.rs`, `tests/moved_toolchain.rs`, `README.md`, `CHANGELOG.md`
 
-### Phase 67 — the cargo-berth tests named slow in the sync runs take under 1 s at normal load  · status: todo
+### Phase 67 — the cargo-berth tests named slow in the sync runs take under 1 s at normal load  · status: done
 
 #### Work Order
 
