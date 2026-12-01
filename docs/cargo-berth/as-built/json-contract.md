@@ -751,6 +751,10 @@ alternatives are:
   `["cargo-berth", "identity", "clear-session", "--json"]` and whose `cwd` is
   `issuing_root`. After it succeeds, the caller starts a separate harness
   session, claims work in that checkout, and reruns the rejected command.
+- `claim_under_phase_identity`, whose command is `["env",
+  "CARGO_BERTH_SESSION_ID=<session>.phase-<issuing-worktree-id>"]` followed by
+  the edit hook's check argv, and whose `cwd` is `issuing_root`. It claims the
+  edited path under the session's phase identity for that worktree.
 
 A stale session mapping has only `clear_session_mapping`; a stale marker has
 only `reconcile_and_sweep_marker`; a worktree held by another run has only
@@ -767,6 +771,16 @@ original Git command. If the original process argv contains an argument that is
 not text, `rerun_from_holding_worktree` is omitted and the mismatch response
 supplies only the always-runnable `claim_separately_here` action.
 
+An edit hook's mismatch response has only `claim_under_phase_identity`. The
+edited path is in the issuing worktree, so a rerun in the holding worktree
+checks another file, and clearing the session mapping strands the session's
+other phase. When the session's mapped reservation is not active in the issuing
+worktree (active in another worktree, released or absent), the edit hook first
+looks for a phase identity
+`<session>.phase-<label>` of the same session that maps to a reservation active
+in the issuing worktree. With exactly one, the edit runs under that identity
+and records against its reservation.
+
 `cargo-berth identity clear-session --json` returns `verb = "identity"` and
 `payload.kind = "identity"`. A removed or already-absent mapping returns
 `status = "session_mapping_cleared"`, `exit_code = 0`, and
@@ -776,9 +790,46 @@ session from `CARGO_BERTH_SESSION_ID`, or from `CLAUDE_CODE_SESSION_ID` when the
 first is unset; a set but unusable `CARGO_BERTH_SESSION_ID` selects none. When
 no usable session is selected, the repair did not run: the response has
 `status = "session_mapping_unavailable"`, `exit_code = 5`, and
-`payload.data.status = "current_session_unavailable"`. The command removes only
-the mapping of the selected session; it does not remove other session mappings
-or alter reservation or journal state.
+`payload.data.status = "current_session_unavailable"`. A removal appends
+`clear_session_selection` for the selected session. The reservation and its
+ownership stay the same.
+
+## Rebind a phase session
+
+Run the rebind from the target checkout as the phase director's harness session.
+Hold the phase lock while you run the command.
+If the director claimed the source under its bare session, first record the
+assignment from the source checkout when the phase accepts the acquisition.
+`identity delegate-phase --source ID --phase-record PATH --json` records the
+assignment. It reports `phase_delegation_recorded` with
+`payload.data.status = "delegated"` and `payload.data.delegation`.
+
+```sh
+cargo-berth identity rebind --operation-id "$operation" --source "$source" \
+  --target "$target" --phase-record "$phase_record" --json
+cargo-berth identity rebind-receipt --operation-id "$operation" --json
+```
+
+The operation ID is a UUID. The phase record is the absolute path to
+`delegated_phase_reservation_state.json`. Its directory contains `phase_baseline`
+and `files`. A path that ends with `/` requires a tree scope.
+
+Both commands return `verb = "identity"` and `payload.kind = "identity"`.
+
+| Envelope status | Payload status | Exit code | Meaning |
+| --- | --- | --- | --- |
+| `session_rebind_uncommitted` | `uncommitted` | 0 | The journal has no receipt for the ID. |
+| `session_rebind_committed` | `committed` | 0 | The immutable receipt exists and its binding is current. |
+| `session_rebind_superseded` | `superseded` | 5 | The immutable receipt exists and its binding has ended or changed. |
+
+The two receipt states include `payload.data.receipt`. It contains
+`operation_id`, `caller`, `session_id`, `phase_record`, `source`, `target`,
+`run`, `worktree_id`, `checkout`, `baseline`, and `scopes`.
+Reusing an operation ID with different arguments returns `invalid_input`.
+The receipt query confirms journal durability and checks the current target.
+A retry of the move also publishes the session index.
+A failed publication can leave a durable receipt. Query the operation ID
+before you apply any admission checks for a new move.
 
 ## Ambiguous first-touch reservation selection
 
@@ -917,12 +968,11 @@ the edge limit. The board renders one `sequence` answer per holder with the
 newly approved scopes and that relationship's reason and identity.
 
 When the selected reservation already holds the requested paths and its
-recorded answers cover them under those exact existing edges, the claim
-succeeds without appending any journal record. It still publishes that
-reservation as the session's selection. The `sequence` verb continues to refuse
-repeated endpoints as `duplicate_ordering_edge` (exit 2). Opposite-direction
-claims retain the contradiction and `--replace` rules above. Existing journal
-authorization layouts replay unchanged.
+recorded answers cover them under the same edges, the claim reuses the answer.
+If the session selects a different reservation, the claim appends one
+`select_session_reservation` record. A later retry with the same selection
+appends no record. The `sequence` verb still refuses repeated endpoints as
+`duplicate_ordering_edge` (exit 2).
 
 `--replace` with no contradicted edge returns `status = "invalid_input"` and
 exit code `5`, naming the holders, so a re-ruling that no longer applies never
@@ -1155,7 +1205,7 @@ The operation union is:
 | `scoped_patch_comparison_attempted` | `reservation_id`, `subject`, `target` |
 | `successor_scoped_patch_equivalence_checked` | `predecessor_reservation_id`, `subject`, `successor_head`, `verdict`, optional `evaluator_version` |
 | `successor_scoped_patch_comparison_attempted` | `predecessor_reservation_id`, `subject`, `successor_head` |
-| `answer` | optional `reservation_id`, `scopes`, `authorizations` |
+| `answer` | optional `reservation_id`, optional `selected_session` for a bound answer, `scopes`, `authorizations` |
 | `overlap_refused` | `verb`, `scopes`, `holders` |
 | `resolve_defer` | `deferred_reservation_id`, `blocker_reservation_id`, `edge_id`, `direction`, `reason` |
 | `sequence` | `predecessor`, `successor`, `edge_id`, `scopes`, `reason` |
@@ -1167,6 +1217,10 @@ The operation union is:
 | `bypass` | `action`, `cause`, `occurrence_time`, `recording` |
 | `rebind_worktree` | `reservation_id`, `previous_worktree_id`, `current_worktree_id`, `current_worktree_root`, `current_worktree_administrative_locator` |
 | `relocate_worktree` | `reservation_id`, `worktree_id`, `previous_root`, `current_root` |
+| `select_session_reservation` | `session_id`, `reservation_id` |
+| `clear_session_selection` | `session_id` |
+| `rebind_session_reservation` | `receipt` |
+| `delegate_phase_reservation` | `delegation` |
 
 These operation fields use the following tagged values:
 

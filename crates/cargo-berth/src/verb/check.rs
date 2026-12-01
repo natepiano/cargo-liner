@@ -25,7 +25,11 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::git::RepositorySnapshot;
+use crate::ids::CoordinationRunId;
+use crate::ids::ReservationId;
+use crate::ids::WorktreeId;
 use crate::ledger;
+use crate::ledger::EditAuthorization;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
 use crate::ledger::RefusedVerb;
@@ -400,6 +404,60 @@ fn render_acquisition(
     }
 }
 
+/// Resolve the caller's identity, under the phase identity that holds the issuing worktree.
+///
+/// An edit hook whose session maps to a reservation that is not active in the issuing
+/// worktree (active in another worktree, released or absent) runs under the session's
+/// phase identity that holds a reservation active there, when exactly one does.
+fn resolve_caller_identity(
+    reservations: &ReservationFacts,
+    worktree_context: &WorktreeContext,
+    reservation_selection: &CheckReservationSelection,
+) -> Result<ResolvedEditAuthorization, CheckDecisionError> {
+    let caller_identity =
+        ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
+    let EditAuthorization::Session {
+        coordination_run_id,
+        reservation_id,
+        worktree_id,
+    } = caller_identity.edit_authorization()
+    else {
+        return Ok(caller_identity);
+    };
+    if !matches!(reservation_selection, CheckReservationSelection::EditHook)
+        || is_active_in_worktree(
+            reservations,
+            reservation_id,
+            coordination_run_id,
+            worktree_id,
+        )
+    {
+        return Ok(caller_identity);
+    }
+    session::adopt_phase_session_for_edit(&worktree_context.ledger_directory(), |identity| {
+        is_active_in_worktree(
+            reservations,
+            identity.reservation_id(),
+            identity.coordination_run_id(),
+            worktree_id,
+        )
+    });
+    ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)
+}
+
+fn is_active_in_worktree(
+    reservations: &ReservationFacts,
+    reservation_id: ReservationId,
+    coordination_run_id: CoordinationRunId,
+    worktree_id: WorktreeId,
+) -> bool {
+    reservations.iter().any(|reservation| {
+        reservation.id() == reservation_id
+            && reservation
+                .is_active_for_coordination_run_and_worktree(coordination_run_id, worktree_id)
+    })
+}
+
 fn decide(
     ledger: &Ledger,
     repository: &RepositorySnapshot,
@@ -431,10 +489,10 @@ fn decide(
     let acquisition_scopes = declared_scopes.clone().into_exact_file_antichain(path_case);
     let scopes = declared_scopes.into_minimal_antichain(path_case);
     let reservations = reservations.map_err(CheckDecisionError::ReservationReplay)?;
+    let edit_hook = matches!(reservation_selection, CheckReservationSelection::EditHook);
     let caller_identity =
-        ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
-    let edit_authorization = if matches!(reservation_selection, CheckReservationSelection::EditHook)
-    {
+        resolve_caller_identity(&reservations, worktree_context, &reservation_selection)?;
+    let edit_authorization = if edit_hook {
         claim::edit_hook_authorization(
             &reservations,
             caller_identity,
@@ -455,11 +513,13 @@ fn decide(
         path_case,
     );
     let reservations = reservations.with_acting_head_containment(acting_head_containment);
-    let identity_validation = CoordinationIdentityValidationContext::for_user_command(
-        caller_identity,
-        worktree_context,
-        recovery_command_line,
-    );
+    let validation_context = if edit_hook {
+        CoordinationIdentityValidationContext::for_edit_hook
+    } else {
+        CoordinationIdentityValidationContext::for_user_command
+    };
+    let identity_validation =
+        validation_context(caller_identity, worktree_context, recovery_command_line);
     coordination_identity::validate_coordination_identity(&reservations, &identity_validation)
         .map_err(CheckDecisionError::from)?;
     validate_edit_worktree_occupancy(&reservations, worktree_context, caller_identity)
@@ -571,6 +631,8 @@ mod cost_tests {
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
     use crate::ledger;
+    use crate::ledger::AnswerSubject;
+    use crate::ledger::ClaimSource;
     use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
     use crate::ledger::JournalOperation;
     use crate::ledger::Ledger;
@@ -584,7 +646,9 @@ mod cost_tests {
     use crate::reservation::MergeExtent;
     use crate::reservation::ReservationRunStatus;
     use crate::scope::DeclaredReservationScopeSet;
+    use crate::scope::PathCase;
     use crate::session;
+    use crate::session::HarnessSessionId;
     use crate::test_work::WorkCounter;
 
     const TEST_COMPACTION_THRESHOLD_BYTES: u64 = 1;
@@ -668,7 +732,7 @@ mod cost_tests {
             .head_object_id()?
             .clone();
         run_git(root, &["switch", "--quiet", "-c", "phase"])?;
-        let harness_session_id: session::HarnessSessionId = "plan-owner".parse()?;
+        let harness_session_id: HarnessSessionId = "plan-owner".parse()?;
         let claimed = session::with_test_harness_session(Some(harness_session_id.clone()), || {
             edit_check(root, HELD_PATH)
         })?;
@@ -680,7 +744,7 @@ mod cost_tests {
             .find_map(|event| match &event.operation {
                 JournalOperation::Claim {
                     reservation_id,
-                    source: ledger::ClaimSource::FirstTouch,
+                    source: ClaimSource::FirstTouch,
                     ..
                 } => Some((&event.actor, *reservation_id)),
                 _ => None,
@@ -1188,7 +1252,7 @@ mod cost_tests {
     ) -> Result<(), Box<dyn Error>> {
         let scopes =
             DeclaredReservationScopeSet::parse(vec![PathBuf::from(HELD_PATH)], ScopeKind::File)?
-                .into_minimal_antichain(crate::scope::PathCase::Sensitive);
+                .into_minimal_antichain(PathCase::Sensitive);
         let overlaps = crate::answer::AuthorizedOverlapSet::try_from(vec![
             crate::answer::AuthorizedOverlap {
                 reservation_id: fixture.holder_reservation_id()?,
@@ -1197,7 +1261,7 @@ mod cost_tests {
             },
         ])?;
         let answer = JournalOperation::Answer {
-            reservation_id: None,
+            subject:        AnswerSubject::Unbound,
             scopes:         scopes.clone(),
             authorizations: vec![
                 crate::answer::ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps },
@@ -1213,7 +1277,7 @@ mod cost_tests {
                         &scopes,
                         run,
                         identity.worktree_id,
-                        crate::scope::PathCase::Sensitive,
+                        PathCase::Sensitive,
                     )
                 })
             })
