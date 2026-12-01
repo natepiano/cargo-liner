@@ -1593,3 +1593,26 @@ The copies are deleted. No source changes.
 **Workers:** none while no-worker mode is on; the director builds it.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac.
+
+### Phase 72 — the edit hook adopts the phase identity whose reservation holds the edited path  · status: todo
+
+#### Work Order
+
+**Goal:** a director whose worktree holds several phase reservations edits a file of one of them without a refusal. Source: spacetime through cargo-liner (showrunner) 2026-12-01 00:44 EST: after 438badb9e is installed, praxis's Edit in its home worktree is still refused with `session_worktree_mismatch`. Approved by cargo-liner 00:46 EST. Built on Phase 71. Merge order: 69-71, 72, 67.
+
+**Facts (hana journal and session store, read with jq 2026-12-01 00:45 EST):**
+1. Three phase identities of session 0edf4098 map to reservations active in the home worktree 01a1e697, run 01a1e6ba: `.phase-8` (01a1fa52-0b62), `.phase-10` (01a1fa52-284b) and `.phase-11` (01a1fa52-327a). All three were claimed there on 2026-11-20. Phase 68 fact 1 named only one.
+2. The bare session maps to 01a21918-...26d5 in the p11 worktree 01a21202.
+3. `adopt_phase_session_for_edit` (`session/mod.rs`) adopts only when exactly one phase identity holds the issuing worktree. With three, the refusal stays.
+4. The edited path `crates/hana/src/tool/parameter_edits.rs` is in the scope of 01a1fa52-284b (widened 2026-11-24). It is in neither other scope.
+5. The offered recovery runs the check under `<session>.phase-<worktree id>`. That adds a fourth holder, so the next edit is refused again.
+
+**Spec:**
+1. When several phase identities of the session hold the issuing worktree, the edit check adopts the one whose reservation scope holds the edited path, when exactly one does.
+2. When no holder or several holders have the path in scope, the refusal offers one recovery for each holding phase identity: the original check under that identity. After that check, its scope holds the path, so the next edit adopts it.
+3. With no holding phase identity, the Phase 68 recovery stays.
+4. Add tests: with two holders, the edit adopts the one whose scope holds the path and records against it; with two holders and the path in neither scope, the refusal offers the check under each holder, and after one runs, the next edit passes.
+
+**Workers:** none while no-worker mode is on; the director builds it.
+
+**Verification:** check, lint and test for cargo-berth on the Mac, else natedev.
