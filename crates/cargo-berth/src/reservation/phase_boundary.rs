@@ -400,22 +400,24 @@ fn checkout_ranges_are_disjoint<'claim>(
         }
         let observed =
             registry.classify(reservation.actor().repository, common_git_directory, claim);
-        if !matches!(
-            observed.liveness,
-            WorktreeLiveness::Live | WorktreeLiveness::Unavailable
-        ) {
-            return false;
-        }
-        let WorktreeHead::Resolved(tip) = observed.head else {
-            return false;
+        let tip = match (observed.liveness, &observed.head) {
+            (
+                WorktreeLiveness::Live | WorktreeLiveness::Unavailable,
+                WorktreeHead::Resolved(tip),
+            ) => tip,
+            (WorktreeLiveness::OrphanCandidate | WorktreeLiveness::Orphaned, _) => {
+                recorded_claim_tip(claim)
+            },
+            (WorktreeLiveness::Live | WorktreeLiveness::Unavailable, WorktreeHead::Unavailable)
+            | (WorktreeLiveness::Unknown, _) => return false,
         };
-        excludes_work(&tip)
+        excludes_work(tip)
             || matches!(checkpoint_range, CheckpointRange::First)
                 && git::checkout_imported_linear_candidate(
                     repository_root,
                     previous,
                     candidate,
-                    &tip,
+                    tip,
                     &[previous, target, observed_claim_head(claim)],
                 )
     })
@@ -504,6 +506,15 @@ fn other_checkout_claims<'reservations>(
     reservations
         .iter()
         .filter(move |other| other.actor().worktree == worktree && other.id() != id)
+}
+
+/// The last branch tip that a claim's merge extent observed, or its start when none succeeded.
+/// A claim without a checkout can add no work after this tip.
+fn recorded_claim_tip(reservation: &Reservation) -> &GitObjectId {
+    reservation
+        .merge_extent()
+        .last_observed_key()
+        .map_or_else(|| observed_claim_head(reservation), |key| &key.head)
 }
 
 /// Return the commit the checkout had when the claim was recorded.
