@@ -1598,7 +1598,7 @@ The copies are deleted. No source changes.
 
 #### Work Order
 
-**Goal:** a director whose worktree holds several phase reservations edits a file of one of them without a refusal. Source: spacetime through cargo-liner (showrunner) 2026-12-01 00:44 EST: after 438badb9e is installed, praxis's Edit in its home worktree is still refused with `session_worktree_mismatch`. Approved by cargo-liner 00:46 EST. Built on Phase 71. Merge order: 69-71, 72, 67.
+**Goal:** a director whose worktree holds several phase reservations edits a file of one of them without a refusal. Source: spacetime through cargo-liner (showrunner) 2026-12-01 00:44 EST: after 438badb9e is installed, praxis's Edit in its home worktree is still refused with `session_worktree_mismatch`. Approved by cargo-liner 00:46 EST. Built on main after merge44 (main then holds Phases 68-71). Merge order: 69-71, 72, 67.
 
 **Facts (hana journal and session store, read with jq 2026-12-01 00:45 EST):**
 1. Three phase identities of session 0edf4098 map to reservations active in the home worktree 01a1e697, run 01a1e6ba: `.phase-8` (01a1fa52-0b62), `.phase-10` (01a1fa52-284b) and `.phase-11` (01a1fa52-327a). All three were claimed there on 2026-11-20. Phase 68 fact 1 named only one.
