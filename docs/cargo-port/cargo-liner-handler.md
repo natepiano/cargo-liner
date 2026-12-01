@@ -1549,7 +1549,8 @@ The copies are deleted. No source changes.
 
 - Source: builds (bob's decision), via cargo-liner 2026-12-01 12:27 EST. The Mac server started inside a cargo build on 2026-10-18 and kept its jobserver (`CARGO_MAKEFLAGS`), so it ran one rustc at a time.
 - nixos `modules/darwin/sccache.nix`: a `nate.jobs` keepAlive agent, like `modules/linux/sccache.nix`. It stops a client-started server, then runs the nix sccache with `SCCACHE_NO_DAEMON=1` and `SCCACHE_START_SERVER=1`. `MALLOC_ARENA_MAX` is glibc only and is not set.
-- The Mac also had a cargo-installed sccache 0.14.0 in `~/.cargo/bin`, first on PATH. Natedev has only the nix sccache 0.15.0. Nate's switch script `/tmp/r/01.sh` on the Mac stops the old server, removes the cargo install, and runs `rebuild`.
-- Commit: nixos ceef2f9 on main. The switch waits for nate.
+- The Mac also had a cargo-installed sccache 0.14.0 in `~/.cargo/bin`, first on PATH. Natedev has only the nix sccache 0.15.0. Nate's switch on the Mac stopped the old server and ran `rebuild`. `cargo uninstall` did not remove the old binary (no cargo record), so a second step (`~/.local/state/cargo-liner/sccache-switch.sh`) moved it to `~/.cargo/sccache-0.14.0.removed`. A 0.14.0 client fails against a 0.15.0 server ("Mismatch of client/server versions").
+- Result 2026-12-01 13:04 EST: `sccache` on the Mac PATH is the nix 0.15.0, and the launchd agent `org.nixos.sccache` serves it.
+- Commit: nixos ceef2f9 on main.
 
 **Files:** nixos `modules/darwin/sccache.nix` (new), `modules/darwin/default.nix`
