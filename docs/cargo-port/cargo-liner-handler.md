@@ -1618,3 +1618,17 @@ The copies are deleted. No source changes.
 **Workers:** none while no-worker mode is on; the director builds it.
 
 **Verification:** check, lint and test for cargo-berth on the Mac, else natedev.
+
+### Phase 73 — cargo-mend declares regex only as a dev-dependency  · status: todo
+
+#### Work Order
+
+**Goal:** the cargo-mend publish dry-run gives no unused-dependency warning for `regex`. Source: cargo-liner (showrunner) 2026-12-01 08:36 EST: "remove the unused regex dependency from crates/cargo-mend ... It must land before the cargo-mend 0.23.0 publish".
+
+**Facts:**
+1. `crates/cargo-mend/Cargo.toml` lists `regex = { workspace = true }` under `[dependencies]`.
+2. Only `crates/cargo-mend/tests/support/mend_json.rs` uses `regex`, so the library and binary do not need it.
+
+**Spec:**
+1. Move `regex` from `[dependencies]` to `[dev-dependencies]` in `crates/cargo-mend/Cargo.toml`.
+2. Lint and test cargo-mend. The tests keep their `regex` use.
