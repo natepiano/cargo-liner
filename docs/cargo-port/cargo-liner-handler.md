@@ -1573,7 +1573,7 @@ The copies are deleted. No source changes.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac.
 
-### Phase 71 — release proves a checkpoint beside a kept release that recorded no tip  · status: todo
+### Phase 71 — release proves a checkpoint beside a kept release that recorded no tip  · status: done
 
 #### Work Order
 
