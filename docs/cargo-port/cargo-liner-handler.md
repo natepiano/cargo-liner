@@ -1505,130 +1505,75 @@ The copies are deleted. No source changes.
 
 ### Phase 68 — the edit hook accepts the phase identity that holds the issuing worktree  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a director with two worktrees edits a file in either one without a refusal. Source: cargo-liner (showrunner) 2026-11-30 11:24 EST, high priority (it blocks spacetime praxis): "the hook accepts the phase identity that holds the file, or it offers a recovery that works. Never offer clear-session as a recovery here." It ranks before Phase 67.
+- When the session mapping names a reservation that is not active in the issuing worktree, the edit check reads the session's phase identities (`<session>.phase-<label>`) in the session store (`session/mod.rs`). When exactly one maps to a reservation active in the issuing worktree, the hook runs under that identity, and the edit records against its reservation.
+- With no such identity, the `session_worktree_mismatch` refusal offers one recovery, `claim_under_phase_identity`: the same check in the issuing root under `CARGO_BERTH_SESSION_ID=<session>.phase-<issuing worktree id>`. It offers no `clear-session` and no holding-worktree rerun.
+- The output contract, `json-contract.md` and `worktree-coordination.md` name the new action.
+- Commit: dba5b5aea (checkpoint), merged to main as 438badb9e.
 
-**Facts:**
-1. praxis (director 0edf4098) has its home worktree (Phase 10) and a p11 worktree (Phase 11). Its harness session maps to the p11 reservation.
-2. An Edit in the home worktree gives `session_worktree_mismatch` (`coordination_identity.rs` `validate_session_mapping`).
-3. The rejection offers two recoveries. `cargo-berth check` rerun in p11 exits 5, because the file is in the home worktree. `identity clear-session` is banned: on 2026-11-26 it opened the duplicate reservation 01a21918.
-4. A claim under `CARGO_BERTH_SESSION_ID=<session>.phase-10` succeeds (reservation 01a1fa52). The edit hook gets only the bare harness session id, so it never sees that phase identity.
-5. The session store (`session/mod.rs` `SessionIdentityStore`) keeps each identity's mapping and its owned active reservations.
+**Files:** `crates/cargo-berth/src/` — `coordination_identity.rs`, `session/mod.rs`, `session/rebind.rs`, `verb/check.rs`, `board/rows.rs`; `tests/hooks.rs`; `docs/cargo-berth/as-built/json-contract.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`
 
-**Spec:**
-1. When the session mapping names a reservation that is not active in the issuing worktree (active in another worktree, released or absent), the edit check reads the session's phase identities (`<session>.phase-<id>`) in the session store.
-2. If exactly one of them maps to a reservation active for its run in the issuing worktree, the edit check uses that reservation. The edit is recorded against it, not against the session's own mapping.
-3. With no such phase identity, the refusal stays. It offers no `clear-session` recovery and no holding-worktree rerun, because an edited path is always in the issuing worktree. Its one recovery is the claim under a phase identity in the issuing worktree.
-4. Add tests: the phase identity edit passes and records against the phase reservation; the refusal without a phase identity offers only recoveries that work.
-
-**Workers:** none (no-worker mode); the director builds it.
-
-**Verification:** check, lint and test for cargo-berth on natedev and the Mac.
+**Ruled out:** `identity clear-session` as a recovery — on 2026-11-26 it opened a duplicate reservation.
 
 ### Phase 69 — release proves a phase checkpoint beside other live claims of the same checkout  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a phase reservation releases at its checkpoint when an older active reservation of the same coordination run, in the same worktree, holds some of the same paths. Source: cargo-liner (showrunner) 2026-11-30 16:36 EST, from spacetime: `cargo-berth release 01a2287a-ffbc-7823-a941-6b887fff42ff --json` exits 5, "Cannot prove a separate checkpoint". lfo needs this checkpoint for item 841. It runs after Phase 68 and before Phase 67.
+- Release proves a checkpoint when another live claim of the same checkout started at the same head. The first-parent commits of the range are split by scope: each commit must fit exactly one claim's scope, and the earlier claim's commits come first. Commits that the target reaches are not phase work.
+- An empty commit, a merge, an unclaimed path or interleaved commits still refuse.
+- Release skips a dormant sibling: an active claim with no claim, widen or renew since the releasing claim, whose session now selects the releasing reservation, and that no session selects. A claim made outside a session has no owner, so it is never dormant, and its work in the range still refuses.
+- The incursion log parser and the range log parser share one marked log reader (`drift/git_output.rs`).
+- `phase-reservations.md` describes the release beside an active sibling.
+- Commit: d4ba8a31f (checkpoint), merged to main as 08d8d8196.
 
-**Facts (hana ledger, read 2026-11-30 16:45 EST):**
-1. 01a2287a (spacetime Phase 13) was claimed 2026-11-29 at head 6a94d5fe. Its checkpoint commit is edf9b4faa5, with 29 changed paths.
-2. 01a1f095 was claimed 2026-11-18 in the same worktree under the same coordination run. It is still `Active`. No session maps to it now. Answers and widens kept adding paths to it until 2026-11-30.
-3. 8 paths of the Phase 13 range are in the 01a1f095 scope. 7 of them are not in the 01a2287a scope, so they went under the cover of 01a1f095 (a sibling skips held paths). Corrected 2026-11-30 from the earlier count of 18.
-4. The Phase 13 claim was `no_conflict` and its widens were `existing_answers_cover_every_overlap`, because claims of one run do not conflict.
-5. `phase_boundary.rs` `excludes_earlier_work` refuses any range path that an earlier `Active` claim of the same checkout overlaps, so `first_checkpoint_tip` returns `AmbiguousCheckpoint`.
-6. A checkpoint release of 01a1f095 is refused too: it has more than one later live claim in the checkout.
-7. Second case (hana, 2026-11-30 17:50 EST, not urgent): 01a22b43 (widget Phase 27) and 01a22b48 (widget Phase 44) in `/home/natepiano/worktrees/hana/widget/faces` both have `phase_start_head` 2208a245aa. The branch then fast-forwarded to init 46bbe517d7, and the checkpoints fce8e379e and 62fb6ad9b sit on top. Release of each exits 5 (`no_facts`, "Cannot prove a separate checkpoint"). `same_checkout_checkpoint_tip` refuses a live claim whose start equals this one's ("A shared start gives no evidence"). Hana closes both with `--integrated-as` after merge, so nothing waits on this case.
-
-**Spec:**
-1. Find from the ledger which paths of the range each claim owns, and why the two scopes share them.
-2. Make release prove the checkpoint for this case. The proof must still refuse work that the older claim made in the range.
-3. If the older reservation has no work left, give a release path for it that records the truth (not `--abandon` or `--keep-work`).
-4. Make release prove each checkpoint of two claims with a shared start, when each claim's commits touch only its own scope. Commits brought in by a fast-forward to the target are not phase work.
-5. Add tests built from both cases: the spacetime Phase 13 release succeeds; each widget release succeeds; a range with the other claim's own commit is still refused.
-
-**Workers:** none while no-worker mode is on; the director builds it.
-
-**Verification:** check, lint and test for cargo-berth on natedev and the Mac.
+**Files:** `crates/cargo-berth/src/` — `reservation/phase_boundary.rs`, `verb/release.rs`, `reconcile.rs`, `session/mod.rs`, `git/paths.rs`, `git/mod.rs`, `git/constants.rs`, `drift/git_output.rs`, `drift/constants.rs`; `tests/lifecycle.rs`; `docs/cargo-berth/as-built/phase-reservations.md`
 
 ### Phase 70 — release proves a checkpoint beside an orphaned claim in another worktree  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a phase reservation releases at its checkpoint when a live claim in another worktree has lost its checkout. Source: cargo-liner (showrunner) 2026-11-30 22:23 EST, from hana: `cargo-berth release 01a22b62-0991-7152-bce6-ab9d5950419d --json` (research/p182) exits 5, "Cannot prove a separate checkpoint". It is the only claim in its worktree. It is built on Phase 69 and before Phase 67. Merge order: 68, 69, 70, 67.
+- Release checks each active claim of another worktree. A claim whose checkout is gone (`OrphanCandidate` or `Orphaned`) proves its work by the head of its last successful merge extent observation. A claim with no observation uses its claim start, so it has no work in the range.
+- `Unknown` liveness still refuses.
+- `MergeExtent::last_observed_key` holds the one last-observation match that `holder_coverage` and `recorded_work_head` share.
+- `phase-reservations.md` describes the release beside a claim in another worktree.
+- Commit: 98c103b39 (checkpoint), merged to main as 432933a27.
 
-**Facts (hana journal and code, read 2026-11-30 22:20 EST):**
-1. p182 HEAD 96ae9f7f79 has one non-merge commit over the target init/catalyst 46bbe517d7. Its parent eeeefc224d is the init merge. The claim head is 2208a245aa.
-2. `first_checkpoint_tip` calls `checkout_ranges_are_disjoint` for each live claim in another worktree. It returns false when that worktree is not `Live` or `Unavailable`.
-3. About 12 hana claims have no release and no checkout, for example 01a2008a (spacetime-server/p9), 01a21dc5 (errors/p6c) and 01a2248d (startup/loadflake). While one stays active, every first-checkpoint release in hana refuses.
+**Files:** `crates/cargo-berth/src/reservation/` — `absent_holder.rs`, `merge_extent.rs`, `phase_boundary.rs`; `tests/lifecycle.rs`; `docs/cargo-berth/as-built/phase-reservations.md`
 
-**Spec:**
-1. An orphaned claim (`OrphanCandidate` or `Orphaned`) proves its work by its last recorded head, not by a live checkout. The release proof checks that range for disjointness as it does for a live head.
-2. A claim with no recorded head after its start has no work in the range.
-3. `Unknown` liveness still refuses.
-4. Add tests: a release beside an orphaned claim with no work succeeds; a release beside an orphaned claim whose recorded work is in the range is still refused.
-
-**Workers:** none while no-worker mode is on; the director builds it.
-
-**Verification:** check, lint and test for cargo-berth on natedev and the Mac.
+**Gotchas:** a removed checkout adds no commits, so its recorded head is its last work.
 
 ### Phase 71 — release proves a checkpoint beside a kept release that recorded no tip  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a phase reservation releases at its checkpoint when another worktree holds a kept-on-branch release with no recorded kept tip. Source: handler-unit 2026-11-30 23:00 EST, found at the Phase 70 release (exit 5); approved by cargo-liner (showrunner) 23:03 EST. It is built on Phase 70 and before Phase 67. Merge order: 68, 69, 70, 71, 67.
+- A kept release journaled without a kept tip gives the release proof its recorded tip: the head of its last merge extent observation (`MergeExtent::last_observed_key`), else its claim start. The proof checks that tip for disjointness as it does a known kept tip.
+- `PendingWork::Unknown` is removed, so one tipless kept release in another worktree no longer refuses every first-checkpoint release.
+- The lifecycle tests share `drop_kept_work_records`, which also discards the derived projection after the journal rewrite. The refusal tests check the `invalid_input` status.
+- `phase-reservations.md` states the kept release rule.
+- Commit: e80c3fe11 (checkpoint), merged to main as 75f9730fb.
 
-**Facts (journals and code, read 2026-11-30 22:55 EST):**
-1. A kept release journaled without `kept_work` and `kept_work_tip` loads as `KeptWork::Unknown` (`JournalRelease::from`).
-2. `PendingWork::from` maps `KeptWork::Unknown` to `PendingWork::Unknown`. `first_checkpoint_tip` includes that release as foreign work, and `resolved_tip` returns `AmbiguousCheckpoint`. So one such release in another worktree refuses every first-checkpoint release.
-3. cargo-liner has 3 such releases: 01a1d15a, 01a1d40a and 01a1d88f (2026-11-13 and 2026-11-14, handler home worktree). hana has 123 (117 by command, 6 by reconciliation).
-4. `ledger/history.rs` retains a `KeptWork::Unknown` release forever, so the refusal does not end by itself.
+**Files:** `crates/cargo-berth/src/reservation/phase_boundary.rs`; `tests/lifecycle.rs`; `docs/cargo-berth/as-built/phase-reservations.md`
 
-**Spec:**
-1. A kept release with no recorded tip proves its work by the head of its merge extent at release (`MergeExtent::last_observed_key`). With no observation, it uses its claim start. This is the Phase 70 rule for a claim without a checkout.
-2. The release proof checks that tip for disjointness as it does for a known kept tip.
-3. Add tests: a release beside a tipless kept release with no work in the range succeeds; a release beside one whose recorded work is in the range is still refused.
-
-**Workers:** none while no-worker mode is on; the director builds it.
-
-**Verification:** check, lint and test for cargo-berth on natedev and the Mac.
+**Gotchas:** `ledger/history.rs` retains a `KeptWork::Unknown` release forever.
 
 ### Phase 72 — the edit hook adopts the phase identity whose reservation holds the edited path  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** a director whose worktree holds several phase reservations edits a file of one of them without a refusal. Source: spacetime through cargo-liner (showrunner) 2026-12-01 00:44 EST: after 438badb9e is installed, praxis's Edit in its home worktree is still refused with `session_worktree_mismatch`. Approved by cargo-liner 00:46 EST. Built on main after merge44 (main then holds Phases 68-71). Merge order: 69-71, 72, 67.
+- When several phase identities of the session hold the issuing worktree, the edit hook adopts the one whose reservation declares every edited scope (`EditPhaseHolding`, `EditPhaseAdoption` in `session/mod.rs`). When none or several do, the refusal offers the check under each holding phase identity. With no holding phase identity, the Phase 68 recovery stays.
+- A recovery check under `<session>.phase-<worktree id>` that finds the path held by a sibling of its run maps that identity to the holder (`PublishSelectedReservation`), so the next edit adopts it.
+- The first-release import proof walks the candidate along first parents. A candidate merge is accepted when its other parents are on the target, so a phase that merged main can release beside a foreign checkout that imported it. One `revision_parents(root, tip, excluded, ParentWalk::{Every, First})` serves both walks (`git/paths.rs`).
+- `json-contract.md`, `phase-reservations.md` and `worktree-coordination.md` describe the adoption, the recovery mapping and the sync-merge rule.
+- Commit: 06596e0cc (checkpoint), merged to main as 15abc4406.
 
-**Facts (hana journal and session store, read with jq 2026-12-01 00:45 EST):**
-1. Three phase identities of session 0edf4098 map to reservations active in the home worktree 01a1e697, run 01a1e6ba: `.phase-8` (01a1fa52-0b62), `.phase-10` (01a1fa52-284b) and `.phase-11` (01a1fa52-327a). All three were claimed there on 2026-11-20. Phase 68 fact 1 named only one.
-2. The bare session maps to 01a21918-...26d5 in the p11 worktree 01a21202.
-3. `adopt_phase_session_for_edit` (`session/mod.rs`) adopts only when exactly one phase identity holds the issuing worktree. With three, the refusal stays.
-4. The edited path `crates/hana/src/tool/parameter_edits.rs` is in the scope of 01a1fa52-284b (widened 2026-11-24). It is in neither other scope.
-5. The offered recovery runs the check under `<session>.phase-<worktree id>`. That adds a fourth holder, so the next edit is refused again.
-
-**Spec:**
-1. When several phase identities of the session hold the issuing worktree, the edit check adopts the one whose reservation scope holds the edited path, when exactly one does.
-2. When no holder or several holders have the path in scope, the refusal offers one recovery for each holding phase identity: the original check under that identity. After that check, its scope holds the path, so the next edit adopts it.
-3. With no holding phase identity, the Phase 68 recovery stays.
-4. A recovery check under an unmapped phase identity that finds the path `already_held` maps that identity to the holding reservation. Source: hana demo L708b, 2026-12-01 00:55 EST: the check left the session `left_unmapped`, and the hook looped.
-5. Add tests: with two holders, the edit adopts the one whose scope holds the path and records against it; with two holders and the path in neither scope, the refusal offers the check under each holder, and after one runs, the next edit passes.
-6. A first checkpoint release accepts a foreign checkout that imported the candidate through merge parents when the candidate range holds sync merges. A candidate commit may have extra parents when each one is on the target. Add a test: the phase merges the target, checkpoints, and a foreign claim merges a branch that holds the checkpoint; the release checkpoints. Source: cargo-liner 2026-12-01 03:16 EST, hana research P182 (01a22b62) and widget P42 (01a22491) refused with `Cannot prove a separate checkpoint`. Each range holds a merge of init/catalyst 46bbe517d7, and trunk/p186 (01a22845, 01a22fe0) merged hana-merges-b13, which holds both checkpoints. `checkout_imported_linear_candidate` (`git/paths.rs`) refuses any candidate commit with two parents.
-
-**Workers:** none while no-worker mode is on; the director builds it.
-
-**Verification:** check, lint and test for cargo-berth on the Mac, else natedev.
+**Files:** `crates/cargo-berth/src/` — `session/mod.rs`, `coordination_identity.rs`, `verb/check.rs`, `verb/claim/acquisition.rs`, `verb/claim/mod.rs`, `git/paths.rs`, `reservation/phase_boundary.rs`; `tests/hooks.rs`, `tests/lifecycle.rs`; `docs/cargo-berth/as-built/json-contract.md`, `phase-reservations.md`, `worktree-coordination.md`
 
 ### Phase 73 — cargo-mend declares regex only as a dev-dependency  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** the cargo-mend publish dry-run gives no unused-dependency warning for `regex`. Source: cargo-liner (showrunner) 2026-12-01 08:36 EST: "remove the unused regex dependency from crates/cargo-mend ... It must land before the cargo-mend 0.23.0 publish".
+- `crates/cargo-mend/Cargo.toml` declares `regex = { workspace = true }` under `[dev-dependencies]` only. Only `tests/support/mend_json.rs` uses it, so a cargo-mend install does not build `regex`.
+- Commit: d5534a2f9 (checkpoint), merged to main as d4cc6c4de.
 
-**Facts:**
-1. `crates/cargo-mend/Cargo.toml` lists `regex = { workspace = true }` under `[dependencies]`.
-2. Only `crates/cargo-mend/tests/support/mend_json.rs` uses `regex`, so the library and binary do not need it.
-
-**Spec:**
-1. Move `regex` from `[dependencies]` to `[dev-dependencies]` in `crates/cargo-mend/Cargo.toml`.
-2. Lint and test cargo-mend. The tests keep their `regex` use.
+**Files:** `crates/cargo-mend/Cargo.toml`
