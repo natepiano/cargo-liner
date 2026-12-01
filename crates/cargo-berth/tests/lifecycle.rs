@@ -4981,6 +4981,12 @@ mod merge_extent {
     #[test]
     fn first_release_keeps_the_holder_active_without_a_recorded_kept_tip() {
         let (repo, id, _) = checkpoint_fixture(ACTIVE_BEFORE_LATER_KEPT_SUFFIX);
+        drop_kept_work_records(&repo);
+        assert_first_release_stays_active(&repo, &id);
+    }
+
+    /// Rewrite the journal as a release written before kept releases recorded their tip.
+    fn drop_kept_work_records(repo: &IntegrationRepository) {
         let legacy_journal = events(repo.root())
             .into_iter()
             .map(|mut event| {
@@ -4994,7 +5000,10 @@ mod merge_extent {
             .join("\n");
         fs::write(repo.root().join(JOURNAL), format!("{legacy_journal}\n"))
             .expect("legacy journal should write");
-        assert_first_release_stays_active(&repo, &id);
+        let projection = repo.root().join(PROJECTION);
+        if projection.exists() {
+            fs::remove_file(projection).expect("discard derived projection");
+        }
     }
 
     #[test]
@@ -5093,27 +5102,41 @@ mod merge_extent {
 
     #[test]
     fn first_release_checkpoints_beside_a_prunable_claim_with_no_work() {
-        let (repo, id) = holder_beside_a_removed_claim(ForeignWork::None, LaneRemoval::Prunable);
+        let (repo, id) = holder_beside_an_ended_claim(ForeignWork::None, ForeignEnd::Prunable);
         assert_first_release_checkpoints(&repo, &id);
     }
 
     #[test]
     fn first_release_checkpoints_beside_a_pruned_claim_with_separate_work() {
-        let (repo, id) = holder_beside_a_removed_claim(ForeignWork::Separate, LaneRemoval::Pruned);
+        let (repo, id) = holder_beside_an_ended_claim(ForeignWork::Separate, ForeignEnd::Pruned);
         assert_first_release_checkpoints(&repo, &id);
     }
 
     #[test]
     fn first_release_refuses_a_prunable_claims_recorded_work_in_its_range() {
         let (repo, id) =
-            holder_beside_a_removed_claim(ForeignWork::InHolderRange, LaneRemoval::Prunable);
+            holder_beside_an_ended_claim(ForeignWork::InHolderRange, ForeignEnd::Prunable);
         assert_first_release_refused(&repo, &id);
     }
 
     #[test]
     fn first_release_refuses_a_pruned_claims_recorded_work_in_its_range() {
         let (repo, id) =
-            holder_beside_a_removed_claim(ForeignWork::InHolderRange, LaneRemoval::Pruned);
+            holder_beside_an_ended_claim(ForeignWork::InHolderRange, ForeignEnd::Pruned);
+        assert_first_release_refused(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_checkpoints_beside_a_tipless_kept_release_with_separate_work() {
+        let (repo, id) =
+            holder_beside_an_ended_claim(ForeignWork::Separate, ForeignEnd::KeptWithoutTip);
+        assert_first_release_checkpoints(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_refuses_a_tipless_kept_releases_recorded_work_in_its_range() {
+        let (repo, id) =
+            holder_beside_an_ended_claim(ForeignWork::InHolderRange, ForeignEnd::KeptWithoutTip);
         assert_first_release_refused(&repo, &id);
     }
 
@@ -5128,26 +5151,29 @@ mod merge_extent {
         InHolderRange,
     }
 
-    /// How far Git has forgotten a removed foreign checkout.
+    /// How the foreign claim ends before the holder releases.
     #[derive(Clone, Copy)]
-    enum LaneRemoval {
-        /// The registration stays and is prunable, so the claim is `OrphanCandidate`.
+    enum ForeignEnd {
+        /// The checkout moves away and its registration stays prunable: `OrphanCandidate`.
         Prunable,
-        /// Git prunes the registration, so the claim is `Orphaned`.
+        /// The checkout moves away and Git prunes its registration: `Orphaned`.
         Pruned,
+        /// The claim releases with kept work, journaled as a release that recorded no tip.
+        KeptWithoutTip,
     }
 
     /// Commit the foreign claim's work before the holder claims, so the holder's claim records
-    /// it, then remove the foreign checkout. The returned id is the holder's first-phase claim.
-    fn holder_beside_a_removed_claim(
+    /// it, then end the foreign claim. The returned id is the holder's first-phase claim.
+    fn holder_beside_an_ended_claim(
         foreign_work: ForeignWork,
-        removal: LaneRemoval,
+        foreign_end: ForeignEnd,
     ) -> (IntegrationRepository, String) {
         let repo = IntegrationRepository::from_recorded_template(super::INITIAL_INTEGRATION_PAIR);
         repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
         let foreign = repo.main_lane("foreign-phase");
         let holder = repo.main_lane(CHECKPOINT_LANE);
-        assert_success(&repo.claim(&foreign, "file:b.rs", SECOND_RUN, None));
+        let foreign_claim = repo.claim(&foreign, "file:b.rs", SECOND_RUN, None);
+        assert_success(&foreign_claim);
         match foreign_work {
             ForeignWork::None => {},
             ForeignWork::Separate | ForeignWork::InHolderRange => {
@@ -5163,11 +5189,29 @@ mod merge_extent {
             },
         }
         repo.commit_file(&holder, "a.rs", "holder work\n", "holder work");
-        fs::rename(&foreign, foreign.with_file_name("removed-foreign-phase"))
-            .expect("the foreign checkout should move away");
-        match removal {
-            LaneRemoval::Prunable => {},
-            LaneRemoval::Pruned => repo.git(repo.root(), &["worktree", "prune"]),
+        match foreign_end {
+            ForeignEnd::Prunable | ForeignEnd::Pruned => {
+                fs::rename(&foreign, foreign.with_file_name("removed-foreign-phase"))
+                    .expect("the foreign checkout should move away");
+                if matches!(foreign_end, ForeignEnd::Pruned) {
+                    repo.git(repo.root(), &["worktree", "prune"]);
+                }
+            },
+            ForeignEnd::KeptWithoutTip => {
+                let kept = repo.run(
+                    &foreign,
+                    &[
+                        "release",
+                        &claim_id(&foreign_claim),
+                        "--keep-work",
+                        "--why",
+                        "keep the branch",
+                        "--json",
+                    ],
+                );
+                assert_success(&kept);
+                drop_kept_work_records(&repo);
+            },
         }
         (repo, claim_id(&holder_claim))
     }
@@ -5177,7 +5221,12 @@ mod merge_extent {
     fn assert_first_release_refused(repo: &IntegrationRepository, id: &str) {
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
         let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
-        assert!(!release.status.success(), "{}", json(&release));
+        assert_eq!(
+            json(&release)["status"],
+            "invalid_input",
+            "{}",
+            json(&release)
+        );
         assert!(
             events(repo.root())
                 .iter()

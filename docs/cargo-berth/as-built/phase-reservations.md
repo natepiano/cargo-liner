@@ -97,6 +97,8 @@ After the same-checkout tip, `first_checkpoint_tip` checks each claim of another
 
 A claim without a checkout adds no commits, so its recorded tip is its last work. A claim start as tip has no work in the range.
 
+A released claim with pending work gives its pending tip (`PendingWork`). A kept release gives its kept tip. A legacy kept release that recorded no tip (`KeptWork::Unknown`) gives `recorded_claim_tip`. Its claim made no berth record after that head, so the head is its last known work.
+
 ### `claim --reservation`: answer for one phase
 
 `ClaimArguments` carries `--reservation`, which clap makes conflict with `--target`, `--head`, `--why`, `--plan` and `--phase`. `ClaimRequest.reservation_selection` is:

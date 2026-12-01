@@ -445,8 +445,8 @@ fn excludes_claim_work(
 enum PendingWork<'tip> {
     None,
     Checkpoint(&'tip GitObjectId),
+    /// The kept tip, or the last recorded head of a kept release that recorded no tip.
     Kept(&'tip GitObjectId),
-    Unknown,
 }
 
 impl<'tip> PendingWork<'tip> {
@@ -462,7 +462,6 @@ impl<'tip> PendingWork<'tip> {
                 .commit(&tip.to_string())
                 .map(|_| Some(tip))
                 .map_err(|_| AmbiguousCheckpoint),
-            Self::Unknown => Err(AmbiguousCheckpoint),
         }
     }
 }
@@ -478,7 +477,7 @@ impl<'reservation> From<&'reservation Reservation> for PendingWork<'reservation>
             } => match work {
                 KeptWork::Known(tip) => Self::Kept(tip),
                 KeptWork::HoldTransfer => Self::None,
-                KeptWork::Unknown => Self::Unknown,
+                KeptWork::Unknown => Self::Kept(recorded_claim_tip(reservation)),
             },
             ReservationLifecycle::Active | ReservationLifecycle::Released { .. } => Self::None,
         }
