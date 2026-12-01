@@ -605,6 +605,48 @@ pub(crate) fn phase_reservation_sessions(
     Ok(sessions)
 }
 
+/// Whether the session store proves that one claim's session moved to another claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ClaimHandoff {
+    /// The session that claimed `from` now selects `to`, and no session selects `from`.
+    Proved,
+    /// The store gives no such proof.
+    Unproved,
+}
+
+/// Read whether the session that claimed `from` now selects `to`, and no session selects `from`.
+///
+/// A claim with no recorded owner gives no proof. A missing index contains no mappings; an
+/// unreadable or invalid index remains an error.
+pub(crate) fn claim_handoff(
+    ledger_directory: &Path,
+    from: ReservationId,
+    to: ReservationId,
+) -> Result<ClaimHandoff, SessionIdentityStoreError> {
+    let store = SessionIdentityStore::read_for_removal(
+        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
+    )?;
+    let selects = |session: &HarnessSessionId, reservation_id: ReservationId| {
+        store
+            .identities
+            .get(session)
+            .is_some_and(|identity| identity.reservation_id == reservation_id)
+    };
+    let from_selected = store
+        .identities
+        .values()
+        .any(|identity| identity.reservation_id == from);
+    let owner_selects_to = store
+        .owned_reservations
+        .iter()
+        .any(|(session, owned)| owned.contains_key(&from) && selects(session, to));
+    Ok(if !from_selected && owner_selects_to {
+        ClaimHandoff::Proved
+    } else {
+        ClaimHandoff::Unproved
+    })
+}
+
 /// Resolve the current process's harness session from the mapping beside the journal.
 pub(crate) fn resolve(ledger_directory: &Path) -> SessionIdentityLookup {
     match resolve_first_touch_mapping(ledger_directory) {

@@ -188,6 +188,8 @@ pub(super) const GIT_POINTS_AT_ARG_PREFIX: &str = "--points-at=";
 pub(super) const GIT_PORCELAIN_ARG: &str = "--porcelain";
 /// Recurse into subtrees while comparing tree objects.
 pub(super) const GIT_RECURSIVE_ARG: &str = "-r";
+/// List a revision walk oldest first.
+pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
 /// Compare a parentless commit with the empty tree.
 pub(super) const GIT_ROOT_ARG: &str = "--root";
 /// Show entries from the named reflog.
@@ -215,6 +217,8 @@ pub(super) const GIT_EQUIVALENT_COMMIT_MARK: char = '=';
 pub(super) const GIT_LEFT_COMMIT_MARK: char = '<';
 /// Suffix reported by `cat-file --batch-check` for an unresolved object expression.
 pub(super) const GIT_MISSING_OBJECT_SUFFIX: &str = " missing";
+/// Record boundary that the first-parent commit path log writes before each commit.
+pub(super) const GIT_RANGE_COMMIT_RECORD_MARKER: &str = "cargo-berth-range-commit";
 /// Prefix `--left-right` gives a commit found only on the right side.
 pub(super) const GIT_RIGHT_COMMIT_MARK: char = '>';
 

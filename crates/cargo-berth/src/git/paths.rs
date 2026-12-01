@@ -14,6 +14,7 @@ use super::command::GitCommandOutputAvailability;
 use super::constants::GIT_DENSE_COMBINED_ARG;
 use super::constants::GIT_DIFF_TREE_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
+use super::constants::GIT_FIRST_PARENT_ARG;
 use super::constants::GIT_FIRST_PARENT_MERGE_DIFF_ARG;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOG_COMMAND;
@@ -27,8 +28,10 @@ use super::constants::GIT_NO_RENAMES_ARG;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PARENTS_ARG;
 use super::constants::GIT_PATHSPEC_SEPARATOR;
+use super::constants::GIT_RANGE_COMMIT_RECORD_MARKER;
 use super::constants::GIT_RECURSIVE_ARG;
 use super::constants::GIT_REV_LIST_COMMAND;
+use super::constants::GIT_REVERSE_ARG;
 use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
 use crate::ids::GitObjectId;
@@ -59,6 +62,132 @@ pub(crate) fn commit_range_touches_only(
                 .strip_suffix(&[0])
                 .is_some_and(|paths| paths.split(|byte| *byte == 0).all(owns_path))
     })
+}
+
+/// One first-parent commit of a range and the paths it changed against its first parent.
+pub(crate) struct CommitPaths {
+    /// The parent that the range walk follows.
+    pub(crate) first_parent: GitObjectId,
+    /// The repository paths the commit changed.
+    pub(crate) paths:        Vec<Vec<u8>>,
+}
+
+/// Read each first-parent commit after `start` through `end`, oldest first, with its paths.
+///
+/// A commit that `target` reaches is not listed: a fast-forward to the target brought it, so it
+/// is not phase work.
+pub(crate) fn first_parent_commit_paths(
+    repository_root: &Path,
+    start: &GitObjectId,
+    end: &GitObjectId,
+    target: &GitObjectId,
+) -> Option<Vec<CommitPaths>> {
+    let range = format!("{start}..{end}");
+    let excluded_target = format!("{GIT_EXCLUDE_REVISION_PREFIX}{target}");
+    let record_format = format!("--format=%x00{GIT_RANGE_COMMIT_RECORD_MARKER}%x00%P");
+    let arguments = [
+        GIT_LOG_COMMAND,
+        GIT_FIRST_PARENT_ARG,
+        GIT_REVERSE_ARG,
+        &record_format,
+        GIT_NAME_ONLY_ARG,
+        GIT_NUL_TERMINATED_ARG,
+        GIT_NO_RENAMES_ARG,
+        GIT_FIRST_PARENT_MERGE_DIFF_ARG,
+        &range,
+        &excluded_target,
+        GIT_PATHSPEC_SEPARATOR,
+    ];
+    let output = command::git_output(repository_root, arguments).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_commit_paths(&output.stdout)
+}
+
+/// Parse the range log into commits, each with its first parent.
+fn parse_commit_paths(bytes: &[u8]) -> Option<Vec<CommitPaths>> {
+    marked_log_records::<1>(bytes, GIT_RANGE_COMMIT_RECORD_MARKER)
+        .ok()?
+        .into_iter()
+        .map(|record| {
+            let [parents] = record.fields;
+            let first_parent = std::str::from_utf8(parents)
+                .ok()?
+                .split_ascii_whitespace()
+                .next()?
+                .parse()
+                .ok()?;
+            let paths = record.paths.into_iter().map(<[u8]>::to_vec).collect();
+            Some(CommitPaths {
+                first_parent,
+                paths,
+            })
+        })
+        .collect()
+}
+
+/// One record of a `git log -z --name-only` output whose format starts with a marker.
+pub(crate) struct MarkedLogRecord<'bytes, const FIELDS: usize> {
+    /// The format fields after the marker, in order.
+    pub(crate) fields: [&'bytes [u8]; FIELDS],
+    /// The paths after the format fields.
+    pub(crate) paths:  Vec<&'bytes [u8]>,
+}
+
+/// A marked log output that does not have the record shape.
+pub(crate) enum MarkedLogError {
+    /// A record does not start with the marker.
+    MissingMarker,
+    /// The output ends before the format field at `index`.
+    MissingField { index: usize },
+}
+
+/// Split `<NUL><marker><NUL><field>…<NUL><LF><path><NUL>…` output into records.
+///
+/// An empty field ends the paths of a record when the output ends or the marker follows it.
+pub(crate) fn marked_log_records<'bytes, const FIELDS: usize>(
+    bytes: &'bytes [u8],
+    marker: &str,
+) -> Result<Vec<MarkedLogRecord<'bytes, FIELDS>>, MarkedLogError> {
+    let mut fields = bytes.split(|byte| *byte == 0).peekable();
+    let mut records = Vec::new();
+    while let Some(field) = fields.next() {
+        if field.is_empty() {
+            continue;
+        }
+        if field != marker.as_bytes() {
+            return Err(MarkedLogError::MissingMarker);
+        }
+        let mut header = [&[][..]; FIELDS];
+        for (index, slot) in header.iter_mut().enumerate() {
+            *slot = fields
+                .next()
+                .ok_or(MarkedLogError::MissingField { index })?;
+        }
+        let mut paths = Vec::new();
+        loop {
+            if let Some(path) = fields.next_if(|field| !field.is_empty()) {
+                let path = if paths.is_empty() {
+                    path.strip_prefix(b"\n").unwrap_or(path)
+                } else {
+                    path
+                };
+                paths.push(path);
+                continue;
+            }
+            if fields.next().is_none()
+                || fields.peek().is_none_or(|next| *next == marker.as_bytes())
+            {
+                break;
+            }
+        }
+        records.push(MarkedLogRecord {
+            fields: header,
+            paths,
+        });
+    }
+    Ok(records)
 }
 
 /// Prove that two tips share no commits beyond the excluded histories.

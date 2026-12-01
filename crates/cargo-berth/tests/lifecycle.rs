@@ -4807,19 +4807,109 @@ mod merge_extent {
     }
 
     #[test]
-    fn first_release_keeps_a_holder_active_when_two_claims_share_the_start() {
-        let (repo, id, checkpoint) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
-        let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &checkpoint]);
+    fn first_release_splits_two_claims_with_one_start_by_scope() {
+        for (merged, status) in [(false, "checkpointed"), (true, "released")] {
+            let (repo, id, checkpoint) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
+            let holder = repo.recorded_lane(CHECKPOINT_LANE);
+            if merged {
+                repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &checkpoint]);
+            }
 
-        let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
-        assert!(!release.status.success(), "{}", json(&release));
-        assert_eq!(snapshot(&repo.board(), &id)["lifecycle"]["stage"], "active");
-        assert!(
-            events(repo.root())
-                .iter()
-                .all(|event| event["op"] != "checkpoint" || event["reservation_id"] != id)
+            let released = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+            succeed(&released);
+            assert_eq!(json(&released)["payload"]["data"]["status"], status);
+            assert_eq!(
+                recorded_checkpoint_tip(repo.root(), &id),
+                checkpoint,
+                "merged: {merged}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_release_refuses_one_start_when_the_claims_interleave() {
+        let (repo, id, _) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
+        commit(
+            &repo.recorded_lane(CHECKPOINT_LANE),
+            "phase.rs",
+            "phase again\n",
         );
+        assert_first_release_stays_active(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_refuses_one_start_when_a_commit_fits_no_claim() {
+        let (repo, id, _) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
+        commit(
+            &repo.recorded_lane(CHECKPOINT_LANE),
+            "other.rs",
+            "unclaimed\n",
+        );
+        assert_first_release_stays_active(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_takes_work_on_an_earlier_claim_its_owner_left() {
+        let (repo, holder, earlier, id) = claim_after_earlier_session_claim("phase-owner");
+        commit(&holder, "earlier.rs", "work of the later claim\n");
+        let head = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        succeed(&berth(&holder, &["release", &id, "--json"], FIRST_RUN));
+        assert_eq!(recorded_checkpoint_tip(repo.root(), &id), head);
+        assert_eq!(
+            snapshot(&repo.board(), &earlier)["lifecycle"]["stage"],
+            "active"
+        );
+    }
+
+    #[test]
+    fn first_release_keeps_work_on_an_earlier_claim_another_session_selects() {
+        let (repo, holder, _, id) = claim_after_earlier_session_claim("other-session");
+        commit(&holder, "earlier.rs", "work of the later claim\n");
+        assert_first_release_stays_active(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_keeps_work_on_an_earlier_claim_renewed_after_it() {
+        let (repo, holder, earlier, id) = claim_after_earlier_session_claim("phase-owner");
+        succeed(&berth(&holder, &["renew", &earlier, "--json"], FIRST_RUN));
+        commit(&holder, "earlier.rs", "work of the later claim\n");
+        assert_first_release_stays_active(&repo, &id);
+    }
+
+    /// Claim `earlier.rs` as session `phase-owner`, commit to it, then claim `later.rs` as
+    /// `later_session`. Return the repository, the lane, and the two reservation ids.
+    fn claim_after_earlier_session_claim(
+        later_session: &str,
+    ) -> (IntegrationRepository, PathBuf, String, String) {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        let earlier = session_claim(&holder, "file:earlier.rs", "phase-owner");
+        commit(&holder, "earlier.rs", "work of the earlier claim\n");
+        let id = session_claim(&holder, "file:later.rs", later_session);
+        (repo, holder, earlier, id)
+    }
+
+    fn session_claim(root: &Path, scope: &str, session: &str) -> String {
+        let claimed = berth_command(BERTH)
+            .args(["claim", scope, "--run", FIRST_RUN, "--json"])
+            .current_dir(root)
+            .env("CARGO_BERTH_SESSION_ID", session)
+            .env_remove("CARGO_BERTH_RUN")
+            .env_remove("CARGO_BERTH_BYPASS")
+            .output()
+            .expect("session claim should run");
+        succeed(&claimed);
+        claim_id(&claimed)
+    }
+
+    fn recorded_checkpoint_tip(root: &Path, id: &str) -> Value {
+        events(root)
+            .into_iter()
+            .find(|event| event["op"] == "checkpoint" && event["reservation_id"] == id)
+            .map(|mut event| event["protected_tip"].take())
+            .expect("release should record a checkpoint")
     }
 
     #[test]

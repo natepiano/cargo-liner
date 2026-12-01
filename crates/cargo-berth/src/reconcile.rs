@@ -5355,12 +5355,12 @@ fn merged_run_integration(
 /// Select the tip for a merged run from its full worktree observation.
 fn merged_run_head<'head>(
     reservation: &Reservation,
-    reservations: &'head RetainedReservationSet,
+    reservations: &RetainedReservationSet,
     extent: &'head MergeExtent,
     merged_run_endings: MergedRunEndings,
     repository: &git::RepositorySnapshot,
     snapshot: &RepositorySnapshot,
-) -> Option<(&'head MergeExtentKey, &'head GitObjectId)> {
+) -> Option<(&'head MergeExtentKey, GitObjectId)> {
     let checkpoint_requested = matches!(
         merged_run_endings,
         MergedRunEndings::CheckpointRequested { reservation_id, worktree_id }
@@ -5397,9 +5397,9 @@ fn merged_run_head<'head>(
         )
         .ok()?
     } else {
-        &key.head
+        key.head.clone()
     };
-    if head == &key.head {
+    if head == key.head {
         return matches!(extent, MergeExtent::Empty { .. }).then_some((key, head));
     }
     // A partial landing needs proof at the reservation's recorded target.
@@ -5450,7 +5450,7 @@ fn append_merged_run_endings(
         let Some((protected_tip, integration_status)) = merged_run_integration(
             reservation,
             key,
-            head,
+            &head,
             repository,
             &mut reconciliation.action.merge_extent_git_cost,
         ) else {

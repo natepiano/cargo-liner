@@ -674,7 +674,7 @@ fn checkpoint_operation(
         &checkpoint_commits.trunk,
     )
     .map_err(|_| ReleaseRejection::AmbiguousCheckpoint)?;
-    if tip != &checkpoint_commits.protected_tip
+    if tip != checkpoint_commits.protected_tip
         && matches!(
             release_repository_context.judging_branch,
             ReservationJudgingBranch::MissingTargetFallback(_)
@@ -683,7 +683,7 @@ fn checkpoint_operation(
         return Err(ReleaseRejection::AmbiguousCheckpoint);
     }
     let reservation_id = reservation.id();
-    let protected_tip = ProtectedReservationTip::from(tip.clone());
+    let protected_tip = ProtectedReservationTip::from(tip);
     let trunk_oid = checkpoint_commits.trunk;
     Ok(ReleaseAppend::new(
         JournalOperation::Checkpoint {
