@@ -85,6 +85,18 @@ A full checkpoint drift for phase B can see phase A's last commit inside B's pha
 - A sibling with the same claim head gives no boundary commit. `split_shared_start` lists the first-parent commits from the start to `HEAD` that the target does not reach (`git::first_parent_commit_paths`). Each commit must fit the scope of exactly one of the two claims (`commit_owner`), and the commits of the earlier claim must all come first. The tip is the first parent of the later claim's first commit. A commit that fits neither scope or both, interleaved commits, equal claim times, a second sibling with the same start, or a later sibling beside it refuse the release.
 - A dormant sibling is skipped (`sibling_activity`). It has no claim, widen or renew after the releasing claim, the session that claimed it now selects the releasing reservation, and no session selects it (`session::claim_handoff`). A claim made outside a session has no owner, so it is never dormant.
 
+### Release beside a claim in another worktree
+
+After the same-checkout tip, `first_checkpoint_tip` checks each claim of another worktree that is active or has pending work (`checkout_ranges_are_disjoint`). The release refuses when that claim's work is in the candidate range. The claim's tip comes from its worktree liveness:
+
+| Liveness | Tip |
+| --- | --- |
+| `Live`, `Unavailable` | the head that Git reports for the checkout; no head refuses |
+| `OrphanCandidate`, `Orphaned` | `recorded_claim_tip`: the head of the last successful merge extent observation (`MergeExtent::last_observed_key`), else the claim start |
+| `Unknown` | none; the release refuses |
+
+A claim without a checkout adds no commits, so its recorded tip is its last work. A claim start as tip has no work in the range.
+
 ### `claim --reservation`: answer for one phase
 
 `ClaimArguments` carries `--reservation`, which clap makes conflict with `--target`, `--head`, `--why`, `--plan` and `--phase`. `ClaimRequest.reservation_selection` is:
@@ -179,7 +191,8 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 | `src/session/mod.rs` | `FirstTouchSessionReservationMapping`, `SessionIdentityMappingPublication::LeftUnmapped`, `apply_journal_event`, `phase_reservation_sessions`, `claim_handoff` |
 | `src/drift/selection.rs`, `src/hook/post_tool_use.rs` | `SoleRunCandidate` |
 | `src/drift/classification.rs`, `src/drift/observation.rs` | released-sibling checkpoint guard |
-| `src/reservation/phase_boundary.rs`, `src/git/paths.rs` | release beside an active sibling: `split_shared_start`, `commit_owner`, `sibling_activity`, `first_parent_commit_paths` |
+| `src/reservation/phase_boundary.rs`, `src/git/paths.rs` | release beside an active sibling: `split_shared_start`, `commit_owner`, `sibling_activity`, `first_parent_commit_paths`; beside a claim in another worktree: `checkout_ranges_are_disjoint`, `recorded_claim_tip` |
+| `src/reservation/merge_extent.rs` | `MergeExtent::last_observed_key` |
 | `src/edge/graph.rs` | `bind_claim_sequence` |
 | `src/output.rs` | `overlap_holder_description`, `selected_claim`, `check_reservation_limit_reached`, `blocked_claim_with_answer_recovery`, `ambiguous_active_run_reservations` |
 | `tests/parallel_phases.rs` | two-phase end-to-end, `left_unmapped`, sibling coverage, limit, released-sibling checkpoint, named claims |

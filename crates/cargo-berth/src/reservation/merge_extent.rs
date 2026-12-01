@@ -146,6 +146,14 @@ impl MergeExtent {
     /// Return `MergeExtentKey.reservation_group` from the last successful `MergeExtent`
     /// observation.
     pub(crate) const fn holder_coverage(&self) -> &HolderMergeExtentCoverage {
+        match self.last_observed_key() {
+            Some(key) => &key.reservation_group,
+            None => &HolderMergeExtentCoverage::FullHolder,
+        }
+    }
+
+    /// Return the key of the last successful observation, or `None` before the first one.
+    pub(crate) const fn last_observed_key(&self) -> Option<&MergeExtentKey> {
         match self {
             Self::Empty { key }
             | Self::Protected { key, .. }
@@ -153,12 +161,12 @@ impl MergeExtent {
                 retained_evidence:
                     RetainedMergeEvidence::Empty { key } | RetainedMergeEvidence::Protected { key, .. },
                 ..
-            } => &key.reservation_group,
+            } => Some(key),
             Self::NotDerived { .. }
             | Self::Unavailable {
                 retained_evidence: RetainedMergeEvidence::NotDerived { .. },
                 ..
-            } => &HolderMergeExtentCoverage::FullHolder,
+            } => None,
         }
     }
 

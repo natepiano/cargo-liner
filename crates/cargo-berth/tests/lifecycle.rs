@@ -5092,6 +5092,108 @@ mod merge_extent {
     }
 
     #[test]
+    fn first_release_checkpoints_beside_a_prunable_claim_with_no_work() {
+        let (repo, id) = holder_beside_a_removed_claim(ForeignWork::None, LaneRemoval::Prunable);
+        assert_first_release_checkpoints(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_checkpoints_beside_a_pruned_claim_with_separate_work() {
+        let (repo, id) = holder_beside_a_removed_claim(ForeignWork::Separate, LaneRemoval::Pruned);
+        assert_first_release_checkpoints(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_refuses_a_prunable_claims_recorded_work_in_its_range() {
+        let (repo, id) =
+            holder_beside_a_removed_claim(ForeignWork::InHolderRange, LaneRemoval::Prunable);
+        assert_first_release_refused(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_refuses_a_pruned_claims_recorded_work_in_its_range() {
+        let (repo, id) =
+            holder_beside_a_removed_claim(ForeignWork::InHolderRange, LaneRemoval::Pruned);
+        assert_first_release_refused(&repo, &id);
+    }
+
+    /// The foreign claim's recorded work, as the holder's checkpoint range sees it.
+    #[derive(Clone, Copy)]
+    enum ForeignWork {
+        /// The foreign claim records no commit after its start.
+        None,
+        /// The foreign claim records a commit that the holder never merges.
+        Separate,
+        /// The holder merges the foreign claim's recorded commit before its own work.
+        InHolderRange,
+    }
+
+    /// How far Git has forgotten a removed foreign checkout.
+    #[derive(Clone, Copy)]
+    enum LaneRemoval {
+        /// The registration stays and is prunable, so the claim is `OrphanCandidate`.
+        Prunable,
+        /// Git prunes the registration, so the claim is `Orphaned`.
+        Pruned,
+    }
+
+    /// Commit the foreign claim's work before the holder claims, so the holder's claim records
+    /// it, then remove the foreign checkout. The returned id is the holder's first-phase claim.
+    fn holder_beside_a_removed_claim(
+        foreign_work: ForeignWork,
+        removal: LaneRemoval,
+    ) -> (IntegrationRepository, String) {
+        let repo = IntegrationRepository::from_recorded_template(super::INITIAL_INTEGRATION_PAIR);
+        repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+        let foreign = repo.main_lane("foreign-phase");
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        assert_success(&repo.claim(&foreign, "file:b.rs", SECOND_RUN, None));
+        match foreign_work {
+            ForeignWork::None => {},
+            ForeignWork::Separate | ForeignWork::InHolderRange => {
+                repo.commit_file(&foreign, "b.rs", "foreign work\n", "foreign work");
+            },
+        }
+        let holder_claim = repo.claim(&holder, "file:a.rs", FIRST_RUN, None);
+        assert_success(&holder_claim);
+        match foreign_work {
+            ForeignWork::None | ForeignWork::Separate => {},
+            ForeignWork::InHolderRange => {
+                repo.git(&holder, &["merge", "--quiet", "--ff-only", "foreign-phase"]);
+            },
+        }
+        repo.commit_file(&holder, "a.rs", "holder work\n", "holder work");
+        fs::rename(&foreign, foreign.with_file_name("removed-foreign-phase"))
+            .expect("the foreign checkout should move away");
+        match removal {
+            LaneRemoval::Prunable => {},
+            LaneRemoval::Pruned => repo.git(repo.root(), &["worktree", "prune"]),
+        }
+        (repo, claim_id(&holder_claim))
+    }
+
+    /// Read the outcome from the release and the journal alone; a board run adds a second
+    /// process for the same fact.
+    fn assert_first_release_refused(repo: &IntegrationRepository, id: &str) {
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
+        assert!(!release.status.success(), "{}", json(&release));
+        assert!(
+            events(repo.root())
+                .iter()
+                .filter(|event| event["reservation_id"] == id)
+                .all(|event| event["op"] != "checkpoint" && event["op"] != "release")
+        );
+    }
+
+    fn assert_first_release_checkpoints(repo: &IntegrationRepository, id: &str) {
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
+        succeed(&release);
+        assert_eq!(json(&release)["payload"]["data"]["status"], "checkpointed");
+    }
+
+    #[test]
     fn compaction_retains_an_expired_kept_release_until_its_tip_lands() {
         let (repo, _, kept_tip) = checkpoint_fixture(ACTIVE_WITH_FOREIGN_KEPT_RELEASE);
         let root = repo.root();
