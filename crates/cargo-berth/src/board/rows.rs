@@ -255,7 +255,7 @@ impl BoardReservationSnapshot {
 
 /// Keep an identity's final group and phase suffix readable in compact table columns.
 fn overview_short_id(id: &str) -> String {
-    let phase_start = id.find(".phase-").unwrap_or(id.len());
+    let phase_start = id.find(session::PHASE_SESSION_INFIX).unwrap_or(id.len());
     let (identity, phase) = id.split_at(phase_start);
     format!("{}{phase}", identity.rsplit('-').next().unwrap_or(identity))
 }

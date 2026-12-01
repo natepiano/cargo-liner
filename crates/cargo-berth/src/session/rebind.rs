@@ -682,9 +682,7 @@ fn read_phase_scopes(path: &Path) -> Result<ReservationScopeSet, RebindError> {
 }
 
 fn phase_session(caller: &HarnessSessionId, phase: &str) -> Result<HarnessSessionId, RebindError> {
-    format!("{}.phase-{phase}", caller.as_str())
-        .parse()
-        .map_err(|_| RebindError::InvalidSource)
+    super::phase_session(caller, phase).map_err(|_| RebindError::InvalidSource)
 }
 
 fn read_phase_record(path: &Path) -> Result<PhaseRecord, RebindError> {

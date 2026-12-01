@@ -110,6 +110,29 @@
               "type": "object"
             },
             {
+              "description": "Claim the edited path here under the session's phase identity for this worktree.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical issuing root in which to run the command."
+                },
+                "kind": {
+                  "const": "claim_under_phase_identity",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            },
+            {
               "description": "Remove the foreign session mapping before starting independent work here.",
               "properties": {
                 "argv": {
@@ -1546,6 +1569,29 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Claim the edited path here under the session's phase identity for this worktree.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical issuing root in which to run the command."
+                },
+                "kind": {
+                  "const": "claim_under_phase_identity",
                   "type": "string"
                 }
               },
@@ -7961,6 +8007,29 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Claim the edited path here under the session's phase identity for this worktree.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical issuing root in which to run the command."
+                },
+                "kind": {
+                  "const": "claim_under_phase_identity",
                   "type": "string"
                 }
               },
@@ -16246,6 +16315,29 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Claim the edited path here under the session's phase identity for this worktree.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical issuing root in which to run the command."
+                },
+                "kind": {
+                  "const": "claim_under_phase_identity",
                   "type": "string"
                 }
               },
