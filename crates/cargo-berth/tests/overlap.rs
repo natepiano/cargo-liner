@@ -1171,7 +1171,7 @@ fn no_session_with_two_eligible_reservations_reports_ambiguity_without_mutation(
     assert_eq!(
         envelope["message"],
         format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> <path>...` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
+            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
         )
     );
     assert_eq!(envelope["reservations"], expected_candidates);
@@ -1232,7 +1232,7 @@ fn ambiguous_phase_refusal_names_each_candidates_session() {
     assert_eq!(
         envelope["message"],
         format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> <path>...` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
+            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
         )
     );
     assert!(
@@ -1329,7 +1329,7 @@ fn ambiguous_refusal_does_not_claim_no_sessions_when_the_index_is_unreadable() {
         assert_eq!(
             envelope["message"],
             format!(
-                "No session names one phase's reservation among {labels}. Run `cargo-berth check --reservation <reservation-id> <path>...` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
+                "No session names one phase's reservation among {labels}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
             )
         );
         let detail = envelope["presentation"]["blocks"][0]["detail"]
@@ -1368,8 +1368,6 @@ fn explicit_check_selection_republishes_mapping_for_subsequent_checks() {
         .expect("session mapping should be removed before explicit selection");
     let journal_before = fs::read(repository.path().join(JOURNAL_PATH))
         .expect("journal should read before explicit selection");
-    let projection_before = fs::read(repository.path().join(PROJECTION_PATH))
-        .expect("projection should read before explicit selection");
 
     let selected = run_berth_with_session(
         repository.path(),
@@ -1412,16 +1410,16 @@ fn explicit_check_selection_republishes_mapping_for_subsequent_checks() {
     assert_eq!(ordinary_envelope["status"], "clear");
     assert_eq!(ordinary_acquisition["kind"], "already_held");
     assert_eq!(ordinary_acquisition["reservation_id"], reservations.older);
-    assert_eq!(
-        fs::read(repository.path().join(JOURNAL_PATH))
-            .expect("journal should reread after selected and ordinary checks"),
-        journal_before
-    );
-    assert_eq!(
-        fs::read(repository.path().join(PROJECTION_PATH))
-            .expect("projection should reread after selected and ordinary checks"),
-        projection_before
-    );
+    let journal = fs::read(repository.path().join(JOURNAL_PATH))
+        .expect("journal should reread after selected and ordinary checks");
+    let appended = journal
+        .strip_prefix(journal_before.as_slice())
+        .expect("retained journal");
+    let selection: serde_json::Value =
+        serde_json::from_slice(appended).expect("one selection event");
+    assert_eq!(selection["op"], "select_session_reservation");
+    assert_eq!(selection["session_id"], session_id);
+    assert_eq!(selection["reservation_id"], reservations.older);
     assert_session_mapping(
         repository.path(),
         session_id,

@@ -3,10 +3,8 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::MergeExtent;
 use super::Reservation;
 use super::RewrittenIntegrationTrunkCommit;
-use super::merge_extent::RetainedMergeEvidence;
 use crate::git::Reachability;
 use crate::ids::GitObjectId;
 use crate::worktree::HolderIdentityPresence;
@@ -88,19 +86,8 @@ pub(crate) enum RecordedWorkHead<'reservation> {
 impl Reservation {
     /// Read the last successful observation instead of the immutable claim head.
     pub(crate) const fn recorded_work_head(&self) -> RecordedWorkHead<'_> {
-        let key = match self.merge_extent() {
-            MergeExtent::Empty { key }
-            | MergeExtent::Protected { key, .. }
-            | MergeExtent::Unavailable {
-                retained_evidence:
-                    RetainedMergeEvidence::Empty { key } | RetainedMergeEvidence::Protected { key, .. },
-                ..
-            } => key,
-            MergeExtent::NotDerived { .. }
-            | MergeExtent::Unavailable {
-                retained_evidence: RetainedMergeEvidence::NotDerived { .. },
-                ..
-            } => return RecordedWorkHead::Unverified,
+        let Some(key) = self.merge_extent().last_observed_key() else {
+            return RecordedWorkHead::Unverified;
         };
         if key.working_tree.tracked_paths.is_empty() && key.working_tree.untracked_paths.is_empty()
         {

@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -17,10 +18,15 @@ use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::EditAuthorization;
+use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
 use crate::ledger::ResolvedEditAuthorization;
 use crate::ledger::WorktreeContext;
-use crate::reservation::RetainedReservationSet;
+use crate::reservation::ReservationFacts;
 use crate::reservation::WorktreeOccupancy;
+use crate::session;
+use crate::session::EditPhaseAdoption;
+use crate::session::HarnessSessionId;
+use crate::session::HarnessSessionIdentity;
 
 /// Whether a caller presented the coordination identity a claim was recorded under.
 ///
@@ -104,8 +110,40 @@ pub(crate) struct RecoveryCommandLine(Vec<OsString>);
 
 impl RecoveryCommandLine {
     pub(crate) fn current_process() -> Self {
-        let arguments = std::env::args_os().collect::<Vec<_>>();
-        Self::try_from(arguments).unwrap_or_else(|_| Self(vec![OsString::from("cargo-berth")]))
+        let mut process_arguments = std::env::args_os();
+        let mut arguments = vec![Self::process_executable(&mut process_arguments)];
+        arguments.extend(process_arguments);
+        Self(arguments)
+    }
+
+    pub(crate) fn scope_command<'path>(
+        process_arguments: impl Iterator<Item = OsString>,
+        verb: &str,
+        options: Vec<OsString>,
+        paths: impl IntoIterator<Item = &'path PathBuf>,
+    ) -> Self {
+        let mut arguments = vec![Self::process_executable(process_arguments), verb.into()];
+        arguments.extend(options);
+        for path in paths {
+            if path.as_os_str().as_encoded_bytes().starts_with(b"-") {
+                let mut argument = OsString::from("--path=");
+                argument.push(path);
+                arguments.push(argument);
+            } else {
+                arguments.extend([OsString::from("--path"), path.as_os_str().to_owned()]);
+            }
+        }
+        Self(arguments)
+    }
+
+    fn process_executable(mut process_arguments: impl Iterator<Item = OsString>) -> OsString {
+        process_arguments
+            .next()
+            .unwrap_or_else(|| OsString::from("cargo-berth"))
+    }
+
+    pub(crate) fn render(&self) -> Option<String> {
+        self.runnable_arguments().ok().map(|argv| argv.render())
     }
 
     fn runnable_arguments(
@@ -168,6 +206,19 @@ impl RunnableRecoveryCommandLine {
             reservation_id.to_string(),
             "--json".to_owned(),
         ])
+    }
+
+    /// The same command, run under one harness session named in `CARGO_BERTH_SESSION_ID`.
+    fn under_session(self, harness_session_id: &HarnessSessionId) -> Self {
+        let mut arguments = vec![
+            "env".to_owned(),
+            format!(
+                "{HARNESS_SESSION_ENVIRONMENT}={}",
+                harness_session_id.as_str()
+            ),
+        ];
+        arguments.extend(self.0);
+        Self(arguments)
     }
 
     fn from_static<const ARGUMENT_COUNT: usize>(arguments: [&str; ARGUMENT_COUNT]) -> Self {
@@ -249,6 +300,11 @@ pub(crate) struct CoordinationIdentityValidationContext {
 enum CoordinationIdentityRecoveryCommands {
     /// The user-facing command may be repeated in another worktree.
     UserCommand(RecoveryCommandLine),
+    /// An edit hook's check, repeated here under each phase identity the edit can join.
+    EditHook {
+        claim_under_phase_session:        RunnableRecoveryCommandLine,
+        claim_under_other_phase_sessions: Vec<RunnableRecoveryCommandLine>,
+    },
     /// Git supplied transaction records on stdin, so only standalone repairs are replayable.
     GitGate {
         clear_session_mapping: RunnableRecoveryCommandLine,
@@ -268,6 +324,55 @@ impl CoordinationIdentityValidationContext {
             worktree_context: worktree_context.clone(),
             recovery_commands: CoordinationIdentityRecoveryCommands::UserCommand(
                 recovery_command_line.clone(),
+            ),
+        }
+    }
+
+    /// Validate an edit hook's check, whose recovery is a claim under a phase identity.
+    ///
+    /// The edited path is in the issuing worktree, so a rerun in the holding worktree checks
+    /// another file, and clearing the session mapping strands the session's other phase.
+    /// When several phase identities of the session hold the issuing worktree and the edit
+    /// chose none, the recovery runs the same check here under each of them. Otherwise it runs
+    /// under `<session>.phase-<issuing worktree id>`. The next edit in this worktree adopts
+    /// the identity whose scope then holds the path. A check that cannot be repeated as text,
+    /// or a process with no harness session, keeps the user-command recovery.
+    pub(crate) fn for_edit_hook(
+        resolved_edit_authorization: ResolvedEditAuthorization,
+        worktree_context: &WorktreeContext,
+        recovery_command_line: &RecoveryCommandLine,
+        phase_adoption: EditPhaseAdoption,
+    ) -> Self {
+        let phase_sessions = match phase_adoption {
+            EditPhaseAdoption::Undecided(holders) => holders,
+            EditPhaseAdoption::Settled => match session::current_phase_session(
+                &resolved_edit_authorization.worktree_id.to_string(),
+            ) {
+                HarnessSessionIdentity::Available {
+                    harness_session_id, ..
+                } => vec![harness_session_id],
+                HarnessSessionIdentity::Unavailable => Vec::new(),
+            },
+        };
+        match (
+            recovery_command_line.runnable_arguments(),
+            phase_sessions.split_first(),
+        ) {
+            (Ok(check), Some((phase_session, other_phase_sessions))) => Self {
+                resolved_edit_authorization,
+                worktree_context: worktree_context.clone(),
+                recovery_commands: CoordinationIdentityRecoveryCommands::EditHook {
+                    claim_under_phase_session:        check.clone().under_session(phase_session),
+                    claim_under_other_phase_sessions: other_phase_sessions
+                        .iter()
+                        .map(|other| check.clone().under_session(other))
+                        .collect(),
+                },
+            },
+            _ => Self::for_user_command(
+                resolved_edit_authorization,
+                worktree_context,
+                recovery_command_line,
             ),
         }
     }
@@ -328,6 +433,13 @@ pub(crate) enum CoordinationIdentityRecoveryAction {
         /// The canonical incumbent worktree in which to run the command.
         cwd:  CanonicalWorktreeRoot,
     },
+    /// Claim the edited path here under the session's phase identity for this worktree.
+    ClaimUnderPhaseIdentity {
+        /// The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`.
+        argv: RunnableRecoveryCommandLine,
+        /// The canonical issuing root in which to run the command.
+        cwd:  CanonicalWorktreeRoot,
+    },
     /// Remove the foreign session mapping before starting independent work here.
     ClaimSeparatelyHere {
         /// The complete clear-session command.
@@ -344,6 +456,7 @@ impl Display for CoordinationIdentityRecoveryAction {
             | Self::ReconcileAndSweepMarker { argv, cwd }
             | Self::ReleaseIncumbentReservation { argv, cwd }
             | Self::RerunFromHoldingWorktree { argv, cwd }
+            | Self::ClaimUnderPhaseIdentity { argv, cwd }
             | Self::ClaimSeparatelyHere { argv, cwd } => (argv, cwd),
         };
         write!(
@@ -366,6 +479,13 @@ pub(crate) struct CoordinationIdentityRecoveryActions(
 impl CoordinationIdentityRecoveryActions {
     fn one(coordination_identity_recovery_action: CoordinationIdentityRecoveryAction) -> Self {
         Self(vec![coordination_identity_recovery_action])
+    }
+
+    fn first_and_rest(
+        first: CoordinationIdentityRecoveryAction,
+        rest: impl IntoIterator<Item = CoordinationIdentityRecoveryAction>,
+    ) -> Self {
+        Self(std::iter::once(first).chain(rest).collect())
     }
 
     fn two(
@@ -394,6 +514,9 @@ impl CoordinationIdentityRecoveryActions {
                     CoordinationIdentityRecoveryAction::RerunFromHoldingWorktree {
                         argv, ..
                     } => Some(OriginalCommandRecovery::Runnable(argv.render())),
+                    CoordinationIdentityRecoveryAction::ClaimUnderPhaseIdentity { .. } => {
+                        Some(OriginalCommandRecovery::UnderPhaseIdentity)
+                    },
                     CoordinationIdentityRecoveryAction::ClaimSeparatelyHere { .. } => {
                         Some(OriginalCommandRecovery::ContainsNonTextArgument)
                     },
@@ -410,6 +533,7 @@ impl CoordinationIdentityRecoveryActions {
 
 enum OriginalCommandRecovery {
     Runnable(String),
+    UnderPhaseIdentity,
     ContainsNonTextArgument,
     GitPrivateTransaction,
 }
@@ -689,6 +813,14 @@ impl Display for CoordinationIdentityRejection {
                             .render(),
                         session_worktree_mismatch_rejection.issuing_root,
                     ),
+                    OriginalCommandRecovery::UnderPhaseIdentity => write!(
+                        formatter,
+                        "Run {}. It claims the edited path under this session's phase identity for {}, and later edits there use that identity. No state changed.",
+                        session_worktree_mismatch_rejection
+                            .recovery_actions
+                            .render(),
+                        session_worktree_mismatch_rejection.issuing_root,
+                    ),
                     OriginalCommandRecovery::ContainsNonTextArgument => write!(
                         formatter,
                         "The original command cannot be reproduced automatically because it contains an argument that is not text. Run {}. The offered action clears the misrouted session so work can start here instead. No state changed.",
@@ -744,11 +876,11 @@ impl Error for CoordinationIdentityValidationError {}
 /// second foreignness answer of its own.
 ///
 /// Both terms of the rule arrive here in the types: the holder's provenance on the record
-/// [`RetainedReservationSet::worktree_occupancy`] reads, and the acting side as
+/// [`ReservationFacts::worktree_occupancy`] reads, and the acting side as
 /// [`PresentedCoordinationRun`], which a caller holding only a bare [`CoordinationRunId`]
 /// cannot produce.
 pub(crate) fn validate_worktree_occupancy(
-    retained_reservation_set: &RetainedReservationSet,
+    retained_reservation_set: &ReservationFacts,
     worktree_context: &WorktreeContext,
     worktree_id: WorktreeId,
     acting_run: PresentedCoordinationRun,
@@ -781,7 +913,7 @@ pub(crate) fn validate_worktree_occupancy(
 
 /// Validate one coherently resolved authorization against retained reservations.
 pub(crate) fn validate_coordination_identity(
-    retained_reservation_set: &RetainedReservationSet,
+    retained_reservation_set: &ReservationFacts,
     coordination_identity_validation_context: &CoordinationIdentityValidationContext,
 ) -> Result<(), CoordinationIdentityValidationError> {
     let resolved_edit_authorization =
@@ -820,7 +952,7 @@ pub(crate) fn validate_coordination_identity(
 }
 
 fn validate_session_mapping(
-    retained_reservation_set: &RetainedReservationSet,
+    retained_reservation_set: &ReservationFacts,
     coordination_run_id: CoordinationRunId,
     reservation_id: ReservationId,
     issuing_worktree_id: WorktreeId,
@@ -860,6 +992,21 @@ fn validate_session_mapping(
     let recovery_actions = match coordination_identity_recovery_commands {
         CoordinationIdentityRecoveryCommands::UserCommand(original_command) => {
             user_command_mismatch_recovery_actions(original_command, &holding_root, &issuing_root)
+        },
+        CoordinationIdentityRecoveryCommands::EditHook {
+            claim_under_phase_session,
+            claim_under_other_phase_sessions,
+        } => {
+            let claim_under = |argv: &RunnableRecoveryCommandLine| {
+                CoordinationIdentityRecoveryAction::ClaimUnderPhaseIdentity {
+                    argv: argv.clone(),
+                    cwd:  issuing_root.clone(),
+                }
+            };
+            CoordinationIdentityRecoveryActions::first_and_rest(
+                claim_under(claim_under_phase_session),
+                claim_under_other_phase_sessions.iter().map(claim_under),
+            )
         },
         CoordinationIdentityRecoveryCommands::GitGate {
             clear_session_mapping,
@@ -918,7 +1065,8 @@ fn build_stale_session_mapping(
 ) -> Result<CoordinationIdentityRejection, CoordinationIdentityValidationError> {
     let issuing_root = canonical_issuing_root(worktree_context)?;
     let clear_session_mapping = match coordination_identity_recovery_commands {
-        CoordinationIdentityRecoveryCommands::UserCommand(_) => {
+        CoordinationIdentityRecoveryCommands::UserCommand(_)
+        | CoordinationIdentityRecoveryCommands::EditHook { .. } => {
             RunnableRecoveryCommandLine::clear_session_mapping()
         },
         CoordinationIdentityRecoveryCommands::GitGate {
@@ -939,7 +1087,7 @@ fn build_stale_session_mapping(
 }
 
 fn validate_marker(
-    retained_reservation_set: &RetainedReservationSet,
+    retained_reservation_set: &ReservationFacts,
     coordination_run_id: CoordinationRunId,
     issuing_worktree_id: WorktreeId,
     worktree_context: &WorktreeContext,
@@ -953,7 +1101,8 @@ fn validate_marker(
     }
     let issuing_root = canonical_issuing_root(worktree_context)?;
     let reconcile_marker = match coordination_identity_recovery_commands {
-        CoordinationIdentityRecoveryCommands::UserCommand(_) => {
+        CoordinationIdentityRecoveryCommands::UserCommand(_)
+        | CoordinationIdentityRecoveryCommands::EditHook { .. } => {
             RunnableRecoveryCommandLine::board()
         },
         CoordinationIdentityRecoveryCommands::GitGate {
@@ -1011,6 +1160,7 @@ pub(crate) fn shell_quote(argument: &str) -> String {
 mod tests {
     use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
 
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1271,6 +1421,23 @@ mod tests {
         assert!(RecoveryCommandLine::try_from(Vec::<OsString>::new()).is_err());
         assert!(RunnableRecoveryCommandLine::try_from(Vec::<String>::new()).is_err());
         assert!(CoordinationIdentityRecoveryActions::try_from(Vec::new()).is_err());
+    }
+
+    #[test]
+    fn scope_recovery_preserves_the_absolute_process_executable() {
+        let process_arguments =
+            ["/opt/berth tools/cargo-berth", "check", "src/lib.rs"].map(OsString::from);
+        let command = RecoveryCommandLine::scope_command(
+            process_arguments.into_iter(),
+            "check",
+            vec!["--json".into()],
+            &[PathBuf::from("src/lib.rs")],
+        );
+
+        assert_eq!(
+            command.render().as_deref(),
+            Some("'/opt/berth tools/cargo-berth' check --json --path src/lib.rs")
+        );
     }
 
     #[test]

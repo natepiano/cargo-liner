@@ -720,8 +720,7 @@ fn resume_catch_up_workers(
 ) {
     let pending = catch_up
         .lock()
-        .map(|mut set| std::mem::take(&mut *set))
-        .unwrap_or_default();
+        .map_or_default(|mut set| std::mem::take(&mut *set));
     for project_root in pending {
         if pause_state.is_project_paused(&project_root) {
             remember_catch_up(catch_up, &project_root);

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
+use crate::constants::CFG_TEST_WORDS;
 use crate::tokenizer::Token;
 use crate::tokenizer::TokenKind;
 
@@ -226,7 +227,7 @@ pub(crate) fn delimiter_ends(words: &[String]) -> BTreeMap<usize, usize> {
 }
 
 /// Each macro tree, from its bang to the word after its closer.
-fn macro_spans(words: &[String], ends: &BTreeMap<usize, usize>) -> Vec<(usize, usize)> {
+pub(crate) fn macro_spans(words: &[String], ends: &BTreeMap<usize, usize>) -> Vec<(usize, usize)> {
     words
         .iter()
         .enumerate()
@@ -252,12 +253,103 @@ pub(crate) fn code_item_starts(words: &[String]) -> BTreeSet<usize> {
     item_starts(words).difference(&in_macros).copied().collect()
 }
 
+/// The word range of each item that an outer attribute of exactly `#[cfg(test)]` gates, as
+/// Python `cfg_test_items` reads it: from the first outer attribute of the item to the end of its
+/// body, or to its `;` when no body comes first.
+pub(crate) fn cfg_test_items(words: &[String]) -> Vec<(usize, usize)> {
+    let ends = delimiter_ends(words);
+    let starts = code_item_starts(words);
+    let outer: Vec<_> = attribute_spans(words)
+        .into_iter()
+        .filter(|&(start, _)| word(words, start + 1) != "!")
+        .collect();
+    let mut items = Vec::new();
+    let mut index = 0;
+    while index < outer.len() {
+        let first = index;
+        while index + 1 < outer.len() && outer[index + 1].0 == outer[index].1 {
+            index += 1;
+        }
+        let stack = &outer[first..=index];
+        index += 1;
+        let gated = stack
+            .iter()
+            .any(|&(begin, end)| words[begin..end].iter().eq(CFG_TEST_WORDS.iter()));
+        if !starts.contains(&stack[0].0) || !gated {
+            continue;
+        }
+        let mut cursor = stack[stack.len() - 1].1;
+        while cursor < words.len() && !matches!(word(words, cursor), "{" | ";" | ")" | "]" | "}") {
+            // A `;` or `{` in a paren or bracket, as in `-> [u8; 4]`, is not the item's own.
+            cursor = if matches!(word(words, cursor), "(" | "[") {
+                ends.get(&cursor).map_or(words.len(), |&end| end) + 1
+            } else {
+                cursor + 1
+            };
+        }
+        match word(words, cursor) {
+            ";" => items.push((stack[0].0, cursor + 1)),
+            "{" => {
+                if let Some(&end) = ends.get(&cursor) {
+                    items.push((stack[0].0, end + 1));
+                }
+            },
+            _ => {},
+        }
+    }
+    items
+}
+
 /// The first body brace after a name, or the word count for a declaration.
-fn body_start(words: &[String], keyword: usize) -> usize {
+pub(crate) fn body_start(words: &[String], keyword: usize) -> usize {
     (keyword + 2..words.len())
         .find(|&index| matches!(word(words, index), "{" | ";"))
         .filter(|&index| word(words, index) == "{")
         .unwrap_or(words.len())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MemberKind {
+    Field,
+    Variant,
+}
+
+/// Direct named fields or variants in the given braced body.
+pub(crate) fn member_sites(
+    words: &[String],
+    start: usize,
+    end: usize,
+    kind: MemberKind,
+) -> Vec<usize> {
+    let attributes: BTreeMap<_, _> = attribute_spans(words).into_iter().collect();
+    let mut members = Vec::new();
+    let mut index = start + 1;
+    while index < end {
+        while let Some(&next) = attributes.get(&index) {
+            index = next;
+        }
+        if matches!(kind, MemberKind::Field) && word(words, index) == "pub" {
+            index += 1;
+            if word(words, index) == "(" {
+                index = closing(words, index) + 1;
+            }
+        }
+        let at_name = match kind {
+            MemberKind::Field => index + 1 < end && word(words, index + 1) == ":",
+            MemberKind::Variant => index < end,
+        };
+        if at_name && identifier(word(words, index)) {
+            members.push(index);
+        }
+        while index < end && word(words, index) != "," {
+            if matches!(word(words, index), "{" | "(" | "[") {
+                index = closing(words, index);
+            }
+            index += 1;
+        }
+        index += 1;
+    }
+    members
 }
 
 /// Inline modules in source order, with outer modules before their children.

@@ -10,6 +10,8 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use super::compaction;
@@ -30,6 +32,8 @@ use super::error::LedgerCommittedActionError;
 use super::error::LedgerError;
 use super::error::LedgerTransactionError;
 use super::identity;
+#[cfg(test)]
+use super::journal;
 use super::journal::ClaimSource;
 use super::journal::Journal;
 use super::journal::JournalActor;
@@ -38,6 +42,7 @@ use super::journal::JournalEvent;
 use super::journal::JournalOperation;
 use super::journal::JournalReplay;
 use super::journal::JournalReplaySource;
+use super::journal::JournalReplaySourceStatus;
 use super::journal::PreparedJournalAppend;
 use super::journal::RecordCeiling;
 use super::lock::MutationLock;
@@ -49,10 +54,13 @@ use super::projection::JournalPosition;
 use super::projection::Projection;
 use super::projection::ProjectionError;
 use super::projection::ProjectionSynchronization;
+use super::projection::ReplayPosition;
 use super::replay_checkpoint;
+use super::replay_checkpoint::DeferredReplay;
 use super::replay_checkpoint::ReplayCheckpoint;
 use super::target::IntegrationTarget;
 use super::worktree_context::WorktreeContext;
+use crate::answer::ConflictAuthorization;
 use crate::config::BerthConfig;
 use crate::config::ConfigurationLookup;
 use crate::config::Enrollment;
@@ -65,34 +73,34 @@ use crate::git;
 use crate::ids::CoordinationRunId;
 use crate::ids::JournalByteOffset;
 use crate::ids::ProjectionGeneration;
-use crate::ids::RecordedAt;
 use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
+use crate::reservation::LiveReservationFacts;
 use crate::reservation::RecordedTarget;
+use crate::reservation::Reservation;
+use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::session;
 use crate::session::CurrentSessionMappingRemoval;
+use crate::session::DelegationDecision;
+use crate::session::PhaseDelegation;
+use crate::session::PreparedCurrentSessionRemoval;
 use crate::session::PreparedSessionMappingPublication;
+use crate::session::PreparedSessionSelection;
+use crate::session::RebindDecision;
+use crate::session::RebindError;
+use crate::session::RebindStatus;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionMappingVersion;
 
 /// Journal truth and file identity used for one preparation pass.
 struct JournalPreparation {
-    replay: JournalReplay,
-    device: u64,
-    inode:  u64,
-}
-
-impl JournalPreparation {
-    fn still_current(&self, path: &Path) -> Result<bool, LedgerError> {
-        let metadata = fs::metadata(path)?;
-        Ok(metadata.dev() == self.device
-            && metadata.ino() == self.inode
-            && metadata.len() >= u64::from(self.replay.end_offset))
-    }
+    replay:           JournalReplay,
+    source:           JournalReplaySource,
+    repo_instance_id: RepoInstanceId,
 }
 
 /// The shared ledger for one git common directory.
@@ -101,18 +109,72 @@ pub(crate) struct Ledger {
     /// The superseded record bytes past which a transaction compacts the journal after it.
     pub(super) compaction_threshold_bytes: u64,
     automatic_compaction:                  AutomaticCompaction,
+    replay_retention:                      ReplayRetention,
+}
+
+struct DeferredPreparation {
+    deferred:         DeferredReplay,
+    source:           JournalReplaySource,
+    repo_instance_id: RepoInstanceId,
+}
+
+impl DeferredPreparation {
+    fn is_current(
+        &self,
+        paths: &LedgerPaths,
+        repository: RepoInstanceId,
+    ) -> Result<bool, LedgerError> {
+        let end_offset = self.deferred.reservation_replay().core.end_offset;
+        let metadata = fs::metadata(&paths.journal)?;
+        Ok(self.repo_instance_id == repository
+            && metadata.len() == u64::from(end_offset)
+            && self.source.status(&metadata, end_offset) == JournalReplaySourceStatus::Current)
+    }
+}
+
+enum RetainedPreparation {
+    Complete(JournalPreparation),
+    Deferred(DeferredPreparation),
+}
+
+impl RetainedPreparation {
+    fn reservation_state(
+        &self,
+    ) -> (
+        Result<&ReservationFacts, &ReservationReplayError>,
+        ReplayPosition,
+    ) {
+        match self {
+            Self::Complete(prepared) => (
+                prepared
+                    .replay
+                    .reservations
+                    .as_ref()
+                    .map(RetainedReservationSet::checkpoint),
+                (&prepared.replay).into(),
+            ),
+            Self::Deferred(prepared) => {
+                let replay = prepared.deferred.reservation_replay();
+                (
+                    replay
+                        .reservations
+                        .as_ref()
+                        .map(LiveReservationFacts::edit_facts),
+                    (&replay.core).into(),
+                )
+            },
+        }
+    }
+}
+
+enum ReplayRetention {
+    PerRead,
+    EditCheck(Box<Mutex<Option<RetainedPreparation>>>),
 }
 
 enum AutomaticCompaction {
     AfterTransaction,
     Deferred,
-}
-
-/// Validated journal truth for a mutation-free edit check.
-pub(crate) struct EditCheckLedgerSnapshot {
-    reservations:     Result<RetainedReservationSet, ReservationReplayError>,
-    worktree_context: WorktreeContext,
-    configuration:    BerthConfig,
 }
 
 /// Validated journal truth read without holding the mutation lock.
@@ -153,28 +215,13 @@ pub(crate) struct LedgerReinitialization {
     pub(crate) discarded_complete_records: u64,
 }
 
-impl EditCheckLedgerSnapshot {
-    /// Split this read into its folded reservation set, the filesystem-discovered worktree
-    /// context, and the configuration that governs the check.
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        Result<RetainedReservationSet, ReservationReplayError>,
-        WorktreeContext,
-        BerthConfig,
-    ) {
-        (self.reservations, self.worktree_context, self.configuration)
-    }
-}
-
 /// The replayed journal facts visible to a transaction's validation step.
 #[derive(Clone, Copy)]
 pub(crate) struct ReplayedLedgerState<'replay> {
     coordination_events: &'replay [JournalEvent],
     ordering_graph:      &'replay OnceCell<Result<OrderingGraph, EdgeReplayError>>,
     reservations:        &'replay Result<RetainedReservationSet, ReservationReplayError>,
-    generation:          ProjectionGeneration,
-    journal_end_offset:  JournalByteOffset,
+    position:            ReplayPosition,
 }
 
 impl<'replay> ReplayedLedgerState<'replay> {
@@ -203,10 +250,13 @@ impl<'replay> ReplayedLedgerState<'replay> {
     }
 
     /// Return the projection generation represented by the replay.
-    pub(crate) const fn generation(&self) -> ProjectionGeneration { self.generation }
+    pub(crate) const fn generation(&self) -> ProjectionGeneration { self.position.generation }
 
     /// Return the journal byte offset represented by the replay.
-    pub(crate) const fn journal_end_offset(&self) -> JournalByteOffset { self.journal_end_offset }
+    pub(crate) const fn journal_end_offset(&self) -> JournalByteOffset { self.position.end_offset }
+
+    /// Identify the exact journal bytes represented by this replay.
+    pub(crate) const fn replay_position(&self) -> ReplayPosition { self.position }
 }
 
 /// A transaction either rejects its input or appends raw or already-admitted facts.
@@ -246,6 +296,13 @@ pub(crate) enum CommittedActionValidation<Rejection, CommittedAction> {
     },
     /// The requested state already holds; run the locked action without appending.
     AlreadySatisfied(CommittedAction),
+    /// Select this reservation for the current session under the mutation lock.
+    SelectSession {
+        /// The reservation that passed validation.
+        reservation_id: ReservationId,
+        /// The action to run after the selection is resolved.
+        action:         CommittedAction,
+    },
     /// Return the semantic rejection without changing durable state.
     Reject(Rejection),
 }
@@ -351,7 +408,36 @@ enum PreparedCommittedActionValidation<Rejection, Action> {
         action:     Action,
     },
     AlreadySatisfied(Action),
+    SelectSession {
+        reservation_id: ReservationId,
+        action:         Action,
+    },
     Reject(Rejection),
+}
+
+enum SessionSelectionCommit {
+    Current(SessionIdentityMappingPublication),
+    Appended(SessionIdentityMappingPublication),
+}
+
+impl SessionSelectionCommit {
+    fn into_outcome<Rejection, Output>(
+        self,
+        output: Output,
+    ) -> LedgerCommittedActionOutcome<Rejection, Output> {
+        match self {
+            Self::Current(session_mapping_publication) => {
+                LedgerCommittedActionOutcome::AlreadySatisfied {
+                    output,
+                    session_mapping_publication,
+                }
+            },
+            Self::Appended(session_mapping_publication) => LedgerCommittedActionOutcome::Appended {
+                output,
+                session_mapping_publication,
+            },
+        }
+    }
 }
 
 impl<Rejection, Action> PreparedCommittedActionValidation<Rejection, Action> {
@@ -396,6 +482,13 @@ impl<Rejection, Action> PreparedCommittedActionValidation<Rejection, Action> {
                 action,
             },
             CommittedActionValidation::AlreadySatisfied(action) => Self::AlreadySatisfied(action),
+            CommittedActionValidation::SelectSession {
+                reservation_id,
+                action,
+            } => Self::SelectSession {
+                reservation_id,
+                action,
+            },
             CommittedActionValidation::Reject(rejection) => Self::Reject(rejection),
         }
     }
@@ -467,8 +560,7 @@ impl PreparedReconciliationAppend {
             coordination_events: &replay.coordination_events,
             ordering_graph:      &ordering_graph,
             reservations:        &replay.reservations,
-            generation:          replay.generation,
-            journal_end_offset:  replay.end_offset,
+            position:            replay.into(),
         };
         let operations = CycleFreeOrderingOperation::check_sequence(&state, operations)
             .map_err(ordering_declaration_transaction_error)?;
@@ -630,56 +722,230 @@ impl Ledger {
         identity::read_repo_instance_id(&self.paths.repo_instance_id)
     }
 
-    /// Remove only the harness-session mapping selected by this process.
+    /// Journal removal of only the harness-session selection of this process.
     pub(crate) fn remove_current_session_mapping(
         &self,
-    ) -> Result<CurrentSessionMappingRemoval, LedgerError> {
-        let (lock, (), prepared) = preparation::prepare_with_lock(
-            &self.paths.lock,
-            MUTATING_VERB_CONTENTION_TOLERANCE,
-            (),
-            |()| {
-                session::PreparedCurrentSessionRemoval::prepare(&self.paths.directory)
+    ) -> Result<CurrentSessionMappingRemoval, LedgerTransactionError> {
+        let (transaction, removal) =
+            self.prepare_mutation(MUTATING_VERB_CONTENTION_TOLERANCE, |_| {
+                PreparedCurrentSessionRemoval::prepare(&self.paths.directory)
                     .map_err(LedgerError::SessionIdentityStore)
+            })?;
+        let (run, operation) = match removal? {
+            PreparedCurrentSessionRemoval::UnavailableSession => {
+                return Ok(CurrentSessionMappingRemoval::CurrentSessionUnavailable);
             },
-            |(), prepared| {
-                prepared
-                    .still_current(&self.paths.directory)
-                    .map_err(LedgerError::from)
+            PreparedCurrentSessionRemoval::AlreadyAbsent(publication) => {
+                transaction.journal.sync().map_err(LedgerError::from)?;
+                transaction.publish_if_rebuild_required(&self.paths)?;
+                require_session_publication(publication.publish(&self.paths.directory))?;
+                return Ok(CurrentSessionMappingRemoval::AlreadyAbsent);
             },
+            PreparedCurrentSessionRemoval::Removal {
+                run,
+                operation,
+                publication,
+            } => (
+                run,
+                transaction.admit(PreparedOperationSessionChange {
+                    operation: *operation,
+                    publication,
+                })?,
+            ),
+        };
+        let worktree_context = WorktreeContext::discover(&self.paths.repository_root)?;
+        let worktree = identity::worktree_identity(
+            worktree_context.administrative_directory(),
+            worktree_context.worktree_kind(),
         )?;
-        let result = prepared
-            .publish(&self.paths.directory)
-            .map_err(LedgerError::SessionIdentityStore);
-        std::mem::drop(lock);
-        result
+        self.conclude(transaction, |transaction| {
+            let appended = transaction.append(worktree.id, run, operation)?;
+            transaction.publish(&self.paths)?;
+            require_session_publication(appended.session_mapping_publication)?;
+            Ok(CurrentSessionMappingRemoval::Removed)
+        })
     }
 
-    /// Read validated journal truth without git, locking, repair, or publication.
-    pub(crate) fn read_for_edit_check(
-        invocation_directory: &Path,
-    ) -> Result<Enrollment<EditCheckLedgerSnapshot>, LedgerError> {
-        let worktree_context = WorktreeContext::discover(invocation_directory)?;
-        let configuration = match BerthConfig::read(&worktree_context.configuration_lookup())? {
-            Enrollment::Enrolled(berth_config) => berth_config,
-            Enrollment::Unconfigured {
-                expected_configuration_path,
-            } => {
-                return Ok(Enrollment::Unconfigured {
-                    expected_configuration_path,
-                });
+    /// Commit or resume a rebind under the ledger lock.
+    pub(crate) fn apply_session_rebind(
+        &self,
+        decide: impl FnOnce(ReplayedLedgerState<'_>) -> Result<RebindDecision, RebindError>,
+    ) -> Result<RebindStatus, RebindError> {
+        let transaction = self.prepare_locked_session_operation()?;
+        self.conclude(transaction, |transaction| {
+            match decide(transaction.replayed_state(&OnceCell::new()))? {
+                RebindDecision::Append(receipt) => {
+                    self.append_locked_session_operation(
+                        transaction,
+                        receipt.worktree(),
+                        receipt.run(),
+                        receipt.operation(),
+                    )?;
+                    Ok(RebindStatus::Committed { receipt })
+                },
+                RebindDecision::Report(status) => {
+                    transaction.journal.sync().map_err(LedgerError::from)?;
+                    if matches!(status, RebindStatus::Committed { .. }) {
+                        transaction.publish_if_rebuild_required(&self.paths)?;
+                        let publication =
+                            PreparedSessionMappingPublication::recover_index(&self.paths.directory)
+                                .map_err(LedgerError::SessionIdentityStore)?;
+                        require_session_publication(publication.publish(&self.paths.directory))?;
+                    }
+                    Ok(status)
+                },
+            }
+        })
+    }
+
+    /// Read the receipt and lifecycle under the same lock and confirm the journal sync.
+    pub(crate) fn inspect_session_rebind(
+        &self,
+        inspect: impl FnOnce(ReplayedLedgerState<'_>) -> Result<RebindStatus, RebindError>,
+    ) -> Result<RebindStatus, RebindError> {
+        let transaction = self.prepare_locked_session_operation()?;
+        let status = inspect(transaction.replayed_state(&OnceCell::new()))?;
+        transaction.journal.sync().map_err(LedgerError::from)?;
+        Ok(status)
+    }
+
+    fn prepare_locked_session_operation(
+        &self,
+    ) -> Result<LedgerTransaction, LedgerTransactionError> {
+        self.prepare_mutation(MUTATING_VERB_CONTENTION_TOLERANCE, |_| ())
+            .map(|(transaction, ())| transaction)
+            .map_err(LedgerTransactionError::from)
+    }
+
+    fn append_locked_session_operation(
+        &self,
+        transaction: &mut LedgerTransaction,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        operation: JournalOperation,
+    ) -> Result<(), LedgerTransactionError> {
+        let ordering_graph = OnceCell::new();
+        let state = transaction.replayed_state(&ordering_graph);
+        let admitted = CycleFreeOrderingOperation::check(&state, operation)
+            .map_err(ordering_declaration_transaction_error)?;
+        let operation = CycleFreeSessionOperation::prepare(&self.paths.directory, run, admitted);
+        let appended = transaction.append(worktree, run, operation)?;
+        transaction.publish(&self.paths)?;
+        require_session_publication(appended.session_mapping_publication)?;
+        Ok(())
+    }
+
+    fn commit_session_selection(
+        &self,
+        transaction: &mut LedgerTransaction,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        reservation_id: ReservationId,
+    ) -> Result<SessionSelectionCommit, LedgerTransactionError> {
+        match PreparedSessionSelection::prepare(&self.paths.directory, run, reservation_id) {
+            PreparedSessionSelection::Current(publication) => {
+                transaction.publish_if_rebuild_required(&self.paths)?;
+                Ok(SessionSelectionCommit::Current(
+                    publication.publish(&self.paths.directory),
+                ))
             },
-        };
-        let ledger = Self::at_common_git_directory(
+            PreparedSessionSelection::Change {
+                operation,
+                publication,
+            } => {
+                let operation = transaction.admit(PreparedOperationSessionChange {
+                    operation: *operation,
+                    publication,
+                })?;
+                let appended = transaction.append(worktree, run, operation)?;
+                transaction.publish(&self.paths)?;
+                Ok(SessionSelectionCommit::Appended(
+                    appended.session_mapping_publication,
+                ))
+            },
+        }
+    }
+
+    /// Record verified director delegation under the ledger lock.
+    pub(crate) fn record_phase_delegation(
+        &self,
+        verify: impl FnOnce(ReplayedLedgerState<'_>) -> Result<DelegationDecision, RebindError>,
+    ) -> Result<PhaseDelegation, RebindError> {
+        let transaction = self.prepare_locked_session_operation()?;
+        self.conclude(transaction, |transaction| {
+            match verify(transaction.replayed_state(&OnceCell::new()))? {
+                DelegationDecision::Append {
+                    delegation,
+                    worktree,
+                    run,
+                } => {
+                    let operation = JournalOperation::DelegatePhaseReservation {
+                        delegation: Box::new(delegation.clone()),
+                    };
+                    self.append_locked_session_operation(transaction, worktree, run, operation)?;
+                    Ok(delegation)
+                },
+                DelegationDecision::Existing(delegation) => {
+                    transaction.journal.sync().map_err(LedgerError::from)?;
+                    Ok(delegation)
+                },
+            }
+        })
+    }
+
+    /// Defer compaction until an ordinary command mutates the ledger.
+    pub(crate) fn for_edit_check(worktree_context: &WorktreeContext) -> Self {
+        let mut ledger = Self::for_command_check(worktree_context);
+        ledger.automatic_compaction = AutomaticCompaction::Deferred;
+        ledger
+    }
+
+    /// Keep one journal replay across the decisions and transactions of a check.
+    pub(crate) fn for_command_check(worktree_context: &WorktreeContext) -> Self {
+        let mut ledger = Self::at_common_git_directory(
             worktree_context.common_git_directory(),
             worktree_context.repository_root(),
         );
-        let reservations = ledger.read_validated_journal()?.into_reservations();
-        Ok(Enrollment::Enrolled(EditCheckLedgerSnapshot {
-            reservations,
-            worktree_context,
-            configuration,
-        }))
+        ledger.replay_retention = ReplayRetention::EditCheck(Box::default());
+        ledger
+    }
+
+    /// Read reservation facts after validating the journal and projection.
+    pub(crate) fn with_validated_reservation_facts<Output>(
+        &self,
+        observe: impl Fn(Result<&ReservationFacts, &ReservationReplayError>, ReplayPosition) -> Output,
+    ) -> Result<Output, LedgerError> {
+        self.require_existing()?;
+        let repo_instance_id = self.repository_identity()?;
+        retry_concurrent_projection_publication(|| {
+            let preparation = self.prepare_reservation_read(repo_instance_id)?;
+            let (reservations, position) = preparation.reservation_state();
+            let result =
+                projection::read_validated_at(&self.paths.projection, repo_instance_id, position)
+                    .map(|_| observe(reservations, position));
+            self.retain_preparation(preparation);
+            result.map_err(LedgerError::from)
+        })
+    }
+
+    /// Read reservations without loading the parts needed only by a transaction.
+    pub(crate) fn read_validated_live_reservations(
+        &self,
+    ) -> Result<Result<Vec<Reservation>, ReservationReplayError>, LedgerError> {
+        self.require_existing()?;
+        let repo_instance_id = self.repository_identity()?;
+        retry_concurrent_projection_publication(|| {
+            let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+            let (replay, source) = checkpoint.replay_reservations(&self.paths.journal)?;
+            self.validate_replay_source(&source, replay.core.end_offset)?;
+            identity::validate_repositories(repo_instance_id, &replay.core.repositories)?;
+            projection::read_validated_at(
+                &self.paths.projection,
+                repo_instance_id,
+                (&replay.core).into(),
+            )?;
+            Ok(replay.into_reservations())
+        })
     }
 
     /// Read a movement stamp with one journal metadata lookup and one small projection read.
@@ -697,19 +963,99 @@ impl Ledger {
     /// Read validated journal truth without holding the mutation lock.
     pub(crate) fn read_validated_journal(&self) -> Result<ValidatedJournal, LedgerError> {
         self.require_existing()?;
-        let repo_instance_id = identity::read_repo_instance_id(&self.paths.repo_instance_id)?;
+        let repo_instance_id = self.repository_identity()?;
         retry_concurrent_projection_publication(|| {
-            let replay = Journal::replay_read_only_from_checkpoint(
-                &self.paths.journal,
-                &ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id),
-            )?;
-            identity::validate_journal_repository(repo_instance_id, &replay)?;
-            projection::read_validated(&self.paths.projection, repo_instance_id, &replay)?;
+            let prepared = self.prepare_journal(repo_instance_id)?;
+            projection::read_validated(&self.paths.projection, repo_instance_id, &prepared.replay)?;
             Ok(ValidatedJournal {
-                coordination_events: replay.coordination_events,
-                reservations:        replay.reservations,
+                coordination_events: prepared.replay.coordination_events,
+                reservations:        prepared.replay.reservations,
             })
         })
+    }
+
+    fn prepare_reservation_read(
+        &self,
+        repo_instance_id: RepoInstanceId,
+    ) -> Result<RetainedPreparation, LedgerError> {
+        match self.take_retained_preparation() {
+            Some(RetainedPreparation::Complete(mut prepared)) => {
+                self.refresh_preparation(repo_instance_id, &mut prepared)?;
+                Ok(RetainedPreparation::Complete(prepared))
+            },
+            Some(RetainedPreparation::Deferred(prepared)) => {
+                if prepared.is_current(&self.paths, repo_instance_id)? {
+                    Ok(RetainedPreparation::Deferred(prepared))
+                } else {
+                    let mut prepared = self.complete_deferred(repo_instance_id, prepared)?;
+                    self.refresh_preparation(repo_instance_id, &mut prepared)?;
+                    Ok(RetainedPreparation::Complete(prepared))
+                }
+            },
+            None => {
+                let checkpoint =
+                    ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+                if let Some((deferred, source)) =
+                    checkpoint.deferred_edit_start(&self.paths.journal)?
+                {
+                    let core = &deferred.reservation_replay().core;
+                    let metadata = fs::metadata(&self.paths.journal)?;
+                    if metadata.len() == u64::from(core.end_offset)
+                        && source.status(&metadata, core.end_offset)
+                            == JournalReplaySourceStatus::Current
+                    {
+                        identity::validate_repositories(repo_instance_id, &core.repositories)?;
+                        return Ok(RetainedPreparation::Deferred(DeferredPreparation {
+                            deferred,
+                            source,
+                            repo_instance_id,
+                        }));
+                    }
+                }
+                self.prepare_journal(repo_instance_id)
+                    .map(RetainedPreparation::Complete)
+            },
+        }
+    }
+
+    fn complete_deferred(
+        &self,
+        repo_instance_id: RepoInstanceId,
+        preparation: DeferredPreparation,
+    ) -> Result<JournalPreparation, LedgerError> {
+        let DeferredPreparation {
+            deferred,
+            source,
+            repo_instance_id: prepared_id,
+        } = preparation;
+        if prepared_id == repo_instance_id
+            && source.status(
+                &fs::metadata(&self.paths.journal)?,
+                deferred.reservation_replay().core.end_offset,
+            ) == JournalReplaySourceStatus::Current
+            && let Some(replay) = deferred.complete()
+        {
+            return Ok(JournalPreparation {
+                replay,
+                source,
+                repo_instance_id,
+            });
+        }
+        self.prepare_journal(repo_instance_id)
+    }
+
+    fn validate_replay_source(
+        &self,
+        source: &JournalReplaySource,
+        end_offset: JournalByteOffset,
+    ) -> Result<(), LedgerError> {
+        if source.status(&fs::metadata(&self.paths.journal)?, end_offset)
+            == JournalReplaySourceStatus::Current
+        {
+            Ok(())
+        } else {
+            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+        }
     }
 
     /// Prepare against journal truth, then append only if its generation remains current.
@@ -735,6 +1081,146 @@ impl Ledger {
         validate: impl FnMut(ReplayedLedgerState<'_>) -> TransactionValidation<Rejection>,
     ) -> Result<LedgerTransactionOutcome<Rejection>, LedgerTransactionError> {
         self.transact_tolerating(Duration::ZERO, worktree_id, coordination_run_id, validate)
+    }
+
+    /// Append one scoped first-touch claim from reservation facts and the ordering graph.
+    ///
+    /// Return no outcome if the complete transaction must handle the operation.
+    pub(crate) fn try_append_scoped_claim<Action, Output>(
+        &self,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        validate: impl FnOnce(
+            &LiveReservationFacts,
+            ReplayPosition,
+        ) -> Option<(JournalOperation, Action)>,
+        finish: impl FnOnce(Action, SessionIdentityMappingPublication) -> Output,
+    ) -> Result<Option<Output>, LedgerTransactionError> {
+        if !matches!(self.automatic_compaction, AutomaticCompaction::Deferred) {
+            return Ok(None);
+        }
+        let repository = self
+            .repository_identity()
+            .map_err(LedgerTransactionError::from_ledger_error)?;
+        let Some(preparation) = self.take_retained_preparation() else {
+            return Ok(None);
+        };
+        let RetainedPreparation::Deferred(mut preparation) = preparation else {
+            self.retain_preparation(preparation);
+            return Ok(None);
+        };
+        let plan = self.prepare_scoped_claim(worktree, run, &mut preparation, validate);
+        let Some(plan) = plan? else {
+            self.retain_preparation(RetainedPreparation::Deferred(preparation));
+            return Ok(None);
+        };
+        let lock = MutationLock::acquire(&self.paths.lock, MUTATING_VERB_CONTENTION_TOLERANCE)
+            .map_err(LedgerError::from)?;
+        if !preparation.is_current(&self.paths, repository)?
+            || plan.mappings
+                != SessionMappingVersion::read(&self.paths.directory).map_err(LedgerError::from)?
+        {
+            drop(lock);
+            self.retain_preparation(RetainedPreparation::Deferred(preparation));
+            return Ok(None);
+        }
+        projection::read_validated_at(&self.paths.projection, repository, plan.position)
+            .map_err(LedgerError::from)?;
+        let Some(replay) = preparation
+            .deferred
+            .into_reservation_replay()
+            .extended_over(plan.records.records())
+            .map_err(LedgerError::from)?
+        else {
+            return Ok(None);
+        };
+        let reservations = replay
+            .reservations
+            .as_ref()
+            .map_err(|error| LedgerError::ReservationReplay(error.clone()))?;
+        Journal::open_existing(&self.paths.journal)
+            .map_err(LedgerError::from)?
+            .append_prepared(&plan.records)
+            .map_err(journal_append_transaction_error)?;
+        let session_mapping_publication = plan
+            .publication
+            .publish_after_append(&self.paths.directory, (&replay.core).into());
+        plan.gate_policy.publish_projection(
+            &self.paths,
+            repository,
+            (&replay.core).into(),
+            Ok(reservations.edit_facts()),
+        )?;
+        let output = finish(plan.action, session_mapping_publication);
+        drop(lock);
+        Ok(Some(output))
+    }
+
+    fn prepare_scoped_claim<Action>(
+        &self,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        preparation: &mut DeferredPreparation,
+        validate: impl FnOnce(
+            &LiveReservationFacts,
+            ReplayPosition,
+        ) -> Option<(JournalOperation, Action)>,
+    ) -> Result<Option<ScopedClaimAppend<Action>>, LedgerTransactionError> {
+        if !preparation.is_current(&self.paths, preparation.repo_instance_id)? {
+            return Ok(None);
+        }
+        let replay = preparation.deferred.reservation_replay();
+        let position = ReplayPosition::from(&replay.core);
+        let mappings =
+            SessionMappingVersion::read(&self.paths.directory).map_err(LedgerError::from)?;
+        let Some((operation, action)) = replay
+            .reservations
+            .as_ref()
+            .ok()
+            .and_then(|facts| validate(facts, position))
+        else {
+            return Ok(None);
+        };
+        let JournalOperation::Claim {
+            authorization,
+            reservation_id,
+            ..
+        } = &operation
+        else {
+            return Ok(None);
+        };
+        if !matches!(authorization.as_ref(), ConflictAuthorization::NoConflict)
+            || !matches!(preparation.deferred.read_ordering_graph(),
+                Some(Ok(graph)) if !graph.has_claim(*reservation_id))
+        {
+            return Ok(None);
+        }
+        let publication = PreparedSessionMappingPublication::prepare_sequence(
+            &self.paths.directory,
+            run,
+            std::slice::from_ref(&operation),
+        )
+        .remove(0);
+        let event = JournalEvent::for_operation(
+            JournalActor {
+                repository: preparation.repo_instance_id,
+                worktree,
+                run,
+            },
+            next_projection_generation(position.generation)?,
+            operation,
+        );
+        let records =
+            PreparedJournalAppend::encode(&[event]).map_err(journal_append_transaction_error)?;
+        let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
+        Ok(Some(ScopedClaimAppend {
+            action,
+            records,
+            publication,
+            gate_policy,
+            mappings,
+            position,
+        }))
     }
 
     /// Append a validated operation before executing its authorized action under the same lock.
@@ -818,6 +1304,22 @@ impl Ledger {
                                 SessionIdentityMappingPublication::LeftUnmapped,
                         },
                     ));
+                },
+                PreparedCommittedActionValidation::SelectSession {
+                    reservation_id,
+                    action,
+                } => {
+                    let selection = self
+                        .commit_session_selection(
+                            transaction,
+                            worktree_id,
+                            coordination_run_id,
+                            reservation_id,
+                        )
+                        .map_err(LedgerCommittedActionError::Transaction)?;
+                    let output =
+                        commit_action(action).map_err(LedgerCommittedActionError::Action)?;
+                    return Ok(consume_locked_outcome(selection.into_outcome(output)));
                 },
                 PreparedCommittedActionValidation::Reject(rejection) => {
                     transaction
@@ -922,8 +1424,7 @@ impl Ledger {
                             coordination_events: &replay.coordination_events,
                             ordering_graph:      &OnceCell::new(),
                             reservations:        &replay.reservations,
-                            generation:          replay.generation,
-                            journal_end_offset:  replay.end_offset,
+                            position:            replay.into(),
                         }),
                         replay,
                         &JournalActor {
@@ -963,8 +1464,7 @@ impl Ledger {
                         coordination_events: &transaction.replay.coordination_events,
                         ordering_graph:      &OnceCell::new(),
                         reservations:        &transaction.replay.reservations,
-                        generation:          transaction.replay.generation,
-                        journal_end_offset:  transaction.replay.end_offset,
+                        position:            (&transaction.replay).into(),
                     };
                     let action_output =
                         commit_action(action, &committed_state, &recoverable_failures);
@@ -1021,21 +1521,25 @@ impl Ledger {
             MUTATING_VERB_CONTENTION_TOLERANCE,
             (),
             |()| {
-                let before = fs::metadata(&ledger.paths.journal)?;
-                let replay = Journal::replay_read_only(&ledger.paths.journal)?;
+                let (replay, source, length) =
+                    Journal::replay_read_only_with_source(&ledger.paths.journal)?;
                 identity::validate_journal_repository(repo_instance_id, &replay)?;
                 Ok::<_, LedgerError>((
                     JournalPreparation {
                         replay,
-                        device: before.dev(),
-                        inode: before.ino(),
+                        source,
+                        repo_instance_id,
                     },
-                    before.len(),
+                    length,
                 ))
             },
             |(), (prepared, length)| {
-                Ok(prepared.still_current(&ledger.paths.journal)?
-                    && fs::metadata(&ledger.paths.journal)?.len() == *length)
+                let metadata = fs::metadata(&ledger.paths.journal)?;
+                Ok(prepared
+                    .source
+                    .status(&metadata, prepared.replay.end_offset)
+                    == JournalReplaySourceStatus::Current
+                    && metadata.len() == *length)
             },
         )?;
         let (prepared, _) = prepared;
@@ -1120,9 +1624,15 @@ impl Ledger {
         empty.sync_all()?;
         fs::rename(empty_path, &ledger.paths.journal)?;
         let replay = JournalReplay::empty();
-        Projection::from_replay(repo_instance_id, &replay)
-            .publish(&ledger.paths.directory, &ledger.paths.projection)?;
-        gate_policy.publish(&ledger.paths.directory, &replay)?;
+        gate_policy.publish_projection(
+            &ledger.paths,
+            repo_instance_id,
+            (&replay).into(),
+            replay
+                .reservations
+                .as_ref()
+                .map(RetainedReservationSet::checkpoint),
+        )?;
         fs::File::open(&ledger.paths.directory)?.sync_all()?;
         std::mem::drop(lock);
         Ok(result)
@@ -1138,8 +1648,13 @@ impl Ledger {
 
     fn at_common_git_directory(common_git_directory: &Path, repository_root: &Path) -> Self {
         let directory = common_git_directory.join(LEDGER_DIRECTORY_NAME);
+        let compaction_threshold_bytes = JOURNAL_COMPACTION_THRESHOLD_BYTES;
+        #[cfg(test)]
+        let compaction_threshold_bytes = TEST_COMPACTION_THRESHOLD_BYTES
+            .get()
+            .unwrap_or(compaction_threshold_bytes);
         Self {
-            paths:                      LedgerPaths {
+            paths: LedgerPaths {
                 compaction_refusal: directory.join(JOURNAL_COMPACTION_REFUSAL_FILE_NAME),
                 journal: directory.join(JOURNAL_FILE_NAME),
                 lock: directory.join(LOCK_FILE_NAME),
@@ -1149,8 +1664,9 @@ impl Ledger {
                 repository_root: repository_root.to_path_buf(),
                 directory,
             },
-            compaction_threshold_bytes: JOURNAL_COMPACTION_THRESHOLD_BYTES,
-            automatic_compaction:       AutomaticCompaction::AfterTransaction,
+            compaction_threshold_bytes,
+            automatic_compaction: AutomaticCompaction::AfterTransaction,
+            replay_retention: ReplayRetention::PerRead,
         }
     }
 
@@ -1237,6 +1753,8 @@ impl Ledger {
         let LedgerTransaction {
             _lock: lock,
             replay,
+            journal_source,
+            repo_instance_id,
             retired_replays,
             ..
         } = transaction;
@@ -1248,20 +1766,20 @@ impl Ledger {
                 coordination_events: &replay.coordination_events,
                 ordering_graph:      &OnceCell::new(),
                 reservations:        &replay.reservations,
-                generation:          replay.generation,
-                journal_end_offset:  replay.end_offset,
+                position:            (&replay).into(),
             },
         );
         if matches!(
             self.automatic_compaction,
             AutomaticCompaction::AfterTransaction
         ) {
-            if replay.finished_history.is_due(&RecordedAt::now()) {
-                self.compact_expired_history();
-            } else {
-                self.compact_if_due(replay.superseded.droppable_bytes);
-            }
+            self.maintain_compaction(&replay);
         }
+        self.retain_preparation(RetainedPreparation::Complete(JournalPreparation {
+            replay,
+            source: journal_source,
+            repo_instance_id,
+        }));
         output
     }
 
@@ -1278,8 +1796,7 @@ impl Ledger {
                 coordination_events: &replay.coordination_events,
                 ordering_graph:      &OnceCell::new(),
                 reservations:        &replay.reservations,
-                generation:          replay.generation,
-                journal_end_offset:  replay.end_offset,
+                position:            replay.into(),
             })
         })
     }
@@ -1292,30 +1809,31 @@ impl Ledger {
         self.require_existing()?;
         let repo_instance_id = self.repository_identity()?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
-        let journal_preparation = self.prepare_journal(repo_instance_id)?;
+        let journal_preparation = match self.take_retained_preparation() {
+            Some(RetainedPreparation::Complete(preparation)) => preparation,
+            Some(RetainedPreparation::Deferred(preparation)) => {
+                self.complete_deferred(repo_instance_id, preparation)?
+            },
+            None => self.prepare_journal(repo_instance_id)?,
+        };
         let journal = Journal::open_existing(&self.paths.journal)?;
         let (lock, journal_preparation, (_, decision)) = preparation::prepare_with_lock(
             &self.paths.lock,
             contention_tolerance,
             journal_preparation,
             |preparation| {
-                // Keep tails already read so unrelated writers cannot force a whole replay.
-                if preparation.still_current(&self.paths.journal)? {
-                    Journal::advance_read_only_tail(
-                        &self.paths.journal,
-                        &mut preparation.replay,
-                        JournalReplaySource::new(preparation.device, preparation.inode),
-                    )?;
-                }
-                if !preparation.still_current(&self.paths.journal)? {
-                    *preparation = self.prepare_journal(repo_instance_id)?;
-                }
+                self.refresh_preparation(repo_instance_id, preparation)?;
                 let mappings = SessionMappingVersion::read(&self.paths.directory)?;
                 let decision = validate(&preparation.replay, repo_instance_id);
                 Ok::<_, LedgerError>((mappings, decision))
             },
             |preparation, (mappings, _)| {
-                if !preparation.still_current(&self.paths.journal)? {
+                let metadata = fs::metadata(&self.paths.journal)?;
+                if preparation
+                    .source
+                    .status(&metadata, preparation.replay.end_offset)
+                    != JournalReplaySourceStatus::Current
+                {
                     return Ok(false);
                 }
                 let generation = preparation.replay.generation;
@@ -1333,8 +1851,10 @@ impl Ledger {
             LedgerTransaction {
                 _lock: lock,
                 journal,
+                journal_source: journal_preparation.source,
                 journal_initialization: InitializationState::Existing,
                 ledger_directory: self.paths.directory.clone(),
+                repository_root: self.paths.repository_root.clone(),
                 gate_policy,
                 projection_synchronization,
                 replay,
@@ -1345,25 +1865,60 @@ impl Ledger {
         ))
     }
 
+    fn take_retained_preparation(&self) -> Option<RetainedPreparation> {
+        match &self.replay_retention {
+            ReplayRetention::PerRead => None,
+            ReplayRetention::EditCheck(retained) => retained
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        }
+    }
+
+    fn retain_preparation(&self, preparation: RetainedPreparation) {
+        if let ReplayRetention::EditCheck(retained) = &self.replay_retention {
+            *retained.lock().unwrap_or_else(PoisonError::into_inner) = Some(preparation);
+        }
+    }
+
+    /// Reuse the `JournalReplay` only if the journal still has the same prefix through
+    /// `end_offset`.
+    fn refresh_preparation(
+        &self,
+        repo_instance_id: RepoInstanceId,
+        preparation: &mut JournalPreparation,
+    ) -> Result<(), LedgerError> {
+        if preparation.repo_instance_id == repo_instance_id
+            && Journal::advance_read_only_tail(
+                &self.paths.journal,
+                &mut preparation.replay,
+                &preparation.source,
+            )? == JournalReplaySourceStatus::Current
+            && preparation.source.status(
+                &fs::metadata(&self.paths.journal)?,
+                preparation.replay.end_offset,
+            ) == JournalReplaySourceStatus::Current
+        {
+            identity::validate_journal_repository(repo_instance_id, &preparation.replay)?;
+        } else {
+            *preparation = self.prepare_journal(repo_instance_id)?;
+        }
+        Ok(())
+    }
+
     fn prepare_journal(
         &self,
         repo_instance_id: RepoInstanceId,
     ) -> Result<JournalPreparation, LedgerError> {
         retry_concurrent_projection_publication(|| {
-            let before = fs::metadata(&self.paths.journal)?;
-            let replay = Journal::replay_read_only_from_checkpoint(
-                &self.paths.journal,
-                &ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id),
-            )?;
-            let after = fs::metadata(&self.paths.journal)?;
-            if before.dev() != after.dev() || before.ino() != after.ino() {
-                return Err(LedgerError::Projection(ProjectionError::CacheAhead));
-            }
+            let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+            let (replay, source) = checkpoint.replay_journal(&self.paths.journal)?;
+            self.validate_replay_source(&source, replay.end_offset)?;
             identity::validate_journal_repository(repo_instance_id, &replay)?;
             Ok(JournalPreparation {
                 replay,
-                device: after.dev(),
-                inode: after.ino(),
+                source,
+                repo_instance_id,
             })
         })
     }
@@ -1383,8 +1938,10 @@ impl Ledger {
         Ok(LedgerTransaction {
             _lock: lock,
             journal,
+            journal_source: JournalReplaySource::open(&self.paths.journal)?,
             journal_initialization,
             ledger_directory: self.paths.directory.clone(),
+            repository_root: self.paths.repository_root.clone(),
             gate_policy,
             projection_synchronization: ProjectionSynchronization::RebuildRequired,
             replay: JournalReplay::empty(),
@@ -1395,6 +1952,18 @@ impl Ledger {
 }
 
 impl LedgerTransaction {
+    fn replayed_state<'transaction>(
+        &'transaction self,
+        ordering_graph: &'transaction OnceCell<Result<OrderingGraph, EdgeReplayError>>,
+    ) -> ReplayedLedgerState<'transaction> {
+        ReplayedLedgerState {
+            coordination_events: &self.replay.coordination_events,
+            ordering_graph,
+            reservations: &self.replay.reservations,
+            position: (&self.replay).into(),
+        }
+    }
+
     fn append_prepared_reconciliation(
         &mut self,
         batch: PreparedReconciliationAppend,
@@ -1404,7 +1973,9 @@ impl LedgerTransaction {
             .map_err(journal_append_transaction_error)?;
         self.retired_replays
             .push(std::mem::replace(&mut self.replay, batch.replay));
-        Ok(batch.session_mapping.publish(&self.ledger_directory))
+        Ok(batch
+            .session_mapping
+            .publish_after_append(&self.ledger_directory, (&self.replay).into()))
     }
 
     fn admit(
@@ -1415,8 +1986,7 @@ impl LedgerTransaction {
             coordination_events: &self.replay.coordination_events,
             ordering_graph:      &OnceCell::new(),
             reservations:        &self.replay.reservations,
-            generation:          self.replay.generation,
-            journal_end_offset:  self.replay.end_offset,
+            position:            (&self.replay).into(),
         };
         let operation = CycleFreeOrderingOperation::check(&state, prepared.operation)
             .map_err(ordering_declaration_transaction_error)?;
@@ -1447,14 +2017,41 @@ impl LedgerTransaction {
             next_generation,
             operation.into_operation(),
         );
-        self.journal
-            .append(&event)
+        let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
             .map_err(journal_append_transaction_error)?;
+        let kept_work = match &event.operation {
+            JournalOperation::Release {
+                reservation_id,
+                release,
+            } => release.known_kept_tip().map(|tip| (*reservation_id, tip)),
+            _ => None,
+        };
+        if let Some((reservation_id, tip)) = kept_work {
+            git::write_kept_work_ref(&self.repository_root, reservation_id, tip)
+                .map_err(std::io::Error::other)
+                .map_err(LedgerError::Io)
+                .map_err(LedgerTransactionError::LedgerUnreadable)?;
+        }
+        if let Err(error) = self.journal.append_prepared(&records) {
+            if matches!(&error, JournalAppendError::Open(_))
+                && let Some((reservation_id, tip)) = kept_work
+                && let Err(cleanup_error) =
+                    git::delete_kept_work_ref(&self.repository_root, reservation_id, tip)
+            {
+                return Err(LedgerTransactionError::LedgerUnreadable(LedgerError::Io(
+                    std::io::Error::other(format!(
+                        "{error}; kept-tip ref cleanup failed: {cleanup_error}"
+                    )),
+                )));
+            }
+            return Err(journal_append_transaction_error(error));
+        }
         self.journal
             .advance_repairing_tail(&mut self.replay)
             .map_err(LedgerError::from)
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
-        let session_mapping_publication = publication.publish(&self.ledger_directory);
+        let session_mapping_publication =
+            publication.publish_after_append(&self.ledger_directory, (&self.replay).into());
         Ok(JournalAppend {
             event,
             session_mapping_publication,
@@ -1503,11 +2100,15 @@ impl LedgerTransaction {
     }
 
     fn publish(&self, paths: &LedgerPaths) -> Result<(), LedgerError> {
-        Projection::from_replay(self.repo_instance_id, &self.replay)
-            .publish(&paths.directory, &paths.projection)?;
-        self.gate_policy
-            .publish(&self.ledger_directory, &self.replay)?;
-        Ok(())
+        self.gate_policy.publish_projection(
+            paths,
+            self.repo_instance_id,
+            (&self.replay).into(),
+            self.replay
+                .reservations
+                .as_ref()
+                .map(RetainedReservationSet::checkpoint),
+        )
     }
 }
 
@@ -1554,13 +2155,19 @@ impl GateTargetPolicy {
         Ok(Self::Enrolled(trunk))
     }
 
-    fn publish(&self, ledger_directory: &Path, replay: &JournalReplay) -> Result<(), LedgerError> {
-        let Self::Enrolled(trunk) = self else {
+    fn publish_projection(
+        &self,
+        paths: &LedgerPaths,
+        repository: RepoInstanceId,
+        position: ReplayPosition,
+        reservations: Result<&ReservationFacts, &ReservationReplayError>,
+    ) -> Result<(), LedgerError> {
+        Projection::from_position(repository, position)
+            .publish(&paths.directory, &paths.projection)?;
+        let (Self::Enrolled(trunk), Ok(reservations)) = (self, reservations) else {
             return Ok(());
         };
-        let Ok(reservations) = &replay.reservations else {
-            return Ok(());
-        };
+        let ledger_directory = &paths.directory;
         let targets = reservations
             .iter()
             .filter(|reservation| {
@@ -1614,6 +2221,17 @@ impl LedgerTransaction {
     }
 }
 
+fn require_session_publication(
+    publication: SessionIdentityMappingPublication,
+) -> Result<(), LedgerError> {
+    match publication {
+        SessionIdentityMappingPublication::Unavailable { diagnostic } => {
+            Err(LedgerError::Io(std::io::Error::other(diagnostic)))
+        },
+        _ => Ok(()),
+    }
+}
+
 pub(super) fn journal_append_transaction_error(
     error: JournalAppendError,
 ) -> LedgerTransactionError {
@@ -1634,7 +2252,7 @@ pub(super) fn journal_append_transaction_error(
             bytes,
             maximum_bytes: ceiling.maximum_bytes(),
         },
-        JournalAppendError::Io(error) => {
+        JournalAppendError::Open(error) | JournalAppendError::WriteOrSync(error) => {
             LedgerTransactionError::LedgerUnreadable(LedgerError::Io(error))
         },
         JournalAppendError::Serialization(error) => {
@@ -1643,12 +2261,23 @@ pub(super) fn journal_append_transaction_error(
     }
 }
 
+struct ScopedClaimAppend<Action> {
+    action:      Action,
+    records:     PreparedJournalAppend,
+    publication: PreparedSessionMappingPublication,
+    gate_policy: GateTargetPolicy,
+    mappings:    SessionMappingVersion,
+    position:    ReplayPosition,
+}
+
 struct LedgerTransaction {
     retired_replays:            Vec<JournalReplay>,
     _lock:                      MutationLock,
     journal:                    Journal,
+    journal_source:             JournalReplaySource,
     journal_initialization:     InitializationState,
     ledger_directory:           PathBuf,
+    repository_root:            PathBuf,
     gate_policy:                GateTargetPolicy,
     projection_synchronization: ProjectionSynchronization,
     replay:                     JournalReplay,
@@ -1668,7 +2297,7 @@ pub(super) struct LedgerPaths {
     pub(super) replay_checkpoint:  PathBuf,
     pub(super) lock:               PathBuf,
     pub(super) repo_instance_id:   PathBuf,
-    repository_root:               PathBuf,
+    pub(super) repository_root:    PathBuf,
 }
 
 /// A projection published after a lock-free journal read requires a fresh pair of reads.
@@ -1699,7 +2328,39 @@ pub(super) fn next_projection_generation(
 }
 
 #[cfg(test)]
+thread_local! {
+    static TEST_COMPACTION_THRESHOLD_BYTES: std::cell::Cell<Option<u64>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+#[cfg(test)]
 impl Ledger {
+    pub(crate) fn with_compaction_threshold_for_test<Output>(
+        bytes: u64,
+        action: impl FnOnce() -> Output,
+    ) -> Output {
+        let previous = TEST_COMPACTION_THRESHOLD_BYTES.replace(Some(bytes));
+        let output = action();
+        TEST_COMPACTION_THRESHOLD_BYTES.set(previous);
+        output
+    }
+
+    pub(crate) fn journal_events_for_test(&self) -> Result<Vec<JournalEvent>, LedgerError> {
+        Ok(journal::complete_record_events(&fs::read(
+            &self.paths.journal,
+        )?)?)
+    }
+
+    pub(crate) fn write_replay_checkpoint_for_test(&self) -> Result<(), LedgerError> {
+        let replay = Journal::replay_read_only(&self.paths.journal)?;
+        let metadata = fs::metadata(&self.paths.journal)?;
+        let records = fs::read(&self.paths.journal)?;
+        ReplayCheckpoint::new(&self.paths.replay_checkpoint, self.repository_identity()?)
+            .store_for_journal_file(&replay, &metadata, &records)?;
+        Ok(())
+    }
+
     /// Append historical facts an older cargo-berth accepted, without current declaration checks.
     pub(crate) fn append_legacy_journal_operation(
         &self,
@@ -1737,14 +2398,19 @@ mod tests {
     use std::path::Path;
     use std::str::FromStr;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
     use std::thread;
     use std::thread::JoinHandle;
 
     use cargo_berth_test_support::ChildDeadlineExt as _;
+    use cargo_berth_test_support::CommandDeadlineExt as _;
+    use cargo_berth_test_support::fixture_git_command;
     use serde_json::Value;
 
     use super::CommittedActionValidation;
     use super::CorrectableTransactionInput;
+    use super::Journal;
     use super::JournalEvent;
     use super::JournalOperation;
     use super::Ledger;
@@ -1754,8 +2420,12 @@ mod tests {
     use super::LedgerTransactionError;
     use super::LedgerTransactionOutcome;
     use super::MAXIMUM_JOURNAL_RECORD_BYTES;
+    use super::PreparedOperationSessionChange;
+    use super::RetainedPreparation;
     use super::TransactionValidation;
     use crate::drift::WorkingTreeFingerprint;
+    use crate::git;
+    use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
     use crate::ids::RepoInstanceId;
@@ -1764,19 +2434,261 @@ mod tests {
     use crate::ids::WorktreeId;
     use crate::ledger::BypassedAction;
     use crate::ledger::ForcedIntegrationReason;
+    use crate::ledger::JournalRelease;
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationScope;
     use crate::ledger::ScopeKind;
     use crate::ledger::constants::MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES;
     use crate::ledger::journal;
     use crate::ledger::journal::SkippedIntegrationHoldSet;
+    use crate::ledger::projection::Projection;
     use crate::ledger::projection::ProjectionError;
     use crate::ledger::test_support;
+    use crate::ledger::worktree_context::WorktreeContext;
     use crate::reservation::HolderMergeExtentCoverage;
+    use crate::reservation::KeptWork;
+    use crate::reservation::KeptWorkRelease;
     use crate::reservation::MergeExtent;
     use crate::reservation::MergeExtentKey;
     use crate::reservation::ReleaseDisposition;
+    use crate::reservation::ReservationLifecycle;
     use crate::reservation::ReservationRunStatus;
+    use crate::session::PreparedSessionMappingPublication;
+
+    #[test]
+    fn rebind_syncs_the_journal_before_it_publishes_the_index()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path())?;
+        let ledger = Ledger::open(repository.path())?;
+        let worktree = WorktreeId::new();
+        let run = CoordinationRunId::new();
+        let original = ReservationId::new();
+        let replacement = ReservationId::new();
+        let operation_id = uuid::Uuid::now_v7();
+        let operation = serde_json::from_value(serde_json::json!({
+            "op": "rebind_session_reservation",
+            "receipt": {
+                "operation_id": operation_id, "caller": "director", "session_id": "director.phase-one",
+                "phase_record": "/run/phases/one/delegated_phase_reservation_state.json",
+                "source": original, "target": replacement, "run": run,
+                "worktree_id": worktree, "checkout": repository.path().canonicalize()?,
+                "baseline": "1111111111111111111111111111111111111111",
+                "scopes": [{"path": "src", "kind": "tree"}]
+            }
+        }))?;
+        let synced = Arc::new(AtomicBool::new(false));
+        let observe_sync = Arc::clone(&synced);
+        let index = ledger.paths.directory.join("session-identities.json");
+        let prior_index = index.clone();
+        let mut transaction = ledger.prepare_locked_session_operation()?;
+        transaction
+            .journal
+            .set_append_sync_for_test(move |journal| {
+                assert!(!prior_index.exists());
+                let result = journal.sync_all();
+                observe_sync.store(result.is_ok(), Ordering::Relaxed);
+                result
+            });
+        ledger.append_locked_session_operation(&mut transaction, worktree, run, operation)?;
+        assert!(synced.load(Ordering::Relaxed));
+        let published: Value = serde_json::from_slice(&fs::read(index)?)?;
+        assert_eq!(
+            published["identities"],
+            serde_json::json!({
+                "director.phase-one": {"coordination_run_id": run, "reservation_id": replacement}
+            })
+        );
+        assert!(published.get("owned_reservations").is_none());
+        let records = journal::complete_record_events(&fs::read(&ledger.paths.journal)?)?;
+        assert_eq!(records.len(), 1);
+        assert!(matches!(
+            records[0].operation,
+            JournalOperation::RebindSessionReservation { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn failed_kept_release_append_removes_its_ref() -> Result<(), Box<dyn std::error::Error>> {
+        assert_kept_release_ref_after_failure(KeptReleaseAppendFailure::Open)
+    }
+
+    #[test]
+    fn failed_kept_release_sync_preserves_its_ref() -> Result<(), Box<dyn std::error::Error>> {
+        assert_kept_release_ref_after_failure(KeptReleaseAppendFailure::Sync)
+    }
+
+    #[derive(Clone, Copy)]
+    enum KeptReleaseAppendFailure {
+        Open,
+        Sync,
+    }
+
+    fn assert_kept_release_ref_after_failure(
+        failure: KeptReleaseAppendFailure,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        let commit = fixture_git_command()
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "kept work",
+            ])
+            .current_dir(root)
+            .bounded_output()?;
+        assert!(commit.status.success(), "{commit:?}");
+        let head = fixture_git_command()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .bounded_output()?;
+        assert!(head.status.success(), "{head:?}");
+        let tip = GitObjectId::from_str(std::str::from_utf8(&head.stdout)?.trim())?;
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let worktree = WorktreeId::new();
+        let run = CoordinationRunId::new();
+        let reservation_id = ReservationId::new();
+        ledger.transact(worktree, run, |_| {
+            TransactionValidation::<()>::Append(Box::new(ordering_claim(
+                root,
+                reservation_id,
+                TestClaimOrdering::Unordered,
+            )))
+        })?;
+        let (mut transaction, ()) =
+            ledger.prepare_mutation_from_replay(std::time::Duration::ZERO, |_, _| ())?;
+        let operation = transaction.admit(PreparedOperationSessionChange {
+            operation:   JournalOperation::Release {
+                reservation_id,
+                release: JournalRelease::new(
+                    ReleaseDisposition::KeptOnBranch(KeptWorkRelease {
+                        reason: "keep this commit".parse()?,
+                        work:   KeptWork::Known(tip.clone()),
+                    }),
+                    None,
+                ),
+            },
+            publication: PreparedSessionMappingPublication::Unchanged,
+        })?;
+
+        match failure {
+            KeptReleaseAppendFailure::Open => {
+                // Replace the journal path after the transaction opens the original file.
+                let original = ledger.paths.journal.with_extension("original");
+                fs::rename(&ledger.paths.journal, &original)?;
+                fs::create_dir(&ledger.paths.journal)?;
+            },
+            KeptReleaseAppendFailure::Sync => {
+                transaction.journal.set_append_sync_for_test(|_| {
+                    Err(std::io::Error::other("journal sync failed"))
+                });
+            },
+        }
+        let result = transaction.append(worktree, run, operation);
+        assert!(matches!(
+            result,
+            Err(LedgerTransactionError::LedgerUnreadable(LedgerError::Io(_)))
+        ));
+        let reference = git::kept_work_ref_name(reservation_id);
+        let expected = match failure {
+            KeptReleaseAppendFailure::Open => ReferenceLookup::Missing,
+            KeptReleaseAppendFailure::Sync => {
+                let reservations = Journal::replay_read_only(&ledger.paths.journal)?.reservations?;
+                assert!(matches!(
+                    reservations.reservation(reservation_id)?.lifecycle(),
+                    ReservationLifecycle::Released {
+                        disposition: ReleaseDisposition::KeptOnBranch(KeptWorkRelease {
+                            work: KeptWork::Known(replayed_tip),
+                            ..
+                        })
+                    } if replayed_tip == &tip
+                ));
+                ReferenceLookup::Present(tip)
+            },
+        };
+        assert_eq!(git::reference_lookup(root, &reference)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn retained_edit_replay_reloads_a_longer_compacted_replacement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const SUPERSEDED_OBSERVATION_INDEX: usize = 10;
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path())?;
+        let context = WorktreeContext::discover(repository.path())?;
+        let ledger = Ledger::for_edit_check(&context);
+        let repo_instance_id = ledger.repository_identity()?;
+        let (mut events, failing_record_index) = journal::round_trip_sequence_events()?;
+        for event in &mut events {
+            event.actor.repository = repo_instance_id;
+        }
+        let (before_observation, remaining) =
+            events[..failing_record_index].split_at(SUPERSEDED_OBSERVATION_INDEX);
+        let (observation, later_records) = remaining
+            .split_first()
+            .ok_or("missing superseded observation")?;
+        let journal = Journal::open_existing(&ledger.paths.journal)?;
+        journal.append_events(before_observation)?;
+        journal.append(observation)?;
+        let original = Journal::replay_read_only(&ledger.paths.journal)?;
+        assert!(original.reservations.is_ok());
+        Projection::from_replay(repo_instance_id, &original)
+            .publish(&ledger.paths.directory, &ledger.paths.projection)?;
+        ledger.write_replay_checkpoint_for_test()?;
+        let retained = ledger
+            .with_validated_reservation_facts(|facts, _| facts.cloned().map_err(Clone::clone))?;
+        assert_eq!(
+            retained,
+            original
+                .reservations
+                .clone()
+                .map(|set| set.into_live().edit_facts().clone())
+        );
+        let preparation = ledger
+            .take_retained_preparation()
+            .ok_or("the edit check did not retain the original replay")?;
+        assert!(matches!(preparation, RetainedPreparation::Deferred(_)));
+        ledger.retain_preparation(preparation);
+        journal.append_events(later_records)?;
+
+        let replacement_path = ledger.paths.directory.join("compacted.ndjson");
+        let (replacement, _) = Journal::open_or_create(&replacement_path)?;
+        replacement.append_events(before_observation)?;
+        replacement.append_events(later_records)?;
+        let expected = Journal::replay_read_only(&replacement_path)?;
+        assert!(expected.reservations.is_ok());
+        let replacement_bytes = fs::read(&replacement_path)?;
+        let old_offset = usize::try_from(u64::from(original.end_offset))?;
+        assert!(replacement_bytes.len() > old_offset);
+        assert_ne!(replacement_bytes[old_offset - 1], b'\n');
+        Projection::from_replay(repo_instance_id, &expected)
+            .publish(&ledger.paths.directory, &ledger.paths.projection)?;
+        fs::rename(&replacement_path, &ledger.paths.journal)?;
+
+        assert_eq!(
+            ledger.with_validated_reservation_facts(|facts, _| facts
+                .cloned()
+                .map_err(Clone::clone))?,
+            expected
+                .reservations
+                .clone()
+                .map(|set| set.checkpoint().clone()),
+        );
+        assert!(matches!(
+            ledger.take_retained_preparation(),
+            Some(RetainedPreparation::Complete(refreshed)) if refreshed.replay == expected
+        ));
+        Ok(())
+    }
 
     #[test]
     fn mutation_preparation_proceeds_while_another_process_holds_the_lock()
@@ -1850,8 +2762,7 @@ mod tests {
                 ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |_| {
                     TransactionValidation::<()>::Append(Box::new(JournalOperation::Release {
                         reservation_id: RETIRED.parse().expect("retired identity"),
-                        disposition:    ReleaseDisposition::Integrated,
-                        source:         None,
+                        release:        JournalRelease::new(ReleaseDisposition::Integrated, None),
                     }))
                 })?;
             }
@@ -1957,8 +2868,10 @@ mod tests {
                         .iter()
                         .map(|reservation_id| JournalOperation::Release {
                             reservation_id: *reservation_id,
-                            disposition:    ReleaseDisposition::Integrated,
-                            source:         None,
+                            release:        JournalRelease::new(
+                                ReleaseDisposition::Integrated,
+                                None,
+                            ),
                         })
                         .collect(),
                     &std::collections::HashMap::new(),
@@ -1993,8 +2906,12 @@ mod tests {
         assert_eq!(actual.record_count, 2);
         let mappings: Value = serde_json::from_slice(&fs::read(&mapping_path)?)?;
         assert_eq!(
-            mappings,
-            serde_json::json!({"identities": {"retained": identity(retained)}})
+            mappings["identities"],
+            serde_json::json!({"retained": identity(retained)})
+        );
+        assert_eq!(
+            mappings["journal_position"]["end"],
+            u64::from(actual.end_offset)
         );
         Ok(())
     }

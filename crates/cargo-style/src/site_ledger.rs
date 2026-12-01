@@ -187,8 +187,7 @@ impl<'a> SiteRows<'a> {
             let family = read_family(row, &pin)?;
             (kind, state, rule, pin, family)
         };
-        let holder = self.read_holder(&rule, ticket, path)?;
-        let history = self.read_cell(&rule, path)?;
+        let (holder, history) = self.read_path(&rule, ticket, path)?;
         Ok(SiteEvidence {
             kind,
             state,
@@ -199,6 +198,28 @@ impl<'a> SiteRows<'a> {
             holder,
             history,
         })
+    }
+
+    pub(super) fn rebind(
+        &mut self,
+        site: &mut SiteEvidence,
+        ticket: &str,
+        path: &str,
+    ) -> Result<(), LedgerReadFailure> {
+        (site.holder, site.history) = self.read_path(&site.rule, ticket, path)?;
+        Ok(())
+    }
+
+    fn read_path(
+        &mut self,
+        rule: &str,
+        ticket: &str,
+        path: &str,
+    ) -> Result<(HolderEvidence, Rc<[JudgmentHistory]>), LedgerReadFailure> {
+        Ok((
+            self.read_holder(rule, ticket, path)?,
+            self.read_cell(rule, path)?,
+        ))
     }
 
     fn read_holder(

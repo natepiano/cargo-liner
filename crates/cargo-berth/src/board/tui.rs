@@ -1,5 +1,6 @@
 //! Terminal rendering of the headless [`BoardModel`] projection.
 
+use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
@@ -50,7 +51,6 @@ use tui_pane::Keymap;
 use tui_pane::KeymapError;
 use tui_pane::NavAction;
 use tui_pane::Navigation;
-use tui_pane::NoToastAction;
 use tui_pane::Pane;
 use tui_pane::PaneBorders;
 use tui_pane::PaneChrome;
@@ -636,7 +636,7 @@ impl BoardApplication {
 
 impl AppContext for BoardApplication {
     type AppPaneId = BoardPaneId;
-    type ToastAction = NoToastAction;
+    type ToastAction = Infallible;
 
     fn framework(&self) -> &Framework<Self> { &self.framework }
 

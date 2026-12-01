@@ -60,7 +60,7 @@ impl DeclarationSource {
         commit: &str,
         crate_name: &str,
     ) -> Result<FileModules, FindingSourceFailure> {
-        let manifest_path = join_repo(crate_name, "Cargo.toml");
+        let manifest_path = tip_view::join_repo(crate_name, "Cargo.toml");
         let Some(manifest) = tip.blob(&manifest_path) else {
             return Ok(HashMap::new());
         };
@@ -94,9 +94,12 @@ impl DeclarationSource {
             files.insert(path, file);
         }
 
-        let src = join_repo(crate_name, "src");
-        let bin = join_repo(&src, "bin");
-        let roots = [join_repo(&src, "lib.rs"), join_repo(&src, "main.rs")];
+        let src = tip_view::join_repo(crate_name, "src");
+        let bin = tip_view::join_repo(&src, "bin");
+        let roots = [
+            tip_view::join_repo(&src, "lib.rs"),
+            tip_view::join_repo(&src, "main.rs"),
+        ];
         let mut pending: Vec<_> = roots
             .iter()
             .filter(|root| files.contains_key(root.as_str()))
@@ -121,8 +124,8 @@ impl DeclarationSource {
             };
             for name in names {
                 let children = [
-                    join_repo(directory, &format!("{name}.rs")),
-                    join_repo(directory, &format!("{name}/mod.rs")),
+                    tip_view::join_repo(directory, &format!("{name}.rs")),
+                    tip_view::join_repo(directory, &format!("{name}/mod.rs")),
                 ];
                 let mut existing = children.into_iter().filter(|child| {
                     files.contains_key(child.as_str()) && !tip_view::under(child, &bin)
@@ -143,14 +146,6 @@ impl DeclarationSource {
 impl DeclarationFile {
     fn plain_links(&self) -> &PlainLinks {
         self.links.get_or_init(|| plain_module_links(&self.words))
-    }
-}
-
-fn join_repo(directory: &str, name: &str) -> String {
-    if matches!(directory, "." | "") {
-        name.to_owned()
-    } else {
-        format!("{directory}/{name}")
     }
 }
 

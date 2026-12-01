@@ -10,7 +10,7 @@
 - **Merge branch:** `main`. The unit merges here, and only the showrunner pushes it.
 - **Showrunner checkout:** `/home/natepiano/rust/cargo-liner`
 - **Showrunner session:** cargo-liner
-- **Log:** `docs/cargo-port/cargo-liner-log.md`. It is git-excluded and holds one line per event.
+- The showrunner log is git-excluded. Write one line per event. The staff row names its path.
 - **Change review:** `~/rust/hanadocs/change-review/change-review - cargo-liner.md`
 - **Proposals:** `~/rust/hanadocs/issues`
 - **Review pool:** code
@@ -18,15 +18,6 @@
 - **Updates:** on demand. Each update reports every unit in full.
 - **Merge tests:** `bash /home/natepiano/.claude/scripts/direct/verify.sh test cargo-tile`, `bash /home/natepiano/.claude/scripts/direct/verify.sh test cargo-handler`, `bash /home/natepiano/.claude/scripts/direct/verify.sh test cargo-port` (they build on tui_pane)
 - **Capacity:** 32 cores, 60 GB (17 GB free on 2026-10-06), three units.
-
-## Units
-
-| Unit | Plan | Worktree | Branch | Port | Owns |
-| --- | --- | --- | --- | --- | --- |
-| tile-unit | docs/cargo-port/remove-running-section-tile-fixes.md | /home/natepiano/rust/cargo-liner-tile | remove-running-section-tile | — | crates/tui_pane, crates/cargo-tile, crates/cargo-handler, docs/cargo-tile |
-| handler-unit | docs/cargo-port/cargo-liner-handler.md | /home/natepiano/rust/cargo-liner-handler | cargo-liner-handler | — | crates/cargo-handler/, crates/tui_pane/ |
-| port-unit | docs/cargo-port/as-built/ | /home/natepiano/rust/cargo-liner-port | cargo-liner-port | — | crates/cargo-port/, crates/cargo-mend/, docs/cargo-port/as-built/ |
-| cargo-liner-style | docs/cargo-liner-style-production.md | /home/natepiano/rust/cargo-liner-style | style/main |  |  |
 
 ## Style units
 

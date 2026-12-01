@@ -10,6 +10,7 @@ use crate::constants::AUTOJUNK_POPULARITY_DIVISOR;
 use crate::declaration_source::DeclarationFile;
 use crate::declarations::DeclarationAt;
 use crate::same_declaration::Declaration;
+use crate::same_declaration::Owner;
 use crate::source_lines;
 use crate::source_sites;
 
@@ -29,6 +30,30 @@ pub(crate) enum MappedSite {
     },
 }
 
+impl MappedSite {
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::MappedDeclaration { site } => {
+                let declaration = &site.declaration;
+                let name = match declaration.owner() {
+                    Owner::ModuleItem => declaration.name().to_owned(),
+                    Owner::ImplOrTraitItem { name } => format!("{name}::{}", declaration.name()),
+                };
+                format!(
+                    "mapped site {}:{} declares {} {name}",
+                    site.path,
+                    site.line,
+                    declaration.keyword()
+                )
+            },
+            Self::MappedNoDeclaration { path, line } => {
+                format!("mapped site {path}:{line} declares no declaration")
+            },
+            Self::UnmappedSite { reason } => format!("mapped site unresolved: {}", reason.label()),
+        }
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct MappedDeclaration {
     path:                   String,
@@ -36,16 +61,29 @@ pub(crate) struct MappedDeclaration {
     pub(crate) declaration: Declaration,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy)]
 pub(crate) enum MappingFailure {
-    #[serde(rename = "source site deleted")]
     Deleted,
-    #[serde(rename = "source mapping unreadable")]
     Unreadable,
-    #[serde(rename = "several declarations own mapped site")]
     Ambiguous,
-    #[serde(rename = "mapped site outside destination")]
     Outside,
+}
+
+impl MappingFailure {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Deleted => "source site deleted",
+            Self::Unreadable => "source mapping unreadable",
+            Self::Ambiguous => "several declarations own mapped site",
+            Self::Outside => "mapped site outside destination",
+        }
+    }
+}
+
+impl Serialize for MappingFailure {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.label())
+    }
 }
 
 pub(crate) enum OutsidePatch {

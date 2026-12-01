@@ -111,6 +111,9 @@ use crate::session;
 use crate::session::CurrentSessionMappingRemoval;
 use crate::session::HarnessSessionIdentity;
 use crate::session::HarnessSessionSource;
+use crate::session::PhaseDelegation;
+use crate::session::RebindReceipt;
+use crate::session::RebindStatus;
 use crate::session::SessionIdentityMappingPublication;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
@@ -125,7 +128,7 @@ const JOURNAL_NOTHING_TO_COMPACT_MESSAGE: &str = "The journal holds no supersede
 const BOARD_READY_MESSAGE: &str =
     "The reservation board was read. Use `cargo-berth board --json` to inspect it.";
 const AMBIGUOUS_RESERVATION_RECOVERY_COMMAND: &str =
-    "cargo-berth check --reservation <reservation-id> <path>...";
+    "cargo-berth check --reservation <reservation-id> --path <path>";
 
 /// The command that selects one candidate, runnable verbatim by whoever reads the refusal.
 ///
@@ -135,20 +138,20 @@ const AMBIGUOUS_RESERVATION_RECOVERY_COMMAND: &str =
 /// plain: an environment assignment in front of it would take it outside a
 /// `Bash(cargo-berth *)` permission rule. A session `HARNESS_SESSION_ENVIRONMENT` named is
 /// not carried by a plain shell, so the command names it, quoted for `sh`.
-fn ambiguous_reservation_recovery_command() -> String {
+fn ambiguous_reservation_recovery_command(command: &str) -> String {
     match session::current_process_harness_session() {
         HarnessSessionIdentity::Available {
             harness_session_id,
             source: HarnessSessionSource::CargoBerthEnvironment,
         } => format!(
-            "{HARNESS_SESSION_ENVIRONMENT}={} {AMBIGUOUS_RESERVATION_RECOVERY_COMMAND}",
+            "{HARNESS_SESSION_ENVIRONMENT}={} {command}",
             coordination_identity::shell_quote(harness_session_id.as_str())
         ),
         HarnessSessionIdentity::Available {
             source: HarnessSessionSource::ClaudeCode,
             ..
         }
-        | HarnessSessionIdentity::Unavailable => AMBIGUOUS_RESERVATION_RECOVERY_COMMAND.to_owned(),
+        | HarnessSessionIdentity::Unavailable => command.to_owned(),
     }
 }
 /// The one sentence a fail-open edit decision states, wherever it is rendered.
@@ -736,6 +739,14 @@ declare_output_contract_metadata! {
         SessionMappingCleared => ("session_mapping_cleared", Clear);
         /// No harness-session identifier selected a mapping to remove.
         SessionMappingUnavailable => ("session_mapping_unavailable", UsageError);
+        /// The director assigned the source reservation to the phase.
+        PhaseDelegationRecorded => ("phase_delegation_recorded", Clear);
+        /// No rebind event has this operation ID.
+        SessionRebindUncommitted => ("session_rebind_uncommitted", Clear);
+        /// The rebind committed and the target remains active.
+        SessionRebindCommitted => ("session_rebind_committed", Clear);
+        /// The rebind committed and its binding is no longer current.
+        SessionRebindSuperseded => ("session_rebind_superseded", UsageError);
         /// A user disposition answered one outstanding incursion incident.
         IncursionResolved => ("incursion_resolved", Clear);
     }
@@ -1290,7 +1301,7 @@ struct RenewPayload {
 }
 
 /// Typed outcomes returned by `identity`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "identity_payload")]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum IdentityPayload {
@@ -1300,6 +1311,14 @@ pub(crate) enum IdentityPayload {
     SessionMappingAlreadyAbsent,
     /// The process supplied no usable harness session identifier.
     CurrentSessionUnavailable,
+    /// The source assignment is durable.
+    Delegated { delegation: Box<PhaseDelegation> },
+    /// No receipt exists for the operation ID.
+    Uncommitted,
+    /// The journal contains the receipt and the target remains active.
+    Committed { receipt: Box<RebindReceipt> },
+    /// The journal contains the historical receipt.
+    Superseded { receipt: Box<RebindReceipt> },
 }
 
 impl From<CurrentSessionMappingRemoval> for IdentityPayload {
@@ -2339,6 +2358,17 @@ impl OutputEnvelope {
         }
     }
 
+    /// Refuse a claim whose selected reservation already declares every requested scope.
+    pub(crate) fn claim_scopes_already_held(id: ReservationId) -> Self {
+        let mut output = Self::invalid_input(
+            CommandVerb::Claim,
+            &format!("Reservation {id} already holds every requested scope. No scope was added."),
+        );
+        output.status = OutputStatus::ScopeAcquisitionRefused;
+        output.reservations = vec![id];
+        output
+    }
+
     /// Build the successful result for one appended claim.
     pub(crate) fn claimed(
         reservation_id: ReservationId,
@@ -2875,6 +2905,64 @@ impl OutputEnvelope {
         }
     }
 
+    /// Report a durable assignment of a director's reservation to a phase.
+    pub(crate) fn phase_delegation(delegation: PhaseDelegation) -> Self {
+        Self::identity_mutation(
+            OutputStatus::PhaseDelegationRecorded,
+            BerthExit::Clear,
+            "The director assigned the source reservation to the phase.",
+            IdentityPayload::Delegated {
+                delegation: Box::new(delegation),
+            },
+        )
+    }
+
+    /// Report the rebind receipt and its current status.
+    pub(crate) fn session_rebind(rebind: RebindStatus) -> Self {
+        let (status, exit_code, message, payload) = match rebind {
+            RebindStatus::Uncommitted => (
+                OutputStatus::SessionRebindUncommitted,
+                BerthExit::Clear,
+                "The journal has no receipt for this operation ID.",
+                IdentityPayload::Uncommitted,
+            ),
+            RebindStatus::Committed { receipt } => (
+                OutputStatus::SessionRebindCommitted,
+                BerthExit::Clear,
+                "The rebind committed and its target is active.",
+                IdentityPayload::Committed { receipt },
+            ),
+            RebindStatus::Superseded { receipt } => (
+                OutputStatus::SessionRebindSuperseded,
+                BerthExit::UsageError,
+                "The rebind committed, but its binding is no longer current.",
+                IdentityPayload::Superseded { receipt },
+            ),
+        };
+        Self::identity_mutation(status, exit_code, message, payload)
+    }
+
+    fn identity_mutation(
+        status: OutputStatus,
+        exit_code: BerthExit,
+        message: &str,
+        payload: IdentityPayload,
+    ) -> Self {
+        Self {
+            output_contract_version: OUTPUT_CONTRACT_VERSION,
+            maintenance_notice: MaintenanceNotice::None,
+            automatic_release_notices: Vec::new(),
+            verb: CommandVerb::Identity,
+            status,
+            exit_code,
+            reservations: Vec::new(),
+            blocked_by: Vec::new(),
+            message: message.to_owned(),
+            presentation: EnvelopePresentation::NotProvided,
+            payload: OutputPayload::from_facts(OutputFacts::Identity(payload)),
+        }
+    }
+
     /// Build a claim rejection that names every foreign holder and who chooses the answer.
     pub(crate) fn blocked_claim(
         conflicts: Vec<ReservationConflict>,
@@ -3023,7 +3111,8 @@ impl OutputEnvelope {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        let recovery_command = ambiguous_reservation_recovery_command();
+        let recovery_command =
+            ambiguous_reservation_recovery_command(AMBIGUOUS_RESERVATION_RECOVERY_COMMAND);
         let message = format!(
             "No session names one phase's reservation among {rendered_candidates}. Run `{recovery_command}` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
         );
@@ -3045,6 +3134,25 @@ impl OutputEnvelope {
                 },
             )),
         }
+    }
+
+    /// Print the exact path and reservation in each recovery command.
+    pub(crate) fn edit_hook_ambiguity_recovery(&self, path: &str) -> String {
+        if self.status != OutputStatus::AmbiguousActiveRunReservations {
+            return String::new();
+        }
+        let path = coordination_identity::shell_quote(&format!("file:{path}"));
+        let commands = self
+            .reservations
+            .iter()
+            .map(|reservation| {
+                let command =
+                    format!("cargo-berth check --reservation {reservation} --path {path}");
+                format!("- `{}`", ambiguous_reservation_recovery_command(&command))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("Run one of these commands for this edit.\n\n{commands}")
     }
 
     /// Build a blocked mutation-free edit check that names who chooses the answer.
@@ -3156,6 +3264,10 @@ impl OutputEnvelope {
             | OutputStatus::Retargeted
             | OutputStatus::SessionMappingCleared
             | OutputStatus::SessionMappingUnavailable
+            | OutputStatus::PhaseDelegationRecorded
+            | OutputStatus::SessionRebindUncommitted
+            | OutputStatus::SessionRebindCommitted
+            | OutputStatus::SessionRebindSuperseded
             | OutputStatus::IncursionResolved => PostCommitRendering::Warning(format!(
                 "cargo-berth could not complete the post-commit drift check. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
             )),
@@ -4420,10 +4532,10 @@ fn blocked_edit_answer_guidance(
 pub(crate) const fn blocked_edit_answer_guidance_template() -> &'static str {
     r#"Answers 1, 2 and 3 name every holder by repeating their flag once per holder, and one claim may mix answers 1 and 2, one flag per holder; answer 4 settles one named holder. Answers 1-4 are `cargo-berth claim` commands run from the repository; each takes the paths and requires a non-empty reason, and records the answer in that one run.
 
-1. Land before the holder: `cargo-berth claim <paths...> --before <holder-reservation-id> --overlap-why "<reason>"`. The requester integrates first; the holder stays held until the requester is on trunk. For a holder that will build on the requester's change.
-2. Land after the holder: `cargo-berth claim <paths...> --after <holder-reservation-id> --overlap-why "<reason>"`. The requester integrates second, held until the holder's protected tip is on trunk and is an ancestor of the requester's `HEAD`. For a requester that will build on the holder.
-3. Defer the order: `cargo-berth claim <paths...> --defer <holder-reservation-id> --overlap-why "<reason>"`. No ordering edge and no new reservation, so the paths stay open to every other lane; the unresolved overlap stays on the board until someone later sequences it.
-4. Override: `cargo-berth claim <paths...> --override <holder-reservation-id> --overlap-why "<reason>"`. No ordering edge; the override and its reason stay on the board.
+1. Land before the holder. Run `cargo-berth claim --path '<path>' --before <holder-reservation-id> --overlap-why "<reason>"`. The holder waits for the requester to reach trunk.
+2. Land after the holder. Run `cargo-berth claim --path '<path>' --after <holder-reservation-id> --overlap-why "<reason>"`. The holder's protected tip must reach trunk and be an ancestor of the requester's `HEAD`.
+3. Defer the order. Run `cargo-berth claim --path '<path>' --defer <holder-reservation-id> --overlap-why "<reason>"`. The overlap stays on the board until someone records an order.
+4. Override. Run `cargo-berth claim --path '<path>' --override <holder-reservation-id> --overlap-why "<reason>"`. The board keeps the override and its reason.
 5. Leave it alone: run no engine command, append nothing, and work elsewhere."#
 }
 
@@ -4672,7 +4784,7 @@ fn message_with_session_mapping_publication(
     match publication {
         SessionIdentityMappingPublication::Published => message,
         SessionIdentityMappingPublication::LeftUnmapped => format!(
-            "{message} Active sibling reservations already hold every requested path, so the harness session stays unmapped; a later bare check under it opens new work."
+            "{message} The command leaves the reservation unmapped for this harness session. A later bare check under this session can open new work."
         ),
         SessionIdentityMappingPublication::ExplicitSelectionAppliesOnlyToCurrentInvocation {
             ..

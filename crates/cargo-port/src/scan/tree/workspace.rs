@@ -59,26 +59,24 @@ fn workspace_member_patterns(manifest_path: &Path) -> Option<(Vec<String>, Vec<S
     let members = workspace_table
         .get("members")
         .and_then(Value::as_array)
-        .map(|entries| {
+        .map_or_default(|entries| {
             entries
                 .iter()
                 .filter_map(Value::as_str)
                 .map(std::string::ToString::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let excludes = workspace_table
         .get("exclude")
         .and_then(Value::as_array)
-        .map(|entries| {
+        .map_or_default(|entries| {
             entries
                 .iter()
                 .filter_map(Value::as_str)
                 .map(std::string::ToString::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     Some((members, excludes))
 }

@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -36,7 +37,6 @@ use tui_pane::Keymap;
 use tui_pane::KeymapEditContext;
 use tui_pane::KeymapError;
 use tui_pane::KeymapUiContext;
-use tui_pane::NoToastAction;
 use tui_pane::Repaint;
 use tui_pane::ScrollDirection;
 use tui_pane::SettingStep;
@@ -425,7 +425,7 @@ impl App {
 
 impl AppContext for App {
     type AppPaneId = AppPaneId;
-    type ToastAction = NoToastAction;
+    type ToastAction = Infallible;
 
     fn framework(&self) -> &Framework<Self> { &self.framework }
 

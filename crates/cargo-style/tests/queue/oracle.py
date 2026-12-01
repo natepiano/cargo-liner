@@ -1,0 +1,673 @@
+"""Build queue fixtures and read the ticket order from pinned Python."""
+
+from __future__ import annotations
+
+from collections import Counter
+from contextlib import chdir, closing, redirect_stdout
+from dataclasses import dataclass, field, replace
+from io import StringIO
+import json
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+from typing import Literal, NotRequired, TypedDict
+from unittest.mock import patch
+
+from scripts.lib import berth_board
+from scripts.style import rules, style_ledger, style_plan
+from scripts.style.unit_plans import AllCrates, PilotCrates, PilotScope
+
+
+UNIT = "101"
+PEER = "102"
+BRANCH = "style-unit"
+STAMP = "2026-01-01T00:00:00+00:00"
+ALPHA = "crates/alpha"
+BETA = "crates/beta"
+SOURCE = "fn sample() {}\n"
+BOARD_REASON = "fixture board read failed"
+
+type Tickets = tuple[style_plan.TicketSelection, ...]
+type Cells = tuple[style_ledger.Cell, ...]
+
+
+class Exclusion(TypedDict):
+    rule: str
+    path: str
+    reason: dict[str, str]
+
+
+class QueueCase(TypedDict):
+    name: str
+    exit_code: int
+    reply: NotRequired[dict[str, object]]
+    diagnostic: NotRequired[str]
+
+
+@dataclass(frozen=True)
+class Selection:
+    families: tuple[rules.Family, ...] = ("names",)
+    family_scopes: dict[rules.Family, PilotScope] = field(default_factory=lambda: {"names": AllCrates()})
+    first_files: tuple[str, ...] = ()
+    board: berth_board.Board | berth_board.BoardUnavailable = berth_board.Board(())
+    holders: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    branch: str = BRANCH
+    branch_point: str = "main"
+
+
+def selections(*families: rules.Family) -> Selection:
+    return Selection(families=families, family_scopes={family: AllCrates() for family in families})
+
+
+def git(repo: Path, *arguments: str) -> str:
+    return subprocess.run(("git", "-C", str(repo), *arguments), capture_output=True,
+                          check=True, text=True).stdout.strip()
+
+
+@dataclass(frozen=True)
+class Fixture:
+    root: Path
+
+    @property
+    def repo(self) -> Path:
+        return self.root / "repo"
+
+    @property
+    def database(self) -> Path:
+        return self.root / "ledger.sqlite"
+
+    @property
+    def proposals(self) -> Path:
+        return self.root / "proposals"
+
+    def write(self, path: str, source: str) -> None:
+        file = self.repo / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        _ = file.write_text(source, encoding="utf-8")
+
+    def commit(self, message: str) -> str:
+        _ = git(self.repo, "add", "--all")
+        _ = git(self.repo, "commit", "-qm", message)
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def rule(self, name: str, metadata: str, member: str = "") -> str:
+        path = f"docs/{member + '/' if member else ''}style/{name}.md"
+        self.write(path, f"---\n{metadata}\n---\n\nUse the fixture rule {name}.\n")
+        return f"local:{path}"
+
+    def read_rule(self, name: str = "names", family: rules.Family = "names", member: str = "",
+                  scope: str = "file") -> str:
+        return self.rule(name, f"tier: C\nfamily: {family}\ninput_scope: {scope}", member)
+
+    def regex_rule(self, name: str, tier: Literal["B", "D"], family: rules.Family, pattern: str) -> str:
+        return self.rule(name, f"tier: {tier}\nfamily: {family}\ninput_scope: file\ncandidates:\n"
+                               + f"  kind: regex\n  surface: whole\n  pattern: '{pattern}'\n  globs: ['*.rs']")
+
+    def set_tip(self, tip: str) -> None:
+        with closing(sqlite3.connect(self.database)) as connection, connection:
+            _ = connection.execute("INSERT OR REPLACE INTO sync (id, tip, style_branch, synced_at) VALUES (1, ?, ?, ?)",
+                                   (tip, "refs/heads/main", STAMP))
+
+    def start(self) -> str:
+        tip = self.commit("Commit the queue inputs")
+        _ = git(self.repo, "branch", BRANCH, tip)
+        self.set_tip(tip)
+        return tip
+
+    def judgment(self, rule: str, path: str, commit: str) -> None:
+        with style_ledger.Ledger(self.repo, self.database) as ledger:
+            pin = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
+            ledger.record(rule, path, commit, pin, "clean", worker="fixture",
+                          input_scope=style_ledger.DeclaredInputScope.RULE)
+
+
+def fixture(root: Path, name: str, members: tuple[str, ...] = ("alpha",)) -> Fixture:
+    result = Fixture(root / name)
+    result.repo.mkdir(parents=True)
+    result.proposals.mkdir()
+    _ = git(result.repo, "init", "-q", "--initial-branch=main", "--object-format=sha1")
+    for key, value in (("user.name", "Queue Fixture"), ("user.email", "queue@example.invalid"),
+                       ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null"), ("maintenance.auto", "false")):
+        _ = git(result.repo, "config", key, value)
+    result.write("Cargo.toml", "[workspace]\nmembers = " + json.dumps([f"crates/{name}" for name in members]) + "\n")
+    for member in members:
+        result.write(f"crates/{member}/Cargo.toml", f'[package]\nname = "{member}"\nversion = "0.1.0"\n'
+                     + '[dependencies]\nfixture_dep = "1"\n')
+    with style_ledger.Ledger(result.repo, result.database):
+        pass
+    return result
+
+
+def python_queue(fixture: Fixture, selection: Selection) -> tuple[Tickets, Cells]:
+    assert isinstance(selection.board, berth_board.Board)
+    with style_ledger.Ledger(fixture.repo, fixture.database) as ledger:
+        definitions = {rule.rule_id: rule for rule in rules.load_rules(fixture.repo)}
+        cells = tuple(ledger.cells())
+        paths = {path for paths in selection.holders.values() for path in paths}
+        roots: set[str] = set()
+        for ticket in ledger.open_tickets():
+            if ticket["unit"] != UNIT:
+                reservation = ledger.open_ticket_reservation(ticket)
+                paths.update(reservation.paths)
+                roots.update(reservation.crate_roots)
+        busy = style_plan.BusyFiles(selection.board, frozenset(paths), frozenset(roots))
+        scope = selection.family_scopes[selection.families[0]] if selection.families else AllCrates()
+        tickets = style_plan.ranked_candidates(
+            fixture.repo, ledger, busy, selection.families, scope, selection.family_scopes,
+            style_plan.unit_base(fixture.repo, selection.branch), frozenset(selection.first_files), definitions, cells,
+        )
+    return tickets, cells
+
+
+def excluded(rule: str, path: str, kind: str, **details: str) -> Exclusion:
+    return Exclusion(rule=rule, path=path, reason={"kind": kind, **details})
+
+
+def ticket_cells(tickets: Tickets) -> set[tuple[str, str]]:
+    return {cell for ticket in tickets for cell in (ticket.cells if ticket.kind == "structure" else
+                                                    tuple((rule, path) for rule in ticket.rules for path in ticket.files))}
+
+
+def assert_excluded(tickets: Tickets, cells: Cells, exclusions: list[Exclusion]) -> None:
+    pending = {(cell.rule, cell.path) for cell in cells if cell.state in {"open", "stale"}}
+    for exclusion in exclusions:
+        key = exclusion["rule"], exclusion["path"]
+        assert key in pending, (key, cells)
+        assert key not in ticket_cells(tickets), (key, tickets)
+
+
+def source_path(crate: str, stem: str = "lib") -> str:
+    return f"{crate}/src/{stem}.rs"
+
+
+def ordering(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "ordering", ("alpha", "beta", "delta", "epsilon", "gamma", "theta", "zeta"))
+    names = fixture_data.read_rule()
+    _ = fixture_data.read_rule("typed", "types", "epsilon")
+    _ = fixture_data.read_rule("valued", "values", "theta")
+    structure = fixture_data.regex_rule("structure", "D", "modules", "structure_marker")
+    for crate in (ALPHA, BETA, "crates/gamma", "crates/zeta"):
+        fixture_data.write(source_path(crate), "// structure_marker\n" + SOURCE)
+    for crate in ("crates/delta", "crates/epsilon", "crates/theta"):
+        fixture_data.write(source_path(crate), SOURCE)
+    fixture_data.write(source_path("crates/zeta", "extra"), SOURCE)
+    old = fixture_data.start()
+    fixture_data.judgment(names, source_path(BETA), old)
+    fixture_data.write(source_path(BETA), "// structure_marker\nfn revised() {}\n")
+    tip = fixture_data.commit("Make the beta judgment stale")
+    _ = git(fixture_data.repo, "branch", "-f", BRANCH, tip)
+    fixture_data.set_tip(tip)
+    for path in (source_path("crates/delta"), source_path("crates/epsilon"), source_path("crates/theta"),
+                 source_path("crates/zeta", "extra")):
+        fixture_data.judgment(structure, path, tip)
+    selection = selections("names", "modules", "values", "types")
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [(ticket.kind, ticket.family, ticket.crate) for ticket in tickets] == [
+        ("structure", "modules", "crates/zeta"), ("structure", "modules", BETA),
+        ("structure", "modules", ALPHA), ("structure", "modules", "crates/gamma"),
+        ("read", "types", "crates/epsilon"), ("read", "values", "crates/theta"),
+        ("read", "names", "crates/delta"), ("read", "names", "crates/zeta"),
+    ], tickets
+    exclusions = [excluded(names, source_path(crate), "blocked_by_structure")
+                  for crate in (ALPHA, BETA, "crates/gamma", "crates/zeta")]
+    exclusions.extend(excluded(names, source_path(crate), "rank_wait", higher_family=family)
+                      for crate, family in (("crates/epsilon", "types"), ("crates/theta", "values")))
+    return queue_case(fixture_data, selection, tickets, cells, exclusions)
+
+
+def first_files(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "first-files", ("alpha", "beta"))
+    _ = fixture_data.read_rule()
+    early, plain, priority = source_path(ALPHA), source_path(BETA, "a"), source_path(BETA, "z")
+    for path in (early, plain, priority):
+        fixture_data.write(path, SOURCE)
+    _ = fixture_data.start()
+    ordinary, _ = python_queue(fixture_data, Selection())
+    assert [ticket.files for ticket in ordinary] == [(early,), (plain, priority)], ordinary
+    selection = replace(Selection(), first_files=(priority, "missing.rs"))
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [ticket.files for ticket in tickets] == [(priority,), (early,), (plain,)], tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def listed(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "listed")
+    rule = fixture_data.regex_rule("listed", "B", "names", "list_marker")
+    paths = tuple(source_path(ALPHA, name) for name in ("a", "b", "c", "d"))
+    for path, count in zip(paths, (80, 70, 1, 9), strict=True):
+        fixture_data.write(path, "".join(f"// list_marker {index}\n" for index in range(count)))
+    fixture_data.write(source_path(ALPHA, "not-listed"), SOURCE)
+    tip = fixture_data.start()
+    fixture_data.judgment(rule, paths[3], tip)
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [(ticket.kind, ticket.rule, ticket.files, len(ticket.sites)) for ticket in tickets] == [
+        ("listed", rule, paths[:2], 150), ("listed", rule, (paths[2],), 1),
+    ], tickets
+    for ticket in tickets:
+        assert {site.path for site in ticket.sites} == set(ticket.files), ticket
+    assert (tickets[0].sites[0].line, tickets[0].sites[0].text) == (1, "// list_marker 0"), tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def directory_sources(fixture: Fixture, directory: str, count: int, lines: int) -> tuple[str, ...]:
+    paths = tuple(source_path(ALPHA, f"{directory}/file{index:02}") for index in range(count))
+    for path in paths:
+        fixture.write(path, "// fixture\n" * lines)
+    return paths
+
+
+def assert_partition(tickets: Tickets, paths: tuple[str, ...]) -> None:
+    assert Counter(path for ticket in tickets for path in ticket.files) == Counter(paths), tickets
+
+
+def assert_one_directory(tickets: Tickets, paths: tuple[str, ...]) -> None:
+    assert sum(bool(set(paths).intersection(ticket.files)) for ticket in tickets) == 1, tickets
+
+
+def read_slices(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "read-slices")
+    _ = fixture_data.read_rule()
+    oversized = directory_sources(fixture_data, "large", 26, 205)
+    small = directory_sources(fixture_data, "small", 3, 205)
+    _ = fixture_data.start()
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert all(ticket.kind == "read" for ticket in tickets), tickets
+    assert [len(ticket.files) for ticket in tickets] == [14, 15], tickets
+    assert all(10 <= len(ticket.files) <= 25 and len(ticket.files) * 205 <= 5000 for ticket in tickets), tickets
+    assert_partition(tickets, oversized + small)
+    assert_one_directory(tickets, small)
+    assert sum(bool(set(oversized).intersection(ticket.files)) for ticket in tickets) == 2, tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def structure_slices(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "structure-slices")
+    rule = fixture_data.rule("structure", "tier: D\nfamily: modules")
+    groups = (directory_sources(fixture_data, "one", 4, 200), directory_sources(fixture_data, "two", 4, 200),
+              directory_sources(fixture_data, "oversized", 8, 600))
+    tall = source_path(ALPHA, "tall")
+    fixture_data.write(tall, "// fixture\n" * 3001)
+    _ = fixture_data.start()
+    selection = selections("modules")
+    tickets, cells = python_queue(fixture_data, selection)
+    paths = tuple(path for group in groups for path in group) + (tall,)
+    assert_partition(tickets, paths)
+    for group in groups[:2]:
+        assert_one_directory(tickets, group)
+    assert [len(ticket.files) for ticket in tickets] == [5, 5, 6, 1], tickets
+    assert sum(bool(set(groups[2]).intersection(ticket.files)) for ticket in tickets) == 3, tickets
+    for ticket in tickets:
+        assert ticket.kind == "structure" and ticket.rules == (rule,), ticket
+        assert ticket.cells == tuple((rule, path) for path in ticket.files), ticket
+        if tall in ticket.files:
+            assert ticket.files == (tall,), ticket
+        else:
+            assert len(ticket.files) <= 6, ticket
+            assert sum(600 if path in groups[2] else 200 for path in ticket.files) <= 3000, ticket
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def name_bindings(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "name-bindings")
+    bindings = fixture_data.rule("name-bindings-to-match-parameters", "tier: B\nfamily: names\ncandidates:\n"
+                                 + "  kind: regex\n  pattern: absent\n  surface: partial\n  uncovered: Read names.")
+    names = fixture_data.read_rule()
+    path = source_path(ALPHA)
+    fixture_data.write(path, SOURCE)
+    _ = fixture_data.start()
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [(ticket.kind, ticket.rules, ticket.files) for ticket in tickets] == [
+        ("read", (bindings + "#uncovered",), (path,)), ("read", (names,), (path,)),
+    ], tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def judged_at_base(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "judged-at-base")
+    structure = fixture_data.regex_rule("structure", "D", "modules", "structure_marker")
+    manifest = fixture_data.rule("manifest", "tier: D\nfamily: modules\ninput_scope: manifest\n"
+                                 + "candidates:\n  kind: workspace_deps\n  surface: whole")
+    judged = source_path(ALPHA, "judged")
+    fixture_data.write(judged, "// structure_marker\n" + SOURCE)
+    base = fixture_data.start()
+    fixture_data.judgment(structure, judged, base)
+    fixture_data.write(judged, "// structure_marker\nfn revised() {}\n")
+    tip = fixture_data.commit("Change the file on main only")
+    fixture_data.set_tip(tip)
+    selection = selections("modules")
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [(ticket.files, ticket.cells) for ticket in tickets] == [
+        ((f"{ALPHA}/Cargo.toml",), ((manifest, ALPHA),)),
+    ], tickets
+    assert style_ledger.Cell(structure, judged, ALPHA, "D", "modules", "stale") in cells, cells
+    without_base, _ = python_queue(fixture_data, replace(selection, branch="main"))
+    assert (structure, judged) in ticket_cells(without_base), without_base
+    return queue_case(fixture_data, selection, tickets, cells, [excluded(structure, judged, "judged_at_base")])
+
+
+def absent_at_base(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "absent-at-base")
+    rule = fixture_data.regex_rule("structure", "D", "modules", "structure_marker")
+    absent, remaining = source_path(ALPHA, "deleted"), source_path(ALPHA, "keep")
+    for path in (absent, remaining):
+        fixture_data.write(path, "// structure_marker\n" + SOURCE)
+    _ = fixture_data.start()
+    _ = git(fixture_data.repo, "switch", "-q", BRANCH)
+    (fixture_data.repo / absent).unlink()
+    _ = fixture_data.commit("Delete the file on the unit branch")
+    _ = git(fixture_data.repo, "switch", "-q", "main")
+    selection = selections("modules")
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [ticket.files for ticket in tickets] == [(remaining,)], tickets
+    assert style_ledger.Cell(rule, absent, ALPHA, "D", "modules", "open") in cells, cells
+    without_deletion, _ = python_queue(fixture_data, replace(selection, branch="main"))
+    assert ticket_cells(without_deletion) == {(rule, absent), (rule, remaining)}, without_deletion
+    return queue_case(fixture_data, selection, tickets, cells, [excluded(rule, absent, "absent_at_base")])
+
+
+def held_site(fixture_data: Fixture, stored_proposal: Path, *, status: str = "status: open\n") -> QueueCase:
+    rule = fixture_data.read_rule(scope="crate")
+    held, remaining = source_path(ALPHA, "held"), source_path(ALPHA, "keep")
+    fixture_data.write(held, SOURCE)
+    fixture_data.write(remaining, "fn later() {}\n")
+    old = fixture_data.start()
+    proposal = fixture_data.root / stored_proposal
+    with style_ledger.Ledger(fixture_data.repo, fixture_data.database) as ledger:
+        pin = next(item.blob for item in rules.load_rules(fixture_data.repo) if item.rule_id == rule)
+        finding = ledger.hold(rule, held, 1, SOURCE.strip(), "rename", "sample", "other", pin, "outside")
+        ledger.file_held(finding.finding_id, stored_proposal)
+        ledger.record(rule, held, old, pin, "held", ticket="outside", worker="fixture",
+                      input_scope=style_ledger.DeclaredInputScope.RULE)
+    proposal_body = f"style_findings: [{finding.finding_id}]\n---\n"
+    open_proposal = "---\n" + status + proposal_body
+    _ = proposal.write_text(open_proposal, encoding="utf-8")
+    fixture_data.write(remaining, "fn changed() {}\n")
+    tip = fixture_data.commit("Change only another file in the crate")
+    _ = git(fixture_data.repo, "branch", "-f", BRANCH, tip)
+    fixture_data.set_tip(tip)
+    selection = Selection()
+    with chdir(fixture_data.root):
+        tickets, cells = python_queue(fixture_data, selection)
+        assert [ticket.files for ticket in tickets] == [(remaining,)], tickets
+        assert style_ledger.Cell(rule, held, ALPHA, "C", "names", "stale") in cells, cells
+        _ = proposal.write_text("---\nstatus: closed\n" + proposal_body, encoding="utf-8")
+        without_proposal, _ = python_queue(fixture_data, selection)
+        assert ticket_cells(without_proposal) == {(rule, held), (rule, remaining)}, without_proposal
+    _ = proposal.write_text(open_proposal, encoding="utf-8")
+    return queue_case(fixture_data, selection, tickets, cells, [excluded(rule, held, "held_unchanged_site")])
+
+
+def release_branch_point(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "release-branch-point")
+    rule = fixture_data.read_rule()
+    path = source_path(ALPHA)
+    fixture_data.write(path, SOURCE)
+    main_tip = fixture_data.start()
+    _ = git(fixture_data.repo, "remote", "add", "origin", str(fixture_data.repo))
+    _ = git(fixture_data.repo, "branch", "release", main_tip)
+    _ = git(fixture_data.repo, "update-ref", "refs/remotes/origin/main", main_tip)
+    _ = git(fixture_data.repo, "switch", "-q", BRANCH)
+    fixture_data.write(path, "fn release_source() {}\n")
+    release_tip = fixture_data.commit("Commit the source on the pushed release branch")
+    _ = git(fixture_data.repo, "update-ref", "refs/remotes/origin/release", release_tip)
+    _ = git(fixture_data.repo, "switch", "-q", "main")
+    fixture_data.set_tip(release_tip)
+    assert release_tip != main_tip
+    selection = replace(Selection(), branch_point="release")
+    tickets, cells = python_queue(fixture_data, selection)
+    assert ticket_cells(tickets) == {(rule, path)}, tickets
+    case = queue_case(fixture_data, selection, tickets, cells, [])
+    assert case["reply"]["observed"] == {
+        "main_tip": release_tip, "synced_tip": release_tip, "unit_tip": release_tip,
+        "rule_pins": {rule: git(fixture_data.repo, "rev-parse", "main:docs/style/names.md")},
+        "ledger_revision": "absent",
+    }, case
+    return case
+
+
+def missing_pushed_branch(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "missing-pushed-branch")
+    _ = fixture_data.read_rule()
+    fixture_data.write(source_path(ALPHA), SOURCE)
+    tip = fixture_data.start()
+    _ = git(fixture_data.repo, "remote", "add", "origin", str(fixture_data.repo))
+    _ = git(fixture_data.repo, "branch", "release", tip)
+    selection = replace(Selection(), branch_point="release")
+    write_state(fixture_data, selection)
+    expected = "origin exists but pushed branch point refs/remotes/origin/release cannot be resolved; fetch origin first"
+    try:
+        _ = style_ledger.pushed_branch_point_tip(fixture_data.repo, selection.branch_point)
+    except style_ledger.GitReadFailed as error:
+        assert str(error) == expected, str(error)
+    else:
+        raise AssertionError("Python accepted the missing pushed branch")
+    return QueueCase(name=fixture_data.root.name, exit_code=1, diagnostic=expected)
+
+
+def rank_wait(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "rank-wait", ("alpha", "beta"))
+    rule = fixture_data.read_rule()
+    _ = fixture_data.read_rule("type-review", "types", "alpha")
+    _ = fixture_data.read_rule("value-review", "values", "alpha")
+    waiting, remaining = source_path(ALPHA), source_path(BETA)
+    for path in (waiting, remaining):
+        fixture_data.write(path, SOURCE)
+    _ = fixture_data.start()
+    selection = replace(Selection(), family_scopes={family: AllCrates() for family in style_plan.FAMILIES})
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [ticket.files for ticket in tickets] == [(remaining,)], tickets
+    without_higher_family, _ = python_queue(fixture_data, Selection())
+    assert ticket_cells(without_higher_family) == {(rule, waiting), (rule, remaining)}, without_higher_family
+    return queue_case(fixture_data, selection, tickets, cells,
+                      [excluded(rule, waiting, "rank_wait", higher_family="types")])
+
+
+def blocked_by_structure(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "structure-blocker")
+    rule = fixture_data.read_rule()
+    structure = fixture_data.regex_rule("structure", "D", "modules", "structure_marker")
+    blocked, remaining = source_path(ALPHA, "blocked"), source_path(ALPHA, "keep")
+    fixture_data.write(blocked, "// structure_marker\n" + SOURCE)
+    fixture_data.write(remaining, SOURCE)
+    tip = fixture_data.start()
+    fixture_data.judgment(structure, remaining, tip)
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [ticket.files for ticket in tickets] == [(remaining,)], tickets
+    fixture_data.judgment(structure, blocked, tip)
+    without_blocker, _ = python_queue(fixture_data, selection)
+    assert ticket_cells(without_blocker) == {(rule, blocked), (rule, remaining)}, without_blocker
+    with closing(sqlite3.connect(fixture_data.database)) as connection, connection:
+        _ = connection.execute("DELETE FROM judgments WHERE rule=? AND path=?", (structure, blocked))
+    return queue_case(fixture_data, selection, tickets, cells, [excluded(rule, blocked, "blocked_by_structure")])
+
+
+def out_of_scope(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "out-of-scope", ("alpha", "beta"))
+    rule = fixture_data.read_rule()
+    remaining, outside = source_path(ALPHA), source_path(BETA)
+    for path in (remaining, outside):
+        fixture_data.write(path, SOURCE)
+    _ = fixture_data.start()
+    selection = replace(Selection(), family_scopes={"names": PilotCrates(frozenset({ALPHA}))})
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [ticket.files for ticket in tickets] == [(remaining,)], tickets
+    without_pilot, _ = python_queue(fixture_data, Selection())
+    assert ticket_cells(without_pilot) == {(rule, outside), (rule, remaining)}, without_pilot
+    return queue_case(fixture_data, selection, tickets, cells, [excluded(rule, outside, "crate_out_of_scope")])
+
+
+def save_open_ticket(fixture: Fixture, unit: str, number: str, rule: str, crate: str, path: str,
+                     roots: tuple[str, ...] = ()) -> None:
+    base = git(fixture.repo, "rev-parse", "HEAD")
+    pin = git(fixture.repo, "rev-parse", f"{base}:{rule.removeprefix('local:')}")
+    plan = {"base": base, "paths": [[path, "source"]], "moves": [], "names": [], "attributes": False, "roots": roots}
+    with closing(sqlite3.connect(fixture.database)) as connection, connection:
+        _ = connection.execute(
+            "INSERT INTO tickets (id, unit, kind, family, rule, crate, files, sites, rules, rule_blobs, state, "
+            + "branch, checkpoint, created_at, updated_at, base) "
+            + "VALUES (?, ?, 'read', 'names', '', ?, ?, '[]', ?, ?, 'assigned', ?, '', ?, ?, ?)",
+            (number, unit, crate, json.dumps([path]), json.dumps([rule]), json.dumps({rule: pin}),
+             BRANCH, STAMP, STAMP, base),
+        )
+        _ = connection.execute("INSERT INTO ticket_reservations VALUES (?, ?)", (number, json.dumps(plan)))
+
+
+def busy(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "busy-holders", ("alpha", "beta"))
+    rule = fixture_data.read_rule()
+    tree = f"{ALPHA}/src/board"
+    board_path, sibling = f"{tree}/blocked.rs", f"{tree}-sibling.rs"
+    worktree_path = source_path(ALPHA, "worktree")
+    ticket_path = source_path(ALPHA, "ticket")
+    ticket_child, ticket_root_path = source_path(BETA, "child"), source_path(BETA, "root")
+    for path in (board_path, sibling, worktree_path, ticket_path, ticket_child, ticket_root_path):
+        fixture_data.write(path, SOURCE)
+    _ = fixture_data.start()
+    save_open_ticket(fixture_data, PEER, "1", rule, ALPHA, ticket_path)
+    save_open_ticket(fixture_data, PEER, "2", rule, BETA, ticket_root_path, (BETA,))
+    save_open_ticket(fixture_data, UNIT, "3", rule, ALPHA, sibling)
+    reservation = berth_board.Reservation("fixture-board", "refs/heads/main", fixture_data.repo, "peer",
+                                         (f"tree:{tree}",), "held", "blocking")
+    clear = replace(reservation, reservation_id="fixture-clear", scopes=(f"file:{sibling}",),
+                    edit_blocking_status="clear")
+    selection = replace(Selection(), board=berth_board.Board((reservation, clear)), holders={PEER: (worktree_path,)})
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [ticket.files for ticket in tickets] == [(sibling,)], tickets
+    exclusions = [excluded(rule, path, "busy", holder=holder) for path, holder in (
+        (board_path, "board_reservation"), (worktree_path, "worktree"), (ticket_path, "open_ticket"),
+        (ticket_child, "open_ticket"), (ticket_root_path, "open_ticket"),
+    )]
+    return queue_case(fixture_data, selection, tickets, cells, exclusions)
+
+
+def empty_cases(root: Path) -> list[QueueCase]:
+    unassigned = fixture(root, "no-assignment")
+    rule = unassigned.read_rule()
+    path = source_path(ALPHA)
+    unassigned.write(path, SOURCE)
+    _ = unassigned.start()
+    selection = selections()
+    tickets, cells = python_queue(unassigned, selection)
+    assert not tickets and style_ledger.Cell(rule, path, ALPHA, "C", "names", "open") in cells, (tickets, cells)
+    assigned_tickets, _ = python_queue(unassigned, Selection())
+    assert ticket_cells(assigned_tickets) == {(rule, path)}, assigned_tickets
+    no_assignment = queue_case(unassigned, selection, tickets, cells, [])
+
+    judged = fixture(root, "no-pending-cells")
+    rule = judged.read_rule()
+    judged.write(path, SOURCE)
+    tip = judged.start()
+    selection = Selection()
+    before, _ = python_queue(judged, selection)
+    assert ticket_cells(before) == {(rule, path)}, before
+    judged.judgment(rule, path, tip)
+    tickets, cells = python_queue(judged, selection)
+    assert not tickets and style_ledger.Cell(rule, path, ALPHA, "C", "names", "current") in cells, (tickets, cells)
+    no_pending = queue_case(judged, selection, tickets, cells, [])
+    return [no_assignment, no_pending]
+
+
+def unavailable(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "board-unavailable")
+    rule = fixture_data.read_rule()
+    path = source_path(ALPHA)
+    fixture_data.write(path, SOURCE)
+    _ = fixture_data.start()
+    tickets, _ = python_queue(fixture_data, Selection())
+    assert ticket_cells(tickets) == {(rule, path)}, tickets
+    board = berth_board.BoardUnavailable(BOARD_REASON)
+    output = StringIO()
+    with patch.object(berth_board, "read_board", return_value=board), redirect_stdout(output):
+        code = style_plan.main(["queue", "--repo", str(fixture_data.repo), "--unit", UNIT])
+    assert (code, output.getvalue()) == (4, f"board unavailable: {BOARD_REASON}\n")
+    write_state(fixture_data, replace(Selection(), board=board))
+    return QueueCase(name=fixture_data.root.name, exit_code=code, reply={
+        "schema": 1, "status": "unavailable", "observed": {
+            "main_tip": None, "synced_tip": None, "unit_tip": None, "rule_pins": {}, "ledger_revision": "absent",
+        }, "prerequisite": {"kind": "board", "reason": board.reason},
+    })
+
+
+def scope_value(scope: PilotScope) -> dict[str, object]:
+    if isinstance(scope, PilotCrates):
+        return {"kind": "crates", "crates": sorted(scope.members)}
+    return {"kind": "all_crates"}
+
+
+def board_value(board: berth_board.Board | berth_board.BoardUnavailable) -> dict[str, object]:
+    if isinstance(board, berth_board.BoardUnavailable):
+        return {"status": "unavailable", "reason": board.reason}
+    return {"status": "available", "reservations": [
+        {"scopes": reservation.scopes, "edit_blocking_status": reservation.edit_blocking_status}
+        for reservation in board.reservations()
+    ]}
+
+
+def write_state(fixture: Fixture, selection: Selection) -> None:
+    state = {
+        "schema": 1, "unit": {"staff_id": UNIT, "name": "queue-fixture", "branch": selection.branch},
+        "branch_point": selection.branch_point,
+        "families": selection.families, "first_files": selection.first_files,
+        "family_pilot_scopes": {family: scope_value(scope) for family, scope in selection.family_scopes.items()},
+        "board": board_value(selection.board), "unit_file_holders": selection.holders,
+        "proposals_folder": str(fixture.proposals),
+    }
+    _ = (fixture.root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+
+def ticket_value(ticket: style_plan.TicketSelection) -> dict[str, object]:
+    return {"kind": ticket.kind, "family": ticket.family, "crate": ticket.crate, "files": ticket.files,
+            "rules": ticket.rules, "rule": ticket.rule, "cells": ticket.cells,
+            "sites": [{"path": site.path, "line": site.line, "text": site.text} for site in ticket.sites]}
+
+
+def queue_case(fixture: Fixture, selection: Selection, tickets: Tickets, cells: Cells,
+               exclusions: list[Exclusion]) -> QueueCase:
+    assert_excluded(tickets, cells, exclusions)
+    write_state(fixture, selection)
+    with style_ledger.Ledger(fixture.repo, fixture.database, access=style_ledger.LedgerAccess.READ_ONLY) as ledger:
+        synced = ledger.synced_commit()
+    base = style_plan.unit_base(fixture.repo, selection.branch)
+    pins = {rule.rule_id: rule.blob for rule in rules.load_rules(fixture.repo)}
+    return QueueCase(name=fixture.root.name, exit_code=0, reply={
+        "schema": 1, "status": "queue", "tickets": [ticket_value(ticket) for ticket in tickets], "exclusions": exclusions,
+        "observed": {"main_tip": style_ledger.pushed_branch_point_tip(fixture.repo, selection.branch_point),
+                     "synced_tip": synced,
+                     "unit_tip": base.commit if isinstance(base, style_plan.UnitBranchTip) else None,
+                     "rule_pins": pins, "ledger_revision": "absent"},
+    })
+
+
+def main(root: Path, group: str) -> None:
+    match group:
+        case "ordering":
+            cases = [ordering(root), first_files(root), listed(root), name_bindings(root)]
+        case "slices":
+            cases = [read_slices(root), structure_slices(root), judged_at_base(root), absent_at_base(root)]
+        case "exclusions":
+            held = fixture(root, "held-unchanged-site")
+            cases = [held_site(held, held.proposals / "held.md"), rank_wait(root),
+                     blocked_by_structure(root), out_of_scope(root)]
+        case "busy-and-empty":
+            cases = [busy(root), unavailable(root), *empty_cases(root)]
+        case "relative-proposal":
+            cases = [held_site(fixture(root, "relative-proposal"), Path("proposals/held.md"))]
+        case "compact-status-list":
+            held = fixture(root, "held-compact-status-list")
+            cases = [held_site(held, held.proposals / "held.md", status="status:\n  -open\n")]
+        case "branch-point":
+            cases = [release_branch_point(root)]
+        case "missing-pushed-branch":
+            cases = [missing_pushed_branch(root)]
+        case _:
+            raise ValueError(f"unknown queue case group {group}")
+    print(json.dumps(cases, ensure_ascii=False, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]), sys.argv[2])

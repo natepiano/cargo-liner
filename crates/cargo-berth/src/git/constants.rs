@@ -140,6 +140,8 @@ pub(super) const GIT_COUNT_ARG: &str = "--count";
 pub(super) const GIT_DENSE_COMBINED_ARG: &str = "--diff-merges=dense-combined";
 /// Follow only the first parent, so a walk stays on one branch's own line.
 pub(super) const GIT_FIRST_PARENT_ARG: &str = "--first-parent";
+/// List merge changes against the first parent.
+pub(super) const GIT_FIRST_PARENT_MERGE_DIFF_ARG: &str = "--diff-merges=first-parent";
 /// Continue a revision walk when one supplied object cannot be resolved.
 pub(super) const GIT_IGNORE_MISSING_ARG: &str = "--ignore-missing";
 /// Delimit incursion-log commit fields with NUL and start each record with NUL.
@@ -159,6 +161,8 @@ pub(super) const GIT_NAME_STATUS_ARG: &str = "--name-status";
 pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Supply an explicit merge base to `merge-tree`.
 pub(super) const GIT_MERGE_BASE_ARG_PREFIX: &str = "--merge-base=";
+/// Omit commit headers from a path listing.
+pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
 /// Omit merge commits, which carry no patch of their own to compare.
 pub(super) const GIT_NO_MERGES_ARG: &str = "--no-merges";
 /// Omit `merge-tree`'s informational messages, leaving the tree id and conflicted paths.
@@ -184,6 +188,8 @@ pub(super) const GIT_POINTS_AT_ARG_PREFIX: &str = "--points-at=";
 pub(super) const GIT_PORCELAIN_ARG: &str = "--porcelain";
 /// Recurse into subtrees while comparing tree objects.
 pub(super) const GIT_RECURSIVE_ARG: &str = "-r";
+/// List a revision walk oldest first.
+pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
 /// Compare a parentless commit with the empty tree.
 pub(super) const GIT_ROOT_ARG: &str = "--root";
 /// Show entries from the named reflog.
@@ -211,6 +217,8 @@ pub(super) const GIT_EQUIVALENT_COMMIT_MARK: char = '=';
 pub(super) const GIT_LEFT_COMMIT_MARK: char = '<';
 /// Suffix reported by `cat-file --batch-check` for an unresolved object expression.
 pub(super) const GIT_MISSING_OBJECT_SUFFIX: &str = " missing";
+/// Record boundary that the first-parent commit path log writes before each commit.
+pub(super) const GIT_RANGE_COMMIT_RECORD_MARKER: &str = "cargo-berth-range-commit";
 /// Prefix `--left-right` gives a commit found only on the right side.
 pub(super) const GIT_RIGHT_COMMIT_MARK: char = '>';
 
@@ -249,6 +257,7 @@ pub(super) const GIT_REVERT_STATE_PATH: &str = "REVERT_HEAD";
 pub(super) const GIT_SYMMETRIC_RANGE_INFIX: &str = "...";
 /// Suffix selecting a local branch's configured upstream.
 /// The private namespace used to retain reservation commits.
+pub(super) const KEPT_WORK_REF_PREFIX: &str = "refs/cargo-berth/kept-work/";
 pub(super) const RESERVATION_RETENTION_REF_PREFIX: &str = "refs/cargo-berth/reservations/";
 
 // Exit statuses: `GIT_NO_MERGE_BASE_EXIT_CODE` through `GIT_NOT_ANCESTOR_EXIT_CODE`.

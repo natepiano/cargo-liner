@@ -27,6 +27,7 @@ use clap::Error;
 use clap::Parser;
 use clap::Subcommand;
 use clap::error::ErrorKind;
+use uuid::Uuid;
 
 use crate::answer::DeferAnswerRequest;
 use crate::answer::OrderingReplacement;
@@ -109,9 +110,13 @@ use crate::reservation::OrphanRetirementReason;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
 use crate::reservation::WorktreeRecoveryReason;
+use crate::scope::DeclaredReservationScopeError;
 use crate::scope::DeclaredReservationScopeSet;
+use crate::scope::DeclaredReservationScopeSetError;
 use crate::session;
 use crate::session::HookHarnessSessionSelection;
+use crate::session::RebindError;
+use crate::session::RebindRequest;
 use crate::verb::board;
 use crate::verb::board::BoardDisplayOutcome;
 use crate::verb::board::BoardOutputSelection;
@@ -237,7 +242,7 @@ enum Command {
     Hook(HookArguments),
     /// Claim paths for a reservation.
     #[command(long_about = CLAIM_LONG_ABOUT)]
-    Claim(ClaimArguments),
+    Claim(Box<ClaimArguments>),
     /// Compare observed worktree changes with an active reservation.
     Drift(DriftArguments),
     /// Checkpoint work for release when merged into its target.
@@ -335,6 +340,35 @@ enum IdentityCommand {
     /// Remove only the mapping of the current `CARGO_BERTH_SESSION_ID`, or of
     /// `CLAUDE_CODE_SESSION_ID` when the first is unset.
     ClearSession(JsonOutput),
+    /// Assign the director's source reservation to the recorded phase.
+    DelegatePhase {
+        #[arg(long)]
+        source:       ReservationId,
+        #[arg(long)]
+        phase_record: PathBuf,
+        #[command(flatten)]
+        json_output:  JsonOutput,
+    },
+    /// Rebind a phase session to an active reservation in this checkout.
+    Rebind {
+        #[arg(long)]
+        operation_id: Uuid,
+        #[arg(long)]
+        source:       ReservationId,
+        #[arg(long)]
+        target:       ReservationId,
+        #[arg(long)]
+        phase_record: PathBuf,
+        #[command(flatten)]
+        json_output:  JsonOutput,
+    },
+    /// Read the rebind receipt and current status.
+    RebindReceipt {
+        #[arg(long)]
+        operation_id: Uuid,
+        #[command(flatten)]
+        json_output:  JsonOutput,
+    },
 }
 
 /// Initialization arguments including explicit projection-only recovery.
@@ -513,23 +547,26 @@ impl BoardArguments {
     }
 }
 
-/// A command whose first argument is one or more repository paths.
+/// Repository paths supplied to a claim or an edit check.
 #[derive(Debug, Args)]
 struct PathArguments {
     /// The paths to check; unprefixed paths are files, while `tree:` includes descendants.
-    #[arg(required = true, value_name = PATH_VALUE_NAME)]
-    paths:       Vec<PathBuf>,
-    /// The output representation requested for this command.
-    #[command(flatten)]
-    json_output: JsonOutput,
+    #[arg(required_unless_present = "literal_paths", value_name = PATH_VALUE_NAME)]
+    paths:         Vec<PathBuf>,
+    /// Take one path literally. Repeat for each path.
+    #[arg(long = "path", value_name = PATH_VALUE_NAME)]
+    literal_paths: Vec<PathBuf>,
 }
 
 /// Edit-check paths and the reservation the caller intends to continue.
 #[derive(Debug, Args)]
 struct CheckArguments {
-    /// The paths and output representation for this check.
+    /// The paths for this check.
     #[command(flatten)]
     path_arguments: PathArguments,
+    /// The output representation requested for this command.
+    #[command(flatten)]
+    json_output:    JsonOutput,
     /// Continue the named active reservation held by the acting run and worktree.
     #[arg(long = RESERVATION_ARGUMENT, value_name = RESERVATION_VALUE_NAME)]
     reservation:    Option<ReservationId>,
@@ -559,10 +596,9 @@ struct ClaimArguments {
     /// The local branch into which this reservation integrates.
     #[arg(long, value_name = "BRANCH")]
     target:               Option<String>,
-    /// The repository paths to reserve; unprefixed paths are files, while `tree:` includes
-    /// descendants.
-    #[arg(required = true, value_name = PATH_VALUE_NAME)]
-    paths:                Vec<PathBuf>,
+    /// The repository paths to reserve.
+    #[command(flatten)]
+    path_arguments:       PathArguments,
     /// Sequence this reservation before the blocking reservation; repeat once per holder, and
     /// mix with --after for the other holders.
     #[arg(
@@ -920,15 +956,18 @@ impl Command {
                     },
                 };
             },
-            Self::Check(check_arguments) => match check_arguments.into_check_request() {
-                Ok(check_request) => check::execute(check_request, recovery_command_line),
-                Err(error) => OutputEnvelope::invalid_input(CommandVerb::Check, &error),
+            Self::Check(check_arguments) => {
+                let recovery = check_arguments.recovery_command_line();
+                match check_arguments.into_check_request(&recovery) {
+                    Ok(check_request) => check::execute(check_request, &recovery),
+                    Err(error) => OutputEnvelope::invalid_input(CommandVerb::Check, &error),
+                }
             },
             Self::Hook(HookArguments { command }) => {
                 return CommandOutputOwnership::HookOwnsItsResponse(command);
             },
             Self::Claim(claim_arguments) => match claim_arguments.into_claim_request() {
-                Ok(claim_request) => claim::execute(claim_request, recovery_command_line),
+                Ok((claim_request, recovery)) => claim::execute(claim_request, &recovery),
                 Err(error) => OutputEnvelope::invalid_input(CommandVerb::Claim, &error),
             },
             Self::Drift(drift_arguments) => {
@@ -982,9 +1021,7 @@ impl Command {
         match self {
             Self::Init(init_arguments) => init_arguments.json_output.output_format(),
             Self::Board(board_arguments) => board_arguments.json_output.output_format(),
-            Self::Check(check_arguments) => {
-                check_arguments.path_arguments.json_output.output_format()
-            },
+            Self::Check(check_arguments) => check_arguments.json_output.output_format(),
             Self::Hook(_) => CliOutputFormat::Text,
             Self::Claim(claim_arguments) => claim_arguments.json_output.output_format(),
             Self::Drift(drift_arguments) => drift_arguments.json_output.output_format(),
@@ -995,7 +1032,10 @@ impl Command {
             Self::Integrate(integrate_arguments) => integrate_arguments.json_output.output_format(),
             Self::Resolve(resolve_arguments) => resolve_arguments.json_output.output_format(),
             Self::Identity(identity_arguments) => match &identity_arguments.command {
-                IdentityCommand::ClearSession(json_output) => json_output.output_format(),
+                IdentityCommand::ClearSession(json_output)
+                | IdentityCommand::DelegatePhase { json_output, .. }
+                | IdentityCommand::Rebind { json_output, .. }
+                | IdentityCommand::RebindReceipt { json_output, .. } => json_output.output_format(),
             },
             Self::ReferenceTransaction(_) | Self::RefreshManagedHookAfterTrunkDeletion(_) => {
                 CliOutputFormat::Text
@@ -1075,6 +1115,15 @@ impl Command {
             Self::Identity(IdentityArguments {
                 command: IdentityCommand::ClearSession(_),
             }) => CommandLineRoute::IdentityClearSession,
+            Self::Identity(IdentityArguments {
+                command: IdentityCommand::DelegatePhase { .. },
+            }) => CommandLineRoute::IdentityDelegatePhase,
+            Self::Identity(IdentityArguments {
+                command: IdentityCommand::Rebind { .. },
+            }) => CommandLineRoute::IdentityRebind,
+            Self::Identity(IdentityArguments {
+                command: IdentityCommand::RebindReceipt { .. },
+            }) => CommandLineRoute::IdentityRebindReceipt,
             Self::ReferenceTransaction(_) => CommandLineRoute::ReferenceTransaction,
             Self::RefreshManagedHookAfterTrunkDeletion(_) => {
                 CommandLineRoute::RefreshManagedHookAfterTrunkDeletion
@@ -1134,6 +1183,12 @@ enum CommandLineRoute {
     Retarget,
     /// `identity clear-session` drops the process's disposable session mapping.
     IdentityClearSession,
+    /// `identity delegate-phase` records one assignment.
+    IdentityDelegatePhase,
+    /// `identity rebind` commits one rebind.
+    IdentityRebind,
+    /// `identity rebind-receipt` inspects one rebind.
+    IdentityRebindReceipt,
     /// The private dispatch git's installed `reference-transaction` hook invokes.
     ReferenceTransaction,
     /// The private worker scheduled after a committed trunk-ref deletion.
@@ -1155,17 +1210,64 @@ enum CommandOutputOwnership {
 }
 
 impl CheckArguments {
-    fn into_check_request(self) -> Result<CheckRequest, String> {
+    fn recovery_command_line(&self) -> RecoveryCommandLine {
+        let mut options = Vec::new();
+        if let Some(reservation) = self.reservation {
+            options.extend(["--reservation".into(), reservation.to_string().into()]);
+        }
+        if self.json_output.json {
+            options.push("--json".into());
+        }
+        self.path_arguments.recovery_command_line("check", options)
+    }
+
+    fn into_check_request(self, recovery: &RecoveryCommandLine) -> Result<CheckRequest, String> {
         let reservation_selection = self.reservation.map_or(
             CheckReservationSelection::SessionMappingOrNew,
             CheckReservationSelection::Explicit,
         );
-        DeclaredReservationScopeSet::parse(self.path_arguments.paths, ScopeKind::File)
+        self.path_arguments
+            .into_declared_scopes(recovery)
             .map(|declared_scopes| CheckRequest {
                 declared_scopes,
                 reservation_selection,
             })
-            .map_err(|error| error.to_string())
+    }
+}
+
+impl PathArguments {
+    fn recovery_command_line(&self, verb: &str, options: Vec<OsString>) -> RecoveryCommandLine {
+        RecoveryCommandLine::scope_command(
+            std::env::args_os(),
+            verb,
+            options,
+            self.paths.iter().chain(&self.literal_paths),
+        )
+    }
+
+    fn into_declared_scopes(
+        self,
+        recovery: &RecoveryCommandLine,
+    ) -> Result<DeclaredReservationScopeSet, String> {
+        DeclaredReservationScopeSet::parse_arguments(
+            self.paths,
+            self.literal_paths,
+            ScopeKind::File,
+        )
+        .map_err(|error| {
+            if matches!(
+                error,
+                DeclaredReservationScopeSetError::InvalidScope(
+                    DeclaredReservationScopeError::ExistingPathPart { .. }
+                        | DeclaredReservationScopeError::MissingParent(_)
+                )
+            ) && let Some(command) = recovery.render()
+            {
+                format!("{error} If each argument names one literal path, run `{command}`.")
+            } else {
+                error.to_string()
+            }
+        })
     }
 }
 
@@ -1196,12 +1298,40 @@ impl InitArguments {
 }
 
 impl ClaimArguments {
+    fn recovery_command_line(&self, answer_recovery: &ClaimRecoveryCommand) -> RecoveryCommandLine {
+        let mut options = Vec::new();
+        for selector in &answer_recovery.selectors {
+            let (flag, value) = selector.argument();
+            append_recovery_option(&mut options, flag, value);
+        }
+        for (flag, holders) in [
+            ("--before", self.before.as_slice()),
+            ("--after", self.after.as_slice()),
+            ("--defer", self.defer.as_slice()),
+            ("--override", self.override_reservation.as_slice()),
+        ] {
+            for holder in holders {
+                options.extend([flag.into(), holder.to_string().into()]);
+            }
+        }
+        if let Some(reason) = &self.overlap_why {
+            append_recovery_option(&mut options, "--overlap-why", reason.clone());
+        }
+        if self.replace {
+            options.push("--replace".into());
+        }
+        if self.json_output.json {
+            options.push("--json".into());
+        }
+        self.path_arguments.recovery_command_line("claim", options)
+    }
+
     /// Retain the typed CLI selections before domain validation consumes them.
     fn answer_recovery(&self) -> ClaimRecoveryCommand {
         let Self {
             reservation,
             target,
-            paths,
+            path_arguments,
             before: _,
             after: _,
             defer: _,
@@ -1238,19 +1368,25 @@ impl ClaimArguments {
             selectors.push(ClaimRecoverySelector::Head(head.clone()));
         }
         ClaimRecoveryCommand {
-            paths: paths.clone(),
+            paths: path_arguments
+                .paths
+                .iter()
+                .chain(&path_arguments.literal_paths)
+                .cloned()
+                .collect(),
             selectors,
             replacement: OrderingReplacement::from(*replace),
             output: json_output.output_format(),
         }
     }
 
-    fn into_claim_request(self) -> Result<ClaimRequest, String> {
+    fn into_claim_request(self) -> Result<(ClaimRequest, RecoveryCommandLine), String> {
         let answer_recovery = self.answer_recovery();
+        let recovery = self.recovery_command_line(&answer_recovery);
         let Self {
             reservation,
             target,
-            paths,
+            path_arguments,
             before,
             after,
             defer,
@@ -1271,8 +1407,7 @@ impl ClaimArguments {
         // spelling reported one file. `hook::pre_tool_use::check_request` agrees on `File`, which
         // is why one path acquired by first touch recorded `file` and the same path acquired by an
         // explicit claim recorded `tree`.
-        let declared_scopes = DeclaredReservationScopeSet::parse(paths, ScopeKind::File)
-            .map_err(|error| error.to_string())?;
+        let declared_scopes = path_arguments.into_declared_scopes(&recovery)?;
         let source = match (plan, phase) {
             (Some(plan), Some(phase)) => ClaimSource::WorkPlan { plan, phase },
             (None, None) => ClaimSource::Explicit,
@@ -1300,7 +1435,7 @@ impl ClaimArguments {
             overlap_why.as_deref(),
         )?;
         let overlap_authorization = overlap_authorization_request(overlap_selection);
-        Ok(ClaimRequest {
+        let request = ClaimRequest {
             answer_recovery,
             reservation_selection: reservation.map_or(
                 ClaimReservationSelection::NewReservation,
@@ -1320,7 +1455,16 @@ impl ClaimArguments {
             ),
             phase_start,
             overlap_authorization,
-        })
+        };
+        Ok((request, recovery))
+    }
+}
+
+fn append_recovery_option(options: &mut Vec<OsString>, flag: &str, value: String) {
+    if value.starts_with('-') {
+        options.push(format!("{flag}={value}").into());
+    } else {
+        options.extend([flag.into(), value.into()]);
     }
 }
 
@@ -1673,48 +1817,79 @@ impl ResolveArguments {
 }
 
 fn execute_identity_command(identity_command: &IdentityCommand) -> OutputEnvelope {
-    match identity_command {
+    let invocation_directory = match env::current_dir() {
+        Ok(directory) => directory,
+        Err(error) => {
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error.to_string());
+        },
+    };
+    let worktree = match crate::ledger::WorktreeContext::discover(&invocation_directory) {
+        Ok(worktree) => worktree,
+        Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
+    };
+    let ledger = match Ledger::open_from_discovered_worktree(&worktree) {
+        Ok(ledger) => ledger,
+        Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
+    };
+    let rebind = match identity_command {
         IdentityCommand::ClearSession(_) => {
-            let invocation_directory = match env::current_dir() {
-                Ok(invocation_directory) => invocation_directory,
-                Err(error) => {
-                    return OutputEnvelope::ledger_unreadable(
-                        CommandVerb::Identity,
-                        &error.to_string(),
-                    );
-                },
-            };
-            let worktree_context =
-                match crate::ledger::WorktreeContext::discover(&invocation_directory) {
-                    Ok(worktree_context) => worktree_context,
-                    Err(error) => {
-                        return OutputEnvelope::ledger_error(CommandVerb::Identity, &error);
-                    },
-                };
-            let ledger = match Ledger::open_from_discovered_worktree(&worktree_context) {
-                Ok(ledger) => ledger,
-                Err(error) => {
-                    return OutputEnvelope::ledger_error(CommandVerb::Identity, &error);
-                },
-            };
-            match ledger.remove_current_session_mapping() {
-                Ok(removal) => OutputEnvelope::current_session_mapping_removed(removal),
-                Err(error) => match LedgerTransactionError::from(error) {
-                    LedgerTransactionError::LockContention => OutputEnvelope::contention(
-                        CommandVerb::Identity,
-                        &LedgerTransactionError::LockContention.to_string(),
-                    ),
-                    LedgerTransactionError::LedgerUnreadable(error) => {
-                        OutputEnvelope::ledger_error(CommandVerb::Identity, &error)
-                    },
-                    LedgerTransactionError::CorrectableInput(error) => {
-                        OutputEnvelope::invalid_input(CommandVerb::Identity, &error.to_string())
-                    },
-                    error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-                        OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error.to_string())
-                    },
-                },
-            }
+            return ledger.remove_current_session_mapping().map_or_else(
+                identity_transaction_error,
+                OutputEnvelope::current_session_mapping_removed,
+            );
+        },
+        IdentityCommand::DelegatePhase {
+            source,
+            phase_record,
+            ..
+        } => {
+            return session::delegate_phase(&ledger, &worktree, phase_record, *source)
+                .map_or_else(identity_rebind_error, OutputEnvelope::phase_delegation);
+        },
+        IdentityCommand::Rebind {
+            operation_id,
+            source,
+            target,
+            phase_record,
+            ..
+        } => session::execute_rebind(
+            &ledger,
+            &worktree,
+            &RebindRequest {
+                operation_id: *operation_id,
+                source:       *source,
+                target:       *target,
+                phase_record: phase_record.clone(),
+            },
+        ),
+        IdentityCommand::RebindReceipt { operation_id, .. } => {
+            session::query_rebind(&ledger, &worktree, *operation_id)
+        },
+    };
+    rebind.map_or_else(identity_rebind_error, OutputEnvelope::session_rebind)
+}
+
+fn identity_rebind_error(error: RebindError) -> OutputEnvelope {
+    match error {
+        RebindError::Transaction(error) => identity_transaction_error(error),
+        RebindError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
+        error => OutputEnvelope::invalid_input(CommandVerb::Identity, &error.to_string()),
+    }
+}
+
+fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
+    match error {
+        LedgerTransactionError::LockContention => {
+            OutputEnvelope::contention(CommandVerb::Identity, &error.to_string())
+        },
+        LedgerTransactionError::LedgerUnreadable(error) => {
+            OutputEnvelope::ledger_error(CommandVerb::Identity, &error)
+        },
+        LedgerTransactionError::CorrectableInput(error) => {
+            OutputEnvelope::invalid_input(CommandVerb::Identity, &error.to_string())
+        },
+        LedgerTransactionError::DerivedRecordTooLarge { .. } => {
+            OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error.to_string())
         },
     }
 }
@@ -2653,7 +2828,7 @@ mod tests {
 
     impl CommandLineRoute {
         /// Every route the frozen interface publishes a result through, one row each.
-        const ALL: [Self; 17] = [
+        const ALL: [Self; 20] = [
             Self::Init,
             Self::Board,
             Self::Check,
@@ -2669,6 +2844,9 @@ mod tests {
             Self::Renew,
             Self::Retarget,
             Self::IdentityClearSession,
+            Self::IdentityDelegatePhase,
+            Self::IdentityRebind,
+            Self::IdentityRebindReceipt,
             Self::ReferenceTransaction,
             Self::RefreshManagedHookAfterTrunkDeletion,
         ];
@@ -2723,6 +2901,38 @@ mod tests {
                 Self::IdentityClearSession => {
                     vec![BINARY_NAME, "identity", "clear-session", "--json"]
                 },
+                Self::IdentityDelegatePhase => vec![
+                    BINARY_NAME,
+                    "identity",
+                    "delegate-phase",
+                    "--source",
+                    RESERVATION_ID,
+                    "--phase-record",
+                    "/phase/delegated_phase_reservation_state.json",
+                    "--json",
+                ],
+                Self::IdentityRebind => vec![
+                    BINARY_NAME,
+                    "identity",
+                    "rebind",
+                    "--operation-id",
+                    RESERVATION_ID,
+                    "--source",
+                    RESERVATION_ID,
+                    "--target",
+                    SECOND_RESERVATION_ID,
+                    "--phase-record",
+                    "/phase/delegated_phase_reservation_state.json",
+                    "--json",
+                ],
+                Self::IdentityRebindReceipt => vec![
+                    BINARY_NAME,
+                    "identity",
+                    "rebind-receipt",
+                    "--operation-id",
+                    RESERVATION_ID,
+                    "--json",
+                ],
                 Self::ReferenceTransaction => vec![
                     BINARY_NAME,
                     "__reference-transaction",
@@ -2761,7 +2971,10 @@ mod tests {
                 Self::Resolve => CommandResultReporting::Envelope(CommandVerb::Resolve),
                 Self::Renew => CommandResultReporting::Envelope(CommandVerb::Renew),
                 Self::Retarget => CommandResultReporting::Envelope(CommandVerb::Retarget),
-                Self::IdentityClearSession => {
+                Self::IdentityClearSession
+                | Self::IdentityDelegatePhase
+                | Self::IdentityRebind
+                | Self::IdentityRebindReceipt => {
                     CommandResultReporting::Envelope(CommandVerb::Identity)
                 },
                 Self::ReferenceTransaction | Self::RefreshManagedHookAfterTrunkDeletion => {
@@ -3756,7 +3969,9 @@ mod tests {
         ))
         .map_err(|error| error.to_string())?;
         match cli.command {
-            Command::Claim(claim_arguments) => claim_arguments.into_claim_request(),
+            Command::Claim(claim_arguments) => claim_arguments
+                .into_claim_request()
+                .map(|(request, _)| request),
             _ => Err("expected claim command".to_owned()),
         }
     }
@@ -3778,7 +3993,7 @@ mod tests {
         let arguments = arguments
             .into_iter()
             .map(|argument| match argument.as_str() {
-                "<paths...>" => "src/lib.rs".to_owned(),
+                "<path>" => "src/lib.rs".to_owned(),
                 HOLDER_RESERVATION_ID_PLACEHOLDER => RESERVATION_ID.to_owned(),
                 "<reason>" => "the overlap is coordinated".to_owned(),
                 _ => argument,
@@ -3788,7 +4003,7 @@ mod tests {
             format!("rendered overlap answer command `{rendered_command}` did not parse: {error}")
         })?;
         match cli.command {
-            Command::Claim(claim_arguments) => Ok(claim_arguments),
+            Command::Claim(claim_arguments) => Ok(*claim_arguments),
             _ => Err(format!(
                 "rendered overlap answer command `{rendered_command}` did not select `claim`"
             )),

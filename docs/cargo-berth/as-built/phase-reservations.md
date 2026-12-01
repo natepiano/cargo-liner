@@ -51,7 +51,7 @@ A mapping that names another run falls through to the unmapped rule, so it never
 - The residual paths become the new reservation (`FirstTouchReservationReuse::AppendRequired`, appended by `append_first_touch_claim`).
 - When siblings hold every path, the check reports `already_held` under the sibling holding the first requested path, appends nothing, and returns `AlreadyHeldSessionMapping::PreserveUnmappedSession`. The publication is `SessionIdentityMappingPublication::LeftUnmapped` (`{"status": "left_unmapped"}`), so a later bare check under that session still opens new work.
 - A mapped or explicit selection whose paths are all held uses `PublishSelectedReservation`: it maps the session to the selected reservation and reports `published`.
-- When that selection needs no mapping write (an existing mapping, an explicit id equal to it, or an eligible explicit id with no harness session) and the snapshot shows no conflict, `check` answers the same `already_held` envelope before the lock, with no write. See [check-under-load.md](check-under-load.md).
+- If the snapshot shows no conflict and selection requires no remap, `check` reports `already_held` without the ledger mutation lock. It durably republishes the marker and any required mapping. See [check-under-load.md](check-under-load.md).
 
 When opening a phase meets `maximum_reservations`, `ClaimCapacityRecovery` first runs one capacity reconciliation that releases stale reservations with no change left (`unchanged_scopes`, [rebase-settlement.md](rebase-settlement.md)), and the first touch retries once. If the ledger is still full, the check returns `CheckPayload::ReservationLimitReached { maximum }` through `OutputEnvelope::check_reservation_limit_reached`: status `reservation_limit_reached`, exit 1, no claim, no mapping.
 
@@ -75,6 +75,31 @@ A path a sibling already holds is `DriftBlockingCoverage::NoForeignStanding` in 
 ### Checkpoint drift beside a released sibling
 
 A full checkpoint drift for phase B can see phase A's last commit inside B's phase range after A checkpointed and released. `unclaimed_path_can_widen` (`src/drift/classification.rs`) keeps B from adopting those paths: a committed-only path widens only when the HEAD commit introduced it and `released_sibling_checkpoint_covers` finds no released reservation of the same run and worktree that covers the path and whose `protected_tip` is the full comparison's anchored target (`ObservedDriftChanges::compares_to_checkpoint`, `src/drift/observation.rs`). Dirty edits to those paths, and later commits that change them, still widen B.
+
+### Release beside an active sibling
+
+`first_checkpoint_tip` (`src/reservation/phase_boundary.rs`) selects the tip that a first release protects. `same_checkout_checkpoint_tip` sorts each active sibling of the same worktree by its observed claim head:
+
+- A later sibling's claim head is the boundary. The tip is that head, and `later_claim_owns_suffix` proves the sibling owns each commit after it.
+- An earlier sibling's scope must not overlap the paths that the range touches (`excludes_earlier_work`).
+- A sibling with the same claim head gives no boundary commit. `split_shared_start` lists the first-parent commits from the start to `HEAD` that the target does not reach (`git::first_parent_commit_paths`). Each commit must fit the scope of exactly one of the two claims (`commit_owner`), and the commits of the earlier claim must all come first. The tip is the first parent of the later claim's first commit. A commit that fits neither scope or both, interleaved commits, equal claim times, a second sibling with the same start, or a later sibling beside it refuse the release.
+- A dormant sibling is skipped (`sibling_activity`). It has no claim, widen or renew after the releasing claim, the session that claimed it now selects the releasing reservation, and no session selects it (`session::claim_handoff`). A claim made outside a session has no owner, so it is never dormant.
+
+### Release beside a claim in another worktree
+
+After the same-checkout tip, `first_checkpoint_tip` checks each claim of another worktree that is active or has pending work (`checkout_ranges_are_disjoint`). The release refuses when that claim's work is in the candidate range. The claim's tip comes from its worktree liveness:
+
+| Liveness | Tip |
+| --- | --- |
+| `Live`, `Unavailable` | the head that Git reports for the checkout; no head refuses |
+| `OrphanCandidate`, `Orphaned` | `recorded_claim_tip`: the head of the last successful merge extent observation (`MergeExtent::last_observed_key`), else the claim start |
+| `Unknown` | none; the release refuses |
+
+A claim without a checkout adds no commits, so its recorded tip is its last work. A claim start as tip has no work in the range.
+
+A released claim with pending work gives its pending tip (`PendingWork`). A kept release gives its kept tip. A legacy kept release that recorded no tip (`KeptWork::Unknown`) gives `recorded_claim_tip`. Its claim made no berth record after that head, so the head is its last known work.
+
+A claim whose tip holds candidate commits does not refuse the first release when it imported the candidate (`git::checkout_imported_linear_candidate`). The candidate's first-parent commits from the claim start form one chain. A candidate merge's other parents must be on the target, so a merge of the target into the phase is allowed. The foreign tip does not build on a candidate commit as a first parent, and at least one foreign merge takes a candidate commit as another parent. This is the case of a unit that merges a batch branch that holds the checkpoint.
 
 ### `claim --reservation`: answer for one phase
 
@@ -105,7 +130,7 @@ pub(crate) enum ClaimReservationSelection {
 - The record size check counts only `CallerJournalInput` (`src/ledger/record_size.rs`), the part the caller supplied, against the 16384-byte limit. The derived holder authorizations of an `Answer` on a `tree:` scope count only against the 4 MiB derived-record limit, so a named claim in a crate with many holders is not refused for its size.
 - `consume` publishes the selected reservation to the session mapping for `already_held` and `answered` results itself, because `apply_journal_event` publishes nothing for an `Answer` event; a `Widen` publishes through the journal event as usual.
 - A repeated `--before` or `--after` reuses the existing directed edge through `SequenceWithExistingEdges`. Its holder bindings distinguish `ExistingEdge` from `NewEdge`; reused edges keep their identity, direction and original reason, and authorize the newly approved scopes. Replay adds only new edges, and only those count toward the edge limit. The board records an answer row for each holder's new scopes against its bound edge.
-- When the selected reservation already holds every requested path and recorded answers cover the overlaps under those exact edges, validation returns `CommittedActionValidation::AlreadySatisfied`; the ledger returns `LedgerCommittedActionOutcome::AlreadySatisfied` without appending. `consume` still publishes the explicit session selection. An opposite-direction answer retains the existing contradiction refusal and `--replace` behavior. The `sequence` verb still refuses duplicate endpoint pairs.
+- A named claim reuses an existing answer when its edges cover the requested paths. It journals a selection only if the session changes reservations. Opposite-direction answers retain the contradiction and `--replace` rules. The `sequence` verb still refuses duplicate endpoints.
 
 Replay binds an `Answer` event's authorizations to its `reservation_id`, and the board's replaced-edge view (`replaced_edges`, `src/board/answers.rs`) reads `Answer` events through `reservation_answers`.
 
@@ -167,9 +192,11 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 | `src/verb/claim/phase_candidate.rs` | `PhaseReservationCandidate`: ambiguity candidates and their session labels |
 | `src/verb/claim/incomplete_answer.rs` | `IncompleteClaimAnswerRejection`: the incomplete-answer refusal |
 | `src/verb/claim/recovery_command.rs` | `ClaimRecoveryCommand`: renders the claim to copy |
-| `src/session/mod.rs` | `FirstTouchSessionReservationMapping`, `SessionIdentityMappingPublication::LeftUnmapped`, `apply_journal_event`, `phase_reservation_sessions` |
+| `src/session/mod.rs` | `FirstTouchSessionReservationMapping`, `SessionIdentityMappingPublication::LeftUnmapped`, `apply_journal_event`, `phase_reservation_sessions`, `claim_handoff` |
 | `src/drift/selection.rs`, `src/hook/post_tool_use.rs` | `SoleRunCandidate` |
 | `src/drift/classification.rs`, `src/drift/observation.rs` | released-sibling checkpoint guard |
+| `src/reservation/phase_boundary.rs`, `src/git/paths.rs` | release beside an active sibling: `split_shared_start`, `commit_owner`, `sibling_activity`, `first_parent_commit_paths`; beside a claim in another worktree: `checkout_ranges_are_disjoint`, `recorded_claim_tip` |
+| `src/reservation/merge_extent.rs` | `MergeExtent::last_observed_key` |
 | `src/edge/graph.rs` | `bind_claim_sequence` |
 | `src/output.rs` | `overlap_holder_description`, `selected_claim`, `check_reservation_limit_reached`, `blocked_claim_with_answer_recovery`, `ambiguous_active_run_reservations` |
 | `tests/parallel_phases.rs` | two-phase end-to-end, `left_unmapped`, sibling coverage, limit, released-sibling checkpoint, named claims |
@@ -192,6 +219,7 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 - An incomplete answer keeps `blocked_by_overlap`, exit 1 and the blocked payload, writes no journal record and moves no mapping.
 - The claim to copy is rendered from `ClaimArguments::answer_recovery`, never from process argv.
 - An unreadable session store leaves ambiguity candidates bare; only a read store can say `(no session)`.
+- A first release never takes a commit that fits the scope of an active sibling with the same start, and never skips a sibling that a session still selects.
 - `already_held` on the wire is additive and absent when empty; `answered` and `left_unmapped` are values in `docs/cargo-berth/generated/output-contract.json`.
 
 ## Gotchas
@@ -200,7 +228,7 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 - The director's real session gets mapped whenever a `Widen` or `Claim` is applied under it, including the post-tool-use hook's sole-candidate widen. That mapping does not steer the post-tool-use hook, but a hand-run bare `drift` under `CLAUDE_CODE_SESSION_ID` and the edit hook still follow it. A director names the reservation with `--reservation` instead of relying on its own session.
 - With two phases active and the director's session unmapped, an Edit or Write under that session gets `ambiguous_active_run_reservations` from the edit hook; the refusal labels each candidate with its sessions and names `cargo-berth check --reservation <reservation-id> <path>...`.
 - A selector value with a leading hyphen must use the `--flag=value` form; clap rejects it space-separated. The claim to copy prints such values that way.
-- `left_unmapped` reports `already_held` under the sibling holding the first requested path only. Other siblings show up in `already_held` entries, not in `reservation_id`.
+- When siblings hold every requested path, `left_unmapped` accompanies `already_held` under the sibling that holds the first path. The `already_held` entries name the other siblings. A plan shrink claim can append a hold and report `left_unmapped`.
 - Timing under load misleads. Hook-band tests swing from about 0.3 s to 2–3 s, and the overlap message tests from under 0.1 s alone to 1.5–3.3 s in a loaded full run, unchanged tests included. Time a test alone before calling it slow. Named-claim fixtures run in at most 0.566 s.
 
 ## Why
@@ -211,8 +239,10 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 - **`left_unmapped` instead of mapping to the sibling.** Mapping a fresh phase session onto the sibling that holds its paths would make its next check widen that sibling and tie the new phase's paths to the sibling's checkpoint.
 - **The post-tool-use hook ignores the mapping.** It runs under the director's real session, which gets mapped as soon as any widen lands under it; following the mapping would widen that one phase with every unheld changed path even with another active. Reporting ambiguity names the candidates and moves nothing. Explicit and post-commit drift keep the mapping because there the session is the phase session naming its phase.
 - **A released sibling's checkpoint stays its own.** A phase range keeps every commit until the phase advances, so the sibling's final commit sits in the next checkpoint's comparison; adopting those paths would claim finished work for the wrong phase.
+- **Scopes split a shared start.** Two phases opened at one commit have no boundary commit between them, so release reads the paths of each commit. The rule refuses each history that the scopes cannot split in one way.
+- **A sibling its owner left holds no new work.** A claim skips paths that a sibling already holds, so a later phase can edit those paths under the sibling's cover. When the session that owned the sibling moved to the later phase, and the sibling had no activity after that, each later edit is work of the later phase.
 - **`claim --reservation` exists** because an ordinary permissive claim opens a new reservation and an ordinary `--defer` binds to the oldest active reservation, so with two phases active neither could attach an answer to the phase that needs it.
-- **Answer-only records publish the mapping in `consume`.** `apply_journal_event` deliberately publishes nothing for `Answer`, since an ordinary answer has no session to map; the named claim is the one caller that knows the reservation the session meant.
+- A bound `answer` can record its session selection in `selected_session`. Replay applies the selection without changing ownership.
 - **The holder's run sits beside the holder's id.** A run placed after "for" (`holds overlapping paths for <run>`) reads as the requester's run.
 - **One claim answers every holder.** An answer must name exactly the holders that overlap, so a claim split per holder is refused each time; the refusal prints the complete claim instead of listing what was missing.
 - **The claim to copy comes from parsed values.** Argv carries the caller's incomplete flags and spelling; the typed snapshot lets the command replace the answer flags and quote every value.

@@ -1774,6 +1774,28 @@ edition = "2024"
 }
 
 #[test]
+fn grouped_wildcard_parent_pub_use_warns_on_statement_and_glob() {
+    let temp = tempdir().expect("create grouped wildcard fixture");
+    write_minimal_manifest(&temp, "grouped_wildcard_parent");
+    write_allowance_sources(
+        &temp,
+        &[(
+            "src/main.rs",
+            "mod parent {\n    mod child { pub struct Item; }\n    pub use child::{\n        *,\n    };\n}\nfn main() { let _ = parent::Item; }\n",
+        )],
+    );
+
+    let report = compiled_report(&temp.path().join("Cargo.toml"));
+    let lines = report
+        .findings
+        .iter()
+        .filter(|finding| finding.code == DiagnosticCode::WildcardParentPubUse)
+        .map(|finding| finding.line_start)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(lines, BTreeSet::from([3, 4]), "{report:#?}");
+}
+
+#[test]
 fn suspicious_pub_not_triggered_for_impl_methods_on_type_defined_in_sibling_child_module() {
     let temp = tempdir().expect("create temp fixture dir");
     pin_pub_in_path(temp.path(), PubInPath::Permitted);

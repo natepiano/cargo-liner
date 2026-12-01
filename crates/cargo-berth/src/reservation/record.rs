@@ -17,6 +17,8 @@ use super::absent_holder::AbsentHolderIntegrationRecord;
 use super::evidence::ProtectedReservationTip;
 use super::lifecycle::EditBlockingStatus;
 use super::lifecycle::IntegrationEvidenceStatus;
+use super::lifecycle::KeptWork;
+use super::lifecycle::KeptWorkRelease;
 use super::lifecycle::ReleaseDisposition;
 use super::lifecycle::ReservationLifecycle;
 use super::merge_extent::EffectiveMergeExtent;
@@ -31,6 +33,8 @@ use super::scoped_patch_evaluation::RetainedSuccessorScopedPatchTargetVerdicts;
 use super::scoped_patch_evaluation::ScopedPatchEvaluationPriority;
 use super::scoped_patch_evaluation::ScopedPatchTargetEvaluationSchedule;
 use super::scoped_patch_evaluation::SuccessorScopedPatchTargetEvaluationSchedule;
+use crate::answer::AuthorizedOverlap;
+use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ConflictAuthorization;
 use crate::coordination_identity::CoordinationIdentityProvenance;
 use crate::ids::CoordinationRunId;
@@ -73,6 +77,8 @@ pub(crate) struct Reservation {
     pub(super) target:                                            RecordedTarget,
     pub(super) purpose:                                           ReservationPurpose,
     pub(super) head_snapshot:                                     ClaimHeadSnapshot,
+    /// The active phase boundary established by a recorded rewrite.
+    pub(super) reanchored_claim_head:                             Option<GitObjectId>,
     pub(super) phase_start_head:                                  ProtectedPhaseStartHead,
     pub(super) actor:                                             JournalActor,
     pub(super) coordination_identity_provenance:                  CoordinationIdentityProvenance,
@@ -102,6 +108,19 @@ pub(crate) enum RecordedTarget {
     },
     /// A legacy claim awaits an initialization pin.
     Unrecorded,
+}
+
+impl RecordedTarget {
+    /// Use the repository trunk for a legacy claim that has no recorded branch.
+    pub(crate) const fn or_trunk<'target>(
+        &'target self,
+        repository_trunk: &'target IntegrationTarget,
+    ) -> &'target IntegrationTarget {
+        match self {
+            Self::Recorded { target, .. } => target,
+            Self::Unrecorded => repository_trunk,
+        }
+    }
 }
 
 impl From<&ClaimTarget> for RecordedTarget {
@@ -136,6 +155,49 @@ impl Reservation {
             && !self.target_proof_commits.contains(trunk_oid)
         {
             self.target_proof_commits.push(trunk_oid.clone());
+        }
+    }
+
+    /// Record the authorization of one widen.
+    ///
+    /// A [`ConflictAuthorization::ExistingAnswersCoverEveryOverlap`] keeps only the bindings that
+    /// no earlier one of this reservation holds, and is not recorded when none is left. It covers
+    /// only an exact match of a binding, and `reservations_authorize_scope` asks whether any
+    /// binding of the reservation covers, so a repeated binding changes no answer. Each widen binds
+    /// every current overlap again, so without this the reservation stores each binding once per
+    /// widen.
+    pub(super) fn record_widen_authorization(&mut self, authorization: &ConflictAuthorization) {
+        let ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps } = authorization
+        else {
+            self.authorizations.push(authorization.clone());
+            return;
+        };
+        let recorded = self
+            .authorizations
+            .iter()
+            .filter_map(|recorded_authorization| match recorded_authorization {
+                ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps } => {
+                    Some(overlaps.as_slice())
+                },
+                ConflictAuthorization::NoConflict
+                | ConflictAuthorization::Enrollment { .. }
+                | ConflictAuthorization::Sequence { .. }
+                | ConflictAuthorization::SequencePerHolder { .. }
+                | ConflictAuthorization::SequenceWithExistingEdges { .. }
+                | ConflictAuthorization::Defer { .. }
+                | ConflictAuthorization::Override { .. } => None,
+            })
+            .flatten()
+            .collect::<Vec<&AuthorizedOverlap>>();
+        let unrecorded = overlaps
+            .as_slice()
+            .iter()
+            .filter(|authorized_overlap| !recorded.contains(authorized_overlap))
+            .cloned()
+            .collect::<Vec<_>>();
+        if let Ok(overlaps) = AuthorizedOverlapSet::try_from(unrecorded) {
+            self.authorizations
+                .push(ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps });
         }
     }
 
@@ -429,11 +491,30 @@ impl Reservation {
         &self.worktree_locator
     }
 
+    /// Return the recorded tip of known kept work.
+    pub(crate) const fn known_kept_tip(&self) -> Option<&GitObjectId> {
+        match &self.lifecycle {
+            ReservationLifecycle::Released {
+                disposition:
+                    ReleaseDisposition::KeptOnBranch(KeptWorkRelease {
+                        work: KeptWork::Known(tip),
+                        ..
+                    }),
+            } => Some(tip),
+            _ => None,
+        }
+    }
+
     /// Return the reservation's progress state.
     pub(crate) const fn lifecycle(&self) -> &ReservationLifecycle { &self.lifecycle }
 
     /// Return the branch or detached commit recorded at acquisition.
     pub(crate) const fn head_snapshot(&self) -> &ClaimHeadSnapshot { &self.head_snapshot }
+
+    /// Return the phase boundary established by a recorded rewrite.
+    pub(crate) const fn reanchored_claim_head(&self) -> Option<&GitObjectId> {
+        self.reanchored_claim_head.as_ref()
+    }
 
     /// Return when this reservation was claimed.
     pub(crate) const fn claimed_at(&self) -> &RecordedAt { &self.claimed_at }
@@ -498,7 +579,7 @@ impl Reservation {
                     Ok(ReservationEvidenceState::Released {
                         protected_tip,
                         trunk_snapshot,
-                        disposition: disposition.clone(),
+                        disposition: disposition.presentation(),
                         integration_status: self.integration_status.clone(),
                     })
                 },
@@ -527,7 +608,7 @@ impl Reservation {
                     ) =>
                 {
                     Ok(ReservationEvidenceState::ReleasedWithoutCheckpoint {
-                        disposition: disposition.clone(),
+                        disposition: disposition.presentation(),
                     })
                 },
                 RetainedProtectedTip::NotCheckpointed => {

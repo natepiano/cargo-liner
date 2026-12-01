@@ -254,15 +254,15 @@ impl DetailField {
                 .as_ref()
                 .and_then(|context| context.tracks.as_deref())
                 .map_or_else(String::new, |t| format!("{t}  (from .gitmodules)")),
-            Self::Pinned => data
-                .submodule_ctx
-                .as_ref()
-                .map(|ctx| match &ctx.pinned_commit {
-                    PinnedCommit::Sha(sha) => format!("{sha}  (parent HEAD)"),
-                    PinnedCommit::Unreadable => GIT_UNREADABLE_LABEL.to_string(),
-                    PinnedCommit::Absent => String::new(),
-                })
-                .unwrap_or_default(),
+            Self::Pinned => {
+                data.submodule_ctx
+                    .as_ref()
+                    .map_or_default(|ctx| match &ctx.pinned_commit {
+                        PinnedCommit::Sha(sha) => format!("{sha}  (parent HEAD)"),
+                        PinnedCommit::Unreadable => GIT_UNREADABLE_LABEL.to_string(),
+                        PinnedCommit::Absent => String::new(),
+                    })
+            },
             // Package fields — should not be called with git_value.
             Self::Worktrees
             | Self::DeletedWorktrees

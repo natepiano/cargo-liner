@@ -447,6 +447,7 @@ mod tests {
     use serde_json::json;
 
     use super::DriftReport;
+    use crate::drift::DriftOutcome;
     use crate::output::OutputEnvelope;
 
     const INCUMBENT_RESERVATION_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
@@ -485,9 +486,9 @@ mod tests {
                 refused_report(&ambiguous_attribution(), &unreadable_phase_start()),
             ),
         ] {
-            let envelope = serde_json::to_value(OutputEnvelope::drift(
-                crate::drift::DriftOutcome::Checked(Box::new(report)),
-            ))
+            let envelope = serde_json::to_value(OutputEnvelope::drift(DriftOutcome::Checked(
+                Box::new(report),
+            )))
             .expect("a drift envelope should serialize");
             assert_eq!(
                 envelope["status"], "scope_acquisition_refused",
@@ -504,9 +505,9 @@ mod tests {
     #[test]
     fn the_outranked_conditions_still_decide_a_permitted_run() {
         let attribution_only = permitted_report(&ambiguous_attribution(), &json!([]));
-        let envelope = serde_json::to_value(OutputEnvelope::drift(
-            crate::drift::DriftOutcome::Checked(Box::new(attribution_only)),
-        ))
+        let envelope = serde_json::to_value(OutputEnvelope::drift(DriftOutcome::Checked(
+            Box::new(attribution_only),
+        )))
         .expect("a drift envelope should serialize");
         assert_eq!(
             envelope["status"], "drift_attribution_required",
@@ -515,9 +516,9 @@ mod tests {
 
         let phase_start_only =
             permitted_report(&json!({"status": "not_needed"}), &unreadable_phase_start());
-        let envelope = serde_json::to_value(OutputEnvelope::drift(
-            crate::drift::DriftOutcome::Checked(Box::new(phase_start_only)),
-        ))
+        let envelope = serde_json::to_value(OutputEnvelope::drift(DriftOutcome::Checked(
+            Box::new(phase_start_only),
+        )))
         .expect("a drift envelope should serialize");
         assert_eq!(envelope["status"], "object_unknown", "{envelope}");
     }

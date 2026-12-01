@@ -68,6 +68,7 @@ class SiteCase:
     read_files: tuple[str, ...] = ()
     directory: str = SOURCE_DIR
     holder_paths: tuple[str, ...] = ()
+    has_build_ticket: bool = False
 
 
 def git(repo: Path, *arguments: str) -> str:
@@ -208,6 +209,8 @@ def site_cases() -> tuple[SiteCase, ...]:
                  rule="crate", directory=f"{UNCHANGED_CRATE}/src/", holder_paths=(UNCHANGED_CRATE, ".")),
         SiteCase("unchanged crate inputs", "lib.rs", 2, rule="crate",
                  directory=f"{UNCHANGED_CRATE}/src/", holder_paths=(UNCHANGED_CRATE,)),
+        SiteCase("unchanged crate inputs with build history", "lib.rs", 2, rule="crate",
+                 directory=f"{UNCHANGED_CRATE}/src/", holder_paths=(UNCHANGED_CRATE,), has_build_ticket=True),
         SiteCase("invalid UTF-8 patch from another glob match", "a*.rs", "source or input proof unreadable"),
     )
 
@@ -265,6 +268,15 @@ def insert_finding(
         insert_holder(db, repo, site, path, rule, current, ticket, original)
     if site.rule in {"types", "modules", "inactive", "crate", "partial#uncovered", "departed"}:
         insert_holder(db, repo, site, path, rule, pin, ticket, original)
+    if site.has_build_ticket:
+        build_ticket = f"build-{identity}"
+        db.execute(
+            "INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,state,branch,"
+            "checkpoint,base,created_at,updated_at,finding_ids) "
+            "VALUES (?,?,'build','names',?,'unchanged','[]','[]','[]','{}','merged','main',?,?,?,?,?)",
+            (build_ticket, build_ticket, rule, tip, base, STAMP, STAMP, json.dumps([identity])),
+        )
+        db.execute("UPDATE held_findings SET build_ticket=? WHERE finding_id=?", (build_ticket, identity))
     if site.history == "removed-follow":
         db.execute(
             'INSERT INTO judgments (rule,rule_blob,input_scope,input_fingerprint,path,"commit",verdict,verdict_detail,'
@@ -427,6 +439,27 @@ def undecodable_synced_tree(
     raise AssertionError(f"Python returned a reply for the undecodable synced tree: {result}")
 
 
+def non_utf8_ignore_case(repo: Path, database: Path, root: Path, finding: str, tip: str) -> dict[str, object]:
+    expected = read_site(repo, database, finding, tip)
+    assert isinstance(expected, UnchangedSite), expected
+    git(repo, "switch", "-q", "--detach", tip)
+    (repo / "rustfmt.toml").write_bytes(b"ignore = []\n# Invalid UTF-8: \xff\n")
+    synced = commit(repo, "Save an invalid UTF-8 ignore comment")
+    git(repo, "switch", "-q", "main")
+    target = root / "non-utf8-ignore.sqlite"
+    shutil.copyfile(database, target)
+    with closing(sqlite3.connect(target)) as db, db:
+        db.execute("UPDATE sync SET tip=? WHERE id=1", (synced,))
+    with Ledger(repo, target, access=LedgerAccess.READ_ONLY) as ledger:
+        held = ledger._held(finding)
+        proof = ledger._site_proof(held, synced)
+        assert proof == expected, proof
+        anchor = ledger.finding_anchor(held)
+    return {"ledger": target.name, "synced_tip": synced,
+            "site": {"name": "finding preserves the site with a non-UTF-8 ignore comment",
+                     "answer": {"id": finding, **anchor_fields(anchor), "original_site": site_fields(expected)}}}
+
+
 def main(root: Path) -> None:
     repo = root / "repo"
     base, removal, tip = source_commits(repo)
@@ -439,7 +472,9 @@ def main(root: Path) -> None:
     failures = (invalid_cell_history(repo, database, root, cases, tip),
                 invalid_synced_tip(repo, database, root, good_finding),
                 undecodable_synced_tree(repo, database, root, good_finding, tip))
+    non_utf8_ignore = non_utf8_ignore_case(repo, database, root, good_finding, tip)
     print(json.dumps({"synced_tip": tip, "missing_pin": missing, "missing_rule": rule_id("names"),
+                      "non_utf8_ignore": non_utf8_ignore,
                       "missing_pin_finding": good_finding, "cases": answers,
                       "failures": [asdict(failure) for failure in failures]}, sort_keys=True))
 
