@@ -10,6 +10,8 @@ use tui_pane::ToastStyle::Error;
 use tui_pane::ToastStyle::Warning;
 
 use crate::config::CargoPortConfig;
+use crate::config::GitHubRateLimitMode;
+use crate::config::Transparency;
 use crate::http::ServiceKind;
 use crate::http::ServiceSignal;
 use crate::project::AbsolutePath;
@@ -283,27 +285,22 @@ impl App {
         // mismatch (such as forced dark on light) to keep text readable, otherwise leave the
         // terminal showing through. Solid mode always paints resolved.theme.text.bg_focus.color.
         let ground = resolved.theme.text.bg_focus.color;
-        let transparent = appearance_cfg.transparent.is_transparent();
-        let frame_background = if transparent {
-            background_when_mismatched(
+        let transparency = appearance_cfg.transparent;
+        let frame_background = match transparency {
+            Transparency::Transparent => background_when_mismatched(
                 self.themes.terminal_appearance(),
                 resolved.appearance,
                 ground,
-            )
-        } else {
-            Some(ground)
+            ),
+            Transparency::Solid => Some(ground),
         };
         self.themes.set_frame_background(frame_background);
         let mut active_theme = (*resolved.theme).clone();
         theme_roles::apply_role_defaults_to_theme(&mut active_theme, None, resolved.appearance);
         self.startup_services.publish_active_theme(
             Arc::new(active_theme),
-            self.config
-                .current()
-                .appearance
-                .focused_pane_tint
-                .is_enabled(),
-            transparent,
+            self.config.current().appearance.focused_pane_tint.into(),
+            transparency.into(),
         );
 
         // `themes.take_miss_toast_id()` and `framework.toasts.dismiss` remove the prior miss toast
@@ -400,7 +397,7 @@ impl App {
             // next_force immediately rather than waiting for a natural request; the debug flag
             // simulates quota exhaustion, not network outage. mark_service_recovered handles
             // disabling it.
-            if next_force.is_forced() {
+            if next_force == GitHubRateLimitMode::Forced {
                 self.apply_service_signal(ServiceSignal::RateLimited(ServiceKind::GitHub));
             } else {
                 self.mark_service_recovered(ServiceKind::GitHub);

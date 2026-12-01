@@ -245,7 +245,7 @@ impl CachedLintStatus {
         on_discovery: DiscoveryLint,
     ) -> bool {
         match self {
-            Self::NoLog => on_discovery.is_immediate(),
+            Self::NoLog => on_discovery == DiscoveryLint::Immediate,
             Self::Terminal { started_at, .. } => {
                 max_source_mtime.is_some_and(|mtime| source_is_newer(mtime, *started_at))
             },

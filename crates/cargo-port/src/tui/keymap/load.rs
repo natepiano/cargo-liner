@@ -356,7 +356,7 @@ fn vim_mode_conflicts(keymap: &ResolvedKeymap) -> Vec<String> {
 // ── Internal resolution ──────────────────────────────────────────────
 
 fn is_vim_reserved(bind: &KeyBind, vim_mode: NavigationKeys) -> bool {
-    vim_mode.uses_vim()
+    vim_mode == NavigationKeys::ArrowsAndVim
         && bind.mods == KeyModifiers::NONE
         && matches!(bind.code, KeyCode::Char('h' | 'j' | 'k' | 'l'))
 }

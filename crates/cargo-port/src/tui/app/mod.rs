@@ -1760,12 +1760,12 @@ impl App {
         self.project_list.set_cursor(0);
         if let Some(path) = path {
             self.project_list
-                .select_project_in_tree(path, self.config.include_non_rust().includes_non_rust());
+                .select_project_in_tree(path, bool::from(self.config.include_non_rust()));
         }
     }
 
     fn rebuild_visible_rows_now(&mut self) {
-        let include_non_rust = self.config.include_non_rust().includes_non_rust();
+        let include_non_rust = bool::from(self.config.include_non_rust());
         self.project_list.recompute_visibility(include_non_rust);
     }
 
@@ -13440,7 +13440,7 @@ mod tests {
 
             let labels = app
                 .project_list
-                .resolved_root_labels(app.config.include_non_rust().includes_non_rust());
+                .resolved_root_labels(bool::from(app.config.include_non_rust()));
 
             assert_eq!(labels, vec!["cargo-port"]);
         }
@@ -16698,7 +16698,7 @@ mod tests {
             );
             app.project_list.expanded.collapse(ExpandKey::Node(0), 0);
             app.project_list
-                .recompute_visibility(app.config.include_non_rust().includes_non_rust());
+                .recompute_visibility(bool::from(app.config.include_non_rust()));
             assert_eq!(
                 manifest_row_text(&mut app).matches(" !").count(),
                 1,
@@ -16706,7 +16706,7 @@ mod tests {
             );
             app.project_list.expanded.expand(ExpandKey::Node(0), 0);
             app.project_list
-                .recompute_visibility(app.config.include_non_rust().includes_non_rust());
+                .recompute_visibility(bool::from(app.config.include_non_rust()));
             assert_eq!(
                 manifest_row_text(&mut app).matches(" !").count(),
                 1,
@@ -19591,7 +19591,7 @@ mod tests {
         app.ensure_visible_rows_cached();
         let labels = app
             .project_list
-            .resolved_root_labels(app.config.include_non_rust().includes_non_rust());
+            .resolved_root_labels(bool::from(app.config.include_non_rust()));
         let widths = crate::tui::panes::compute_project_list_widths(
             &app.project_list,
             &app.scan.manifest_metadata,
@@ -19636,7 +19636,7 @@ mod tests {
         app.ensure_visible_rows_cached();
         let labels = app
             .project_list
-            .resolved_root_labels(app.config.include_non_rust().includes_non_rust());
+            .resolved_root_labels(bool::from(app.config.include_non_rust()));
         let widths = crate::tui::panes::compute_project_list_widths(
             &app.project_list,
             &app.scan.manifest_metadata,

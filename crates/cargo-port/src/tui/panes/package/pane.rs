@@ -1110,7 +1110,7 @@ fn render_package_pane_body(
 ) -> PaneFrameChrome {
     let mode = ctx.color_mode;
     let pane_focus_state = pane.focus.pane_focus_state;
-    let lint_mode = LintRenderMode::from(ctx.config.current().lint.enabled.is_enabled());
+    let lint_mode = LintRenderMode::from(bool::from(ctx.config.current().lint.enabled));
 
     let pkg_data = match pane.content() {
         PackageContent::NoProjectSelected => return render_no_project_selected(frame, area, pane),
