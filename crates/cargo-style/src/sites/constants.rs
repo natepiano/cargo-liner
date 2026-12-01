@@ -8,10 +8,14 @@ pub(super) const BOILERPLATE_LINTS: &[(&str, &str)] = &[
 ];
 
 // command
+/// The flag that lists every listing rule in one reply, as Python `_refresh_candidate_sites` does.
+pub(super) const ALL_FLAG: &str = "--all";
 pub(crate) const SITES_SUBCOMMAND: &str = "sites";
+/// The flag that names the listed commit in place of the ledger's synced commit.
+pub(super) const TIP_FLAG: &str = "--tip";
 
 // protocol
-pub(super) const SITES_REPLY_SCHEMA: u32 = 1;
+pub(super) const SITES_REPLY_SCHEMA: u32 = 2;
 
 // display text
 /// Python keeps the first 200 characters of a site's stripped display text.

@@ -1,4 +1,4 @@
-//! Read the synced tip and the legacy listed-site projection.
+//! Read the listed commit and the legacy listed-site projection.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use super::catalog::Catalog;
 use super::catalog::Rule;
+use super::failure::SitesFailure;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -28,6 +29,8 @@ pub(crate) enum SitesLedgerFailure {
     DuplicateListedRule,
     #[error("synced commit {0} is unavailable")]
     UnresolvedTip(String),
+    #[error("commit {0} is unavailable")]
+    UnresolvedCommit(String),
     #[error(transparent)]
     Source(#[from] FindingSourceFailure),
 }
@@ -57,9 +60,52 @@ pub(super) enum ListedHistory {
     UseLegacy(Vec<ListedCoordinate>),
 }
 
+/// The commit whose sites a request lists.
+pub(super) enum ListedTip {
+    /// The ledger's synced commit.
+    Synced,
+    /// A commit that the caller names, such as the tip that Python `set_tip` lists before the
+    /// `sync` row names it.
+    Commit(String),
+}
+
+impl ListedTip {
+    /// Read the ledger with the listed commit resolved to its full object name.
+    pub(super) fn read<R>(
+        &self,
+        path: &Path,
+        source: &mut FindingSource<'_>,
+        mut read: impl FnMut(&Connection, &str, &mut FindingSource<'_>) -> Result<R, SitesFailure>,
+    ) -> Result<R, SitesFailure> {
+        let mut listed = |connection: &Connection, revision: &str| {
+            let CommitResolution::Resolved(commit) = source
+                .resolve_commit(revision)
+                .map_err(SitesLedgerFailure::from)?
+            else {
+                return Err(self.unresolved(revision).into());
+            };
+            let commit = commit.clone();
+            read(connection, &commit, source)
+        };
+        match self {
+            Self::Synced => LedgerSnapshot::read(path, listed),
+            Self::Commit(commit) => {
+                LedgerSnapshot::read_projection(path, |connection| listed(connection, commit))
+            },
+        }
+    }
+
+    fn unresolved(&self, revision: &str) -> SitesLedgerFailure {
+        match self {
+            Self::Synced => SitesLedgerFailure::UnresolvedTip(revision.to_owned()),
+            Self::Commit(_) => SitesLedgerFailure::UnresolvedCommit(revision.to_owned()),
+        }
+    }
+}
+
 pub(super) struct SitesLedger {
-    pub(super) synced_tip: String,
-    pub(super) history:    ListedHistory,
+    pub(super) tip:     String,
+    pub(super) history: ListedHistory,
 }
 
 impl SitesLedger {
@@ -67,33 +113,35 @@ impl SitesLedger {
         path: &Path,
         catalog: &Catalog,
         rule: &Rule,
+        tip: &ListedTip,
         source: &mut FindingSource<'_>,
-    ) -> Result<Self, SitesLedgerFailure> {
-        LedgerSnapshot::read(path, |connection, revision| {
-            let CommitResolution::Resolved(synced_tip) = source.resolve_commit(revision)? else {
-                return Err(SitesLedgerFailure::UnresolvedTip(revision.to_owned()));
-            };
+    ) -> Result<Self, SitesFailure> {
+        tip.read(path, source, |connection, commit, _| {
             let history = if rule.listing.enumerates_sites()
                 && matches!(
-                    listing_source(connection, catalog, synced_tip)?,
+                    listing_source(connection, catalog, commit)
+                        .map_err(SitesLedgerFailure::from)?,
                     ListedMembership::KeepRows
                 ) {
-                let mut statement = connection.prepare(
-                    "SELECT path,line,text FROM listed_sites WHERE rule=?1 AND tip=?2
+                let mut statement = connection
+                    .prepare(
+                        "SELECT path,line,text FROM listed_sites WHERE rule=?1 AND tip=?2
                      ORDER BY path,line,text",
-                )?;
+                    )
+                    .map_err(SitesLedgerFailure::from)?;
                 ListedHistory::UseLegacy(
                     statement
-                        .query_map([rule.id.as_str(), synced_tip.as_str()], |row| {
+                        .query_map([rule.id.as_str(), commit], |row| {
                             ListedCoordinate::read(row, 0)
-                        })?
-                        .collect::<Result<_, _>>()?,
+                        })
+                        .and_then(Iterator::collect)
+                        .map_err(SitesLedgerFailure::from)?,
                 )
             } else {
                 ListedHistory::Enumerate
             };
             Ok(Self {
-                synced_tip: synced_tip.clone(),
+                tip: commit.to_owned(),
                 history,
             })
         })

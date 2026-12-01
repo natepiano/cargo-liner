@@ -142,6 +142,30 @@ impl<'a> CommittedSites<'a, '_> {
         Ok(membership)
     }
 
+    /// The sites of every listing rule at `commit`, by rule, with the full-refresh refusal of
+    /// Python `_refresh_candidate_sites`.
+    pub(super) fn listed_rules(
+        self,
+        connection: &Connection,
+        commit: &str,
+        tip: &RepositoryTip,
+    ) -> Result<BTreeMap<String, Vec<Site>>, SitesFailure> {
+        let tree = self.tree;
+        let catalog = self.catalog;
+        let membership = self.membership(connection, commit, tip, SiteProjection::Coordinates)?;
+        catalog
+            .listing_pins()
+            .map(|(rule, pin)| {
+                let sites = membership
+                    .coordinates(rule)
+                    .cloned()
+                    .map(|coordinate| site(tree, rule, pin, coordinate))
+                    .collect::<Result<_, _>>()?;
+                Ok((rule.to_owned(), sites))
+            })
+            .collect()
+    }
+
     fn scope(&mut self) -> Result<SiteScope<'a>, SitesFailure> {
         self.tree.verify_blobs(self.repo)?;
         SiteScope::read(self.tree, self.source)
@@ -397,6 +421,8 @@ pub(super) enum UnavailableReason {
 pub(super) struct Site {
     file: String,
     line: usize,
+    /// The stored display text, as Python keeps it in `listed_sites.text`.
+    text: String,
     #[serde(rename = "site_id")]
     id:   String,
 }
@@ -421,6 +447,7 @@ fn site(
     Ok(Site {
         file: coordinate.path,
         line: coordinate.line,
+        text: coordinate.text,
         id:   facts::hexadecimal(&Sha256::digest(identity)),
     })
 }

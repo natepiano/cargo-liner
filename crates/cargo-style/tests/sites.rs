@@ -39,6 +39,8 @@ struct SitesCase {
     rule:     String,
     ledger:   String,
     checkout: String,
+    #[serde(default)]
+    tip:      Option<String>,
     settings: RegexSettings,
     expected: ExpectedSites,
 }
@@ -96,6 +98,9 @@ impl SitesCase {
             .arg(&ledger);
         if self.checkout != "repo" {
             command.arg("--checkout").arg(root.join(&self.checkout));
+        }
+        if let Some(tip) = &self.tip {
+            command.arg("--tip").arg(tip);
         }
         command.arg(&self.rule);
         match &self.settings {
