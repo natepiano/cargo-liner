@@ -1594,7 +1594,7 @@ The copies are deleted. No source changes.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac.
 
-### Phase 72 — the edit hook adopts the phase identity whose reservation holds the edited path  · status: todo
+### Phase 72 — the edit hook adopts the phase identity whose reservation holds the edited path  · status: done
 
 #### Work Order
 
