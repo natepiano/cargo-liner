@@ -250,39 +250,87 @@ pub(crate) fn current_phase_session(label: &str) -> HarnessSessionIdentity {
     )
 }
 
-/// Run this edit hook under the one phase identity that holds its issuing worktree.
+/// How one phase identity of the current session relates to an edit's issuing worktree.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum EditPhaseHolding {
+    /// Its reservation is not active in the issuing worktree.
+    Elsewhere,
+    /// Its reservation is active in the issuing worktree, and its scope does not hold the edit.
+    Worktree,
+    /// Its reservation is active in the issuing worktree, and its scope holds the edit.
+    EditedPath,
+}
+
+/// The result of choosing the phase identity an edit hook runs under.
+pub(crate) enum EditPhaseAdoption {
+    /// The process runs under one phase identity, or no phase identity holds the worktree.
+    Settled,
+    /// Several phase identities hold the issuing worktree, and the edit does not choose one.
+    ///
+    /// It holds two or more identities in session order.
+    Undecided(Vec<HarnessSessionId>),
+}
+
+/// Run this edit hook under the phase identity that holds its issuing worktree and edit.
 ///
 /// A director's session maps to the reservation it claimed last, which can be in another
 /// worktree or released. A phase identity `<session>.phase-<label>` of the same session that maps
 /// to a reservation active in the issuing worktree is the identity the edit belongs to. With
-/// exactly one such identity, this process runs under it from here on, so each later
-/// lookup, first touch and journal record names it.
+/// exactly one such identity, or exactly one whose scope holds the edit, this process runs under
+/// it from here on, so each later lookup, first touch and journal record names it. Otherwise
+/// the holders are returned, so the refusal can offer the check under each of them.
 pub(crate) fn adopt_phase_session_for_edit(
     ledger_directory: &Path,
-    holds_issuing_worktree: impl Fn(SessionReservationIdentity) -> bool,
-) {
+    holding: impl Fn(SessionReservationIdentity) -> EditPhaseHolding,
+) -> EditPhaseAdoption {
     let HarnessSessionIdentity::Available {
         harness_session_id, ..
     } = HarnessSessionId::from_current_process()
     else {
-        return;
+        return EditPhaseAdoption::Settled;
     };
     let Ok(store) = SessionIdentityStore::read_for_removal(
         &ledger_directory.join(SessionIdentityStore::FILE_NAME),
     ) else {
-        return;
+        return EditPhaseAdoption::Settled;
     };
     let prefix = format!("{}{PHASE_SESSION_INFIX}", harness_session_id.as_str());
-    let mut holders = store
+    let holders = store
         .identities
         .into_iter()
-        .filter(|(session, identity)| {
-            session.as_str().starts_with(&prefix) && holds_issuing_worktree(*identity)
-        })
-        .map(|(session, _)| session);
-    if let (Some(phase_session), None) = (holders.next(), holders.next()) {
-        adopt_edit_hook_phase_session(phase_session);
-    }
+        .filter(|(session, _)| session.as_str().starts_with(&prefix))
+        .map(|(session, identity)| (session, holding(identity)))
+        .filter(|(_, holding)| *holding != EditPhaseHolding::Elsewhere)
+        .collect::<Vec<_>>();
+    let mut path_holders = holders
+        .iter()
+        .filter(|(_, holding)| *holding == EditPhaseHolding::EditedPath);
+    let chosen = match (holders.as_slice(), path_holders.next(), path_holders.next()) {
+        ([], ..) => return EditPhaseAdoption::Settled,
+        ([(only, _)], ..) | (_, Some((only, _)), None) => only.clone(),
+        _ => {
+            return EditPhaseAdoption::Undecided(
+                holders.into_iter().map(|(session, _)| session).collect(),
+            );
+        },
+    };
+    adopt_edit_hook_phase_session(chosen);
+    EditPhaseAdoption::Settled
+}
+
+/// Whether this process runs under the phase identity an edit refusal names for a worktree.
+///
+/// That identity is `<session>.phase-<issuing worktree id>`, which the Phase 68 recovery
+/// offers when no phase identity of the session holds the issuing worktree.
+pub(crate) fn runs_under_worktree_recovery_session(worktree_label: &str) -> bool {
+    matches!(
+        HarnessSessionId::from_current_process(),
+        HarnessSessionIdentity::Available { harness_session_id, .. }
+            if harness_session_id
+                .as_str()
+                .strip_suffix(worktree_label)
+                .is_some_and(|base| base.ends_with(PHASE_SESSION_INFIX))
+    )
 }
 
 fn adopt_edit_hook_phase_session(phase_session: HarnessSessionId) {
