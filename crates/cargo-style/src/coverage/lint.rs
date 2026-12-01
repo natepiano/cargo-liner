@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fmt::Write as _;
 use std::fs;
 use std::io;
 
@@ -153,10 +152,7 @@ pub(super) fn config_digest(
         if path.is_file() {
             let bytes = fs::read(&path)
                 .map_err(|source| CoverageError::GlobalLintConfig { path, source })?;
-            let mut digest = String::new();
-            for byte in Sha256::digest(bytes) {
-                write!(digest, "{byte:02x}").map_err(CoverageError::LintDigestEncoding)?;
-            }
+            let digest = facts::hexadecimal(&Sha256::digest(bytes));
             inputs.push(("global:cargo-mend/config.toml", digest));
         }
     }

@@ -16,6 +16,7 @@ dirs        = { workspace = true }
 fancy-regex = { workspace = true }
 gix         = { workspace = true, features = ["max-performance-safe", "sha1"] }
 libc        = { workspace = true }
+nix         = { workspace = true }
 rayon       = { workspace = true }
 regex       = { workspace = true }
 rusqlite    = { workspace = true, features = ["bundled"] }

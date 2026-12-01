@@ -6,6 +6,8 @@ use fancy_regex::Error;
 use fancy_regex::Regex;
 
 use super::constants::CASE_INSENSITIVE_RUST_FILE;
+use super::constants::MOVE_DESTINATION;
+use super::constants::PYTHON_SPACE;
 use super::file_rename;
 use super::file_rename::FileMoveApproval;
 use super::file_rename::FileRenamePlan;
@@ -71,16 +73,48 @@ pub(crate) enum FindingChange<'a> {
 
 /// The pattern for instructions that name the file in a change.
 pub(crate) struct RenameClassifiers {
-    any_file_rename: Regex,
+    any_file_rename:   Regex,
+    split_destination: Regex,
 }
 
 impl RenameClassifiers {
     pub(crate) fn new() -> Result<Self, Error> {
         Ok(Self {
-            any_file_rename: Regex::new(&format!(
+            any_file_rename:   Regex::new(&format!(
                 r"(?i)rename ({CASE_INSENSITIVE_RUST_FILE}) to {CASE_INSENSITIVE_RUST_FILE}"
             ))?,
+            split_destination: Regex::new(&format!(
+                "(?i){}",
+                MOVE_DESTINATION
+                    .replace("{file}", CASE_INSENSITIVE_RUST_FILE)
+                    .replace("{space}", PYTHON_SPACE)
+            ))?,
         })
+    }
+
+    pub(crate) fn split_destinations(
+        &self,
+        path: &str,
+        edit: &FindingEdit,
+    ) -> Result<Vec<String>, Error> {
+        if !matches!(edit.kind, FindingKind::Restructure) {
+            return Ok(Vec::new());
+        }
+        let folder = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+        self.split_destination
+            .captures_iter(&edit.after)
+            .filter_map(|matched| match matched {
+                Ok(matched) => matched.get(1).map(|name| {
+                    let name = name.as_str();
+                    Ok(if name.contains('/') {
+                        name.to_owned()
+                    } else {
+                        folder.join(name).to_string_lossy().into_owned()
+                    })
+                }),
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
     }
 
     pub(crate) fn classify<'a>(

@@ -37,6 +37,21 @@ pub(super) struct CoverageRule {
 }
 
 impl CoverageRule {
+    pub(super) fn from_native(rule: &Rule) -> Self {
+        let mechanism = match rule.mechanism.as_str() {
+            "clippy" => Mechanism::Lint(LintTool::Clippy),
+            "mend" => Mechanism::Lint(LintTool::Mend),
+            "rustfmt" => Mechanism::Lint(LintTool::Rustfmt),
+            _ => Mechanism::Manual,
+        };
+        Self {
+            blob: rule.pin.clone(),
+            reach: rule.reach.clone(),
+            policy: rule.policy,
+            mechanism,
+        }
+    }
+
     pub(super) fn check_native(&self, id: &str, rule: &Rule) -> Result<(), CoverageError> {
         let same_pin = self.blob == rule.pin;
         if same_pin && self.reach == rule.reach && self.policy == rule.policy {

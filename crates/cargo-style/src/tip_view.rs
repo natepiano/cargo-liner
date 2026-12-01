@@ -100,6 +100,10 @@ impl RepositoryTip {
         })
     }
 
+    pub(crate) fn crates(&self) -> impl Iterator<Item = &str> {
+        self.crates.iter().map(String::as_str)
+    }
+
     pub(crate) fn crate_of(&self, path: &str) -> &str {
         self.crates
             .iter()
@@ -219,6 +223,15 @@ pub(crate) fn under(path: &str, directory: &str) -> bool {
         || path
             .strip_prefix(directory.trim_end_matches('/'))
             .is_some_and(|part| part.starts_with('/'))
+}
+
+/// Join a repository directory and a name, as Python `PurePosixPath(directory) / name` does.
+pub(crate) fn join_repo(directory: &str, name: &str) -> String {
+    if matches!(directory, "." | "") {
+        name.to_owned()
+    } else {
+        format!("{directory}/{name}")
+    }
 }
 
 fn parent(path: &str) -> &str {

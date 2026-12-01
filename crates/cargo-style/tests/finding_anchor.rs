@@ -111,10 +111,10 @@ impl AnchorFixture {
     }
 
     fn run(&self, mut command: FixtureCommand, input: &[u8]) -> TestResult<Output> {
-        Ok(support::process::start(
+        Ok(support::parity::process::start(
             command
                 .env("HOME", self.ledger("home"))
-                .env_remove(support::STATE_DIRECTORY),
+                .env_remove(support::parity::STATE_DIRECTORY),
         )?
         .output_with_input(input)?)
     }

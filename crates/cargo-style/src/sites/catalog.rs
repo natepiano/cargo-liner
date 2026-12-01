@@ -13,6 +13,8 @@ use serde::Serialize;
 use super::frontmatter;
 use super::frontmatter::Field;
 use super::frontmatter::Fields;
+use crate::blob_reader::BlobReader;
+use crate::rule_snapshot;
 use crate::rule_snapshot::CandidateSurface;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -38,11 +40,25 @@ pub(crate) struct RulePolicy {
 }
 
 pub(crate) struct Rule {
-    pub(crate) id:      String,
-    pub(crate) pin:     String,
-    pub(crate) reach:   Reach,
-    pub(crate) policy:  RulePolicy,
-    pub(super) listing: Listing,
+    pub(crate) id:        String,
+    pub(crate) pin:       String,
+    pub(crate) reach:     Reach,
+    pub(crate) policy:    RulePolicy,
+    pub(super) listing:   Listing,
+    pub(crate) mechanism: String,
+    pub(crate) identity:  String,
+    pub(crate) mode:      ProposalMode,
+    path:                 PathBuf,
+    origin:               Origin,
+}
+
+/// How a rule's findings are proposed, from its `mode` field.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProposalMode {
+    /// `mode: propose`: every finding is a restructure proposal.
+    Restructure,
+    /// Each finding is proposed as its own kind.
+    FindingKind,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
@@ -239,6 +255,8 @@ impl Catalog {
         })
     }
 
+    pub(crate) fn global_rule_root(&self) -> &Path { Path::new(&self.global) }
+
     pub(crate) fn rule(&self, id: &str) -> Result<&Rule, CatalogFailure> {
         self.rules
             .iter()
@@ -256,6 +274,8 @@ impl Catalog {
             .iter()
             .filter(|rule| rule.policy.tier != Tier::Unclassified)
     }
+
+    pub(crate) fn rules(&self) -> impl Iterator<Item = &Rule> { self.rules.iter() }
 
     pub(super) fn listing_pins(&self) -> impl Iterator<Item = (&str, &str)> {
         self.rules
@@ -306,6 +326,12 @@ impl Rule {
         let text = std::str::from_utf8(&bytes).map_err(|error| fail(error.to_string()))?;
         let fields = frontmatter::parse(text).map_err(fail)?;
         let (policy, listing) = classify(&fields, origin, &path).map_err(fail)?;
+        let mechanism = scalar(&fields, "mechanism", "").map_err(fail)?.to_owned();
+        let mode = if scalar(&fields, "mode", "").map_err(fail)? == "propose" {
+            ProposalMode::Restructure
+        } else {
+            ProposalMode::FindingKind
+        };
         let pin = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
             .map_err(|error| fail(error.to_string()))?
             .to_string();
@@ -319,8 +345,54 @@ impl Rule {
             reach: reach.clone(),
             policy,
             listing,
+            mechanism,
+            mode,
+            identity: rule_snapshot::judgment_identity(text)
+                .map_err(|error| fail(error.to_string()))?,
+            path,
+            origin,
         })
     }
+
+    /// The rule file that the catalog read.
+    pub(crate) fn path(&self) -> &Path { &self.path }
+
+    /// Whether the rule lists its sites from a `candidates` block.
+    pub(crate) const fn has_candidates(&self) -> bool {
+        matches!(self.listing, Listing::Candidates(_))
+    }
+
+    pub(crate) fn historical_identity(&self, pin: &str) -> String {
+        self.read_historical_identity(pin).unwrap_or_default()
+    }
+
+    fn read_historical_identity(&self, pin: &str) -> Option<String> {
+        if pin.len() != 40
+            || !pin
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return None;
+        }
+        let root = self
+            .path
+            .ancestors()
+            .skip(1)
+            .find(|path| path.join(".git").exists())?;
+        let bytes = BlobReader::open(root).ok()?.raw_bytes(pin).ok()??;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let fields = frontmatter::parse(text).ok()?;
+        let _ = classify(&fields, self.origin, &self.path).ok()?;
+        rule_snapshot::judgment_identity(text).ok()
+    }
+}
+
+/// Whether a pinned rule text declares a tier D rule with `input_scope: manifest`.
+pub(crate) fn declares_manifest_scope(text: &str) -> bool {
+    frontmatter::parse(text).is_ok_and(|fields| {
+        values(&fields, "tier").is_ok_and(|tier| tier == ["D"])
+            && values(&fields, "input_scope").is_ok_and(|scope| scope == ["manifest"])
+    })
 }
 
 fn load_directory(

@@ -13,9 +13,9 @@ use crate::original_site::SourceCoordinate;
 use crate::same_declaration::Declaration;
 
 /// Where a finding's declaration is at the synced tip.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(super) enum DeclarationOutcome {
+pub(crate) enum DeclarationOutcome {
     #[serde(rename = "declaration_not_read")]
     NotRead,
     #[serde(rename = "declaration_in_place")]
@@ -79,18 +79,24 @@ pub(super) enum DeclarationOutcome {
 /// Whether an outcome rests on the outside-rename refusal in the same reply.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum OutsideEvidence {
+pub(crate) enum OutsideEvidence {
     #[serde(rename = "no_outside_evidence")]
     None,
     OutsideRenameNotProven,
 }
 
 /// The site evidence that a finding files with after its declaration reading.
+#[derive(Clone)]
 pub(super) enum FilingEvidence {
     Site(OriginalSite),
     WithoutHistory { path: String, line: usize },
     Refused(RefusedTransition),
     ApprovalUnobserved,
+}
+
+pub(crate) enum FilingEligibility {
+    Eligible,
+    Refused,
 }
 
 #[derive(Clone, Copy, Serialize)]

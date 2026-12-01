@@ -43,6 +43,15 @@ pub(super) struct JudgmentReader<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) enum RepetitionTarget<'a> {
+    Base,
+    ChangedAt {
+        commit: &'a str,
+        tip:    &'a RepositoryTip,
+    },
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct CellJudgmentPolicy<'a> {
     pub(super) identity: &'a str,
     pub(super) scope:    InputScope,
@@ -152,6 +161,67 @@ impl<'a> JudgmentReader<'a> {
         Ok((cell, HeldCoverage::NoCurrentHold))
     }
 
+    pub(super) fn repeats_at_base(
+        &mut self,
+        ledger: &mut CoverageLedger<'_>,
+        source: &mut FindingSource<'_>,
+        policy: CellJudgmentPolicy<'_>,
+        path: &str,
+        merged: &str,
+        target: RepetitionTarget<'_>,
+    ) -> Result<bool, CoverageError> {
+        let rows = ledger.judgments(policy.identity, path)?;
+        let removals = self.removals(source, &rows)?;
+        let rows = surviving_rows(source, &rows, &removals)?;
+        let Some(first) = rows.first() else {
+            return Ok(false);
+        };
+        for row in &rows {
+            if row.verdict == Verdict::Removed {
+                break;
+            }
+            if row.declared != first.declared
+                || !self.pins.current_text_matches(policy.identity, &row.pin)?
+            {
+                continue;
+            }
+            let HistoricalCommit::Present(judged) = historical_commit(source, &row.commit)? else {
+                return Ok(false);
+            };
+            if !source.is_ancestor(&judged, self.covered.commit)?
+                || !source.is_ancestor(&judged, merged)?
+            {
+                return Ok(false);
+            }
+            let comparison = JudgmentComparison {
+                judgment:          row,
+                historical_commit: &judged,
+                covered_commit:    self.covered.commit,
+                tip:               self.covered.tip,
+                scope:             policy.scope,
+                family:            policy.family,
+            };
+            if !self.comparison.matches(source, path, comparison)? {
+                return Ok(false);
+            }
+            return match target {
+                RepetitionTarget::Base => Ok(true),
+                RepetitionTarget::ChangedAt { commit, tip } => {
+                    let changed = JudgmentComparison {
+                        judgment: row,
+                        historical_commit: &judged,
+                        covered_commit: commit,
+                        tip,
+                        scope: policy.scope,
+                        family: policy.family,
+                    };
+                    Ok(!self.comparison.matches(source, path, changed)?)
+                },
+            };
+        }
+        Ok(false)
+    }
+
     fn removals(
         &self,
         source: &mut FindingSource<'_>,
@@ -217,7 +287,10 @@ fn branch_removes(
     Ok(source.tip(&branch)?.entry(path).is_none())
 }
 
-fn branch_commit(source: &mut FindingSource<'_>, branch: &str) -> Result<String, CoverageError> {
+pub(super) fn branch_commit(
+    source: &mut FindingSource<'_>,
+    branch: &str,
+) -> Result<String, CoverageError> {
     let CommitResolution::Resolved(commit) = source.resolve_commit(branch)? else {
         return Err(CoverageError::MissingBranch(branch.to_owned()));
     };

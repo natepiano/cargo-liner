@@ -10,6 +10,7 @@ import subprocess
 import sys
 from contextlib import closing
 from pathlib import Path
+from typing import cast
 
 from scripts.style import candidate_generators, rules
 from scripts.style.git_process import GitReadFailed, LedgerError
@@ -19,6 +20,7 @@ from scripts.style.style_ledger import Ledger, ListedSite, MIGRATIONS
 REGEX = "global:rust/marker.md"
 LOCAL = "local:docs/focus/style/marker.md"
 LOOKBEHIND = "local:docs/style/lookbehind.md"
+SCHEMA = 2
 STAMP = "2026-01-01T00:00:00+00:00"
 MARKER_RULE = r"""---
 tier: B
@@ -194,20 +196,71 @@ def reply(ledger: Ledger, checkout: Path, rule: str, unavailable: str = "") -> R
     definition = next(definition for definition in rules.load_rules(checkout) if definition.rule_id == rule)
     tip = ledger.synced_commit()
     envelope: Reply = {
-        "schema": 1,
+        "schema": SCHEMA,
         "rule": rule,
-        "observed": {"synced_tip": tip, "rule_pin": definition.blob, "ledger_revision": "absent"},
+        "observed": {"tip": tip, "rule_pin": definition.blob, "ledger_revision": "absent"},
     }
     if unavailable:
         return {**envelope, "status": "unavailable", "reason": unavailable}
     rows: list[dict[str, object]] = []
     for site in listed(ledger, checkout, rule):
         blob_id = git(ledger.repo, "rev-parse", f"{tip}:{site.path}")
-        rows.append({
-            "file": site.path, "line": site.line,
-            "site_id": site_id(rule, definition.blob, site.path, blob_id, site.line, site.text),
-        })
+        rows.append(site_row(rule, definition.blob, site.path, blob_id, site.line, site.text))
     return {**envelope, "status": "listed", "sites": rows}
+
+
+def site_row(rule: str, pin: str, path: str, blob_id: str, line: int, text: str) -> dict[str, object]:
+    return {"file": path, "line": line, "text": text, "site_id": site_id(rule, pin, path, blob_id, line, text)}
+
+
+def all_reply(repo: Path, oracle_path: Path, checkout: Path) -> Reply:
+    """The `--all` reply: the markers and rows that Python `_refresh_candidate_sites` writes at the synced tip."""
+    with Ledger(repo, oracle_path) as oracle:
+        tip = oracle.synced_commit()
+        _ = listed(oracle, checkout, REGEX)
+    with closing(sqlite3.connect(oracle_path)) as connection:
+        markers = cast(list[tuple[str, str]], connection.execute(
+            "SELECT rule, rule_blob FROM listed_rules WHERE tip = ? ORDER BY rule", (tip,)).fetchall())
+        stored = cast(list[tuple[str, str, int, str]], connection.execute(
+            "SELECT rule, path, line, text FROM listed_sites WHERE tip = ? ORDER BY rule, path, line, text",
+            (tip,)).fetchall())
+    pins = dict(markers)
+    rows: dict[str, list[dict[str, object]]] = {rule: [] for rule in pins}
+    for rule, path, line, text in stored:
+        rows[rule].append(site_row(rule, pins[rule], path, git(repo, "rev-parse", f"{tip}:{path}"), line, text))
+    return {"schema": SCHEMA, "observed": {"tip": tip, "rule_pins": pins, "ledger_revision": "absent"},
+            "rules": rows}
+
+
+def all_success(name: str, ledger: str, checkout: str, expected: Reply, tip: str = "") -> Case:
+    case: Case = {
+        "name": name, "ledger": ledger, "checkout": checkout, "rule": "--all",
+        "settings": {"kind": "default"}, "expected": {"kind": "reply", "value": expected},
+    }
+    if tip:
+        case["tip"] = tip
+    return case
+
+
+def all_replies(root: Path, next_tip: str) -> list[Case]:
+    repo = root / "repo"
+    synced = root / "all oracle.sqlite"
+    copy_ledger(root / "fresh ledger.sqlite", synced)
+    named = root / "all named oracle.sqlite"
+    copy_ledger(root / "fresh ledger.sqlite", named)
+    set_synced_commit(named, next_tip)
+    missing = "0" * 40
+    return [
+        all_success("all listing rules at the synced tip", "fresh ledger.sqlite", "repo",
+                    all_reply(repo, synced, repo)),
+        all_success("all listing rules at a named commit", "fresh ledger.sqlite", "repo",
+                    all_reply(repo, named, repo), next_tip),
+        {
+            "name": "a named commit that does not resolve", "ledger": "fresh ledger.sqlite", "checkout": "repo",
+            "rule": "--all", "tip": missing, "settings": {"kind": "default"},
+            "expected": {"kind": "failure", "fragments": [f"commit {missing} is unavailable"]},
+        },
+    ]
 
 
 def success(name: str, ledger: str, checkout: str, expected: Reply,
@@ -410,7 +463,8 @@ def main(root: Path) -> None:
     assert definition.candidates is not None
     working = candidate_generators.gen_regex(definition.candidates, repo)
     assert any(row.file == "src/untracked.rs" for row in working.candidates), working
-    cases = regex_replies(root, tip, next_tip) + configured_replies(root) + legacy_replies(root, tip)
+    cases = (regex_replies(root, tip, next_tip) + configured_replies(root) + legacy_replies(root, tip)
+             + all_replies(root, next_tip))
     with Ledger(repo, root / "oracle.sqlite") as oracle:
         reason = "unsupported_generator"
         cases.append(success(reason, "ignore change.sqlite", "unsupported",

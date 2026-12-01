@@ -48,6 +48,12 @@ pub(crate) struct Footprint {
     uncertain: Vec<String>,
 }
 
+impl Footprint {
+    pub(crate) fn files(&self) -> &[String] { &self.files }
+
+    pub(crate) fn uncertain(&self) -> &[String] { &self.uncertain }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FootprintError {
     #[error(transparent)]
@@ -100,10 +106,34 @@ impl FootprintPaths {
     }
 }
 
+/// The commits a footprint reads: the synced tip, then a base that differs from it.
+struct FootprintCommits {
+    synced_tip: String,
+    base:       FootprintBase,
+}
+
+impl FootprintCommits {
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        let base = match &self.base {
+            FootprintBase::SyncedOnly => None,
+            FootprintBase::WithBase(commit) => Some(commit),
+        };
+        std::iter::once(&self.synced_tip).chain(base)
+    }
+
+    /// The last commit the footprint reads: the base, or the synced tip without one.
+    fn last(&self) -> &str {
+        match &self.base {
+            FootprintBase::SyncedOnly => &self.synced_tip,
+            FootprintBase::WithBase(commit) => commit,
+        }
+    }
+}
+
 /// The source reads and checkout inputs shared by every footprint in one request.
 pub(crate) struct FootprintReader<'a> {
     crates:       CheckoutCrates<'a>,
-    commits:      Vec<String>,
+    commits:      FootprintCommits,
     classifiers:  RenameClassifiers,
     unread_path:  Regex,
     names:        HashMap<String, Vec<NamedVersion>>,
@@ -118,12 +148,11 @@ impl<'a> FootprintReader<'a> {
         synced_tip: String,
         base: FootprintBase,
     ) -> Result<Self, FootprintError> {
-        let mut commits = vec![synced_tip];
-        if let FootprintBase::WithBase(commit) = base
-            && commits[0] != commit
-        {
-            commits.push(commit);
-        }
+        let base = match base {
+            FootprintBase::WithBase(commit) if commit == synced_tip => FootprintBase::SyncedOnly,
+            base => base,
+        };
+        let commits = FootprintCommits { synced_tip, base };
         Ok(Self {
             crates: CheckoutCrates::new(checkout),
             commits,
@@ -163,7 +192,10 @@ impl<'a> FootprintReader<'a> {
             FindingChange::QualifiedRename { old } => {
                 self.add_qualified_paths(source, old, &mut files)?;
             },
-            FindingChange::ModuleOwners => self.add_owners(source, path, &mut files)?,
+            FindingChange::ModuleOwners => {
+                self.add_owners(source, path, &mut files)?;
+                self.add_split_destinations(source, finding, &mut files)?;
+            },
             FindingChange::RecordedPaths => {},
         }
         for need in &finding.needs {
@@ -173,6 +205,31 @@ impl<'a> FootprintReader<'a> {
             files:     files.paths,
             uncertain: uncertain.paths,
         })
+    }
+
+    fn add_split_destinations(
+        &self,
+        source: &mut FindingSource<'_>,
+        finding: &HeldRename,
+        files: &mut FootprintPaths,
+    ) -> Result<(), FootprintError> {
+        let base = self.commits.last();
+        let mut existing = Vec::new();
+        for path in self
+            .classifiers
+            .split_destinations(&finding.anchor.path, &finding.edit)
+            .map_err(FootprintError::classify_finding)?
+        {
+            if source.blob(base, &path)?.is_some() {
+                existing.push(path);
+            } else {
+                files.add(&path);
+            }
+        }
+        for path in existing {
+            files.add(&path);
+        }
+        Ok(())
     }
 
     fn add_move_sites(
@@ -294,7 +351,7 @@ impl<'a> FootprintReader<'a> {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut paths = FootprintPaths::default();
-                for commit in &self.commits {
+                for commit in self.commits.iter() {
                     let search = NamingSearch::Footprint(SearchFiles::RustAndMarkdown);
                     for path in source.paths_naming(commit, name, search)?.iter() {
                         paths.add(path);
@@ -319,7 +376,7 @@ impl<'a> FootprintReader<'a> {
             Entry::Vacant(entry) => {
                 let mut versions = Vec::new();
                 let mut seen = HashSet::new();
-                for commit in &self.commits {
+                for commit in self.commits.iter() {
                     let search = NamingSearch::Footprint(SearchFiles::Rust);
                     for path in source.paths_naming(commit, name, search)?.iter() {
                         let blob = source.candidate_blob(commit, path)?;

@@ -11,9 +11,13 @@ mod built_renames;
 mod declaration_reader;
 mod outcome;
 
+pub(crate) use self::approvals::Answer;
 pub(crate) use self::approvals::ApprovalFailure;
 pub(crate) use self::approvals::ApprovalSnapshot;
 pub(crate) use self::declaration_reader::DeclarationAnswer;
 pub(crate) use self::declaration_reader::DeclarationFailure;
 pub(crate) use self::declaration_reader::DeclarationInput;
 pub(crate) use self::declaration_reader::DeclarationReader;
+pub(crate) use self::outcome::DeclarationOutcome;
+pub(crate) use self::outcome::FilingEligibility;
+pub(crate) use self::outcome::OutsideEvidence;

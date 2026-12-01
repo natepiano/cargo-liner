@@ -8,10 +8,14 @@ use super::ledger::SitesLedgerFailure;
 use super::regex_sites::RegexFailure;
 use super::source_tree::SourceReadFailure;
 use crate::finding_source::FindingSourceFailure;
+use crate::ledger_read::LedgerReadFailure;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SitesFailure {
-    #[error("usage: cargo style sites --repo PATH --ledger PATH [--checkout PATH] RULE")]
+    #[error(
+        "usage: cargo style sites --repo PATH --ledger PATH [--checkout PATH] [--tip COMMIT] \
+         (RULE | --all)"
+    )]
     Arguments,
     #[error(transparent)]
     Catalog(#[from] CatalogFailure),
@@ -70,4 +74,8 @@ pub(crate) enum SitesFailure {
     Encode(#[from] serde_json::Error),
     #[error("cannot write the sites reply")]
     Output(#[from] io::Error),
+}
+
+impl From<LedgerReadFailure> for SitesFailure {
+    fn from(failure: LedgerReadFailure) -> Self { Self::Ledger(failure.into()) }
 }

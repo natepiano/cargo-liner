@@ -1,5 +1,7 @@
 //! Handle the `finding` command and write its single JSON reply.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::io::Error;
@@ -7,6 +9,7 @@ use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
+use rusqlite::Connection;
 use serde::Serialize;
 
 use super::constants::FINDING_LEDGER_FLAG;
@@ -23,6 +26,7 @@ use crate::declaration_reading::DeclarationAnswer;
 use crate::declaration_reading::DeclarationFailure;
 use crate::declaration_reading::DeclarationInput;
 use crate::declaration_reading::DeclarationReader;
+use crate::declaration_reading::FilingEligibility;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_anchor::NeedsJudgmentReason;
 use crate::finding_source::CommitResolution;
@@ -32,7 +36,9 @@ use crate::footprint::Footprint;
 use crate::footprint::FootprintBase;
 use crate::footprint::FootprintError;
 use crate::footprint::FootprintReader;
+use crate::ledger_read::BuiltRow;
 use crate::ledger_read::FindingLookup;
+use crate::ledger_read::HeldAnchor;
 use crate::ledger_read::HeldRename;
 use crate::ledger_read::HeldSite;
 use crate::ledger_read::LedgerReadFailure;
@@ -328,14 +334,137 @@ impl FindingProof {
     }
 }
 
-struct RuleFindingReader {
+pub(crate) struct RuleFindingReader {
     site:         SiteReader,
     relocation:   RelocationReader,
     outside:      OutsideReader,
     declarations: DeclarationReader,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum FilingSites<'a> {
+    Ledger,
+    Projected(ProjectedSites<'a>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ProjectedSites<'a> {
+    held:  &'a HashMap<String, HeldSite>,
+    built: &'a [BuiltRow],
+}
+
+impl<'a> ProjectedSites<'a> {
+    pub(crate) const fn new(held: &'a HashMap<String, HeldSite>, built: &'a [BuiltRow]) -> Self {
+        Self { held, built }
+    }
+
+    pub(crate) const fn built(self) -> &'a [BuiltRow] { self.built }
+}
+
+impl<'a> FilingSites<'a> {
+    fn projected(self, id: &str) -> Option<&'a HeldSite> {
+        match self {
+            Self::Ledger => None,
+            Self::Projected(sites) => sites.held.get(id),
+        }
+    }
+}
+
+pub(crate) fn eligible_filing_sites(
+    connection: &Connection,
+    source: &mut FindingSource<'_>,
+    tip: &str,
+    ids: &[String],
+    rules: &RuleSnapshot,
+    sites: FilingSites<'_>,
+) -> Result<HashSet<String>, FindingFailure> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let (findings, built) = match sites {
+        FilingSites::Ledger => LedgerSnapshot::read_sites_in(connection, tip, ids)?,
+        FilingSites::Projected(sites) => {
+            let missing: Vec<_> = ids
+                .iter()
+                .filter(|id| !sites.held.contains_key(*id))
+                .cloned()
+                .collect();
+            let findings = if missing.is_empty() {
+                Vec::new()
+            } else {
+                LedgerSnapshot::read_site_rows_in(connection, tip, &missing)?
+            };
+            (findings, sites.built.to_vec())
+        },
+    };
+    let mut reader = RuleFindingReader::new(rules.clone(), ApprovalSnapshot::default(), built);
+    let mut stored = findings.iter();
+    let mut eligible = HashSet::new();
+    for id in ids {
+        let held = sites.projected(id).or_else(|| match stored.next() {
+            Some(FindingLookup::Held(held)) => Some(held),
+            _ => None,
+        });
+        if let Some(held) = held
+            && matches!(
+                reader.filing_eligibility(held, tip, source)?,
+                FilingEligibility::Eligible
+            )
+        {
+            let _ = eligible.insert(id.clone());
+        }
+    }
+    Ok(eligible)
+}
+
 impl RuleFindingReader {
+    pub(crate) fn new(
+        rules: RuleSnapshot,
+        approvals: ApprovalSnapshot,
+        built: Vec<BuiltRow>,
+    ) -> Self {
+        Self {
+            site:         SiteReader::new(rules),
+            relocation:   RelocationReader::default(),
+            outside:      OutsideReader::default(),
+            declarations: DeclarationReader::new(approvals, built),
+        }
+    }
+
+    pub(crate) fn declaration(
+        &mut self,
+        held: &HeldSite,
+        tip: &str,
+        source: &mut FindingSource<'_>,
+    ) -> Result<(FindingAnchor, DeclarationAnswer, OutsideRename), FindingFailure> {
+        let (anchor, proof) = self.prove(held, tip, source)?;
+        Ok((anchor, proof.declaration, proof.outside_rename))
+    }
+
+    pub(crate) fn filing_eligibility(
+        &mut self,
+        held: &HeldSite,
+        tip: &str,
+        source: &mut FindingSource<'_>,
+    ) -> Result<FilingEligibility, FindingFailure> {
+        let (_, answer, _) = self.declaration(held, tip, source)?;
+        Ok(answer.filing_eligibility())
+    }
+
+    pub(crate) fn prove_anchor(
+        finding: &HeldAnchor,
+        source: &mut FindingSource<'_>,
+    ) -> Result<FindingAnchor, FindingSourceFailure> {
+        match FindingAnchor::prove(finding, source) {
+            Err(FindingSourceFailure::GitText {
+                command: "diff", ..
+            }) => Ok(FindingAnchor::NeedsJudgment {
+                reason: NeedsJudgmentReason::UnreadableProof,
+            }),
+            result => result,
+        }
+    }
+
     fn prove(
         &mut self,
         held: &HeldSite,
@@ -344,14 +473,7 @@ impl RuleFindingReader {
     ) -> Result<(FindingAnchor, RuleFindingAnswers), FindingFailure> {
         let synced = SiteReader::read_synced_tip(source, tip)?;
         let finding = &held.finding.anchor;
-        let anchor = match FindingAnchor::prove(finding, source) {
-            Err(FindingSourceFailure::GitText {
-                command: "diff", ..
-            }) => FindingAnchor::NeedsJudgment {
-                reason: NeedsJudgmentReason::UnreadableProof,
-            },
-            result => result?,
-        };
+        let anchor = Self::prove_anchor(finding, source)?;
         let original_site = self
             .site
             .prove(source, &synced, finding, &anchor, &held.site)?;

@@ -7,6 +7,7 @@ use std::path::Path;
 
 use rusqlite::Connection;
 use rusqlite::Error;
+use rusqlite::types::Type;
 use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
@@ -16,7 +17,6 @@ use super::catalog::Catalog;
 use super::catalog::Generator;
 use super::catalog::Listing;
 use super::catalog::Rule;
-use super::constants::HEX_DIGITS;
 use super::failure::SitesFailure;
 use super::ledger;
 use super::ledger::ListedCoordinate;
@@ -37,6 +37,7 @@ use super::site_scope::SiteScope;
 use super::source_tree::SourceTree;
 use super::trait_sites;
 use super::type_sites;
+use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::tip_view::RepositoryTip;
 
@@ -99,6 +100,7 @@ impl<'a> CommittedSites<'a, '_> {
         connection: &Connection,
         commit: &str,
         tip: &RepositoryTip,
+        projection: SiteProjection,
     ) -> Result<SiteMembership, SitesFailure> {
         let regex_tool = OnceCell::new();
         if self.catalog.has_regex_generator() {
@@ -109,12 +111,13 @@ impl<'a> CommittedSites<'a, '_> {
                 .map_err(SitesLedgerFailure::from)?,
             ListedMembership::KeepRows
         ) {
-            return Ok(SiteMembership::read_legacy(connection, commit)
+            return Ok(SiteMembership::read_legacy(connection, commit, projection)
                 .map_err(SitesLedgerFailure::from)?);
         }
         let scope = self.scope()?;
         let mut manifests = ManifestBlobs::new(self.tree);
-        let mut membership = self.generator_membership(&scope, &regex_tool, &mut manifests)?;
+        let mut membership =
+            self.generator_membership(&scope, &regex_tool, &mut manifests, projection)?;
         if self.catalog.prefilter_rules().next().is_some() {
             let universe = membership.universe(tip.rust_paths());
             prefilter_sites::enumerate(
@@ -123,13 +126,44 @@ impl<'a> CommittedSites<'a, '_> {
                 self.catalog,
                 &universe,
                 |rule, line| {
-                    membership.include(&rule.id, line.path.to_owned());
+                    membership.add(
+                        &rule.id,
+                        ListedCoordinate {
+                            path: line.path.to_owned(),
+                            line: line.number,
+                            text: line.text.to_owned(),
+                        },
+                    );
                 },
             )?;
         }
         // Python inserts `listed_rules` after it enumerates all sites.
         ledger::validate_listing_keys(self.catalog)?;
         Ok(membership)
+    }
+
+    /// The sites of every listing rule at `commit`, by rule, with the full-refresh refusal of
+    /// Python `_refresh_candidate_sites`.
+    pub(super) fn listed_rules(
+        self,
+        connection: &Connection,
+        commit: &str,
+        tip: &RepositoryTip,
+    ) -> Result<BTreeMap<String, Vec<Site>>, SitesFailure> {
+        let tree = self.tree;
+        let catalog = self.catalog;
+        let membership = self.membership(connection, commit, tip, SiteProjection::Coordinates)?;
+        catalog
+            .listing_pins()
+            .map(|(rule, pin)| {
+                let sites = membership
+                    .coordinates(rule)
+                    .cloned()
+                    .map(|coordinate| site(tree, rule, pin, coordinate))
+                    .collect::<Result<_, _>>()?;
+                Ok((rule.to_owned(), sites))
+            })
+            .collect()
     }
 
     fn scope(&mut self) -> Result<SiteScope<'a>, SitesFailure> {
@@ -144,7 +178,8 @@ impl<'a> CommittedSites<'a, '_> {
         manifests: &mut ManifestBlobs<'_>,
     ) -> Result<Vec<ListedCoordinate>, SitesFailure> {
         let scope = self.scope()?;
-        let membership = self.generator_membership(&scope, regex_tool, manifests)?;
+        let membership =
+            self.generator_membership(&scope, regex_tool, manifests, SiteProjection::Paths)?;
         let universe = membership.universe(scope.rust_paths());
         let mut coordinates = Vec::new();
         prefilter_sites::enumerate(
@@ -172,15 +207,14 @@ impl<'a> CommittedSites<'a, '_> {
         scope: &SiteScope<'_>,
         regex_tool: &OnceCell<RegexTool>,
         manifests: &mut ManifestBlobs<'_>,
+        projection: SiteProjection,
     ) -> Result<SiteMembership, SitesFailure> {
-        let mut membership = SiteMembership::default();
+        let mut membership = SiteMembership::new(projection);
         for (rule, generator) in self.catalog.generator_rules() {
             let coordinates = self.generate(rule, generator, scope, regex_tool, manifests)?;
-            membership
-                .paths
-                .entry(rule.id.clone())
-                .or_default()
-                .extend(coordinates.into_iter().map(|coordinate| coordinate.path));
+            for coordinate in coordinates {
+                membership.add(&rule.id, coordinate);
+            }
         }
         Ok(membership)
     }
@@ -258,6 +292,7 @@ impl Catalog {
         commit: &str,
         source: &mut FindingSource<'_>,
         tip: &RepositoryTip,
+        projection: SiteProjection,
     ) -> Result<SiteMembership, SitesFailure> {
         let tree = SourceTree::read(source, commit)?;
         CommittedSites {
@@ -266,17 +301,38 @@ impl Catalog {
             tree: &tree,
             catalog: self,
         }
-        .membership(connection, commit, tip)
+        .membership(connection, commit, tip, projection)
     }
 }
 
-/// Paths that have a listed site at the synced tip, by rule.
-#[derive(Default)]
+#[derive(Clone, Copy)]
+pub(crate) enum SiteProjection {
+    Paths,
+    Coordinates,
+}
+
+enum SiteCoordinates {
+    Retained(BTreeMap<String, BTreeSet<ListedCoordinate>>),
+    Omitted,
+}
+
+/// Sites at the synced tip, by rule.
 pub(crate) struct SiteMembership {
-    paths: BTreeMap<String, BTreeSet<String>>,
+    paths:       BTreeMap<String, BTreeSet<String>>,
+    coordinates: SiteCoordinates,
 }
 
 impl SiteMembership {
+    const fn new(projection: SiteProjection) -> Self {
+        Self {
+            paths:       BTreeMap::new(),
+            coordinates: match projection {
+                SiteProjection::Paths => SiteCoordinates::Omitted,
+                SiteProjection::Coordinates => SiteCoordinates::Retained(BTreeMap::new()),
+            },
+        }
+    }
+
     pub(crate) fn paths(&self, rule: &str) -> impl Iterator<Item = &str> {
         self.paths
             .get(rule)
@@ -293,6 +349,24 @@ impl SiteMembership {
         }
     }
 
+    fn add(&mut self, rule: &str, coordinate: ListedCoordinate) {
+        if let SiteCoordinates::Retained(coordinates) = &mut self.coordinates {
+            coordinates
+                .entry(rule.to_owned())
+                .or_default()
+                .insert(coordinate.clone());
+        }
+        self.include(rule, coordinate.path);
+    }
+
+    pub(crate) fn coordinates(&self, rule: &str) -> impl Iterator<Item = &ListedCoordinate> {
+        let coordinates = match &self.coordinates {
+            SiteCoordinates::Retained(coordinates) => coordinates.get(rule),
+            SiteCoordinates::Omitted => None,
+        };
+        coordinates.into_iter().flatten()
+    }
+
     fn universe<'p>(&self, rust_paths: impl Iterator<Item = &'p str>) -> BTreeSet<String> {
         rust_paths
             .map(str::to_owned)
@@ -300,17 +374,31 @@ impl SiteMembership {
             .collect()
     }
 
-    fn read_legacy(connection: &Connection, commit: &str) -> Result<Self, Error> {
-        let mut statement =
-            connection.prepare("SELECT DISTINCT rule,path FROM listed_sites WHERE tip=?1")?;
-        let mut membership = Self::default();
+    fn read_legacy(
+        connection: &Connection,
+        commit: &str,
+        projection: SiteProjection,
+    ) -> Result<Self, Error> {
+        let query = match projection {
+            SiteProjection::Paths => "SELECT DISTINCT rule,path FROM listed_sites WHERE tip=?1",
+            SiteProjection::Coordinates => {
+                "SELECT rule,path,line,text FROM listed_sites WHERE tip=?1"
+            },
+        };
+        let mut statement = connection.prepare(query)?;
+        let mut membership = Self::new(projection);
         let mut rows = statement.query([commit])?;
         while let Some(row) = rows.next()? {
-            membership
-                .paths
-                .entry(row.get(0)?)
-                .or_default()
-                .insert(row.get(1)?);
+            let rule = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|error| Error::FromSqlConversionFailure(0, Type::Text, Box::new(error)))?;
+            match projection {
+                SiteProjection::Paths => membership.include(rule, row.get(1)?),
+                SiteProjection::Coordinates => {
+                    membership.add(rule, ListedCoordinate::read(row, 1)?);
+                },
+            }
         }
         Ok(membership)
     }
@@ -333,6 +421,8 @@ pub(super) enum UnavailableReason {
 pub(super) struct Site {
     file: String,
     line: usize,
+    /// The stored display text, as Python keeps it in `listed_sites.text`.
+    text: String,
     #[serde(rename = "site_id")]
     id:   String,
 }
@@ -357,14 +447,7 @@ fn site(
     Ok(Site {
         file: coordinate.path,
         line: coordinate.line,
-        id:   hexadecimal(&Sha256::digest(identity)),
+        text: coordinate.text,
+        id:   facts::hexadecimal(&Sha256::digest(identity)),
     })
-}
-
-fn hexadecimal(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0f])
-        .map(|nibble| char::from(HEX_DIGITS[usize::from(nibble)]))
-        .collect()
 }

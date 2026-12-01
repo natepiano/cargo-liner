@@ -3,16 +3,12 @@
 use std::env;
 use std::fs;
 use std::io;
-use std::path::Component;
-use std::path::MAIN_SEPARATOR_STR;
 use std::path::Path;
 use std::path::PathBuf;
-use std::str;
 use std::thread;
 use std::time::Instant;
 
 use gix::ObjectId;
-use gix::config::path::interpolate;
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
 use rusqlite::OptionalExtension;
@@ -23,6 +19,8 @@ use crate::cache_constants::FACT_DATABASE_NAME;
 use crate::constants::BUSY_TIMEOUT;
 use crate::constants::WAL_RETRY_INTERVAL;
 use crate::facts::FactReading;
+use crate::home_path;
+use crate::home_path::HomePathError;
 use crate::sqlite_read;
 use crate::sqlite_read::DatabaseFiles;
 use crate::sqlite_read::DatabaseReadMode;
@@ -237,43 +235,20 @@ fn database_path(common_dir: &Path) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("the Git common directory has no parent"))?;
     let state = match env::var_os(STATE_DIRECTORY) {
         Some(path) => expand_home(path.as_ref())?,
-        None => home_directory()?.join(".local/state/style"),
+        None => home_path::directory()?.join(".local/state/style"),
     };
     let directory = state.join(main_repository.file_name().unwrap_or_default());
     Ok(directory.join(FACT_DATABASE_NAME))
 }
 
 fn expand_home(path: &Path) -> io::Result<PathBuf> {
-    let mut components = path.components();
-    let first = match components.next() {
-        Some(Component::CurDir) => components.next(),
-        first => first,
-    };
-    let Some(Component::Normal(first)) = first else {
-        return Ok(path.to_owned());
-    };
-    let Some(user) = first.as_encoded_bytes().strip_prefix(b"~") else {
-        return Ok(path.to_owned());
-    };
-    let home = if user.is_empty() {
-        home_directory()?
-    } else {
-        let user = str::from_utf8(user).map_err(io::Error::other)?;
-        interpolate::home_for_user(user).ok_or_else(|| {
-            io::Error::other(format!(
-                "cannot expand the home directory in {STATE_DIRECTORY}"
-            ))
-        })?
-    };
-    Ok(home.join(components.as_path()))
-}
-
-fn home_directory() -> io::Result<PathBuf> {
-    match env::var_os("HOME") {
-        Some(home) if home.is_empty() => Ok(PathBuf::from(MAIN_SEPARATOR_STR)),
-        Some(home) => Ok(home.into()),
-        None => dirs::home_dir().ok_or_else(|| io::Error::other("cannot find the home directory")),
-    }
+    home_path::expand(path).map_err(|error| match error {
+        HomePathError::MissingHome(error) => error,
+        HomePathError::InvalidUser(error) => io::Error::other(error),
+        HomePathError::UnknownUser | HomePathError::UserLookup => io::Error::other(format!(
+            "cannot expand the home directory in {STATE_DIRECTORY}"
+        )),
+    })
 }
 
 fn enable_wal(database: &Connection) -> Result<(), CacheFailure> {

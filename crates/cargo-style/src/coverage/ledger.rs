@@ -38,6 +38,9 @@ pub(super) enum Verdict {
 }
 
 pub(super) struct Judgment {
+    pub(super) id:          i64,
+    pub(super) ticket:      String,
+    pub(super) recorded_at: String,
     pub(super) pin:         String,
     pub(super) commit:      String,
     pub(super) fingerprint: String,
@@ -84,6 +87,9 @@ impl Judgment {
             },
         };
         Ok(Self {
+            id: row.get("id")?,
+            ticket: text("ticket")?,
+            recorded_at: text("recorded_at")?,
             pin: text("rule_blob")?,
             commit: ledger_read::read_revision(row, ACTIVE_JUDGMENTS, &key, "commit")?,
             fingerprint: text("input_fingerprint")?,
@@ -119,7 +125,10 @@ pub(super) struct CoverageLedger<'a> {
 }
 
 impl<'a> CoverageLedger<'a> {
-    fn read(connection: &'a Connection, commit: &str) -> Result<Self, LedgerReadFailure> {
+    pub(super) fn read(
+        connection: &'a Connection,
+        commit: &str,
+    ) -> Result<Self, LedgerReadFailure> {
         let branch: String =
             connection.query_row("SELECT style_branch FROM sync WHERE id=1", [], |row| {
                 row.get(0)
@@ -132,7 +141,7 @@ impl<'a> CoverageLedger<'a> {
         Ok(Self {
             sync: SyncPoint { commit: commit.to_owned(), style_branch },
             judgments: connection.prepare(
-                "SELECT id,rule_blob,input_fingerprint,\"commit\",verdict,input_scope,declared_scope,read_files \
+                "SELECT id,ticket,recorded_at,rule_blob,input_fingerprint,\"commit\",verdict,input_scope,declared_scope,read_files \
                  FROM active_judgments WHERE rule=?1 AND path=?2 ORDER BY recorded_at DESC,id DESC",
             )?,
             inactive: connection.prepare(

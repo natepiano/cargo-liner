@@ -75,6 +75,8 @@ pub(crate) const FINDING_REPLY_SCHEMA: u32 = 5;
 pub(crate) const PROTOCOL_VERSION: u32 = 1;
 
 // python token reader
+/// The words of the one attribute that gates an item to test builds.
+pub(crate) const CFG_TEST_WORDS: [&str; 7] = ["#", "[", "cfg", "(", "test", ")", "]"];
 /// The Python `PUNCTUATION` alternatives of two characters, in pattern order.
 pub(crate) const PUNCTUATION_PAIRS: [[char; 2]; 9] = [
     [':', ':'],
@@ -91,6 +93,10 @@ pub(crate) const PUNCTUATION_PAIRS: [[char; 2]; 9] = [
 pub(crate) const PUNCTUATION_SINGLES: &str = "{}()[];:,.<>!&|+*/%=-?#@'$^~";
 /// The token value that the Python reader gives a block comment with no end.
 pub(crate) const UNTERMINATED_COMMENT: &str = "unterminated comment";
+
+// revision display
+pub(crate) const SHORT_COMMIT_WIDTH: usize = 7;
+pub(crate) const SHORT_RULE_BLOB_WIDTH: usize = 8;
 
 // rule components
 pub(crate) const UNCOVERED: &str = "#uncovered";
