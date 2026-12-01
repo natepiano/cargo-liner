@@ -418,6 +418,7 @@ fn checkout_ranges_are_disjoint<'claim>(
                     previous,
                     candidate,
                     tip,
+                    target,
                     &[previous, target, observed_claim_head(claim)],
                 )
     })

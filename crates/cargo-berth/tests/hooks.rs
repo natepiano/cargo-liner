@@ -1511,6 +1511,138 @@ fn pre_tool_use_offers_a_phase_identity_claim_that_lets_the_edit_pass() -> TestR
     assert_hook_output(&retried, 0, b"", b"")
 }
 
+/// Claim `home.rs` and `other.rs` in the home worktree under two phase identities of the
+/// director, and claim `phase.rs` under the bare session in a linked phase worktree.
+///
+/// It returns the home and the two home reservations, under `director.phase-10` and
+/// `director.phase-12`.
+fn two_phase_identities_hold_the_home_worktree(
+    repository: &TempDir,
+) -> TestResult<(TempDir, String, String)> {
+    let home = repository.path();
+    let mut home_reservations = Vec::new();
+    for (path, phase_session) in [
+        ("file:home.rs", "director.phase-10"),
+        ("file:other.rs", "director.phase-12"),
+    ] {
+        let claimed = run_berth_with_session(
+            home,
+            &["claim", path, "--run", FIRST_RUN, "--json"],
+            phase_session,
+        )?;
+        require_success(&claimed, "phase identity claim in the home worktree")?;
+        home_reservations.push(claimed_reservation_id(&claimed)?);
+    }
+    let (phase_directory, phase_root) = add_worktree(repository, "phase-11")?;
+    let phase_claim = run_berth_with_session(
+        &phase_root,
+        &["claim", "file:phase.rs", "--run", SECOND_RUN, "--json"],
+        "director",
+    )?;
+    require_success(&phase_claim, "session claim in the phase worktree")?;
+    let [phase_10, phase_12] =
+        <[String; 2]>::try_from(home_reservations).map_err(|_| failure("two home reservations"))?;
+    Ok((phase_directory, phase_10, phase_12))
+}
+
+/// With two phase identities in the home worktree, the edit runs under the one whose scope
+/// holds the edited path.
+#[test]
+fn pre_tool_use_adopts_the_phase_identity_whose_scope_holds_the_edited_path() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let home = repository.path();
+    let (_phase_directory, _, _) = two_phase_identities_hold_the_home_worktree(&repository)?;
+    let before = journal_events(home)?;
+
+    let output = run_pre_tool_use(home, &edit_payload(home, "other.rs", Some("director")))?;
+
+    assert_hook_output(&output, 0, b"", b"")?;
+    let added = journal_events(home)?.len() - before.len();
+    assert_eq!(
+        added, 0,
+        "the edit is in a held scope, so it records nothing"
+    );
+    Ok(())
+}
+
+/// With two phase identities in the home worktree and the edited path in neither scope, the
+/// refusal offers the check under each identity, and the next edit passes after one runs.
+#[test]
+fn pre_tool_use_offers_the_check_under_each_holding_phase_identity() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let home = repository.path();
+    let (_phase_directory, _, phase_12) = two_phase_identities_hold_the_home_worktree(&repository)?;
+    let payload = edit_payload(home, "next.rs", Some("director"));
+
+    let refused = run_pre_tool_use(home, &payload)?;
+
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let refusal = String::from_utf8(refused.stderr)?;
+    assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
+    let home_root = fs::canonicalize(home)?;
+    for phase_session in ["director.phase-10", "director.phase-12"] {
+        let action = format!(
+            "`cd {} && env CARGO_BERTH_SESSION_ID={phase_session} cargo-berth check --json --path {}`",
+            shell_quote(&home_root.to_string_lossy()),
+            shell_quote("file:next.rs"),
+        );
+        assert!(refusal.contains(&action), "{action}\n{refusal}");
+    }
+    let before = journal_events(home)?;
+    let claimed = run_berth_with_session(
+        home,
+        &["check", "--json", "--path", "file:next.rs"],
+        "director.phase-12",
+    )?;
+    require_success(&claimed, "the offered check under director.phase-12")?;
+    assert_one_widen_under(home, before.len(), &phase_12, "director.phase-12")?;
+    let retried = run_pre_tool_use(home, &payload)?;
+    assert_hook_output(&retried, 0, b"", b"")
+}
+
+/// The offered check under the worktree recovery identity maps it to the reservation that
+/// already holds the edited path, so the next edit passes.
+///
+/// Another session holds the home worktree, so no phase identity of the director holds it.
+#[test]
+fn pre_tool_use_recovery_identity_joins_the_reservation_that_holds_the_path() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let home = repository.path();
+    let home_claim = run_berth_with_session(
+        home,
+        &["claim", "file:home.rs", "--run", FIRST_RUN, "--json"],
+        "other-director",
+    )?;
+    require_success(&home_claim, "another session's claim in the home worktree")?;
+    let home_reservation = claimed_reservation_id(&home_claim)?;
+    let (_phase_directory, phase_root) = add_worktree(&repository, "phase-11")?;
+    let phase_claim = run_berth_with_session(
+        &phase_root,
+        &["claim", "file:phase.rs", "--run", SECOND_RUN, "--json"],
+        "director",
+    )?;
+    require_success(&phase_claim, "session claim in the phase worktree")?;
+    let payload = edit_payload(home, "home.rs", Some("director"));
+
+    let refused = run_pre_tool_use(home, &payload)?;
+
+    let phase_session =
+        assert_phase_identity_claim_offered(&refused, &phase_root, home, "director", "home.rs")?;
+    let claimed = run_berth_with_session(
+        home,
+        &["check", "--json", "--path", "file:home.rs"],
+        &phase_session,
+    )?;
+    require_success(&claimed, "the offered recovery check")?;
+    let mappings: Value = serde_json::from_slice(&fs::read(home.join(SESSION_MAPPING_PATH))?)?;
+    assert_eq!(
+        mappings["identities"][phase_session.as_str()]["reservation_id"],
+        home_reservation
+    );
+    let retried = run_pre_tool_use(home, &payload)?;
+    assert_hook_output(&retried, 0, b"", b"")
+}
+
 #[test]
 fn init_from_a_linked_worktree_writes_the_main_root_configuration() -> TestResult {
     let repository = GIT_REPOSITORY.instantiate();

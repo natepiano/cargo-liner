@@ -752,9 +752,9 @@ alternatives are:
   `issuing_root`. After it succeeds, the caller starts a separate harness
   session, claims work in that checkout, and reruns the rejected command.
 - `claim_under_phase_identity`, whose command is `["env",
-  "CARGO_BERTH_SESSION_ID=<session>.phase-<issuing-worktree-id>"]` followed by
-  the edit hook's check argv, and whose `cwd` is `issuing_root`. It claims the
-  edited path under the session's phase identity for that worktree.
+  "CARGO_BERTH_SESSION_ID=<session>.phase-<label>"]` followed by the edit
+  hook's check argv, and whose `cwd` is `issuing_root`. It claims the edited
+  path under that phase identity of the session.
 
 A stale session mapping has only `clear_session_mapping`; a stale marker has
 only `reconcile_and_sweep_marker`; a worktree held by another run has only
@@ -771,15 +771,21 @@ original Git command. If the original process argv contains an argument that is
 not text, `rerun_from_holding_worktree` is omitted and the mismatch response
 supplies only the always-runnable `claim_separately_here` action.
 
-An edit hook's mismatch response has only `claim_under_phase_identity`. The
-edited path is in the issuing worktree, so a rerun in the holding worktree
-checks another file, and clearing the session mapping strands the session's
-other phase. When the session's mapped reservation is not active in the issuing
-worktree (active in another worktree, released or absent), the edit hook first
-looks for a phase identity
-`<session>.phase-<label>` of the same session that maps to a reservation active
-in the issuing worktree. With exactly one, the edit runs under that identity
-and records against its reservation.
+An edit hook's mismatch response has only `claim_under_phase_identity`
+actions. The edited path is in the issuing worktree, so a rerun in the holding
+worktree checks another file, and clearing the session mapping strands the
+session's other phase. When the session's mapped reservation is not active in
+the issuing worktree (active in another worktree, released or absent), the edit
+hook first looks for the phase identities `<session>.phase-<label>` of the same
+session that map to a reservation active in the issuing worktree. With exactly
+one, or with exactly one whose reservation scope holds every edited path, the
+edit runs under that identity and records against its reservation. With
+several and none or several holding the paths, the response has one
+`claim_under_phase_identity` action for each of them, in session order. With
+none, the response has one action, under
+`<session>.phase-<issuing-worktree-id>`. When that recovery check finds the
+paths already held by a reservation of its run in the issuing worktree, it maps
+the identity to that reservation, so the next edit adopts it.
 
 `cargo-berth identity clear-session --json` returns `verb = "identity"` and
 `payload.kind = "identity"`. A removed or already-absent mapping returns

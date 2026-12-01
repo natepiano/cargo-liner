@@ -5140,6 +5140,34 @@ mod merge_extent {
         assert_first_release_refused(&repo, &id);
     }
 
+    /// A foreign claim merges a batch that holds the holder's checkpoint, and the holder's range
+    /// holds a merge of the target. The foreign checkout imported the checkpoint, so the
+    /// release checkpoints. Source: hana research P182 and widget P42, 2026-12-01.
+    #[test]
+    fn first_release_checkpoints_a_synced_phase_that_a_foreign_claim_merged() {
+        let repo = IntegrationRepository::from_recorded_template(super::INITIAL_INTEGRATION_PAIR);
+        repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+        let foreign = repo.main_lane("foreign-phase");
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        let holder_claim = repo.claim(&holder, "file:a.rs", FIRST_RUN, None);
+        assert_success(&holder_claim);
+        repo.commit_file(&holder, "a.rs", "holder work\n", "holder work");
+        repo.commit_file(repo.root(), "landed.rs", "landed work\n", "landed work");
+        repo.git(
+            &holder,
+            &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+        );
+        repo.commit_file(&holder, "a.rs", "holder checkpoint\n", "holder checkpoint");
+        let foreign_claim = repo.claim(&foreign, "file:b.rs", SECOND_RUN, None);
+        assert_success(&foreign_claim);
+        repo.commit_file(&foreign, "b.rs", "foreign work\n", "foreign work");
+        repo.git(
+            &foreign,
+            &["merge", "--quiet", "--no-ff", "--no-edit", CHECKPOINT_LANE],
+        );
+        assert_first_release_checkpoints(&repo, &claim_id(&holder_claim));
+    }
+
     /// The foreign claim's recorded work, as the holder's checkpoint range sees it.
     #[derive(Clone, Copy)]
     enum ForeignWork {
