@@ -1535,7 +1535,7 @@ The copies are deleted. No source changes.
 **Facts (hana ledger, read 2026-11-30 16:45 EST):**
 1. 01a2287a (spacetime Phase 13) was claimed 2026-11-29 at head 6a94d5fe. Its checkpoint commit is edf9b4faa5, with 29 changed paths.
 2. 01a1f095 was claimed 2026-11-18 in the same worktree under the same coordination run. It is still `Active`. No session maps to it now. Answers and widens kept adding paths to it until 2026-11-30.
-3. 18 of the 29 Phase 13 paths are also in the 01a1f095 scope, for example `Cargo.lock`, `crates/hana/src/main.rs` and `.github/workflows/ci.yml`.
+3. 8 paths of the Phase 13 range are in the 01a1f095 scope. 7 of them are not in the 01a2287a scope, so they went under the cover of 01a1f095 (a sibling skips held paths). Corrected 2026-11-30 from the earlier count of 18.
 4. The Phase 13 claim was `no_conflict` and its widens were `existing_answers_cover_every_overlap`, because claims of one run do not conflict.
 5. `phase_boundary.rs` `excludes_earlier_work` refuses any range path that an earlier `Active` claim of the same checkout overlaps, so `first_checkpoint_tip` returns `AmbiguousCheckpoint`.
 6. A checkpoint release of 01a1f095 is refused too: it has more than one later live claim in the checkout.
