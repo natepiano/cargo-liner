@@ -29,6 +29,7 @@ use super::manifest_sites;
 use super::membership_summary;
 use super::membership_summary::GeneratorTools;
 use super::membership_summary::PythonUse;
+use super::membership_summary::SummaryKey;
 use super::module_sites;
 use super::observer_sites;
 use super::prefilter_sites;
@@ -109,50 +110,33 @@ impl<'a> CommittedSites<'a, '_> {
         if self.catalog.has_regex_generator() {
             let _ = RegexTool::read_once(&regex_tool)?;
         }
+        let key = summary_key(self.source, self.catalog, commit, regex_tool.get())?;
         if matches!(
             ledger::listing_source(connection, self.catalog, commit)
                 .map_err(SitesLedgerFailure::from)?,
             ListedMembership::KeepRows
         ) {
-            return Ok(SiteMembership::read_legacy(connection, commit, projection)
-                .map_err(SitesLedgerFailure::from)?);
+            let membership = SiteMembership::read_legacy(connection, commit, projection)
+                .map_err(SitesLedgerFailure::from)?;
+            return Ok(membership.keyed(key));
         }
-        let key = self.summary_key(commit, regex_tool.get())?;
-        if let Some(key) = &key
-            && let Some(stored) = self.source.cached_membership(key)
+        if let SummaryKey::Keyed(stored_key) = &key
+            && let Some(stored) = self.source.cached_membership(stored_key)
             && let Ok(membership) = SiteMembership::decode(&stored, projection)
         {
             self.tree.verify_blobs(self.repo)?;
             ledger::validate_listing_keys(self.catalog)?;
-            return Ok(membership);
+            return Ok(membership.keyed(key));
         }
         let membership = self.enumerate_membership(tip, &regex_tool)?;
         // Python inserts `listed_rules` after it enumerates all sites.
         ledger::validate_listing_keys(self.catalog)?;
-        if let Some(key) = key
+        if let SummaryKey::Keyed(stored_key) = &key
             && let Ok(encoded) = membership.encode()
         {
-            self.source.store_membership(&key, &encoded);
+            self.source.store_membership(stored_key, &encoded);
         }
-        Ok(membership.project(projection))
-    }
-
-    /// The summary key at `commit`, or `None` when an input outside the key can change the
-    /// membership.
-    fn summary_key(
-        &mut self,
-        commit: &str,
-        regex: Option<&RegexTool>,
-    ) -> Result<Option<String>, SitesFailure> {
-        let Some(python) = PythonUse::read(self.catalog) else {
-            return Ok(None);
-        };
-        let tree = self.source.tree_id(commit)?;
-        Ok(Some(membership_summary::key(
-            tree,
-            self.catalog,
-            &GeneratorTools { regex, python },
-        )))
+        Ok(membership.project(projection).keyed(key))
     }
 
     /// Every coordinate at the tree, from the generators and then the prefilters.
@@ -333,7 +317,53 @@ impl<'a> CommittedSites<'a, '_> {
     }
 }
 
+/// The membership summary key at `commit`.
+fn summary_key(
+    source: &mut FindingSource<'_>,
+    catalog: &Catalog,
+    commit: &str,
+    regex: Option<&RegexTool>,
+) -> Result<SummaryKey, SitesFailure> {
+    let Some(python) = PythonUse::read(catalog) else {
+        return Ok(SummaryKey::Unkeyed);
+    };
+    let tree = source.tree_id(commit)?;
+    Ok(SummaryKey::Keyed(membership_summary::key(
+        tree,
+        catalog,
+        &GeneratorTools { regex, python },
+    )))
+}
+
 impl Catalog {
+    /// The key of the stored membership at `commit`, without a read of the membership.
+    pub(crate) fn membership_key(
+        &self,
+        source: &mut FindingSource<'_>,
+        commit: &str,
+    ) -> Result<SummaryKey, SitesFailure> {
+        let regex_tool = OnceCell::new();
+        let regex = if self.has_regex_generator() {
+            Some(RegexTool::read_once(&regex_tool)?)
+        } else {
+            None
+        };
+        summary_key(source, self, commit, regex)
+    }
+
+    /// Make the checks that a stored membership makes before use: every blob of the tree at
+    /// `commit` is present, and no two listing rules share a key.
+    pub(crate) fn confirm_stored_tree(
+        &self,
+        repo: &Path,
+        source: &mut FindingSource<'_>,
+        commit: &str,
+    ) -> Result<(), SitesFailure> {
+        SourceTree::read(source, commit)?.verify_blobs(repo)?;
+        ledger::validate_listing_keys(self)?;
+        Ok(())
+    }
+
     pub(crate) fn membership(
         &self,
         repo: &Path,
@@ -369,6 +399,7 @@ enum SiteCoordinates {
 pub(crate) struct SiteMembership {
     paths:       BTreeMap<String, BTreeSet<String>>,
     coordinates: SiteCoordinates,
+    key:         SummaryKey,
 }
 
 impl SiteMembership {
@@ -379,8 +410,14 @@ impl SiteMembership {
                 SiteProjection::Paths => SiteCoordinates::Omitted,
                 SiteProjection::Coordinates => SiteCoordinates::Retained(BTreeMap::new()),
             },
+            key:         SummaryKey::Unkeyed,
         }
     }
+
+    /// The key of the stored membership, which also keys the summaries derived from it.
+    pub(crate) const fn summary_key(&self) -> &SummaryKey { &self.key }
+
+    fn keyed(self, key: SummaryKey) -> Self { Self { key, ..self } }
 
     pub(crate) fn paths(&self, rule: &str) -> impl Iterator<Item = &str> {
         self.paths
@@ -439,6 +476,7 @@ impl SiteMembership {
                 SiteProjection::Paths => SiteCoordinates::Omitted,
                 SiteProjection::Coordinates => SiteCoordinates::Retained(coordinates),
             },
+            key: SummaryKey::Unkeyed,
         })
     }
 
@@ -447,6 +485,7 @@ impl SiteMembership {
             SiteProjection::Paths => Self {
                 paths:       self.paths,
                 coordinates: SiteCoordinates::Omitted,
+                key:         self.key,
             },
             SiteProjection::Coordinates => self,
         }

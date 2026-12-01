@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::io::Error;
+use std::io::Seek as _;
+use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::process::ExitStatus;
@@ -15,14 +17,22 @@ use std::rc::Rc;
 use std::str::Utf8Error;
 use std::string::FromUtf8Error;
 
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::blob_reader::BlobReader;
 use crate::declarations;
 use crate::error::ReaderError;
+use crate::fact_store::CachedCells;
 use crate::fact_store::CachedFact;
+use crate::fact_store::CellRow;
 use crate::fact_store::FactCache;
 use crate::facts::BlobSource;
 use crate::facts::BlobSyntax;
 use crate::facts::StoredSyntax;
+use crate::ledger_read::LedgerReadFailure;
+use crate::ledger_read::LedgerSnapshot;
 use crate::source_lines::LineContinuity;
 use crate::source_lines::LineMapping;
 use crate::source_lines::PatchLineMap;
@@ -40,18 +50,20 @@ struct ReadTree {
 
 /// Git reads shared by the finding proofs in one request.
 pub(crate) struct FindingSource<'a> {
-    repo:        &'a Path,
-    blob_reader: BlobReader<'a>,
-    fact_cache:  FactCache,
-    commits:     HashMap<String, CommitResolution>,
-    trees:       HashMap<String, ReadTree>,
-    sources:     HashMap<String, SourceText>,
-    tips:        HashMap<String, Rc<RepositoryTip>>,
-    raw_blobs:   HashMap<String, Vec<u8>>,
-    ancestors:   HashMap<(String, String), bool>,
-    patches:     HashMap<(String, String, String), MyersPatch>,
-    changes:     HashMap<(String, String), Rc<HashSet<String>>>,
-    names:       HashMap<(String, String, SearchFiles), NamingMatches>,
+    repo:          &'a Path,
+    blob_reader:   BlobReader<'a>,
+    fact_cache:    FactCache,
+    commits:       HashMap<String, CommitResolution>,
+    trees:         HashMap<String, ReadTree>,
+    sources:       HashMap<String, SourceText>,
+    tips:          HashMap<String, Rc<RepositoryTip>>,
+    raw_blobs:     HashMap<String, Vec<u8>>,
+    ancestors:     HashMap<(String, String), bool>,
+    patches:       HashMap<(String, String, String), MyersPatch>,
+    changes:       HashMap<(String, String), Rc<HashSet<String>>>,
+    names:         HashMap<(String, String, SearchFiles), NamingMatches>,
+    /// Cell summaries to store after the ledger snapshot proves consistent.
+    pending_cells: Vec<PendingCells>,
 }
 
 struct MyersPatch {
@@ -88,6 +100,8 @@ pub(crate) enum FindingSourceFailure {
     UndecodableSyncedTree(String),
     #[error("cannot find source blob {0}")]
     MissingBlob(String),
+    #[error("cannot write the stored commit revisions for git cat-file")]
+    CommitCheck(#[source] Error),
     #[error("source blob {0} is not UTF-8")]
     SourceEncoding(String),
     #[error("cannot read source at {path}")]
@@ -130,10 +144,24 @@ pub(crate) enum FindingSourceFailure {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum CommitResolution {
     Resolved(String),
     Unresolved,
+}
+
+/// A cell summary that waits for its ledger snapshot to prove consistent.
+struct PendingCells {
+    request: String,
+    key:     String,
+    commits: String,
+    summary: Vec<u8>,
+}
+
+/// Whether every commit resolution that a stored summary read gives the same commit now.
+enum RecordedCommits {
+    Unchanged,
+    Changed,
 }
 
 pub(crate) enum TreeBlobs {
@@ -187,6 +215,7 @@ impl<'a> FindingSource<'a> {
             patches: HashMap::new(),
             changes: HashMap::new(),
             names: HashMap::new(),
+            pending_cells: Vec::new(),
         })
     }
 
@@ -376,6 +405,132 @@ impl<'a> FindingSource<'a> {
             },
             _ => Ok(TreeFile::Missing),
         }
+    }
+
+    /// The stored cell summary for `request` under `key`, when object ids name their contents
+    /// and each commit resolution that the summary read still gives the same commit.
+    pub(crate) fn cached_cells(
+        &mut self,
+        request: &str,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, FindingSourceFailure> {
+        if !self.blob_reader.has_stable_objects() {
+            return Ok(None);
+        }
+        let CachedCells::Found(stored) = self.fact_cache.lookup_cells(request, key) else {
+            return Ok(None);
+        };
+        let Ok(recorded) = serde_json::from_str(&stored.commits) else {
+            return Ok(None);
+        };
+        Ok(match self.confirm_commits(recorded)? {
+            RecordedCommits::Unchanged => Some(stored.summary),
+            RecordedCommits::Changed => None,
+        })
+    }
+
+    /// Keep a cell summary with every commit resolution of this request so far. `read_ledger`
+    /// stores it after the ledger snapshot proves consistent.
+    pub(crate) fn store_cells(&mut self, request: &str, key: &str, summary: Vec<u8>) {
+        if !self.blob_reader.has_stable_objects()
+            || self
+                .commits
+                .keys()
+                .any(|revision| !batch_checkable(revision))
+        {
+            return;
+        }
+        let recorded: BTreeMap<_, _> = self.commits.iter().collect();
+        let Ok(commits) = serde_json::to_string(&recorded) else {
+            return;
+        };
+        self.pending_cells.push(PendingCells {
+            request: request.to_owned(),
+            key: key.to_owned(),
+            commits,
+            summary,
+        });
+    }
+
+    /// Read one consistent ledger snapshot, then store the cell summaries that the read made.
+    /// A read that the snapshot discards stores no summary, because its rows can mix two
+    /// ledger states under one revision.
+    pub(crate) fn read_ledger<R, E: From<LedgerReadFailure>>(
+        &mut self,
+        ledger: &Path,
+        mut read: impl FnMut(&mut Self, &Connection) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let result = LedgerSnapshot::read_projection(ledger, |connection| {
+            self.pending_cells.clear();
+            read(self, connection)
+        })?;
+        if !self.pending_cells.is_empty() {
+            let mut writer = self.blob_reader.writable_fact_cache();
+            for pending in self.pending_cells.drain(..) {
+                writer.store_cells(&CellRow {
+                    request: &pending.request,
+                    key:     &pending.key,
+                    commits: &pending.commits,
+                    summary: &pending.summary,
+                });
+            }
+            writer.finish();
+            self.fact_cache = self.blob_reader.existing_fact_cache();
+        }
+        Ok(result)
+    }
+
+    /// Resolve each recorded revision again with one batch read, and keep the resolutions
+    /// when all of them still hold.
+    fn confirm_commits(
+        &mut self,
+        recorded: BTreeMap<String, CommitResolution>,
+    ) -> Result<RecordedCommits, FindingSourceFailure> {
+        if recorded.is_empty() {
+            return Ok(RecordedCommits::Unchanged);
+        }
+        if recorded.keys().any(|revision| !batch_checkable(revision)) {
+            return Ok(RecordedCommits::Changed);
+        }
+        let mut input = tempfile::tempfile().map_err(FindingSourceFailure::CommitCheck)?;
+        for revision in recorded.keys() {
+            writeln!(input, "{revision}^{{commit}}").map_err(FindingSourceFailure::CommitCheck)?;
+        }
+        input.rewind().map_err(FindingSourceFailure::CommitCheck)?;
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(self.repo)
+            .args(["cat-file", "--batch-check=%(objectname)"])
+            .stdin(input)
+            .output()
+            .map_err(|source| FindingSourceFailure::GitStart {
+                command: "cat-file",
+                source,
+            })?;
+        let response = successful("cat-file", output)?;
+        let response = git_text("cat-file", &response)?;
+        let mut lines = response.lines();
+        for (revision, resolution) in &recorded {
+            let Some(line) = lines.next() else {
+                return Ok(RecordedCommits::Changed);
+            };
+            let holds = match resolution {
+                CommitResolution::Resolved(commit) => line == commit,
+                CommitResolution::Unresolved => line
+                    .strip_prefix(revision.as_str())
+                    .is_some_and(|rest| rest == "^{commit} missing"),
+            };
+            if !holds {
+                return Ok(RecordedCommits::Changed);
+            }
+        }
+        if lines.next().is_some() {
+            return Ok(RecordedCommits::Changed);
+        }
+        for (revision, resolution) in recorded {
+            let _ = self.commits.entry(revision).or_insert(resolution);
+        }
+        Ok(RecordedCommits::Unchanged)
     }
 
     pub(crate) fn tree(&mut self, commit: &str) -> Result<&TreeBlobs, FindingSourceFailure> {
@@ -841,6 +996,9 @@ impl NamingMatches {
         Ok(Rc::clone(paths))
     }
 }
+
+/// Whether `git cat-file --batch-check` reads the revision as one input line.
+fn batch_checkable(revision: &str) -> bool { !revision.contains(['\n', '\r']) }
 
 pub(crate) fn git(
     repo: &Path,

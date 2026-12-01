@@ -28,17 +28,71 @@ use crate::sqlite_read::DatabaseReadMode;
 use crate::state_directory::STATE_DIRECTORY;
 
 pub(crate) struct FactStore {
-    database:         Connection,
-    reader_version:   ReaderVersion,
-    access:           FactStoreAccess,
-    membership_table: SummaryTable,
+    database:       Connection,
+    reader_version: ReaderVersion,
+    access:         FactStoreAccess,
+    tables:         SummaryTables,
 }
 
-/// Whether the database holds the membership summary table. An older cache lacks it.
+/// Whether the database holds a summary table. An older cache lacks it.
 #[derive(Clone, Copy)]
 enum SummaryTable {
     Present,
     Absent,
+}
+
+#[derive(Clone, Copy)]
+struct SummaryTables {
+    membership: SummaryTable,
+    cells:      SummaryTable,
+}
+
+impl SummaryTables {
+    const CREATED: Self = Self {
+        membership: SummaryTable::Present,
+        cells:      SummaryTable::Present,
+    };
+
+    fn read(database: &Connection) -> Result<Self, CacheFailure> {
+        let state = |name: &str| -> Result<SummaryTable, CacheFailure> {
+            Ok(
+                if database
+                    .query_row(SELECT_TABLE, [name], |_| Ok(()))
+                    .optional()?
+                    .is_some()
+                {
+                    SummaryTable::Present
+                } else {
+                    SummaryTable::Absent
+                },
+            )
+        };
+        Ok(Self {
+            membership: state(MEMBERSHIP_TABLE)?,
+            cells:      state(CELL_TABLE)?,
+        })
+    }
+}
+
+/// A stored cell summary: the commit resolutions it read and the encoded summary.
+pub(crate) struct StoredCells {
+    pub(crate) commits: String,
+    pub(crate) summary: Vec<u8>,
+}
+
+/// The storage state of one requested cell summary at the current program version.
+pub(crate) enum CachedCells {
+    Found(StoredCells),
+    Missing,
+    Unavailable,
+}
+
+/// One cell summary to store: the request shape it answers and its key.
+pub(crate) struct CellRow<'a> {
+    pub(crate) request: &'a str,
+    pub(crate) key:     &'a str,
+    pub(crate) commits: &'a str,
+    pub(crate) summary: &'a [u8],
 }
 
 enum FactStoreAccess {
@@ -83,6 +137,20 @@ const SELECT_MEMBERSHIP: &str = "SELECT membership FROM membership_summaries \
 // A stored membership is a function of its key, so a new row may replace a damaged one.
 const INSERT_MEMBERSHIP: &str = "INSERT OR REPLACE INTO membership_summaries \
      (summary_key, program_version, membership) VALUES (?1, ?2, ?3)";
+// One row for each request shape, so that a new key replaces the old row and the table stays
+// small. A large summary goes to overflow pages, so the table keeps its rowid.
+const CREATE_CELLS: &str = "CREATE TABLE IF NOT EXISTS cell_summaries (
+    request TEXT PRIMARY KEY,
+    program_version TEXT NOT NULL,
+    summary_key TEXT NOT NULL,
+    commits TEXT NOT NULL,
+    summary BLOB NOT NULL
+)";
+const CELL_TABLE: &str = "cell_summaries";
+const SELECT_CELLS: &str = "SELECT commits, summary FROM cell_summaries \
+     WHERE request = ?1 AND program_version = ?2 AND summary_key = ?3";
+const INSERT_CELLS: &str = "INSERT OR REPLACE INTO cell_summaries \
+     (request, program_version, summary_key, commits, summary) VALUES (?1, ?2, ?3, ?4, ?5)";
 
 /// The fingerprint of the source code that defines a fact row.
 struct ReaderVersion(&'static str);
@@ -189,6 +257,27 @@ impl FactCache {
         }
     }
 
+    pub(crate) fn lookup_cells(&mut self, request: &str, key: &str) -> CachedCells {
+        let Self::Open(store) = self else {
+            return CachedCells::Unavailable;
+        };
+        match store.lookup_cells(request, key) {
+            Ok(found) => found,
+            Err(reason) => {
+                *self = Self::Unavailable(reason);
+                CachedCells::Unavailable
+            },
+        }
+    }
+
+    pub(crate) fn store_cells(&mut self, row: &CellRow<'_>) {
+        if let Self::Open(store) = self
+            && let Err(reason) = store.insert_cells(row)
+        {
+            *self = Self::Unavailable(reason);
+        }
+    }
+
     pub(crate) fn disable(&mut self, reason: CacheFailure) {
         if matches!(self, Self::Open(_)) {
             *self = Self::Unavailable(reason);
@@ -221,11 +310,12 @@ impl FactStore {
         enable_wal(&database)?;
         database.execute_batch(CREATE_FACTS)?;
         database.execute_batch(CREATE_MEMBERSHIP)?;
+        database.execute_batch(CREATE_CELLS)?;
         Ok(Self {
             database,
             reader_version: ReaderVersion::CURRENT,
             access: FactStoreAccess::Writable,
-            membership_table: SummaryTable::Present,
+            tables: SummaryTables::CREATED,
         })
     }
 
@@ -236,15 +326,7 @@ impl FactStore {
             return Err(CacheFailure::CacheChanged);
         }
         let database = sqlite_read::open_read_only(&path, DatabaseReadMode::Immutable)?;
-        let membership_table = if database
-            .query_row(SELECT_TABLE, [MEMBERSHIP_TABLE], |_| Ok(()))
-            .optional()?
-            .is_some()
-        {
-            SummaryTable::Present
-        } else {
-            SummaryTable::Absent
-        };
+        let tables = SummaryTables::read(&database)?;
         Ok(Self {
             database,
             reader_version: ReaderVersion::CURRENT,
@@ -252,12 +334,12 @@ impl FactStore {
                 path,
                 files: Box::new(files),
             },
-            membership_table,
+            tables,
         })
     }
 
     fn lookup_membership(&self, key: &str) -> Result<CachedFact, CacheFailure> {
-        if matches!(self.membership_table, SummaryTable::Absent) {
+        if matches!(self.tables.membership, SummaryTable::Absent) {
             return Ok(CachedFact::Missing);
         }
         self.access.verify()?;
@@ -279,6 +361,40 @@ impl FactStore {
         let _ = transaction
             .prepare_cached(INSERT_MEMBERSHIP)?
             .execute(params![key, ProgramVersion::CURRENT.0, membership])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn lookup_cells(&self, request: &str, key: &str) -> Result<CachedCells, CacheFailure> {
+        if matches!(self.tables.cells, SummaryTable::Absent) {
+            return Ok(CachedCells::Missing);
+        }
+        self.access.verify()?;
+        let stored = self
+            .database
+            .prepare_cached(SELECT_CELLS)?
+            .query_row(params![request, ProgramVersion::CURRENT.0, key], |row| {
+                Ok(StoredCells {
+                    commits: row.get(0)?,
+                    summary: row.get(1)?,
+                })
+            })
+            .optional()?;
+        self.access.verify()?;
+        Ok(stored.map_or(CachedCells::Missing, CachedCells::Found))
+    }
+
+    fn insert_cells(&mut self, row: &CellRow<'_>) -> Result<(), CacheFailure> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = transaction.prepare_cached(INSERT_CELLS)?.execute(params![
+            row.request,
+            ProgramVersion::CURRENT.0,
+            row.key,
+            row.commits,
+            row.summary
+        ])?;
         transaction.commit()?;
         Ok(())
     }
@@ -384,6 +500,7 @@ mod tests {
     use super::NewFactRow;
     use super::ReaderVersion;
     use super::SummaryTable;
+    use super::SummaryTables;
     use super::enable_wal;
     use super::expand_home;
     use crate::cache_constants::FACT_DATABASE_NAME;
@@ -427,7 +544,10 @@ mod tests {
                 database,
                 reader_version: ReaderVersion::CURRENT,
                 access: FactStoreAccess::Writable,
-                membership_table: SummaryTable::Absent,
+                tables: SummaryTables {
+                    membership: SummaryTable::Absent,
+                    cells:      SummaryTable::Absent,
+                },
             })
         };
         let mut first = open()?;

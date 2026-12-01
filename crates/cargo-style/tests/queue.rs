@@ -1,5 +1,9 @@
 //! Compare queue tickets with pinned Python and check each exclusion reason.
 
+#[path = "../src/cache_constants.rs"]
+mod cache_constants;
+#[path = "support/cell_summary.rs"]
+mod cell_summary;
 #[path = "support/parity.rs"]
 mod support;
 
@@ -7,15 +11,27 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Output;
 
+use cache_constants::FACT_DATABASE_NAME;
+use cache_constants::PARSE_COUNT_ENV;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
+use cell_summary::clear_summaries;
+use cell_summary::drop_ledger_revision;
+use cell_summary::set_commits;
+use cell_summary::set_ledger_revision;
+use cell_summary::set_summaries;
+use cell_summary::stored_summaries;
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::json;
 use support::ParityCheckout;
+use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
 use support::parity_checkout;
+use support::process;
 
 const ORACLE: &[u8] = include_bytes!("queue/oracle.py");
 const UNIT: &str = "101";
@@ -70,16 +86,129 @@ fn queue_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
     compare_group("missing-pushed-branch")
 }
 
+/// The cell projection is stored, served on a hit and replaced when it is damaged or an input
+/// changes.
+#[test]
+fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+        return Ok(());
+    };
+    let fixture = fixture_tempdir("cargo-style-queue-summary-");
+    let root = fixture.path();
+    let state = root.join("state");
+    let database = state.join("repo").join(FACT_DATABASE_NAME);
+    let mut planted_served = 0;
+    for mut case in oracle_cases(&checkout, root, "ordering")? {
+        let ledger = root.join(&case.name).join("ledger.sqlite");
+        clear_summaries(&database)?;
+        drop_ledger_revision(&ledger)?;
+        observe_revision(&mut case.reply, &json!("absent"));
+        compare_case(root, &state, &case)?;
+        assert!(
+            stored_summaries(&database)?.is_empty(),
+            "{}: a ledger without ledger_revision stored cells",
+            case.name
+        );
+
+        set_ledger_revision(&ledger, 1)?;
+        observe_revision(&mut case.reply, &json!({ "revision": 1 }));
+        compare_case(root, &state, &case)?;
+        let filled = stored_summaries(&database)?;
+        assert!(
+            !filled.is_empty(),
+            "{}: the cold run stored no cells",
+            case.name
+        );
+        compare_case(root, &state, &case)?;
+        assert_eq!(
+            stored_summaries(&database)?,
+            filled,
+            "{}: a hit changed the stored cells",
+            case.name
+        );
+
+        // Planted empty cells are served as stored, so a hit projects nothing.
+        set_summaries(&database, b"[]")?;
+        let output = run_case(root, &state, &case.name)?;
+        if output.status.code() != Some(case.exit_code)
+            || serde_json::from_slice::<Value>(&output.stdout)
+                .ok()
+                .map(sorted)
+                != Some(sorted(case.reply.clone()))
+        {
+            planted_served += 1;
+        }
+
+        // A revision that resolves now and did not at the store makes the cells stale.
+        set_commits(&database, r#"{"HEAD":"Unresolved"}"#)?;
+        compare_case(root, &state, &case)?;
+        assert_eq!(
+            stored_summaries(&database)?,
+            filled,
+            "{}: stale cells were not replaced",
+            case.name
+        );
+
+        // Damaged cells are projected fresh and replaced.
+        set_summaries(&database, b"not cells")?;
+        compare_case(root, &state, &case)?;
+        assert_eq!(
+            stored_summaries(&database)?,
+            filled,
+            "{}: damaged cells were not replaced",
+            case.name
+        );
+
+        // A ledger write changes the revision, so the stored key no longer matches.
+        set_ledger_revision(&ledger, 2)?;
+        observe_revision(&mut case.reply, &json!({ "revision": 2 }));
+        compare_case(root, &state, &case)?;
+        let rekeyed = stored_summaries(&database)?;
+        assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
+        for (after, before) in rekeyed.iter().zip(&filled) {
+            assert_eq!(after.request, before.request, "{}", case.name);
+            assert_ne!(
+                after.key, before.key,
+                "{}: the revision is not in the key",
+                case.name
+            );
+            assert_eq!(after.summary, before.summary, "{}", case.name);
+        }
+    }
+    assert!(planted_served > 0, "no case was served its planted cells");
+    Ok(())
+}
+
+/// Expect the ledger revision that the fixture ledger now holds.
+fn observe_revision(reply: &mut Value, revision: &Value) {
+    if let Some(observed) = reply.pointer_mut("/observed/ledger_revision") {
+        observed.clone_from(revision);
+    }
+}
+
+fn sorted(mut reply: Value) -> Value {
+    sort_exclusions(&mut reply);
+    reply
+}
+
 fn compare_group(group: &str) -> TestResult<()> {
     let ParityCheckout::Enabled(checkout) = parity_checkout() else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-queue-");
     let root = fixture.path();
+    for case in oracle_cases(&checkout, root, group)? {
+        let state = fixture_tempdir("cargo-style-queue-state-");
+        compare_case(root, state.path(), &case)?;
+    }
+    Ok(())
+}
+
+fn oracle_cases(checkout: &Path, root: &Path, group: &str) -> TestResult<Vec<QueueCase>> {
     fs::create_dir(root.join("home"))?;
     let output = output_with_input(
         FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(&checkout)
+            .current_dir(checkout)
             .env("HOME", root.join("home"))
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("XDG_CONFIG_HOME", root.join("xdg-config"))
@@ -104,27 +233,49 @@ fn compare_group(group: &str) -> TestResult<()> {
         !cases.is_empty(),
         "Python returned no queue cases for {group}"
     );
-    for case in cases {
-        compare_case(root, case)?;
+    Ok(cases)
+}
+
+fn compare_case(root: &Path, state: &Path, case: &QueueCase) -> TestResult<()> {
+    let QueueCase {
+        name,
+        exit_code,
+        reply,
+        diagnostic: expected_diagnostic,
+    } = case;
+    let output = run_case(root, state, name)?;
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(*exit_code),
+        "{name}: {diagnostic}"
+    );
+    if expected_diagnostic.is_empty() {
+        assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
+        let actual: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(sorted(actual), sorted(reply.clone()), "{name}");
+    } else {
+        assert!(
+            diagnostic.contains(expected_diagnostic.as_str()),
+            "{name}: {diagnostic}"
+        );
+        assert!(output.stdout.is_empty(), "{name} returned a reply");
     }
     Ok(())
 }
 
-fn compare_case(root: &Path, case: QueueCase) -> TestResult<()> {
-    let QueueCase {
-        name,
-        exit_code,
-        mut reply,
-        diagnostic: expected_diagnostic,
-    } = case;
-    let directory = root.join(&name);
+/// Run one case with the reader state in `state`, and prove that its fixture did not change.
+fn run_case(root: &Path, state: &Path, name: &str) -> TestResult<Output> {
+    let directory = root.join(name);
     let repo = directory.join("repo");
     let mut before = BTreeMap::new();
     read_entries(&directory, &mut before)?;
-    let output = output_with_input(
+    let output = process::start(
         FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
             .current_dir(&directory)
             .env("HOME", root.join("home"))
+            .env(STATE_DIRECTORY, state)
+            .env_remove(PARSE_COUNT_ENV)
             .env("XDG_CONFIG_HOME", root.join("xdg-config"))
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -135,27 +286,8 @@ fn compare_case(root: &Path, case: QueueCase) -> TestResult<()> {
             .arg(directory.join("ledger.sqlite"))
             .args(["--unit", UNIT, "--state"])
             .arg(directory.join("state.json")),
-        &[],
-    )?;
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(
-        output.status.code(),
-        Some(exit_code),
-        "{name}: {diagnostic}"
-    );
-    if expected_diagnostic.is_empty() {
-        assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
-        let mut actual: Value = serde_json::from_slice(&output.stdout)?;
-        sort_exclusions(&mut actual);
-        sort_exclusions(&mut reply);
-        assert_eq!(actual, reply, "{name}");
-    } else {
-        assert!(
-            diagnostic.contains(&expected_diagnostic),
-            "{name}: {diagnostic}"
-        );
-        assert!(output.stdout.is_empty(), "{name} returned a reply");
-    }
+    )?
+    .output_with_input(&[])?;
     let mut after = BTreeMap::new();
     read_entries(&directory, &mut after)?;
     assert!(
@@ -169,7 +301,7 @@ fn compare_case(root: &Path, case: QueueCase) -> TestResult<()> {
             path.display()
         );
     }
-    Ok(())
+    Ok(output)
 }
 
 fn sort_exclusions(reply: &mut Value) {

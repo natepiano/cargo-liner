@@ -1,15 +1,11 @@
 //! Read only the ledger rows that can supply coverage.
 
-use std::path::Path;
-
 use rusqlite::Connection;
 use rusqlite::Row;
 use rusqlite::Statement;
 
-use super::CoverageError;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
-use crate::ledger_read::LedgerSnapshot;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
 
@@ -182,13 +178,4 @@ impl<'a> CoverageLedger<'a> {
             },
         )
     }
-}
-
-pub(super) fn read_snapshot<T>(
-    path: &Path,
-    read: impl Fn(CoverageLedger<'_>) -> Result<T, CoverageError>,
-) -> Result<T, CoverageError> {
-    LedgerSnapshot::read(path, |connection, commit| {
-        read(CoverageLedger::read(connection, commit)?)
-    })
 }

@@ -54,7 +54,7 @@ pub(crate) const ITEMS: &[&str] = &[
 pub(crate) const IMPORT_EXPANSION_LIMIT: usize = 32;
 
 // ledger
-pub(crate) const LEDGER_SCHEMA_VERSIONS: [i64; 2] = [47, 51];
+pub(crate) const LEDGER_SCHEMA_VERSIONS: [i64; 3] = [47, 51, 52];
 
 // lines
 /// The line end that Python reads as one boundary, though both characters are boundaries.
