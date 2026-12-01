@@ -1,4 +1,5 @@
-//! Store immutable blob facts in the main repository's selection database.
+//! Store immutable blob facts and derived summaries in the main repository's selection
+//! database.
 
 use std::env;
 use std::fs;
@@ -27,9 +28,17 @@ use crate::sqlite_read::DatabaseReadMode;
 use crate::state_directory::STATE_DIRECTORY;
 
 pub(crate) struct FactStore {
-    database:       Connection,
-    reader_version: ReaderVersion,
-    access:         FactStoreAccess,
+    database:         Connection,
+    reader_version:   ReaderVersion,
+    access:           FactStoreAccess,
+    membership_table: SummaryTable,
+}
+
+/// Whether the database holds the membership summary table. An older cache lacks it.
+#[derive(Clone, Copy)]
+enum SummaryTable {
+    Present,
+    Absent,
 }
 
 enum FactStoreAccess {
@@ -61,12 +70,32 @@ const SELECT_FACT: &str =
     "SELECT reading FROM blob_facts WHERE blob_id = ?1 AND reader_version = ?2";
 const INSERT_FACT: &str =
     "INSERT OR IGNORE INTO blob_facts (blob_id, reader_version, reading) VALUES (?1, ?2, ?3)";
+const CREATE_MEMBERSHIP: &str = "CREATE TABLE IF NOT EXISTS membership_summaries (
+    summary_key TEXT NOT NULL,
+    program_version TEXT NOT NULL,
+    membership TEXT NOT NULL,
+    PRIMARY KEY (summary_key, program_version)
+) WITHOUT ROWID";
+const MEMBERSHIP_TABLE: &str = "membership_summaries";
+const SELECT_TABLE: &str = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1";
+const SELECT_MEMBERSHIP: &str = "SELECT membership FROM membership_summaries \
+     WHERE summary_key = ?1 AND program_version = ?2";
+// A stored membership is a function of its key, so a new row may replace a damaged one.
+const INSERT_MEMBERSHIP: &str = "INSERT OR REPLACE INTO membership_summaries \
+     (summary_key, program_version, membership) VALUES (?1, ?2, ?3)";
 
 /// The fingerprint of the source code that defines a fact row.
 struct ReaderVersion(&'static str);
 
 impl ReaderVersion {
     const CURRENT: Self = Self(env!("CARGO_STYLE_READER_VERSION"));
+}
+
+/// The fingerprint of every crate source; a derived summary is valid only for its program.
+struct ProgramVersion(&'static str);
+
+impl ProgramVersion {
+    const CURRENT: Self = Self(env!("CARGO_STYLE_PROGRAM_VERSION"));
 }
 
 /// The cache connection or the first failure that prevents its use.
@@ -89,7 +118,7 @@ pub(crate) enum CacheFailure {
     CacheChanged,
 }
 
-/// The storage state of one requested blob at the current reader version.
+/// The storage state of one requested row at the current reader or program version.
 pub(crate) enum CachedFact {
     Found(String),
     Missing,
@@ -139,6 +168,27 @@ impl FactCache {
         }
     }
 
+    pub(crate) fn lookup_membership(&mut self, key: &str) -> CachedFact {
+        let Self::Open(store) = self else {
+            return CachedFact::Unavailable;
+        };
+        match store.lookup_membership(key) {
+            Ok(found) => found,
+            Err(reason) => {
+                *self = Self::Unavailable(reason);
+                CachedFact::Unavailable
+            },
+        }
+    }
+
+    pub(crate) fn store_membership(&mut self, key: &str, membership: &str) {
+        if let Self::Open(store) = self
+            && let Err(reason) = store.insert_membership(key, membership)
+        {
+            *self = Self::Unavailable(reason);
+        }
+    }
+
     pub(crate) fn disable(&mut self, reason: CacheFailure) {
         if matches!(self, Self::Open(_)) {
             *self = Self::Unavailable(reason);
@@ -170,10 +220,12 @@ impl FactStore {
         database.busy_timeout(BUSY_TIMEOUT)?;
         enable_wal(&database)?;
         database.execute_batch(CREATE_FACTS)?;
+        database.execute_batch(CREATE_MEMBERSHIP)?;
         Ok(Self {
             database,
             reader_version: ReaderVersion::CURRENT,
             access: FactStoreAccess::Writable,
+            membership_table: SummaryTable::Present,
         })
     }
 
@@ -184,6 +236,15 @@ impl FactStore {
             return Err(CacheFailure::CacheChanged);
         }
         let database = sqlite_read::open_read_only(&path, DatabaseReadMode::Immutable)?;
+        let membership_table = if database
+            .query_row(SELECT_TABLE, [MEMBERSHIP_TABLE], |_| Ok(()))
+            .optional()?
+            .is_some()
+        {
+            SummaryTable::Present
+        } else {
+            SummaryTable::Absent
+        };
         Ok(Self {
             database,
             reader_version: ReaderVersion::CURRENT,
@@ -191,7 +252,35 @@ impl FactStore {
                 path,
                 files: Box::new(files),
             },
+            membership_table,
         })
+    }
+
+    fn lookup_membership(&self, key: &str) -> Result<CachedFact, CacheFailure> {
+        if matches!(self.membership_table, SummaryTable::Absent) {
+            return Ok(CachedFact::Missing);
+        }
+        self.access.verify()?;
+        let membership = self
+            .database
+            .prepare_cached(SELECT_MEMBERSHIP)?
+            .query_row(params![key, ProgramVersion::CURRENT.0], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        self.access.verify()?;
+        Ok(membership.map_or(CachedFact::Missing, CachedFact::Found))
+    }
+
+    fn insert_membership(&mut self, key: &str, membership: &str) -> Result<(), CacheFailure> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = transaction
+            .prepare_cached(INSERT_MEMBERSHIP)?
+            .execute(params![key, ProgramVersion::CURRENT.0, membership])?;
+        transaction.commit()?;
+        Ok(())
     }
 
     fn lookup(&self, blob: ObjectId) -> Result<CachedFact, CacheFailure> {
@@ -294,6 +383,7 @@ mod tests {
     use super::FactStoreAccess;
     use super::NewFactRow;
     use super::ReaderVersion;
+    use super::SummaryTable;
     use super::enable_wal;
     use super::expand_home;
     use crate::cache_constants::FACT_DATABASE_NAME;
@@ -337,6 +427,7 @@ mod tests {
                 database,
                 reader_version: ReaderVersion::CURRENT,
                 access: FactStoreAccess::Writable,
+                membership_table: SummaryTable::Absent,
             })
         };
         let mut first = open()?;

@@ -155,7 +155,7 @@ impl RuleSnapshot {
         rule: &str,
         pin: &str,
     ) -> Result<bool, RuleSnapshotFailure> {
-        let base = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
+        let base = base_rule(rule);
         self.rules.get(base).map_or(Ok(false), |definition| {
             definition.matches(base, pin, &definition.blob)
         })
@@ -166,7 +166,7 @@ impl RuleSnapshot {
         rule: &str,
         pin: &str,
     ) -> Result<RuleFamily, RuleSnapshotFailure> {
-        let base = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
+        let base = base_rule(rule);
         let Some(definition) = self.rules.get(base) else {
             return Ok(RuleFamily::Unspecified);
         };
@@ -183,7 +183,7 @@ impl RuleSnapshot {
         pin: &str,
         holder: &str,
     ) -> Result<PinComparison, RuleSnapshotFailure> {
-        let base = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
+        let base = base_rule(rule);
         let Some(definition) = self.rules.get(base) else {
             return Ok(PinComparison::InvalidComponent);
         };
@@ -220,7 +220,7 @@ impl RuleSnapshot {
         first: &str,
         second: &str,
     ) -> Result<bool, RuleSnapshotFailure> {
-        let base = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
+        let base = base_rule(rule);
         self.rules.get(base).map_or(Ok(false), |definition| {
             definition.matches(base, first, second)
         })
@@ -245,3 +245,7 @@ impl RuleDefinition {
             })
     }
 }
+
+/// The catalog rule of a ledger or ticket rule. An `#uncovered` rule is the part of a partial
+/// tier B rule that its generator misses, and it reads the catalog entry of that rule.
+pub(crate) fn base_rule(rule: &str) -> &str { rule.strip_suffix(UNCOVERED).unwrap_or(rule) }

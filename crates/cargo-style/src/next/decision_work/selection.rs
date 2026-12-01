@@ -17,7 +17,6 @@ use super::evidence::FindingRank;
 use super::evidence::SiteAdmission;
 use super::evidence::SiteReading;
 use crate::constants::SHORT_COMMIT_WIDTH;
-use crate::constants::UNCOVERED;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::declaration_reading::FilingEligibility;
 use crate::finding::FindingFailure;
@@ -66,6 +65,7 @@ use crate::queue::reply::TicketKind;
 use crate::queue::request::QueueError;
 use crate::queue::selection::SelectionWork;
 use crate::relocation_ledger::LinkedBuild;
+use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
@@ -507,7 +507,9 @@ impl DecisionSelection<'_, '_> {
     ) -> Result<SettledDecision, QueueError> {
         let decision = &members.decision;
         let tip = self.source.tip(self.synced)?;
-        let rule = self.catalog.rule(base_rule(&decision.rule))?;
+        let rule = self
+            .catalog
+            .rule(rule_snapshot::base_rule(&decision.rule))?;
         let mut files = BTreeMap::<String, Vec<String>>::new();
         let mut gone = BTreeMap::<String, Vec<String>>::new();
         let mut waits = BTreeMap::new();
@@ -657,7 +659,9 @@ impl DecisionSelection<'_, '_> {
                 continue;
             };
             let first = self.decisions.finding(first)?;
-            let rule = self.catalog.rule(base_rule(&members.decision.rule))?;
+            let rule = self
+                .catalog
+                .rule(rule_snapshot::base_rule(&members.decision.rule))?;
             priorities.push(DecisionPriority {
                 kind:   if rule.policy.tier == Tier::D {
                     TicketKind::Structure
@@ -816,11 +820,9 @@ fn belongs(row: &DecisionFinding, decision: &ApprovedDecision, catalog: &Catalog
         && row.build_ticket.is_empty()
         && row.proposal == decision.path
         && catalog
-            .rule(base_rule(&row.rule))
+            .rule(rule_snapshot::base_rule(&row.rule))
             .is_ok_and(|rule| rule.policy.family == RuleFamily::Known(decision.family))
 }
-
-pub(super) fn base_rule(rule: &str) -> &str { rule.strip_suffix(UNCOVERED).unwrap_or(rule) }
 
 fn footprint_base(base: &CommitResolution) -> FootprintBase {
     match base {
@@ -879,7 +881,13 @@ impl DecisionSelection<'_, '_> {
     ) -> Result<(), QueueError> {
         let free = self.check_file_access(decision, work, files)?;
         let tip = self.source.tip(self.synced)?;
-        let kind = if self.catalog.rule(base_rule(&decision.rule))?.policy.tier == Tier::D {
+        let kind = if self
+            .catalog
+            .rule(rule_snapshot::base_rule(&decision.rule))?
+            .policy
+            .tier
+            == Tier::D
+        {
             TicketKind::Structure
         } else {
             TicketKind::Proposal
@@ -911,7 +919,7 @@ impl DecisionSelection<'_, '_> {
                         family: decision.family,
                         member: member.to_owned(),
                         issue: decision.path.clone(),
-                        rule: base_rule(&decision.rule).to_owned(),
+                        rule: rule_snapshot::base_rule(&decision.rule).to_owned(),
                         findings: ids,
                     });
                 }

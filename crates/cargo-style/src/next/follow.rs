@@ -17,7 +17,6 @@ use super::decisions::DecisionPreflight;
 use super::reply::Effect;
 use super::reply::FollowedFinding;
 use super::reply::Note;
-use crate::constants::UNCOVERED;
 use crate::declaration_reading::Answer;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::declaration_reading::DeclarationAnswer;
@@ -41,6 +40,7 @@ use crate::ledger_read::decisions::JudgmentObservation;
 use crate::ledger_read::decisions::Withdrawal;
 use crate::queue::request::QueueError;
 use crate::relocation_ledger::LinkedBuild;
+use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::SiteRows;
 use crate::tokenizer;
@@ -401,7 +401,7 @@ fn validate_rule_link(
     global: &Path,
     linked_roots: &mut BTreeSet<PathBuf>,
 ) -> Result<(), String> {
-    let rule = raw_rule.strip_suffix(UNCOVERED).unwrap_or(raw_rule);
+    let rule = rule_snapshot::base_rule(raw_rule);
     let (root, path) = match rule.split_once(':') {
         Some(("local", path)) if !path.is_empty() => (repo, Path::new(path)),
         Some(("global", path)) if !path.is_empty() => (global, Path::new(path)),

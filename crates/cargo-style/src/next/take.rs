@@ -26,7 +26,6 @@ use super::reply::TicketOrigin;
 use super::state::NextState;
 use super::sync;
 use super::sync::MainChanges;
-use crate::constants::UNCOVERED;
 use crate::coverage::BaseJudgments;
 use crate::finding::FilingSites;
 use crate::finding::RuleFindingReader;
@@ -48,6 +47,7 @@ use crate::queue::request::QueueError;
 use crate::queue::selection::Selection;
 use crate::queue::selection::SelectionInputs;
 use crate::queue::selection::SelectionWork;
+use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::sites::Catalog;
@@ -437,8 +437,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         let id = value.to_string();
         let mut rule_blobs = BTreeMap::new();
         for rule in ticket.work.rules() {
-            let canonical = rule.strip_suffix(UNCOVERED).unwrap_or(rule);
-            let pin = &self.catalog.rule(canonical)?.pin;
+            let pin = &self.catalog.rule(rule_snapshot::base_rule(rule))?.pin;
             let _ = rule_blobs.insert(rule.clone(), pin.clone());
         }
         self.effects.push(Effect::AdvanceTicketCounter { value });

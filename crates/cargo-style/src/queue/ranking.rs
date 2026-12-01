@@ -9,7 +9,6 @@ use super::reply::Ticket;
 use super::reply::TicketKind;
 use super::request::QueueError;
 use super::state::PilotScope;
-use crate::constants::UNCOVERED;
 use crate::coverage::Cell;
 use crate::coverage::CellState;
 use crate::finding;
@@ -17,6 +16,7 @@ use crate::finding::FilingSites;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::OpenFinding;
 use crate::ledger_read::OpenFindingState;
+use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
@@ -64,10 +64,7 @@ impl RankedWork {
         let eligible: Vec<_> = findings
             .iter()
             .filter_map(|finding| {
-                let id = finding
-                    .rule
-                    .strip_suffix(UNCOVERED)
-                    .unwrap_or(&finding.rule);
+                let id = rule_snapshot::base_rule(&finding.rule);
                 let rule = input.native.rule(id).ok()?;
                 let RuleFamily::Known(family) = rule.policy.family else {
                     return None;

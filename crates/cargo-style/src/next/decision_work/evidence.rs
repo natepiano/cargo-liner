@@ -7,7 +7,6 @@ use std::rc::Rc;
 
 use rusqlite::Connection;
 
-use super::selection;
 use crate::binding;
 use crate::binding::BindingScan;
 use crate::binding::Pair;
@@ -22,6 +21,7 @@ use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
 use crate::next::constants::NO_MAGIC_VALUES_RULE_STEM;
 use crate::queue::request::QueueError;
+use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
@@ -245,7 +245,7 @@ pub(super) fn rank_exempts(
                             DecisionFindingState::Filed | DecisionFindingState::Unfiled
                         )
                         && catalog
-                            .rule(selection::base_rule(&other.rule))
+                            .rule(rule_snapshot::base_rule(&other.rule))
                             .is_ok_and(|rule| {
                                 rule.policy.family == RuleFamily::Known(Family::Types)
                             })

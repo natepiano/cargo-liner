@@ -7,6 +7,7 @@ use std::fs;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Seek as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Component;
 use std::path::Path;
@@ -18,6 +19,8 @@ use std::string::FromUtf8Error;
 
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest as _;
+use sha2::Sha256;
 
 use super::catalog::Exclusion;
 use super::catalog::RegexSpec;
@@ -33,8 +36,10 @@ use super::constants::SYSTEM_PYTHON;
 use super::frontmatter;
 use super::ledger::ListedCoordinate;
 use super::mask;
+use super::membership_summary;
 use super::path_match;
 use super::source_tree::SourceTree;
+use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::source_lines;
@@ -42,6 +47,8 @@ use crate::source_lines;
 pub(super) struct RegexTool {
     executable:        PathBuf,
     tree_ignore_paths: HashSet<PathBuf>,
+    /// The digest of every input outside the tree that can change a search result.
+    identity:          String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,14 +97,22 @@ impl RegexTool {
         let executable = on_path(OsStr::new("rg"))
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "rg is not on PATH"))?
             .canonicalize()?;
+        let metadata = executable.metadata()?;
+        let mut identity = Sha256::new();
+        identity.update(executable.as_os_str().as_encoded_bytes());
+        identity.update(metadata.len().to_le_bytes());
+        identity.update(metadata.mtime().to_le_bytes());
+        identity.update(metadata.mtime_nsec().to_le_bytes());
         let mut tree_ignore_paths = HashSet::new();
         if let Some(path) = std::env::var_os("RIPGREP_CONFIG_PATH").filter(|path| !path.is_empty())
         {
-            let config = match fs::read(path) {
+            let config = match fs::read(&path) {
                 Ok(bytes) => String::from_utf8(bytes)?,
                 Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
                 Err(error) => return Err(error.into()),
             };
+            membership_summary::update_part(&mut identity, path.as_encoded_bytes());
+            membership_summary::update_part(&mut identity, config.as_bytes());
             let mut arguments = source_lines::split_lines(&config)
                 .map(frontmatter::without_line_ending)
                 .filter(|line| !line.is_empty() && !line.starts_with('#'))
@@ -112,7 +127,12 @@ impl RegexTool {
                     let ignore = Path::new(ignore);
                     if ignore.is_absolute() {
                         // A missing external input invalidates the observation.
-                        let _ = fs::read(ignore)?;
+                        let bytes = fs::read(ignore)?;
+                        membership_summary::update_part(
+                            &mut identity,
+                            ignore.as_os_str().as_encoded_bytes(),
+                        );
+                        membership_summary::update_part(&mut identity, &bytes);
                     } else {
                         // Python compares the `pathlib` form, which drops each `.` component.
                         let _ = tree_ignore_paths.insert(
@@ -128,8 +148,11 @@ impl RegexTool {
         Ok(Self {
             executable,
             tree_ignore_paths,
+            identity: facts::hexadecimal(&identity.finalize()),
         })
     }
+
+    pub(super) fn identity(&self) -> &str { &self.identity }
 
     fn is_ignore(&self, path: &str) -> bool {
         let file = Path::new(path);
@@ -343,6 +366,11 @@ pub(super) fn python_matches(searches: &[PythonSearch<'_>]) -> Result<Vec<bool>,
         },
         PythonReply::Matches(_) => Err(RegexFailure::PythonReply),
     }
+}
+
+/// The selected Python executable, which decides the semantics of Python patterns.
+pub(super) fn python_identity() -> Result<PathBuf, RegexFailure> {
+    Ok(exclusion_python()?.canonicalize()?)
 }
 
 /// Select Python as `scripts/lib/py` does: try `CLAUDE_PYTHON`, then each known `python3`, and

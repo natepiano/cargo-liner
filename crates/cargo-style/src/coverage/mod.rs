@@ -63,6 +63,7 @@ use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeEntries;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerRevision;
+use crate::rule_snapshot;
 use crate::rule_snapshot::PinComparison;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::rule_snapshot::RuleSnapshotFailure;
@@ -320,7 +321,7 @@ impl CoverageFilter {
                 Ok(selected)
             },
             RuleFilter::Named(requested) => {
-                let base = requested.strip_suffix(UNCOVERED).unwrap_or(requested);
+                let base = rule_snapshot::base_rule(requested);
                 let current = native.rule(base)?;
                 let (identity, rule) = catalog
                     .rules
@@ -524,8 +525,7 @@ impl BaseJudgments<'_> {
         let mut reader = JudgmentReader::new(covered, self.pins);
         let mut repeated = HashSet::new();
         for cell in stale_cells {
-            let base_rule = cell.rule.strip_suffix(UNCOVERED).unwrap_or(&cell.rule);
-            let rule = self.catalog.rule(base_rule)?;
+            let rule = self.catalog.rule(rule_snapshot::base_rule(&cell.rule))?;
             let path = CoveredPath {
                 path:   &cell.path,
                 member: &cell.member,
