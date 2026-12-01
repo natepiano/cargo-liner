@@ -25,7 +25,6 @@ dirs           = { workspace = true }
 proc-macro2    = { workspace = true, features = ["span-locations"] }
 quote          = { workspace = true }
 rayon          = { workspace = true }
-regex          = { workspace = true }
 rustc-hash     = { workspace = true }
 serde          = { workspace = true, features = ["derive"] }
 serde_json     = { workspace = true }
@@ -34,6 +33,9 @@ tempfile       = { workspace = true }
 toml           = { workspace = true }
 toml_edit      = { workspace = true }
 walkdir        = { workspace = true }
+
+[dev-dependencies]
+regex = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["fs"] }
