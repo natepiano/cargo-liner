@@ -41,6 +41,7 @@ use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reservation::ActingHeadContainment;
+use crate::reservation::Reservation;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationReplayError;
@@ -48,6 +49,8 @@ use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
 use crate::scope::PathCaseError;
 use crate::session;
+use crate::session::EditPhaseAdoption;
+use crate::session::EditPhaseHolding;
 
 /// A parsed edit check with lexically valid requested paths.
 pub(crate) struct CheckRequest {
@@ -408,12 +411,16 @@ fn render_acquisition(
 ///
 /// An edit hook whose session maps to a reservation that is not active in the issuing
 /// worktree (active in another worktree, released or absent) runs under the session's
-/// phase identity that holds a reservation active there, when exactly one does.
+/// phase identity that holds a reservation active there. With several, it runs under the one
+/// whose scope holds every edited scope. When none or several do, the holders are returned
+/// with the identity, so the refusal can offer the check under each of them.
 fn resolve_caller_identity(
     reservations: &ReservationFacts,
     worktree_context: &WorktreeContext,
     reservation_selection: &CheckReservationSelection,
-) -> Result<ResolvedEditAuthorization, CheckDecisionError> {
+    edited_scopes: &ReservationScopeSet,
+    path_case: PathCase,
+) -> Result<(ResolvedEditAuthorization, EditPhaseAdoption), CheckDecisionError> {
     let caller_identity =
         ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
     let EditAuthorization::Session {
@@ -422,36 +429,49 @@ fn resolve_caller_identity(
         worktree_id,
     } = caller_identity.edit_authorization()
     else {
-        return Ok(caller_identity);
+        return Ok((caller_identity, EditPhaseAdoption::Settled));
     };
     if !matches!(reservation_selection, CheckReservationSelection::EditHook)
-        || is_active_in_worktree(
+        || active_in_worktree(
             reservations,
             reservation_id,
             coordination_run_id,
             worktree_id,
         )
+        .is_some()
     {
-        return Ok(caller_identity);
+        return Ok((caller_identity, EditPhaseAdoption::Settled));
     }
-    session::adopt_phase_session_for_edit(&worktree_context.ledger_directory(), |identity| {
-        is_active_in_worktree(
-            reservations,
-            identity.reservation_id(),
-            identity.coordination_run_id(),
-            worktree_id,
-        )
-    });
-    ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)
+    let adoption =
+        session::adopt_phase_session_for_edit(&worktree_context.ledger_directory(), |identity| {
+            match active_in_worktree(
+                reservations,
+                identity.reservation_id(),
+                identity.coordination_run_id(),
+                worktree_id,
+            ) {
+                None => EditPhaseHolding::Elsewhere,
+                Some(reservation)
+                    if claim::declares_scopes(reservation, edited_scopes, path_case) =>
+                {
+                    EditPhaseHolding::EditedPath
+                },
+                Some(_) => EditPhaseHolding::Worktree,
+            }
+        });
+    let caller_identity =
+        ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
+    Ok((caller_identity, adoption))
 }
 
-fn is_active_in_worktree(
+/// The reservation `reservation_id` when it is active for the run in `worktree_id`.
+fn active_in_worktree(
     reservations: &ReservationFacts,
     reservation_id: ReservationId,
     coordination_run_id: CoordinationRunId,
     worktree_id: WorktreeId,
-) -> bool {
-    reservations.iter().any(|reservation| {
+) -> Option<&Reservation> {
+    reservations.iter().find(|reservation| {
         reservation.id() == reservation_id
             && reservation
                 .is_active_for_coordination_run_and_worktree(coordination_run_id, worktree_id)
@@ -490,8 +510,13 @@ fn decide(
     let scopes = declared_scopes.into_minimal_antichain(path_case);
     let reservations = reservations.map_err(CheckDecisionError::ReservationReplay)?;
     let edit_hook = matches!(reservation_selection, CheckReservationSelection::EditHook);
-    let caller_identity =
-        resolve_caller_identity(&reservations, worktree_context, &reservation_selection)?;
+    let (caller_identity, phase_adoption) = resolve_caller_identity(
+        &reservations,
+        worktree_context,
+        &reservation_selection,
+        &acquisition_scopes,
+        path_case,
+    )?;
     let edit_authorization = if edit_hook {
         claim::edit_hook_authorization(
             &reservations,
@@ -513,13 +538,13 @@ fn decide(
         path_case,
     );
     let reservations = reservations.with_acting_head_containment(acting_head_containment);
-    let validation_context = if edit_hook {
-        CoordinationIdentityValidationContext::for_edit_hook
-    } else {
-        CoordinationIdentityValidationContext::for_user_command
-    };
-    let identity_validation =
-        validation_context(caller_identity, worktree_context, recovery_command_line);
+    let identity_validation = identity_validation_context(
+        &reservation_selection,
+        caller_identity,
+        worktree_context,
+        recovery_command_line,
+        phase_adoption,
+    );
     coordination_identity::validate_coordination_identity(&reservations, &identity_validation)
         .map_err(CheckDecisionError::from)?;
     validate_edit_worktree_occupancy(&reservations, worktree_context, caller_identity)
@@ -543,27 +568,67 @@ fn decide(
     } else {
         CheckAcquisitionDecision::NeedsLockedDecision
     };
-    let merge_observation = if reservations.iter().any(|holder| {
-        holder.actor().worktree != resolved_edit_authorization.worktree_id
-            && !matches!(
-                holder.lifecycle(),
-                crate::reservation::ReservationLifecycle::Released { .. }
-            )
-    }) {
-        MergeObservationRequirement::Required
-    } else {
-        MergeObservationRequirement::NotNeeded
-    };
     Ok(Enrollment::Enrolled(CheckDecision {
         acquisition,
         scopes,
         conflicts,
-        merge_observation,
+        merge_observation: merge_observation_requirement(
+            &reservations,
+            resolved_edit_authorization.worktree_id,
+        ),
         approver: configuration.overlap_approver(worktree_context.repository_root()),
         default_answer: configuration.default_answer,
         requester: resolved_edit_authorization
             .journal_mutation_actor_for(resolved_edit_authorization.coordination_run_id),
     }))
+}
+
+/// The edit hook recovers under a phase identity; a user command keeps its own.
+fn identity_validation_context(
+    reservation_selection: &CheckReservationSelection,
+    caller_identity: ResolvedEditAuthorization,
+    worktree_context: &WorktreeContext,
+    recovery_command_line: &RecoveryCommandLine,
+    phase_adoption: EditPhaseAdoption,
+) -> CoordinationIdentityValidationContext {
+    match reservation_selection {
+        CheckReservationSelection::EditHook => {
+            CoordinationIdentityValidationContext::for_edit_hook(
+                caller_identity,
+                worktree_context,
+                recovery_command_line,
+                phase_adoption,
+            )
+        },
+        CheckReservationSelection::Explicit(_)
+        | CheckReservationSelection::SessionMappingOrNew
+        | CheckReservationSelection::SessionMappingOrSingleActive => {
+            CoordinationIdentityValidationContext::for_user_command(
+                caller_identity,
+                worktree_context,
+                recovery_command_line,
+            )
+        },
+    }
+}
+
+/// A live holder in another worktree requires a merge observation.
+fn merge_observation_requirement(
+    reservations: &ReservationFacts,
+    worktree_id: WorktreeId,
+) -> MergeObservationRequirement {
+    let foreign_live_holder = reservations.iter().any(|holder| {
+        holder.actor().worktree != worktree_id
+            && !matches!(
+                holder.lifecycle(),
+                crate::reservation::ReservationLifecycle::Released { .. }
+            )
+    });
+    if foreign_live_holder {
+        MergeObservationRequirement::Required
+    } else {
+        MergeObservationRequirement::NotNeeded
+    }
 }
 
 /// Refuse a pre-edit check whose run is not the one occupying the issuing worktree.

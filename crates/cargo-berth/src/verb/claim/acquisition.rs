@@ -524,10 +524,9 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
         return CheckAcquisitionDecision::NeedsLockedDecision;
     };
     let held = match selection {
-        CheckReservationSelection::Explicit(_) | CheckReservationSelection::EditHook => scopes
-            .as_slice()
-            .iter()
-            .all(|scope| declares_scope(reservation, scope, path_case)),
+        CheckReservationSelection::Explicit(_) | CheckReservationSelection::EditHook => {
+            declares_scopes(reservation, &scopes, path_case)
+        },
         CheckReservationSelection::SessionMappingOrNew
         | CheckReservationSelection::SessionMappingOrSingleActive => matches!(
             partition_first_touch_protected_scopes(reservations, &scopes, reservation, path_case),
@@ -2157,12 +2156,7 @@ pub(in crate::verb) fn edit_hook_authorization(
                 EditAuthorization::Environment { .. }
             ) || reservation.actor().run == caller.coordination_run_id
         })
-        .filter(|reservation| {
-            scopes
-                .as_slice()
-                .iter()
-                .all(|scope| declares_scope(reservation, scope, path_case))
-        })
+        .filter(|reservation| declares_scopes(reservation, scopes, path_case))
         .collect::<Vec<_>>();
     if let EditAuthorization::Session { reservation_id, .. } = caller.edit_authorization()
         && owners.iter().any(|owner| owner.id() == reservation_id)
@@ -2630,12 +2624,21 @@ fn append_unheld_first_touch_scopes(
             context.path_case,
         ) {
             FirstTouchProtectedScopeOwnership::AlreadyHeld(holder) => {
+                // The edit refusal's recovery identity joins the holder, so the next edit adopts
+                // it. Another fresh phase identity stays unmapped until it opens its own phase.
+                let session_mapping = if session::runs_under_worktree_recovery_session(
+                    &context.worktree_id.to_string(),
+                ) {
+                    AlreadyHeldSessionMapping::PublishSelectedReservation
+                } else {
+                    AlreadyHeldSessionMapping::PreserveUnmappedSession
+                };
                 return already_held_first_touch(
                     holder,
                     repository_trunk,
                     protected_scopes,
                     conflicts,
-                    AlreadyHeldSessionMapping::PreserveUnmappedSession,
+                    session_mapping,
                 );
             },
             FirstTouchProtectedScopeOwnership::Residual(scopes) => scopes,
@@ -2810,6 +2813,18 @@ fn widen_first_touch_reservation(
         },
     };
     FirstTouchReservationReuse::Complete(validation)
+}
+
+/// Whether `reservation` declares every scope of `scopes`.
+pub(in crate::verb) fn declares_scopes(
+    reservation: &Reservation,
+    scopes: &ReservationScopeSet,
+    path_case: PathCase,
+) -> bool {
+    scopes
+        .as_slice()
+        .iter()
+        .all(|scope| declares_scope(reservation, scope, path_case))
 }
 
 fn declares_scope(

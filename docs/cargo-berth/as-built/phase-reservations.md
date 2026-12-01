@@ -99,6 +99,8 @@ A claim without a checkout adds no commits, so its recorded tip is its last work
 
 A released claim with pending work gives its pending tip (`PendingWork`). A kept release gives its kept tip. A legacy kept release that recorded no tip (`KeptWork::Unknown`) gives `recorded_claim_tip`. Its claim made no berth record after that head, so the head is its last known work.
 
+A claim whose tip holds candidate commits does not refuse the first release when it imported the candidate (`git::checkout_imported_linear_candidate`). The candidate's first-parent commits from the claim start form one chain. A candidate merge's other parents must be on the target, so a merge of the target into the phase is allowed. The foreign tip does not build on a candidate commit as a first parent, and at least one foreign merge takes a candidate commit as another parent. This is the case of a unit that merges a batch branch that holds the checkpoint.
+
 ### `claim --reservation`: answer for one phase
 
 `ClaimArguments` carries `--reservation`, which clap makes conflict with `--target`, `--head`, `--why`, `--plan` and `--phase`. `ClaimRequest.reservation_selection` is:

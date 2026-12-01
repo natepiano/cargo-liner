@@ -23,6 +23,7 @@ pub(crate) use acquisition::ReservationAcquisitionKind;
 pub(crate) use acquisition::SiblingHeldScopes;
 pub(crate) use acquisition::acquire_first_touch;
 pub(super) use acquisition::acquire_first_touch_for_check;
+pub(super) use acquisition::declares_scopes;
 pub(super) use acquisition::edit_hook_authorization;
 pub(crate) use acquisition::execute;
 pub(super) use acquisition::selected_reservation_check_acquisition;
