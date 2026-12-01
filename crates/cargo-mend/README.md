@@ -156,8 +156,7 @@ Build each release with a compatible rustc version:
 
 | `cargo-mend`  | rustc                       |
 |---------------|-----------------------------|
-| 0.23.0-dev    | 1.100 (from 5c1006789 on)   |
-| 0.23.0-dev    | 1.99 (45362603b and before) |
+| 0.23.0        | 1.100                       |
 | 0.22.2–0.22.x | 1.99                        |
 | 0.17-0.22.1   | 1.97-1.98                   |
 | 0.16.x        | 1.96                        |
