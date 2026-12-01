@@ -1611,7 +1611,8 @@ The copies are deleted. No source changes.
 1. When several phase identities of the session hold the issuing worktree, the edit check adopts the one whose reservation scope holds the edited path, when exactly one does.
 2. When no holder or several holders have the path in scope, the refusal offers one recovery for each holding phase identity: the original check under that identity. After that check, its scope holds the path, so the next edit adopts it.
 3. With no holding phase identity, the Phase 68 recovery stays.
-4. Add tests: with two holders, the edit adopts the one whose scope holds the path and records against it; with two holders and the path in neither scope, the refusal offers the check under each holder, and after one runs, the next edit passes.
+4. A recovery check under an unmapped phase identity that finds the path `already_held` maps that identity to the holding reservation. Source: hana demo L708b, 2026-12-01 00:55 EST: the check left the session `left_unmapped`, and the hook looped.
+5. Add tests: with two holders, the edit adopts the one whose scope holds the path and records against it; with two holders and the path in neither scope, the refusal offers the check under each holder, and after one runs, the next edit passes.
 
 **Workers:** none while no-worker mode is on; the director builds it.
 
