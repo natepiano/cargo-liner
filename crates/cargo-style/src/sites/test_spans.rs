@@ -95,13 +95,13 @@ fn test_item_lines(text: &str) -> Vec<RangeInclusive<usize>> {
         .peekable();
     let mut ranges = Vec::new();
     while let Some((start, mut cursor)) = attributes.next() {
-        let mut test = words[start..cursor] == CFG_TEST_WORDS;
+        let mut cfg_test = words[start..cursor] == CFG_TEST_WORDS;
         while let Some(&(next, end)) = attributes.peek().filter(|&&(next, _)| next == cursor) {
-            test |= words[next..end] == CFG_TEST_WORDS;
+            cfg_test |= words[next..end] == CFG_TEST_WORDS;
             cursor = end;
             let _ = attributes.next();
         }
-        if !test || !starts.contains(&start) {
+        if !cfg_test || !starts.contains(&start) {
             continue;
         }
         let end = loop {

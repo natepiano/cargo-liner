@@ -103,17 +103,16 @@ impl RenameClassifiers {
         let folder = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
         self.split_destination
             .captures_iter(&edit.after)
-            .map(|matched| {
-                let matched = matched?;
-                let name = matched
-                    .get(1)
-                    .expect("the split destination capture")
-                    .as_str();
-                Ok(if name.contains('/') {
-                    name.to_owned()
-                } else {
-                    folder.join(name).to_string_lossy().into_owned()
-                })
+            .filter_map(|matched| match matched {
+                Ok(matched) => matched.get(1).map(|name| {
+                    let name = name.as_str();
+                    Ok(if name.contains('/') {
+                        name.to_owned()
+                    } else {
+                        folder.join(name).to_string_lossy().into_owned()
+                    })
+                }),
+                Err(error) => Some(Err(error)),
             })
             .collect()
     }

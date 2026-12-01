@@ -104,8 +104,9 @@ impl StoredTicket {
     fn read(connection: &Connection, row: &Row<'_>) -> Result<Self, LedgerReadFailure> {
         let id: String = row.get("id")?;
         let proposal: String = row.get("proposal")?;
-        let mut statement = connection
-            .prepare_cached("SELECT proposal FROM ticket_proposals WHERE ticket=?1 ORDER BY proposal")?;
+        let mut statement = connection.prepare_cached(
+            "SELECT proposal FROM ticket_proposals WHERE ticket=?1 ORDER BY proposal",
+        )?;
         let mut proposals = statement
             .query_map([&id], |row| row.get::<_, String>(0).map(PathBuf::from))?
             .collect::<Result<Vec<_>, _>>()?;
@@ -132,7 +133,7 @@ impl StoredTicket {
         })
     }
 
-    pub(crate) fn selection(&self) -> Result<Ticket, LedgerReadFailure> {
+    pub(crate) fn selection(&self) -> Ticket {
         let work = match self.kind {
             TicketKind::Read => TicketWork::Read {
                 rules: self.rules.clone(),
@@ -160,12 +161,12 @@ impl StoredTicket {
                 },
             },
         };
-        Ok(Ticket {
+        Ticket {
             family: self.family,
             member: self.member.clone(),
             files: self.files.clone(),
             work,
-        })
+        }
     }
 
     /// Every decision the ticket builds, the primary decision first, as `ticket_origin` issues.
@@ -201,10 +202,10 @@ impl StoredTicket {
 /// One `ticket_widened_paths` row: a path outside the findings that a proposal ticket edits.
 #[derive(Serialize)]
 pub(crate) struct WidenedPath {
-    pub(crate) path:       String,
-    pub(crate) reason:     String,
-    pub(crate) widened_by: String,
-    pub(crate) widened_at: String,
+    path:       String,
+    reason:     String,
+    widened_by: String,
+    widened_at: String,
 }
 
 /// The ticket's widened paths, in path order.
@@ -234,7 +235,8 @@ pub(crate) fn yielded_paths(
     connection: &Connection,
     id: &str,
 ) -> Result<HashSet<String>, LedgerReadFailure> {
-    let mut statement = connection.prepare_cached("SELECT path FROM ticket_yields WHERE ticket=?1")?;
+    let mut statement =
+        connection.prepare_cached("SELECT path FROM ticket_yields WHERE ticket=?1")?;
     let yielded = statement
         .query_map([id], |row| row.get::<_, String>(0))?
         .collect::<Result<_, _>>()?;

@@ -1,13 +1,13 @@
 //! Check whether an approved finding still holds its source site.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 
 use rusqlite::Connection;
 
-use super::super::constants::NO_MAGIC_VALUES_RULE_STEM;
-use super::selection::base_rule;
+use super::selection;
 use crate::binding;
 use crate::binding::BindingScan;
 use crate::binding::Pair;
@@ -20,12 +20,15 @@ use crate::finding_source::FindingSource;
 use crate::ledger_read::HeldSite;
 use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
+use crate::next::constants::NO_MAGIC_VALUES_RULE_STEM;
 use crate::queue::request::QueueError;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
+use crate::sites;
 use crate::sites::Catalog;
 use crate::sites::Rule;
+use crate::source_lines;
 
 pub(super) struct DecisionEvidence<'a, 'reader> {
     tip:       &'a str,
@@ -83,7 +86,7 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         &mut self,
         source: &mut FindingSource<'_>,
         row: &DecisionFinding,
-        admission: SiteAdmission<'_>,
+        admission: &SiteAdmission<'_>,
         rule: &Rule,
     ) -> Result<FindingDisposition, QueueError> {
         let tip = self.tip;
@@ -161,7 +164,7 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
     ) -> Result<Option<String>, QueueError> {
         let text = row.text.trim();
         if text.is_empty()
-            || crate::source_lines::split_lines(text).count() != 1
+            || source_lines::split_lines(text).count() != 1
             || self
                 .lines(source, tip, &row.path)?
                 .iter()
@@ -195,7 +198,7 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
             return Ok(Rc::clone(lines));
         }
         let lines = Rc::new(
-            crate::source_lines::split_lines(file_text(source, commit, path)?)
+            source_lines::split_lines(file_text(source, commit, path)?)
                 .map(|line| line.trim().to_owned())
                 .collect(),
         );
@@ -231,9 +234,7 @@ pub(super) fn rank_exempts(
             }))
         },
         Family::Values if rule_stem(&row.rule) == NO_MAGIC_VALUES_RULE_STEM => {
-            let lines: Vec<_> = crate::source_lines::split_lines(text)
-                .map(str::trim)
-                .collect();
+            let lines: Vec<_> = source_lines::split_lines(text).map(str::trim).collect();
             let line = located_line(row, &lines);
             let occupied: Vec<_> = findings
                 .iter()
@@ -243,13 +244,15 @@ pub(super) fn rank_exempts(
                             other.state,
                             DecisionFindingState::Filed | DecisionFindingState::Unfiled
                         )
-                        && catalog.rule(base_rule(&other.rule)).is_ok_and(|rule| {
-                            rule.policy.family == RuleFamily::Known(Family::Types)
-                        })
+                        && catalog
+                            .rule(selection::base_rule(&other.rule))
+                            .is_ok_and(|rule| {
+                                rule.policy.family == RuleFamily::Known(Family::Types)
+                            })
                 })
                 .map(|other| located_line(other, &lines))
                 .collect();
-            Ok(crate::sites::unoccupied_test_region(
+            Ok(sites::unoccupied_test_region(
                 &row.path, text, line, &occupied,
             ))
         },
@@ -266,12 +269,12 @@ fn located_line(row: &DecisionFinding, lines: &[&str]) -> usize {
         }
         let candidate = index + 1;
         match candidate.abs_diff(row.line).cmp(&distance) {
-            std::cmp::Ordering::Less => {
+            Ordering::Less => {
                 line = candidate;
                 distance = candidate.abs_diff(row.line);
             },
-            std::cmp::Ordering::Equal => line = 0,
-            std::cmp::Ordering::Greater => {},
+            Ordering::Equal => line = 0,
+            Ordering::Greater => {},
         }
     }
     line

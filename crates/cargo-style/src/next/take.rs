@@ -1,5 +1,6 @@
 //! Choose a queued or new ticket and record its effects.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -55,7 +56,8 @@ use crate::sites::Catalog;
 pub(super) enum Turn {
     /// The first wait a ticket meets ends the refill.
     Coverage,
-    /// The last issued ticket was structure work: each wait is saved, and every candidate goes first.
+    /// The last issued ticket was structure work: each wait is saved, and every candidate goes
+    /// first.
     Build { saved: Vec<NextOutcome> },
 }
 
@@ -106,7 +108,7 @@ pub(super) struct TicketSelection<'a, 'repo> {
 }
 
 impl<'repo> TicketSelection<'_, 'repo> {
-    fn decision_selection(&mut self) -> DecisionSelection<'_, 'repo> {
+    const fn decision_selection(&mut self) -> DecisionSelection<'_, 'repo> {
         DecisionSelection {
             connection: self.connection,
             state:      self.state,
@@ -190,7 +192,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         let decisions = self.decision_selection().decision_loop(&work, &mut sites)?;
         if !decisions.candidates.is_empty() {
             let candidates = self.coverage_since(before_loop, candidates)?;
-            return self.take_before_build(&deferred, &candidates, &work, decisions, &mut sites);
+            return self.take_before_build(&deferred, &candidates, &work, &decisions, &mut sites);
         }
         if matches!(decisions.renumber, RenumberAfterClose::Required) {
             self.effects.push(Effect::Renumber);
@@ -217,7 +219,8 @@ impl<'repo> TicketSelection<'_, 'repo> {
         self.idle()
     }
 
-    /// Take the rest of a build turn: queued structure, structure reads, deferred tickets, then reads.
+    /// Take the rest of a build turn: queued structure, structure reads, deferred tickets, then
+    /// reads.
     fn finish_build_turn(
         &mut self,
         mut deferred: Vec<&StoredTicket>,
@@ -362,7 +365,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         deferred: &[&StoredTicket],
         candidates: &[Ticket],
         work: &DecisionWork,
-        decisions: DecisionLoop,
+        decisions: &DecisionLoop,
         sites: &mut RuleFindingReader,
     ) -> Result<NextOutcome, QueueError> {
         let counts = &self.work.queue.blocked_counts;
@@ -395,7 +398,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         let family = primary.family;
         ordered.retain(|candidate| candidate.family == family);
         let batch = self.decision_selection().fill_batch(&ordered, family)?;
-        Ok(self.add_proposal(batch, family, &decisions.renumber)?)
+        self.add_proposal(batch, family, &decisions.renumber)
     }
 
     /// Add and assign one proposal ticket for the batch, and start each of its decisions.
@@ -451,11 +454,41 @@ impl<'repo> TicketSelection<'_, 'repo> {
         Ok(())
     }
 
-    fn ticket_order(&self, ticket: &StoredTicket) -> (bool, std::cmp::Reverse<usize>, u8) {
+    fn ticket_order(&self, ticket: &StoredTicket) -> (bool, Reverse<usize>, u8) {
         self.work
             .queue
             .blocked_counts
             .order(ticket.kind, ticket.family, &ticket.member)
+    }
+
+    /// Assign a free queued ticket, or hold its wait when the main footprint or a change blocks it.
+    fn take_free_queued(
+        &mut self,
+        ticket: &StoredTicket,
+        mut files: Vec<String>,
+        main_edits: Result<QueuedEditPaths, QueueError>,
+    ) -> Result<Option<NextOutcome>, QueueError> {
+        match main_edits {
+            Ok(main_edits) => files.extend(main_edits.files),
+            Err(error) => {
+                let label = sync::ticket_label(ticket.kind, &ticket.member, &ticket.rule);
+                let wait = NextOutcome::sync_wait(
+                    0,
+                    format!(
+                        "{label}: touched set unknown: cannot read selected footprint at main: {}",
+                        crate::error_chain(&error)
+                    ),
+                );
+                return Ok(self.turn.hold(wait));
+            },
+        }
+        if let Some(wait) =
+            self.changed
+                .ticket_wait(ticket.kind, &ticket.member, &ticket.rule, &files)
+        {
+            return Ok(self.turn.hold(wait.into()));
+        }
+        self.assign_queued(ticket).map(Some)
     }
 
     fn take_queued(
@@ -520,33 +553,10 @@ impl<'repo> TicketSelection<'_, 'repo> {
                     .iter()
                     .all(|path| matches!(self.busy.availability(path), FileAvailability::Free))
             {
-                match main_edits {
-                    Ok(main_edits) => files.extend(main_edits.files),
-                    Err(error) => {
-                        let label = sync::ticket_label(ticket.kind, &ticket.member, &ticket.rule);
-                        let wait = NextOutcome::sync_wait(
-                            0,
-                            format!(
-                                "{label}: touched set unknown: cannot read selected footprint at main: {}",
-                                crate::error_chain(&error)
-                            ),
-                        );
-                        if let Some(wait) = self.turn.hold(wait) {
-                            return Ok(Some(wait));
-                        }
-                        continue;
-                    },
+                if let Some(outcome) = self.take_free_queued(ticket, files, main_edits)? {
+                    return Ok(Some(outcome));
                 }
-                if let Some(wait) =
-                    self.changed
-                        .ticket_wait(ticket.kind, &ticket.member, &ticket.rule, &files)
-                {
-                    if let Some(wait) = self.turn.hold(wait.into()) {
-                        return Ok(Some(wait));
-                    }
-                    continue;
-                }
-                return self.assign_queued(ticket).map(Some);
+                continue;
             }
             if scoped && self.wait_for_destination(ticket)? {
                 continue;
@@ -631,7 +641,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                     .map(|issue| Effect::Start { issue }),
             );
         }
-        self.selected(&ticket.id, ticket.selection()?, TicketOrigin::Retained)
+        self.selected(&ticket.id, ticket.selection(), TicketOrigin::Retained)
     }
 
     fn take_reads<'a>(
@@ -683,7 +693,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 self.assign(&retained.id);
                 return Ok(Some(self.selected(
                     &retained.id,
-                    retained.selection()?,
+                    retained.selection(),
                     TicketOrigin::Retained,
                 )?));
             }
@@ -858,13 +868,13 @@ impl<'repo> TicketSelection<'_, 'repo> {
         }
         .read()?;
         Ok(NextOutcome::Selected {
-            ticket: SelectedTicket {
+            ticket: Box::new(SelectedTicket {
                 id: id.to_owned(),
                 selection: TicketWithSiteRules(ticket),
                 base: base.to_owned(),
                 origin,
                 phase,
-            },
+            }),
         })
     }
 }

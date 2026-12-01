@@ -74,7 +74,7 @@ impl SelectionInputs {
 }
 
 impl Selection<'_> {
-    pub(crate) fn candidates(
+    pub(super) fn candidates(
         &self,
         connection: &Connection,
         source: &mut FindingSource<'_>,

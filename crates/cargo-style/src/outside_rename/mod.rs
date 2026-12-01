@@ -179,7 +179,7 @@ impl OutsideCandidates {
             if candidate.checks.is_empty() {
                 passed += 1;
             }
-            for check in candidate.checks.iter().copied().collect::<HashSet<_>>() {
+            for check in candidate.checks.iter().copied() {
                 *counts.entry(check).or_insert(0) += 1;
             }
         }

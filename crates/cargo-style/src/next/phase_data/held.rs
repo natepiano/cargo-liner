@@ -1,5 +1,6 @@
 //! Choose the held and waived findings of a ticket, as Python `write_phase` does.
 
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
@@ -13,8 +14,8 @@ use crate::ledger_read::held::HeldState;
 use crate::ledger_read::held::RenameDisposition;
 use crate::queue::reply::Ticket;
 use crate::queue::reply::TicketWork;
-use crate::sites::declares_manifest_scope;
-use crate::tip_view::under;
+use crate::sites;
+use crate::tip_view;
 
 /// A held finding with the fields that the phase text reads.
 #[derive(Serialize)]
@@ -60,9 +61,10 @@ impl From<&HeldRow> for PhaseFinding {
             after:        row.after.clone(),
             proposal:     match &row.state {
                 HeldState::Filed { proposal } => FiledProposal::Filed(proposal.clone()),
-                HeldState::Unfiled | HeldState::Waived | HeldState::Built | HeldState::Withdrawn => {
-                    FiledProposal::NotFiled
-                },
+                HeldState::Unfiled
+                | HeldState::Waived
+                | HeldState::Built
+                | HeldState::Withdrawn => FiledProposal::NotFiled,
             },
             rename_block: match &row.rename {
                 RenameDisposition::Clear => RenameBlock::Clear,
@@ -131,7 +133,7 @@ pub(super) fn ticket_waived<'a>(
     };
     let manifest_rules: HashSet<&str> = rule_texts
         .iter()
-        .filter(|pinned| declares_manifest_scope(pinned.text()))
+        .filter(|pinned| sites::declares_manifest_scope(pinned.text()))
         .map(PinnedRuleText::rule)
         .collect();
     let mut directories: Vec<String> = if manifest_rules.is_empty() {
@@ -139,7 +141,7 @@ pub(super) fn ticket_waived<'a>(
     } else {
         source.tip(base)?.crates().map(str::to_owned).collect()
     };
-    directories.sort_by_key(|directory| std::cmp::Reverse(directory.len()));
+    directories.sort_by_key(|directory| Reverse(directory.len()));
     let cells: HashSet<(&str, &str)> = cells
         .iter()
         .map(|(rule, path)| (rule.as_str(), path.as_str()))
@@ -151,7 +153,7 @@ pub(super) fn ticket_waived<'a>(
             let cell = if manifest_rules.contains(row.rule.as_str()) {
                 directories
                     .iter()
-                    .find(|directory| under(&row.path, directory))
+                    .find(|directory| tip_view::under(&row.path, directory))
                     .map_or(".", String::as_str)
             } else {
                 row.path.as_str()

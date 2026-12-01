@@ -29,13 +29,13 @@ mod type_sites;
 
 pub(crate) use self::catalog::Catalog;
 pub(crate) use self::catalog::CatalogFailure;
+pub(crate) use self::catalog::ProposalMode;
 pub(crate) use self::catalog::Reach;
 pub(crate) use self::catalog::Rule;
 pub(crate) use self::catalog::RuleInputScope;
 pub(crate) use self::catalog::RulePolicy;
-pub(crate) use self::catalog::declares_manifest_scope;
-pub(crate) use self::catalog::ProposalMode;
 pub(crate) use self::catalog::Tier;
+pub(crate) use self::catalog::declares_manifest_scope;
 pub(crate) use self::committed_sites::SiteMembership;
 pub(crate) use self::committed_sites::SiteProjection;
 pub(crate) use self::constants::SITES_SUBCOMMAND;

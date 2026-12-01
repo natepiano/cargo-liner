@@ -9,30 +9,13 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 
-use super::super::checkpoint::CheckpointWait;
-use super::super::checkpoint::OpenTicketFootprints;
-use super::super::constants::BUILT_IN;
-use super::super::constants::NOTHING_LEFT;
-use super::super::decisions::ApprovedDecision;
-use super::super::decisions::DecisionFiles;
-use super::super::follow;
-use super::super::follow::BuiltHistory;
-use super::super::follow::FollowInputs;
-use super::super::follow::FollowObservation;
-use super::super::follow::FollowRun;
-use super::super::reply::Effect;
-use super::super::reply::NextOutcome;
-use super::super::reply::Note;
-use super::super::state::NextState;
-use super::super::sync::MainChanges;
-use super::super::sync::TicketSyncWait;
+use super::evidence;
 use super::evidence::DecisionEvidence;
 use super::evidence::FindingAccess;
 use super::evidence::FindingDisposition;
 use super::evidence::FindingRank;
 use super::evidence::SiteAdmission;
 use super::evidence::SiteReading;
-use super::evidence::rank_exempts;
 use crate::constants::SHORT_COMMIT_WIDTH;
 use crate::constants::UNCOVERED;
 use crate::declaration_reading::ApprovalSnapshot;
@@ -45,6 +28,7 @@ use crate::finding_source::FindingSource;
 use crate::footprint::FootprintBase;
 use crate::footprint::FootprintReader;
 use crate::footprint::TicketReservation;
+use crate::ledger_read;
 use crate::ledger_read::HeldSite;
 use crate::ledger_read::OpenFinding;
 use crate::ledger_read::OpenFindingState;
@@ -55,11 +39,28 @@ use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::decisions::JudgmentObservation;
 use crate::ledger_read::held::HeldRow;
 use crate::ledger_read::held::HeldState;
-use crate::ledger_read::read_needs;
 use crate::ledger_read::tickets::StoredTicket;
 use crate::ledger_read::tickets::TicketState;
+use crate::next::checkpoint::CheckpointWait;
+use crate::next::checkpoint::OpenTicketFootprints;
+use crate::next::constants::BUILT_IN;
+use crate::next::constants::NOTHING_LEFT;
+use crate::next::decisions::ApprovedDecision;
+use crate::next::decisions::DecisionFiles;
+use crate::next::follow;
+use crate::next::follow::BuiltHistory;
+use crate::next::follow::FollowInputs;
+use crate::next::follow::FollowObservation;
+use crate::next::follow::FollowRun;
+use crate::next::reply::Effect;
+use crate::next::reply::NextOutcome;
+use crate::next::reply::Note;
+use crate::next::state::NextState;
+use crate::next::sync::MainChanges;
+use crate::next::sync::TicketSyncWait;
 use crate::queue::busy::BusyFiles;
 use crate::queue::busy::FileAvailability;
+use crate::queue::ranking;
 use crate::queue::ranking::RankAdmission;
 use crate::queue::reply::TicketKind;
 use crate::queue::request::QueueError;
@@ -93,18 +94,18 @@ pub(in crate::next) struct DecisionSelection<'a, 'repo> {
 }
 
 pub(in crate::next) struct DecisionProjection {
-    pub(in crate::next) files: DecisionFiles,
-    rows:                      DecisionRows,
-    held:                      HashMap<String, HeldSite>,
-    built:                     BuiltHistory,
-    closed:                    BTreeSet<PathBuf>,
+    files:  DecisionFiles,
+    rows:   DecisionRows,
+    held:   HashMap<String, HeldSite>,
+    built:  BuiltHistory,
+    closed: BTreeSet<PathBuf>,
 }
 
 #[derive(Default)]
 pub(in crate::next) struct DecisionWork {
     pub(in crate::next) pending:   HashSet<String>,
     pub(in crate::next) structure: HashSet<String>,
-    pub(in crate::next) follow:    FollowRun,
+    follow:                        FollowRun,
     members:                       Vec<DecisionMembers>,
     rank_paths:                    BTreeSet<String>,
 }
@@ -157,14 +158,14 @@ pub(in crate::next) struct DecisionPriority {
 }
 
 pub(in crate::next) struct DecisionCandidate {
-    pub(in crate::next) kind:     TicketKind,
-    pub(in crate::next) family:   Family,
-    pub(in crate::next) member:   String,
+    pub(in crate::next) kind:   TicketKind,
+    pub(in crate::next) family: Family,
+    pub(in crate::next) member: String,
     /// The decision and its catalog rule, as Python `BuildableDecision.issue` and `definition`.
-    pub(in crate::next) issue:    PathBuf,
-    pub(in crate::next) rule:     String,
+    pub(super) issue:           PathBuf,
+    pub(super) rule:            String,
     /// The buildable finding ids of `member`, in path order.
-    pub(in crate::next) findings: Vec<String>,
+    pub(super) findings:        Vec<String>,
 }
 
 impl DecisionProjection {
@@ -254,7 +255,7 @@ impl DecisionProjection {
                 if let Some(site) = self.held.get(&id) {
                     needs.extend(site.finding.needs.iter().cloned());
                 } else {
-                    needs.extend(read_needs(connection, &id)?);
+                    needs.extend(ledger_read::read_needs(connection, &id)?);
                 }
             }
         }
@@ -279,19 +280,38 @@ impl DecisionProjection {
             .collect()
     }
 
-    pub(super) fn finding(&self, id: &str) -> &DecisionFinding {
+    pub(super) fn finding(&self, id: &str) -> Result<&DecisionFinding, QueueError> {
         self.rows
             .findings
             .iter()
             .find(|row| row.id == id)
-            .expect("decision member exists in the projection")
+            .ok_or_else(|| QueueError::MissingDecisionFinding(id.to_owned()))
     }
 
-    fn rank_paths(&self, members: &[DecisionMembers]) -> BTreeSet<String> {
-        members
+    fn any_finding<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a String>,
+        mut test: impl FnMut(&DecisionFinding) -> bool,
+    ) -> Result<bool, QueueError> {
+        for id in ids {
+            if test(self.finding(id)?) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn member_paths<Paths: FromIterator<String>>(&self, members: &[DecisionMembers]) -> Paths {
+        let ids: HashSet<&str> = members
             .iter()
             .flat_map(|members| &members.ids)
-            .map(|id| self.finding(id).path.clone())
+            .map(String::as_str)
+            .collect();
+        self.rows
+            .findings
+            .iter()
+            .filter(|row| ids.contains(row.id.as_str()))
+            .map(|row| row.path.clone())
             .collect()
     }
 
@@ -312,7 +332,7 @@ impl DecisionSelection<'_, '_> {
         queued: &[&StoredTicket],
     ) -> Result<DecisionWork, QueueError> {
         let members = self.decisions.members(self.catalog);
-        let rank_paths = self.decisions.rank_paths(&members);
+        let rank_paths = self.decisions.member_paths(&members);
         let mut ids = Vec::new();
         let mut seen = HashSet::new();
         for id in members.iter().flat_map(|members| &members.ids) {
@@ -327,9 +347,9 @@ impl DecisionSelection<'_, '_> {
                 }
             }
         }
-        let follow = if ids
-            .iter()
-            .any(|id| self.decisions.finding(id).state == DecisionFindingState::Filed)
+        let follow = if self
+            .decisions
+            .any_finding(&ids, |row| row.state == DecisionFindingState::Filed)?
         {
             FollowInputs {
                 repo:    self.repo,
@@ -346,13 +366,9 @@ impl DecisionSelection<'_, '_> {
         } else {
             FollowRun::default()
         };
-        let pending: HashSet<_> = self
+        let pending: HashSet<String> = self
             .decisions
-            .members(self.catalog)
-            .iter()
-            .flat_map(|members| &members.ids)
-            .map(|id| self.decisions.finding(id).path.clone())
-            .collect();
+            .member_paths(&self.decisions.members(self.catalog));
         let mut structure = HashSet::new();
         if !pending.is_empty()
             || queued
@@ -411,7 +427,7 @@ impl DecisionSelection<'_, '_> {
             if members.ids.is_empty() || work.follow.closed.contains(&members.decision.path) {
                 continue;
             }
-            let readings = match self.decision_readings(members, &work.follow) {
+            let readings = match self.decision_readings(members, &work.follow)? {
                 DecisionReading::Available(readings) => readings,
                 DecisionReading::FollowRefused => {
                     decision_wait(
@@ -431,7 +447,7 @@ impl DecisionSelection<'_, '_> {
                 },
             };
             let SettledDecision::Open(files) =
-                self.settle_decision(members, work, readings, &mut evidence)?
+                self.settle_decision(members, work, &readings, &mut evidence)?
             else {
                 result.renumber = RenumberAfterClose::Required;
                 continue;
@@ -452,10 +468,10 @@ impl DecisionSelection<'_, '_> {
         &mut self,
         members: &DecisionMembers,
         follow: &FollowRun,
-    ) -> DecisionReading {
+    ) -> Result<DecisionReading, QueueError> {
         let issue = &members.decision.path;
         if follow.skipped.contains(issue) {
-            return DecisionReading::FollowRefused;
+            return Ok(DecisionReading::FollowRefused);
         }
         if members.ids.iter().any(|id| {
             matches!(
@@ -463,14 +479,14 @@ impl DecisionSelection<'_, '_> {
                 Some(FollowObservation::ApprovalLost)
             )
         }) {
-            return DecisionReading::ApprovalLost;
+            return Ok(DecisionReading::ApprovalLost);
         }
         let mut state = DecisionReadings::default();
         let mut waits = BTreeMap::new();
         for id in &members.ids {
             match follow.observations.get(id) {
                 Some(FollowObservation::Left(reason)) => {
-                    let path = &self.decisions.finding(id).path;
+                    let path = &self.decisions.finding(id)?.path;
                     *waits.entry((path.clone(), reason.clone())).or_insert(0) += 1;
                     let _ = state.left.insert(id.clone());
                 },
@@ -479,14 +495,14 @@ impl DecisionSelection<'_, '_> {
             }
         }
         finding_waits(self.notes, issue, waits);
-        DecisionReading::Available(state)
+        Ok(DecisionReading::Available(state))
     }
 
     fn settle_decision(
         &mut self,
         members: &DecisionMembers,
         work: &DecisionWork,
-        readings: DecisionReadings,
+        readings: &DecisionReadings,
         evidence: &mut DecisionEvidence<'_, '_>,
     ) -> Result<SettledDecision, QueueError> {
         let decision = &members.decision;
@@ -496,7 +512,7 @@ impl DecisionSelection<'_, '_> {
         let mut gone = BTreeMap::<String, Vec<String>>::new();
         let mut waits = BTreeMap::new();
         for id in &members.ids {
-            let row = self.decisions.finding(id);
+            let row = self.decisions.finding(id)?;
             if row.state != DecisionFindingState::Filed || readings.left.contains(id) {
                 continue;
             }
@@ -518,13 +534,13 @@ impl DecisionSelection<'_, '_> {
                     FindingAccess::Free
                 },
             };
-            let disposition = evidence.disposition(self.source, row, admission, rule)?;
+            let disposition = evidence.disposition(self.source, row, &admission, rule)?;
             match disposition {
                 FindingDisposition::Available => {
                     files.entry(row.path.clone()).or_default().push(id.clone());
                 },
                 FindingDisposition::Waive(reason) => {
-                    gone.entry(reason).or_default().push(id.clone())
+                    gone.entry(reason).or_default().push(id.clone());
                 },
                 FindingDisposition::Wait(reason) => {
                     *waits.entry((row.path.clone(), reason)).or_insert(0) += 1;
@@ -622,8 +638,7 @@ impl DecisionSelection<'_, '_> {
             .iter()
             .any(|(&higher, scope)| {
                 family != Family::Modules
-                    && crate::queue::ranking::family_rank(higher)
-                        < crate::queue::ranking::family_rank(family)
+                    && ranking::family_rank(higher) < ranking::family_rank(family)
                     && scope.includes(member)
             })
     }
@@ -636,25 +651,24 @@ impl DecisionSelection<'_, '_> {
             return Ok(Vec::new());
         }
         let tip = self.source.tip(self.synced)?;
-        work.members
-            .iter()
-            .filter_map(|members| {
-                let first = self.decisions.finding(members.ids.first()?);
-                let rule = self.catalog.rule(base_rule(&members.decision.rule));
-                Some(
-                    rule.map(|rule| DecisionPriority {
-                        kind:   if rule.policy.tier == Tier::D {
-                            TicketKind::Structure
-                        } else {
-                            TicketKind::Proposal
-                        },
-                        family: members.decision.family,
-                        member: tip.crate_of(&first.path).to_owned(),
-                    })
-                    .map_err(QueueError::from),
-                )
-            })
-            .collect()
+        let mut priorities = Vec::new();
+        for members in &work.members {
+            let Some(first) = members.ids.first() else {
+                continue;
+            };
+            let first = self.decisions.finding(first)?;
+            let rule = self.catalog.rule(base_rule(&members.decision.rule))?;
+            priorities.push(DecisionPriority {
+                kind:   if rule.policy.tier == Tier::D {
+                    TicketKind::Structure
+                } else {
+                    TicketKind::Proposal
+                },
+                family: members.decision.family,
+                member: tip.crate_of(&first.path).to_owned(),
+            });
+        }
+        Ok(priorities)
     }
 
     pub(in crate::next) fn queued_names(
@@ -671,30 +685,27 @@ impl DecisionSelection<'_, '_> {
         work: &DecisionWork,
         sites: &mut RuleFindingReader,
     ) -> Result<Option<String>, QueueError> {
-        if ids.iter().any(|id| {
-            work.follow
-                .skipped
-                .contains(&self.decisions.finding(id).proposal)
-        }) {
+        if self
+            .decisions
+            .any_finding(ids, |row| work.follow.skipped.contains(&row.proposal))?
+        {
             return Ok(Some("skipped by the declaration step".to_owned()));
         }
-        if ids
-            .iter()
-            .any(|id| self.decisions.finding(id).state != DecisionFindingState::Filed)
+        if self
+            .decisions
+            .any_finding(ids, |row| row.state != DecisionFindingState::Filed)?
         {
             return Ok(Some("a queued finding is no longer filed".to_owned()));
         }
         for path in &ticket.files {
-            if let crate::queue::ranking::RankAdmission::WaitFor(higher) =
-                self.work.ranked.admits(ticket.family, path)
-            {
+            if let RankAdmission::WaitFor(higher) = self.work.ranked.admits(ticket.family, path) {
                 let mut admission = if ids.is_empty() {
                     RankAdmission::WaitFor(higher)
                 } else {
                     RankAdmission::Ready
                 };
                 for id in ids {
-                    let row = self.decisions.finding(id);
+                    let row = self.decisions.finding(id)?;
                     if row.path == *path && !self.finding_exempts(ticket.family, id)? {
                         admission = RankAdmission::WaitFor(higher);
                         break;
@@ -716,7 +727,7 @@ impl DecisionSelection<'_, '_> {
                         FilingEligibility::Refused
                     )
                 {
-                    let row = self.decisions.finding(id);
+                    let row = self.decisions.finding(id)?;
                     return Ok(Some(format!(
                         "{id} {} changed since it was judged",
                         row.path
@@ -743,12 +754,12 @@ impl DecisionSelection<'_, '_> {
         let Some(held) = self.decisions.held.get(id) else {
             return Ok(false);
         };
-        rank_exempts(
+        evidence::rank_exempts(
             self.source,
             self.synced,
             self.catalog,
             family,
-            self.decisions.finding(id),
+            self.decisions.finding(id)?,
             held,
             &self.decisions.rows.findings,
         )
@@ -765,14 +776,12 @@ impl DecisionSelection<'_, '_> {
             .families
             .iter()
             .copied()
-            .min_by_key(|&family| crate::queue::ranking::family_rank(family))
+            .min_by_key(|&family| ranking::family_rank(family))
         else {
             return;
         };
         for path in &work.rank_paths {
-            if let crate::queue::ranking::RankAdmission::WaitFor(higher) =
-                self.work.ranked.admits(family, path)
-            {
+            if let RankAdmission::WaitFor(higher) = self.work.ranked.admits(family, path) {
                 let _ = notes.insert(path.clone(), higher);
             }
         }
@@ -780,7 +789,7 @@ impl DecisionSelection<'_, '_> {
 
     pub(in crate::next) fn reload_members(&self, work: &mut DecisionWork) {
         work.members = self.decisions.members(self.catalog);
-        work.rank_paths = self.decisions.rank_paths(&work.members);
+        work.rank_paths = self.decisions.member_paths(&work.members);
     }
 }
 
@@ -811,9 +820,7 @@ fn belongs(row: &DecisionFinding, decision: &ApprovedDecision, catalog: &Catalog
             .is_ok_and(|rule| rule.policy.family == RuleFamily::Known(decision.family))
 }
 
-pub(in crate::next) fn base_rule(rule: &str) -> &str {
-    rule.strip_suffix(UNCOVERED).unwrap_or(rule)
-}
+pub(super) fn base_rule(rule: &str) -> &str { rule.strip_suffix(UNCOVERED).unwrap_or(rule) }
 
 fn footprint_base(base: &CommitResolution) -> FootprintBase {
     match base {
@@ -932,7 +939,7 @@ impl DecisionSelection<'_, '_> {
             match self.file_admission(decision, work, &path, tip.crate_of(&path), &mut ids)? {
                 FileCheck::Outside => coverage = ScopeCoverage::IncludesOutside,
                 FileCheck::Structure => {
-                    structure.push(format!("{path} has pending or open structure work"))
+                    structure.push(format!("{path} has pending or open structure work"));
                 },
                 FileCheck::Held => {
                     if matches!(
@@ -988,9 +995,9 @@ impl DecisionSelection<'_, '_> {
         if let RankAdmission::WaitFor(_) = self.work.ranked.admits(decision.family, path) {
             let mut exempt = Vec::new();
             for id in std::mem::take(ids) {
-                let row = self.decisions.finding(&id);
+                let row = self.decisions.finding(&id)?;
                 if let Some(held) = self.decisions.held.get(&id)
-                    && rank_exempts(
+                    && evidence::rank_exempts(
                         self.source,
                         self.synced,
                         self.catalog,
@@ -1028,23 +1035,28 @@ impl DecisionSelection<'_, '_> {
             let footprint = edits
                 .read(&site.finding, self.source)
                 .map_err(FindingFailure::from)?;
-            let reason = if let Some(uncertain) = footprint.uncertain().first() {
-                Some(format!(
-                    "{uncertain} has a path attribute the rename gate cannot read"
-                ))
-            } else if let Some(structure) = footprint
-                .files()
-                .iter()
-                .find(|file| work.structure.contains(*file))
-            {
-                Some(format!("edits {structure}, waiting for structure"))
-            } else {
-                footprint
-                    .files()
-                    .iter()
-                    .find(|file| !matches!(self.busy.availability(file), FileAvailability::Free))
-                    .map(|file| format!("edits {file}, busy"))
-            };
+            let reason = footprint
+                .uncertain()
+                .first()
+                .map(|uncertain| {
+                    format!("{uncertain} has a path attribute the rename gate cannot read")
+                })
+                .or_else(|| {
+                    footprint
+                        .files()
+                        .iter()
+                        .find(|file| work.structure.contains(*file))
+                        .map(|structure| format!("edits {structure}, waiting for structure"))
+                })
+                .or_else(|| {
+                    footprint
+                        .files()
+                        .iter()
+                        .find(|file| {
+                            !matches!(self.busy.availability(file), FileAvailability::Free)
+                        })
+                        .map(|file| format!("edits {file}, busy"))
+                });
             if let Some(reason) = reason {
                 *waits.entry((path.to_owned(), reason)).or_insert(0) += 1;
             } else {

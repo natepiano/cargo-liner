@@ -29,6 +29,8 @@ use crate::binding;
 use crate::binding::Pair;
 use crate::constants::LEDGER_SCHEMA_VERSIONS;
 use crate::relocation_ledger::RelocationEvidence;
+use crate::relocation_ledger::RelocationFindingState;
+use crate::site_ledger::FindingState;
 use crate::site_ledger::SiteEvidence;
 use crate::site_ledger::SiteRows;
 use crate::sqlite_read;
@@ -323,7 +325,7 @@ impl HeldRename {
                 .unwrap_or_default(),
         };
         self.anchor.evidence = AnchorEvidence::Followed(tip.to_owned());
-        self.history.previous_site_commit = read.to_owned();
+        read.clone_into(&mut self.history.previous_site_commit);
     }
 }
 
@@ -334,8 +336,8 @@ impl HeldSite {
     }
 
     pub(crate) fn resolve(&mut self) {
-        self.relocation.finding = crate::relocation_ledger::RelocationFindingState::Closed;
-        self.site.state = crate::site_ledger::FindingState::Closed;
+        self.relocation.finding = RelocationFindingState::Closed;
+        self.site.state = FindingState::Closed;
     }
 }
 

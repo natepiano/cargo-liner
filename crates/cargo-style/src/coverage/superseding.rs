@@ -88,7 +88,12 @@ impl<'a> SupersedingJudgments<'a> {
         }
         let scope = match (rule.policy.tier, rule.policy.input_scope) {
             (Tier::D, RuleInputScope::File) if path == tip.crate_of(path) => InputScope::Crate,
-            (Tier::D, scope) if path.ends_with(".rs") && scope != RuleInputScope::Manifest => {
+            (Tier::D, scope)
+                if path
+                    .rsplit_once('.')
+                    .is_some_and(|(_, extension)| extension == "rs")
+                    && scope != RuleInputScope::Manifest =>
+            {
                 InputScope::Module
             },
             (_, scope) => scope.into(),

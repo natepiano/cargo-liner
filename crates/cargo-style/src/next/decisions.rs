@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -188,10 +189,10 @@ impl<'a> DecisionStore<'a> {
             {
                 continue;
             }
-            if let Some(doc) = files.document(&path) {
-                if let Some(decision) = self.approved_decision(doc, &path, location) {
-                    files.approved.push(decision);
-                }
+            if let Some(doc) = files.document(&path)
+                && let Some(decision) = self.approved_decision(doc, &path, location)
+            {
+                files.approved.push(decision);
             }
         }
     }
@@ -271,8 +272,7 @@ impl DecisionFiles {
     }
 
     pub(super) fn document(&mut self, path: &Path) -> Option<&DecisionDocument> {
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.files.entry(path.to_owned())
-        {
+        if let Entry::Vacant(entry) = self.files.entry(path.to_owned()) {
             let text = fs::read_to_string(path).ok()?;
             let _ = entry.insert(DecisionDocument { text });
         }

@@ -78,7 +78,11 @@ fn judges(inputs: &SelectionInputs, definition: &Rule, tier: Tier, path: &str) -
     match tier {
         Tier::A | Tier::E | Tier::Unclassified => false,
         Tier::B => {
-            inputs.sites().paths(&definition.id).any(|site| site == path) && tip.blob(path).is_some()
+            inputs
+                .sites()
+                .paths(&definition.id)
+                .any(|site| site == path)
+                && tip.blob(path).is_some()
         },
         Tier::D => {
             tip.has_rust_path(path)

@@ -695,13 +695,13 @@ fn compare_case(checkout: &Path, root: &Path, case: NextCase) -> TestResult<()> 
             assert_eq!(notes, Value::Array(expected_notes), "{name} notes");
             before.assert_decision_files()?;
             let effects = serde_json::from_value::<Vec<Effect>>(effects)?;
-            let replay = DecisionReplay {
+            let decision_replay = DecisionReplay {
                 checkout,
                 root,
                 case: &directory,
             };
             assert_eq!(
-                before.apply(effects, &replay)?,
+                before.apply(effects, &decision_replay)?,
                 *after,
                 "{name} final state"
             );
@@ -848,7 +848,7 @@ impl Projection {
                         .get_mut(Path::new(&issue))
                         .ok_or_else(|| format!("missing decision {issue}"))?;
                     *saved = replay.apply(
-                        DecisionReplayEffect::Refresh {
+                        &DecisionReplayEffect::Refresh {
                             issue:  &issue,
                             parent: &parent,
                         },
@@ -890,7 +890,7 @@ impl Projection {
         updated_at: &str,
     ) -> TestResult<()> {
         self.judgments = replay.apply(
-            DecisionReplayEffect::Waive {
+            &DecisionReplayEffect::Waive {
                 finding_ids,
                 reason,
                 updated_at,
@@ -963,7 +963,7 @@ impl Projection {
 impl DecisionReplay<'_> {
     fn apply<T: DeserializeOwned>(
         &self,
-        effect: DecisionReplayEffect<'_>,
+        effect: &DecisionReplayEffect<'_>,
         findings: &BTreeMap<String, FindingRow>,
     ) -> TestResult<T> {
         let output = output_with_input(

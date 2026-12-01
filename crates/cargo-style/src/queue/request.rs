@@ -74,6 +74,8 @@ pub(crate) enum QueueError {
     Phase(#[from] PhaseDataFailure),
     #[error("{0}")]
     Assignment(String),
+    #[error("decision finding {0} is missing from the projection")]
+    MissingDecisionFinding(String),
     #[error("cannot read staff record {path}")]
     StaffRecord { path: PathBuf, source: io::Error },
     #[error("invalid staff JSON")]

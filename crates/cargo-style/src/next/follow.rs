@@ -27,6 +27,8 @@ use crate::declaration_source::StatementRefusal;
 use crate::finding::RuleFindingReader;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
+use crate::git_objects;
+use crate::ledger_read;
 use crate::ledger_read::BuiltRow;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::HeldSite;
@@ -37,12 +39,11 @@ use crate::ledger_read::decisions::DecisionFindingState;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::decisions::JudgmentObservation;
 use crate::ledger_read::decisions::Withdrawal;
-use crate::ledger_read::read_built;
 use crate::queue::request::QueueError;
 use crate::relocation_ledger::LinkedBuild;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::SiteRows;
-use crate::tokenizer::python_space;
+use crate::tokenizer;
 
 #[derive(Default)]
 pub(super) struct FollowRun {
@@ -84,7 +85,9 @@ impl BuiltHistory {
         connection: &Connection,
         positions: &HashMap<&str, usize>,
     ) -> Result<&[BuiltRow], QueueError> {
-        let _ = self.read(connection)?;
+        if matches!(self, Self::Unread) {
+            *self = Self::Read(ledger_read::read_built(connection)?);
+        }
         Ok(self.projected(positions))
     }
 
@@ -98,14 +101,15 @@ impl BuiltHistory {
         }
     }
 
-    fn read(&mut self, connection: &Connection) -> Result<&mut Vec<BuiltRow>, QueueError> {
-        if matches!(self, Self::Unread) {
-            *self = Self::Read(read_built(connection)?);
-        }
-        let Self::Read(rows) = self else {
-            unreachable!("built findings were loaded");
+    /// Add one built row after the stored rows, reading them first.
+    fn push(&mut self, connection: &Connection, built: BuiltRow) -> Result<(), QueueError> {
+        let mut rows = match std::mem::take(self) {
+            Self::Unread => ledger_read::read_built(connection)?,
+            Self::Read(rows) => rows,
         };
-        Ok(rows)
+        rows.push(built);
+        *self = Self::Read(rows);
+        Ok(())
     }
 }
 
@@ -163,7 +167,7 @@ impl FollowInputs<'_> {
             if let Some(sites) = &mut sites {
                 let held = self.held.get_mut(&row.id);
                 if let Some(built) = apply_follow(row, held, &item, tip, sites)? {
-                    self.built.read(connection)?.push(built);
+                    self.built.push(connection, built)?;
                 }
             }
             let observation = FollowObservation::from(&item);
@@ -410,10 +414,10 @@ fn validate_rule_link(
         return Ok(());
     }
     let resolved = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-    let remote = crate::git_objects::read(&resolved, &["remote", "get-url", "origin"])
+    let remote = git_objects::read(&resolved, &["remote", "get-url", "origin"])
         .map_err(|error| format!("{}: cannot read origin: {error}", resolved.display()))?;
     let origin = String::from_utf8_lossy(&remote);
-    let origin = origin.trim_matches(python_space);
+    let origin = origin.trim_matches(tokenizer::python_space);
     let name = origin
         .strip_prefix(GITHUB_SSH_PREFIX)
         .or_else(|| origin.strip_prefix(GITHUB_HTTPS_PREFIX));
@@ -423,7 +427,7 @@ fn validate_rule_link(
             !owner.is_empty()
                 && !repository.is_empty()
                 && !repository.contains('/')
-                && !origin.chars().any(python_space)
+                && !origin.chars().any(tokenizer::python_space)
         })
     {
         return Err(format!(
@@ -435,7 +439,7 @@ fn validate_rule_link(
     Ok(())
 }
 
-fn changes_finding(answer: &DeclarationAnswer) -> bool {
+const fn changes_finding(answer: &DeclarationAnswer) -> bool {
     matches!(
         answer.declaration,
         DeclarationOutcome::Moved { .. }
@@ -473,9 +477,9 @@ fn apply_follow(
             (site.path(), site.line())
         },
     };
-    row.path = path.to_owned();
+    path.clone_into(&mut row.path);
     row.line = line;
-    row.followed_at = tip.to_owned();
+    tip.clone_into(&mut row.followed_at);
     row.observation = JudgmentObservation::UpdatedInRefill;
     let Some(held) = held else {
         return Ok(None);

@@ -8,15 +8,15 @@ use serde::Serialize;
 
 use super::PhaseDataFailure;
 use super::base_tree::BaseTree;
-use super::test_file::test_file;
+use super::test_file;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::held::HeldRow;
 use crate::ledger_read::tickets::WidenedPath;
 use crate::source_lines;
+use crate::tip_view;
 use crate::tokenizer;
 use crate::tokenizer::TokenKind;
-use crate::tip_view::is_rust_path;
-use crate::word_syntax::cfg_test_items;
+use crate::word_syntax;
 
 /// The code that the ticket's review reads.
 #[derive(Clone, Copy, Serialize)]
@@ -40,12 +40,15 @@ pub(super) fn review_scope(
     if findings.is_empty() || !widened.is_empty() {
         return Ok(ReviewScope::Production);
     }
-    let paths: BTreeSet<&str> = findings.iter().map(|finding| finding.path.as_str()).collect();
+    let paths: BTreeSet<&str> = findings
+        .iter()
+        .map(|finding| finding.path.as_str())
+        .collect();
     for path in paths {
-        if !tree.contains(path) || !is_rust_path(path) {
+        if !tree.contains(path) || !tip_view::is_rust_path(path) {
             return Ok(ReviewScope::Production);
         }
-        if test_file(source, tree, path)? {
+        if test_file::test_file(source, tree, path)? {
             continue;
         }
         let original = tree.text(source, path)?;
@@ -72,7 +75,10 @@ fn apply(original: &str, edits: &[&HeldRow]) -> Option<String> {
     let mut text = original.to_owned();
     for edit in edits {
         let lines: Vec<&str> = source_lines::split_lines(&text).collect();
-        let line = edit.line.checked_sub(1).and_then(|index| lines.get(index))?;
+        let line = edit
+            .line
+            .checked_sub(1)
+            .and_then(|index| lines.get(index))?;
         if edit.before.is_empty() {
             return None;
         }
@@ -96,7 +102,7 @@ fn production_text(text: &str) -> Option<String> {
     let words: Vec<String> = tokens.iter().map(|token| token.value.clone()).collect();
     let mut kept = String::new();
     let mut cursor = 0;
-    for (start, end) in cfg_test_items(&words) {
+    for (start, end) in word_syntax::cfg_test_items(&words) {
         if tokens[start].start >= cursor {
             kept.extend(&characters[cursor..tokens[start].start]);
             let last = &tokens[end - 1];

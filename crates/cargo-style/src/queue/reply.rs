@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
 use std::io::Write as _;
+use std::path::PathBuf;
 
 use serde::Serialize;
 use serde::Serializer;
@@ -110,15 +110,15 @@ struct SiteReply<'a> {
 
 #[derive(Serialize)]
 struct TicketReply<'a> {
-    kind:   TicketKind,
-    family: Family,
+    kind:      TicketKind,
+    family:    Family,
     #[serde(rename = "crate")]
-    member: &'a str,
-    files:  &'a [String],
-    rules:  &'a [String],
-    rule:   &'a str,
-    sites:  Vec<SiteReply<'a>>,
-    cells:  &'a [(String, String)],
+    member:    &'a str,
+    files:     &'a [String],
+    rules:     &'a [String],
+    rule:      &'a str,
+    sites:     Vec<SiteReply<'a>>,
+    cells:     &'a [(String, String)],
     #[serde(flatten)]
     decisions: Option<&'a ProposalDecisions>,
 }
@@ -253,9 +253,9 @@ impl Ticket {
             cells,
             decisions: match &self.work {
                 TicketWork::Proposal { decisions, .. } => Some(decisions),
-                TicketWork::Read { .. } | TicketWork::Listed { .. } | TicketWork::Structure { .. } => {
-                    None
-                },
+                TicketWork::Read { .. }
+                | TicketWork::Listed { .. }
+                | TicketWork::Structure { .. } => None,
             },
         }
     }

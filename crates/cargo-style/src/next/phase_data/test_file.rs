@@ -9,17 +9,11 @@ use toml::Value;
 use super::PhaseDataFailure;
 use super::base_tree::BaseTree;
 use crate::finding_source::FindingSource;
-use crate::sites::read_toml_1_0;
-use crate::tip_view::is_rust_path;
-use crate::tip_view::join_repo;
+use crate::sites;
+use crate::tip_view;
 use crate::tokenizer;
 use crate::tokenizer::Token;
-use crate::word_syntax::attribute_spans;
-use crate::word_syntax::cfg_test_items;
-use crate::word_syntax::delimiter_ends;
-use crate::word_syntax::identifier;
-use crate::word_syntax::macro_spans;
-use crate::word_syntax::plain_words;
+use crate::word_syntax;
 
 /// Each file whose out-of-line `mod` loads a module file, with whether a `#[cfg(test)]` item
 /// holds that `mod`.
@@ -44,9 +38,12 @@ pub(super) fn test_file(
     let mut files = Vec::new();
     for file in tree
         .paths()
-        .filter(|file| is_rust_path(file) && tree.crate_of(file) == member)
+        .filter(|file| tip_view::is_rust_path(file) && tree.crate_of(file) == member)
     {
-        files.push((file.to_owned(), plain_words(&tokens(&tree.text(source, file)?))));
+        files.push((
+            file.to_owned(),
+            word_syntax::plain_words(&tokens(&tree.text(source, file)?)),
+        ));
     }
     if files.iter().any(|(_, words)| unreadable_modules(words)) {
         return Ok(false);
@@ -54,13 +51,14 @@ pub(super) fn test_file(
     let relative = if member == "." {
         Some(path)
     } else {
-        path.strip_prefix(member).and_then(|rest| rest.strip_prefix('/'))
+        path.strip_prefix(member)
+            .and_then(|rest| rest.strip_prefix('/'))
     };
     if relative.and_then(|relative| relative.split('/').next()) == Some("tests") {
         return Ok(true);
     }
     let declarations = declarations(&files);
-    let root = join_repo(member, "src");
+    let root = tip_view::join_repo(member, "src");
     let mut seen = HashSet::from([path.to_owned()]);
     Ok(test_module(path, &root, &declarations, &mut seen))
 }
@@ -71,35 +69,41 @@ fn crate_manifest(
     tree: &BaseTree<'_>,
     member: &str,
 ) -> Result<Option<Table>, PhaseDataFailure> {
-    let path = join_repo(member, "Cargo.toml");
+    let path = tip_view::join_repo(member, "Cargo.toml");
     if !tree.contains(&path) {
         return Ok(None);
     }
-    let Ok(manifest) = read_toml_1_0(&tree.text(source, &path)?) else {
+    let Ok(manifest) = sites::read_toml_1_0(&tree.text(source, &path)?) else {
         return Ok(None);
     };
     let listed = ["bin", "example", "test", "bench"]
         .iter()
         .filter_map(|kind| manifest.get(*kind).and_then(Value::as_array))
         .flatten();
-    let sets_path = manifest
-        .get("lib")
-        .into_iter()
-        .chain(listed)
-        .any(|target| target.as_table().is_some_and(|table| table.contains_key("path")));
+    let sets_path = manifest.get("lib").into_iter().chain(listed).any(|target| {
+        target
+            .as_table()
+            .is_some_and(|table| table.contains_key("path"))
+    });
     let stops_discovery = manifest
         .get("package")
         .and_then(Value::as_table)
         .is_some_and(|package| {
-            ["autolib", "autobins", "autoexamples", "autotests", "autobenches"]
-                .iter()
-                .any(|key| package.get(*key) == Some(&Value::Boolean(false)))
+            [
+                "autolib",
+                "autobins",
+                "autoexamples",
+                "autotests",
+                "autobenches",
+            ]
+            .iter()
+            .any(|key| package.get(*key) == Some(&Value::Boolean(false)))
         });
     if sets_path || stops_discovery {
         return Ok(None);
     }
-    let main = join_repo(member, "src/main.rs");
-    if tree.contains(&join_repo(member, "src/lib.rs"))
+    let main = tip_view::join_repo(member, "src/main.rs");
+    if tree.contains(&tip_view::join_repo(member, "src/lib.rs"))
         && tree.contains(&main)
         && tokens(&tree.text(source, &main)?)
             .iter()
@@ -120,10 +124,16 @@ fn unreadable_modules(words: &[String]) -> bool {
     words
         .iter()
         .any(|word| word == "macro" || word == "include")
-        || attribute_spans(words)
+        || word_syntax::attribute_spans(words)
             .into_iter()
-            .any(|(begin, end)| words.iter().take(end).skip(begin).any(|word| word == "path"))
-        || macro_spans(words, &delimiter_ends(words))
+            .any(|(begin, end)| {
+                words
+                    .iter()
+                    .take(end)
+                    .skip(begin)
+                    .any(|word| word == "path")
+            })
+        || word_syntax::macro_spans(words, &word_syntax::delimiter_ends(words))
             .into_iter()
             .any(|(start, end)| words.iter().take(end).skip(start).any(|word| word == "mod"))
 }
@@ -133,8 +143,8 @@ fn unreadable_modules(words: &[String]) -> bool {
 fn declarations(files: &[(String, Vec<String>)]) -> Declarations {
     let mut declarations = Declarations::new();
     for (file, words) in files {
-        let ends = delimiter_ends(words);
-        let tests = cfg_test_items(words);
+        let ends = word_syntax::delimiter_ends(words);
+        let tests = word_syntax::cfg_test_items(words);
         let count = words.len().saturating_sub(2);
         let inline: Vec<(usize, usize, &str)> = (0..count)
             .filter(|&index| words[index] == "mod" && words[index + 2] == "{")
@@ -146,17 +156,24 @@ fn declarations(files: &[(String, Vec<String>)]) -> Declarations {
         let (folder, name) = file.rsplit_once('/').unwrap_or((".", file));
         let stem = name.strip_suffix(".rs").unwrap_or(name);
         for index in (0..count).filter(|&index| {
-            words[index] == "mod" && words[index + 2] == ";" && identifier(&words[index + 1])
+            words[index] == "mod"
+                && words[index + 2] == ";"
+                && word_syntax::identifier(&words[index + 1])
         }) {
-            let gated = tests.iter().any(|&(start, end)| start <= index && index < end);
-            for base in [folder.to_owned(), join_repo(folder, stem)] {
+            let gated = tests
+                .iter()
+                .any(|&(start, end)| start <= index && index < end);
+            for base in [folder.to_owned(), tip_view::join_repo(folder, stem)] {
                 let target = inline
                     .iter()
                     .filter(|&&(start, end, _)| start < index && index < end)
                     .map(|&(_, _, module)| module)
                     .chain([words[index + 1].as_str()])
-                    .fold(base, |parent, part| join_repo(&parent, part));
-                for loaded in [format!("{target}.rs"), join_repo(&target, "mod.rs")] {
+                    .fold(base, |parent, part| tip_view::join_repo(&parent, part));
+                for loaded in [
+                    format!("{target}.rs"),
+                    tip_view::join_repo(&target, "mod.rs"),
+                ] {
                     declarations
                         .entry(loaded)
                         .or_default()
@@ -179,7 +196,7 @@ fn test_module(
     let Some(relative) = file
         .strip_prefix(root)
         .and_then(|rest| rest.strip_prefix('/'))
-        .filter(|_| is_rust_path(file))
+        .filter(|_| tip_view::is_rust_path(file))
     else {
         return false;
     };

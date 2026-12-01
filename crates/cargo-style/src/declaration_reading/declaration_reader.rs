@@ -22,6 +22,7 @@ use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::BuiltRow;
 use crate::ledger_read::HeldSite;
 use crate::original_site::OriginalSite;
+use crate::original_site::SourceCoordinate;
 use crate::outside_rename::OutsideReader;
 use crate::outside_rename::OutsideRename;
 use crate::outside_rename::OutsideSourceFailure;
@@ -55,7 +56,7 @@ pub(crate) struct DeclarationAnswer {
 }
 
 impl DeclarationAnswer {
-    pub(crate) const fn unchanged_site(&self) -> Option<&crate::original_site::SourceCoordinate> {
+    pub(crate) const fn unchanged_site(&self) -> Option<&SourceCoordinate> {
         match &self.site_evidence {
             FilingEvidence::Site(OriginalSite::Unchanged { site, .. })
                 if matches!(self.declaration, DeclarationOutcome::FindingSite) =>

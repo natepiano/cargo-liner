@@ -64,7 +64,7 @@ pub(super) enum NextOutcome {
         families: Vec<FamilyReason>,
     },
     Selected {
-        ticket: SelectedTicket,
+        ticket: Box<SelectedTicket>,
     },
 }
 

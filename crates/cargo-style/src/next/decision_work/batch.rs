@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::evidence::rule_stem;
+use super::evidence;
 use super::selection::DecisionCandidate;
 use super::selection::DecisionSelection;
 use crate::ledger_read::decisions::FindingKind;
@@ -82,28 +82,31 @@ impl DecisionSelection<'_, '_> {
         let primary_files: BTreeSet<String> = primary
             .iter()
             .flat_map(|candidate| &candidate.findings)
-            .map(|id| self.decisions.finding(id).path.clone())
-            .collect();
+            .map(|id| self.decisions.finding(id).map(|row| row.path.clone()))
+            .collect::<Result<_, QueueError>>()?;
         let lengths = self.line_counts(&primary_files)?;
         let mut selected = Vec::new();
         for path in &primary_files {
             for candidate in &primary {
                 for id in &candidate.findings {
-                    if &self.decisions.finding(id).path == path {
+                    if &self.decisions.finding(id)?.path == path {
                         let finding = self.admission(candidate, id)?;
                         admit(&mut selected, finding, &lengths);
                     }
                 }
             }
         }
-        let files: BTreeSet<String> = selected.iter().map(|finding| finding.path.clone()).collect();
+        let files: BTreeSet<String> = selected
+            .iter()
+            .map(|finding| finding.path.clone())
+            .collect();
         for candidate in candidates {
             if candidate.member == first.member
                 && candidate.family == family
                 && candidate.rule != first.rule
             {
                 for id in &candidate.findings {
-                    if files.contains(&self.decisions.finding(id).path) {
+                    if files.contains(&self.decisions.finding(id)?.path) {
                         let finding = self.admission(candidate, id)?;
                         admit(&mut selected, finding, &lengths);
                     }
@@ -122,12 +125,12 @@ impl DecisionSelection<'_, '_> {
         }
         let rules = finding_ids
             .iter()
-            .map(|id| self.decisions.finding(id).rule.clone())
-            .collect::<BTreeSet<_>>();
+            .map(|id| self.decisions.finding(id).map(|row| row.rule.clone()))
+            .collect::<Result<BTreeSet<_>, QueueError>>()?;
         let files = finding_ids
             .iter()
-            .map(|id| self.decisions.finding(id).path.clone())
-            .collect::<BTreeSet<_>>();
+            .map(|id| self.decisions.finding(id).map(|row| row.path.clone()))
+            .collect::<Result<BTreeSet<_>, QueueError>>()?;
         Ok(DecisionBatch {
             member: first.member.clone(),
             files: files.into_iter().collect(),
@@ -137,13 +140,9 @@ impl DecisionSelection<'_, '_> {
         })
     }
 
-    fn admission(
-        &self,
-        candidate: &DecisionCandidate,
-        id: &str,
-    ) -> Result<Admitted, QueueError> {
+    fn admission(&self, candidate: &DecisionCandidate, id: &str) -> Result<Admitted, QueueError> {
         let rule = self.catalog.rule(&candidate.rule)?;
-        let finding = self.decisions.finding(id);
+        let finding = self.decisions.finding(id)?;
         let kind = if rule.policy.tier == Tier::D || rule.mode == ProposalMode::Restructure {
             FindingKind::Restructure
         } else {
@@ -153,7 +152,7 @@ impl DecisionSelection<'_, '_> {
             && !self
                 .state
                 .mechanical_rules
-                .contains(rule_stem(&candidate.rule))
+                .contains(evidence::rule_stem(&candidate.rule))
         {
             StructureLimit::Applies
         } else {
@@ -176,10 +175,7 @@ impl DecisionSelection<'_, '_> {
         let mut lengths = HashMap::new();
         for path in paths {
             let blob = tip.blob(path).ok_or_else(|| {
-                QueueError::Assignment(format!(
-                    "{path} is not in synced commit {}",
-                    self.synced
-                ))
+                QueueError::Assignment(format!("{path} is not in synced commit {}", self.synced))
             })?;
             let _ = lengths.insert(path.clone(), self.source.line_count(blob)?);
         }

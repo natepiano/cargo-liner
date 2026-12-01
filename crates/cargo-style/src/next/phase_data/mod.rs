@@ -81,9 +81,9 @@ pub(crate) enum PhaseDataFailure {
     MissingFile { commit: String, path: String },
     #[error("cannot read {path}")]
     Manifest {
-        path:   String,
+        path:  String,
         #[source]
-        error:  toml::de::Error,
+        error: toml::de::Error,
     },
     #[error("{ticket}: no pin for rule {rule}")]
     MissingPin { ticket: String, rule: String },
@@ -121,7 +121,10 @@ impl PhaseRequest<'_, '_> {
         let mut windows = BTreeMap::new();
         if matches!(ticket.work, TicketWork::Read { .. }) {
             for path in &ticket.files {
-                windows.insert(path.clone(), read_windows::read_windows(&tree.text(source, path)?));
+                windows.insert(
+                    path.clone(),
+                    read_windows::read_windows(&tree.text(source, path)?),
+                );
             }
         }
         let mut held_rows = read_held(connection)?;
@@ -144,7 +147,12 @@ impl PhaseRequest<'_, '_> {
         };
         let finding_needs = finding_ids
             .iter()
-            .map(|finding| Ok((finding.clone(), ledger_read::read_needs(connection, finding)?)))
+            .map(|finding| {
+                Ok((
+                    finding.clone(),
+                    ledger_read::read_needs(connection, finding)?,
+                ))
+            })
             .collect::<Result<_, LedgerReadFailure>>()?;
         Ok(PhaseData {
             rule_texts,

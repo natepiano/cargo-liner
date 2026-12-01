@@ -106,10 +106,34 @@ impl FootprintPaths {
     }
 }
 
+/// The commits a footprint reads: the synced tip, then a base that differs from it.
+struct FootprintCommits {
+    synced_tip: String,
+    base:       FootprintBase,
+}
+
+impl FootprintCommits {
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        let base = match &self.base {
+            FootprintBase::SyncedOnly => None,
+            FootprintBase::WithBase(commit) => Some(commit),
+        };
+        std::iter::once(&self.synced_tip).chain(base)
+    }
+
+    /// The last commit the footprint reads: the base, or the synced tip without one.
+    fn last(&self) -> &str {
+        match &self.base {
+            FootprintBase::SyncedOnly => &self.synced_tip,
+            FootprintBase::WithBase(commit) => commit,
+        }
+    }
+}
+
 /// The source reads and checkout inputs shared by every footprint in one request.
 pub(crate) struct FootprintReader<'a> {
     crates:       CheckoutCrates<'a>,
-    commits:      Vec<String>,
+    commits:      FootprintCommits,
     classifiers:  RenameClassifiers,
     unread_path:  Regex,
     names:        HashMap<String, Vec<NamedVersion>>,
@@ -124,12 +148,11 @@ impl<'a> FootprintReader<'a> {
         synced_tip: String,
         base: FootprintBase,
     ) -> Result<Self, FootprintError> {
-        let mut commits = vec![synced_tip];
-        if let FootprintBase::WithBase(commit) = base
-            && commits[0] != commit
-        {
-            commits.push(commit);
-        }
+        let base = match base {
+            FootprintBase::WithBase(commit) if commit == synced_tip => FootprintBase::SyncedOnly,
+            base => base,
+        };
+        let commits = FootprintCommits { synced_tip, base };
         Ok(Self {
             crates: CheckoutCrates::new(checkout),
             commits,
@@ -190,7 +213,7 @@ impl<'a> FootprintReader<'a> {
         finding: &HeldRename,
         files: &mut FootprintPaths,
     ) -> Result<(), FootprintError> {
-        let base = self.commits.last().expect("the footprint has a synced tip");
+        let base = self.commits.last();
         let mut existing = Vec::new();
         for path in self
             .classifiers
@@ -328,7 +351,7 @@ impl<'a> FootprintReader<'a> {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut paths = FootprintPaths::default();
-                for commit in &self.commits {
+                for commit in self.commits.iter() {
                     let search = NamingSearch::Footprint(SearchFiles::RustAndMarkdown);
                     for path in source.paths_naming(commit, name, search)?.iter() {
                         paths.add(path);
@@ -353,7 +376,7 @@ impl<'a> FootprintReader<'a> {
             Entry::Vacant(entry) => {
                 let mut versions = Vec::new();
                 let mut seen = HashSet::new();
-                for commit in &self.commits {
+                for commit in self.commits.iter() {
                     let search = NamingSearch::Footprint(SearchFiles::Rust);
                     for path in source.paths_naming(commit, name, search)?.iter() {
                         let blob = source.candidate_blob(commit, path)?;

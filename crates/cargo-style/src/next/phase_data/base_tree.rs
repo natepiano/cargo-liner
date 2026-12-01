@@ -7,7 +7,7 @@ use crate::finding_source::EntryKind;
 use crate::finding_source::FindingSource;
 use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeEntries;
-use crate::tip_view::join_repo;
+use crate::tip_view;
 
 /// The tree of one commit.
 pub(super) struct BaseTree<'a> {
@@ -51,7 +51,7 @@ impl<'a> BaseTree<'a> {
     pub(super) fn crate_of<'path>(&self, path: &'path str) -> &'path str {
         let mut folder = path;
         while let Some((parent, _)) = folder.rsplit_once('/') {
-            if self.contains(&join_repo(parent, "Cargo.toml")) {
+            if self.contains(&tip_view::join_repo(parent, "Cargo.toml")) {
                 return parent;
             }
             folder = parent;

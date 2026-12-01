@@ -324,12 +324,17 @@ impl<'a> Refill<'a> {
             unit: &self.unit,
             busy,
         };
-        if self.inputs.is_none() {
-            self.inputs = Some(selection.read_inputs(self.connection, source, &request.repo)?);
-        }
         let unclassified = self.unclassified();
-        let inputs = self.inputs.as_ref().expect("coverage inputs initialized");
-        let decisions = self.decisions.as_mut().expect("decision view initialized");
+        let decisions = match self.decisions.take() {
+            Some(decisions) => decisions,
+            None => self.read_decisions()?,
+        };
+        let inputs = match self.inputs.take() {
+            Some(inputs) => inputs,
+            None => selection.read_inputs(self.connection, source, &request.repo)?,
+        };
+        let decisions = self.decisions.insert(decisions);
+        let inputs = &*self.inputs.insert(inputs);
         let projected;
         let (findings, filing) = if self.effects.iter().any(Effect::changes_findings) {
             projected = decisions.open_findings();

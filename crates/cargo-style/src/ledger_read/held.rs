@@ -63,15 +63,15 @@ impl HeldRow {
         let table = "held_findings";
         let id: String = read_column(row, table, "held", "finding_id")?;
         Ok(Self {
-            rule: read_column(row, table, &id, "rule")?,
-            path: read_column(row, table, &id, "path")?,
-            line: read_finding_line(row, &id)?,
-            text: read_column(row, table, &id, "text")?,
-            kind: read_column(row, table, &id, "kind")?,
-            before: read_column(row, table, &id, "before")?,
-            after: read_column(row, table, &id, "after")?,
-            state: HeldState::read(row, &id)?,
-            rename: RenameDisposition::read(row, &id)?,
+            rule:       read_column(row, table, &id, "rule")?,
+            path:       read_column(row, table, &id, "path")?,
+            line:       read_finding_line(row, &id)?,
+            text:       read_column(row, table, &id, "text")?,
+            kind:       read_column(row, table, &id, "kind")?,
+            before:     read_column(row, table, &id, "before")?,
+            after:      read_column(row, table, &id, "after")?,
+            state:      HeldState::read(row, &id)?,
+            rename:     RenameDisposition::read(row, &id)?,
             finding_id: id,
         })
     }

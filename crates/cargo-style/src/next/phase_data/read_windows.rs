@@ -7,7 +7,7 @@ use crate::constants::CFG_TEST_WORDS;
 use crate::source_lines;
 use crate::tokenizer;
 use crate::tokenizer::TokenKind;
-use crate::word_syntax::word;
+use crate::word_syntax;
 
 /// One range of lines that a reader reads at once, from 1 and inclusive.
 #[derive(Serialize)]
@@ -17,7 +17,8 @@ pub(super) struct ReadWindow {
 }
 
 /// The windows of a file. The first top-level `#[cfg(test)] mod` splits the file once, and each
-/// part splits into windows of at most `READ_WINDOW_LINES` lines; the first windows take one extra line.
+/// part splits into windows of at most `READ_WINDOW_LINES` lines; the first windows take one extra
+/// line.
 pub(super) fn read_windows(text: &str) -> Vec<ReadWindow> {
     let characters: Vec<char> = text.chars().collect();
     let lines = source_lines::split_lines(text).count();
@@ -75,7 +76,7 @@ fn test_module_line(characters: &[char]) -> Option<usize> {
             .into_iter()
             .map(|token| token.value)
             .collect();
-        if word(&following, item_keyword(&following)) != "mod" {
+        if word_syntax::word(&following, item_keyword(&following)) != "mod" {
             continue;
         }
         let cut = characters[..line_start]
@@ -126,12 +127,12 @@ fn cfg_test_attribute(characters: &[char], line_start: usize) -> Option<usize> {
 /// The word after the item's attributes and its `pub(...)` visibility.
 fn item_keyword(words: &[String]) -> usize {
     let mut cursor = 0;
-    while word(words, cursor) == "#" && word(words, cursor + 1) == "[" {
+    while word_syntax::word(words, cursor) == "#" && word_syntax::word(words, cursor + 1) == "[" {
         cursor = after_group(words, cursor + 2, "[", "]");
     }
-    if word(words, cursor) == "pub" {
+    if word_syntax::word(words, cursor) == "pub" {
         cursor += 1;
-        if word(words, cursor) == "(" {
+        if word_syntax::word(words, cursor) == "(" {
             cursor = after_group(words, cursor + 1, "(", ")");
         }
     }
