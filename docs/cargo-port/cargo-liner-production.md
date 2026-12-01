@@ -10,7 +10,7 @@
 - **Merge branch:** `main`. The unit merges here, and only the showrunner pushes it.
 - **Showrunner checkout:** `/home/natepiano/rust/cargo-liner`
 - **Showrunner session:** cargo-liner
-- **Log:** `docs/cargo-port/cargo-liner-log.md`. It is git-excluded and holds one line per event.
+- The showrunner log is git-excluded. Write one line per event. The staff row names its path.
 - **Change review:** `~/rust/hanadocs/change-review/change-review - cargo-liner.md`
 - **Proposals:** `~/rust/hanadocs/issues`
 - **Review pool:** code
