@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
 use serde::Serialize;
 
 use super::catalog::CoverageRule;
@@ -12,7 +13,7 @@ use crate::rule_snapshot::RuleFamily;
 use crate::sites::RuleInputScope;
 use crate::sites::Tier;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CellState {
     Open,
@@ -63,7 +64,7 @@ impl StateCounts {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Cell {
     pub(crate) rule:   String,
     pub(crate) path:   String,

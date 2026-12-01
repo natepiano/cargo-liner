@@ -25,7 +25,6 @@ use crate::finding::FilingSites;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
-use crate::ledger_read::LedgerSnapshot;
 use crate::ledger_read::StoredSync;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::tickets::TicketState;
@@ -438,10 +437,10 @@ impl<'a> Refill<'a> {
 pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
     let state = NextState::read(&request.state, &request.unit)?;
     let catalog = Catalog::read(&request.repo)?;
-    let (reply, code) = LedgerSnapshot::read_projection(&request.ledger, |connection| {
-        let mut source = FindingSource::open(&request.repo)?;
-        let mut refill = Refill::read(connection, &state, &catalog, &mut source)?;
-        let outcome = refill.refill(&mut source, request)?;
+    let mut source = FindingSource::open(&request.repo)?;
+    let (reply, code) = source.read_ledger(&request.ledger, |source, connection| {
+        let mut refill = Refill::read(connection, &state, &catalog, source)?;
+        let outcome = refill.refill(source, request)?;
         refill.reply(outcome)
     })?;
     queue::reply::write_line(&reply)?;

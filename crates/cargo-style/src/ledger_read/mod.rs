@@ -479,7 +479,7 @@ pub(crate) enum StoredSync {
     },
 }
 
-fn read_synced_tip(connection: &Connection) -> Result<String, LedgerReadFailure> {
+pub(crate) fn read_synced_tip(connection: &Connection) -> Result<String, LedgerReadFailure> {
     match StoredSync::read(connection)? {
         StoredSync::Absent => Err(invalid_row("sync", "1", "tip", &"no synced tip")),
         StoredSync::Present { tip, .. } => Ok(tip),

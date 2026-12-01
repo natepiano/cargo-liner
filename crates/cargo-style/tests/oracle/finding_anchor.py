@@ -11,7 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.style.style_ledger import AllHeldFindings, FindingAnchor, Ledger, LedgerAccess, MIGRATIONS
+from scripts.style.style_ledger import AllHeldFindings, FindingAnchor, Ledger, LedgerAccess
 
 
 RULE = "global:rust/finding-anchor-fixture.md"
@@ -155,13 +155,14 @@ def ledger_variants(root: Path, ledger: Path, invalid_id: str) -> None:
         shutil.copyfile(ledger, copy)
         with closing(sqlite3.connect(copy)) as connection, connection:
             if name == "unsupported":
-                connection.execute("UPDATE schema_version SET version = ?", (max(MIGRATIONS) + 1,))
+                connection.execute("UPDATE schema_version SET version = -1")
             elif name == "invalid":
                 connection.execute("UPDATE held_findings SET line = 'invalid line' WHERE finding_id = ?", (invalid_id,))
             elif name == "invalid-path":
                 connection.execute("UPDATE held_findings SET path = '../lib.rs', anchor_commit = (SELECT tip FROM sync) "
                                    "WHERE finding_id = ?", (invalid_id,))
             elif name == "revision":
+                connection.execute("DROP TABLE IF EXISTS ledger_revision")
                 connection.execute("CREATE TABLE ledger_revision (revision INTEGER NOT NULL)")
                 connection.execute("INSERT INTO ledger_revision VALUES (?)", (REVISION,))
             else:

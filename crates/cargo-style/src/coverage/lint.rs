@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
+use std::path::PathBuf;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
@@ -144,19 +145,23 @@ pub(super) fn config_digest(
         }
     }
     if tool == LintTool::Mend
-        && let Some(root) = env::var_os("XDG_CONFIG_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| env::home_dir().map(|home| home.join(".config")))
+        && let Some(path) = mend_global_config()
+        && path.is_file()
     {
-        let path = root.join(MEND_GLOBAL_CONFIG);
-        if path.is_file() {
-            let bytes = fs::read(&path)
-                .map_err(|source| CoverageError::GlobalLintConfig { path, source })?;
-            let digest = facts::hexadecimal(&Sha256::digest(bytes));
-            inputs.push(("global:cargo-mend/config.toml", digest));
-        }
+        let bytes =
+            fs::read(&path).map_err(|source| CoverageError::GlobalLintConfig { path, source })?;
+        let digest = facts::hexadecimal(&Sha256::digest(bytes));
+        inputs.push(("global:cargo-mend/config.toml", digest));
     }
     Ok(facts::python_json_digest(&inputs)?)
+}
+
+/// The path of the global cargo-mend configuration, which may not exist.
+pub(super) fn mend_global_config() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".config")))
+        .map(|root| root.join(MEND_GLOBAL_CONFIG))
 }
 
 /// Match the spaces in the Python JSON inside each manifest row.
