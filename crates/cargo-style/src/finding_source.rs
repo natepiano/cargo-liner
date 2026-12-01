@@ -18,6 +18,7 @@ use std::string::FromUtf8Error;
 use crate::blob_reader::BlobReader;
 use crate::declarations;
 use crate::error::ReaderError;
+use crate::fact_store::CachedFact;
 use crate::fact_store::FactCache;
 use crate::facts::BlobSource;
 use crate::facts::BlobSyntax;
@@ -187,6 +188,30 @@ impl<'a> FindingSource<'a> {
             changes: HashMap::new(),
             names: HashMap::new(),
         })
+    }
+
+    /// The stored membership summary for `key`, when object ids name their contents and the
+    /// cache holds a row for the current program.
+    pub(crate) fn cached_membership(&mut self, key: &str) -> Option<String> {
+        if !self.blob_reader.has_stable_objects() {
+            return None;
+        }
+        match self.fact_cache.lookup_membership(key) {
+            CachedFact::Found(membership) => Some(membership),
+            CachedFact::Missing | CachedFact::Unavailable => None,
+        }
+    }
+
+    /// Store a membership summary, then reopen the read-only fact cache so that later fact
+    /// reads in this request see the new database files.
+    pub(crate) fn store_membership(&mut self, key: &str, membership: &str) {
+        if !self.blob_reader.has_stable_objects() {
+            return;
+        }
+        let mut writer = self.blob_reader.writable_fact_cache();
+        writer.store_membership(key, membership);
+        writer.finish();
+        self.fact_cache = self.blob_reader.existing_fact_cache();
     }
 
     pub(crate) fn resolve_branch_point(

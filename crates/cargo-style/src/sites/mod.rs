@@ -14,6 +14,7 @@ mod manifest_inputs;
 mod manifest_sites;
 mod manifest_syntax;
 mod mask;
+mod membership_summary;
 mod module_sites;
 mod observer_sites;
 mod path_match;

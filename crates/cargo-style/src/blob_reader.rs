@@ -79,6 +79,13 @@ impl<'a> BlobReader<'a> {
         FactCache::open_existing(self.repository.to_thread_local().common_dir())
     }
 
+    pub(crate) fn writable_fact_cache(&self) -> FactCache {
+        FactCache::open(self.repository.to_thread_local().common_dir())
+    }
+
+    /// Whether object ids name their contents: no replacement ref can change a tree or blob.
+    pub(crate) fn has_stable_objects(&self) -> bool { !self.replacements.can_change_tree() }
+
     pub(crate) fn source(
         &self,
         blob: &str,

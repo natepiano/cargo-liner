@@ -26,6 +26,9 @@ use super::ledger::SitesLedgerFailure;
 use super::literal_sites;
 use super::manifest_inputs::ManifestBlobs;
 use super::manifest_sites;
+use super::membership_summary;
+use super::membership_summary::GeneratorTools;
+use super::membership_summary::PythonUse;
 use super::module_sites;
 use super::observer_sites;
 use super::prefilter_sites;
@@ -114,10 +117,58 @@ impl<'a> CommittedSites<'a, '_> {
             return Ok(SiteMembership::read_legacy(connection, commit, projection)
                 .map_err(SitesLedgerFailure::from)?);
         }
+        let key = self.summary_key(commit, regex_tool.get())?;
+        if let Some(key) = &key
+            && let Some(stored) = self.source.cached_membership(key)
+            && let Ok(membership) = SiteMembership::decode(&stored, projection)
+        {
+            self.tree.verify_blobs(self.repo)?;
+            ledger::validate_listing_keys(self.catalog)?;
+            return Ok(membership);
+        }
+        let membership = self.enumerate_membership(tip, &regex_tool)?;
+        // Python inserts `listed_rules` after it enumerates all sites.
+        ledger::validate_listing_keys(self.catalog)?;
+        if let Some(key) = key
+            && let Ok(encoded) = membership.encode()
+        {
+            self.source.store_membership(&key, &encoded);
+        }
+        Ok(membership.project(projection))
+    }
+
+    /// The summary key at `commit`, or `None` when an input outside the key can change the
+    /// membership.
+    fn summary_key(
+        &mut self,
+        commit: &str,
+        regex: Option<&RegexTool>,
+    ) -> Result<Option<String>, SitesFailure> {
+        let Some(python) = PythonUse::read(self.catalog) else {
+            return Ok(None);
+        };
+        let tree = self.source.tree_id(commit)?;
+        Ok(Some(membership_summary::key(
+            tree,
+            self.catalog,
+            &GeneratorTools { regex, python },
+        )))
+    }
+
+    /// Every coordinate at the tree, from the generators and then the prefilters.
+    fn enumerate_membership(
+        &mut self,
+        tip: &RepositoryTip,
+        regex_tool: &OnceCell<RegexTool>,
+    ) -> Result<SiteMembership, SitesFailure> {
         let scope = self.scope()?;
         let mut manifests = ManifestBlobs::new(self.tree);
-        let mut membership =
-            self.generator_membership(&scope, &regex_tool, &mut manifests, projection)?;
+        let mut membership = self.generator_membership(
+            &scope,
+            regex_tool,
+            &mut manifests,
+            SiteProjection::Coordinates,
+        )?;
         if self.catalog.prefilter_rules().next().is_some() {
             let universe = membership.universe(tip.rust_paths());
             prefilter_sites::enumerate(
@@ -137,8 +188,6 @@ impl<'a> CommittedSites<'a, '_> {
                 },
             )?;
         }
-        // Python inserts `listed_rules` after it enumerates all sites.
-        ledger::validate_listing_keys(self.catalog)?;
         Ok(membership)
     }
 
@@ -367,6 +416,42 @@ impl SiteMembership {
         coordinates.into_iter().flatten()
     }
 
+    /// Encode every coordinate. A membership without coordinates has nothing to store.
+    fn encode(&self) -> Result<String, MembershipEncoding> {
+        match &self.coordinates {
+            SiteCoordinates::Retained(coordinates) => Ok(serde_json::to_string(coordinates)?),
+            SiteCoordinates::Omitted => Err(MembershipEncoding::NoCoordinates),
+        }
+    }
+
+    fn decode(text: &str, projection: SiteProjection) -> serde_json::Result<Self> {
+        let coordinates: BTreeMap<String, BTreeSet<ListedCoordinate>> = serde_json::from_str(text)?;
+        let paths = coordinates
+            .iter()
+            .map(|(rule, listed)| {
+                let paths = listed.iter().map(|coordinate| coordinate.path.clone());
+                (rule.clone(), paths.collect())
+            })
+            .collect();
+        Ok(Self {
+            paths,
+            coordinates: match projection {
+                SiteProjection::Paths => SiteCoordinates::Omitted,
+                SiteProjection::Coordinates => SiteCoordinates::Retained(coordinates),
+            },
+        })
+    }
+
+    fn project(self, projection: SiteProjection) -> Self {
+        match projection {
+            SiteProjection::Paths => Self {
+                paths:       self.paths,
+                coordinates: SiteCoordinates::Omitted,
+            },
+            SiteProjection::Coordinates => self,
+        }
+    }
+
     fn universe<'p>(&self, rust_paths: impl Iterator<Item = &'p str>) -> BTreeSet<String> {
         rust_paths
             .map(str::to_owned)
@@ -402,6 +487,14 @@ impl SiteMembership {
         }
         Ok(membership)
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum MembershipEncoding {
+    #[error("the membership holds no coordinates")]
+    NoCoordinates,
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 #[derive(Serialize)]
