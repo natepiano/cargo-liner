@@ -43,6 +43,8 @@ pub(crate) use self::constants::SITES_SUBCOMMAND;
 pub(crate) use self::failure::SitesFailure;
 pub(crate) use self::ledger::ListedCoordinate;
 pub(crate) use self::manifest_syntax::read_toml_1_0;
+pub(crate) use self::membership_summary::SummaryKey;
+pub(crate) use self::membership_summary::update_part;
 pub(crate) use self::request::CheckoutSource;
 pub(crate) use self::request::SitesRequest;
 pub(crate) use self::test_spans::unoccupied_test_region;

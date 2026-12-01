@@ -26,9 +26,9 @@ use crate::coverage::CoverageError;
 use crate::finding::FindingFailure;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
+use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerRevision;
-use crate::ledger_read::LedgerSnapshot;
 use crate::next::PhaseDataFailure;
 use crate::rule_snapshot::RuleSnapshotFailure;
 use crate::sites::Catalog;
@@ -163,8 +163,10 @@ impl UnitRequest {
             },
         };
         let catalog = Catalog::read(&self.repo)?;
-        let result = LedgerSnapshot::read(&self.ledger, |connection, tip| {
-            self.observe(connection, &state, board, &catalog, tip)
+        let mut source = FindingSource::open(&self.repo)?;
+        let result = source.read_ledger(&self.ledger, |source, connection| {
+            let tip = ledger_read::read_synced_tip(connection)?;
+            self.observe(connection, source, &state, board, &catalog, &tip)
         })?;
         reply::write_line(&result)?;
         Ok(ExitCode::SUCCESS)
@@ -173,12 +175,12 @@ impl UnitRequest {
     fn observe(
         &self,
         connection: &Connection,
+        source: &mut FindingSource<'_>,
         state: &QueueState,
         board: &[Reservation],
         catalog: &Catalog,
         synced: &str,
     ) -> Result<Vec<u8>, QueueError> {
-        let mut source = FindingSource::open(&self.repo)?;
         let main = source.resolve_branch_point(&state.branch_point)?.clone();
         let unit = source.resolve_unit_branch(&state.unit.branch)?.clone();
         let busy = BusyFiles::read(connection, state, board)?;
@@ -192,7 +194,7 @@ impl UnitRequest {
                 unit: &unit,
                 busy: &busy,
             }
-            .candidates(connection, &mut source, &self.repo)?
+            .candidates(connection, source, &self.repo)?
             .queue
         };
         let reply = Reply {

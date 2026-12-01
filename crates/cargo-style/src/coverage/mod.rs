@@ -8,6 +8,7 @@ mod ledger;
 mod lint;
 mod membership;
 mod reply;
+mod summary;
 mod superseding;
 
 use std::collections::BTreeMap;
@@ -24,6 +25,7 @@ use std::string::FromUtf8Error;
 use catalog::CoverageCatalog;
 use catalog::CoverageRule;
 use catalog::Mechanism;
+use catalog::RuleInputs;
 use constants::CELLS_FLAG;
 use constants::COVERAGE_REPLY_SCHEMA;
 use constants::CRATE_FLAG;
@@ -51,6 +53,10 @@ use reply::HeldCoverage;
 use reply::Observation;
 use reply::RuleTally;
 use rusqlite::Connection;
+use serde::de::IgnoredAny;
+use summary::CellSummary;
+use summary::SummaryInputs;
+use summary::SummaryRequest;
 
 pub(crate) use self::reply::Cell;
 pub(crate) use self::reply::CellState;
@@ -61,6 +67,7 @@ use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeEntries;
+use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerRevision;
 use crate::rule_snapshot;
@@ -248,10 +255,13 @@ impl CoverageRequest {
     }
 
     fn answer(self) -> Result<(), CoverageError> {
-        let (catalog, pins) = CoverageCatalog::read(&self.rules)?;
+        let rules = CoverageCatalog::read(&self.rules)?;
         let native = Catalog::read(self.checkout.path(&self.repo))?;
-        let json = ledger::read_snapshot(&self.ledger, |ledger| {
-            self.reply(ledger, &catalog, &native, &pins)
+        let mut source = FindingSource::open(&self.repo)?;
+        let json = source.read_ledger(&self.ledger, |source, connection| {
+            let synced_tip = ledger_read::read_synced_tip(connection)?;
+            let ledger = CoverageLedger::read(connection, &synced_tip)?;
+            self.reply(ledger, &rules, &native, source)
         })?;
         let mut stdout = io::stdout().lock();
         stdout
@@ -260,32 +270,61 @@ impl CoverageRequest {
             .map_err(CoverageError::Output)
     }
 
+    /// The reply from the stored summary when its key and commit resolutions hold, else a
+    /// fresh calculation that replaces the stored summary.
     fn reply(
         &self,
         ledger: CoverageLedger<'_>,
-        catalog: &CoverageCatalog,
+        rules: &RuleInputs,
         native: &Catalog,
-        pins: &RuleSnapshot,
+        source: &mut FindingSource<'_>,
     ) -> Result<Vec<u8>, CoverageError> {
         let synced_tip = ledger.sync.commit.clone();
-        let mut source = FindingSource::open(&self.repo)?;
+        let membership = native.membership_key(source, &synced_tip)?;
+        let summary = CellSummary::new(
+            ledger.connection,
+            &SummaryRequest::coverage(&self.filter),
+            &SummaryInputs {
+                membership: &membership,
+                rules:      &rules.digest,
+                synced_tip: &synced_tip,
+            },
+        )?;
+        if let Some(stored) = summary.cached(source)?
+            && serde_json::from_slice::<IgnoredAny>(&stored).is_ok()
+        {
+            native.confirm_stored_tree(&self.repo, source, &synced_tip)?;
+            return Ok(stored);
+        }
+        let reply = self.fresh_reply(ledger, rules, native, source)?;
+        summary.store(source, reply.clone());
+        Ok(reply)
+    }
+
+    fn fresh_reply(
+        &self,
+        ledger: CoverageLedger<'_>,
+        rules: &RuleInputs,
+        native: &Catalog,
+        source: &mut FindingSource<'_>,
+    ) -> Result<Vec<u8>, CoverageError> {
+        let synced_tip = ledger.sync.commit.clone();
         let tip = source.tip(&synced_tip)?;
         let sites = native.membership(
             &self.repo,
             ledger.connection,
             &synced_tip,
-            &mut source,
+            source,
             &tip,
             SiteProjection::Paths,
         )?;
         let inputs = CoverageInputs {
-            catalog,
+            catalog: &rules.catalog,
             native,
-            pins,
+            pins: &rules.pins,
             sites: &sites,
         };
-        let coverage =
-            CoverageAnswer::Available(self.filter.report(ledger, &mut source, inputs)?);
+        let coverage = CoverageAnswer::Available(self.filter.report(ledger, source, inputs)?);
         Ok(serde_json::to_vec(&CoverageReply {
             schema: COVERAGE_REPLY_SCHEMA,
             observed: Observation {
@@ -458,12 +497,28 @@ pub(crate) fn project_cells(
         pins,
         sites,
     };
+    let summary = CellSummary::new(
+        connection,
+        &SummaryRequest::Cells,
+        &SummaryInputs {
+            membership: sites.summary_key(),
+            rules: &pins.digest()?,
+            synced_tip,
+        },
+    )?;
+    if let Some(stored) = summary.cached(source)?
+        && let Ok(cells) = serde_json::from_slice(&stored)
+    {
+        return Ok(cells);
+    }
     let ledger = CoverageLedger::read(connection, synced_tip)?;
     let report = filter.report(ledger, source, inputs)?;
-    Ok(match report.cells {
+    let cells = match report.cells {
         CellProjection::IncludeCells(cells) => cells,
         CellProjection::CountsOnly => Vec::new(),
-    })
+    };
+    summary.store(source, serde_json::to_vec(&cells)?);
+    Ok(cells)
 }
 
 pub(crate) struct BaseJudgments<'a> {

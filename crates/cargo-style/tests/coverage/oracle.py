@@ -727,14 +727,15 @@ def listed_sites_value(repo: Path, rule: str, pin: str, tip: str, rows: tuple[Li
     for row in rows:
         blob = git(repo, "rev-parse", f"{tip}:{row.path}")
         identity = json.dumps([rule, pin, row.path, blob, row.line, row.text], ensure_ascii=False, separators=(",", ":"))
-        sites.append({"file": row.path, "line": row.line, "site_id": sha256(identity.encode()).hexdigest()})
+        sites.append({"file": row.path, "line": row.line, "site_id": sha256(identity.encode()).hexdigest(),
+                      "text": row.text})
     return {"status": "listed", "sites": sites}
 
 
 def direct_sites_reply(name: str, database: Path, checkout: Path, rule: str, pin: str, tip: str,
                        outcome: dict[str, object]) -> CoverageCase:
-    body = {"schema": 1, "rule": rule, "observed": {"synced_tip": tip, "rule_pin": pin,
-                                                   "ledger_revision": "absent"}, **outcome}
+    body = {"schema": 2, "rule": rule, "observed": {"tip": tip, "rule_pin": pin, "ledger_revision": "absent"},
+            **outcome}
     return CoverageCase(name=name, ledger=database.name, rules=RULES_CATALOG, command="sites",
                         flags=["--checkout", str(checkout), rule], result=SitesResult(kind="reply", body=body))
 

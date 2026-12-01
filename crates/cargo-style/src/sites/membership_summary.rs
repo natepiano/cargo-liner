@@ -1,6 +1,8 @@
 //! Key the stored site membership by every input that can change it.
 
-use std::path::PathBuf;
+use std::io;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::Path;
 
 use sha2::Digest as _;
 use sha2::Sha256;
@@ -13,6 +15,14 @@ use super::regex_sites;
 use super::regex_sites::RegexTool;
 use crate::facts;
 
+/// The key of a stored summary, or the reason that no key exists.
+pub(crate) enum SummaryKey {
+    /// Every input of the summary is in the key.
+    Keyed(String),
+    /// An input outside the key can change the summary, so no summary is read or stored.
+    Unkeyed,
+}
+
 /// The inputs outside the tree and the catalog that decide generator output.
 pub(super) struct GeneratorTools<'a> {
     pub(super) regex:  Option<&'a RegexTool>,
@@ -21,7 +31,8 @@ pub(super) struct GeneratorTools<'a> {
 
 pub(super) enum PythonUse {
     Unused,
-    Selected(PathBuf),
+    /// The digest of the selected executable: its path, size and modification time.
+    Selected(String),
 }
 
 impl PythonUse {
@@ -38,7 +49,10 @@ impl PythonUse {
         if !needs_python {
             return Some(Self::Unused);
         }
-        regex_sites::python_identity().ok().map(Self::Selected)
+        let python = regex_sites::python_identity().ok()?;
+        let mut identity = Sha256::new();
+        update_executable(&mut identity, &python).ok()?;
+        Some(Self::Selected(facts::hexadecimal(&identity.finalize())))
     }
 }
 
@@ -63,15 +77,24 @@ pub(super) fn key(tree: &str, catalog: &Catalog, tools: &GeneratorTools<'_>) -> 
     }
     match &tools.python {
         PythonUse::Unused => update_part(&mut digest, b""),
-        PythonUse::Selected(path) => {
-            update_part(&mut digest, path.as_os_str().as_encoded_bytes());
-        },
+        PythonUse::Selected(identity) => update_part(&mut digest, identity.as_bytes()),
     }
     facts::hexadecimal(&digest.finalize())
 }
 
 /// Add one length-prefixed part, so that two part lists never share a digest input.
-pub(super) fn update_part(digest: &mut Sha256, part: &[u8]) {
+pub(crate) fn update_part(digest: &mut Sha256, part: &[u8]) {
     digest.update(part.len().to_le_bytes());
     digest.update(part);
+}
+
+/// Add the path, size and modification time of an executable, so that a replaced program
+/// changes the digest.
+pub(super) fn update_executable(digest: &mut Sha256, executable: &Path) -> io::Result<()> {
+    let metadata = executable.metadata()?;
+    update_part(digest, executable.as_os_str().as_encoded_bytes());
+    digest.update(metadata.len().to_le_bytes());
+    digest.update(metadata.mtime().to_le_bytes());
+    digest.update(metadata.mtime_nsec().to_le_bytes());
+    Ok(())
 }

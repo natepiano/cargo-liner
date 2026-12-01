@@ -1,15 +1,17 @@
 //! Read the coverage policy and pin identities from the same catalog.
 
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::BufReader;
+use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::Value;
+use sha2::Digest as _;
+use sha2::Sha256;
 
 use super::CoverageError;
 use super::lint::LintTool;
+use crate::facts;
 use crate::rule_snapshot::CandidateSurface;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -82,13 +84,24 @@ pub(super) struct CoverageCatalog {
     pub(super) rules: BTreeMap<String, CoverageRule>,
 }
 
+/// The coverage policy, the pin identities and the digest of the snapshot bytes.
+pub(super) struct RuleInputs {
+    pub(super) catalog: CoverageCatalog,
+    pub(super) pins:    RuleSnapshot,
+    pub(super) digest:  String,
+}
+
 impl CoverageCatalog {
-    pub(super) fn read(path: &Path) -> Result<(Self, RuleSnapshot), CoverageError> {
-        let file = File::open(path).map_err(CoverageError::OpenRules)?;
-        let catalog: Value =
-            serde_json::from_reader(BufReader::new(file)).map_err(CoverageError::DecodeRules)?;
-        let rules = serde_json::from_value(catalog.clone()).map_err(CoverageError::DecodeRules)?;
-        let pins = serde_json::from_value(catalog).map_err(CoverageError::DecodeRules)?;
-        Ok((rules, pins))
+    pub(super) fn read(path: &Path) -> Result<RuleInputs, CoverageError> {
+        let bytes = fs::read(path).map_err(CoverageError::OpenRules)?;
+        let snapshot: Value = serde_json::from_slice(&bytes).map_err(CoverageError::DecodeRules)?;
+        let catalog =
+            serde_json::from_value(snapshot.clone()).map_err(CoverageError::DecodeRules)?;
+        let pins = serde_json::from_value(snapshot).map_err(CoverageError::DecodeRules)?;
+        Ok(RuleInputs {
+            catalog,
+            pins,
+            digest: facts::hexadecimal(&Sha256::digest(&bytes)),
+        })
     }
 }

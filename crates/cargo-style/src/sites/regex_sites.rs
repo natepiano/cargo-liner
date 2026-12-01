@@ -7,7 +7,6 @@ use std::fs;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Seek as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Component;
 use std::path::Path;
@@ -97,12 +96,8 @@ impl RegexTool {
         let executable = on_path(OsStr::new("rg"))
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "rg is not on PATH"))?
             .canonicalize()?;
-        let metadata = executable.metadata()?;
         let mut identity = Sha256::new();
-        identity.update(executable.as_os_str().as_encoded_bytes());
-        identity.update(metadata.len().to_le_bytes());
-        identity.update(metadata.mtime().to_le_bytes());
-        identity.update(metadata.mtime_nsec().to_le_bytes());
+        membership_summary::update_executable(&mut identity, &executable)?;
         let mut tree_ignore_paths = HashSet::new();
         if let Some(path) = std::env::var_os("RIPGREP_CONFIG_PATH").filter(|path| !path.is_empty())
         {

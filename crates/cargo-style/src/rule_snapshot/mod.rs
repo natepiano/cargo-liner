@@ -2,6 +2,7 @@
 
 mod identity;
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
@@ -9,19 +10,22 @@ use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest as _;
+use sha2::Sha256;
 
 pub(crate) use self::identity::judgment_identity;
 use crate::constants::UNCOVERED;
+use crate::facts;
 use crate::sites::Catalog;
 use crate::sites::Tier;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct RuleDefinition {
     tier:       String,
     family:     RuleFamily,
     surface:    CandidateSurface,
     blob:       String,
-    identities: HashMap<String, JudgmentIdentity>,
+    identities: BTreeMap<String, JudgmentIdentity>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
@@ -60,7 +64,7 @@ pub(crate) enum RuleFamily {
     Unspecified,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum CandidateSurface {
     Declared(Surface),
@@ -68,7 +72,7 @@ pub(crate) enum CandidateSurface {
     NoCandidates,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Surface {
     Partial,
@@ -76,7 +80,7 @@ pub(crate) enum Surface {
     Unclassified,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(untagged)]
 enum JudgmentIdentity {
     Valid(String),
@@ -116,7 +120,7 @@ impl RuleSnapshot {
         let rules = catalog
             .rules()
             .map(|rule| {
-                let mut identities = HashMap::new();
+                let mut identities = BTreeMap::new();
                 for pin in historical_pins.get(&rule.id).into_iter().flatten() {
                     if pin != &rule.pin {
                         let identity = rule.historical_identity(pin);
@@ -148,6 +152,14 @@ impl RuleSnapshot {
             })
             .collect();
         Self { rules }
+    }
+
+    /// A digest of every rule definition and pin identity, in a stable order.
+    pub(crate) fn digest(&self) -> serde_json::Result<String> {
+        let ordered: BTreeMap<&String, &RuleDefinition> = self.rules.iter().collect();
+        Ok(facts::hexadecimal(&Sha256::digest(serde_json::to_vec(
+            &ordered,
+        )?)))
     }
 
     pub(crate) fn current_text_matches(
