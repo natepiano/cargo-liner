@@ -1542,3 +1542,14 @@ The copies are deleted. No source changes.
 - Commit: d5534a2f9 (checkpoint), merged to main as d4cc6c4de.
 
 **Files:** `crates/cargo-mend/Cargo.toml`
+
+### Phase 74 — the Mac sccache server runs as a launchd agent with no build jobserver  · status: done
+
+#### As-built
+
+- Source: builds (bob's decision), via cargo-liner 2026-12-01 12:27 EST. The Mac server started inside a cargo build on 2026-10-18 and kept its jobserver (`CARGO_MAKEFLAGS`), so it ran one rustc at a time.
+- nixos `modules/darwin/sccache.nix`: a `nate.jobs` keepAlive agent, like `modules/linux/sccache.nix`. It stops a client-started server, then runs the nix sccache with `SCCACHE_NO_DAEMON=1` and `SCCACHE_START_SERVER=1`. `MALLOC_ARENA_MAX` is glibc only and is not set.
+- The Mac also had a cargo-installed sccache 0.14.0 in `~/.cargo/bin`, first on PATH. Natedev has only the nix sccache 0.15.0. Nate's switch script `/tmp/r/01.sh` on the Mac stops the old server, removes the cargo install, and runs `rebuild`.
+- Commit: nixos ceef2f9 on main. The switch waits for nate.
+
+**Files:** nixos `modules/darwin/sccache.nix` (new), `modules/darwin/default.nix`
