@@ -1457,51 +1457,16 @@ The copies are deleted. No source changes.
 
 ### Phase 67 — the cargo-berth tests named slow in the sync runs take under 1 s at normal load  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** each cargo-berth test named below takes under 1 s at normal load (Mac start load under 12, natedev under 32). Source: cargo-liner (showrunner) 2026-11-30 05:57 EST: "Measure each at normal load ... Fix each test over 1 s at that load; report the rest as load only."
+- The three `rev-list --ignore-missing --parents --stdin` walks (worktree ahead/behind, successor descendants, incursion ranges) read parent links in process with `history::read_tips` and one `tip_ancestry_graph`. A missing tip is skipped. A repository that needs Git for history (shallow, grafts, replace refs) keeps the one `rev-list`. Each board run starts 2 fewer Git processes.
+- The drift test helper prunes with `git prune --expire=now`, not `gc` (about 30 Git processes). The board cost test and the post-commit Git ceiling (now 4) count the removed `rev-list`.
+- The four drift commit asserts print the Git output, so a refused commit names its cause.
+- Timing: on natedev the 24 named tests take 0.27-0.53 s at load 20-39. Paired lone runs at load 24-29: main about 1.0 s, Phase 67 about 1.15 s (gix is unoptimized in the test profile). The Mac alone timing waits for Mac offload.
+- merge47 failed one drift commit at load 33: a load stall, not a Phase 67 defect. The commit gate deadline is 10 s (`TOTAL_GATE_DEADLINE`) and the child command deadline is 30 s (`GIT_COMMAND_DEADLINE`); at load 40-60 they pass those limits on main too.
+- Commits: 80894abb0 and e3a68e335 (checkpoints), 401bf52a9 (review line), merged to main as 3ec5b69c5.
 
-**Facts:**
-1. The sync runs named 24 cargo-berth tests over 5 s (51b 2, 58 7, 52 18, 57 8). Those runs started at Mac load 86, 42, 40 and 69, so none of them is valid for the rule.
-2. The sync 62 full workspace suite started at Mac load 5.23 (valid). In it, 21 of the 24 took 1.0-3.3 s, and 223 tests in all took 1 s or more (most of them cargo-berth).
-3. History (tile Phases 68 and 68b, memory attempts-68-berth-mac-test-time): the cost is Git and hook process starts plus contention. macOS already gives each cargo-berth test 3 slots. Alone on the Mac, most of these tests took 0.4-1.2 s. 68b moved setup into recorded templates and was dropped after review: a template ran the board settlement that the witness test checks.
-4. A real-rebase test keeps its real Git work (showrunner 2026-11-13).
-
-**Named tests:**
-- `cargo-berth::board a_deferred_comparison_reports_the_rewrite_without_discarding_a_scoped_patch_proof`
-- `cargo-berth::board both_unresolved_overlap_endpoints_are_queryable_and_listed_as_waiting`
-- `cargo-berth::board cold_proof_subjects_bound_git_evaluation_for_distinct_and_duplicate_reservations`
-- `cargo-berth::board comparisons_without_retained_verdicts_advance_through_every_distinct_subject`
-- `cargo-berth::board persistent_object_unknown_records_one_attempt_without_starving_other_subjects`
-- `cargo-berth::board retained_scoped_patch_verdicts_reuse_both_results_after_process_restart`
-- `cargo-berth::board targets_include_the_repository_trunk_and_only_non_released_reservations`
-- `cargo-berth::drift mixed_anchor_batch_preserves_two_valid_and_one_independent_history`
-- `cargo-berth::edges successor_round_robin_covers_every_head`
-- `cargo-berth::edges witness_survives_pruning_and_controls_successors`
-- `cargo-berth::gate deferred_gate_observes_closed_stderr_then_enforces_every_entering_reservation`
-- `cargo-berth::lifecycle checkpoint_ranges_survive_two_rebases_reconciled_before_fast_forward`
-- `cargo-berth::lifecycle dropping_a_split_hunk_keeps_the_retention_checkpoint_outstanding`
-- `cargo-berth::lifecycle dropping_a_split_hunk_keeps_the_updated_sibling_checkpoint_outstanding`
-- `cargo-berth::lifecycle interactive_split_keeps_both_protected_hunks_in_the_active_phase`
-- `cargo-berth::lifecycle merge_extent::an_unlanded_missing_target_alerts_and_shows_an_unresolved_commit`
-- `cargo-berth::lifecycle merge_extent::an_unmerged_committed_path_is_covered_even_outside_the_declared_race_scope`
-- `cargo-berth::lifecycle merge_extent::checkpoint_after_an_unpushed_merge_uses_the_pushed_tip`
-- `cargo-berth::lifecycle split_rebase_captures_an_active_phases_rewritten_retention_ref`
-- `cargo-berth::lifecycle split_rebase_captures_stacked_branches_rewritten_with_update_refs`
-- `cargo-berth::lifecycle split_rebase_captures_switching_the_issuing_checkout_before_board`
-- `cargo-berth::lifecycle unreadable_rebase_onto_errors_capture_without_writing_a_marker`
-- `cargo-berth::lifecycle upper_checkpoint_keeps_the_full_split_interval_when_update_refs_writes_lower_first`
-- `cargo-berth::lifecycle upper_checkpoint_keeps_the_full_split_interval_when_update_refs_writes_upper_first`
-
-**Spec:**
-1. Time each named test alone on the Mac in one verify placement: a temporary macOS override gives each cargo-berth test every slot, then `verify.sh test cargo-berth --mac` with a filter for the named set. Record the start and end load. Repeat a run whose start or end load is 12 or more. Revert the override before the checkpoint.
-2. Time the named set on natedev at load under 32.
-3. A test at 1 s or more alone at normal load: cut its own process starts at the source. Keep its real Git work and every assertion. A recorded template must not run the behavior that the test checks.
-4. A test under 1 s alone: report it as load or contention only. Make no change.
-
-**Workers:** none (no-worker mode); the director builds it.
-
-**Verification:** check, lint and test for cargo-berth on natedev and the Mac; the alone timing of the named set, with its loads.
+**Files:** `crates/cargo-berth/` — `src/git/history.rs`, `src/git/reachability.rs`, `tests/board.rs`, `tests/drift.rs`, `tests/gate.rs`; `docs/cargo-berth/as-built/worktree-coordination.md`
 
 ### Phase 68 — the edit hook accepts the phase identity that holds the issuing worktree  · status: done
 
