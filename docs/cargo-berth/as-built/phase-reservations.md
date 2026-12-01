@@ -76,6 +76,15 @@ A path a sibling already holds is `DriftBlockingCoverage::NoForeignStanding` in 
 
 A full checkpoint drift for phase B can see phase A's last commit inside B's phase range after A checkpointed and released. `unclaimed_path_can_widen` (`src/drift/classification.rs`) keeps B from adopting those paths: a committed-only path widens only when the HEAD commit introduced it and `released_sibling_checkpoint_covers` finds no released reservation of the same run and worktree that covers the path and whose `protected_tip` is the full comparison's anchored target (`ObservedDriftChanges::compares_to_checkpoint`, `src/drift/observation.rs`). Dirty edits to those paths, and later commits that change them, still widen B.
 
+### Release beside an active sibling
+
+`first_checkpoint_tip` (`src/reservation/phase_boundary.rs`) selects the tip that a first release protects. `same_checkout_checkpoint_tip` sorts each active sibling of the same worktree by its observed claim head:
+
+- A later sibling's claim head is the boundary. The tip is that head, and `later_claim_owns_suffix` proves the sibling owns each commit after it.
+- An earlier sibling's scope must not overlap the paths that the range touches (`excludes_earlier_work`).
+- A sibling with the same claim head gives no boundary commit. `split_shared_start` lists the first-parent commits from the start to `HEAD` that the target does not reach (`git::first_parent_commit_paths`). Each commit must fit the scope of exactly one of the two claims (`commit_owner`), and the commits of the earlier claim must all come first. The tip is the first parent of the later claim's first commit. A commit that fits neither scope or both, interleaved commits, equal claim times, a second sibling with the same start, or a later sibling beside it refuse the release.
+- A dormant sibling is skipped (`sibling_activity`). It has no claim, widen or renew after the releasing claim, the session that claimed it now selects the releasing reservation, and no session selects it (`session::claim_handoff`). A claim made outside a session has no owner, so it is never dormant.
+
 ### `claim --reservation`: answer for one phase
 
 `ClaimArguments` carries `--reservation`, which clap makes conflict with `--target`, `--head`, `--why`, `--plan` and `--phase`. `ClaimRequest.reservation_selection` is:
@@ -167,9 +176,10 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 | `src/verb/claim/phase_candidate.rs` | `PhaseReservationCandidate`: ambiguity candidates and their session labels |
 | `src/verb/claim/incomplete_answer.rs` | `IncompleteClaimAnswerRejection`: the incomplete-answer refusal |
 | `src/verb/claim/recovery_command.rs` | `ClaimRecoveryCommand`: renders the claim to copy |
-| `src/session/mod.rs` | `FirstTouchSessionReservationMapping`, `SessionIdentityMappingPublication::LeftUnmapped`, `apply_journal_event`, `phase_reservation_sessions` |
+| `src/session/mod.rs` | `FirstTouchSessionReservationMapping`, `SessionIdentityMappingPublication::LeftUnmapped`, `apply_journal_event`, `phase_reservation_sessions`, `claim_handoff` |
 | `src/drift/selection.rs`, `src/hook/post_tool_use.rs` | `SoleRunCandidate` |
 | `src/drift/classification.rs`, `src/drift/observation.rs` | released-sibling checkpoint guard |
+| `src/reservation/phase_boundary.rs`, `src/git/paths.rs` | release beside an active sibling: `split_shared_start`, `commit_owner`, `sibling_activity`, `first_parent_commit_paths` |
 | `src/edge/graph.rs` | `bind_claim_sequence` |
 | `src/output.rs` | `overlap_holder_description`, `selected_claim`, `check_reservation_limit_reached`, `blocked_claim_with_answer_recovery`, `ambiguous_active_run_reservations` |
 | `tests/parallel_phases.rs` | two-phase end-to-end, `left_unmapped`, sibling coverage, limit, released-sibling checkpoint, named claims |
@@ -192,6 +202,7 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 - An incomplete answer keeps `blocked_by_overlap`, exit 1 and the blocked payload, writes no journal record and moves no mapping.
 - The claim to copy is rendered from `ClaimArguments::answer_recovery`, never from process argv.
 - An unreadable session store leaves ambiguity candidates bare; only a read store can say `(no session)`.
+- A first release never takes a commit that fits the scope of an active sibling with the same start, and never skips a sibling that a session still selects.
 - `already_held` on the wire is additive and absent when empty; `answered` and `left_unmapped` are values in `docs/cargo-berth/generated/output-contract.json`.
 
 ## Gotchas
@@ -211,6 +222,8 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 - **`left_unmapped` instead of mapping to the sibling.** Mapping a fresh phase session onto the sibling that holds its paths would make its next check widen that sibling and tie the new phase's paths to the sibling's checkpoint.
 - **The post-tool-use hook ignores the mapping.** It runs under the director's real session, which gets mapped as soon as any widen lands under it; following the mapping would widen that one phase with every unheld changed path even with another active. Reporting ambiguity names the candidates and moves nothing. Explicit and post-commit drift keep the mapping because there the session is the phase session naming its phase.
 - **A released sibling's checkpoint stays its own.** A phase range keeps every commit until the phase advances, so the sibling's final commit sits in the next checkpoint's comparison; adopting those paths would claim finished work for the wrong phase.
+- **Scopes split a shared start.** Two phases opened at one commit have no boundary commit between them, so release reads the paths of each commit. The rule refuses each history that the scopes cannot split in one way.
+- **A sibling its owner left holds no new work.** A claim skips paths that a sibling already holds, so a later phase can edit those paths under the sibling's cover. When the session that owned the sibling moved to the later phase, and the sibling had no activity after that, each later edit is work of the later phase.
 - **`claim --reservation` exists** because an ordinary permissive claim opens a new reservation and an ordinary `--defer` binds to the oldest active reservation, so with two phases active neither could attach an answer to the phase that needs it.
 - A bound `answer` can record its session selection in `selected_session`. Replay applies the selection without changing ownership.
 - **The holder's run sits beside the holder's id.** A run placed after "for" (`holds overlapping paths for <run>`) reads as the requester's run.

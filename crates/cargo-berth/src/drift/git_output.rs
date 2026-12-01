@@ -8,10 +8,13 @@ use std::fmt::Formatter;
 use std::process::Output;
 use std::str::FromStr;
 
+use super::constants::INCURSION_RECORD_FIELDS;
 use super::ordering;
+use crate::git;
 use crate::git::GitCommandOutputAvailability;
 use crate::git::GitError;
 use crate::git::INCURSION_ATTRIBUTION_RECORD_MARKER;
+use crate::git::MarkedLogError;
 use crate::git::Reachability;
 use crate::ids::CommitterTime;
 use crate::ids::GitObjectId;
@@ -215,80 +218,52 @@ pub(super) fn completed_git_output(
 pub(super) fn parse_incursion_path_log(
     bytes: &[u8],
 ) -> Result<Vec<IncursionPathCommit>, DriftFingerprintError> {
-    let fields = bytes.split(|byte| *byte == b'\0').collect::<Vec<_>>();
-    let mut commits = Vec::new();
-    let mut index = 0;
-    while index < fields.len() {
-        while fields.get(index).is_some_and(|field| field.is_empty()) {
-            index += 1;
-        }
-        if index == fields.len() {
-            break;
-        }
-        if fields[index] != INCURSION_ATTRIBUTION_RECORD_MARKER.as_bytes() {
-            return Err(DriftFingerprintError::MalformedGitOutput(
-                "incursion log record omitted its boundary marker".to_owned(),
-            ));
-        }
-        index += 1;
-        let Some(commit_field) = fields.get(index) else {
-            return Err(DriftFingerprintError::MalformedGitOutput(
-                "incursion log ended before its commit".to_owned(),
-            ));
-        };
-        index += 1;
-        let Some(committed_at_field) = fields.get(index) else {
-            return Err(DriftFingerprintError::MalformedGitOutput(
-                "incursion log ended before its committer time".to_owned(),
-            ));
-        };
-        index += 1;
-        let Some(subject_field) = fields.get(index) else {
-            return Err(DriftFingerprintError::MalformedGitOutput(
-                "incursion log ended before its subject".to_owned(),
-            ));
-        };
-        index += 1;
-        let commit = std::str::from_utf8(commit_field)
-            .map_err(|error| DriftFingerprintError::MalformedGitOutput(error.to_string()))?
-            .parse::<GitObjectId>()
-            .map_err(|error| DriftFingerprintError::MalformedGitOutput(error.to_string()))?;
-        let committed_at = std::str::from_utf8(committed_at_field)
-            .map_err(|error| DriftFingerprintError::MalformedGitOutput(error.to_string()))?
-            .parse::<CommitterTime>()
-            .map_err(|error| DriftFingerprintError::MalformedGitOutput(error.to_string()))?;
-        let subject = std::str::from_utf8(subject_field)
-            .map_err(|error| DriftFingerprintError::MalformedGitOutput(error.to_string()))?
-            .to_owned();
-        let mut paths = Vec::new();
-        while index < fields.len() {
-            if fields[index].is_empty() {
-                index += 1;
-                if fields
-                    .get(index)
-                    .is_none_or(|field| *field == INCURSION_ATTRIBUTION_RECORD_MARKER.as_bytes())
-                {
-                    break;
-                }
-                continue;
-            }
-            let path_field = fields[index];
-            let path_field = if paths.is_empty() {
-                path_field.strip_prefix(b"\n").unwrap_or(path_field)
-            } else {
-                path_field
-            };
-            paths.push(parse_path(path_field)?);
-            index += 1;
-        }
-        commits.push(IncursionPathCommit {
-            commit,
-            committed_at,
-            subject,
-            paths,
-        });
-    }
-    Ok(commits)
+    let malformed = DriftFingerprintError::MalformedGitOutput;
+    let records = git::marked_log_records::<{ INCURSION_RECORD_FIELDS.len() }>(
+        bytes,
+        INCURSION_ATTRIBUTION_RECORD_MARKER,
+    )
+    .map_err(|error| {
+        malformed(match error {
+            MarkedLogError::MissingMarker => {
+                "incursion log record omitted its boundary marker".to_owned()
+            },
+            MarkedLogError::MissingField { index } => {
+                format!(
+                    "incursion log ended before its {}",
+                    INCURSION_RECORD_FIELDS[index]
+                )
+            },
+        })
+    })?;
+    records
+        .into_iter()
+        .map(|record| {
+            let [commit_field, committed_at_field, subject_field] = record.fields;
+            let commit = std::str::from_utf8(commit_field)
+                .map_err(|error| malformed(error.to_string()))?
+                .parse::<GitObjectId>()
+                .map_err(|error| malformed(error.to_string()))?;
+            let committed_at = std::str::from_utf8(committed_at_field)
+                .map_err(|error| malformed(error.to_string()))?
+                .parse::<CommitterTime>()
+                .map_err(|error| malformed(error.to_string()))?;
+            let subject = std::str::from_utf8(subject_field)
+                .map_err(|error| malformed(error.to_string()))?
+                .to_owned();
+            let paths = record
+                .paths
+                .into_iter()
+                .map(parse_path)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(IncursionPathCommit {
+                commit,
+                committed_at,
+                subject,
+                paths,
+            })
+        })
+        .collect()
 }
 
 pub(super) fn parse_phase_committed_paths(
