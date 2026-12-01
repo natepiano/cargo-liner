@@ -1613,6 +1613,7 @@ The copies are deleted. No source changes.
 3. With no holding phase identity, the Phase 68 recovery stays.
 4. A recovery check under an unmapped phase identity that finds the path `already_held` maps that identity to the holding reservation. Source: hana demo L708b, 2026-12-01 00:55 EST: the check left the session `left_unmapped`, and the hook looped.
 5. Add tests: with two holders, the edit adopts the one whose scope holds the path and records against it; with two holders and the path in neither scope, the refusal offers the check under each holder, and after one runs, the next edit passes.
+6. A first checkpoint release accepts a foreign checkout that imported the candidate through merge parents when the candidate range holds sync merges. A candidate commit may have extra parents when each one is on the target. Add a test: the phase merges the target, checkpoints, and a foreign claim merges a branch that holds the checkpoint; the release checkpoints. Source: cargo-liner 2026-12-01 03:16 EST, hana research P182 (01a22b62) and widget P42 (01a22491) refused with `Cannot prove a separate checkpoint`. Each range holds a merge of init/catalyst 46bbe517d7, and trunk/p186 (01a22845, 01a22fe0) merged hana-merges-b13, which holds both checkpoints. `checkout_imported_linear_candidate` (`git/paths.rs`) refuses any candidate commit with two parents.
 
 **Workers:** none while no-worker mode is on; the director builds it.
 
