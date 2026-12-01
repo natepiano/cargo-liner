@@ -1410,3 +1410,170 @@ The copies are deleted. No source changes.
 - `crates/cargo-berth/src/` — `cli.rs`, `output.rs`, `board/answers.rs`, `edge/declaration.rs`, `edge/graph.rs`, `reservation/retention.rs`, `verb/check.rs`, `verb/claim/acquisition.rs`, `verb/claim/authorization.rs`
 - `docs/cargo-berth/as-built/` — `json-contract.md`, `parallel-phases.md`, `phase-reservations.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`
 
+
+### Phase 64 — cargo-liner builds on Rust 1.100.1  · status: done
+
+#### As-built
+
+- `rust-toolchain.toml` and `.github/workflows/ci.yml` pin Rust 1.100.1.
+- cargo-mend uses the rustc 1.100.1 compiler API. `compiler/visibility/import.rs` (new) keeps the warning spans of a grouped import and each glob in it, so a grouped `pub use child::{*};` still gives `wildcard_parent_pub_use` on the `pub use` line.
+- `fixture_cache_root` (`cargo-berth-test-support/src/repository_template.rs`) finds `target/tmp` for both Cargo 1.100 test binary layouts.
+- tui_pane: the public `NoToastAction` is removed. Apps use `std::convert::Infallible` as their `ToastAction`. `NoProbe` is a unit struct. The CHANGELOG marks this as a breaking change.
+- Clippy fixes in cargo-mend, tui_pane, cargo-tile, cargo-handler, cargo-port and cargo-berth. No allow or expect line is added.
+- Test edits keep their assertions: 3 for the new compiler API and Cargo output paths, 15 for lint, and the cargo-mend fresh-cache fixture (`tests/diagnostics/rendering.rs`), which reads `.rmeta` paths from Cargo's artifact JSON.
+- Commits: c90841b67 (early cargo-mend commit for item 673), 3d0048d45 (checkpoint).
+
+**Files:**
+- `crates/cargo-mend/` — `compiler/` (visibility, facade, exposure, persistence, build), `fixes/`, `rust_syntax/module_map.rs`, `tests/cli_smoke.rs`, `tests/diagnostics/allowances.rs`, `tests/diagnostics/rendering.rs`
+- `crates/tui_pane/` — `app_context.rs`, `runner/app.rs`, `lib.rs`, `CHANGELOG.md`, callers and tests
+- `crates/cargo-berth-test-support/src/repository_template.rs`; clippy fixes in `crates/cargo-tile/`, `crates/cargo-handler/`, `crates/cargo-port/`, `crates/cargo-berth/`
+- `rust-toolchain.toml`, `.github/workflows/ci.yml`, `Cargo.lock`, `docs/tui_pane/as-built/app-template.md`
+
+### Phase 65 — natedev cargo-mend reports the same findings as CI mend  · status: done
+
+#### As-built
+
+- No cargo-mend change. The showrunner closed the phase at 2026-11-30 03:56 EST.
+- bevy_brp case (hana tree b44d1d198e): the natedev "No findings" run was `verify.sh lint` with `--fix`. Mend fixed its lint copy, rescanned the copy and printed "No findings" (correct for the copy).
+- verify.sh's return step (`mac_test/fix_return.py`) withheld `crates/hana_conduit/tests/rig/rig_look.rs`, held by reservation 01a1fa52 (spacetime-praxis), printed "not written", and returned success. So the tree kept the 3 prefer-module-import findings under a pass.
+- That exit 0 is the tested design (`test_verify_lint_berth_copy.py` `test_foreign_fix_is_reported_and_not_written`). The showrunner routed the change to the builds team; it needs nate's word.
+- Stale target state is ruled out: mend accepts a saved report only when build, schema and config match, and `mend-analyzing` holds progress markers only.
+- Clean-target run of the installed natedev mend (9254b3a31) on b44d1d198e: `` summary: 3 mend warnings - 3 fixable with `cargo mend --fix` ``, all at `rig_look.rs:59-61`.
+- CI case (c0e7beaa67): not reproduced separately before the close.
+
+### Phase 66 — cargo-mend checks each tree with the tree's own rustc  · status: done
+
+#### As-built
+
+- `cargo mend` reads the tree's rustc release with one `rustc -vV` call on PATH (the rustup pin applies; `RUSTC` is not read), before any other work (`src/toolchain_dispatch.rs`, `src/rustc_release.rs`).
+- A different release runs `cargo-mend-<release>` from the folder of `current_exe` with the same arguments (exec on Unix). An environment marker stops a second dispatch. Driver and wrapper modes never dispatch.
+- A missing `cargo-mend-<release>` runs as before with the build rustc, with the same exit code and findings, and prints one stderr notice with the install command. This keeps the Phase 2l behavior (showrunner 2026-11-30 00:39 EST).
+- `build.rs` records `MEND_BUILD_RUSTC_RELEASE`; `--build-info` shows it.
+- Install: `cargo-mend` and `cargo-mend-1.100.1` from main; `cargo-mend-1.99.1` from 45362603b (the 1.100.1 source does not build on 1.99.1). README gives the steps.
+- Test edit: the `tests/moved_toolchain.rs` rustc shim also answers `-vV`; every assertion stays. The Phase 2l smoke tests are unchanged.
+- Commit: 719034e81 (checkpoint), merged to main as c4ad061ac.
+
+**Files:** `crates/cargo-mend/` — `build.rs`, `src/main.rs`, `src/toolchain_dispatch.rs` (new), `src/rustc_release.rs` (new), `src/constants.rs`, `src/compiler/constants.rs`, `tests/moved_toolchain.rs`, `README.md`, `CHANGELOG.md`
+
+### Phase 67 — the cargo-berth tests named slow in the sync runs take under 1 s at normal load  · status: done
+
+#### Work Order
+
+**Goal:** each cargo-berth test named below takes under 1 s at normal load (Mac start load under 12, natedev under 32). Source: cargo-liner (showrunner) 2026-11-30 05:57 EST: "Measure each at normal load ... Fix each test over 1 s at that load; report the rest as load only."
+
+**Facts:**
+1. The sync runs named 24 cargo-berth tests over 5 s (51b 2, 58 7, 52 18, 57 8). Those runs started at Mac load 86, 42, 40 and 69, so none of them is valid for the rule.
+2. The sync 62 full workspace suite started at Mac load 5.23 (valid). In it, 21 of the 24 took 1.0-3.3 s, and 223 tests in all took 1 s or more (most of them cargo-berth).
+3. History (tile Phases 68 and 68b, memory attempts-68-berth-mac-test-time): the cost is Git and hook process starts plus contention. macOS already gives each cargo-berth test 3 slots. Alone on the Mac, most of these tests took 0.4-1.2 s. 68b moved setup into recorded templates and was dropped after review: a template ran the board settlement that the witness test checks.
+4. A real-rebase test keeps its real Git work (showrunner 2026-11-13).
+
+**Named tests:**
+- `cargo-berth::board a_deferred_comparison_reports_the_rewrite_without_discarding_a_scoped_patch_proof`
+- `cargo-berth::board both_unresolved_overlap_endpoints_are_queryable_and_listed_as_waiting`
+- `cargo-berth::board cold_proof_subjects_bound_git_evaluation_for_distinct_and_duplicate_reservations`
+- `cargo-berth::board comparisons_without_retained_verdicts_advance_through_every_distinct_subject`
+- `cargo-berth::board persistent_object_unknown_records_one_attempt_without_starving_other_subjects`
+- `cargo-berth::board retained_scoped_patch_verdicts_reuse_both_results_after_process_restart`
+- `cargo-berth::board targets_include_the_repository_trunk_and_only_non_released_reservations`
+- `cargo-berth::drift mixed_anchor_batch_preserves_two_valid_and_one_independent_history`
+- `cargo-berth::edges successor_round_robin_covers_every_head`
+- `cargo-berth::edges witness_survives_pruning_and_controls_successors`
+- `cargo-berth::gate deferred_gate_observes_closed_stderr_then_enforces_every_entering_reservation`
+- `cargo-berth::lifecycle checkpoint_ranges_survive_two_rebases_reconciled_before_fast_forward`
+- `cargo-berth::lifecycle dropping_a_split_hunk_keeps_the_retention_checkpoint_outstanding`
+- `cargo-berth::lifecycle dropping_a_split_hunk_keeps_the_updated_sibling_checkpoint_outstanding`
+- `cargo-berth::lifecycle interactive_split_keeps_both_protected_hunks_in_the_active_phase`
+- `cargo-berth::lifecycle merge_extent::an_unlanded_missing_target_alerts_and_shows_an_unresolved_commit`
+- `cargo-berth::lifecycle merge_extent::an_unmerged_committed_path_is_covered_even_outside_the_declared_race_scope`
+- `cargo-berth::lifecycle merge_extent::checkpoint_after_an_unpushed_merge_uses_the_pushed_tip`
+- `cargo-berth::lifecycle split_rebase_captures_an_active_phases_rewritten_retention_ref`
+- `cargo-berth::lifecycle split_rebase_captures_stacked_branches_rewritten_with_update_refs`
+- `cargo-berth::lifecycle split_rebase_captures_switching_the_issuing_checkout_before_board`
+- `cargo-berth::lifecycle unreadable_rebase_onto_errors_capture_without_writing_a_marker`
+- `cargo-berth::lifecycle upper_checkpoint_keeps_the_full_split_interval_when_update_refs_writes_lower_first`
+- `cargo-berth::lifecycle upper_checkpoint_keeps_the_full_split_interval_when_update_refs_writes_upper_first`
+
+**Spec:**
+1. Time each named test alone on the Mac in one verify placement: a temporary macOS override gives each cargo-berth test every slot, then `verify.sh test cargo-berth --mac` with a filter for the named set. Record the start and end load. Repeat a run whose start or end load is 12 or more. Revert the override before the checkpoint.
+2. Time the named set on natedev at load under 32.
+3. A test at 1 s or more alone at normal load: cut its own process starts at the source. Keep its real Git work and every assertion. A recorded template must not run the behavior that the test checks.
+4. A test under 1 s alone: report it as load or contention only. Make no change.
+
+**Workers:** none (no-worker mode); the director builds it.
+
+**Verification:** check, lint and test for cargo-berth on natedev and the Mac; the alone timing of the named set, with its loads.
+
+### Phase 68 — the edit hook accepts the phase identity that holds the issuing worktree  · status: done
+
+#### As-built
+
+- When the session mapping names a reservation that is not active in the issuing worktree, the edit check reads the session's phase identities (`<session>.phase-<label>`) in the session store (`session/mod.rs`). When exactly one maps to a reservation active in the issuing worktree, the hook runs under that identity, and the edit records against its reservation.
+- With no such identity, the `session_worktree_mismatch` refusal offers one recovery, `claim_under_phase_identity`: the same check in the issuing root under `CARGO_BERTH_SESSION_ID=<session>.phase-<issuing worktree id>`. It offers no `clear-session` and no holding-worktree rerun.
+- The output contract, `json-contract.md` and `worktree-coordination.md` name the new action.
+- Commit: dba5b5aea (checkpoint), merged to main as 438badb9e.
+
+**Files:** `crates/cargo-berth/src/` — `coordination_identity.rs`, `session/mod.rs`, `session/rebind.rs`, `verb/check.rs`, `board/rows.rs`; `tests/hooks.rs`; `docs/cargo-berth/as-built/json-contract.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`
+
+**Ruled out:** `identity clear-session` as a recovery — on 2026-11-26 it opened a duplicate reservation.
+
+### Phase 69 — release proves a phase checkpoint beside other live claims of the same checkout  · status: done
+
+#### As-built
+
+- Release proves a checkpoint when another live claim of the same checkout started at the same head. The first-parent commits of the range are split by scope: each commit must fit exactly one claim's scope, and the earlier claim's commits come first. Commits that the target reaches are not phase work.
+- An empty commit, a merge, an unclaimed path or interleaved commits still refuse.
+- Release skips a dormant sibling: an active claim with no claim, widen or renew since the releasing claim, whose session now selects the releasing reservation, and that no session selects. A claim made outside a session has no owner, so it is never dormant, and its work in the range still refuses.
+- The incursion log parser and the range log parser share one marked log reader (`drift/git_output.rs`).
+- `phase-reservations.md` describes the release beside an active sibling.
+- Commit: d4ba8a31f (checkpoint), merged to main as 08d8d8196.
+
+**Files:** `crates/cargo-berth/src/` — `reservation/phase_boundary.rs`, `verb/release.rs`, `reconcile.rs`, `session/mod.rs`, `git/paths.rs`, `git/mod.rs`, `git/constants.rs`, `drift/git_output.rs`, `drift/constants.rs`; `tests/lifecycle.rs`; `docs/cargo-berth/as-built/phase-reservations.md`
+
+### Phase 70 — release proves a checkpoint beside an orphaned claim in another worktree  · status: done
+
+#### As-built
+
+- Release checks each active claim of another worktree. A claim whose checkout is gone (`OrphanCandidate` or `Orphaned`) proves its work by the head of its last successful merge extent observation. A claim with no observation uses its claim start, so it has no work in the range.
+- `Unknown` liveness still refuses.
+- `MergeExtent::last_observed_key` holds the one last-observation match that `holder_coverage` and `recorded_work_head` share.
+- `phase-reservations.md` describes the release beside a claim in another worktree.
+- Commit: 98c103b39 (checkpoint), merged to main as 432933a27.
+
+**Files:** `crates/cargo-berth/src/reservation/` — `absent_holder.rs`, `merge_extent.rs`, `phase_boundary.rs`; `tests/lifecycle.rs`; `docs/cargo-berth/as-built/phase-reservations.md`
+
+**Gotchas:** a removed checkout adds no commits, so its recorded head is its last work.
+
+### Phase 71 — release proves a checkpoint beside a kept release that recorded no tip  · status: done
+
+#### As-built
+
+- A kept release journaled without a kept tip gives the release proof its recorded tip: the head of its last merge extent observation (`MergeExtent::last_observed_key`), else its claim start. The proof checks that tip for disjointness as it does a known kept tip.
+- `PendingWork::Unknown` is removed, so one tipless kept release in another worktree no longer refuses every first-checkpoint release.
+- The lifecycle tests share `drop_kept_work_records`, which also discards the derived projection after the journal rewrite. The refusal tests check the `invalid_input` status.
+- `phase-reservations.md` states the kept release rule.
+- Commit: e80c3fe11 (checkpoint), merged to main as 75f9730fb.
+
+**Files:** `crates/cargo-berth/src/reservation/phase_boundary.rs`; `tests/lifecycle.rs`; `docs/cargo-berth/as-built/phase-reservations.md`
+
+**Gotchas:** `ledger/history.rs` retains a `KeptWork::Unknown` release forever.
+
+### Phase 72 — the edit hook adopts the phase identity whose reservation holds the edited path  · status: done
+
+#### As-built
+
+- When several phase identities of the session hold the issuing worktree, the edit hook adopts the one whose reservation declares every edited scope (`EditPhaseHolding`, `EditPhaseAdoption` in `session/mod.rs`). When none or several do, the refusal offers the check under each holding phase identity. With no holding phase identity, the Phase 68 recovery stays.
+- A recovery check under `<session>.phase-<worktree id>` that finds the path held by a sibling of its run maps that identity to the holder (`PublishSelectedReservation`), so the next edit adopts it.
+- The first-release import proof walks the candidate along first parents. A candidate merge is accepted when its other parents are on the target, so a phase that merged main can release beside a foreign checkout that imported it. One `revision_parents(root, tip, excluded, ParentWalk::{Every, First})` serves both walks (`git/paths.rs`).
+- `json-contract.md`, `phase-reservations.md` and `worktree-coordination.md` describe the adoption, the recovery mapping and the sync-merge rule.
+- Commit: 06596e0cc (checkpoint), merged to main as 15abc4406.
+
+**Files:** `crates/cargo-berth/src/` — `session/mod.rs`, `coordination_identity.rs`, `verb/check.rs`, `verb/claim/acquisition.rs`, `verb/claim/mod.rs`, `git/paths.rs`, `reservation/phase_boundary.rs`; `tests/hooks.rs`, `tests/lifecycle.rs`; `docs/cargo-berth/as-built/json-contract.md`, `phase-reservations.md`, `worktree-coordination.md`
+
+### Phase 73 — cargo-mend declares regex only as a dev-dependency  · status: done
+
+#### As-built
+
+- `crates/cargo-mend/Cargo.toml` declares `regex = { workspace = true }` under `[dev-dependencies]` only. Only `tests/support/mend_json.rs` uses it, so a cargo-mend install does not build `regex`.
+- Commit: d5534a2f9 (checkpoint), merged to main as d4cc6c4de.
+
+**Files:** `crates/cargo-mend/Cargo.toml`
