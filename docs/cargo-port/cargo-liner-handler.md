@@ -1619,7 +1619,7 @@ The copies are deleted. No source changes.
 
 **Verification:** check, lint and test for cargo-berth on the Mac, else natedev.
 
-### Phase 73 — cargo-mend declares regex only as a dev-dependency  · status: todo
+### Phase 73 — cargo-mend declares regex only as a dev-dependency  · status: done
 
 #### Work Order
 
