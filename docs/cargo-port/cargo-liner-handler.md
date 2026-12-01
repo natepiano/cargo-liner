@@ -1551,3 +1551,24 @@ The copies are deleted. No source changes.
 **Workers:** none while no-worker mode is on; the director builds it.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac.
+
+### Phase 70 — release proves a checkpoint beside an orphaned claim in another worktree  · status: todo
+
+#### Work Order
+
+**Goal:** a phase reservation releases at its checkpoint when a live claim in another worktree has lost its checkout. Source: cargo-liner (showrunner) 2026-11-30 22:23 EST, from hana: `cargo-berth release 01a22b62-0991-7152-bce6-ab9d5950419d --json` (research/p182) exits 5, "Cannot prove a separate checkpoint". It is the only claim in its worktree. It is built on Phase 69 and before Phase 67. Merge order: 68, 69, 70, 67.
+
+**Facts (hana journal and code, read 2026-11-30 22:20 EST):**
+1. p182 HEAD 96ae9f7f79 has one non-merge commit over the target init/catalyst 46bbe517d7. Its parent eeeefc224d is the init merge. The claim head is 2208a245aa.
+2. `first_checkpoint_tip` calls `checkout_ranges_are_disjoint` for each live claim in another worktree. It returns false when that worktree is not `Live` or `Unavailable`.
+3. About 12 hana claims have no release and no checkout, for example 01a2008a (spacetime-server/p9), 01a21dc5 (errors/p6c) and 01a2248d (startup/loadflake). While one stays active, every first-checkpoint release in hana refuses.
+
+**Spec:**
+1. An orphaned claim (`OrphanCandidate` or `Orphaned`) proves its work by its last recorded head, not by a live checkout. The release proof checks that range for disjointness as it does for a live head.
+2. A claim with no recorded head after its start has no work in the range.
+3. `Unknown` liveness still refuses.
+4. Add tests: a release beside an orphaned claim with no work succeeds; a release beside an orphaned claim whose recorded work is in the range is still refused.
+
+**Workers:** none while no-worker mode is on; the director builds it.
+
+**Verification:** check, lint and test for cargo-berth on natedev and the Mac.
