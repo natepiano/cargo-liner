@@ -1526,7 +1526,7 @@ The copies are deleted. No source changes.
 
 **Verification:** check, lint and test for cargo-berth on natedev and the Mac.
 
-### Phase 69 — release proves a phase checkpoint beside other live claims of the same checkout  · status: todo
+### Phase 69 — release proves a phase checkpoint beside other live claims of the same checkout  · status: done
 
 #### Work Order
 
