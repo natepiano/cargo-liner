@@ -7,6 +7,7 @@
 ## Delegation Context
 
 - **Project:** `cargo-berth` (`crates/cargo-berth`) — reserves file scopes for parallel phases across git worktrees and records each phase's checkpoint, release and integration in one journal per repository. `cargo-berth-test-support` (`crates/cargo-berth-test-support`) holds the fixtures that the integration tests share.
+- **Project started:** 2026-12-02T11:14:43.420+00:00
 - **Stack:** Rust edition 2024, toolchain 1.100.1 (`rust-toolchain.toml`). `serde`, `serde_json`, `schemars`. Git runs as child processes through `crates/cargo-berth/src/git/`.
 - **Layout:**
   - `crates/cargo-berth/src/verb/release.rs` — the `release` verb.
@@ -34,7 +35,9 @@
   - `docs/cargo-berth/as-built/phase-reservations.md` — :242 "Scopes split a shared start" rule.
   - `docs/cargo-berth/as-built/worktree-coordination.md` — dispositions without a checkpoint (:300), live-holder rule (:559).
   - `docs/cargo-berth/as-built/operations.md` — `resolve --integrated-as` (:88, :307).
-- **Test lanes:** `cargo-berth` → `crates/cargo-berth/tests/`. `cargo-berth-test-support` → none (its fixtures serve the `cargo-berth` tests).
+  - `crates/cargo-mend/src/fixes/prefer_module_import/support.rs` — `module_resolution`, `resolves_to_module` (:141), `declares_module` (:170), `reexports_module`. Phase 3.
+  - `crates/cargo-mend/tests/diagnostics/prefer_module_import.rs` — prefer-module-import fixture tests. Phase 3.
+- **Test lanes:** `cargo-mend` → `crates/cargo-mend/tests/` (Phase 3). `cargo-berth` → `crates/cargo-berth/tests/`. `cargo-berth-test-support` → none (its fixtures serve the `cargo-berth` tests).
 - **Build:** `bash ~/.claude/scripts/direct/verify.sh check cargo-berth`
 - **Test:** `bash ~/.claude/scripts/direct/verify.sh test cargo-berth`
 - **Lint:** `bash ~/.claude/scripts/direct/verify.sh lint cargo-berth`
@@ -55,13 +58,13 @@
 
 #### Work Order
 
-**Goal:** `cargo-berth release` records a checkpoint for the case 1, 2 and 3 reservations instead of exiting 5, and the phase report names the function and value that refused in each case.
+**Goal:** `cargo-berth release` records a checkpoint for the case 1, 2, 3 and 4 reservations instead of exiting 5, and the phase report names the function and value that refused in each case.
 
 **Spec:**
 
 Order of work. For each case:
 
-1. Build the smallest history that gives the case's refusal on today's code. Use `IntegrationRepository` from `cargo-berth-test-support` and a `LedgerTemplate` in `tests/support/integration_templates.rs`. Template names: `LONE_PHASE_AFTER_TARGET_MERGES` (case 1), `DIRECTOR_AND_PHASE_ON_TARGET` (case 2), `DIRECTOR_PLAN_AND_PHASE_CHECKPOINT` (case 3). Give each claim the session id of its case: the director claim `<base>`, the phase claim `<base>.phase-<n>`.
+1. Build the smallest history that gives the case's refusal on today's code. Use `IntegrationRepository` from `cargo-berth-test-support` and a `LedgerTemplate` in `tests/support/integration_templates.rs`. Template names: `LONE_PHASE_AFTER_TARGET_MERGES` (case 1), `DIRECTOR_AND_PHASE_ON_TARGET` (case 2), `DIRECTOR_PLAN_AND_PHASE_CHECKPOINT` (case 3), `PHASES_OF_ONE_BASE_MIXED_WORK` (case 4). Give each claim the session id of its case: the director claim `<base>`, the phase claim `<base>.phase-<n>`.
 2. Write the case test with the expected outcome below. Run it and see it fail on today's code.
 3. Find the refusing function and value with temporary traces. Remove each trace before the phase ends.
 4. Fix the cause by the rules below. See the test pass.
@@ -89,20 +92,35 @@ Case facts (from the journals and git history on 2026-12-02):
    - The checkpoint commit `59fd2bcf3` holds the crate files and `docs/cargo-port/cargo-liner-tonnage.md`.
    - `release 01a23402… --json` exited 5: `{"status":"invalid_input","message":"Cannot prove a separate checkpoint for reservation 01a23402-7196-7ad2-9dcf-ab1e20662cfe. The reservation remains active.","payload":{"kind":"no_facts","alerts":[]}}`.
    - The tonnage unit names `split_shared_start` → `commit_owner`. The claim heads differ (`fac2c98bff`, `75721fad69`), so `01a233ff` can be an `earlier` claim and the refusal can come from `excludes_earlier_work` on the plan-doc path. Prove which.
+4. **Case 4 — hana praxis P8 (release).** Source: showrunner, 2026-12-02 06:21 EST.
+   - Reservations `01a1fa52-0b62-7d12-9dee-82f331623ece` (session `0edf4098-5129-49ec-8a1d-d9b105c7e5d9.phase-8`) and `01a1fa52-284b-7c10-82c9-d4eb0927b0e4` (session `0edf4098….phase-10`), claimed 8 s apart on 2026-11-20. A third claim of the same base, `01a1fa52-327a-7f62-9104-b5f50b51c345` (session `0edf4098….phase-11`), is in the same worktree; the refusal needs it (the shared-start guard finds P10 while it reads P11).
+   - Both claims: worktree id `01a1e697-168d-7043-b9a5-9fa76144f3b9` (`/home/natepiano/worktrees/hana/praxis/worktree`), phase start head `e638319283`. No director claim of that base is in the group.
+   - The WIP commits since the phase start mix P8 and P10 paths. P8 checkpoint `52ea1038ae` is pushed.
+   - `release 0b62… --json` exits 5, `no_facts`, "Cannot prove a separate checkpoint". Output: `/session/hana_catalyst-spacetime-praxis/run/d6dcbe51-e8b9-48e3-9e15-5105d86f4b99/phases/8/release.json`.
+5. **Case 5 — cargo-liner tonnage phase 3 (release).** Source: tonnage unit, 2026-12-02 09:07 EST.
+   - Group `reservation_shares`: `01a23542-b5ca-7071-90fc-a4465e4a98b6` (phase 2, outstanding, protected tip `260709bcd`) and `01a235af-e2be-7e20-b316-e513d3485cd1` (phase 3, active, phase start `c343d7bce`). Same worktree, same base session.
+   - The target `main` (`1ef61d004`, the phase 2 merge) reaches `260709bcd`. Phase 3 edits many phase 2 paths.
+   - `release 01a235af… --json` exits 5, "Cannot prove a separate checkpoint". Output: `/session/worktree-8/claude-1000/-home-natepiano-worktrees-cargo-liner-tonnage-worktree/7fd6889c-889f-45d3-8a50-88ba068e7e5f/scratchpad/berth_release_case4_output.json`.
+   - Expected: an outstanding claim whose protected tip its own target reaches has no pending work. Release of phase 3 exits 0, `checkpointed`. A recorded checkpoint that only trunk reaches stays pending work.
+6. **Case 6 — hana spacetime-server P15 (release).** Source: showrunner, 2026-12-02 09:57 EST.
+   - Group `reservation_shares`: `01a235a6-5b6f-72c0-a1a0-9465341f9172` (edit-hook claim on the plan doc, session `0474e8ba-…`) and `01a235a6-7866-7603-ad7b-c011d0457bda` (phase claim, session `0474e8ba-….phase-15.phase-15`).
+   - The doubled suffix comes from `~/.claude/scripts/direct/phase_reservation.py:407`: `phase_session_id` appends `.phase-15` to a `CLAUDE_CODE_SESSION_ID` that already ends in `.phase-15`. The showrunner sent that fix to sdlc (09:59 EST).
+   - cargo-berth does not change for doubled ids. No parser rule. With correct ids, the existing test `first_release_checkpoints_a_phase_commit_that_updates_the_director_plan` covers this shape.
 
 Fix rules:
 
-1. **Group.** A director claim and its phase claims form one group when they hold the same worktree. A director claim has the session id `<base>`; a phase claim has `<base>.phase-<label>` (`session::PHASE_SESSION_INFIX`). The base is the same. Read session ids from the claim journal events. Claims of another session in the same worktree are not group members; today's rules for them do not change. Source: showrunner, accepted 2026-12-02.
+1. **Group.** Claims in one worktree whose session ids have the same base form one group. A director claim has the session id `<base>`; a phase claim has `<base>.phase-<label>` (`session::PHASE_SESSION_INFIX`). A director claim is not necessary: two phase claims of one base form a group (case 4). Read session ids from the claim journal events. Claims of another session in the same worktree are not group members; today's rules for them do not change. Source: showrunner, accepted 2026-12-02.
 2. **Range.** In `same_checkout_checkpoint_tip` (`phase_boundary.rs:63`), a group member is not `earlier`, `later` or `shared_start` work, and its pending tip is not work to exclude. The release does not try to separate a group member's commits by scope. The member's checkpoint range is its claim start to the tip that today's rules give with the group members left out.
 3. **Proof.** Each path of each commit in that range that the target does not reach must be in the scope of the releasing reservation or of a group member. A path outside each group scope still refuses with `AmbiguousCheckpoint`.
 4. **Each member.** When one group member already has a protected tip, a later release of another member gives that member its own tip by the same rule. Two members can record the same protected tip.
-5. **Other causes.** Fix each cause that the diagnosis names but rules 1–4 do not cover (case 1 is a lone claim), at the function the diagnosis names. Keep the protection for commits of a live claim of another worktree. A commit that the target already reaches is never phase work.
+5. **Other causes.** Fix each cause that the diagnosis names but rules 1–4 do not cover (case 1 is a lone claim), at the function the diagnosis names. Keep the protection for commits of a live claim of another worktree. A commit that the target or the repository trunk head already reaches is never phase work (case 4: sync merges bring trunk commits that the target does not reach; director call, 2026-12-02).
 6. **Docs.** Change the "Scopes split a shared start" bullet in `docs/cargo-berth/as-built/phase-reservations.md` (:242) to state the group rule. Do this in the same commit.
 
 Expected outcomes of the case tests:
 - Case 3: `release` exits 0, status `checkpointed`, protected tip = the checkpoint commit.
 - Case 2: `release` exits 0, status `released`, protected tip = the head; the target already holds it.
 - Case 1: `release` exits 0, status `checkpointed`, protected tip = the checkpoint commit.
+- Case 4: `release` of the first phase claim exits 0, status `checkpointed`, protected tip = its checkpoint commit, although earlier commits in its range hold paths of both claims and a sync merge brings trunk commits that the target does not reach. Then the second phase claim's release records its own checkpoint. The live praxis range also holds `6419fb8ed5`, with 14 paths outside each group scope; release keeps refusing those until praxis adds them to a group reservation.
 
 Other tests:
 - A group with a commit that holds a path outside each group scope still refuses.
@@ -131,57 +149,72 @@ Other tests:
 - The phase report names, for each case, the function, file and line, and refusing value, and the case test's failure on today's code.
 - `docs/cargo-berth/as-built/phase-reservations.md` states the group rule.
 
-### Phase 2 — resolve --integrated-as accepts an active reservation whose work the target holds  · status: todo
+### Phase 2 — resolve --integrated-as accepts an active reservation whose work the target holds  · status: done
+
+#### As-built
+
+- `cargo-berth resolve <id> --integrated-as <commit>` releases an active reservation with no checkpoint when its live holder is clean on the scoped paths and the commit contains the holder's HEAD. The journal records `integrate_absent_holder` with reason `holder_head_integrated` and `HolderIntegration` evidence. `CleanHolderHead` is constructed only by observation.
+- Recovery observes the holder again on each attempt, also on the last attempt under the ledger lock. It reads HEAD from Git again after status.
+- A changed HEAD, a scoped change in the working tree, or a rename across a scope boundary refuses with `CheckpointRequired`. An unverifiable or locked registration also refuses. A Git read failure returns `RecoveryRejection::Git`.
+- Scope membership compares Git path bytes, so a non-UTF-8 path outside every scope does not refuse.
+- `FOLD_FORMAT_VERSION` is 10. Replay rejects an older fold cache and rebuilds it from the journal.
+
+**Files:**
+- `crates/cargo-berth/src/recovery.rs` — `validate_absent_holder_integration`, run per attempt; error mapping.
+- `crates/cargo-berth/src/reservation/absent_holder.rs` — `HolderIntegration`, `CleanHolderHead`, the live-holder scope check through `HolderScopeChanges::for_scopes`.
+- `crates/cargo-berth/src/reservation/retention.rs` — replay validates the recorded head.
+- `crates/cargo-berth/src/scope/{mod,antichain}.rs` — byte-path scope membership.
+- `crates/cargo-berth/src/git/{object,refs}.rs` — direct HEAD object read.
+- `crates/cargo-berth/src/ledger/constants.rs` — fold format 10.
+- `crates/cargo-berth/tests/liveness.rs` — accept rows for clean live holders (recorded and moved paths), the advanced-HEAD row, the non-UTF-8 row, the refusal rows.
+- `crates/cargo-berth/tests/reader_compat.rs` — the `holder_head_integrated` replay case.
+- `docs/cargo-berth/as-built/operations.md`, `docs/cargo-berth/as-built/worktree-coordination.md` — the accepted live holder.
+
+**Gotchas:**
+- Reconciliation runs before validation and can journal a new clean HEAD. A test of a moved live HEAD needs a sibling claim to keep the reservation active.
+- The Rust module is still `absent_holder`, while its evidence type is `HolderIntegration`. Journal names are unchanged.
+
+### Phase 3 — cargo mend finishes on a function re-exported under its module's name  · status: done
 
 **Depends on:** none
 
 #### Work Order
 
-**Goal:** `resolve <id> --integrated-as <commit>` releases an active reservation with no checkpoint when its live holder's clean head is an ancestor of `<commit>`.
+**Goal:** `cargo mend` finishes and rewrites `use super::reachability::reachability;` to a module import when the parent module also has `pub(crate) use reachability::reachability;`. Today it aborts with a stack overflow.
 
 **Spec:**
 
-1. Today `validate_absent_holder_integration` (`recovery.rs:662`) accepts only an absent holder (`AbsentHolderIntegration::verify`, `absent_holder.rs:50`). Any other holder gives `RecoveryRejection::CheckpointRequired`.
-2. New rule for an active reservation with no protected checkpoint. Accept `--integrated-as <commit>` when all of these are true:
-   - `<commit>` is reachable from the reservation's target. `validate_recovery_request` checks this today.
-   - The holder checkout is `WorktreeLiveness::Live` with `WorktreeHead::Resolved(head)` (`WorktreeRegistry::classify`).
-   - `head` is `<commit>` or an ancestor of it.
-   - The holder working tree has no tracked, staged or untracked change on a path in the reservation's scopes.
-   - The claim branch tip is an ancestor of `<commit>` (today's `claim_branch_at_target` check).
-   - `<commit>` is an ancestor of the trunk head (today's `target_at_trunk` check).
-3. Record the release with the existing `JournalOperation::IntegrateAbsentHolder` event and disposition `ReleaseDisposition::RewrittenIntegration(<commit>)`. Set `work_head` to the live `head`. Add the reason variant `AbsentHolderIntegrationReason::HolderHeadIntegrated` (serde `holder_head_integrated`): "the trunk commit contains the live holder's clean head". The absent-holder path keeps `HolderAbsentAndHeadIntegrated`.
-4. This rule replaces the live-holder refusal that tile-fixes phase 58f (d50b8033d) set as a unit rule; no user source names that refusal. Source: showrunner decision, 2026-12-02.
-5. Keep these refusals with `CheckpointRequired`: an unverifiable or locked registration (`checkpoint_free_integration_refuses_an_unverifiable_registration`), a head that is not an ancestor of `<commit>`, and a scoped change in the working tree.
-6. Docs: in `docs/cargo-berth/as-built/operations.md` (:88 and :307) and `docs/cargo-berth/as-built/worktree-coordination.md` (:300 and :559), state that a live clean holder whose head the commit holds is accepted. Do this in the same commit.
+1. Defect, found in the Phase 1 gate (run 20261202T081014, Mac and natedev): `cargo mend` aborts with "thread 'main' has overflowed its stack". The stack repeats `fixes::prefer_module_import::support::declares_module` → `reexports_module` → `resolves_to_module`.
+2. Trigger, from the Phase 1 tree of `crates/cargo-berth/src/git/`:
+   - `git/mod.rs` has `mod reachability;` and `pub(crate) use reachability::reachability;` and `pub(crate) use reachability::Reachability;`.
+   - `git/reachability.rs` defines `pub(crate) fn reachability(...)` and `pub(crate) enum Reachability`.
+   - `git/paths.rs` has `use super::reachability::Reachability;` and `use super::reachability::reachability;`, and calls `reachability(...)`.
+3. Cause (director reading of `support.rs:141`–`:240`): `reexports_module` appends the remaining segments to the re-export target before it resolves the target. The target `git::reachability::reachability` again starts with the re-exported name, so each call makes a longer path. `visited` never sees a repeat, so the recursion does not stop. Confirm the cause with the failing test before the fix.
+4. Fix in `support.rs`: a path through a re-export is a module only when the re-export target is a module. Resolution must stop for every input; a longer path must not hide a cycle. A function or type that a re-export names is `ModuleResolution::NotModule`.
+5. Keep the prefer-module-import rewrite: after the fix, `cargo mend --fix` on the trigger rewrites the function import in `paths.rs` to `use super::reachability;` and the call to `reachability::reachability(...)`. Keep the type import.
+6. Source: user rule, 2026-11-02, "any bug in cargo mend must always be fixed"; showrunner approval, 2026-12-02 09:04 EST.
 
 Tests:
-- Change `checkpoint_free_integration_refuses_a_live_holder` and `checkpoint_free_integration_refuses_a_live_holder_at_a_moved_path` (`liveness.rs:2350`, :2358) to assert acceptance. Rename them to state the new outcome. The journal records `integrate_absent_holder` with reason `holder_head_integrated`. The board shows the reservation `released`.
-- New: a live holder with an uncommitted change on a scoped path refuses.
-- New: a live holder whose head is not an ancestor of `<commit>` refuses.
-- `reader_compat.rs`: a journal with the `holder_head_integrated` reason replays. A journal without it replays as before.
+- New fixture test in `crates/cargo-mend/tests/diagnostics/prefer_module_import.rs` with the item 2 layout. It asserts that `cargo mend` exits normally, reports the prefer-module-import finding on `paths.rs`, and that `--fix` writes the item 5 rewrite. It fails before the fix (the process aborts).
+- New unit test in `support.rs` `mod tests`: `module_resolution` returns `NotModule` for `git::reachability::reachability` with the item 2 sources, and `Module` for `git::reachability`.
 
 **Files:**
-- `crates/cargo-berth/src/recovery.rs` — the live-holder branch in `validate_absent_holder_integration`.
-- `crates/cargo-berth/src/reservation/absent_holder.rs` — the live-holder check and the `HolderHeadIntegrated` reason.
-- `crates/cargo-berth/tests/liveness.rs` — the changed and new resolve tests.
-- `crates/cargo-berth/tests/support/absent_holder_templates.rs` — templates for the new tests, when `CLEAN_MERGED_HOLDER` cannot build them.
-- `crates/cargo-berth/tests/reader_compat.rs` — the replay case.
-- `docs/cargo-berth/as-built/operations.md` — the accepted live holder.
-- `docs/cargo-berth/as-built/worktree-coordination.md` — the accepted live holder.
+- `crates/cargo-mend/src/fixes/prefer_module_import/support.rs` — the re-export resolution and its unit test.
+- `crates/cargo-mend/tests/diagnostics/prefer_module_import.rs` — the fixture test.
 
-**Workers:** 1 writer + 1 tester — the source fix splits from the tests.
-- `impl` — `crates/cargo-berth/src/recovery.rs`, `crates/cargo-berth/src/reservation/absent_holder.rs`, `docs/cargo-berth/as-built/operations.md`, `docs/cargo-berth/as-built/worktree-coordination.md`.
-- `test` — `crates/cargo-berth/tests/liveness.rs`, `crates/cargo-berth/tests/support/absent_holder_templates.rs`, `crates/cargo-berth/tests/reader_compat.rs`, from the rule and the test list above.
+**Workers:** 1 writer + 1 tester — the source fix splits from the fixture test.
+- `impl` — `crates/cargo-mend/src/fixes/prefer_module_import/support.rs`, with its unit test.
+- `test` — `crates/cargo-mend/tests/diagnostics/prefer_module_import.rs`, from items 2 and 5.
 
-**State:** `resolve --integrated-as` appends an `integrate_absent_holder` journal event with the new reason `holder_head_integrated`.
+**State:** none.
 
-**Constraints from prior phases:** The case 2 resolve refusal is `validate_absent_holder_integration` → `AbsentHolderIntegration::verify` with `holder_presence` not `Absent`; `checkpoint_free_integration_refuses_a_live_holder` asserts it today. Confirm this before the change; Phase 1's report records it when Phase 1 confirms it.
+**Constraints from prior phases:** Phase 1 changed the cargo-berth imports to module imports, so the cargo-berth tree no longer triggers the defect. Use the item 2 layout in a fixture; do not change cargo-berth.
 
 **Acceptance gate:**
-- `bash ~/.claude/scripts/direct/verify.sh test cargo-berth` passes, with the changed live-holder tests, the two new refusal tests and the reader-compat case.
-- `bash ~/.claude/scripts/direct/verify.sh lint cargo-berth` passes.
-- The as-built docs state the live-holder rule.
-- The checkpoint notice to the showrunner names each changed existing test and its base commit, for the behavior check. Source: showrunner, 2026-12-02.
+- `bash ~/.claude/scripts/direct/verify.sh test cargo-mend` passes, with the new fixture test and unit test. Each new test runs in under 1 s.
+- `bash ~/.claude/scripts/direct/verify.sh lint cargo-mend` passes.
+- The new fixture test fails on the tree before the fix.
+- The checkpoint notice tells the showrunner to install cargo-mend on natedev and the Mac.
 
 ## Source
 
