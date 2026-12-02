@@ -45,12 +45,13 @@ fn generate_output_contract() -> Result<String, Error> {
 
 fn generate_output_contract_with_reservation_lifecycle<LifecycleSchema: JsonSchema>()
 -> Result<String, Error> {
-    let contract = json!({
+    let mut contract = json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "contract": CONTRACT_NAME,
         "version": OUTPUT_CONTRACT_VERSION,
         "schemas": generated_schemas::<LifecycleSchema>()?,
     });
+    contract.sort_all_objects();
     let mut serialized = serde_json::to_string_pretty(&contract)?;
     serialized.push('\n');
     Ok(serialized)

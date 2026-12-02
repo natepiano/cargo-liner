@@ -333,6 +333,7 @@ struct ReconciliationPlan {
 
 struct ReconciliationEvidenceContext<'context> {
     repository:                               &'context git::RepositorySnapshot,
+    coordination_events:                      &'context [JournalEvent],
     merged_run_endings:                       MergedRunEndings,
     stale_scope_releases:                     StaleScopeReleases,
     berth_config:                             &'context BerthConfig,
@@ -2683,6 +2684,7 @@ fn prepare_reconciliation_transaction(
         ReconciliationSuccessorScopedPatchEvaluationBudget::default();
     let mut reconciliation_evidence_context = ReconciliationEvidenceContext {
         repository,
+        coordination_events: state.coordination_events(),
         merged_run_endings: request.merged_run_endings,
         stale_scope_releases: request.stale_scope_releases,
         berth_config,
@@ -3248,12 +3250,7 @@ fn complete_reconciliation_plan(
     )?;
     let merged_runs = match context.merged_run_endings {
         MergedRunEndings::End | MergedRunEndings::CheckpointRequested { .. } => {
-            append_merged_run_endings(
-                reservations,
-                plan,
-                context.merged_run_endings,
-                context.repository,
-            )
+            append_merged_run_endings(reservations, plan, context)
         },
         MergedRunEndings::Defer => Vec::new(),
     };
@@ -4079,6 +4076,7 @@ pub(crate) fn prepare_gate_reconciliation(
     // A gate decides one ref update; runs end on the ordinary reconciliation that follows.
     let mut reconciliation_evidence_context = ReconciliationEvidenceContext {
         repository,
+        coordination_events: state.coordination_events(),
         merged_run_endings: MergedRunEndings::Defer,
         stale_scope_releases: StaleScopeReleases::Defer,
         berth_config,
@@ -5357,12 +5355,11 @@ fn merged_run_head<'head>(
     reservation: &Reservation,
     reservations: &RetainedReservationSet,
     extent: &'head MergeExtent,
-    merged_run_endings: MergedRunEndings,
-    repository: &git::RepositorySnapshot,
+    context: &ReconciliationEvidenceContext<'_>,
     snapshot: &RepositorySnapshot,
 ) -> Option<(&'head MergeExtentKey, GitObjectId)> {
     let checkpoint_requested = matches!(
-        merged_run_endings,
+        context.merged_run_endings,
         MergedRunEndings::CheckpointRequested { reservation_id, worktree_id }
             if reservation_id == reservation.id() && worktree_id == reservation.actor().worktree
     );
@@ -5389,11 +5386,13 @@ fn merged_run_head<'head>(
     }
     let head = if checkpoint_requested && !reservation.is_plan_shrink() {
         reservation::phase_boundary::first_checkpoint_tip(
-            repository,
+            context.repository,
             reservations,
             reservation,
             &key.head,
             &key.trunk,
+            snapshot.repository_trunk_target(),
+            context.coordination_events,
         )
         .ok()?
     } else {
@@ -5414,8 +5413,7 @@ fn merged_run_head<'head>(
 fn append_merged_run_endings(
     reservations: &RetainedReservationSet,
     reconciliation: &mut ReconciliationPlan,
-    merged_run_endings: MergedRunEndings,
-    repository: &git::RepositorySnapshot,
+    context: &ReconciliationEvidenceContext<'_>,
 ) -> Vec<MergedRunEnding> {
     let mut merged_runs = Vec::new();
     for reservation in reservations.iter() {
@@ -5431,8 +5429,7 @@ fn append_merged_run_endings(
             reservation,
             reservations,
             extent,
-            merged_run_endings,
-            repository,
+            context,
             &reconciliation.action.repository_snapshot,
         ) else {
             continue;
@@ -5451,7 +5448,7 @@ fn append_merged_run_endings(
             reservation,
             key,
             &head,
-            repository,
+            context.repository,
             &mut reconciliation.action.merge_extent_git_cost,
         ) else {
             continue;

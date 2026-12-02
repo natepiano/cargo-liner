@@ -1,9 +1,6 @@
 //! Git invocation shared by the `cargo-berth` integration tests.
 //!
-//! Before `GitDriver` existed every test file grew its own run-and-capture pair
-//! around `Command::new("git")`. They differed only in policy — whether git may
-//! take optional locks, and which variables the test process must keep out of a
-//! hook — so the policy stays with each file and the invoking lives here.
+//! Each test file selects the optional lock policy and any additional variables to clear.
 
 mod history;
 
@@ -28,6 +25,13 @@ const HOOKS_DISABLED_CONFIGURATION: &str = "core.hooksPath=/dev/null";
 /// Git configuration inherited by every git process a test starts.
 const AUTO_MAINTENANCE_DISABLED_CONFIGURATION: [(&str, &str); 2] =
     [("maintenance.auto", "false"), ("gc.auto", "0")];
+
+/// Variables that pass the test runner's Berth identity or bypass to a fixture.
+pub(crate) const BERTH_COORDINATION_ENVIRONMENT: [&str; 3] = [
+    "CARGO_BERTH_SESSION_ID",
+    "CARGO_BERTH_RUN",
+    "CARGO_BERTH_BYPASS",
+];
 
 /// Keep git from leaving background maintenance in a test repository.
 pub(crate) fn disable_git_auto_maintenance(command: &mut Command) {
@@ -97,7 +101,7 @@ pub struct GitDriver {
     pub executable:          &'static str,
     /// Whether git may take the locks it would otherwise write while reading.
     pub optional_locks:      OptionalLocks,
-    /// Variables cleared before git runs, so a hook cannot inherit this process's.
+    /// Additional variables to clear before Git starts.
     pub cleared_environment: &'static [&'static str],
 }
 
@@ -278,7 +282,10 @@ impl GitDriver {
             command.arg(GIT_NO_OPTIONAL_LOCKS_ARG);
         }
         command.args(&arguments).current_dir(repository_root);
-        for name in self.cleared_environment {
+        for name in BERTH_COORDINATION_ENVIRONMENT
+            .into_iter()
+            .chain(self.cleared_environment.iter().copied())
+        {
             command.env_remove(name);
         }
         (command, arguments)

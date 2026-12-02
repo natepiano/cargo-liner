@@ -19,7 +19,7 @@ const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,
     optional_locks:      OptionalLocks::Refused,
-    cleared_environment: &["CARGO_BERTH_BYPASS", "CARGO_BERTH_RUN"],
+    cleared_environment: &[],
 };
 pub(super) const STATE_PATH: &str = ".git/two-phase-rebase.json";
 pub(super) const FEATURE_PATH: &str = ".git/fixture-worktrees/feature";
