@@ -176,45 +176,22 @@ Other tests:
 
 ### Phase 3 — cargo mend finishes on a function re-exported under its module's name  · status: done
 
-**Depends on:** none
+#### As-built
 
-#### Work Order
-
-**Goal:** `cargo mend` finishes and rewrites `use super::reachability::reachability;` to a module import when the parent module also has `pub(crate) use reachability::reachability;`. Today it aborts with a stack overflow.
-
-**Spec:**
-
-1. Defect, found in the Phase 1 gate (run 20261202T081014, Mac and natedev): `cargo mend` aborts with "thread 'main' has overflowed its stack". The stack repeats `fixes::prefer_module_import::support::declares_module` → `reexports_module` → `resolves_to_module`.
-2. Trigger, from the Phase 1 tree of `crates/cargo-berth/src/git/`:
-   - `git/mod.rs` has `mod reachability;` and `pub(crate) use reachability::reachability;` and `pub(crate) use reachability::Reachability;`.
-   - `git/reachability.rs` defines `pub(crate) fn reachability(...)` and `pub(crate) enum Reachability`.
-   - `git/paths.rs` has `use super::reachability::Reachability;` and `use super::reachability::reachability;`, and calls `reachability(...)`.
-3. Cause (director reading of `support.rs:141`–`:240`): `reexports_module` appends the remaining segments to the re-export target before it resolves the target. The target `git::reachability::reachability` again starts with the re-exported name, so each call makes a longer path. `visited` never sees a repeat, so the recursion does not stop. Confirm the cause with the failing test before the fix.
-4. Fix in `support.rs`: a path through a re-export is a module only when the re-export target is a module. Resolution must stop for every input; a longer path must not hide a cycle. A function or type that a re-export names is `ModuleResolution::NotModule`.
-5. Keep the prefer-module-import rewrite: after the fix, `cargo mend --fix` on the trigger rewrites the function import in `paths.rs` to `use super::reachability;` and the call to `reachability::reachability(...)`. Keep the type import.
-6. Source: user rule, 2026-11-02, "any bug in cargo mend must always be fixed"; showrunner approval, 2026-12-02 09:04 EST.
-
-Tests:
-- New fixture test in `crates/cargo-mend/tests/diagnostics/prefer_module_import.rs` with the item 2 layout. It asserts that `cargo mend` exits normally, reports the prefer-module-import finding on `paths.rs`, and that `--fix` writes the item 5 rewrite. It fails before the fix (the process aborts).
-- New unit test in `support.rs` `mod tests`: `module_resolution` returns `NotModule` for `git::reachability::reachability` with the item 2 sources, and `Module` for `git::reachability`.
+- `prefer_module_import` resolves module paths with `ModuleResolver`. Candidate sets per `ModuleBinding { parent, name }` only grow. A pass repeats only when a binding that it read gains candidates. Resolution ends because candidates come from the finite set of declared modules.
+- A function or type that a re-export names is `ModuleResolution::NotModule`. A re-export of a module resolves to that module.
+- Names compare by their unraw form (`r#outer` matches `outer`). The result does not depend on the lookup order.
+- `cargo mend --fix` rewrites `use super::reachability::reachability;` to `use super::reachability;` and the call to `reachability::reachability(...)`. It keeps the type import.
 
 **Files:**
-- `crates/cargo-mend/src/fixes/prefer_module_import/support.rs` — the re-export resolution and its unit test.
-- `crates/cargo-mend/tests/diagnostics/prefer_module_import.rs` — the fixture test.
+- `crates/cargo-mend/src/fixes/prefer_module_import/support.rs` — `ModuleResolver`, `ModuleResolutionPass`; unit tests for raw identifiers, chained re-exports and lookup order.
+- `crates/cargo-mend/tests/diagnostics/prefer_module_import.rs` — fixture test for a function re-exported under its module's name.
 
-**Workers:** 1 writer + 1 tester — the source fix splits from the fixture test.
-- `impl` — `crates/cargo-mend/src/fixes/prefer_module_import/support.rs`, with its unit test.
-- `test` — `crates/cargo-mend/tests/diagnostics/prefer_module_import.rs`, from items 2 and 5.
+**Gotchas:**
+- A conditional alias chain is the cost case. Each binding resolves once per pass, or time grows without bound.
+- Agents cannot run raw cargo. A smoke run of a built cargo-mend binary goes through `copies.py run`.
 
-**State:** none.
-
-**Constraints from prior phases:** Phase 1 changed the cargo-berth imports to module imports, so the cargo-berth tree no longer triggers the defect. Use the item 2 layout in a fixture; do not change cargo-berth.
-
-**Acceptance gate:**
-- `bash ~/.claude/scripts/direct/verify.sh test cargo-mend` passes, with the new fixture test and unit test. Each new test runs in under 1 s.
-- `bash ~/.claude/scripts/direct/verify.sh lint cargo-mend` passes.
-- The new fixture test fails on the tree before the fix.
-- The checkpoint notice tells the showrunner to install cargo-mend on natedev and the Mac.
+**Ruled out:** a depth limit or a visited set of growing paths to stop the recursion — a longer path hides the cycle.
 
 ## Source
 
