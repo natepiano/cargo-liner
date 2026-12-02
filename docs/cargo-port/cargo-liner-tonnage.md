@@ -76,7 +76,7 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 - No crate in the workspace wraps `name_to_handle_at` or `open_by_handle_at`, and rustix has no fanotify. nix 0.29 `sys::fanotify` (feature `fanotify`) gives safe `init` and `mark`, but its `read_events` drops the file-handle records, so a parser reads the fd itself.
 - A plan-doc edit during a phase makes a second berth reservation with the same start commit; the checkpoint release then refuses until that reservation is retired.
 
-### Phase 2 — Sizes file, configuration and rewalk command  · status: todo
+### Phase 2 — Sizes file, configuration and rewalk command  · status: done
 
 **Depends on:** Phase 1
 
@@ -150,7 +150,7 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 
 **Spec:**
 
-1. Make one `follow::DriveWatch` for each configured drive. Each watch owns one fanotify group, one `FAN_MARK_FILESYSTEM` mark on the filesystem of the opened drive, and one reader, so an overflow names its drive. Init flags: `FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_REPORT_FID | FAN_REPORT_DIR_FID`. Mask: `FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_MODIFY | FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_ONDIR`. `FAN_CLOSE_WRITE` gives the blocks that a mapped write made; such a write sends no `FAN_MODIFY`.
+1. Make one `follow::DriveWatch` for each configured drive. Each watch owns one fanotify group, one `FAN_MARK_FILESYSTEM` mark on the filesystem of the opened drive, and one reader, so an overflow names its drive. Init flags: `FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_REPORT_FID | FAN_REPORT_DIR_FID`. Mask: `FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_MODIFY | FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_ONDIR`. `FAN_CLOSE_WRITE` gives the blocks that a mapped write made; such a write sends no `FAN_MODIFY`. Count those blocks at close. A file that grows through a writable mapping shows its new size only when it closes: add this limit to the README beside the limit for deleted files that are still open. (dwight, 2026-12-02 00:49 EST.)
 2. The mark is set before the walk starts, so no change between them is lost.
 3. The event parser is safe code over the read buffer. It gives:
 
@@ -187,27 +187,7 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 
 **State:** none
 
-**Constraints from prior phases:** Phase 1 supplies `file_handle::FileHandle`, `Drive`, `Walk::start`, `step`, `add`, `retry_moved` and `scan_link`, and `FolderTree::find`, `folders_of` and `drop_detached`. Turn on the batch methods in Linux service builds (remove their `cfg(test)`). Phase 2 supplies `DriveWorker`, `DriveCommand` and `DriveReport`.
-
-**Pending decision: reuse of HardLinks and DirSizes, and a writable mapping that stays open**
-
-Actual problem:
-- nate's source words say "Reuse, do not copy: tui_pane::HardLinks; cargo-port scan/disk_usage.rs DirSizes and the size walk (move it to a shared place)". Phase 1 shipped its own `folder_tree/` and `LinkTable`.
-- A shared writable mapping can allocate blocks with no fanotify event until the file closes (`FAN_CLOSE_WRITE`). Acceptance gate 6 covers a mapping that closes.
-
-What exists now:
-- `tui_pane::HardLinks` is a set of `(st_dev, st_ino)`: the first link of a file counts its apparent length (`metadata.len()`), and nothing is removed.
-- `cargo-port` `DirSizes` splits one project walk into target and non-target bytes plus a source mtime. The walk uses `WalkDir` and apparent bytes.
-- `cargo-tonnage` counts allocated blocks (`du -B1`), keys files by kernel file handle, and keeps the holders of each linked file so that a removal or move changes the charge.
-- fanotify sends no `FAN_MODIFY` for a write through a mapping, and no event reports an open for write.
-
-What should change:
-- Reuse: either record which code moves to a shared module, or approve the separate code.
-- Mapping: either count the blocks at close and add this to the README limits, or find the open writable mappings with a timer and scan them.
-
-Recommendation:
-- Reuse: approve the separate code. The shared helpers measure a different quantity in a one-time walk. A shared module needs a choice of lengths or blocks and about half a day. Sent to the showrunner 2026-12-02 00:33 EST; it relays both to dwight for nate.
-- Mapping: count at close and add the limit to the README. A timer costs CPU all the time for a rare case, a database that keeps its file mapped. Sent to the showrunner 2026-12-02 00:33 EST; it relays both to dwight for nate.
+**Constraints from prior phases:** Phase 1 supplies `file_handle::FileHandle`, `Drive`, `Walk::start`, `step`, `add`, `retry_moved` and `scan_link`, and `FolderTree::find`, `folders_of` and `drop_detached`. Turn on the batch methods in Linux service builds (remove their `cfg(test)`). Phase 2 supplies `DriveWorker`, `DriveCommand` and `DriveReport`. cargo-tonnage keeps its own size code (`folder_tree/`, `LinkTable`): `tui_pane` and `cargo-port` do not change. (dwight, 2026-12-02 00:49 EST.)
 
 **Acceptance gate:** `verify.sh check cargo-tonnage`, `verify.sh lint cargo-tonnage` and `verify.sh test cargo-tonnage` pass. Tests prove:
 1. The parser reads recorded kernel buffers for each event kind, a merged event, an overflow, and a short buffer.
@@ -239,7 +219,7 @@ One more test has `#[ignore]` with its reason (kernel 6.16 or later and user nam
    - time of 100,000 small writes with the service on and off;
    - the largest difference from `du -x -B1` over each reported folder.
 3. Repair each cause in the crate when a limit fails: memory 1.5 GB, mean CPU 5% of one core, no overflow in the hour, 10% more time for small writes, 0.1% difference from `du` beyond the changes that occur during `du`.
-4. README: purpose, commands, configuration, file form, service needs, limits (Linux; a file below a mount point counts for its own drive; files that are deleted and still open do not count).
+4. README: purpose, commands, configuration, file form, service needs, limits (Linux; a file below a mount point counts for its own drive; files that are deleted and still open do not count; a file that grows through a writable mapping shows its new size only when it closes).
 
 **Files:**
 - `crates/cargo-tonnage/README.md` — measured facts and use
@@ -259,4 +239,6 @@ One more test has `#[ignore]` with its reason (kernel 6.16 or later and user nam
 
 2026-12-01 18:37 EST
 
-List 1120, producer dwight. nate (bob tab, 18:29 and 18:36 EST Dec 1): make a new tool in the cargo-liner workspace; tool name cargo-tonnage, unit name tonnage. The tool runs all the time on natedev, walks / and /build once at start (same filesystem, as du -x), keeps the folder tree sizes in memory, follows changes with one fanotify mark per drive, and walks a drive again on queue overflow. It needs a NixOS service with CAP_SYS_ADMIN (nixos repo; nate rebuilds). The builds Disks page (List 1099, report unit) reads its output; the read form (sizes.json, rewalk command) is with dwight for the answer. Reuse, do not copy: tui_pane::HardLinks; cargo-port scan/disk_usage.rs DirSizes and the size walk (move it to a shared place); the cargo-tile hook.rs Unix socket pattern if a socket is needed. No Codex workers now: write the code yourself. First step: write a phased plan for crates/cargo-tonnage, send it to me and to dwight with the plan time, then start phase 1. My estimate for a first version: 4 to 6 work days.
+List 1120, producer dwight. nate (bob tab, 18:29 and 18:36 EST Dec 1): make a new tool in the cargo-liner workspace; tool name cargo-tonnage, unit name tonnage. The tool runs all the time on natedev, walks / and /build once at start (same filesystem, as du -x), keeps the folder tree sizes in memory, follows changes with one fanotify mark per drive, and walks a drive again on queue overflow. It needs a NixOS service with CAP_SYS_ADMIN (nixos repo; nate rebuilds). The builds Disks page (List 1099, report unit) reads its output; the read form (sizes.json, rewalk command) is with dwight for the answer. No Codex workers now: write the code yourself. First step: write a phased plan for crates/cargo-tonnage, send it to me and to dwight with the plan time, then start phase 1. My estimate for a first version: 4 to 6 work days.
+
+Showrunner note, 2026-12-02 00:49 EST: this sentence is dwight's, not nate's, and dwight declined it at 19:01 EST Dec 1: "Reuse, do not copy: tui_pane::HardLinks; cargo-port scan/disk_usage.rs DirSizes and the size walk (move it to a shared place); the cargo-tile hook.rs Unix socket pattern if a socket is needed."

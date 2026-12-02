@@ -1,6 +1,7 @@
 //! Opens a drive and reads its folders.
 
 mod walk;
+mod worker;
 
 use std::io;
 use std::os::fd::AsFd;
@@ -16,6 +17,8 @@ use rustix::fs::openat2;
 use rustix::mount::OpenTreeFlags;
 use rustix::mount::open_tree;
 
+pub(crate) use self::worker::DriveWorker;
+pub(crate) use self::worker::WorkerSettings;
 use crate::file_handle::FileHandle;
 use crate::folder_tree::FolderTree;
 

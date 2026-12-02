@@ -1,0 +1,326 @@
+//! Owns the control socket and handles requests.
+
+use std::fs;
+use std::fs::Metadata;
+use std::fs::Permissions;
+use std::io;
+use std::io::ErrorKind;
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Instant;
+
+use anyhow::Context;
+use rustix::fs::FlockOperation;
+use rustix::fs::Mode;
+use rustix::fs::OFlags;
+use rustix::fs::fchmod;
+use rustix::fs::flock;
+use rustix::fs::open;
+use rustix::io::Errno;
+use rustix::net;
+use rustix::net::AddressFamily;
+use rustix::net::SocketAddrUnix;
+use rustix::net::SocketFlags;
+use rustix::net::SocketType;
+use thiserror::Error;
+
+use super::line;
+use super::request::InvalidRequestLineError;
+use super::request::RewalkTarget;
+use crate::constants::ANSWER_ERROR_PREFIX;
+use crate::constants::ANSWER_OK;
+use crate::constants::BINARY_NAME;
+use crate::constants::CONTROL_CLIENT_TIMEOUT;
+use crate::constants::CONTROL_SOCKET_MODE;
+use crate::constants::CONTROL_SOCKET_NAME;
+use crate::constants::RUNTIME_DIRECTORY_MODE;
+use crate::drive::DriveWorker;
+use crate::text;
+
+/// Why the service has no control socket.
+#[derive(Debug, Error)]
+enum BindError {
+    #[error("another {BINARY_NAME} serves {}", .0.display())]
+    InUse(PathBuf),
+    #[error("control path {}", .path.display())]
+    Socket { path: PathBuf, source: io::Error },
+}
+
+/// The socket at which the service takes requests.
+#[derive(Debug)]
+pub(crate) struct ControlSocket {
+    listener: UnixListener,
+    socket:   OwnedSocket,
+}
+
+/// The socket installed by this service.
+#[derive(Debug)]
+struct OwnedSocket {
+    path:           PathBuf,
+    identity:       SocketIdentity,
+    directory_lock: OwnedFd,
+}
+
+impl Drop for OwnedSocket {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|info| self.identity.matches(&info)) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SocketIdentity {
+    device: u64,
+    inode:  u64,
+}
+
+impl From<&Metadata> for SocketIdentity {
+    fn from(info: &Metadata) -> Self {
+        Self {
+            device: info.dev(),
+            inode:  info.ino(),
+        }
+    }
+}
+
+impl SocketIdentity {
+    fn matches(&self, info: &Metadata) -> bool {
+        info.file_type().is_socket() && self.device == info.dev() && self.inode == info.ino()
+    }
+}
+
+/// A socket with private permissions that does not accept connections yet.
+struct BoundControlSocket {
+    fd:     OwnedFd,
+    socket: OwnedSocket,
+}
+
+impl BoundControlSocket {
+    /// Ask Linux to use its backlog limit, as `UnixListener::bind` does.
+    const KERNEL_BACKLOG_LIMIT: i32 = -1;
+
+    /// Bind the socket and set its mode before it can accept connections.
+    fn bind(runtime_directory: &Path) -> Result<Self, BindError> {
+        let directory_lock = lock_runtime_directory(runtime_directory)?;
+        let path = runtime_directory.join(CONTROL_SOCKET_NAME);
+        let failed = |source| BindError::Socket {
+            path: path.clone(),
+            source,
+        };
+        remove_stale_socket(&path)?;
+        let address = SocketAddrUnix::new(&path).map_err(|source| failed(source.into()))?;
+        let fd = net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .map_err(|source| failed(source.into()))?;
+        net::bind(&fd, &address).map_err(|source| failed(source.into()))?;
+        let info = fs::symlink_metadata(&path).map_err(failed)?;
+        let socket = OwnedSocket {
+            path,
+            identity: SocketIdentity::from(&info),
+            directory_lock,
+        };
+        fchmod(
+            &socket.directory_lock,
+            Mode::from_bits_truncate(RUNTIME_DIRECTORY_MODE),
+        )
+        .map_err(|source| BindError::Socket {
+            path:   runtime_directory.to_path_buf(),
+            source: source.into(),
+        })?;
+        fs::set_permissions(&socket.path, Permissions::from_mode(CONTROL_SOCKET_MODE)).map_err(
+            |source| BindError::Socket {
+                path: socket.path.clone(),
+                source,
+            },
+        )?;
+        Ok(Self { fd, socket })
+    }
+
+    fn start_listening(self) -> Result<ControlSocket, BindError> {
+        net::listen(&self.fd, Self::KERNEL_BACKLOG_LIMIT).map_err(|source| BindError::Socket {
+            path:   self.socket.path.clone(),
+            source: source.into(),
+        })?;
+        Ok(ControlSocket {
+            listener: UnixListener::from(self.fd),
+            socket:   self.socket,
+        })
+    }
+}
+
+impl ControlSocket {
+    /// Bind the control socket and start listening.
+    pub(crate) fn bind(runtime_directory: &Path) -> anyhow::Result<Self> {
+        let socket =
+            BoundControlSocket::bind(runtime_directory).context("bind the control socket")?;
+        socket
+            .start_listening()
+            .context("listen on the control socket")
+    }
+
+    /// Answer each request without waiting for other clients.
+    pub(crate) fn answer_each(&self, drives: &[DriveWorker]) {
+        thread::scope(|scope| {
+            for client in self.listener.incoming() {
+                let started = client.and_then(|client| {
+                    let deadline = Instant::now() + CONTROL_CLIENT_TIMEOUT;
+                    thread::Builder::new().spawn_scoped(scope, move || {
+                        if let Err(error) = answer(&client, drives, deadline) {
+                            eprintln!("{BINARY_NAME}: control request: {error}");
+                        }
+                    })
+                });
+                if let Err(error) = started {
+                    eprintln!(
+                        "{BINARY_NAME}: accept a control client at {}: {error}",
+                        self.socket.path.display()
+                    );
+                }
+            }
+        });
+    }
+}
+
+/// Hold the directory lock for the life of the publisher and the socket.
+fn lock_runtime_directory(path: &Path) -> Result<OwnedFd, BindError> {
+    let failed = |source| BindError::Socket {
+        path: path.to_path_buf(),
+        source,
+    };
+    match fs::DirBuilder::new()
+        .mode(RUNTIME_DIRECTORY_MODE)
+        .create(path)
+    {
+        Ok(()) => {},
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {},
+        Err(error) => return Err(failed(error)),
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let directory = open(path, flags, Mode::empty()).map_err(|error| failed(error.into()))?;
+    match flock(&directory, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => {},
+        Err(Errno::WOULDBLOCK) => return Err(BindError::InUse(path.to_path_buf())),
+        Err(error) => return Err(failed(error.into())),
+    }
+    Ok(directory)
+}
+
+fn remove_stale_socket(path: &Path) -> Result<(), BindError> {
+    let failed = |source| BindError::Socket {
+        path: path.to_path_buf(),
+        source,
+    };
+    let info = match fs::symlink_metadata(path) {
+        Ok(info) => info,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(failed(error)),
+    };
+    if !info.file_type().is_socket() {
+        return Err(failed(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "the path is not a socket",
+        )));
+    }
+    match UnixStream::connect(path) {
+        Ok(_) => Err(BindError::InUse(path.to_path_buf())),
+        Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
+            let current = fs::symlink_metadata(path).map_err(failed)?;
+            if !SocketIdentity::from(&info).matches(&current) {
+                return Err(BindError::InUse(path.to_path_buf()));
+            }
+            fs::remove_file(path).map_err(failed)
+        },
+        Err(error) => Err(failed(error)),
+    }
+}
+
+/// Why the service refuses a request.
+#[derive(Debug, Error)]
+enum RequestError {
+    #[error(transparent)]
+    InvalidLine(#[from] InvalidRequestLineError),
+    #[error("unknown drive {}", .0.display())]
+    UnknownDrive(PathBuf),
+    #[error("the thread of drive {} stopped", .0.display())]
+    Stopped(PathBuf),
+}
+
+fn apply(target: &RewalkTarget, drives: &[DriveWorker]) -> Result<(), RequestError> {
+    match target {
+        RewalkTarget::AllDrives => drives.iter().try_for_each(rewalk),
+        RewalkTarget::OneDrive(mount) => drives
+            .iter()
+            .find(|drive| drive.mount() == mount)
+            .ok_or_else(|| RequestError::UnknownDrive(mount.clone()))
+            .and_then(rewalk),
+    }
+}
+
+fn rewalk(drive: &DriveWorker) -> Result<(), RequestError> {
+    drive
+        .rewalk()
+        .map_err(|_| RequestError::Stopped(drive.mount().to_path_buf()))
+}
+
+/// Read one request line from `client` and write the answer. A client that
+/// sends no line within [`CONTROL_CLIENT_TIMEOUT`] is closed.
+fn answer(mut client: &UnixStream, drives: &[DriveWorker], deadline: Instant) -> io::Result<()> {
+    client.set_write_timeout(Some(CONTROL_CLIENT_TIMEOUT))?;
+    let line = line::read_line(client, deadline)?;
+    if line.is_empty() {
+        // The client closed with no request: a check that the service runs.
+        return Ok(());
+    }
+    let answer = match RewalkTarget::parse(&line)
+        .map_err(RequestError::from)
+        .and_then(|target| apply(&target, drives))
+    {
+        Ok(()) => format!("{ANSWER_OK}\n"),
+        Err(refusal) => format!("{ANSWER_ERROR_PREFIX}{}\n", text::one_line(&refusal)),
+    };
+    client.write_all(answer.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixStream;
+
+    use super::BoundControlSocket;
+    use crate::constants::CONTROL_SOCKET_MODE;
+
+    #[test]
+    fn the_control_socket_has_private_mode_before_listening() -> anyhow::Result<()> {
+        let runtime = tempfile::tempdir()?;
+        let bound = BoundControlSocket::bind(runtime.path())?;
+        let mode = fs::symlink_metadata(&bound.socket.path)?
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, CONTROL_SOCKET_MODE);
+        let connection = UnixStream::connect(&bound.socket.path);
+        assert!(
+            matches!(&connection, Err(error) if error.kind() == ErrorKind::ConnectionRefused),
+            "{connection:?}"
+        );
+
+        let listening = bound.start_listening()?;
+        assert!(UnixStream::connect(&listening.socket.path).is_ok());
+        Ok(())
+    }
+}

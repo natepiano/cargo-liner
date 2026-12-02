@@ -1,23 +1,35 @@
 //! Keeps the folder sizes of each drive current.
 
-#[cfg(all(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
+mod cli;
+#[cfg(target_os = "linux")]
+mod config;
+#[cfg(target_os = "linux")]
 mod constants;
-#[cfg(all(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
+mod control;
+#[cfg(target_os = "linux")]
 mod drive;
-#[cfg(all(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 mod file_handle;
-#[cfg(all(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 mod folder_contents;
-#[cfg(all(target_os = "linux", test))]
+#[cfg(target_os = "linux")]
 mod folder_tree;
+#[cfg(target_os = "linux")]
+mod output;
+#[cfg(target_os = "linux")]
+mod service;
+#[cfg(target_os = "linux")]
+mod text;
 
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
+fn main() -> ExitCode { cli::Cli::parse_arguments().run() }
+
+#[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
-    if cfg!(target_os = "linux") {
-        eprintln!("cargo-tonnage has no command yet");
-    } else {
-        eprintln!("cargo-tonnage runs on Linux only");
-    }
+    eprintln!("cargo-tonnage runs on Linux only");
     ExitCode::FAILURE
 }
