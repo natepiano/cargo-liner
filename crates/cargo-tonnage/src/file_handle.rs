@@ -1,0 +1,140 @@
+//! The identity of a file on its drive.
+
+use std::ffi::CStr;
+use std::io;
+use std::mem;
+use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
+
+use libc::c_int;
+use libc::c_uint;
+use rustix::io::Errno;
+
+use crate::constants::HANDLE_BYTES;
+
+/// The drive gives handles that a [`FileHandle`] cannot hold.
+#[derive(Debug, thiserror::Error)]
+#[error("a file handle of this drive has {bytes} bytes, and the limit is {HANDLE_BYTES}")]
+struct HandleTooLong {
+    bytes: c_uint,
+}
+
+/// The identity of a file on its drive, from `name_to_handle_at`.
+///
+/// A handle holds the generation of the inode. A new file that gets the inode
+/// of a deleted file has a different [`FileHandle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct FileHandle {
+    kind:  c_int,
+    bytes: [u8; HANDLE_BYTES as usize],
+}
+
+impl FileHandle {
+    /// The handle of the entry `name` in `folder`. A symbolic link gives its own
+    /// handle.
+    pub(crate) fn of(folder: BorrowedFd<'_>, name: &CStr) -> io::Result<Self> {
+        read_handle(folder, name, 0)
+    }
+
+    /// The handle of the open file `fd`.
+    pub(crate) fn of_open(fd: BorrowedFd<'_>) -> io::Result<Self> {
+        read_handle(fd, c"", libc::AT_EMPTY_PATH)
+    }
+}
+
+/// The memory that `name_to_handle_at` fills: the header, then the handle bytes
+/// in the place of the empty `f_handle` array.
+#[repr(C)]
+struct HandleBuffer {
+    header: libc::file_handle,
+    bytes:  [u8; HANDLE_BYTES as usize],
+}
+
+#[allow(
+    unsafe_code,
+    reason = "name_to_handle_at gives a file's identity on its drive; rustix and nix have no binding"
+)]
+fn read_handle(folder: BorrowedFd<'_>, name: &CStr, flags: c_int) -> io::Result<FileHandle> {
+    const {
+        assert!(mem::offset_of!(HandleBuffer, bytes) == mem::size_of::<libc::file_handle>());
+    }
+    let mut handle_buffer = HandleBuffer {
+        header: libc::file_handle {
+            handle_bytes: HANDLE_BYTES,
+            handle_type:  0,
+            f_handle:     [],
+        },
+        bytes:  [0; HANDLE_BYTES as usize],
+    };
+    let mut mount_id: c_int = 0;
+    // SAFETY: `folder` and `name` outlive the call. `handle_bytes` gives the
+    // kernel the length of `HandleBuffer::bytes`, which starts where the header
+    // ends (asserted above), so each write stays in `handle_buffer` or `mount_id`.
+    let status = unsafe {
+        libc::name_to_handle_at(
+            folder.as_raw_fd(),
+            name.as_ptr(),
+            (&raw mut handle_buffer).cast(),
+            &raw mut mount_id,
+            flags,
+        )
+    };
+    if status == 0 {
+        return Ok(FileHandle {
+            kind:  handle_buffer.header.handle_type,
+            bytes: handle_buffer.bytes,
+        });
+    }
+    let error = io::Error::last_os_error();
+    if Errno::from_io_error(&error) == Some(Errno::OVERFLOW) {
+        return Err(io::Error::other(HandleTooLong {
+            bytes: handle_buffer.header.handle_bytes,
+        }));
+    }
+    Err(error)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::fs;
+    use std::fs::File;
+    use std::os::fd::AsFd;
+
+    use super::FileHandle;
+
+    #[test]
+    fn a_name_and_its_open_file_have_one_handle() {
+        let folder = tempfile::tempdir().expect("make the folder");
+        fs::create_dir(folder.path().join("child")).expect("make the child");
+        let parent = File::open(folder.path()).expect("open the folder");
+        let child = File::open(folder.path().join("child")).expect("open the child");
+
+        let by_name = FileHandle::of(parent.as_fd(), c"child").expect("handle of the name");
+        let by_open = FileHandle::of_open(child.as_fd()).expect("handle of the open file");
+
+        assert_eq!(by_name, by_open);
+        assert_ne!(
+            by_name,
+            FileHandle::of_open(parent.as_fd()).expect("handle of the folder")
+        );
+    }
+
+    #[test]
+    fn a_remade_folder_has_a_new_handle() {
+        let folder = tempfile::tempdir().expect("make the folder");
+        let parent = File::open(folder.path()).expect("open the folder");
+        let child = folder.path().join("child");
+        fs::create_dir(&child).expect("make the child");
+        let first = FileHandle::of(parent.as_fd(), c"child").expect("handle of the first");
+        fs::remove_dir(&child).expect("remove the child");
+        fs::create_dir(&child).expect("make the child again");
+
+        let second = FileHandle::of(parent.as_fd(), c"child").expect("handle of the second");
+
+        assert_ne!(first, second);
+    }
+}

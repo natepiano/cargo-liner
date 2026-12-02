@@ -1,0 +1,23 @@
+[package]
+authors.workspace    = true
+categories           = ["command-line-utilities", "filesystem"]
+description          = "A Linux service that keeps the folder sizes of each drive current"
+edition.workspace    = true
+keywords             = ["disk-usage", "fanotify", "filesystem", "linux"]
+license.workspace    = true
+name                 = "cargo-tonnage"
+readme               = "README.md"
+repository.workspace = true
+version              = "0.1.0-dev"
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc       = { workspace = true }
+rustc-hash = { workspace = true }
+rustix     = { workspace = true, features = ["fs", "mount"] }
+thiserror  = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = { workspace = true }
