@@ -12,8 +12,6 @@ use rusqlite::Connection;
 use rusqlite::ErrorCode;
 use rusqlite::OptionalExtension;
 
-use super::blob_readings;
-use super::blob_readings::ReaderVersion;
 use super::follow_memos;
 use crate::cache_constants::FACT_DATABASE_NAME;
 use crate::constants::ANSWER_TABLE;
@@ -23,11 +21,8 @@ use crate::constants::CODE_IDENTITY_TABLE;
 use crate::constants::CREATE_ANSWERS;
 use crate::constants::CREATE_CELLS;
 use crate::constants::CREATE_CODE_IDENTITIES;
-use crate::constants::CREATE_FACTS;
 use crate::constants::CREATE_HISTORIES;
 use crate::constants::CREATE_MEMBERSHIP;
-use crate::constants::DROP_OLD_FACT_TABLE;
-use crate::constants::FACT_TABLE;
 use crate::constants::HISTORY_TABLE;
 use crate::constants::MEMBERSHIP_TABLE;
 use crate::constants::SELECT_TABLE;
@@ -40,10 +35,9 @@ use crate::sqlite_read::DatabaseReadMode;
 use crate::state_directory::STATE_DIRECTORY;
 
 pub(crate) struct FactStore {
-    pub(super) database:       Connection,
-    pub(super) reader_version: ReaderVersion,
-    pub(super) access:         FactStoreAccess,
-    pub(super) tables:         StoreTables,
+    pub(super) database: Connection,
+    pub(super) access:   FactStoreAccess,
+    pub(super) tables:   StoreTables,
 }
 
 /// Whether the database holds a table. An older cache lacks it.
@@ -55,7 +49,6 @@ pub(super) enum StoreTable {
 
 #[derive(Clone, Copy)]
 pub(super) struct StoreTables {
-    pub(super) facts:      StoreTable,
     pub(super) membership: StoreTable,
     pub(super) cells:      StoreTable,
     pub(super) answers:    StoreTable,
@@ -66,7 +59,6 @@ pub(super) struct StoreTables {
 
 impl StoreTables {
     const CREATED: Self = Self {
-        facts:      StoreTable::Present,
         membership: StoreTable::Present,
         cells:      StoreTable::Present,
         answers:    StoreTable::Present,
@@ -90,7 +82,6 @@ impl StoreTables {
             )
         };
         Ok(Self {
-            facts:      state(FACT_TABLE)?,
             membership: state(MEMBERSHIP_TABLE)?,
             cells:      state(CELL_TABLE)?,
             answers:    state(ANSWER_TABLE)?,
@@ -139,15 +130,15 @@ pub(crate) enum CacheFailure {
     Location(#[from] io::Error),
     #[error("{0}")]
     Database(#[from] rusqlite::Error),
-    #[error("cannot encode or decode blob facts: {0}")]
-    Facts(#[from] serde_json::Error),
+    #[error("cannot encode or decode a code identity: {0}")]
+    CodeIdentity(#[from] serde_json::Error),
     #[error("SQLite returned journal mode {0} when WAL was requested")]
     JournalMode(String),
     #[error("the fact cache has an active journal or changed during the read")]
     CacheChanged,
 }
 
-/// The storage state of one requested row at the current reader or program version.
+/// The storage state of one requested row at the current program version.
 pub(crate) enum CachedFact {
     Found(String),
     Missing,
@@ -169,12 +160,6 @@ impl FactCache {
         }
     }
 
-    pub(crate) fn disable(&mut self, reason: CacheFailure) {
-        if matches!(self, Self::Open(_)) {
-            *self = Self::Unavailable(reason);
-        }
-    }
-
     pub(crate) fn finish(self) {
         if let Self::Unavailable(reason) = self {
             eprintln!("cargo-style: fact cache unavailable: {reason}");
@@ -191,18 +176,14 @@ impl FactStore {
         let mut database = Connection::open(path)?;
         database.busy_timeout(BUSY_TIMEOUT)?;
         enable_wal(&database)?;
-        database.execute_batch(DROP_OLD_FACT_TABLE)?;
-        database.execute_batch(CREATE_FACTS)?;
         database.execute_batch(CREATE_MEMBERSHIP)?;
         database.execute_batch(CREATE_CELLS)?;
         database.execute_batch(CREATE_ANSWERS)?;
         follow_memos::prepare_memos(&mut database)?;
         database.execute_batch(CREATE_HISTORIES)?;
         database.execute_batch(CREATE_CODE_IDENTITIES)?;
-        blob_readings::record_reader_use(&mut database, ReaderVersion::CURRENT.0)?;
         Ok(Self {
             database,
-            reader_version: ReaderVersion::CURRENT,
             access: FactStoreAccess::Writable,
             tables: StoreTables::CREATED,
         })
@@ -218,7 +199,6 @@ impl FactStore {
         let tables = StoreTables::read(&database)?;
         Ok(Self {
             database,
-            reader_version: ReaderVersion::CURRENT,
             access: FactStoreAccess::QuietCache {
                 path,
                 files: Box::new(files),
@@ -231,7 +211,6 @@ impl FactStore {
         Ok(Self {
             tables: StoreTables::read(&database)?,
             database,
-            reader_version: ReaderVersion::CURRENT,
             access: FactStoreAccess::Writable,
         })
     }

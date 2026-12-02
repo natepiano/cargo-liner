@@ -16,15 +16,11 @@ use gix::odb::pack::multi_index;
 use gix::odb::store::structure::IndexState;
 use gix::odb::store::structure::Record;
 use rayon::prelude::*;
-use serde_json::Error as JsonError;
 
 use crate::cache_constants::PARSE_COUNT_ENV;
 use crate::constants::BLOB_BATCH_SIZE;
 use crate::error::ReaderError;
-use crate::fact_store::CacheFailure;
-use crate::fact_store::CachedFact;
 use crate::fact_store::FactCache;
-use crate::fact_store::NewFactRow;
 use crate::facts::BlobSource;
 use crate::facts::FactReading;
 use crate::git_objects;
@@ -93,8 +89,7 @@ impl<'a> BlobReader<'a> {
         )
     }
 
-    /// The text of `blob`. A source is read from the object database, not the fact store: lexing
-    /// the text costs less than decoding its stored reading.
+    /// Read the text of `blob` from the Git object database.
     pub(crate) fn source(&self, blob: &str) -> Result<BlobSource, ReaderError> {
         let (repository, id) = self.blob_lookup(blob)?;
         if self.replacements.can_change_blob(id) {
@@ -155,15 +150,9 @@ impl<'a> BlobReader<'a> {
         if all.is_empty() {
             return Ok(());
         }
-        let repository = self.repository.to_thread_local();
-        let mut cache = FactCache::open(repository.common_dir());
         let mut parsed = 0;
         for batch in all.chunks(BLOB_BATCH_SIZE) {
-            let lookups: Vec<_> = batch
-                .iter()
-                .map(|&blob| (blob, cache.lookup(blob)))
-                .collect();
-            let lines = lookups
+            let lines = batch
                 .par_iter()
                 .map_init(
                     || {
@@ -171,52 +160,29 @@ impl<'a> BlobReader<'a> {
                         repository.objects.ignore_replacements = true;
                         repository
                     },
-                    |repository, (blob, cached)| {
+                    |repository, blob| {
                         let kinds = if requested.contains(blob) { kinds } else { &[] };
                         let queries = grouped.get(blob).map_or(&[][..], Vec::as_slice);
-                        read_and_render(repository, *blob, cached, kinds, queries, word_class)
+                        read_and_render(repository, *blob, kinds, queries, word_class)
                     },
                 )
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut rows = Vec::new();
             for line in lines {
-                match line.outcome {
-                    BlobReadOutcome::NotParsed => {},
-                    BlobReadOutcome::Parsed => parsed += 1,
-                    BlobReadOutcome::ParsedWithRow(row) => {
-                        parsed += 1;
-                        rows.push(row);
-                    },
-                    BlobReadOutcome::NotParsedWithCacheFailure(reason) => cache.disable(reason),
-                    BlobReadOutcome::ParsedWithCacheFailure(reason) => {
-                        parsed += 1;
-                        cache.disable(reason);
-                    },
-                }
+                parsed += line.parsed;
                 output
                     .write_all(line.json.as_bytes())
                     .map_err(ReaderError::Write)?;
             }
-            cache.store_batch(&rows);
         }
-        cache.finish();
         report_parse_count(parsed);
         Ok(())
     }
 }
 
-/// An output line group and any cache update from reading its blob.
+/// The reply lines and parse count for one blob.
 struct BlobOutput {
-    json:    String,
-    outcome: BlobReadOutcome,
-}
-
-enum BlobReadOutcome {
-    NotParsed,
-    Parsed,
-    ParsedWithRow(NewFactRow),
-    NotParsedWithCacheFailure(CacheFailure),
-    ParsedWithCacheFailure(CacheFailure),
+    json:   String,
+    parsed: usize,
 }
 
 fn unparsed_source(bytes: &[u8]) -> BlobSource {
@@ -236,65 +202,17 @@ fn git_blob(repo: &Path, blob: ObjectId) -> Result<Option<Vec<u8>>, ReaderError>
 fn read_and_render(
     repository: &Repository,
     blob: ObjectId,
-    cached: &CachedFact,
     kinds: &[FactKind],
     queries: &[&ModuleSitesQuery],
     word_class: NameWordClass,
 ) -> Result<BlobOutput, ReaderError> {
-    let serialize_error = |source| ReaderError::Serialize { blob, source };
-    let cache_validation = match cached {
-        CachedFact::Found(encoded) => match validated_cached_blob(repository, blob, encoded)? {
-            Ok(reading) => {
-                return Ok(BlobOutput {
-                    json:    reading
-                        .render(blob, kinds, queries, word_class)
-                        .map_err(serialize_error)?,
-                    outcome: BlobReadOutcome::NotParsed,
-                });
-            },
-            Err(error) => Err(CacheFailure::from(error)),
-        },
-        CachedFact::Missing | CachedFact::Unavailable => Ok(()),
-    };
-
     let reading = read_blob(repository, blob)?;
-    let outcome = match (&reading, cache_validation, cached) {
-        (FactReading::MissingBlob, Err(reason), _) => {
-            BlobReadOutcome::NotParsedWithCacheFailure(reason)
-        },
-        (FactReading::MissingBlob, Ok(()), _) => BlobReadOutcome::NotParsed,
-        (_, Err(reason), _) => BlobReadOutcome::ParsedWithCacheFailure(reason),
-        (_, Ok(()), CachedFact::Missing) => match NewFactRow::encode(blob, &reading) {
-            Ok(row) => BlobReadOutcome::ParsedWithRow(row),
-            Err(reason) => BlobReadOutcome::ParsedWithCacheFailure(reason),
-        },
-        (_, Ok(()), _) => BlobReadOutcome::Parsed,
-    };
     Ok(BlobOutput {
-        json: reading
+        json:   reading
             .render(blob, kinds, queries, word_class)
-            .map_err(serialize_error)?,
-        outcome,
+            .map_err(|source| ReaderError::Serialize { blob, source })?,
+        parsed: usize::from(!matches!(reading, FactReading::MissingBlob)),
     })
-}
-
-fn validated_cached_blob(
-    repository: &Repository,
-    blob: ObjectId,
-    encoded: &str,
-) -> Result<Result<FactReading, JsonError>, ReaderError> {
-    let header = repository
-        .try_find_header(blob)
-        .map_err(|source| ReaderError::Blob {
-            blob,
-            source: Box::new(source),
-        })?;
-    if header.is_some() {
-        Ok(serde_json::from_str(encoded))
-    } else {
-        check_unloaded_pack_indexes(repository, blob)?;
-        Ok(Ok(FactReading::MissingBlob))
-    }
 }
 
 fn read_blob(repository: &Repository, blob: ObjectId) -> Result<FactReading, ReaderError> {

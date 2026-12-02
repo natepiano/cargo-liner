@@ -1,5 +1,4 @@
-//! Set the reader version from the sources that define blob facts, and the program version from
-//! every crate source.
+//! Set the program version from the crate sources.
 
 use std::error::Error;
 use std::fmt::Write;
@@ -10,32 +9,15 @@ use std::path::PathBuf;
 use sha2::Digest;
 use sha2::Sha256;
 
-const FACT_SOURCES: &[&str] = &[
-    "src/blob_reader.rs",
-    "src/constants.rs",
-    "src/declarations.rs",
-    "src/facts.rs",
-    "src/module_scan.rs",
-    "src/module_sites.rs",
-    "src/name_sites.rs",
-    "src/tokenizer.rs",
-    "src/unicode_tables.rs",
-    "src/word_syntax.rs",
-];
 const PROGRAM_ROOTS: &[&str] = &["build.rs", "Cargo.toml", "src"];
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let fact_sources: Vec<_> = FACT_SOURCES.iter().map(PathBuf::from).collect();
     let mut program_sources = Vec::new();
     for root in PROGRAM_ROOTS {
         println!("cargo:rerun-if-changed={root}");
         collect_files(Path::new(root), &mut program_sources)?;
     }
     program_sources.sort();
-    println!(
-        "cargo:rustc-env=CARGO_STYLE_READER_VERSION={}",
-        digest(&fact_sources)?
-    );
     println!(
         "cargo:rustc-env=CARGO_STYLE_PROGRAM_VERSION={}",
         digest(&program_sources)?

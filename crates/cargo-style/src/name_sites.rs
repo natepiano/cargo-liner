@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::declarations::DeclaredFile;
@@ -15,14 +14,14 @@ use crate::unicode_tables::LINE_BOUNDARIES;
 use crate::unicode_tables::SPACE;
 
 /// The item has no readable body or its source has unknown tokens.
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum UnreadableBody {
     Unreadable,
 }
 
 /// A body's name offsets, or the Python unreadable-body result.
-#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum NameSiteReading {
     Unreadable(UnreadableBody),
@@ -30,14 +29,13 @@ pub(crate) enum NameSiteReading {
 }
 
 /// Shared normalized tokens and each declaration's name sites.
-#[derive(Deserialize, Serialize)]
 pub(crate) struct BodyFacts {
     pub(crate) tokens: BodyTokens,
     pub(crate) sites:  Vec<NameSiteReading>,
 }
 
 /// Reuse original offsets, retain changed tokens, or report an unreadable body.
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 pub(crate) enum BodyTokens {
     State(BodyTokenState),
@@ -45,7 +43,7 @@ pub(crate) enum BodyTokens {
 }
 
 /// The normalized body needs no new token list, or cannot supply offsets.
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BodyTokenState {
     Original,

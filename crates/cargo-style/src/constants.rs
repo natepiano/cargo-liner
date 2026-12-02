@@ -106,40 +106,6 @@ pub(crate) const IGNORE_FILES: [&str; 3] =
     [".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"];
 
 // selection database
-// A reading is often hundreds of kilobytes, so the table keeps its rowid: a seek in the small
-// unique index then reads one reading. A WITHOUT ROWID table compared whole overflowing
-// readings at each step of a seek, about ten readings for each lookup.
-pub(crate) const CREATE_FACTS: &str = "CREATE TABLE IF NOT EXISTS blob_readings (
-    blob_id TEXT NOT NULL,
-    reader_version TEXT NOT NULL,
-    reading TEXT NOT NULL,
-    UNIQUE (blob_id, reader_version)
-)";
-pub(crate) const FACT_TABLE: &str = "blob_readings";
-// The WITHOUT ROWID table of earlier programs. The store is derived, so its rows are dropped.
-pub(crate) const DROP_OLD_FACT_TABLE: &str = "DROP TABLE IF EXISTS blob_facts";
-pub(crate) const SELECT_FACT: &str =
-    "SELECT reading FROM blob_readings WHERE blob_id = ?1 AND reader_version = ?2";
-pub(crate) const INSERT_FACT: &str =
-    "INSERT OR IGNORE INTO blob_readings (blob_id, reader_version, reading) VALUES (?1, ?2, ?3)";
-/// How many reader versions keep their blob facts. The installed program and one branch build
-/// share the store, and each version stores a full set of facts.
-pub(crate) const KEPT_READER_VERSIONS: i64 = 2;
-pub(crate) const CREATE_READER_VERSIONS: &str = "CREATE TABLE IF NOT EXISTS reader_versions (
-    reader_version TEXT PRIMARY KEY,
-    last_use INTEGER NOT NULL
-) WITHOUT ROWID";
-pub(crate) const SELECT_READER_VERSION: &str =
-    "SELECT 1 FROM reader_versions WHERE reader_version = ?1";
-// A counter orders the uses, so a clock change cannot reorder them.
-pub(crate) const RECORD_READER_USE: &str = "INSERT INTO reader_versions (reader_version, last_use) \
-     VALUES (?1, (SELECT coalesce(max(last_use), 0) + 1 FROM reader_versions)) \
-     ON CONFLICT (reader_version) DO UPDATE SET last_use = excluded.last_use";
-pub(crate) const FORGET_OLD_READER_VERSIONS: &str = "DELETE FROM reader_versions WHERE reader_version NOT IN \
-     (SELECT reader_version FROM reader_versions ORDER BY last_use DESC LIMIT ?1)";
-// This also removes the facts of a version that the table does not hold.
-pub(crate) const DELETE_OLD_FACTS: &str = "DELETE FROM blob_readings WHERE reader_version NOT IN \
-     (SELECT reader_version FROM reader_versions)";
 pub(crate) const CREATE_MEMBERSHIP: &str = "CREATE TABLE IF NOT EXISTS membership_summaries (
     summary_key TEXT NOT NULL,
     program_version TEXT NOT NULL,
