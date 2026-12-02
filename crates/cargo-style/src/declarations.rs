@@ -4,8 +4,6 @@ use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
-use serde::Deserialize;
-use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
@@ -15,7 +13,7 @@ use crate::tokenizer::Token;
 use crate::word_syntax;
 
 /// The direct owner of a declaration.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum DeclarationOwner {
     Module,
@@ -23,7 +21,7 @@ pub(crate) enum DeclarationOwner {
 }
 
 /// The import scope of a declaration or its owning impl header.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ImportPosition {
     FileLevel,
@@ -31,7 +29,7 @@ pub(crate) enum ImportPosition {
 }
 
 /// An impl has no target of this kind, or its target cannot be read.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ImplementationState {
     None,
@@ -39,7 +37,7 @@ pub(crate) enum ImplementationState {
 }
 
 /// A complete impl path and its generic arguments.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct ImplementedPath {
     pub(crate) path:      Vec<String>,
     pub(crate) arguments: Vec<String>,
@@ -47,7 +45,7 @@ pub(crate) struct ImplementedPath {
 }
 
 /// The trait or type relationship of a direct impl member.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(untagged)]
 pub(crate) enum ImplMembership {
     State(ImplementationState),
@@ -68,7 +66,7 @@ impl ImplMembership {
 }
 
 /// One named declaration and its source lines.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub(crate) struct DeclaredItem {
     keyword:           String,
     pub(crate) name:   String,
@@ -124,7 +122,7 @@ impl DeclaredItem {
 }
 
 /// The word indexes of a complete or incomplete braced body.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct BodyWords {
     pub(crate) open:  usize,
     pub(crate) close: usize,
@@ -146,30 +144,8 @@ impl Serialize for ItemBody {
     }
 }
 
-impl<'de> Deserialize<'de> for ItemBody {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        enum NoBody {
-            None,
-        }
-
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum BodyValue {
-            NoBody(NoBody),
-            Braced(BodyWords),
-        }
-
-        Ok(match BodyValue::deserialize(deserializer)? {
-            BodyValue::NoBody(NoBody::None) => Self::NoBody,
-            BodyValue::Braced(body) => Self::Braced(body),
-        })
-    }
-}
-
 /// The keyword, end, and body word indexes of one item.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct ItemSpan {
     keyword:         usize,
     end:             usize,
@@ -181,7 +157,7 @@ impl ItemSpan {
 }
 
 /// A file's declarations and their token indexes.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct DeclaredFile {
     pub(crate) items: Vec<DeclaredItem>,
     pub(crate) spans: Vec<ItemSpan>,

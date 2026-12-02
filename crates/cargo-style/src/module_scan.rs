@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use serde::Deserialize;
 use serde::Serialize;
 
 use crate::module_sites;
@@ -16,14 +15,14 @@ use crate::tokenizer::TokenKind;
 use crate::word_syntax;
 
 /// The module declarations of readable source, or unreadable token offsets.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug)]
 pub(crate) enum ModuleScanReading {
     Value(ModuleScan),
     TokenSpansUnreadable,
 }
 
 /// A file's module declarations in the Python source order.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct ModuleScan {
     declarations: Vec<ModuleDeclaration>,
 }
@@ -54,7 +53,7 @@ impl ModuleScan {
 }
 
 /// A module declaration with its inline scope and path form.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Serialize)]
 struct ModuleDeclaration {
     name:  String,
     scope: Vec<String>,
@@ -62,14 +61,14 @@ struct ModuleDeclaration {
 }
 
 /// The path form that the Python declaration scan retains.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 enum ModulePath {
     Literal { literal: String },
     Other(PathForm),
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum PathForm {
     Default,
