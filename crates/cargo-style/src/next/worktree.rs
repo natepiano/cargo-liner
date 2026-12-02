@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
+use crate::outside_reads;
 
 #[derive(Default)]
 pub(super) enum WorktreeEnd {
@@ -31,10 +32,18 @@ impl WorktreeEnd {
         head: &str,
         paths: &HashSet<String>,
     ) -> Result<Self, FindingSourceFailure> {
-        if !worktree.is_dir() {
+        if !outside_reads::is_dir(worktree) {
             return Ok(Self::Committed);
         }
-        let output = finding_source::git(worktree, "symbolic-ref", &["--quiet", "HEAD"])?;
+        let output = outside_reads::output(Command::new("git").arg("-C").arg(worktree).args([
+            "symbolic-ref",
+            "--quiet",
+            "HEAD",
+        ]))
+        .map_err(|source| FindingSourceFailure::GitStart {
+            command: "symbolic-ref",
+            source,
+        })?;
         if output.status.code() == Some(1) {
             return Ok(Self::Committed);
         }
@@ -42,6 +51,7 @@ impl WorktreeEnd {
         if finding_source::git_text("symbolic-ref", &branch_at_head)?.trim() != branch {
             return Ok(Self::Committed);
         }
+        outside_reads::unrecordable();
         Ok(Self::Snapshot(WorktreeSnapshot::read(
             worktree, head, paths,
         )?))

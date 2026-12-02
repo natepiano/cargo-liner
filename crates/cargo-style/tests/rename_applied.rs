@@ -1,5 +1,7 @@
 //! Compare rename results at the synced tip with the Python ledger.
 
+#[path = "support/ledger_revision.rs"]
+mod ledger_revision;
 mod support;
 
 use std::path::Path;
@@ -7,6 +9,7 @@ use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
+use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -193,7 +196,7 @@ fn assert_answers(root: &Path, request: &AppliedRequest, tip: &str) -> TestResul
     assert_eq!(reply["schema"], 5);
     assert_eq!(
         reply["observed"],
-        json!({"synced_tip": tip, "ledger_revision": "absent"})
+        json!({"synced_tip": tip, "ledger_revision": observed_revision(&root.join(request.ledger.filename()))?})
     );
     Ok(())
 }

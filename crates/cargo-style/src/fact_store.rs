@@ -46,6 +46,7 @@ struct StoreTables {
     facts:      StoreTable,
     membership: StoreTable,
     cells:      StoreTable,
+    answers:    StoreTable,
 }
 
 impl StoreTables {
@@ -53,6 +54,7 @@ impl StoreTables {
         facts:      StoreTable::Present,
         membership: StoreTable::Present,
         cells:      StoreTable::Present,
+        answers:    StoreTable::Present,
     };
 
     fn read(database: &Connection) -> Result<Self, CacheFailure> {
@@ -73,6 +75,7 @@ impl StoreTables {
             facts:      state(FACT_TABLE)?,
             membership: state(MEMBERSHIP_TABLE)?,
             cells:      state(CELL_TABLE)?,
+            answers:    state(ANSWER_TABLE)?,
         })
     }
 }
@@ -96,6 +99,29 @@ pub(crate) struct CellRow<'a> {
     pub(crate) key:     &'a str,
     pub(crate) commits: &'a str,
     pub(crate) summary: &'a [u8],
+}
+
+/// A stored `next` answer: the commit resolutions and outside reads it made, and its reply.
+pub(crate) struct StoredAnswer {
+    pub(crate) commits: String,
+    pub(crate) reads:   String,
+    pub(crate) reply:   Vec<u8>,
+}
+
+/// The storage state of one unit's `next` answer under one key at the current program.
+pub(crate) enum CachedAnswer {
+    Found(StoredAnswer),
+    Missing,
+    Unavailable,
+}
+
+/// One `next` answer to store for a unit.
+pub(crate) struct AnswerRow<'a> {
+    pub(crate) unit:    &'a str,
+    pub(crate) key:     &'a str,
+    pub(crate) commits: &'a str,
+    pub(crate) reads:   &'a str,
+    pub(crate) reply:   &'a [u8],
 }
 
 enum FactStoreAccess {
@@ -177,6 +203,21 @@ const SELECT_CELLS: &str = "SELECT commits, summary FROM cell_summaries \
      WHERE request = ?1 AND program_version = ?2 AND summary_key = ?3";
 const INSERT_CELLS: &str = "INSERT OR REPLACE INTO cell_summaries \
      (request, program_version, summary_key, commits, summary) VALUES (?1, ?2, ?3, ?4, ?5)";
+
+// One row for each unit, so that a new answer replaces the old one and the table stays small.
+const CREATE_ANSWERS: &str = "CREATE TABLE IF NOT EXISTS next_answers (
+    unit TEXT PRIMARY KEY,
+    program_version TEXT NOT NULL,
+    answer_key TEXT NOT NULL,
+    commits TEXT NOT NULL,
+    reads TEXT NOT NULL,
+    reply BLOB NOT NULL
+)";
+const ANSWER_TABLE: &str = "next_answers";
+const SELECT_ANSWER: &str = "SELECT commits, reads, reply FROM next_answers \
+     WHERE unit = ?1 AND program_version = ?2 AND answer_key = ?3";
+const INSERT_ANSWER: &str = "INSERT OR REPLACE INTO next_answers \
+     (unit, program_version, answer_key, commits, reads, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
 /// The fingerprint of the source code that defines a fact row.
 struct ReaderVersion(&'static str);
@@ -304,6 +345,27 @@ impl FactCache {
         }
     }
 
+    pub(crate) fn lookup_answer(&mut self, unit: &str, key: &str) -> CachedAnswer {
+        let Self::Open(store) = self else {
+            return CachedAnswer::Unavailable;
+        };
+        match store.lookup_answer(unit, key) {
+            Ok(found) => found,
+            Err(reason) => {
+                *self = Self::Unavailable(reason);
+                CachedAnswer::Unavailable
+            },
+        }
+    }
+
+    pub(crate) fn store_answer(&mut self, row: &AnswerRow<'_>) {
+        if let Self::Open(store) = self
+            && let Err(reason) = store.insert_answer(row)
+        {
+            *self = Self::Unavailable(reason);
+        }
+    }
+
     pub(crate) fn disable(&mut self, reason: CacheFailure) {
         if matches!(self, Self::Open(_)) {
             *self = Self::Unavailable(reason);
@@ -338,6 +400,7 @@ impl FactStore {
         database.execute_batch(CREATE_FACTS)?;
         database.execute_batch(CREATE_MEMBERSHIP)?;
         database.execute_batch(CREATE_CELLS)?;
+        database.execute_batch(CREATE_ANSWERS)?;
         record_reader_use(&mut database, ReaderVersion::CURRENT.0)?;
         Ok(Self {
             database,
@@ -422,6 +485,42 @@ impl FactStore {
             row.key,
             row.commits,
             row.summary
+        ])?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn lookup_answer(&self, unit: &str, key: &str) -> Result<CachedAnswer, CacheFailure> {
+        if matches!(self.tables.answers, StoreTable::Absent) {
+            return Ok(CachedAnswer::Missing);
+        }
+        self.access.verify()?;
+        let stored = self
+            .database
+            .prepare_cached(SELECT_ANSWER)?
+            .query_row(params![unit, ProgramVersion::CURRENT.0, key], |row| {
+                Ok(StoredAnswer {
+                    commits: row.get(0)?,
+                    reads:   row.get(1)?,
+                    reply:   row.get(2)?,
+                })
+            })
+            .optional()?;
+        self.access.verify()?;
+        Ok(stored.map_or(CachedAnswer::Missing, CachedAnswer::Found))
+    }
+
+    fn insert_answer(&mut self, row: &AnswerRow<'_>) -> Result<(), CacheFailure> {
+        let transaction = self
+            .database
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let _ = transaction.prepare_cached(INSERT_ANSWER)?.execute(params![
+            row.unit,
+            ProgramVersion::CURRENT.0,
+            row.key,
+            row.commits,
+            row.reads,
+            row.reply
         ])?;
         transaction.commit()?;
         Ok(())
@@ -598,6 +697,7 @@ mod tests {
                     facts:      StoreTable::Present,
                     membership: StoreTable::Absent,
                     cells:      StoreTable::Absent,
+                    answers:    StoreTable::Absent,
                 },
             })
         };

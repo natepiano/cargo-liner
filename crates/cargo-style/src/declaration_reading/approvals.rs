@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fmt::Formatter;
-use std::fs;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -16,6 +15,7 @@ use serde::Serialize;
 use serde::de::MapAccess;
 use serde::de::Visitor;
 
+use crate::outside_reads;
 use crate::tip_view;
 
 /// The user's answer on one decision file.
@@ -83,7 +83,7 @@ impl ApprovalSnapshot {
     }
 
     pub(crate) fn read(path: &Path) -> Result<Self, ApprovalFailure> {
-        let text = fs::read(path).map_err(|source| ApprovalFailure::Read {
+        let text = outside_reads::read(path).map_err(|source| ApprovalFailure::Read {
             path: path.to_owned(),
             source,
         })?;

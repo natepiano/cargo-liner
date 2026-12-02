@@ -1,5 +1,7 @@
 //! Compare next outcomes and apply their effects to a copy of the initial state.
 
+#[path = "support/ledger_revision.rs"]
+mod ledger_revision;
 #[path = "support/parity.rs"]
 mod support;
 
@@ -13,6 +15,8 @@ use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
+use ledger_revision::observed_revision;
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -20,9 +24,11 @@ use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 use support::ParityCheckout;
+use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
 use support::parity_checkout;
+use support::process::start;
 
 const ORACLE: &[u8] = include_bytes!("next/oracle.py");
 
@@ -562,6 +568,216 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
     compare_group("ticket-counter")
 }
 
+#[test]
+fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+        return Ok(());
+    };
+    let fixture = fixture_tempdir("cargo-style-next-");
+    let root = fixture.path();
+    let case = oracle_cases(&checkout, root, "selected")?
+        .into_iter()
+        .find(|case| {
+            matches!(case.staff_source, StaffSource::Local)
+                && matches!(case.expected, ExpectedResult::Parity { .. })
+        })
+        .ok_or("the selected group has no parity case with local staff")?;
+    let answers = StoredAnswers {
+        root,
+        directory: &root.join(&case.name),
+        unit: &case.unit,
+        store: &root.join("store"),
+    };
+
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| answers.next(&case.unit).map_err(|error| error.to_string()));
+        let second = scope.spawn(|| answers.next(&case.unit).map_err(|error| error.to_string()));
+        (first.join(), second.join())
+    });
+    let first = first.map_err(|_| "the first cold request panicked")??;
+    let second = second.map_err(|_| "the second cold request panicked")??;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, second.stdout, "two cold requests at once");
+    answers.assert_stored_answer_is_the_reply()?;
+
+    let other = answers.next("another-unit")?;
+    assert_ne!(
+        other.stdout, STORED_MARK_LINE,
+        "another unit read the stored answer"
+    );
+    answers.assert_stored_answer_is_the_reply()?;
+
+    for change in [
+        AnswerInput::StateFile,
+        AnswerInput::StaffFile,
+        AnswerInput::LedgerRevision,
+        AnswerInput::BranchTip,
+        AnswerInput::DamagedRow,
+        AnswerInput::ObsoleteProgram,
+    ] {
+        answers.change(change)?;
+        let changed = answers.next(&case.unit)?;
+        assert!(
+            changed.status.success(),
+            "{change:?}: {}",
+            String::from_utf8_lossy(&changed.stderr)
+        );
+        let fresh = answers.next_without_store()?;
+        assert_eq!(
+            changed.stdout, fresh.stdout,
+            "{change:?}: the reply after the change"
+        );
+        answers.assert_stored_answer_is_the_reply()?;
+    }
+    Ok(())
+}
+
+/// A reply that only a stored answer can give.
+const STORED_MARK: &str = r#"{"stored":"mark"}"#;
+const STORED_MARK_LINE: &[u8] = b"{\"stored\":\"mark\"}\n";
+
+/// One input of a stored answer, changed alone.
+#[derive(Clone, Copy, Debug)]
+enum AnswerInput {
+    StateFile,
+    StaffFile,
+    LedgerRevision,
+    BranchTip,
+    DamagedRow,
+    ObsoleteProgram,
+}
+
+struct StoredAnswers<'a> {
+    root:      &'a Path,
+    directory: &'a Path,
+    unit:      &'a str,
+    store:     &'a Path,
+}
+
+impl StoredAnswers<'_> {
+    fn next(&self, unit: &str) -> TestResult<Output> {
+        let mut command = next_command(self.root, self.directory, unit, StaffSource::Local)?;
+        Ok(start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[])?)
+    }
+
+    fn next_without_store(&self) -> TestResult<Output> {
+        run_next(self.root, self.directory, self.unit, StaffSource::Local)
+    }
+
+    fn database(&self) -> TestResult<Connection> {
+        Ok(Connection::open(self.store.join("repo/selection.sqlite"))?)
+    }
+
+    /// Replace the stored reply with a mark, and prove that the next request returns the mark.
+    fn assert_stored_answer_is_the_reply(&self) -> TestResult<()> {
+        let marked = self.database()?.execute(
+            "UPDATE next_answers SET reply = CAST(?1 AS BLOB) WHERE unit = ?2",
+            [STORED_MARK, self.unit],
+        )?;
+        assert_eq!(marked, 1, "one stored answer for {}", self.unit);
+        let output = self.next(self.unit)?;
+        assert_eq!(
+            output.stdout,
+            STORED_MARK_LINE,
+            "the stored answer: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    fn change(&self, input: AnswerInput) -> TestResult<()> {
+        match input {
+            AnswerInput::StateFile => append_line(&self.directory.join("state.json")),
+            AnswerInput::StaffFile => append_line(&self.root.join("staff.json")),
+            AnswerInput::LedgerRevision => {
+                let _ = Connection::open(self.directory.join("ledger.sqlite"))?
+                    .execute("UPDATE ticket_counter SET value = value WHERE id = 1", [])?;
+                Ok(())
+            },
+            AnswerInput::BranchTip => self.move_a_resolved_ref(),
+            AnswerInput::DamagedRow => {
+                let _ = self
+                    .database()?
+                    .execute("UPDATE next_answers SET reads = 'damaged'", [])?;
+                Ok(())
+            },
+            AnswerInput::ObsoleteProgram => {
+                let _ = self
+                    .database()?
+                    .execute("UPDATE next_answers SET program_version = 'obsolete'", [])?;
+                Ok(())
+            },
+        }
+    }
+
+    /// Move one ref that the stored answer resolved to a new commit with the same tree.
+    fn move_a_resolved_ref(&self) -> TestResult<()> {
+        let commits: String = self.database()?.query_row(
+            "SELECT commits FROM next_answers WHERE unit = ?1",
+            [self.unit],
+            |row| row.get(0),
+        )?;
+        let commits: BTreeMap<String, Value> = serde_json::from_str(&commits)?;
+        let repository = self.directory.join("repo");
+        let (reference, commit) = commits
+            .iter()
+            .find_map(|(revision, resolution)| {
+                let commit = resolution.get("Resolved")?.as_str()?;
+                let reference = git(
+                    &repository,
+                    &["rev-parse", "--symbolic-full-name", revision],
+                )
+                .ok()
+                .filter(|reference| reference.starts_with("refs/"))?;
+                Some((reference, commit.to_owned()))
+            })
+            .ok_or("the stored answer resolved no ref")?;
+        let moved = git(
+            &repository,
+            &[
+                "commit-tree",
+                &format!("{commit}^{{tree}}"),
+                "-p",
+                &commit,
+                "-m",
+                "moved",
+            ],
+        )?;
+        let _ = git(&repository, &["update-ref", &reference, &moved])?;
+        Ok(())
+    }
+}
+
+fn append_line(path: &Path) -> TestResult<()> {
+    let mut bytes = fs::read(path)?;
+    bytes.push(b'\n');
+    Ok(fs::write(path, bytes)?)
+}
+
+fn git(repository: &Path, arguments: &[&str]) -> TestResult<String> {
+    let output = output_with_input(
+        FixtureCommand::new("git")
+            .arg("-C")
+            .arg(repository)
+            .args(arguments)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Next Test")
+            .env("GIT_AUTHOR_EMAIL", "next@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Next Test")
+            .env("GIT_COMMITTER_EMAIL", "next@example.invalid"),
+        &[],
+    )?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+    }
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
 fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
     groups.into_iter().try_for_each(compare_group)
 }
@@ -572,9 +788,17 @@ fn compare_group(group: &str) -> TestResult<()> {
     };
     let fixture = fixture_tempdir("cargo-style-next-");
     let root = fixture.path();
+    for case in oracle_cases(&checkout, root, group)? {
+        compare_case(&checkout, root, case)?;
+    }
+    Ok(())
+}
+
+/// Build the fixtures of one oracle group under `root` and return its cases.
+fn oracle_cases(checkout: &Path, root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
     fs::create_dir(root.join("home"))?;
     let output = output_with_input(
-        oracle_command(&checkout, root)?
+        oracle_command(checkout, root)?
             .arg("-")
             .arg(root)
             .arg(group),
@@ -590,10 +814,7 @@ fn compare_group(group: &str) -> TestResult<()> {
         !cases.is_empty(),
         "Python returned no next cases for {group}"
     );
-    for case in cases {
-        compare_case(&checkout, root, case)?;
-    }
-    Ok(())
+    Ok(cases)
 }
 
 fn oracle_command(checkout: &Path, root: &Path) -> TestResult<FixtureCommand> {
@@ -683,13 +904,15 @@ fn compare_case(checkout: &Path, root: &Path, case: NextCase) -> TestResult<()> 
     match expected {
         ExpectedResult::Parity {
             outcome,
-            observed: expected_observed,
+            observed: mut expected_observed,
             before,
             after,
             effects: expected,
             notes: expected_notes,
         } => {
             assert_eq!(Value::Object(reply), outcome, "{name} outcome");
+            expected_observed["ledger_revision"] =
+                observed_revision(&directory.join("ledger.sqlite"))?;
             assert_eq!(observed, expected_observed, "{name} observed data");
             assert_eq!(effects, Value::Array(expected), "{name} effects");
             assert_eq!(notes, Value::Array(expected_notes), "{name} notes");
@@ -721,6 +944,15 @@ fn run_next(
     unit: &str,
     staff_source: StaffSource,
 ) -> TestResult<Output> {
+    output_with_input(&mut next_command(root, directory, unit, staff_source)?, &[])
+}
+
+fn next_command(
+    root: &Path,
+    directory: &Path,
+    unit: &str,
+    staff_source: StaffSource,
+) -> TestResult<FixtureCommand> {
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .current_dir(directory)
@@ -737,7 +969,7 @@ fn run_next(
         .args(["--unit", unit, "--state"])
         .arg(directory.join("state.json"));
     configure_staff(&mut command, root, directory, staff_source)?;
-    output_with_input(&mut command, &[])
+    Ok(command)
 }
 
 fn configure_staff(

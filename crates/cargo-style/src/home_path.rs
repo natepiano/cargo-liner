@@ -1,6 +1,5 @@
 //! Resolve paths that start with a home directory marker.
 
-use std::env;
 use std::io;
 use std::io::Error;
 use std::path::Component;
@@ -11,6 +10,8 @@ use std::str;
 use std::str::Utf8Error;
 
 use nix::unistd::User;
+
+use crate::outside_reads;
 
 pub(crate) enum HomePathError {
     MissingHome(Error),
@@ -44,7 +45,7 @@ pub(crate) fn expand(path: &Path) -> Result<PathBuf, HomePathError> {
 }
 
 pub(crate) fn directory() -> io::Result<PathBuf> {
-    match env::var_os("HOME") {
+    match outside_reads::var_os("HOME") {
         Some(home) if home.is_empty() => Ok(PathBuf::from(MAIN_SEPARATOR_STR)),
         Some(home) => Ok(home.into()),
         None => dirs::home_dir().ok_or_else(|| io::Error::other("cannot find the home directory")),

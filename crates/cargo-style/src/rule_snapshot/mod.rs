@@ -4,8 +4,6 @@ mod identity;
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -16,6 +14,7 @@ use sha2::Sha256;
 pub(crate) use self::identity::judgment_identity;
 use crate::constants::UNCOVERED;
 use crate::facts;
+use crate::outside_reads;
 use crate::sites::Catalog;
 use crate::sites::Tier;
 
@@ -110,7 +109,7 @@ pub(crate) enum PinComparison {
 
 impl RuleSnapshot {
     pub(crate) fn read(path: &Path) -> Result<Self, RuleSnapshotFailure> {
-        Ok(serde_json::from_reader(BufReader::new(File::open(path)?))?)
+        Ok(serde_json::from_slice(&outside_reads::read(path)?)?)
     }
 
     pub(crate) fn from_catalog(

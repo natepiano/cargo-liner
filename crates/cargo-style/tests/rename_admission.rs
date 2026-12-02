@@ -1,5 +1,7 @@
 //! Compare rename admission with the Python ledger for the same frozen inputs.
 
+#[path = "support/ledger_revision.rs"]
+mod ledger_revision;
 mod support;
 
 use std::path::Path;
@@ -7,6 +9,7 @@ use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
+use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -174,7 +177,7 @@ fn assert_reply(root: &Path, request: &AdmissionRequest, tip: &str) -> TestResul
     assert_eq!(reply["schema"], 5);
     assert_eq!(
         reply["observed"],
-        json!({"synced_tip":tip, "ledger_revision":"absent"})
+        json!({"synced_tip":tip, "ledger_revision":observed_revision(&root.join("ledger.sqlite"))?})
     );
     Ok(())
 }

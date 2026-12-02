@@ -1,7 +1,6 @@
 //! Read Git objects when a replacement ref can change their contents.
 
 use std::collections::BTreeSet;
-use std::env;
 use std::io;
 use std::io::Seek as _;
 use std::io::Write as _;
@@ -12,6 +11,8 @@ use std::process::Output;
 use gix::ObjectId;
 use gix::Repository;
 
+use crate::outside_reads;
+
 pub(crate) enum ReplacementRefs {
     Listed(BTreeSet<ObjectId>),
     ResolveWithGit,
@@ -19,7 +20,9 @@ pub(crate) enum ReplacementRefs {
 
 impl ReplacementRefs {
     pub(crate) fn read(repository: &Repository) -> Self {
-        if env::var_os("GIT_REPLACE_REF_BASE").is_some() || env::var_os("GIT_NAMESPACE").is_some() {
+        if outside_reads::var_os("GIT_REPLACE_REF_BASE").is_some()
+            || outside_reads::var_os("GIT_NAMESPACE").is_some()
+        {
             return Self::ResolveWithGit;
         }
         let Ok(refs) = repository.references() else {

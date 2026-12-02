@@ -2,7 +2,6 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
@@ -14,6 +13,7 @@ use crate::finding_source::FindingSource;
 use crate::ledger_read::OpenFinding;
 use crate::ledger_read::OpenFindingState;
 use crate::ledger_read::SelectionRows;
+use crate::outside_reads;
 use crate::rule_snapshot::RuleSnapshot;
 
 #[derive(PartialEq, Eq)]
@@ -26,7 +26,7 @@ enum ProposalStatus {
 
 impl ProposalStatus {
     fn read(path: &Path) -> Self {
-        let text = match fs::read_to_string(path) {
+        let text = match outside_reads::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == ErrorKind::NotFound => return Self::Absent,
             Err(_) => return Self::Unreadable,

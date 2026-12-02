@@ -1,7 +1,6 @@
 //! Read the pinned rule texts of a ticket, as Python `pinned_rule_texts` does.
 
 use std::collections::BTreeMap;
-use std::fs;
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -10,6 +9,7 @@ use super::PhaseDataFailure;
 use crate::ledger_read::tickets;
 use crate::ledger_read::tickets::PinnedText;
 use crate::next::reply::TicketOrigin;
+use crate::outside_reads;
 use crate::rule_snapshot;
 use crate::sites::Catalog;
 
@@ -58,7 +58,7 @@ impl PinnedRuleText {
                     (PinnedText::Stored(bytes), _) => bytes,
                     (PinnedText::Missing, TicketOrigin::New) => {
                         let path = catalog.rule(rule_snapshot::base_rule(rule))?.path();
-                        fs::read(path).map_err(|error| PhaseDataFailure::RuleFile {
+                        outside_reads::read(path).map_err(|error| PhaseDataFailure::RuleFile {
                             path: path.to_owned(),
                             error,
                         })?

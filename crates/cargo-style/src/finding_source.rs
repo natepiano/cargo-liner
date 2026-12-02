@@ -26,6 +26,8 @@ use crate::blob_reader::BlobReader;
 use crate::commit_ancestry::Ancestry;
 use crate::declarations;
 use crate::error::ReaderError;
+use crate::fact_store::AnswerRow;
+use crate::fact_store::CachedAnswer;
 use crate::fact_store::CachedCells;
 use crate::fact_store::CachedFact;
 use crate::fact_store::CellRow;
@@ -37,6 +39,9 @@ use crate::facts::StoredSyntax;
 use crate::history_reader::HistoryReader;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerSnapshot;
+use crate::outside_reads;
+use crate::outside_reads::OutsideRead;
+use crate::outside_reads::ReadCheck;
 use crate::source_lines::LineContinuity;
 use crate::source_lines::LineMapping;
 use crate::source_lines::PatchLineMap;
@@ -460,6 +465,71 @@ impl<'a> FindingSource<'a> {
             commits,
             summary,
         });
+    }
+
+    /// The stored `next` reply of `unit` under `key`, when object ids name their contents, each
+    /// commit resolution that the answer read gives the same commit, and each outside read gives
+    /// the same result.
+    pub(crate) fn cached_answer(
+        &mut self,
+        unit: &str,
+        key: &str,
+    ) -> Result<Option<Vec<u8>>, FindingSourceFailure> {
+        if !self.blob_reader.has_stable_objects() {
+            return Ok(None);
+        }
+        let CachedAnswer::Found(stored) = self.fact_cache.lookup_answer(unit, key) else {
+            return Ok(None);
+        };
+        let (Ok(commits), Ok(reads)) = (
+            serde_json::from_str(&stored.commits),
+            serde_json::from_str::<Vec<OutsideRead>>(&stored.reads),
+        ) else {
+            return Ok(None);
+        };
+        if matches!(self.confirm_commits(commits)?, RecordedCommits::Changed) {
+            return Ok(None);
+        }
+        Ok(match outside_reads::check(&reads) {
+            ReadCheck::Unchanged => Some(stored.reply),
+            ReadCheck::Changed => None,
+        })
+    }
+
+    /// Store a `next` reply of `unit` with every commit resolution of this request and the
+    /// outside reads it made. The caller stores only a reply from a consistent ledger snapshot.
+    pub(crate) fn store_answer(
+        &mut self,
+        unit: &str,
+        key: &str,
+        reads: &[OutsideRead],
+        reply: &[u8],
+    ) {
+        if !self.blob_reader.has_stable_objects()
+            || self
+                .commits
+                .keys()
+                .any(|revision| !batch_checkable(revision))
+        {
+            return;
+        }
+        let recorded: BTreeMap<_, _> = self.commits.iter().collect();
+        let (Ok(commits), Ok(reads)) = (
+            serde_json::to_string(&recorded),
+            serde_json::to_string(reads),
+        ) else {
+            return;
+        };
+        let mut writer = self.blob_reader.writable_fact_cache();
+        writer.store_answer(&AnswerRow {
+            unit,
+            key,
+            commits: &commits,
+            reads: &reads,
+            reply,
+        });
+        writer.finish();
+        self.fact_cache = self.blob_reader.existing_fact_cache();
     }
 
     /// Read one consistent ledger snapshot, then store the cell summaries that the read made.

@@ -7,7 +7,6 @@ use std::fs;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Seek as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -41,6 +40,7 @@ use super::source_tree::SourceTree;
 use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
+use crate::outside_reads;
 use crate::source_lines;
 
 pub(super) struct RegexTool {
@@ -93,15 +93,17 @@ impl RegexTool {
     }
 
     fn read() -> Result<Self, RegexFailure> {
-        let executable = on_path(OsStr::new("rg"))
-            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "rg is not on PATH"))?
-            .canonicalize()?;
+        let executable = outside_reads::canonicalize(
+            &on_path(OsStr::new("rg"))
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "rg is not on PATH"))?,
+        )?;
         let mut identity = Sha256::new();
         membership_summary::update_executable(&mut identity, &executable)?;
         let mut tree_ignore_paths = HashSet::new();
-        if let Some(path) = std::env::var_os("RIPGREP_CONFIG_PATH").filter(|path| !path.is_empty())
+        if let Some(path) =
+            outside_reads::var_os("RIPGREP_CONFIG_PATH").filter(|path| !path.is_empty())
         {
-            let config = match fs::read(&path) {
+            let config = match outside_reads::read(Path::new(&path)) {
                 Ok(bytes) => String::from_utf8(bytes)?,
                 Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
                 Err(error) => return Err(error.into()),
@@ -122,7 +124,7 @@ impl RegexTool {
                     let ignore = Path::new(ignore);
                     if ignore.is_absolute() {
                         // A missing external input invalidates the observation.
-                        let bytes = fs::read(ignore)?;
+                        let bytes = outside_reads::read(ignore)?;
                         membership_summary::update_part(
                             &mut identity,
                             ignore.as_os_str().as_encoded_bytes(),
@@ -365,17 +367,17 @@ pub(super) fn python_matches(searches: &[PythonSearch<'_>]) -> Result<Vec<bool>,
 
 /// The selected Python executable, which decides the semantics of Python patterns.
 pub(super) fn python_identity() -> Result<PathBuf, RegexFailure> {
-    Ok(exclusion_python()?.canonicalize()?)
+    Ok(outside_reads::canonicalize(&exclusion_python()?)?)
 }
 
 /// Select Python as `scripts/lib/py` does: try `CLAUDE_PYTHON`, then each known `python3`, and
 /// take the first one that is 3.12 or newer.
 fn exclusion_python() -> Result<PathBuf, RegexFailure> {
-    let configured = std::env::var_os(CLAUDE_PYTHON)
+    let configured = outside_reads::var_os(CLAUDE_PYTHON)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
     let profile = Path::new(PER_USER_PROFILES)
-        .join(std::env::var_os("USER").unwrap_or_default())
+        .join(outside_reads::var_os("USER").unwrap_or_default())
         .join(PROFILE_PYTHON);
     configured
         .into_iter()
@@ -387,12 +389,7 @@ fn exclusion_python() -> Result<PathBuf, RegexFailure> {
         .chain(PACKAGE_PYTHONS.map(PathBuf::from))
         .filter_map(|candidate| executable(&candidate))
         .find(|python| {
-            Command::new(python)
-                .args(["-I", "-c", PYTHON_VERSION_CHECK])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
+            outside_reads::status(Command::new(python).args(["-I", "-c", PYTHON_VERSION_CHECK]))
                 .is_ok_and(|status| status.success())
         })
         .ok_or(RegexFailure::PythonUnavailable)
@@ -407,13 +404,10 @@ fn executable(candidate: &Path) -> Option<PathBuf> {
 }
 
 fn on_path(name: &OsStr) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = outside_reads::var_os("PATH").unwrap_or_default();
     std::env::split_paths(&path)
         .map(|directory| directory.join(name))
         .find(|file| is_executable(file))
 }
 
-fn is_executable(file: &Path) -> bool {
-    file.metadata()
-        .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-}
+fn is_executable(file: &Path) -> bool { outside_reads::executable_file(file) }

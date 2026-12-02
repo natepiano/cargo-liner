@@ -19,11 +19,14 @@ use tempfile::TempDir;
 
 #[path = "../src/finding/constants.rs"]
 mod constants;
+#[path = "support/ledger_revision.rs"]
+mod ledger_revision;
 mod support;
 
 use constants::FINDING_LEDGER_FLAG;
 use constants::FINDING_REPO_FLAG;
 use constants::FINDING_SUBCOMMAND;
+use ledger_revision::observed_revision;
 use support::ParityCheckout;
 use support::TestResult;
 use support::git;
@@ -392,7 +395,10 @@ fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()>
         return Ok(());
     };
     let fixture = AnchorFixture::new(&checkout)?;
-    fixture.assert_reply(LEDGER_FILENAME, &json!("absent"))?;
+    fixture.assert_reply(
+        LEDGER_FILENAME,
+        &observed_revision(&fixture.ledger(LEDGER_FILENAME))?,
+    )?;
     fixture.assert_reply(
         "revision.sqlite",
         &json!({"revision":fixture.oracle.revision}),

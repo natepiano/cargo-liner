@@ -2,14 +2,13 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::Path;
 
 use serde::Deserialize;
 
 use super::constants::SCHEMA;
 use super::request::QueueError;
+use crate::outside_reads;
 use crate::rule_snapshot::Family;
 
 #[derive(Deserialize)]
@@ -95,6 +94,6 @@ impl QueueState {
 }
 
 pub(crate) fn read_state<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, QueueError> {
-    let file = File::open(path).map_err(QueueError::OpenState)?;
-    serde_json::from_reader(BufReader::new(file)).map_err(QueueError::DecodeState)
+    let bytes = outside_reads::read(path).map_err(QueueError::OpenState)?;
+    serde_json::from_slice(&bytes).map_err(QueueError::DecodeState)
 }

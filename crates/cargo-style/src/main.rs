@@ -35,6 +35,7 @@ mod next;
 mod original_site;
 mod outside_bindings;
 mod outside_mapping;
+mod outside_reads;
 mod outside_rename;
 mod queue;
 mod relocation_ledger;

@@ -1,7 +1,6 @@
 //! Read the coverage policy and pin identities from the same catalog.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -12,6 +11,7 @@ use sha2::Sha256;
 use super::CoverageError;
 use super::lint::LintTool;
 use crate::facts;
+use crate::outside_reads;
 use crate::rule_snapshot::CandidateSurface;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -93,7 +93,7 @@ pub(super) struct RuleInputs {
 
 impl CoverageCatalog {
     pub(super) fn read(path: &Path) -> Result<RuleInputs, CoverageError> {
-        let bytes = fs::read(path).map_err(CoverageError::OpenRules)?;
+        let bytes = outside_reads::read(path).map_err(CoverageError::OpenRules)?;
         let snapshot: Value = serde_json::from_slice(&bytes).map_err(CoverageError::DecodeRules)?;
         let catalog =
             serde_json::from_value(snapshot.clone()).map_err(CoverageError::DecodeRules)?;
