@@ -1,7 +1,6 @@
 //! Key the stored site membership by every input that can change it.
 
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 
 use sha2::Digest as _;
@@ -14,6 +13,7 @@ use super::catalog::Reach;
 use super::regex_sites;
 use super::regex_sites::RegexTool;
 use crate::facts;
+use crate::outside_reads;
 
 /// The key of a stored summary, or the reason that no key exists.
 pub(crate) enum SummaryKey {
@@ -91,10 +91,10 @@ pub(crate) fn update_part(digest: &mut Sha256, part: &[u8]) {
 /// Add the path, size and modification time of an executable, so that a replaced program
 /// changes the digest.
 pub(super) fn update_executable(digest: &mut Sha256, executable: &Path) -> io::Result<()> {
-    let metadata = executable.metadata()?;
+    let identity = outside_reads::identity(executable)?;
     update_part(digest, executable.as_os_str().as_encoded_bytes());
-    digest.update(metadata.len().to_le_bytes());
-    digest.update(metadata.mtime().to_le_bytes());
-    digest.update(metadata.mtime_nsec().to_le_bytes());
+    digest.update(identity.size.to_le_bytes());
+    digest.update(identity.modified.to_le_bytes());
+    digest.update(identity.modified_fraction.to_le_bytes());
     Ok(())
 }

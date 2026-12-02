@@ -1,5 +1,7 @@
 //! Compare the original-site reply with strict proof from the Python ledger.
 
+#[path = "support/ledger_revision.rs"]
+mod ledger_revision;
 mod support;
 
 use std::path::Path;
@@ -7,6 +9,7 @@ use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
+use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -144,7 +147,7 @@ fn assert_site_reply(root: &Path, oracle: &OracleAnswers) -> TestResult<()> {
                 .ok_or("missing oracle finding id")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut reply = site_reply(&finding(root, "rules.json", &ids)?, oracle)?;
+    let mut reply = site_reply(root, &finding(root, "rules.json", &ids)?, oracle)?;
     let findings = reply["findings"]
         .as_array_mut()
         .ok_or("missing finding replies")?;
@@ -188,7 +191,7 @@ fn assert_site_reply_with_policy(root: &Path, oracle: &OracleAnswers) -> TestRes
             .arg(id),
         &[],
     )?;
-    let mut reply = site_reply(&output, oracle)?;
+    let mut reply = site_reply(root, &output, oracle)?;
     let actual = &mut reply["findings"][0];
     assert_eq!(actual["rename_admission"]["status"], "admitted");
     assert_eq!(actual["rename_applied"]["status"], "not_applied");
@@ -205,17 +208,17 @@ fn assert_finding_at_alternate_tip(
     let ledger = root.join(&expected.ledger);
     let before = std::fs::read(&ledger)?;
     let output = finding_in_ledger(root, &expected.ledger, "rules.json", &[id])?;
-    let mut reply = site_reply_at(&output, &expected.synced_tip)?;
+    let mut reply = site_reply_at(&output, &expected.synced_tip, &ledger)?;
     assert_site_fields(&mut reply["findings"][0], &expected.site)?;
     assert_eq!(std::fs::read(ledger)?, before, "the ledger bytes changed");
     Ok(())
 }
 
-fn site_reply(output: &Output, oracle: &OracleAnswers) -> TestResult<Value> {
-    site_reply_at(output, &oracle.synced_tip)
+fn site_reply(root: &Path, output: &Output, oracle: &OracleAnswers) -> TestResult<Value> {
+    site_reply_at(output, &oracle.synced_tip, &root.join("ledger.sqlite"))
 }
 
-fn site_reply_at(output: &Output, synced_tip: &str) -> TestResult<Value> {
+fn site_reply_at(output: &Output, synced_tip: &str, ledger: &Path) -> TestResult<Value> {
     assert!(
         output.status.success(),
         "The finding request did not return original_site: {}",
@@ -226,7 +229,7 @@ fn site_reply_at(output: &Output, synced_tip: &str) -> TestResult<Value> {
     assert_eq!(reply["schema"], 7);
     assert_eq!(
         reply["observed"],
-        json!({"synced_tip":synced_tip, "ledger_revision":"absent"})
+        json!({"synced_tip":synced_tip, "ledger_revision":observed_revision(ledger)?})
     );
     Ok(reply)
 }

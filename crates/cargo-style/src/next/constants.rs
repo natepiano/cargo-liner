@@ -26,7 +26,7 @@ pub(super) const WORKSPACE_BUILD_INPUTS: &[&str] = &[
 pub(crate) const SUBCOMMAND: &str = "next";
 
 // staff authority
-pub(super) const REMOTE_SECONDS_KEY: &str = "REMOTE_SECONDS";
+pub(super) const REMOTE_SECONDS_KEY: &str = "remote_seconds";
 pub(super) const SSH_UNREACHABLE: i32 = 255;
 pub(super) const STAFF_AUTHORITY: &str = "natedev";
 pub(super) const STAFF_CONFIG_ENV: &str = "STAFF_CONFIG";

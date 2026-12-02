@@ -117,15 +117,9 @@ pub(crate) enum FactReading {
 }
 
 pub(crate) enum BlobSource {
-    Utf8 { text: String, syntax: BlobSyntax },
+    Utf8(String),
     NotUtf8(String),
     Missing,
-}
-
-/// Syntax for a source read. `Stored` uses the tokens and declarations from `FactCache`.
-pub(crate) enum BlobSyntax {
-    Stored(Box<StoredSyntax>),
-    Unparsed,
 }
 
 pub(crate) struct StoredSyntax {
@@ -151,20 +145,6 @@ impl CodeIdentity {
 }
 
 impl FactReading {
-    pub(crate) fn into_source(self) -> BlobSource {
-        match self {
-            Self::Read { bundle, .. } => BlobSource::Utf8 {
-                text:   bundle.text,
-                syntax: BlobSyntax::Stored(Box::new(StoredSyntax {
-                    tokens:       bundle.tokens,
-                    declarations: Rc::new(bundle.declarations),
-                })),
-            },
-            Self::MalformedUtf8(bundle) => BlobSource::NotUtf8(bundle.text),
-            Self::MissingBlob => BlobSource::Missing,
-        }
-    }
-
     /// Build each fact family from the same lexical reading.
     pub(crate) fn parse(data: &[u8]) -> Result<Self, Error> {
         let decoded = String::from_utf8_lossy(data);
@@ -311,7 +291,7 @@ fn append_line(lines: &mut String, value: &impl Serialize) -> Result<(), Error> 
 }
 
 /// Port `_rust_code`: retain each token and each inner doc at its token position.
-fn rust_code(
+pub(crate) fn rust_code(
     text: &[char],
     tokens: &[Token],
     comments: &[CommentSpan],

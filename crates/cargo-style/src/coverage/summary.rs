@@ -1,7 +1,5 @@
 //! Key, read and store the coverage of one request shape in the selection database.
 
-use std::fs;
-
 use rusqlite::Connection;
 use serde::Serialize;
 use sha2::Digest as _;
@@ -16,6 +14,7 @@ use super::lint;
 use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
+use crate::outside_reads;
 use crate::sites;
 use crate::sites::SummaryKey;
 
@@ -92,8 +91,8 @@ impl CellSummary {
             None => sites::update_part(&mut digest, b""),
             Some(path) => {
                 sites::update_part(&mut digest, path.as_os_str().as_encoded_bytes());
-                if path.is_file() {
-                    let Ok(bytes) = fs::read(&path) else {
+                if outside_reads::is_file(&path) {
+                    let Ok(bytes) = outside_reads::read(&path) else {
                         return Ok(Self::Unkeyed);
                     };
                     sites::update_part(&mut digest, &bytes);

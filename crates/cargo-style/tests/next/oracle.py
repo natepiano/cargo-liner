@@ -183,6 +183,9 @@ class Case:
 
     def start(self) -> str:
         doc = self.fixture.root.parent / "production.md"
+        # The style configuration reads the receiving checkout from the Git checkout that holds the document.
+        if not (doc.parent / ".git").exists():
+            _ = git(doc.parent, "init", "-q", "-b", "main")
         _ = doc.write_text(f"# Style fixture\n- **Kind:** style\n- **Merge branch:** {STYLE}\n"
                            + f"- **Showrunner checkout:** {self.repo}\n- **Branch point:** main\n", encoding="utf-8")
         owned = style_config.StyleUnitAssignment(UNIT_NAME, self.selection.families, self.limit)
@@ -2492,7 +2495,7 @@ def remote_staff_cases(root: Path, unit: str) -> list[dict[str, object]]:
             "aliases=natedev mac\nnatedev.hosts=natedev\nmac.hosts=mac\n" + platforms, encoding="utf-8")
         staff_config = config / "staff.conf"
         if name != "missing-remote-staff-config":
-            _ = staff_config.write_text("# range: 0.001..\nREMOTE_SECONDS=20\n", encoding="utf-8")
+            _ = staff_config.write_text("# range: 0.001..\nremote_seconds=20\n", encoding="utf-8")
         tools = directory / "bin"
         tools.mkdir()
         if name == "host-override-uses-natedev":
@@ -2504,7 +2507,9 @@ def remote_staff_cases(root: Path, unit: str) -> list[dict[str, object]]:
                            '  *" natedev "*"show --snapshot"*) ;;\n'
                            '  *) exit 97 ;;\nesac\n'
                            'snapshot="${0%/*}/staff-snapshot.json"\n'
-                           '[ -f "$snapshot" ] || exit 255\nexec cat "$snapshot"\n', encoding="utf-8")
+                           '[ -f "$snapshot" ] || exit 255\n'
+                           'case " $* " in *" --gzip "*) gzip -n -c "$snapshot" | base64 | tr -d "\\n"; exit ;; esac\n'
+                           'exec cat "$snapshot"\n', encoding="utf-8")
         ssh.chmod(0o700)
         if name != "staff-authority-unreachable":
             _ = (tools / "staff-snapshot.json").write_text(staff.snapshot().encode(), encoding="utf-8")
@@ -2562,7 +2567,7 @@ def missing_remote_staff_config(case: Case, path: Path) -> dict[str, object]:
                             capture_output=True, text=True, check=False)
     assert result.returncode == 1 and not result.stdout, result
     detail = result.stderr.splitlines()[-1]
-    assert detail.startswith("scripts.lib.conf.Unusable: ") and "REMOTE_SECONDS" in detail, detail
+    assert detail.startswith("scripts.lib.conf.Unusable: ") and "remote_seconds" in detail, detail
     fragments = [str(path), os.strerror(ENOENT)]
     assert all(fragment in detail for fragment in fragments), detail
     return {"name": case.fixture.root.name, "unit": case.unit, "expectation": "refusal",

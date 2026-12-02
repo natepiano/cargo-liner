@@ -178,6 +178,7 @@ def preserve_wal(root: Path, ledger: Path) -> None:
     with closing(sqlite3.connect(writer)) as connection:
         connection.execute("PRAGMA journal_mode = WAL").fetchone()
         with connection:
+            connection.execute("DROP TABLE IF EXISTS ledger_revision")
             connection.execute("CREATE TABLE ledger_revision (revision INTEGER NOT NULL)")
             connection.execute("INSERT INTO ledger_revision VALUES (?)", (REVISION,))
         for suffix in ("", "-wal"):

@@ -1,10 +1,13 @@
 //! Apply the refill order to one ledger snapshot.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 use rusqlite::Connection;
+use sha2::Digest as _;
+use sha2::Sha256;
 
 use super::checkpoint;
 use super::checkpoint::OpenTicketFootprints;
@@ -21,6 +24,7 @@ use super::sync;
 use super::sync::MainChanges;
 use super::take::TicketSelection;
 use super::take::Turn;
+use crate::facts;
 use crate::finding::FilingSites;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -29,6 +33,8 @@ use crate::ledger_read::StoredSync;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::tickets::TicketState;
 use crate::ledger_read::tickets::UnitTickets;
+use crate::outside_reads;
+use crate::outside_reads::RecordedReads;
 use crate::queue;
 use crate::queue::busy::BusyFiles;
 use crate::queue::constants::SCHEMA;
@@ -434,17 +440,65 @@ impl<'a> Refill<'a> {
     }
 }
 
+/// Answer one `next` request. A stored answer for the same request at the same ledger revision
+/// is the reply when each commit resolution and each outside read that it made still give the
+/// same result; otherwise the refill runs and stores its reply.
 pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
+    let mut source = FindingSource::open(&request.repo)?;
+    let revision = source.read_ledger(&request.ledger, |_, connection| {
+        Ok::<_, QueueError>(LedgerRevision::read(connection)?)
+    })?;
+    if let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
+        && let Some(reply) = source.cached_answer(&request.unit, &key)?
+    {
+        queue::reply::write_line(&reply)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    outside_reads::start();
     let state = NextState::read(&request.state, &request.unit)?;
     let catalog = Catalog::read(&request.repo)?;
-    let mut source = FindingSource::open(&request.repo)?;
-    let (reply, code) = source.read_ledger(&request.ledger, |source, connection| {
+    let (reply, code, revision) = source.read_ledger(&request.ledger, |source, connection| {
         let mut refill = Refill::read(connection, &state, &catalog, source)?;
         let outcome = refill.refill(source, request)?;
-        refill.reply(outcome)
+        let revision = LedgerRevision::read(connection)?;
+        let (reply, code) = refill.reply(outcome)?;
+        Ok::<_, QueueError>((reply, code, revision))
     })?;
+    if code == ExitCode::SUCCESS
+        && let RecordedReads::Checkable(reads) = outside_reads::finish()
+        && let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
+    {
+        source.store_answer(&request.unit, &key, &reads, &reply);
+    }
     queue::reply::write_line(&reply)?;
     Ok(code)
+}
+
+/// The key of a stored answer: the request paths, the unit and the ledger revision. A ledger
+/// without a revision gives no key, because no stored answer can prove that it did not change.
+enum AnswerKey {
+    Keyed(String),
+    Unkeyed,
+}
+
+impl AnswerKey {
+    fn new(request: &UnitRequest, revision: &LedgerRevision) -> Self {
+        let LedgerRevision::Revision(revision) = revision else {
+            return Self::Unkeyed;
+        };
+        let mut digest = Sha256::new();
+        for part in [
+            request.repo.as_os_str(),
+            request.ledger.as_os_str(),
+            request.state.as_os_str(),
+            OsStr::new(&request.unit),
+        ] {
+            digest.update(part.as_encoded_bytes());
+            digest.update([0]);
+        }
+        digest.update(revision.to_le_bytes());
+        Self::Keyed(facts::hexadecimal(&digest.finalize()))
+    }
 }
 
 pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {

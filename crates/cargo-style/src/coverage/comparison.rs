@@ -7,7 +7,6 @@ use std::collections::hash_map::Entry;
 use super::CoverageError;
 use super::ledger::Judgment;
 use crate::facts::CodeIdentity;
-use crate::facts::FactReading;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SourceText;
 use crate::finding_source::TreeEntry;
@@ -177,14 +176,9 @@ impl InputComparison {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let source = match source.source(blob)? {
-                    SourceText::Utf8(source) => {
-                        match FactReading::parse(source.lines.text().as_bytes())? {
-                            FactReading::Read {
-                                code_identity: CodeIdentity::Digest(digest),
-                                ..
-                            } => CodeReading::Read(digest),
-                            _ => CodeReading::Unreadable,
-                        }
+                    SourceText::Utf8(source) => match source.code_identity()? {
+                        CodeIdentity::Digest(digest) => CodeReading::Read(digest.clone()),
+                        CodeIdentity::UnreadableTokens => CodeReading::Unreadable,
                     },
                     SourceText::NotUtf8(_) => CodeReading::Unreadable,
                 };

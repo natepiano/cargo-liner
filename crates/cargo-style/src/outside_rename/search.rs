@@ -18,8 +18,8 @@ use super::RenameEvidence;
 use super::RenameProof;
 use super::SourceResult;
 use super::body_comparison;
-use super::body_comparison::ReadableBody;
 use crate::declaration_source::DeclarationFile;
+use crate::declaration_source::ReadableBody;
 use crate::declaration_source::SourceLocation;
 use crate::outside_mapping::MappedSite;
 use crate::outside_mapping::OutsidePatch;
@@ -86,7 +86,7 @@ impl OutsideSearch<'_, '_> {
         }
         let mut examined = Vec::new();
         let mut passing = Vec::new();
-        let old_body = body_comparison::read_body(site.file, old.item);
+        let old_body = site.file.readable_body(old.item);
         for path in self.changed_paths(old.location.path) {
             let file = self.file(self.commit, path, "read candidate declarations")?;
             for (index, item) in file.items().iter().enumerate() {
@@ -103,7 +103,7 @@ impl OutsideSearch<'_, '_> {
                     },
                     item,
                 };
-                let row = self.examine(site, &old_body, candidate, &file, target)?;
+                let row = self.examine(site, old_body, candidate, &file, target)?;
                 if row.checks.is_empty() {
                     passing.push(PassingItem {
                         path,
@@ -166,23 +166,23 @@ impl OutsideSearch<'_, '_> {
         {
             checks.push(OutsideFailure::NotGained);
         }
-        let body = body_comparison::read_body(file, item);
+        let body = file.readable_body(item);
         let old_nonblank_count = match old_body {
-            ReadableBody::Lines(lines) => lines.count,
+            ReadableBody::Lines(lines) => lines.count(),
             ReadableBody::Unreadable => 0,
         };
         let mut unchanged = 0;
         match (old_body, body) {
             (ReadableBody::Lines(old), ReadableBody::Lines(new))
-                if old.count > 0 && new.count > 0 =>
+                if old.count() > 0 && new.count() > 0 =>
             {
                 unchanged = body_comparison::preserved_lines(
                     original.file.name_sites(original.declaration.item),
                     old,
-                    &new,
+                    new,
                     &item.name,
                 );
-                if unchanged < old.count.div_ceil(2) {
+                if unchanged < old.count().div_ceil(2) {
                     checks.push(OutsideFailure::BodyFailed);
                 }
             },

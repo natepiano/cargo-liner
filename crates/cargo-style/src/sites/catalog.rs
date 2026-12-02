@@ -1,7 +1,6 @@
 //! Read current rule pins and resolve member reach from the checkout.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -14,6 +13,10 @@ use super::frontmatter;
 use super::frontmatter::Field;
 use super::frontmatter::Fields;
 use crate::blob_reader::BlobReader;
+use crate::outside_reads;
+use crate::outside_reads::FolderEntry;
+use crate::outside_reads::Links;
+use crate::outside_reads::PathKind;
 use crate::rule_snapshot;
 use crate::rule_snapshot::CandidateSurface;
 use crate::rule_snapshot::Family;
@@ -210,7 +213,7 @@ impl Catalog {
         let directories = children(&docs)?
             .into_iter()
             .map(|path| path.join("style"))
-            .filter(|path| path.is_dir())
+            .filter(|path| outside_reads::is_dir(path))
             .collect::<Vec<_>>();
         if !directories.is_empty() {
             let members = checkout_members(&checkout)?;
@@ -228,9 +231,7 @@ impl Catalog {
                     .iter()
                     .find(|item| {
                         item.package == member
-                            || checkout
-                                .join(&item.directory)
-                                .canonicalize()
+                            || outside_reads::canonicalize(&checkout.join(&item.directory))
                                 .is_ok_and(|path| {
                                     path.file_name().is_some_and(|name| name == member)
                                 })
@@ -319,7 +320,7 @@ impl Rule {
         let relative = path
             .strip_prefix(root)
             .map_err(|error| fail(error.to_string()))?;
-        let bytes = fs::read(&path).map_err(|source| CatalogFailure::Read {
+        let bytes = outside_reads::read(&path).map_err(|source| CatalogFailure::Read {
             path: path.clone(),
             source,
         })?;
@@ -374,11 +375,9 @@ impl Rule {
         {
             return None;
         }
-        let root = self
-            .path
-            .ancestors()
-            .skip(1)
-            .find(|path| path.join(".git").exists())?;
+        let root = self.path.ancestors().skip(1).find(|path| {
+            outside_reads::path_kind(&path.join(".git"), Links::Follow) != PathKind::Absent
+        })?;
         let bytes = BlobReader::open(root).ok()?.raw_bytes(pin).ok()??;
         let text = std::str::from_utf8(&bytes).ok()?;
         let fields = frontmatter::parse(text).ok()?;
@@ -419,11 +418,15 @@ fn add_rules(
 }
 
 fn global_root() -> Result<PathBuf, CatalogFailure> {
-    let root = std::env::var_os("STYLE_HISTORY_NATE_STYLE_DIR").map_or_else(
-        || dirs::home_dir().unwrap_or_default().join("rust/nate_style"),
+    let root = outside_reads::var_os("STYLE_HISTORY_NATE_STYLE_DIR").map_or_else(
+        || {
+            outside_reads::home_dir()
+                .unwrap_or_default()
+                .join("rust/nate_style")
+        },
         PathBuf::from,
     );
-    match fs::canonicalize(&root) {
+    match outside_reads::canonicalize(&root) {
         Ok(root) => Ok(root),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             std::path::absolute(&root).map_err(|source| CatalogFailure::Read { path: root, source })
@@ -433,36 +436,43 @@ fn global_root() -> Result<PathBuf, CatalogFailure> {
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, CatalogFailure> {
-    path.canonicalize().map_err(|source| CatalogFailure::Read {
+    outside_reads::canonicalize(path).map_err(|source| CatalogFailure::Read {
         path: path.to_owned(),
         source,
     })
 }
 
 fn children(directory: &Path) -> Result<Vec<PathBuf>, CatalogFailure> {
-    let read = |source| CatalogFailure::Read {
-        path: directory.to_owned(),
-        source,
-    };
-    let entries = match fs::read_dir(directory) {
+    Ok(entries(directory)?
+        .into_iter()
+        .map(|entry| entry.path)
+        .collect())
+}
+
+/// The entries of `directory` in path order, or none when it is absent.
+fn entries(directory: &Path) -> Result<Vec<FolderEntry>, CatalogFailure> {
+    let mut entries = match outside_reads::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
             return Ok(Vec::new());
         },
-        Err(error) => return Err(read(error)),
+        Err(source) => {
+            return Err(CatalogFailure::Read {
+                path: directory.to_owned(),
+                source,
+            });
+        },
     };
-    let mut paths = entries
-        .map(|entry| entry.map(|entry| entry.path()).map_err(read))
-        .collect::<Result<Vec<_>, _>>()?;
-    paths.sort_unstable();
-    Ok(paths)
+    entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(entries)
 }
 
 fn markdown(directory: &Path) -> Result<Vec<PathBuf>, CatalogFailure> {
     Ok(children(directory)?
         .into_iter()
         .filter(|path| {
-            path.extension().is_some_and(|extension| extension == "md") && path.is_file()
+            path.extension().is_some_and(|extension| extension == "md")
+                && outside_reads::is_file(path)
         })
         .collect())
 }
@@ -670,22 +680,24 @@ fn checkout_members(root: &Path) -> Result<Vec<WorkspaceMember>, CatalogFailure>
     let mut directories = vec![root.to_owned()];
     let mut manifests = BTreeMap::new();
     while let Some(directory) = directories.pop() {
-        for path in children(&directory)? {
-            if path
-                .symlink_metadata()
-                .is_ok_and(|metadata| metadata.is_dir())
-            {
+        for entry in entries(&directory)? {
+            let path = entry.path;
+            if entry.kind == PathKind::Folder {
                 directories.push(path);
-            } else if path.file_name().is_some_and(|name| name == "Cargo.toml") && path.is_file() {
+            } else if path.file_name().is_some_and(|name| name == "Cargo.toml")
+                && outside_reads::is_file(&path)
+            {
                 let relative = directory.strip_prefix(root).unwrap_or(&directory);
                 let name = if relative.as_os_str().is_empty() {
                     ".".to_owned()
                 } else {
                     relative.to_string_lossy().into_owned()
                 };
-                let text = fs::read_to_string(&path).map_err(|source| CatalogFailure::Read {
-                    path: path.clone(),
-                    source,
+                let text = outside_reads::read_to_string(&path).map_err(|source| {
+                    CatalogFailure::Read {
+                        path: path.clone(),
+                        source,
+                    }
                 })?;
                 let _ = manifests.insert(name, text);
             }
