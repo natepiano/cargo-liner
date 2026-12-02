@@ -263,7 +263,14 @@ impl<'a> FindingSource<'a> {
         branch: &str,
     ) -> Result<&CommitResolution, FindingSourceFailure> {
         let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
-        let remotes = successful("remote", git(self.repo, "remote", &[])?)?;
+        let remotes = successful(
+            "remote",
+            outside_reads::output(Command::new("git").arg("-C").arg(self.repo).arg("remote"))
+                .map_err(|source| FindingSourceFailure::GitStart {
+                    command: "remote",
+                    source,
+                })?,
+        )?;
         if git_text("remote", &remotes)?
             .lines()
             .any(|name| name == "origin")
@@ -831,12 +838,18 @@ impl<'a> FindingSource<'a> {
         worktree: &Path,
         commit: &str,
     ) -> Result<bool, FindingSourceFailure> {
-        let answer = git(
-            worktree,
+        let status = outside_reads::status(Command::new("git").arg("-C").arg(worktree).args([
             "merge-base",
-            &["--is-ancestor", "--", commit, "HEAD"],
-        )?;
-        Ok(answer.status.success())
+            "--is-ancestor",
+            "--",
+            commit,
+            "HEAD",
+        ]))
+        .map_err(|source| FindingSourceFailure::GitStart {
+            command: "merge-base",
+            source,
+        })?;
+        Ok(status.success())
     }
 
     pub(crate) fn changed_paths(

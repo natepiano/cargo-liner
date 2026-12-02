@@ -65,6 +65,11 @@ pub(crate) fn read(repo: &Path, arguments: &[&str]) -> io::Result<Vec<u8>> {
     contents(output)
 }
 
+/// Run `git` with `arguments` as a recorded outside read: a stored answer runs it again.
+pub(crate) fn read_recorded(repo: &Path, arguments: &[&str]) -> io::Result<Vec<u8>> {
+    contents(outside_reads::output(command(repo).args(arguments))?)
+}
+
 pub(crate) fn blob(repo: &Path, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
     let mut input = tempfile::tempfile()?;
     writeln!(input, "{id}")?;

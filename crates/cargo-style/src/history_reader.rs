@@ -4,6 +4,9 @@ use gix::Repository;
 
 use crate::commit_ancestry::Ancestry;
 use crate::commit_ancestry::CommitAncestry;
+use crate::outside_reads;
+use crate::outside_reads::Links;
+use crate::outside_reads::PathKind;
 use crate::tree_changes;
 use crate::tree_changes::TreeChanges;
 
@@ -20,7 +23,11 @@ pub(crate) enum HistoryReader {
 
 impl HistoryReader {
     pub(crate) fn open(repository: Repository, replacements_possible: bool) -> Self {
-        let grafted = repository.common_dir().join("info/grafts").exists();
+        let common = repository.common_dir();
+        let grafted = outside_reads::path_kind(&common.join("info/grafts"), Links::Follow)
+            != PathKind::Absent;
+        // Record the shallow file, which `is_shallow` reads.
+        let _ = outside_reads::path_kind(&common.join("shallow"), Links::Follow);
         // A shallow check that fails counts as shallow: `git` then decides.
         let shallow = !matches!(repository.is_shallow(), Ok(false));
         if replacements_possible || grafted || shallow {
