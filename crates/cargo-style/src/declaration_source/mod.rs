@@ -1,5 +1,6 @@
 //! Read committed declarations for finding proofs.
 
+mod body_lines;
 mod file_module;
 mod normalized_source;
 mod statement_location;
@@ -10,11 +11,13 @@ use std::collections::hash_map::Entry;
 use std::ptr;
 use std::rc::Rc;
 
+pub(crate) use self::body_lines::BodyLines;
+pub(crate) use self::body_lines::ReadableBody;
 pub(crate) use self::file_module::FileModule;
 use self::file_module::FileModules;
 use self::file_module::PlainLinks;
 pub(crate) use self::file_module::SourceLocation;
-pub(crate) use self::normalized_source::NormalizedSlice;
+use self::normalized_source::NormalizedSlice;
 use self::normalized_source::NormalizedSource;
 pub(crate) use self::statement_location::StatementLocation;
 pub(crate) use self::statement_location::StatementRefusal;
@@ -71,14 +74,15 @@ impl DeclarationText {
 }
 
 pub(crate) struct DeclarationFile {
-    source:       DeclarationText,
-    words:        Vec<String>,
-    word_lines:   Vec<usize>,
-    links:        OnceCell<PlainLinks>,
-    statements:   OnceCell<StatementTokens>,
-    normalized:   NormalizedSource,
-    item_indexes: OnceCell<HashMap<*const DeclaredItem, usize>>,
-    bodies:       OnceCell<BodyFacts>,
+    source:          DeclarationText,
+    words:           Vec<String>,
+    word_lines:      Vec<usize>,
+    links:           OnceCell<PlainLinks>,
+    statements:      OnceCell<StatementTokens>,
+    normalized:      NormalizedSource,
+    item_indexes:    OnceCell<HashMap<*const DeclaredItem, usize>>,
+    bodies:          OnceCell<BodyFacts>,
+    readable_bodies: OnceCell<Vec<OnceCell<ReadableBody>>>,
 }
 
 impl DeclarationSource {
@@ -158,9 +162,9 @@ impl DeclarationFile {
         }
     }
 
-    pub(crate) fn tokens(&self) -> &[Token] { &self.source.syntax().tokens }
+    fn tokens(&self) -> &[Token] { &self.source.syntax().tokens }
 
-    pub(crate) fn body_facts(&self) -> &BodyFacts {
+    fn body_facts(&self) -> &BodyFacts {
         self.bodies.get_or_init(|| {
             let characters = self.lines().text().chars().collect::<Vec<_>>();
             name_sites::read_facts(&characters, self.declared(), self.tokens())
@@ -231,6 +235,7 @@ impl From<DeclarationText> for DeclarationFile {
             normalized: NormalizedSource::default(),
             item_indexes: OnceCell::new(),
             bodies: OnceCell::new(),
+            readable_bodies: OnceCell::new(),
         }
     }
 }

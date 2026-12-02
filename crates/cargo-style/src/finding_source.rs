@@ -20,17 +20,21 @@ use std::string::FromUtf8Error;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Error as JsonError;
 
 use crate::blob_reader::BlobReader;
+use crate::commit_ancestry::Ancestry;
 use crate::declarations;
 use crate::error::ReaderError;
 use crate::fact_store::CachedCells;
 use crate::fact_store::CachedFact;
 use crate::fact_store::CellRow;
 use crate::fact_store::FactCache;
+use crate::facts;
 use crate::facts::BlobSource;
-use crate::facts::BlobSyntax;
+use crate::facts::CodeIdentity;
 use crate::facts::StoredSyntax;
+use crate::history_reader::HistoryReader;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerSnapshot;
 use crate::source_lines::LineContinuity;
@@ -42,6 +46,9 @@ use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
 use crate::tip_view::WorkspaceReadFailure;
 use crate::tokenizer;
+use crate::tokenizer::CommentSpan;
+use crate::tokenizer::TokenReading;
+use crate::tree_changes::TreeChanges;
 
 struct ReadTree {
     id:    String,
@@ -58,6 +65,7 @@ pub(crate) struct FindingSource<'a> {
     sources:       HashMap<String, SourceText>,
     tips:          HashMap<String, Rc<RepositoryTip>>,
     raw_blobs:     HashMap<String, Vec<u8>>,
+    history:       HistoryReader,
     ancestors:     HashMap<(String, String), bool>,
     patches:       HashMap<(String, String, String), MyersPatch>,
     changes:       HashMap<(String, String), Rc<HashSet<String>>>,
@@ -202,9 +210,11 @@ impl<'a> FindingSource<'a> {
     pub(crate) fn open(repo: &'a Path) -> Result<Self, FindingSourceFailure> {
         let blob_reader = BlobReader::open(repo)?;
         let fact_cache = blob_reader.existing_fact_cache();
+        let history = blob_reader.history_reader();
         Ok(Self {
             repo,
             blob_reader,
+            history,
             fact_cache,
             commits: HashMap::new(),
             trees: HashMap::new(),
@@ -592,10 +602,8 @@ impl<'a> FindingSource<'a> {
         Ok(match self.sources.entry(blob.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let source = match self.blob_reader.source(blob, &mut self.fact_cache)? {
-                    BlobSource::Utf8 { text, syntax } => {
-                        SourceText::Utf8(Rc::new(Utf8Source::new(text, syntax)))
-                    },
+                let source = match self.blob_reader.source(blob)? {
+                    BlobSource::Utf8(text) => SourceText::Utf8(Rc::new(Utf8Source::new(text))),
                     BlobSource::NotUtf8(text) => SourceText::NotUtf8(text),
                     BlobSource::Missing => {
                         return Err(FindingSourceFailure::MissingBlob(blob.to_owned()));
@@ -769,17 +777,22 @@ impl<'a> FindingSource<'a> {
         let paths = match self.changes.entry((read.to_owned(), tip.to_owned())) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let output = git(
-                    self.repo,
-                    "diff",
-                    &["--no-renames", "--name-only", "-z", read, tip],
-                )?;
-                let bytes = successful("diff", output)?;
-                let paths = git_text("diff", &bytes)?
-                    .split('\0')
-                    .filter(|path| !path.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+                let paths = match self.history.changed_paths(read, tip) {
+                    TreeChanges::Listed(paths) => paths,
+                    TreeChanges::Unproved => {
+                        let output = git(
+                            self.repo,
+                            "diff",
+                            &["--no-renames", "--name-only", "-z", read, tip],
+                        )?;
+                        let bytes = successful("diff", output)?;
+                        git_text("diff", &bytes)?
+                            .split('\0')
+                            .filter(|path| !path.is_empty())
+                            .map(str::to_owned)
+                            .collect()
+                    },
+                };
                 entry.insert(Rc::new(paths))
             },
         };
@@ -835,12 +848,18 @@ impl<'a> FindingSource<'a> {
         if let Some(&answer) = self.ancestors.get(&key) {
             return Ok(answer);
         }
-        let output = git(self.repo, "merge-base", &["--is-ancestor", base, tip])?;
-        let answer = if output.status.code() == Some(1) {
-            false
-        } else {
-            let _ = successful("merge-base", output)?;
-            true
+        let answer = match self.history.ancestry(base, tip) {
+            Ancestry::Ancestor => true,
+            Ancestry::NotAncestor => false,
+            Ancestry::Unproved => {
+                let output = git(self.repo, "merge-base", &["--is-ancestor", base, tip])?;
+                if output.status.code() == Some(1) {
+                    false
+                } else {
+                    let _ = successful("merge-base", output)?;
+                    true
+                }
+            },
         };
         self.ancestors.insert(key, answer);
         Ok(answer)
@@ -930,32 +949,51 @@ pub(crate) enum SourceText {
 
 pub(crate) struct Utf8Source {
     pub(crate) lines: SourceLines,
-    syntax:           BlobSyntax,
-    parsed:           OnceCell<StoredSyntax>,
+    parsed:           OnceCell<ParsedSyntax>,
+    code_identity:    OnceCell<CodeIdentity>,
+}
+
+/// The syntax of a source, with the comments its code identity reads.
+struct ParsedSyntax {
+    syntax:   StoredSyntax,
+    comments: Vec<CommentSpan>,
 }
 
 impl Utf8Source {
-    pub(crate) fn new(text: String, syntax: BlobSyntax) -> Self {
+    pub(crate) fn new(text: String) -> Self {
         Self {
-            lines: text.into(),
-            syntax,
-            parsed: OnceCell::new(),
+            lines:         text.into(),
+            parsed:        OnceCell::new(),
+            code_identity: OnceCell::new(),
         }
     }
 
-    pub(crate) fn parsed_syntax(&self) -> &StoredSyntax {
-        match &self.syntax {
-            BlobSyntax::Stored(syntax) => syntax,
-            BlobSyntax::Unparsed => self.parsed.get_or_init(|| {
-                let chars: Vec<_> = self.lines.text().chars().collect();
-                let tokens = tokenizer::read_with_comments(&chars).tokens;
-                let declarations = Rc::new(declarations::read_tokens(&tokens));
-                StoredSyntax {
+    pub(crate) fn parsed_syntax(&self) -> &StoredSyntax { &self.parse().syntax }
+
+    /// The Rust code identity, from the one lexical reading of the text.
+    pub(crate) fn code_identity(&self) -> Result<&CodeIdentity, JsonError> {
+        if let Some(code_identity) = self.code_identity.get() {
+            return Ok(code_identity);
+        }
+        let parsed = self.parse();
+        let chars: Vec<_> = self.lines.text().chars().collect();
+        let code_identity = facts::rust_code(&chars, &parsed.syntax.tokens, &parsed.comments)?;
+        Ok(self.code_identity.get_or_init(|| code_identity))
+    }
+
+    fn parse(&self) -> &ParsedSyntax {
+        self.parsed.get_or_init(|| {
+            let chars: Vec<_> = self.lines.text().chars().collect();
+            let TokenReading { tokens, comments } = tokenizer::read_with_comments(&chars);
+            let declarations = Rc::new(declarations::read_tokens(&tokens));
+            ParsedSyntax {
+                syntax: StoredSyntax {
                     tokens,
                     declarations,
-                }
-            }),
-        }
+                },
+                comments,
+            }
+        })
     }
 }
 

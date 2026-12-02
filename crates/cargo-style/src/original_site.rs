@@ -9,7 +9,6 @@ use serde::Serializer;
 use serde_json::Error as JsonError;
 
 use crate::enclosing_items::UnreadableItems;
-use crate::facts::BlobSyntax;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_anchor::NeedsJudgmentReason;
 use crate::finding_anchor::ResolvedAnchor;
@@ -290,7 +289,7 @@ impl SiteReader {
                         SourceText::Utf8(source) => Rc::clone(source),
                         SourceText::NotUtf8(_) => return Err(SiteRefusal::UnreadableProof.into()),
                     },
-                    None => Rc::new(Utf8Source::new(String::new(), BlobSyntax::Unparsed)),
+                    None => Rc::new(Utf8Source::new(String::new())),
                 };
                 entry.insert(SourceSites::read(text).map(Rc::new))
             },

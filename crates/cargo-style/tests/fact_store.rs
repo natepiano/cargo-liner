@@ -118,7 +118,7 @@ fn rows(database: &Path) -> TestResult<Vec<StoredBlobFacts>> {
     let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut statement = connection.prepare(
         "SELECT blob_id, reader_version, CAST(reading AS TEXT)
-         FROM blob_facts ORDER BY blob_id, reader_version",
+         FROM blob_readings ORDER BY blob_id, reader_version",
     )?;
     let rows = statement.query_map([], |row| {
         Ok(StoredBlobFacts {
@@ -273,7 +273,7 @@ fn changing_the_stored_reader_version_causes_a_cache_miss() -> TestResult<()> {
         let connection = Connection::open(fixture.database())?;
         assert_eq!(
             connection.execute(
-                "UPDATE blob_facts SET reader_version = ?1",
+                "UPDATE blob_readings SET reader_version = ?1",
                 [previous_version]
             )?,
             1,

@@ -13,7 +13,7 @@ pub(super) struct NormalizedSource {
     offsets: OnceCell<Vec<usize>>,
 }
 
-pub(crate) enum NormalizedSlice<'a> {
+pub(super) enum NormalizedSlice<'a> {
     Text(&'a str),
     Unavailable,
 }
@@ -33,7 +33,7 @@ impl DeclarationFile {
         })
     }
 
-    pub(crate) fn normalized_slice(&self, range: Range<usize>) -> NormalizedSlice<'_> {
+    pub(super) fn normalized_slice(&self, range: Range<usize>) -> NormalizedSlice<'_> {
         let text = self.normalized_text();
         let offsets = self.normalized.offsets.get_or_init(|| {
             text.char_indices()

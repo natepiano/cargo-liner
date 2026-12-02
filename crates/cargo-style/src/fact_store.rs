@@ -31,43 +31,46 @@ pub(crate) struct FactStore {
     database:       Connection,
     reader_version: ReaderVersion,
     access:         FactStoreAccess,
-    tables:         SummaryTables,
+    tables:         StoreTables,
 }
 
-/// Whether the database holds a summary table. An older cache lacks it.
+/// Whether the database holds a table. An older cache lacks it.
 #[derive(Clone, Copy)]
-enum SummaryTable {
+enum StoreTable {
     Present,
     Absent,
 }
 
 #[derive(Clone, Copy)]
-struct SummaryTables {
-    membership: SummaryTable,
-    cells:      SummaryTable,
+struct StoreTables {
+    facts:      StoreTable,
+    membership: StoreTable,
+    cells:      StoreTable,
 }
 
-impl SummaryTables {
+impl StoreTables {
     const CREATED: Self = Self {
-        membership: SummaryTable::Present,
-        cells:      SummaryTable::Present,
+        facts:      StoreTable::Present,
+        membership: StoreTable::Present,
+        cells:      StoreTable::Present,
     };
 
     fn read(database: &Connection) -> Result<Self, CacheFailure> {
-        let state = |name: &str| -> Result<SummaryTable, CacheFailure> {
+        let state = |name: &str| -> Result<StoreTable, CacheFailure> {
             Ok(
                 if database
                     .query_row(SELECT_TABLE, [name], |_| Ok(()))
                     .optional()?
                     .is_some()
                 {
-                    SummaryTable::Present
+                    StoreTable::Present
                 } else {
-                    SummaryTable::Absent
+                    StoreTable::Absent
                 },
             )
         };
         Ok(Self {
+            facts:      state(FACT_TABLE)?,
             membership: state(MEMBERSHIP_TABLE)?,
             cells:      state(CELL_TABLE)?,
         })
@@ -114,16 +117,39 @@ impl FactStoreAccess {
     }
 }
 
-const CREATE_FACTS: &str = "CREATE TABLE IF NOT EXISTS blob_facts (
+// A reading is often hundreds of kilobytes, so the table keeps its rowid: a seek in the small
+// unique index then reads one reading. A WITHOUT ROWID table compared whole overflowing
+// readings at each step of a seek, about ten readings for each lookup.
+const CREATE_FACTS: &str = "CREATE TABLE IF NOT EXISTS blob_readings (
     blob_id TEXT NOT NULL,
     reader_version TEXT NOT NULL,
     reading TEXT NOT NULL,
-    PRIMARY KEY (blob_id, reader_version)
-) WITHOUT ROWID";
+    UNIQUE (blob_id, reader_version)
+)";
+const FACT_TABLE: &str = "blob_readings";
+// The WITHOUT ROWID table of earlier programs. The store is derived, so its rows are dropped.
+const DROP_OLD_FACT_TABLE: &str = "DROP TABLE IF EXISTS blob_facts";
 const SELECT_FACT: &str =
-    "SELECT reading FROM blob_facts WHERE blob_id = ?1 AND reader_version = ?2";
+    "SELECT reading FROM blob_readings WHERE blob_id = ?1 AND reader_version = ?2";
 const INSERT_FACT: &str =
-    "INSERT OR IGNORE INTO blob_facts (blob_id, reader_version, reading) VALUES (?1, ?2, ?3)";
+    "INSERT OR IGNORE INTO blob_readings (blob_id, reader_version, reading) VALUES (?1, ?2, ?3)";
+/// How many reader versions keep their blob facts. The installed program and one branch build
+/// share the store, and each version stores a full set of facts.
+const KEPT_READER_VERSIONS: i64 = 2;
+const CREATE_READER_VERSIONS: &str = "CREATE TABLE IF NOT EXISTS reader_versions (
+    reader_version TEXT PRIMARY KEY,
+    last_use INTEGER NOT NULL
+) WITHOUT ROWID";
+const SELECT_READER_VERSION: &str = "SELECT 1 FROM reader_versions WHERE reader_version = ?1";
+// A counter orders the uses, so a clock change cannot reorder them.
+const RECORD_READER_USE: &str = "INSERT INTO reader_versions (reader_version, last_use) \
+     VALUES (?1, (SELECT coalesce(max(last_use), 0) + 1 FROM reader_versions)) \
+     ON CONFLICT (reader_version) DO UPDATE SET last_use = excluded.last_use";
+const FORGET_OLD_READER_VERSIONS: &str = "DELETE FROM reader_versions WHERE reader_version NOT IN \
+     (SELECT reader_version FROM reader_versions ORDER BY last_use DESC LIMIT ?1)";
+// This also removes the facts of a version that the table does not hold.
+const DELETE_OLD_FACTS: &str = "DELETE FROM blob_readings WHERE reader_version NOT IN \
+     (SELECT reader_version FROM reader_versions)";
 const CREATE_MEMBERSHIP: &str = "CREATE TABLE IF NOT EXISTS membership_summaries (
     summary_key TEXT NOT NULL,
     program_version TEXT NOT NULL,
@@ -305,17 +331,19 @@ impl FactStore {
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory)?;
         }
-        let database = Connection::open(path)?;
+        let mut database = Connection::open(path)?;
         database.busy_timeout(BUSY_TIMEOUT)?;
         enable_wal(&database)?;
+        database.execute_batch(DROP_OLD_FACT_TABLE)?;
         database.execute_batch(CREATE_FACTS)?;
         database.execute_batch(CREATE_MEMBERSHIP)?;
         database.execute_batch(CREATE_CELLS)?;
+        record_reader_use(&mut database, ReaderVersion::CURRENT.0)?;
         Ok(Self {
             database,
             reader_version: ReaderVersion::CURRENT,
             access: FactStoreAccess::Writable,
-            tables: SummaryTables::CREATED,
+            tables: StoreTables::CREATED,
         })
     }
 
@@ -326,7 +354,7 @@ impl FactStore {
             return Err(CacheFailure::CacheChanged);
         }
         let database = sqlite_read::open_read_only(&path, DatabaseReadMode::Immutable)?;
-        let tables = SummaryTables::read(&database)?;
+        let tables = StoreTables::read(&database)?;
         Ok(Self {
             database,
             reader_version: ReaderVersion::CURRENT,
@@ -339,7 +367,7 @@ impl FactStore {
     }
 
     fn lookup_membership(&self, key: &str) -> Result<CachedFact, CacheFailure> {
-        if matches!(self.tables.membership, SummaryTable::Absent) {
+        if matches!(self.tables.membership, StoreTable::Absent) {
             return Ok(CachedFact::Missing);
         }
         self.access.verify()?;
@@ -366,7 +394,7 @@ impl FactStore {
     }
 
     fn lookup_cells(&self, request: &str, key: &str) -> Result<CachedCells, CacheFailure> {
-        if matches!(self.tables.cells, SummaryTable::Absent) {
+        if matches!(self.tables.cells, StoreTable::Absent) {
             return Ok(CachedCells::Missing);
         }
         self.access.verify()?;
@@ -400,6 +428,9 @@ impl FactStore {
     }
 
     fn lookup(&self, blob: ObjectId) -> Result<CachedFact, CacheFailure> {
+        if matches!(self.tables.facts, StoreTable::Absent) {
+            return Ok(CachedFact::Missing);
+        }
         self.access.verify()?;
         let mut select = self.database.prepare_cached(SELECT_FACT)?;
         let reading = select
@@ -431,6 +462,24 @@ impl FactStore {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// Record a use of `version`. When the version is new to the store, keep the facts of only the
+/// most recently used versions, so that each new program does not add a full set of facts.
+fn record_reader_use(database: &mut Connection, version: &str) -> Result<(), CacheFailure> {
+    let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute_batch(CREATE_READER_VERSIONS)?;
+    let known = transaction
+        .query_row(SELECT_READER_VERSION, [version], |_| Ok(()))
+        .optional()?
+        .is_some();
+    let _ = transaction.execute(RECORD_READER_USE, [version])?;
+    if !known {
+        let _ = transaction.execute(FORGET_OLD_READER_VERSIONS, [KEPT_READER_VERSIONS])?;
+        let _ = transaction.execute(DELETE_OLD_FACTS, [])?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 fn database_path(common_dir: &Path) -> io::Result<PathBuf> {
@@ -499,10 +548,11 @@ mod tests {
     use super::FactStoreAccess;
     use super::NewFactRow;
     use super::ReaderVersion;
-    use super::SummaryTable;
-    use super::SummaryTables;
+    use super::StoreTable;
+    use super::StoreTables;
     use super::enable_wal;
     use super::expand_home;
+    use super::record_reader_use;
     use crate::cache_constants::FACT_DATABASE_NAME;
     use crate::facts::FactReading;
 
@@ -544,9 +594,10 @@ mod tests {
                 database,
                 reader_version: ReaderVersion::CURRENT,
                 access: FactStoreAccess::Writable,
-                tables: SummaryTables {
-                    membership: SummaryTable::Absent,
-                    cells:      SummaryTable::Absent,
+                tables: StoreTables {
+                    facts:      StoreTable::Present,
+                    membership: StoreTable::Absent,
+                    cells:      StoreTable::Absent,
                 },
             })
         };
@@ -578,6 +629,39 @@ mod tests {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn stored_versions(database: &Connection) -> Result<Vec<String>, rusqlite::Error> {
+        database
+            .prepare("SELECT DISTINCT reader_version FROM blob_readings ORDER BY reader_version")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    }
+
+    #[test]
+    fn a_new_reader_version_keeps_the_facts_of_the_two_most_recent_versions()
+    -> Result<(), Box<dyn Error>> {
+        let mut database = Connection::open_in_memory()?;
+        database.execute_batch(CREATE_FACTS)?;
+        // Facts from before the version table existed belong to no recorded version.
+        database.execute_batch(
+            "INSERT INTO blob_readings VALUES ('blob', 'old', '{}'), ('blob', 'a', '{}'), \
+                                           ('blob', 'b', '{}'), ('blob', 'c', '{}')",
+        )?;
+
+        record_reader_use(&mut database, "a")?;
+        assert_eq!(stored_versions(&database)?, ["a"]);
+        record_reader_use(&mut database, "a")?;
+        database.execute_batch("INSERT INTO blob_readings VALUES ('blob', 'b', '{}')")?;
+        record_reader_use(&mut database, "b")?;
+        assert_eq!(stored_versions(&database)?, ["a", "b"]);
+
+        // A known version only records its use, so "a" is now the most recent.
+        record_reader_use(&mut database, "a")?;
+        database.execute_batch("INSERT INTO blob_readings VALUES ('blob', 'c', '{}')")?;
+        record_reader_use(&mut database, "c")?;
+        assert_eq!(stored_versions(&database)?, ["a", "c"]);
         Ok(())
     }
 }

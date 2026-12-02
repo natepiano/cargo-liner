@@ -350,21 +350,23 @@ fn assert_cached_finding(fixture: &AnchorFixture) -> TestResult<()> {
     assert_eq!(warm.stdout, cold.stdout);
     assert_directory_bytes(&state, &before)?;
 
-    assert_cached_text_is_used(&cache, &blob, read)?;
+    assert_cached_text_is_ignored(&cache, &blob, &warm, read)?;
     assert!(!marker.exists(), "finding invoked git cat-file");
     Ok(())
 }
 
-fn assert_cached_text_is_used(
+fn assert_cached_text_is_ignored(
     cache: &Path,
     blob: &str,
+    warm: &Output,
     read: impl FnOnce() -> TestResult<Output>,
 ) -> TestResult<()> {
-    // Change only the cached text to prove that the warm reader uses it.
+    // Change only the cached text to prove that the reader reads the object database, not the
+    // stored reading: lexing the text costs less than decoding the reading.
     {
         let database = Connection::open(cache)?;
         let mut reading: Value = serde_json::from_str(&database.query_row(
-            "SELECT reading FROM blob_facts WHERE blob_id = ?1",
+            "SELECT reading FROM blob_readings WHERE blob_id = ?1",
             [blob],
             |row| row.get::<_, String>(0),
         )?)?;
@@ -372,7 +374,7 @@ fn assert_cached_text_is_used(
         reading["read"]["bundle"]["text"] = json!("text absent from both commits");
         assert_eq!(
             database.execute(
-                "UPDATE blob_facts SET reading = ?1 WHERE blob_id = ?2",
+                "UPDATE blob_readings SET reading = ?1 WHERE blob_id = ?2",
                 params![serde_json::to_string(&reading)?, blob],
             )?,
             1
@@ -380,11 +382,7 @@ fn assert_cached_text_is_used(
     }
     let altered = read()?;
     assert!(altered.status.success());
-    let reply: Value = serde_json::from_slice(&altered.stdout)?;
-    assert_eq!(
-        reply["findings"][0]["reason"],
-        "no source anchor matches the stored coordinate"
-    );
+    assert_eq!(altered.stdout, warm.stdout);
     Ok(())
 }
 
