@@ -646,6 +646,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-tonnage"
+version = "0.1.0-dev"
+dependencies = [
+ "libc",
+ "rustc-hash",
+ "rustix",
+ "tempfile",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "cargo_metadata"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

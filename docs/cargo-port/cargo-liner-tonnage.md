@@ -7,6 +7,7 @@
 ## Delegation Context
 
 - **Project:** `crates/cargo-tonnage` (new) — a service that walks each configured drive once, then follows changes with fanotify. It writes every folder of 256 MiB or more to one JSON file.
+- **Project started:** 2026-12-01T23:47:51.147+00:00
 - **Stack:** Rust edition 2024, toolchain from `rust-toolchain.toml`. `rustix` 1.1 (`fs`, `mount`, `system`), `libc` 0.2.189 (fanotify and file handles), `clap`, `serde`, `serde_json`, `toml`, `rustc-hash`, `tempfile`. No `tui_pane` dependency: the service has no screen.
 - **Layout:** `crates/cargo-tonnage/src/{main,cli,config,constants}.rs`, `src/scan/`, `src/tree/`, `src/drive/`, `src/follow/`, `src/output/`, `src/control/`, `crates/cargo-tonnage/tests/`.
 - **Key files:**
@@ -50,7 +51,7 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 
 ## Phases
 
-### Phase 1 — Folder tree and folder scan  · status: todo
+### Phase 1 — Folder tree and folder scan  · status: done
 
 **Depends on:** none
 
@@ -157,6 +158,7 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 5. `drive::DriveWorker` is one thread for each drive. It owns the tree, the root and the walk, with no locks on the tree. It receives `DriveCommand::Rewalk`. During a walk it sends a report each `settle_seconds`. After a walk it sends `Ready`. A failure to open the drive sends `Error`, and the thread tries again at each rewalk.
 6. `control::ControlSocket` binds `<runtime_directory>/control.sock`, mode 0600, and removes a stale socket first only when a connect to it is refused. One request is one line: `rewalk` or `rewalk <mount>`. The answer is `ok` or `error: <one line>`. A client that sends nothing within 1 s is closed, so one client cannot stop the next.
 7. `rewalk` connects, sends, reads the answer, prints an error on stderr and exits 1, or exits 0.
+8. The phase 2 checkpoint notice carries the NixOS text of Phase 4 Spec 1: the package, `/etc/cargo-tonnage.toml` and the service. The nixos owner then has it before Phase 3 is on main. (dwight, 2026-12-01 19:00 EST; agreed by the unit.)
 
 **Files:**
 - `crates/cargo-tonnage/src/cli.rs` — commands and configuration
@@ -248,7 +250,7 @@ One more test has `#[ignore]` with its reason (kernel 6.16 or later and user nam
 
 **Spec:**
 
-1. The NixOS part is outside this repository. The nixos owner adds a package in the form of `modules/common/pkgs/cargo-tile.nix` (`-p cargo-tonnage`, pinned `cargo-liner` input), `/etc/cargo-tonnage.toml`, and a service. nate rebuilds. The service: `User = natepiano`; `AmbientCapabilities` and `CapabilityBoundingSet` = `CAP_SYS_ADMIN CAP_DAC_READ_SEARCH`; `NoNewPrivileges = true`; `RuntimeDirectory = cargo-tonnage`; `RuntimeDirectoryMode = 0755` (report unit, 2026-12-01); `Restart = on-failure`; `Nice = 10`; `IOSchedulingClass = idle`; `MemoryMax = 2G`. The binary is in the Nix store, because a program of natepiano must not change a file that runs with `CAP_SYS_ADMIN`.
+1. The NixOS part is outside this repository. The phase 2 checkpoint notice carries its text. The nixos owner adds a package in the form of `modules/common/pkgs/cargo-tile.nix` (`-p cargo-tonnage`, pinned `cargo-liner` input), `/etc/cargo-tonnage.toml`, and a service. nate rebuilds. The service: `User = natepiano`; `AmbientCapabilities` and `CapabilityBoundingSet` = `CAP_SYS_ADMIN CAP_DAC_READ_SEARCH`; `NoNewPrivileges = true`; `RuntimeDirectory = cargo-tonnage`; `RuntimeDirectoryMode = 0755` (report unit, 2026-12-01); `Restart = on-failure`; `Nice = 10`; `IOSchedulingClass = idle`; `MemoryMax = 2G`. The binary is in the Nix store, because a program of natepiano must not change a file that runs with `CAP_SYS_ADMIN`.
 2. Measure on natedev, three times each, and write the median and spread in the README:
    - first walk time and memory for each drive;
    - memory and CPU after 1 hour of normal builds;

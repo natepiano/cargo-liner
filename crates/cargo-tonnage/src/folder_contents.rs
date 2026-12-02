@@ -1,0 +1,143 @@
+//! What one folder of a drive holds.
+
+use std::ffi::CStr;
+use std::ffi::OsStr;
+use std::io;
+use std::os::fd::BorrowedFd;
+use std::os::unix::ffi::OsStrExt;
+
+use rustix::fs::AtFlags;
+use rustix::fs::FileType;
+use rustix::fs::RawDir;
+use rustix::fs::Statx;
+use rustix::fs::StatxFlags;
+use rustix::fs::statx;
+use rustix::io::Errno;
+
+use crate::constants::BYTES_PER_BLOCK;
+use crate::constants::DIRECTORY_BUFFER_BYTES;
+use crate::file_handle::FileHandle;
+
+/// One name of a file that has more than one name.
+#[derive(Debug)]
+pub(crate) struct LinkedName {
+    pub(crate) file_handle: FileHandle,
+    pub(crate) bytes:       u64,
+    pub(crate) link_count:  u32,
+}
+
+/// A folder in the folder that was read.
+#[derive(Debug)]
+pub(crate) struct Subfolder {
+    pub(crate) name:        Box<OsStr>,
+    pub(crate) file_handle: FileHandle,
+}
+
+/// What one folder holds.
+#[derive(Debug)]
+pub(crate) struct FolderContents {
+    /// The blocks of the folder and of each entry that has one name.
+    pub(crate) own_bytes:  u64,
+    pub(crate) links:      Vec<LinkedName>,
+    pub(crate) subfolders: Vec<Subfolder>,
+}
+
+impl FolderContents {
+    /// Read each entry of the open folder `folder`.
+    ///
+    /// An entry that goes away during the read is not in the result. A subfolder on
+    /// another device is not in the result.
+    pub(crate) fn read(folder: BorrowedFd<'_>) -> io::Result<Self> {
+        let own = measure(folder, c"", AtFlags::EMPTY_PATH)?;
+        let mut contents = Self {
+            own_bytes:  bytes_of(&own),
+            links:      Vec::new(),
+            subfolders: Vec::new(),
+        };
+        let mut buffer = Vec::with_capacity(DIRECTORY_BUFFER_BYTES);
+        let mut entries = RawDir::new(folder, buffer.spare_capacity_mut());
+        while let Some(entry) = entries.next() {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            let measured = match measure(folder, name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(measured) => measured,
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let is_folder =
+                FileType::from_raw_mode(measured.stx_mode.into()) == FileType::Directory;
+            if !is_folder && measured.stx_nlink == 1 {
+                contents.own_bytes += bytes_of(&measured);
+                continue;
+            }
+            if is_folder && device_of(&measured) != device_of(&own) {
+                continue;
+            }
+            let file_handle = match FileHandle::of(folder, name) {
+                Ok(file_handle) => file_handle,
+                Err(error) if Errno::from_io_error(&error) == Some(Errno::NOENT) => continue,
+                Err(error) => return Err(error),
+            };
+            if is_folder {
+                contents.subfolders.push(Subfolder {
+                    name: OsStr::from_bytes(name.to_bytes()).into(),
+                    file_handle,
+                });
+            } else {
+                contents.links.push(LinkedName {
+                    file_handle,
+                    bytes: bytes_of(&measured),
+                    link_count: measured.stx_nlink,
+                });
+            }
+        }
+        Ok(contents)
+    }
+}
+
+fn measure(folder: BorrowedFd<'_>, name: &CStr, flags: AtFlags) -> rustix::io::Result<Statx> {
+    let wanted = StatxFlags::TYPE | StatxFlags::NLINK | StatxFlags::BLOCKS;
+    statx(folder, name, flags, wanted)
+}
+
+const fn bytes_of(measured: &Statx) -> u64 { measured.stx_blocks * BYTES_PER_BLOCK }
+
+const fn device_of(measured: &Statx) -> (u32, u32) {
+    (measured.stx_dev_major, measured.stx_dev_minor)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::fs::File;
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::FolderContents;
+
+    #[test]
+    fn a_folder_on_another_device_is_skipped() {
+        let device = |path: &str| fs::metadata(path).expect("measure a folder").dev();
+        assert_ne!(device("/dev"), device("/dev/shm"));
+        let folder = File::open("/dev").expect("open the folder");
+
+        let contents = FolderContents::read(folder.as_fd()).expect("read the folder");
+
+        let names: Vec<_> = contents
+            .subfolders
+            .iter()
+            .map(|folder| &*folder.name)
+            .collect();
+        assert!(!names.contains(&OsStr::new("shm")));
+        assert!(!names.contains(&OsStr::new("pts")));
+        assert!(names.contains(&OsStr::new("char")));
+    }
+}
