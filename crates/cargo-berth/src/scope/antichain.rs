@@ -72,20 +72,8 @@ pub(super) fn contains(
     candidate: &ReservationScope,
     path_case: PathCase,
 ) -> bool {
-    let candidate_path = candidate.path.as_str();
     (holder.kind == ScopeKind::Tree || candidate.kind == ScopeKind::File)
-        && holder.covers_path_by(
-            candidate_path.as_bytes(),
-            |holder_component, candidate_component| {
-                let (Ok(holder_component), Ok(candidate_component)) = (
-                    str::from_utf8(holder_component),
-                    str::from_utf8(candidate_component),
-                ) else {
-                    return false;
-                };
-                path_case.component_eq(holder_component, candidate_component)
-            },
-        )
+        && holder.contains_file_path(candidate.path.as_str().as_bytes(), path_case)
 }
 
 #[cfg(test)]

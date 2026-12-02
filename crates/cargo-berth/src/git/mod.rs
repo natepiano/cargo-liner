@@ -92,6 +92,7 @@ pub(crate) use refs::RetentionMaintenance;
 pub(crate) use refs::branch_object_id;
 pub(crate) use refs::delete_kept_work_ref;
 pub(crate) use refs::delete_reservation_retention_refs;
+pub(crate) use refs::head_object_id;
 pub(crate) use refs::kept_work_ref_name;
 pub(crate) use refs::local_branch_rename_target_resolution;
 pub(crate) use refs::local_target_upstream;

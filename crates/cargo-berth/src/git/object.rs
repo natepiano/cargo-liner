@@ -10,7 +10,6 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
-#[cfg(test)]
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -26,9 +25,7 @@ use super::constants::GIT_CAT_FILE_COMMAND;
 use super::constants::GIT_COMMIT_OBJECT_TYPE;
 use super::constants::GIT_COMMIT_PEEL_SUFFIX;
 use super::constants::GIT_MISSING_OBJECT_SUFFIX;
-#[cfg(test)]
 use super::constants::GIT_REV_PARSE_COMMAND;
-#[cfg(test)]
 use super::error;
 use super::error::GitError;
 use super::protocol::LineExchange;
@@ -51,7 +48,6 @@ pub(super) enum CommitAvailability {
     ObjectUnknown,
 }
 
-#[cfg(test)]
 pub(super) fn object_id(repository_root: &Path, revision: &str) -> Result<GitObjectId, GitError> {
     let output = error::completed_git_command(
         command::git_output(repository_root, [GIT_REV_PARSE_COMMAND, revision]).into(),
