@@ -2513,17 +2513,34 @@ mod merge_extent {
     use super::integration_templates::ACTIVE_WITH_PRUNED_KEPT_BRANCH;
     use super::integration_templates::ACTIVE_WITH_SHARED_KEPT_ANCESTOR;
     use super::integration_templates::ACTIVE_WITH_SHARED_PHASE_START;
+    use super::integration_templates::BOTH_SYNC_PARENTS_ON_TRUNK;
     use super::integration_templates::CHECKPOINT_BEFORE_BACKDATED_CLAIM;
     use super::integration_templates::CHECKPOINT_BEFORE_DISJOINT_PHASE;
     use super::integration_templates::CHECKPOINT_LANE;
     use super::integration_templates::CHECKPOINT_WITH_EDIT_BEFORE_OVERLAP;
     use super::integration_templates::CHECKPOINT_WITH_FOREIGN_MERGE;
     use super::integration_templates::CheckpointWithLaterWork;
+    use super::integration_templates::DIFFERENT_SESSION_AFTER_LANDED_CHECKPOINT;
+    use super::integration_templates::DIFFERENT_TARGET_AFTER_LANDED_CHECKPOINT;
+    use super::integration_templates::DIRECTOR_AND_PHASE_ON_TARGET;
+    use super::integration_templates::DIRECTOR_PLAN_AND_PHASE_CHECKPOINT;
+    use super::integration_templates::DIRECTOR_RESERVATION_ID;
+    use super::integration_templates::FOREIGN_CHECKPOINT_ON_TRUNK_ONLY;
     use super::integration_templates::FOREIGN_KEPT_ANCESTOR;
+    use super::integration_templates::GROUP_WITH_PHASE_EDIT_RENAMED_BY_TRUNK;
+    use super::integration_templates::GROUP_WITH_PRECLAIM_SIDE_MERGE;
+    use super::integration_templates::GROUP_WITH_TRUNK_ONLY_RENAME;
+    use super::integration_templates::LANE_WITH_INHERITED_MERGE_CONFLICT;
+    use super::integration_templates::LONE_PHASE_AFTER_TARGET_MERGES;
     use super::integration_templates::MERGED_TRUNK_ONLY;
     use super::integration_templates::MERGED_TRUNK_WITH_OWN_WORK;
+    use super::integration_templates::MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS;
     use super::integration_templates::NEWER_TRUNK;
+    use super::integration_templates::NEXT_PHASE_AFTER_LANDED_CHECKPOINT;
     use super::integration_templates::PENDING_TRUNK_MERGE;
+    use super::integration_templates::PHASES_OF_ONE_BASE_MIXED_WORK;
+    use super::integration_templates::SAME_SESSION_MIXED_WORK;
+    use super::integration_templates::SIBLING_PHASE_RESERVATION_ID;
     use super::integration_templates::TRUNK_CHECKPOINT_WITH_LATER_WORK;
     use super::integration_templates::TWO_OUTSTANDING_IN_ONE_CHECKOUT;
 
@@ -4827,6 +4844,316 @@ mod merge_extent {
     }
 
     #[test]
+    fn first_release_checkpoints_a_lone_phase_after_target_merges() {
+        let (repo, id, checkpoint) = checkpoint_fixture(LONE_PHASE_AFTER_TARGET_MERGES);
+        assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+    }
+
+    #[test]
+    fn first_release_checkpoints_after_a_trunk_sync_before_phase_work() {
+        let (repo, id, _) = checkpoint_fixture(BOTH_SYNC_PARENTS_ON_TRUNK);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        repo.git(
+            &holder,
+            &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+        );
+        commit(&holder, "phase.rs", "phase checkpoint\n");
+        let checkpoint = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+    }
+
+    #[test]
+    fn first_release_settles_a_director_and_phase_commit_on_target() {
+        let (repo, id, checkpoint) = checkpoint_fixture(DIRECTOR_AND_PHASE_ON_TARGET);
+        assert_first_release_tip(&repo, &id, "released", &checkpoint);
+    }
+
+    #[test]
+    fn first_release_checkpoints_a_phase_commit_that_updates_the_director_plan() {
+        std::thread::scope(|scope| {
+            let outcomes = [false, true].map(|add_later_claim| {
+                scope.spawn(move || {
+                    let (repo, id, checkpoint) =
+                        checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+                    if add_later_claim {
+                        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+                        session_claim(&holder, "file:later.rs", "independent-session");
+                        commit(&holder, "later.rs", "later session work\n");
+                    }
+                    assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+                })
+            });
+            for outcome in outcomes {
+                outcome.join().expect("the director plan case should pass");
+            }
+        });
+    }
+
+    #[test]
+    fn first_release_checkpoints_when_a_foreign_lane_holds_trunk_work() {
+        std::thread::scope(|scope| {
+            let [unlocked, locked] = [false, true].map(|lock_foreign| {
+                scope.spawn(move || {
+                    let (repo, id, checkpoint) = checkpoint_fixture(PHASES_OF_ONE_BASE_MIXED_WORK);
+                    let foreign = repo.lane("foreign-trunk-sync", "integration");
+                    session_claim(&foreign, "file:foreign.rs", "foreign-session");
+                    repo.git(
+                        &foreign,
+                        &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+                    );
+                    if lock_foreign {
+                        repo.git(
+                            repo.root(),
+                            &[
+                                "worktree",
+                                "lock",
+                                foreign.to_str().expect("the lane path should be UTF-8"),
+                            ],
+                        );
+                    }
+
+                    assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+                })
+            });
+            unlocked
+                .join()
+                .expect("the unlocked worktree case should pass");
+            locked.join().expect("the locked worktree case should pass");
+        });
+    }
+
+    #[test]
+    fn first_release_checkpoints_phases_of_one_base_without_a_director_claim() {
+        let rows: [fn(); 4] = [
+            || assert_phase_group_checkpoints_after_sync(false),
+            || assert_phase_group_checkpoints_after_sync(true),
+            || {
+                let (repo, id, checkpoint) = checkpoint_fixture(GROUP_WITH_PRECLAIM_SIDE_MERGE);
+                assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+            },
+            || {
+                let (repo, id, checkpoint) = checkpoint_fixture(GROUP_WITH_TRUNK_ONLY_RENAME);
+                assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+            },
+        ];
+        std::thread::scope(|scope| {
+            let outcomes = rows.map(|row| scope.spawn(row));
+            for outcome in outcomes {
+                outcome.join().expect("the shared phase case should pass");
+            }
+        });
+    }
+
+    fn assert_phase_group_checkpoints_after_sync(trunk_has_older_upstream: bool) {
+        let (repo, phase_id, checkpoint) = checkpoint_fixture(PHASES_OF_ONE_BASE_MIXED_WORK);
+        let sibling_id = fs::read_to_string(repo.root().join(SIBLING_PHASE_RESERVATION_ID))
+            .expect("the fixture should record the sibling reservation ID");
+        let root = repo.root();
+        if trunk_has_older_upstream {
+            repo.git(
+                root,
+                &["update-ref", "refs/remotes/origin/main", "integration"],
+            );
+            repo.git(root, &["config", "remote.origin.url", "."]);
+            repo.git(
+                root,
+                &[
+                    "config",
+                    "remote.origin.fetch",
+                    "+refs/heads/*:refs/remotes/origin/*",
+                ],
+            );
+            repo.git(root, &["branch", "--set-upstream-to=origin/main", "main"]);
+        }
+
+        assert_first_release_tip(&repo, &phase_id, "checkpointed", &checkpoint);
+        assert_first_release_tip(&repo, sibling_id.trim(), "checkpointed", &checkpoint);
+    }
+
+    #[test]
+    fn first_release_checkpoints_mixed_work_from_one_unsuffixed_session() {
+        let (repo, id, checkpoint) = checkpoint_fixture(SAME_SESSION_MIXED_WORK);
+        assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+    }
+
+    #[test]
+    fn first_release_refuses_a_path_outside_all_group_scopes() {
+        let rows: [fn(); 6] = [
+            || {
+                assert_first_release_refuses_unclaimed_work(
+                    DIRECTOR_PLAN_AND_PHASE_CHECKPOINT,
+                    false,
+                );
+            },
+            || assert_first_release_refuses_unclaimed_work(PHASES_OF_ONE_BASE_MIXED_WORK, true),
+            assert_first_release_refuses_a_trunk_sync_that_keeps_an_old_file,
+            assert_first_release_refuses_an_indirect_trunk_import,
+            assert_first_release_refuses_a_merge_that_discards_inherited_work,
+            assert_first_release_refuses_a_merge_that_renames_phase_work,
+        ];
+        std::thread::scope(|scope| {
+            let outcomes = rows.map(|row| scope.spawn(row));
+            for outcome in outcomes {
+                outcome.join().expect("the unclaimed path case should pass");
+            }
+        });
+    }
+
+    fn assert_first_release_refuses_unclaimed_work(
+        template: LedgerTemplate,
+        keeps_old_trunk_file: bool,
+    ) {
+        let (repo, id, _) = checkpoint_fixture(template);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        if keeps_old_trunk_file {
+            commit(repo.root(), "trunk.rs", "updated trunk work\n");
+            repo.git(
+                &holder,
+                &[
+                    "merge",
+                    "--quiet",
+                    "--no-ff",
+                    "--no-edit",
+                    "-s",
+                    "ours",
+                    "main",
+                ],
+            );
+        } else {
+            commit(&holder, "other.rs", "unclaimed work\n");
+        }
+        assert_ambiguous_first_release(&repo, &id);
+    }
+
+    fn assert_first_release_refuses_a_trunk_sync_that_keeps_an_old_file() {
+        let (repo, id, _) = checkpoint_fixture(BOTH_SYNC_PARENTS_ON_TRUNK);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        repo.git(
+            &holder,
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "--no-edit",
+                "-s",
+                "ours",
+                "main",
+            ],
+        );
+        commit(&holder, "phase.rs", "phase checkpoint\n");
+        assert_ambiguous_first_release(&repo, &id);
+    }
+
+    fn assert_first_release_refuses_an_indirect_trunk_import() {
+        let (repo, holder, id) =
+            next_phase_after_trunk_advances(DIFFERENT_SESSION_AFTER_LANDED_CHECKPOINT);
+        assert_earlier_checkpoint_still_outstanding(&repo);
+        let indirect = repo.main_lane("indirect-trunk-import");
+        commit(&indirect, "src/phase.rs", "unlanded phase work\n");
+        repo.git(
+            &holder,
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "--no-edit",
+                "-s",
+                "ours",
+                "indirect-trunk-import",
+            ],
+        );
+        commit(&holder, "src/phase.rs", "later phase work\n");
+
+        let event_count = events(repo.root()).len();
+        let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
+        assert_ambiguous_release(&release, repo.root(), &id);
+        assert_no_checkpoint_or_release_after(repo.root(), event_count);
+    }
+
+    fn assert_first_release_refuses_a_merge_that_discards_inherited_work() {
+        let (repo, id, _) = checkpoint_fixture(LANE_WITH_INHERITED_MERGE_CONFLICT);
+        let event_count = events(repo.root()).len();
+
+        assert_ambiguous_first_release(&repo, &id);
+        assert_no_checkpoint_or_release_after(repo.root(), event_count);
+    }
+
+    fn assert_first_release_refuses_a_merge_that_renames_phase_work() {
+        let (repo, id, _) = checkpoint_fixture(GROUP_WITH_PHASE_EDIT_RENAMED_BY_TRUNK);
+        let event_count = events(repo.root()).len();
+
+        assert_ambiguous_first_release(&repo, &id);
+        assert_no_checkpoint_or_release_after(repo.root(), event_count);
+    }
+
+    #[track_caller]
+    fn assert_ambiguous_first_release(repo: &IntegrationRepository, id: &str) {
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
+        assert_ambiguous_release(&release, repo.root(), id);
+    }
+
+    #[track_caller]
+    fn assert_ambiguous_release(release: &Output, root: &Path, id: &str) {
+        let response = json(release);
+        assert_eq!(release.status.code(), Some(5), "{response}");
+        assert_eq!(response["payload"]["kind"], "no_facts");
+        assert_eq!(
+            response["message"],
+            format!(
+                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
+            )
+        );
+        assert!(events(root).iter().all(|event| {
+            event["reservation_id"] != id
+                || !matches!(event["op"].as_str(), Some("checkpoint" | "release"))
+        }));
+    }
+
+    #[track_caller]
+    fn assert_no_checkpoint_or_release_after(root: &Path, event_count: usize) {
+        assert!(
+            events(root)
+                .iter()
+                .skip(event_count)
+                .all(|event| { !matches!(event["op"].as_str(), Some("checkpoint" | "release")) }),
+            "the refusal must record no checkpoint or release"
+        );
+    }
+
+    #[test]
+    fn first_release_checkpoints_a_phase_at_its_directors_protected_tip() {
+        let (repo, phase_id, checkpoint) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+        let director_id = fs::read_to_string(repo.root().join(DIRECTOR_RESERVATION_ID))
+            .expect("the fixture should record the director reservation ID");
+
+        assert_first_release_tip(&repo, director_id.trim(), "checkpointed", &checkpoint);
+        assert_first_release_tip(&repo, &phase_id, "checkpointed", &checkpoint);
+    }
+
+    #[track_caller]
+    fn assert_first_release_tip(repo: &IntegrationRepository, id: &str, status: &str, tip: &str) {
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), id, status, tip);
+    }
+
+    #[track_caller]
+    fn assert_release_tip(release: &Output, root: &Path, id: &str, status: &str, tip: &str) {
+        let response = json(release);
+
+        assert_eq!(
+            release.status.code(),
+            Some(0),
+            "{response}\n{}",
+            String::from_utf8_lossy(&release.stderr)
+        );
+        assert_eq!(response["payload"]["data"]["status"], status, "{response}");
+        assert_eq!(recorded_checkpoint_tip(root, id), tip);
+    }
+
+    #[test]
     fn first_release_refuses_one_start_when_the_claims_interleave() {
         let (repo, id, _) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
         commit(
@@ -4839,13 +5166,27 @@ mod merge_extent {
 
     #[test]
     fn first_release_refuses_one_start_when_a_commit_fits_no_claim() {
-        let (repo, id, _) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
-        commit(
-            &repo.recorded_lane(CHECKPOINT_LANE),
-            "other.rs",
-            "unclaimed\n",
-        );
-        assert_first_release_stays_active(&repo, &id);
+        let rows: [fn(); 2] = [
+            || {
+                let (repo, id, _) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
+                commit(
+                    &repo.recorded_lane(CHECKPOINT_LANE),
+                    "other.rs",
+                    "unclaimed\n",
+                );
+                assert_first_release_stays_active(&repo, &id);
+            },
+            || {
+                let (repo, id, _) = checkpoint_fixture(MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS);
+                assert_ambiguous_first_release(&repo, &id);
+            },
+        ];
+        std::thread::scope(|scope| {
+            let outcomes = rows.map(|row| scope.spawn(row));
+            for outcome in outcomes {
+                outcome.join().expect("the shared start case should pass");
+            }
+        });
     }
 
     #[test]
@@ -4864,9 +5205,37 @@ mod merge_extent {
 
     #[test]
     fn first_release_keeps_work_on_an_earlier_claim_another_session_selects() {
-        let (repo, holder, _, id) = claim_after_earlier_session_claim("other-session");
-        commit(&holder, "earlier.rs", "work of the later claim\n");
-        assert_first_release_stays_active(&repo, &id);
+        std::thread::scope(|scope| {
+            let active = scope.spawn(|| {
+                let (repo, holder, _, id) = claim_after_earlier_session_claim("other-session");
+                commit(&holder, "earlier.rs", "work of the later claim\n");
+                assert_first_release_stays_active(&repo, &id);
+            });
+            let landed = scope.spawn(|| {
+                let (repo, id, checkpoint) =
+                    checkpoint_fixture(DIFFERENT_SESSION_AFTER_LANDED_CHECKPOINT);
+                assert_earlier_checkpoint_still_outstanding(&repo);
+                let holder = repo.recorded_lane(CHECKPOINT_LANE);
+                repo.git(&holder, &["reset", "--hard", "HEAD^"]);
+                commit(
+                    &holder,
+                    "src/extra.rs",
+                    "work only the earlier claim covers\n",
+                );
+                repo.git(&holder, &["cherry-pick", &checkpoint]);
+
+                let event_count = events(repo.root()).len();
+                let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
+                assert_ambiguous_release(&release, repo.root(), &id);
+                assert_no_checkpoint_or_release_after(repo.root(), event_count);
+            });
+            active
+                .join()
+                .expect("the earlier active claim case should pass");
+            landed
+                .join()
+                .expect("the earlier landed claim case should pass");
+        });
     }
 
     #[test]
@@ -4925,6 +5294,118 @@ mod merge_extent {
     #[test]
     fn first_release_excludes_an_older_outstanding_phases_recorded_tip() {
         assert_interleaved_first_release_stays_active(ACTIVE_AFTER_OUTSTANDING_PHASE);
+    }
+
+    #[test]
+    fn first_release_checkpoints_the_next_phase_after_the_previous_tip_lands() {
+        let rows: [(&str, fn()); 4] = [
+            ("same session base", || {
+                assert_next_phase_checkpoints(NEXT_PHASE_AFTER_LANDED_CHECKPOINT);
+            }),
+            ("different session base", || {
+                assert_next_phase_checkpoints(DIFFERENT_SESSION_AFTER_LANDED_CHECKPOINT);
+            }),
+            ("clean trunk merge", || {
+                assert_next_phase_checkpoints_after_trunk_merge(
+                    DIFFERENT_SESSION_AFTER_LANDED_CHECKPOINT,
+                    "refs/heads/main",
+                );
+            }),
+            ("earlier checkpoint on a different target", || {
+                assert_next_phase_checkpoints_after_trunk_merge(
+                    DIFFERENT_TARGET_AFTER_LANDED_CHECKPOINT,
+                    "refs/heads/integration",
+                );
+            }),
+        ];
+        std::thread::scope(|scope| {
+            let outcomes = rows.map(|(name, row)| (name, scope.spawn(row)));
+            let failures: Vec<_> = outcomes
+                .into_iter()
+                .filter_map(|(name, outcome)| outcome.join().err().map(|_| name))
+                .collect();
+            assert!(failures.is_empty(), "failed cases: {failures:?}");
+        });
+    }
+
+    fn assert_next_phase_checkpoints(template: LedgerTemplate) {
+        let (repo, id, checkpoint) = checkpoint_fixture(template);
+        assert_earlier_checkpoint_still_outstanding(&repo);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
+        assert_release_tip(&release, repo.root(), &id, "checkpointed", &checkpoint);
+    }
+
+    fn assert_next_phase_checkpoints_after_trunk_merge(
+        template: LedgerTemplate,
+        earlier_target: &str,
+    ) {
+        let (repo, holder, id) = next_phase_after_trunk_advances(template);
+        let earlier_tip = earlier_outstanding_checkpoint(&repo);
+        assert_eq!(
+            repo.git_stdout(
+                repo.root(),
+                &[
+                    "for-each-ref",
+                    "--contains",
+                    &earlier_tip,
+                    "--format=%(refname)",
+                    "refs/heads/main",
+                    "refs/heads/integration",
+                    "refs/remotes",
+                ],
+            ),
+            earlier_target
+        );
+        repo.git(
+            &holder,
+            &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+        );
+        commit(&holder, "src/phase.rs", "later phase work\n");
+        let checkpoint = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
+        assert_release_tip(&release, repo.root(), &id, "checkpointed", &checkpoint);
+    }
+
+    fn next_phase_after_trunk_advances(
+        template: LedgerTemplate,
+    ) -> (IntegrationRepository, PathBuf, String) {
+        let (repo, id, _) = checkpoint_fixture(template);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        repo.git(&holder, &["reset", "--hard", "HEAD^"]);
+        commit(repo.root(), "README.md", "trunk work\n");
+        (repo, holder, id)
+    }
+
+    fn assert_earlier_checkpoint_still_outstanding(repo: &IntegrationRepository) {
+        let earlier_tip = earlier_outstanding_checkpoint(repo);
+        repo.git(
+            repo.root(),
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &earlier_tip,
+                "refs/heads/main",
+            ],
+        );
+    }
+
+    fn earlier_outstanding_checkpoint(repo: &IntegrationRepository) -> String {
+        let earlier_id = fs::read_to_string(repo.root().join(SIBLING_PHASE_RESERVATION_ID))
+            .expect("the fixture should record the earlier reservation ID");
+        let earlier_id = earlier_id.trim();
+        let earlier_tip = recorded_checkpoint_tip(repo.root(), earlier_id);
+        assert!(
+            events(repo.root())
+                .iter()
+                .all(|event| event["reservation_id"] != earlier_id || event["op"] != "release"),
+            "the earlier checkpoint should still be outstanding"
+        );
+        earlier_tip
+            .as_str()
+            .expect("the protected tip should be a commit")
+            .to_owned()
     }
 
     #[test]
@@ -5098,6 +5579,12 @@ mod merge_extent {
             base
         );
         assert_first_release_stays_active(&repo, &claim_id(&holder_claim));
+    }
+
+    #[test]
+    fn first_release_refuses_a_foreign_checkpoint_unlanded_on_its_target() {
+        let (repo, id, _) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        assert_ambiguous_first_release(&repo, &id);
     }
 
     #[test]

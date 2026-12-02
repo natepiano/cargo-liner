@@ -292,6 +292,27 @@ impl WorktreeRegistry {
         observation(WorktreeLiveness::Orphaned, WorktreeHead::Unavailable)
     }
 
+    /// Check whether a different worktree identity now owns the same Git registration.
+    pub(crate) fn proves_holder_registration_replaced(
+        &self,
+        common_git_directory: &Path,
+        reservation: &Reservation,
+    ) -> bool {
+        self.registrations.iter().any(|registration| {
+            registration.root == reservation.worktree_root().as_ref()
+                && matches!(
+                    &registration.location,
+                    RegisteredWorktreeLocation::Discovered {
+                        context,
+                        identity: RegisteredWorktreeIdentity::Resolved(identity),
+                        backlink: RegisteredWorktreeBacklink::Matches,
+                    } if context.common_git_directory() == common_git_directory
+                        && context.administrative_locator() == reservation.worktree_locator()
+                        && *identity != reservation.actor().worktree
+                )
+        })
+    }
+
     /// Discover contexts whose administrative directories are eligible for marker sweeping.
     pub(crate) fn marker_sweep_contexts(
         &self,

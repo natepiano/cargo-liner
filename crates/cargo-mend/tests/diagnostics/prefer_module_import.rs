@@ -248,6 +248,57 @@ fn example() -> i32 {
 }
 
 #[test]
+fn rewrites_function_import_when_parent_reexports_the_module_name() {
+    let mut fixture = DiagnosticBatch::new_crate(MODULE_IMPORT_FIXTURE_CONFIG);
+    let git = fixture.add_module(
+        "git",
+        &[
+            (
+                "mod.rs",
+                "mod paths;\nmod reachability;\n\npub(crate) use reachability::Reachability;\n\
+                 pub(crate) use reachability::reachability;\n",
+            ),
+            (
+                "reachability.rs",
+                "pub(crate) enum Reachability { Reachable }\n\n\
+                 pub(crate) fn reachability() -> Reachability { Reachability::Reachable }\n",
+            ),
+            (
+                "paths.rs",
+                "use super::reachability::Reachability;\nuse super::reachability::reachability;\n\n\
+                 fn classify() -> Reachability { reachability() }\n",
+            ),
+        ],
+    );
+    fixture.single_compile_targets();
+    let manifest = fixture.path().join("Cargo.toml");
+    let report = run_mend_json(&manifest);
+    assert!(
+        findings_at(&report, "src/git/paths.rs")
+            .iter()
+            .any(|finding| finding.code == DiagnosticCode::PreferModuleImport),
+        "expected a module import finding in paths.rs: {report:#?}"
+    );
+
+    run_mend_fix(&manifest);
+    let paths = fs::read_to_string(git.join("paths.rs")).expect("read fixed paths.rs");
+    for expected in [
+        "use super::reachability;",
+        "use super::reachability::Reachability;",
+        "reachability::reachability()",
+    ] {
+        assert!(
+            paths.contains(expected),
+            "expected {expected:?} in:\n{paths}"
+        );
+    }
+    assert!(
+        !paths.contains("use super::reachability::reachability;"),
+        "{paths}"
+    );
+}
+
+#[test]
 fn multiple_references_all_qualified() {
     let temp = tempdir().expect("create temp fixture dir");
     pin_pub_in_path(temp.path(), PubInPath::Permitted);
@@ -486,10 +537,44 @@ fn declared_and_reexported_modules_are_not_function_imports() {
         skips_module_reached_through_pub_use_reexports(&mut batch);
     let inline_call_skipped_when_mod_declared_same_file =
         inline_call_skipped_when_mod_declared_same_file(&mut batch);
-    let report = super::compiled_report(&batch.path().join("Cargo.toml"));
+    batch.add_member(
+        "route_through_alias",
+        &[
+            (
+                "src/lib.rs",
+                r"mod actual;
+pub(crate) use self::actual as alias;
+
+pub fn check() {
+    crate::alias::route::run();
+}
+",
+            ),
+            (
+                "src/actual.rs",
+                r"pub(crate) mod branch {
+    pub(crate) mod worker {
+        pub(crate) fn run() {}
+    }
+}
+
+pub(crate) use crate::alias::branch::worker as route;
+",
+            ),
+        ],
+    );
+    batch.single_compile_targets();
+    let report = batch.report();
     skips_crate_path_module_import(&report);
     skips_module_reached_through_pub_use_reexports(&report);
     inline_call_skipped_when_mod_declared_same_file(&report);
+    let findings = findings_at(&report, "route_through_alias/src/lib.rs");
+    assert!(
+        findings.iter().any(|finding| {
+            finding.code == DiagnosticCode::PreferModuleImport && finding.line_start == 5
+        }),
+        "expected a module import finding at crate::alias::route::run(): {findings:#?}"
+    );
 }
 
 #[test]

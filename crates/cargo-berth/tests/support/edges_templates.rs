@@ -29,6 +29,8 @@ use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
+const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
+const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 /// Released integration predecessor and its deferred main-target successor.
 pub const CROSS_TARGET_PAIR: LedgerTemplate = LedgerTemplate {
@@ -76,11 +78,10 @@ pub const RECORDED_PROJECTION: LedgerTemplate = LedgerTemplate {
 
 fn build_recorded_projection(root: &Path) {
     IntegrationRepository::build_main_template(root, BERTH_EXECUTABLE);
-    let claim = berth_command(BERTH_EXECUTABLE)
-        .args(["claim", "file:README.md", "--run", FIRST_RUN, "--json"])
-        .current_dir(root)
-        .bounded_output()
-        .expect("fixture claim should run");
+    let claim = run_berth(
+        root,
+        &["claim", "file:README.md", "--run", FIRST_RUN, "--json"],
+    );
     assert_success(&claim);
 }
 
@@ -403,6 +404,8 @@ fn run_berth(root: &Path, args: &[&str]) -> Output {
     berth_command(BERTH_EXECUTABLE)
         .args(args)
         .current_dir(root)
+        .env_remove(RUN_ENVIRONMENT)
+        .env_remove(SESSION_ENVIRONMENT)
         .bounded_output()
         .expect("fixture command should run")
 }

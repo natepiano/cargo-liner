@@ -18,7 +18,6 @@ use super::command;
 use super::command::GitHookExecutionPolicy;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_FULL_REF_FORMAT_ARG;
-#[cfg(test)]
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::constants::GIT_MAX_COUNT_ONE_ARG;
@@ -34,7 +33,6 @@ use super::constants::RESERVATION_RETENTION_REF_PREFIX;
 use super::error;
 use super::error::GitError;
 use super::error::GitLockRefusal;
-#[cfg(test)]
 use super::object;
 use super::object::BranchUpstream;
 use super::object::CommitAvailability;
@@ -108,9 +106,8 @@ pub(crate) fn local_target_upstream(
     }
 }
 
-/// Read fixture HEAD after a test mutates the repository.
-#[cfg(test)]
-pub(super) fn head_object_id(repository_root: &Path) -> Result<GitObjectId, GitError> {
+/// Read the checkout's current HEAD directly from Git.
+pub(crate) fn head_object_id(repository_root: &Path) -> Result<GitObjectId, GitError> {
     object::object_id(repository_root, GIT_HEAD_REVISION)
 }
 

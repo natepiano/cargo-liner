@@ -11,7 +11,6 @@ use std::process::Output;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
-use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -120,22 +119,6 @@ impl AnchorFixture {
                 .env_remove(support::parity::STATE_DIRECTORY),
         )?
         .output_with_input(input)?)
-    }
-
-    fn populate_cache(&self, repository: &Path, blob: &str) -> TestResult<()> {
-        let input = serde_json::to_vec(
-            &json!({"repository":repository, "commits":[], "blobs":[blob], "facts":["lines"]}),
-        )?;
-        let output = self.run(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style")),
-            &input,
-        )?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
     }
 
     fn assert_reply(&self, filename: &str, ledger_revision: &Value) -> TestResult<()> {
@@ -269,7 +252,7 @@ fn finding_leaves_both_wal_ledger_directories_unchanged() -> TestResult<()> {
     };
     let fixture = AnchorFixture::new(&checkout)?;
     assert_wal_ledger_directories(&fixture)?;
-    assert_cached_finding(&fixture)
+    assert_finding_leaves_store_unchanged(&fixture)
 }
 
 fn assert_wal_ledger_directories(fixture: &AnchorFixture) -> TestResult<()> {
@@ -311,7 +294,7 @@ fn assert_directory_bytes(
     Ok(())
 }
 
-fn assert_cached_finding(fixture: &AnchorFixture) -> TestResult<()> {
+fn assert_finding_leaves_store_unchanged(fixture: &AnchorFixture) -> TestResult<()> {
     let path = env::var_os("PATH").ok_or("PATH is absent")?;
     let bin = fixture.ledger("bin");
     std::fs::create_dir(&bin)?;
@@ -339,10 +322,15 @@ fn assert_cached_finding(fixture: &AnchorFixture) -> TestResult<()> {
     let cold = read()?;
     let _ = case.assert_answer(&cold)?;
 
-    let repository = fixture.ledger("repo");
-    let blob = git(&repository, &["rev-parse", "HEAD^:src/base.rs"])?;
-    fixture.populate_cache(&repository, &blob)?;
     let cache = state.join("selection.sqlite");
+    Connection::open(&cache)?.execute_batch(
+        "CREATE TABLE membership_summaries (
+            summary_key TEXT NOT NULL,
+            program_version TEXT NOT NULL,
+            membership TEXT NOT NULL,
+            PRIMARY KEY (summary_key, program_version)
+        ) WITHOUT ROWID",
+    )?;
     let before = directory_bytes(&state)?;
     assert_eq!(
         before.keys().collect::<Vec<_>>(),
@@ -353,39 +341,7 @@ fn assert_cached_finding(fixture: &AnchorFixture) -> TestResult<()> {
     assert_eq!(warm.stdout, cold.stdout);
     assert_directory_bytes(&state, &before)?;
 
-    assert_cached_text_is_ignored(&cache, &blob, &warm, read)?;
     assert!(!marker.exists(), "finding invoked git cat-file");
-    Ok(())
-}
-
-fn assert_cached_text_is_ignored(
-    cache: &Path,
-    blob: &str,
-    warm: &Output,
-    read: impl FnOnce() -> TestResult<Output>,
-) -> TestResult<()> {
-    // Change only the cached text to prove that the reader reads the object database, not the
-    // stored reading: lexing the text costs less than decoding the reading.
-    {
-        let database = Connection::open(cache)?;
-        let mut reading: Value = serde_json::from_str(&database.query_row(
-            "SELECT reading FROM blob_readings WHERE blob_id = ?1",
-            [blob],
-            |row| row.get::<_, String>(0),
-        )?)?;
-        assert!(reading["read"]["bundle"]["text"].is_string());
-        reading["read"]["bundle"]["text"] = json!("text absent from both commits");
-        assert_eq!(
-            database.execute(
-                "UPDATE blob_readings SET reading = ?1 WHERE blob_id = ?2",
-                params![serde_json::to_string(&reading)?, blob],
-            )?,
-            1
-        );
-    }
-    let altered = read()?;
-    assert!(altered.status.success());
-    assert_eq!(altered.stdout, warm.stdout);
     Ok(())
 }
 

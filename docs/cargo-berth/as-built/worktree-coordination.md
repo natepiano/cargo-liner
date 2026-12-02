@@ -299,6 +299,16 @@ Named permissive overlap answers widen only the selected reservation with paths 
 
 Four dispositions rest on a decision or an observation rather than on a checkpoint's protected tip, so `release_without_checkpoint` admits `KeptOnBranch`, `Abandoned`, `RetiredOrphan`, and `UnchangedScopes` from `Active` as well as from `Outstanding`. `KeptOnBranch` (`release --keep-work --why`) records that unintegrated work stays on its branch for later work; `UnchangedScopes` records the target commit at which reconciliation found no change in the reservation's scopes. All four cancel the reservation's ordering edges rather than fulfil them, and none claims integration. `RetiredOrphan` has a second source besides the `resolve --retire-orphan` verb: `reconcile::append_orphan_retirements` writes it for an `Active` holder that `WorktreeRegistry::classify` answers `Orphaned` for, and whose merge extent carries a completed observation of emptiness — `MergeExtent::proved_empty_key` — taken under a key whose head was trunk with no tracked and no untracked path. Without it such a reservation has no ending available at all: `Reservation::is_terminal` requires `!is_active()`, `ReservationLifecycle` leaves `Active` only at a checkpoint or a disposition, and a deleted worktree can never observe again, so the row stays an `active_constraint` with `edit_blocking_status: blocking` until a user runs `resolve`. The guard is a strict conjunction and every other liveness retains the reservation, including the prunable `OrphanCandidate` and the locked `Unavailable`: a retained dead row costs a reader one puzzled look, while retiring a live holder stops protecting its work in every session at once. An `Outstanding` orphan is retained too — it checkpointed a commit, and `alert::for_orphaned_outstanding` reports it with a `RecoverabilityVerdict` so the work can be recovered.
 
+Explicit `resolve --integrated-as` can release an active reservation without a
+checkpoint. The named commit must contain the live holder's resolved head and
+any existing claim branch tip. The holder's checkout must have no staged,
+unstaged, or untracked changes in the reservation's scopes. The commit must
+also be reachable from the reservation's target and from the repository
+trunk. The journal records `integrate_absent_holder` with the live head and the
+reason `holder_head_integrated`. For a verified absent holder, the journal
+records the last clean work head with the reason
+`holder_absent_and_head_integrated`.
+
 `edit_blocking_status` is computed, never stored. `Reservation::edit_blocking_status()` is a `const` projection of lifecycle — `Active` blocks, `Outstanding` defers to its integration evidence, `Released` is `Clear` unconditionally — and the blocking filter runs before either identity predicate, so a clear holder is dropped before foreignness is consulted. The journalled `edit_blocking_status` field is recorded for audit and is not authoritative on replay: a journalled `Released` + `Blocking` contradiction replays to an effective `Clear`.
 
 `RetainedReservationSet::apply` (`reservation/retention.rs`) folds one record into live reservation state, and the journal replay is its only production caller. Every consumer — board, gate, drift, integration — reads the set that replay folded rather than maintaining a parallel view. `RetainedReservationSet::replay`, the fold over a whole event list, is `#[cfg(test)]`: it is the reference the replay fold is tested against, and production code cannot call it.
@@ -556,7 +566,12 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Drift creates no first touch or incursion while `WorktreeOperation` names a pending operation; only recorded Git state supplies this guarantee.
 - A post-write first-touch claim acquires only paths modified at the time of the claim. Drift reporting still classifies every path that moved.
 - A path that reached a drift observation only through a commit is classified against the holders whose `claimed_at` does not follow that commit's committer time; a path the working tree holds open is classified against the present. The commits an incursion names are cut the same way. Incursion attribution reads git once, before the lock, and never inside it.
-- Nothing is removed on inference. Reconciliation raises an alert; a user action abandons, retires, or recovers a reservation. A live holder proven clean is no exception; the block message names the verbs that clear it. Settlement is proof, not inference: only ordinary reconciliation releases an `Outstanding` reservation on its own, and only when git shows the whole scoped phase on the actual tip of its judging branch and the reservation's own merge extent is `Empty`.
+- Reconciliation raises an alert when it cannot determine whether an orphan's
+  work is safe. A user can abandon, retire, or recover the reservation.
+  Explicit `resolve --integrated-as` can release a live holder whose scopes are
+  clean and whose head the named commit contains. Reconciliation settles an
+  `Outstanding` reservation when the judging branch tip contains the scoped
+  work and the reservation's merge extent is `Empty`.
 - A reconciliation failure never relaxes a block.
 - Editing fails open and integration fails closed when the ledger is unreadable.
 - `CARGO_BERTH_BYPASS` is read before any ledger access so a broken ledger can never trap a user. The pre-edit wrapper `berth_pre_edit.sh` reads it before its `exec`, because after the `exec` no shell is left to time out a hung engine; it writes a pending marker with `"action":"editing"` in pure shell, and `prepare_pending_bypass_recovery` imports the marker's action, defaulting to `integration` for markers written before the field existed.

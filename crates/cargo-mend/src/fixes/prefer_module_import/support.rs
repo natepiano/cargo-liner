@@ -1,15 +1,16 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Context;
 use anyhow::Result;
 use proc_macro2::LineColumn;
-use syn::File;
 use syn::Item;
 use syn::ItemMod;
 use syn::ItemUse;
 use syn::UseTree;
 use syn::Visibility;
+use syn::ext::IdentExt;
 
 use crate::fixes::imports::ImportSource;
 use crate::rust_syntax;
@@ -126,122 +127,177 @@ pub(super) enum ModuleResolution {
     NotModule,
 }
 
-/// Classifies `absolute_segments` as `ModuleResolution::Module` or
-/// `ModuleResolution::NotModule` through `resolves_to_module`, with a fresh cycle check.
+/// Classify `absolute_segments` with a new `ModuleResolver`.
+/// An empty path returns `ModuleResolution::NotModule` because there is no imported name.
 pub(super) fn module_resolution(
     crate_sources: CrateSources<'_>,
     absolute_segments: &[String],
 ) -> ModuleResolution {
-    let mut visited = BTreeSet::new();
-    resolves_to_module(crate_sources, absolute_segments, &mut visited)
-}
-
-/// Resolve declared mounts before checking inline modules and re-exports.
-/// `visited` prevents cycles through re-exports.
-fn resolves_to_module(
-    crate_sources: CrateSources<'_>,
-    absolute_segments: &[String],
-    visited: &mut BTreeSet<Vec<String>>,
-) -> ModuleResolution {
-    if absolute_segments.is_empty() || !visited.insert(absolute_segments.to_vec()) {
+    if absolute_segments.is_empty() {
         return ModuleResolution::NotModule;
     }
-
-    if crate_sources
-        .sources
-        .module_map(crate_sources.source_root)
-        .module_ancestors(absolute_segments)
-        .any(|(file, module_path)| {
-            let remainder = &absolute_segments[module_path.len()..];
-            remainder.is_empty()
-                || declares_module(crate_sources, file, module_path, remainder, visited)
-                    == ModuleResolution::Module
-        })
-    {
-        ModuleResolution::Module
-    } else {
+    let mut resolver = ModuleResolver::new(crate_sources);
+    if resolver.resolve_path(absolute_segments).is_empty() {
         ModuleResolution::NotModule
+    } else {
+        ModuleResolution::Module
     }
 }
 
-/// `declares_module` returns `ModuleResolution::Module` when `file`, at absolute `module_path`,
-/// makes `segments` reachable through inline `mod` blocks or a `use` re-export naming the first
-/// segment, and `ModuleResolution::NotModule` otherwise.
-fn declares_module(
-    crate_sources: CrateSources<'_>,
-    file: &Path,
-    module_path: &[String],
-    segments: &[String],
-    visited: &mut BTreeSet<Vec<String>>,
-) -> ModuleResolution {
-    let Some(first) = segments.first() else {
-        return ModuleResolution::NotModule;
-    };
-    let Ok(parsed_source) = crate_sources.sources.source(file) else {
-        return ModuleResolution::NotModule;
-    };
-    if !parsed_source.text().contains(first.as_str()) {
-        return ModuleResolution::NotModule;
-    }
-    let Ok(parsed_file) = parsed_source.syntax() else {
-        return ModuleResolution::NotModule;
-    };
-    match declares_inline_mod_path(parsed_file, segments) {
-        ModuleResolution::Module => ModuleResolution::Module,
-        ModuleResolution::NotModule => {
-            reexports_module(crate_sources, parsed_file, module_path, segments, visited)
-        },
-    }
+/// A crate-relative path to a declared module. The empty path names the crate root.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct CanonicalModulePath(Vec<String>);
+
+/// One name in the module namespace of `parent`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ModuleBinding {
+    parent: CanonicalModulePath,
+    name:   String,
 }
 
-/// `declares_inline_mod_path` classifies nested module declarations with `ModuleResolution`.
-/// e.g. `["parameter_fields"]` matches an inline `pub mod parameter_fields
-/// { ... }`. Intermediate segments must be inline blocks (`mod x { ... }`); the
-/// final segment may also be a boundary declaration (`mod x;`).
-fn declares_inline_mod_path(syntax: &File, segments: &[String]) -> ModuleResolution {
-    let Some((leaf, parents)) = segments.split_last() else {
-        return ModuleResolution::NotModule;
-    };
+struct ModuleResolver<'a> {
+    crate_sources: CrateSources<'a>,
+    candidates:    BTreeMap<ModuleBinding, BTreeSet<CanonicalModulePath>>,
+}
 
-    let mut items = &syntax.items;
-    for segment in parents {
-        match find_mod_item(items, segment).and_then(|item_mod| item_mod.content.as_ref()) {
-            Some((_, content)) => items = content,
-            None => return ModuleResolution::NotModule,
+impl<'a> ModuleResolver<'a> {
+    const fn new(crate_sources: CrateSources<'a>) -> Self {
+        Self {
+            crate_sources,
+            candidates: BTreeMap::new(),
         }
     }
-    find_mod_item(items, leaf).map_or(ModuleResolution::NotModule, |_| ModuleResolution::Module)
+
+    /// Resolve `absolute_segments` until the candidate sets reach a fixed point.
+    /// A repeat adds a candidate to a finite set, so re-export cycles terminate.
+    fn resolve_path(&mut self, absolute_segments: &[String]) -> BTreeSet<CanonicalModulePath> {
+        loop {
+            let mut pass = ModuleResolutionPass {
+                crate_sources:  self.crate_sources,
+                candidates:     &mut self.candidates,
+                binding_states: BTreeMap::new(),
+                progress:       PassProgress::Stable,
+            };
+            let modules = pass.resolve_path(absolute_segments);
+            if pass.progress == PassProgress::Stable {
+                return modules;
+            }
+        }
+    }
 }
 
-/// `reexports_module` returns `ModuleResolution::Module` when `syntax` re-exports `segments[0]`
-/// with a `use` whose target resolves to a module, e.g. `pub(crate) use
-/// self::plane::proof_fixture;` naming the inline `mod proof_fixture` a file further down. A
-/// private `use` binds nothing outside its own module, so only a `pub`-flavoured one counts.
-/// Unresolved targets return `ModuleResolution::NotModule`.
-fn reexports_module(
-    crate_sources: CrateSources<'_>,
-    syntax: &File,
-    module_path: &[String],
-    segments: &[String],
-    visited: &mut BTreeSet<Vec<String>>,
-) -> ModuleResolution {
-    let Some((name, tail)) = segments.split_first() else {
-        return ModuleResolution::NotModule;
-    };
+#[derive(PartialEq, Eq)]
+enum BindingPassState {
+    Resolving,
+    ReadWhileResolving,
+    Complete,
+}
 
-    if syntax.items.iter().any(|item| match item {
-        Item::Use(item_use) if !matches!(item_use.vis, Visibility::Inherited) => {
-            reexport_target(item_use, module_path, name).is_some_and(|target| {
-                let mut target = target;
-                target.extend(tail.iter().cloned());
-                resolves_to_module(crate_sources, &target, visited) == ModuleResolution::Module
-            })
-        },
-        _ => false,
-    }) {
-        ModuleResolution::Module
-    } else {
-        ModuleResolution::NotModule
+#[derive(PartialEq, Eq)]
+enum PassProgress {
+    Stable,
+    CycleCandidatesGrew,
+}
+
+struct ModuleResolutionPass<'sources, 'candidates> {
+    crate_sources:  CrateSources<'sources>,
+    candidates:     &'candidates mut BTreeMap<ModuleBinding, BTreeSet<CanonicalModulePath>>,
+    binding_states: BTreeMap<ModuleBinding, BindingPassState>,
+    progress:       PassProgress,
+}
+
+impl ModuleResolutionPass<'_, '_> {
+    /// Consume each name in `absolute_segments` from the modules that the previous name resolved.
+    fn resolve_path(&mut self, absolute_segments: &[String]) -> BTreeSet<CanonicalModulePath> {
+        let mut modules = BTreeSet::from([CanonicalModulePath::default()]);
+        for name in absolute_segments {
+            modules = modules
+                .into_iter()
+                .flat_map(|parent| {
+                    self.resolve_binding(ModuleBinding {
+                        parent,
+                        name: unraw_name(name).to_owned(),
+                    })
+                })
+                .collect();
+            if modules.is_empty() {
+                break;
+            }
+        }
+        modules
+    }
+
+    /// Compute `binding` once per pass.
+    /// A cycle reads the candidates from earlier passes. If they grow, run another pass.
+    fn resolve_binding(&mut self, binding: ModuleBinding) -> BTreeSet<CanonicalModulePath> {
+        if let Some(state) = self.binding_states.get_mut(&binding) {
+            if *state == BindingPassState::Resolving {
+                *state = BindingPassState::ReadWhileResolving;
+            }
+            return self.candidates.get(&binding).cloned().unwrap_or_default();
+        }
+
+        self.binding_states
+            .insert(binding.clone(), BindingPassState::Resolving);
+        let modules = self.find_modules(&binding);
+        let previous_state = self
+            .binding_states
+            .insert(binding.clone(), BindingPassState::Complete);
+        let candidates = self.candidates.entry(binding).or_default();
+        let previous_count = candidates.len();
+        candidates.extend(modules);
+        if previous_state == Some(BindingPassState::ReadWhileResolving)
+            && candidates.len() > previous_count
+        {
+            self.progress = PassProgress::CycleCandidatesGrew;
+        }
+        candidates.clone()
+    }
+
+    /// Find the file mounts, inline modules, and re-export targets for `binding`.
+    /// For example, `pub(crate) use self::plane::proof_fixture;` can name an inline module.
+    /// Keep every candidate because different configurations can expose different modules.
+    fn find_modules(&mut self, binding: &ModuleBinding) -> BTreeSet<CanonicalModulePath> {
+        let crate_sources = self.crate_sources;
+        let parent = &binding.parent.0;
+        let mut child = binding.parent.clone();
+        child.0.push(binding.name.clone());
+
+        let module_map = crate_sources.sources.module_map(crate_sources.source_root);
+        let mut modules = BTreeSet::new();
+        for (file, mount) in module_map.module_ancestors(&child.0) {
+            if mount == child.0 {
+                modules.insert(child.clone());
+                continue;
+            }
+            let Ok(source) = crate_sources.sources.source(file) else {
+                continue;
+            };
+            if !source.text().contains(binding.name.as_str()) {
+                continue;
+            }
+            let Ok(syntax) = source.syntax() else {
+                continue;
+            };
+            let Some(items) = inline_module_items(&syntax.items, &parent[mount.len()..]) else {
+                continue;
+            };
+            for item in items {
+                match item {
+                    Item::Mod(declaration) if declaration.ident.unraw() == binding.name => {
+                        modules.insert(child.clone());
+                    },
+                    // A private `use` binds nothing outside its module.
+                    Item::Use(item_use) if !matches!(item_use.vis, Visibility::Inherited) => {
+                        if let Some(target) = reexport_target(item_use, parent, &binding.name) {
+                            modules.extend(self.resolve_path(&target));
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        modules
     }
 }
 
@@ -256,7 +312,7 @@ fn reexport_target(item_use: &ItemUse, module_path: &[String], name: &str) -> Op
         .rename
         .as_ref()
         .unwrap_or(&flattened_import.leaf);
-    if bound != name {
+    if unraw_name(bound) != unraw_name(name) {
         return None;
     }
     match flattened_import.anchor() {
@@ -282,9 +338,12 @@ fn reexport_target(item_use: &ItemUse, module_path: &[String], name: &str) -> Op
     }
 }
 
+fn unraw_name(name: &str) -> &str { name.strip_prefix("r#").unwrap_or(name) }
+
 fn find_mod_item<'a>(items: &'a [Item], name: &str) -> Option<&'a ItemMod> {
+    let name = unraw_name(name);
     items.iter().find_map(|item| match item {
-        Item::Mod(item_mod) if item_mod.ident == name => Some(item_mod),
+        Item::Mod(item_mod) if item_mod.ident.unraw() == name => Some(item_mod),
         _ => None,
     })
 }
@@ -502,6 +561,11 @@ pub(super) fn offset<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::fmt::Write;
+    use std::time::Duration;
+    use std::time::Instant;
+
     use proc_macro2::LineColumn;
     use syn::ItemUse;
 
@@ -599,6 +663,199 @@ mod tests {
             super::module_resolution(crate_sources, &["inline".to_string(), "leaf".to_string()]),
             super::ModuleResolution::Module
         );
+        Ok(())
+    }
+
+    #[test]
+    fn module_resolution_distinguishes_a_function_from_its_module() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("git"))?;
+        std::fs::create_dir(dir.path().join("outer"))?;
+        for (file, source) in [
+            (
+                "lib.rs",
+                "mod git; mod actual;
+                 pub(crate) use self::actual as alias;
+                 pub fn check() { crate::alias::route::run(); }
+                 #[cfg(unix)]
+                 mod native;
+                 #[cfg(unix)]
+                 pub(crate) use self::native as portable;
+                 #[cfg(not(unix))]
+                 mod portable;
+                 #[cfg(not(unix))]
+                 pub(crate) use self::portable as native;
+                 mod r#outer { pub mod leaf; pub mod r#inner {} }
+                 pub(crate) use self::actual as r#raw_alias;
+                 pub(crate) use self::outer::r#inner;",
+            ),
+            ("outer/leaf.rs", "pub fn run() {}"),
+            (
+                "actual.rs",
+                "pub(crate) mod branch { pub(crate) mod worker { pub(crate) fn run() {} } }
+                 pub(crate) use crate::alias::branch::worker as route;",
+            ),
+            (
+                "native.rs",
+                "pub(crate) mod child {}
+                 pub(crate) use crate::portable::child as route;",
+            ),
+            ("portable.rs", ""),
+            (
+                "git/mod.rs",
+                "mod reachability; mod paths;
+                 pub(crate) use reachability::reachability;
+                 pub(crate) use reachability::Reachability;
+                 #[cfg(not(unix))]
+                 pub(crate) use reachability::empty_details as reachability_details;
+                 #[cfg(unix)]
+                 pub(crate) use reachability::details as reachability_details;
+                 pub(crate) use self::reachability_details as details_alias;",
+            ),
+            (
+                "git/reachability.rs",
+                "pub(crate) enum Reachability { Reachable }
+                 pub(crate) fn reachability() -> Reachability { Reachability::Reachable }
+                 pub(crate) mod empty_details {}
+                 pub(crate) mod details { pub(crate) mod child {} }",
+            ),
+            (
+                "git/paths.rs",
+                "use super::reachability::Reachability;
+                 use super::reachability::reachability;
+                 fn check() -> Reachability { reachability() }",
+            ),
+        ] {
+            std::fs::write(dir.path().join(file), source)?;
+        }
+        let sources = crate::rust_syntax::ParsedSources::default();
+        let crate_sources = super::CrateSources {
+            source_root: dir.path(),
+            sources:     &sources,
+        };
+        for (path, expected) in [
+            ("git::reachability", super::ModuleResolution::Module),
+            (
+                "git::reachability::Reachability",
+                super::ModuleResolution::NotModule,
+            ),
+            (
+                "git::reachability::reachability",
+                super::ModuleResolution::NotModule,
+            ),
+            ("git::details_alias::child", super::ModuleResolution::Module),
+            ("alias::route", super::ModuleResolution::Module),
+            ("native::route", super::ModuleResolution::Module),
+        ] {
+            let segments = path.split("::").map(str::to_string).collect::<Vec<_>>();
+            assert_eq!(
+                super::module_resolution(crate_sources, &segments),
+                expected,
+                "{path}"
+            );
+        }
+        assert_raw_identifier_modules(crate_sources);
+        Ok(())
+    }
+
+    fn assert_raw_identifier_modules(crate_sources: super::CrateSources<'_>) {
+        let raw_identifier_paths = [
+            "outer::leaf",
+            "r#outer::r#leaf",
+            "raw_alias::branch",
+            "inner",
+        ];
+        let resolutions = raw_identifier_paths.map(|path| {
+            let segments = path.split("::").map(str::to_string).collect::<Vec<_>>();
+            super::module_resolution(crate_sources, &segments)
+        });
+        assert_eq!(
+            resolutions,
+            [super::ModuleResolution::Module; 4],
+            "{raw_identifier_paths:?}"
+        );
+    }
+
+    #[test]
+    fn module_resolution_handles_chained_reexports() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut root = String::from("mod actual; pub(crate) use self::actual as a0;\n");
+        let link_count = 20;
+        for link in 1..=link_count {
+            writeln!(root, "pub(crate) use a{}::link as a{link};", link - 1)?;
+        }
+        root.push_str(
+            "#[cfg(unix)] pub(crate) use self::c1 as c0;
+             #[cfg(not(unix))] pub(crate) use self::actual as c0;\n",
+        );
+        for link in 1..link_count {
+            let next = link + 1;
+            writeln!(
+                root,
+                "#[cfg(unix)] pub(crate) use self::c{next} as c{link};
+                 #[cfg(not(unix))] pub(crate) use self::c{next} as c{link};"
+            )?;
+        }
+        writeln!(
+            root,
+            "#[cfg(unix)] pub(crate) use self::actual as c{link_count};
+             #[cfg(not(unix))] pub(crate) use self::c0 as c{link_count};"
+        )?;
+        std::fs::write(dir.path().join("lib.rs"), root)?;
+        std::fs::write(
+            dir.path().join("actual.rs"),
+            "pub(crate) use crate::actual as link; pub(crate) mod leaf {}",
+        )?;
+        let sources = crate::rust_syntax::ParsedSources::default();
+        let crate_sources = super::CrateSources {
+            source_root: dir.path(),
+            sources:     &sources,
+        };
+        for path in [
+            vec![format!("a{link_count}"), "leaf".to_owned()],
+            vec!["c0".to_owned()],
+        ] {
+            let started = Instant::now();
+            let resolution = super::module_resolution(crate_sources, &path);
+            let elapsed = started.elapsed();
+            assert_eq!(resolution, super::ModuleResolution::Module, "{path:?}");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "alias resolution took {elapsed:?} for {path:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn module_resolution_is_independent_of_lookup_order() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "mod first { pub mod child {} }
+             mod second { pub mod child {} }
+             #[cfg(unix)] pub(crate) use self::first as a;
+             #[cfg(unix)] pub(crate) use self::a as b;
+             #[cfg(not(unix))] pub(crate) use self::b::child as a;
+             #[cfg(not(unix))] pub(crate) use self::second as b;",
+        )?;
+        let sources = crate::rust_syntax::ParsedSources::default();
+        let crate_sources = super::CrateSources {
+            source_root: dir.path(),
+            sources:     &sources,
+        };
+        let candidates = |names: &[&str]| {
+            let mut resolver = super::ModuleResolver::new(crate_sources);
+            let mut modules = BTreeSet::new();
+            for name in names {
+                modules = resolver.resolve_path(&[(*name).to_owned()]);
+            }
+            modules.into_iter().map(|path| path.0).collect::<Vec<_>>()
+        };
+        let a_first = candidates(&["a", "b", "a"]);
+        let b_first = candidates(&["b", "a"]);
+        assert_eq!(a_first, b_first);
+        assert!(a_first.contains(&["first".to_owned(), "child".to_owned()].to_vec()));
         Ok(())
     }
 

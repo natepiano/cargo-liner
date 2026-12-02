@@ -695,16 +695,28 @@ impl BranchMergeSession {
     ) -> Result<UnmergedBranchPaths, GitError> {
         let (result, starts) = match self {
             Self::NotStarted => {
-                let mut process = Box::new(MergeTreeProcess::open(root)?);
+                let mut process = Box::new(MergeTreeProcess::open(root, MergeTreeMessages::Omit)?);
                 let result = process.merge(trunk, head);
                 *self = Self::Running(process);
                 (result, 1)
             },
             Self::Running(process) => (process.merge(trunk, head), 0),
         };
+        let result = result.and_then(|reply| {
+            let paths = reply
+                .conflict_paths
+                .into_iter()
+                .map(|field| {
+                    String::from_utf8(field)
+                        .map_err(GitError::InvalidOutput)?
+                        .parse()
+                        .map_err(GitError::InvalidReservationPath)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((reply.tree, paths))
+        });
         if result.is_err() {
-            // Missing objects and unrelated histories are fatal to `--stdin`. Preserve the
-            // error for this pair without denying a later, valid pair its own observation.
+            // A fatal `merge-tree --stdin` error ends the batch. A later pair starts a new batch.
             *self = Self::NotStarted;
         }
         let (tree, paths) = result?;
@@ -712,26 +724,82 @@ impl BranchMergeSession {
     }
 }
 
+/// Whether `merge-tree` includes its informational records.
+#[derive(Clone, Copy)]
+pub(super) enum MergeTreeMessages {
+    Omit,
+    Include,
+}
+
+/// The result status that `merge-tree --stdin` reports for one pair.
+pub(super) enum MergeTreeStatus {
+    Clean,
+    Conflicted,
+}
+
+/// The paths and stable type of one `merge-tree -z` message.
+pub(super) struct MergeTreeMessage {
+    pub(super) paths: Vec<Vec<u8>>,
+    pub(super) kind:  Vec<u8>,
+}
+
+/// The tree, status, and conflict evidence for one `merge-tree` request.
+pub(super) struct MergeTreeReply {
+    pub(super) tree:           GitObjectId,
+    pub(super) status:         MergeTreeStatus,
+    pub(super) conflict_paths: Vec<Vec<u8>>,
+    pub(super) messages:       Vec<MergeTreeMessage>,
+}
+
+/// One reply before `MergeTreeProcess::merge` validates its header.
+struct MergeTreeRecords {
+    status:         Vec<u8>,
+    tree:           Vec<u8>,
+    conflict_paths: Vec<Vec<u8>>,
+    messages:       Vec<MergeTreeMessage>,
+}
+
 /// One bounded stdin/stdout protocol with a dedicated worker, serialized by the snapshot.
 pub(super) struct MergeTreeProcess {
     child:       ChildProcess,
     requests:    Sender<String>,
-    responses:   Receiver<io::Result<Vec<Vec<u8>>>>,
+    responses:   Receiver<io::Result<MergeTreeRecords>>,
     diagnostics: Receiver<io::Result<Vec<u8>>>,
 }
 
 impl MergeTreeProcess {
-    fn open(root: &Path) -> Result<Self, GitError> {
+    pub(super) fn open(root: &Path, messages: MergeTreeMessages) -> Result<Self, GitError> {
+        Self::open_with_strategy(root, messages, &[])
+    }
+
+    /// Open two checkpoint replays so a rename cannot hide an edit outside the scopes.
+    pub(super) fn open_checkpoint_replays(root: &Path) -> Result<[Self; 2], GitError> {
+        Ok([
+            Self::open(root, MergeTreeMessages::Include)?,
+            Self::open_with_strategy(root, MergeTreeMessages::Include, &["-Xno-renames"])?,
+        ])
+    }
+
+    fn open_with_strategy(
+        root: &Path,
+        messages: MergeTreeMessages,
+        strategy_options: &[&str],
+    ) -> Result<Self, GitError> {
+        let message_flag = match messages {
+            MergeTreeMessages::Omit => GIT_NO_MESSAGES_ARG,
+            MergeTreeMessages::Include => "--messages",
+        };
         let mut child = command::spawn_with_piped_output(
             command::git_command(root)?
                 .args([
                     GIT_MERGE_TREE_COMMAND,
                     GIT_WRITE_TREE_ARG,
                     GIT_NAME_ONLY_ARG,
-                    GIT_NO_MESSAGES_ARG,
+                    message_flag,
                     GIT_NUL_TERMINATED_ARG,
                     GIT_STDIN_ARG,
                 ])
+                .args(strategy_options)
                 .stdin(Stdio::piped()),
         )?;
         let pipes = child.child_mut();
@@ -750,7 +818,7 @@ impl MergeTreeProcess {
                     let result = (|| {
                         writeln!(input, "{request}")?;
                         input.flush()?;
-                        read_merge_reply(&mut output)
+                        read_merge_reply(&mut output, messages)
                     })();
                     let ended = result.is_err();
                     if completed.send(result).is_err() || ended {
@@ -766,11 +834,11 @@ impl MergeTreeProcess {
         })
     }
 
-    fn merge(
+    pub(super) fn merge(
         &mut self,
         trunk: &GitObjectId,
         head: &GitObjectId,
-    ) -> Result<(GitObjectId, Vec<ReservationScopePath>), GitError> {
+    ) -> Result<MergeTreeReply, GitError> {
         let deadline = ChildDeadline::new(
             self.child.command(),
             "merge-tree batch reply",
@@ -781,8 +849,8 @@ impl MergeTreeProcess {
             .send(format!("{trunk} {head}"))
             .map_err(io::Error::other)
             .and_then(|()| deadline.receive(&self.responses));
-        let fields = match response {
-            Ok(fields) => fields,
+        let records = match response {
+            Ok(records) => records,
             Err(error)
                 if matches!(
                     error.kind(),
@@ -802,52 +870,94 @@ impl MergeTreeProcess {
                 return Err(error.into());
             },
         };
-        let mut fields = fields.into_iter();
-        let status = fields
-            .next()
-            .ok_or_else(|| io::Error::other("missing merge status"))?;
-        if status != b"0" && status != b"1" {
-            return Err(io::Error::other("invalid merge-tree batch status").into());
-        }
-        let tree = fields
-            .next()
-            .ok_or_else(|| io::Error::other("missing merge tree"))?;
-        let tree = String::from_utf8(tree)
+        let status = match records.status.as_slice() {
+            b"1" => MergeTreeStatus::Clean,
+            b"0" => MergeTreeStatus::Conflicted,
+            _ => return Err(io::Error::other("invalid merge-tree batch status").into()),
+        };
+        let tree = String::from_utf8(records.tree)
             .map_err(GitError::InvalidOutput)?
             .parse()
             .map_err(GitError::InvalidObjectId)?;
-        let paths = fields
-            .map(|field| {
-                String::from_utf8(field)
-                    .map_err(GitError::InvalidOutput)?
-                    .parse()
-                    .map_err(GitError::InvalidReservationPath)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok((tree, paths))
+        Ok(MergeTreeReply {
+            tree,
+            status,
+            conflict_paths: records.conflict_paths,
+            messages: records.messages,
+        })
     }
 }
 
-/// With `--stdin --name-only --no-messages -z`, each result is status, tree, paths,
-/// then an empty NUL record. Git flushes that boundary before reading the next pair.
-fn read_merge_reply(output: &mut impl BufRead) -> io::Result<Vec<Vec<u8>>> {
-    let mut fields = Vec::new();
-    loop {
-        let mut field = Vec::new();
-        if output.read_until(0, &mut field)? == 0 || field.pop() != Some(0) {
-            return Err(io::Error::new(
-                ErrorKind::UnexpectedEof,
-                "git merge-tree ended before its batch reply",
-            ));
-        }
-        if field.is_empty() {
-            if fields.len() < 2 {
-                return Err(io::Error::other("incomplete merge-tree batch reply"));
-            }
-            return Ok(fields);
-        }
-        fields.push(field);
+/// Read the `merge-tree --stdin` header, path section, and optional message section.
+/// Each section ends with an empty NUL record.
+fn read_merge_reply(
+    output: &mut impl BufRead,
+    messages: MergeTreeMessages,
+) -> io::Result<MergeTreeRecords> {
+    let status = read_merge_field(output)?;
+    let tree = read_merge_field(output)?;
+    if status.is_empty() || tree.is_empty() {
+        return Err(io::Error::other("incomplete merge-tree batch reply"));
     }
+
+    let mut conflict_paths = Vec::new();
+    loop {
+        let path = read_merge_field(output)?;
+        if path.is_empty() {
+            break;
+        }
+        conflict_paths.push(path);
+    }
+    let messages = match messages {
+        MergeTreeMessages::Omit => Vec::new(),
+        MergeTreeMessages::Include => read_merge_messages(output)?,
+    };
+    Ok(MergeTreeRecords {
+        status,
+        tree,
+        conflict_paths,
+        messages,
+    })
+}
+
+/// Read the path count, paths, type, and message of each `merge-tree -z` record.
+fn read_merge_messages(output: &mut impl BufRead) -> io::Result<Vec<MergeTreeMessage>> {
+    let mut messages = Vec::new();
+    loop {
+        let count = read_merge_field(output)?;
+        if count.is_empty() {
+            return Ok(messages);
+        }
+        let count: usize = str::from_utf8(&count)
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .ok_or_else(|| io::Error::other("invalid merge-tree message path count"))?;
+        let mut paths = Vec::new();
+        for _ in 0..count {
+            let path = read_merge_field(output)?;
+            if path.is_empty() {
+                return Err(io::Error::other("empty merge-tree message path"));
+            }
+            paths.push(path);
+        }
+        let kind = read_merge_field(output)?;
+        let detail = read_merge_field(output)?;
+        if kind.is_empty() || detail.is_empty() {
+            return Err(io::Error::other("incomplete merge-tree message"));
+        }
+        messages.push(MergeTreeMessage { paths, kind });
+    }
+}
+
+fn read_merge_field(output: &mut impl BufRead) -> io::Result<Vec<u8>> {
+    let mut field = Vec::new();
+    if output.read_until(0, &mut field)? == 0 || field.pop() != Some(0) {
+        return Err(io::Error::new(
+            ErrorKind::UnexpectedEof,
+            "git merge-tree ended before its batch reply",
+        ));
+    }
+    Ok(field)
 }
 
 /// Return every commit that would become reachable from `proposed` but not `previous`.

@@ -1,13 +1,11 @@
 //! Which paths a batch of commits touched.
 //!
-//! These reads answer a different question from reachability: not whether one
-//! commit contains another, but which files a range of commits changed. Both
-//! members return git's output raw — the arguments supplied and the process
-//! result — for `drift/git_output.rs` to parse into attribution records.
+//! Read paths for checkpoint proofs and drift attribution.
 
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
+use std::process::Output;
 
 use super::command;
 use super::command::GitCommandOutputAvailability;
@@ -24,6 +22,7 @@ use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NAME_STATUS_ARG;
 use super::constants::GIT_NO_COMMIT_FORMAT_ARG;
 use super::constants::GIT_NO_MERGE_BASE_EXIT_CODE;
+use super::constants::GIT_NO_MERGES_ARG;
 use super::constants::GIT_NO_RENAMES_ARG;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PARENTS_ARG;
@@ -34,6 +33,9 @@ use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_REVERSE_ARG;
 use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
+use super::reachability::MergeTreeProcess;
+use super::reachability::MergeTreeReply;
+use super::reachability::MergeTreeStatus;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 
@@ -45,23 +47,185 @@ pub(crate) fn commit_range_touches_only(
     owns_path: impl Fn(&[u8]) -> bool,
 ) -> bool {
     let range = format!("{start}..{end}");
-    let arguments = [
+    let Ok(output) = command::git_output(
+        repository_root,
+        [
+            GIT_LOG_COMMAND,
+            GIT_NO_COMMIT_FORMAT_ARG,
+            GIT_NAME_ONLY_ARG,
+            GIT_NUL_TERMINATED_ARG,
+            GIT_NO_RENAMES_ARG,
+            GIT_FIRST_PARENT_MERGE_DIFF_ARG,
+            &range,
+            GIT_PATHSPEC_SEPARATOR,
+        ],
+    ) else {
+        return false;
+    };
+    output.status.success() && all_listed_paths_fit(&output.stdout, &owns_path)
+}
+
+/// Check every commit outside `start` and `landed`, including edits a later commit reverts.
+pub(crate) fn unlanded_commit_paths_fit(
+    repository_root: &Path,
+    start: &GitObjectId,
+    end: &GitObjectId,
+    landed: &[&GitObjectId],
+    owns_path: impl Fn(&[u8]) -> bool,
+) -> bool {
+    let mut revisions = vec![
+        end.to_string(),
+        format!("{GIT_EXCLUDE_REVISION_PREFIX}{start}"),
+    ];
+    revisions.extend(
+        landed
+            .iter()
+            .map(|tip| format!("{GIT_EXCLUDE_REVISION_PREFIX}{tip}")),
+    );
+    if !ordinary_commit_paths_fit(repository_root, &revisions, &owns_path) {
+        return false;
+    }
+
+    let arguments: Vec<_> = [
+        GIT_REV_LIST_COMMAND,
+        "--topo-order",
+        GIT_REVERSE_ARG,
+        GIT_PARENTS_ARG,
+        "--merges",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(revisions)
+    .collect();
+    let Some(history) = revision_lines(repository_root, &arguments) else {
+        return false;
+    };
+    let mut merge_replays = None;
+    history.lines().all(|line| {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        let [commit, first, second] = fields.as_slice() else {
+            // The ownership proof cannot replay an octopus merge.
+            return false;
+        };
+        let replays = if let Some(replays) = &mut merge_replays {
+            replays
+        } else {
+            let Ok(replays) = MergeTreeProcess::open_checkpoint_replays(repository_root) else {
+                return false;
+            };
+            merge_replays.insert(replays)
+        };
+        replays.iter_mut().all(|replay| {
+            merge_commit_paths_fit(repository_root, replay, commit, first, second, &owns_path)
+        })
+    })
+}
+
+fn all_listed_paths_fit(paths: &[u8], owns_path: &impl Fn(&[u8]) -> bool) -> bool {
+    paths
+        .strip_suffix(&[0])
+        .is_some_and(|paths| paths.split(|byte| *byte == 0).all(owns_path))
+}
+
+fn ordinary_commit_paths_fit(
+    repository_root: &Path,
+    revisions: &[String],
+    owns_path: &impl Fn(&[u8]) -> bool,
+) -> bool {
+    let arguments: Vec<_> = [
         GIT_LOG_COMMAND,
         GIT_NO_COMMIT_FORMAT_ARG,
         GIT_NAME_ONLY_ARG,
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
-        GIT_FIRST_PARENT_MERGE_DIFF_ARG,
-        &range,
-        GIT_PATHSPEC_SEPARATOR,
-    ];
-    command::git_output(repository_root, arguments).is_ok_and(|output| {
-        output.status.success()
-            && output
-                .stdout
-                .strip_suffix(&[0])
-                .is_some_and(|paths| paths.split(|byte| *byte == 0).all(owns_path))
-    })
+        GIT_NO_MERGES_ARG,
+        GIT_ROOT_ARG,
+        "--no-show-signature",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(revisions.iter().cloned())
+    .chain([GIT_PATHSPEC_SEPARATOR.to_owned()])
+    .collect();
+    command::git_output_dynamic(repository_root, &arguments)
+        .is_ok_and(|output| ownership_paths_fit(&output, owns_path))
+}
+
+fn tree_diff_paths_fit(
+    repository_root: &Path,
+    before: &str,
+    after: &str,
+    owns_path: &impl Fn(&[u8]) -> bool,
+) -> bool {
+    command::git_output(
+        repository_root,
+        [
+            GIT_DIFF_TREE_COMMAND,
+            "--no-commit-id",
+            GIT_RECURSIVE_ARG,
+            GIT_NAME_ONLY_ARG,
+            GIT_NUL_TERMINATED_ARG,
+            GIT_NO_RENAMES_ARG,
+            before,
+            after,
+            GIT_PATHSPEC_SEPARATOR,
+        ],
+    )
+    .is_ok_and(|output| ownership_paths_fit(&output, owns_path))
+}
+
+fn ownership_paths_fit(output: &Output, owns_path: &impl Fn(&[u8]) -> bool) -> bool {
+    output.status.success()
+        && (output.stdout.is_empty() || all_listed_paths_fit(&output.stdout, owns_path))
+}
+
+/// Check conflicts and changes from the tree that Git would merge from `first` and `second`.
+fn merge_commit_paths_fit(
+    repository_root: &Path,
+    process: &mut MergeTreeProcess,
+    commit: &str,
+    first: &str,
+    second: &str,
+    owns_path: &impl Fn(&[u8]) -> bool,
+) -> bool {
+    let (Ok(first), Ok(second)) = (first.parse(), second.parse()) else {
+        return false;
+    };
+    let Ok(expected) = process.merge(&first, &second) else {
+        return false;
+    };
+    merge_conflict_paths_fit(&expected, owns_path)
+        && tree_diff_paths_fit(
+            repository_root,
+            &expected.tree.to_string(),
+            commit,
+            owns_path,
+        )
+}
+
+/// Require an owned file for each conflict message. A directory conflict can omit staged files.
+fn merge_conflict_paths_fit(expected: &MergeTreeReply, owns_path: &impl Fn(&[u8]) -> bool) -> bool {
+    if matches!(expected.status, MergeTreeStatus::Clean) {
+        return expected.conflict_paths.is_empty();
+    }
+    if expected.conflict_paths.is_empty()
+        || !expected.conflict_paths.iter().all(|path| owns_path(path))
+    {
+        return false;
+    }
+    let mut conflicts = expected
+        .messages
+        .iter()
+        .filter(|message| message.kind.starts_with(b"CONFLICT"))
+        .peekable();
+    conflicts.peek().is_some()
+        && conflicts.all(|message| {
+            message
+                .paths
+                .iter()
+                .any(|path| expected.conflict_paths.contains(path))
+                && message.paths.iter().all(|path| owns_path(path))
+        })
 }
 
 /// One first-parent commit of a range and the paths it changed against its first parent.
@@ -197,27 +361,24 @@ pub(crate) fn commit_ranges_are_disjoint(
     right: &GitObjectId,
     excluded: &[&GitObjectId],
 ) -> bool {
-    let Ok(bases) = command::git_output(
+    merge_bases(repository_root, &left.to_string(), &right.to_string()).is_some_and(|bases| {
+        bases.is_empty() || every_commit_reached(repository_root, bases.lines(), excluded)
+    })
+}
+
+fn merge_bases(repository_root: &Path, left: &str, right: &str) -> Option<String> {
+    let bases = command::git_output(
         repository_root,
-        [
-            GIT_MERGE_BASE_COMMAND,
-            "--all",
-            &left.to_string(),
-            &right.to_string(),
-        ],
-    ) else {
-        return false;
-    };
+        [GIT_MERGE_BASE_COMMAND, "--all", left, right],
+    )
+    .ok()?;
     if bases.status.code() == Some(GIT_NO_MERGE_BASE_EXIT_CODE) {
-        return true;
+        return Some(String::new());
     }
-    let Ok(bases_text) = std::str::from_utf8(&bases.stdout) else {
-        return false;
-    };
-    if !bases.status.success() || bases_text.is_empty() {
-        return false;
+    if !bases.status.success() || bases.stdout.is_empty() {
+        return None;
     }
-    every_commit_reached(repository_root, bases_text.lines(), excluded)
+    String::from_utf8(bases.stdout).ok()
 }
 
 /// Whether one of `excluded` reaches each of `commits`.
@@ -243,13 +404,13 @@ fn every_commit_reached<'commit>(
 /// Prove that a foreign checkout obtained a linear candidate only through merge parents.
 ///
 /// The candidate is linear along its first parents. A candidate merge's other parents must be
-/// on `target`: a merge of the target into the phase brings no foreign work.
+/// landed. A merge from a landed parent brings no foreign work.
 pub(crate) fn checkout_imported_linear_candidate(
     repository_root: &Path,
     candidate_start: &GitObjectId,
     candidate: &GitObjectId,
     foreign_tip: &GitObjectId,
-    target: &GitObjectId,
+    landed: &[&GitObjectId],
     excluded: &[&GitObjectId],
 ) -> bool {
     let candidate_revision = candidate.to_string();
@@ -280,7 +441,7 @@ pub(crate) fn checkout_imported_linear_candidate(
     if next != candidate_start_revision
         || candidate_commits.contains(foreign_tip.to_string().as_str())
         || !merged_parents.is_empty()
-            && !every_commit_reached(repository_root, merged_parents, &[target])
+            && !every_commit_reached(repository_root, merged_parents, landed)
     {
         return false;
     }
@@ -334,7 +495,11 @@ fn revision_parents(
             .iter()
             .map(|commit| format!("{GIT_EXCLUDE_REVISION_PREFIX}{commit}")),
     );
-    let output = command::git_output_dynamic(repository_root, &arguments).ok()?;
+    revision_lines(repository_root, &arguments)
+}
+
+fn revision_lines(repository_root: &Path, arguments: &[String]) -> Option<String> {
+    let output = command::git_output_dynamic(repository_root, arguments).ok()?;
     if !output.status.success() {
         return None;
     }

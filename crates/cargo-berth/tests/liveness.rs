@@ -11,6 +11,7 @@ mod absent_holder_templates;
 mod liveness_fixtures;
 use absent_holder_templates::AbsentHolderHistory;
 use absent_holder_templates::CLEAN_MERGED_HOLDER;
+use absent_holder_templates::HOLDER_WORK_PATH;
 use absent_holder_templates::LATER_UNMERGED_HOLDER;
 use absent_holder_templates::MERGED_ACTIVE_HOLDER;
 use absent_holder_templates::SWITCHED_BRANCH_HOLDER;
@@ -97,6 +98,9 @@ mod lock_contention;
 #[path = "support/timing.rs"]
 mod timing;
 
+#[cfg(unix)]
+#[cfg(not(target_os = "macos"))]
+use std::os::unix::ffi::OsStrExt;
 pub use std::os::unix::fs::PermissionsExt;
 pub use std::os::unix::fs::symlink;
 pub use std::process::Child;
@@ -2346,16 +2350,62 @@ fn absent_holder_refuses_a_later_unmerged_commit_after_its_claim_head_landed() {
     assert_checkpoint_free_refusal(repository.path(), &history, &history.target);
 }
 
+#[cfg(unix)]
 #[test]
-fn checkpoint_free_integration_refuses_a_live_holder() {
-    let repository = CLEAN_MERGED_HOLDER.instantiate();
-    let history: AbsentHolderHistory = recorded_history::read(repository.path());
-    assert_clean_integrated_holder(repository.path(), &history, &history.holder);
-    assert_checkpoint_free_refusal(repository.path(), &history, &history.target);
+fn checkpoint_free_integration_accepts_a_clean_live_holder() {
+    enum LiveHolderState {
+        RecordedHead,
+        LaterMergedHead,
+        #[cfg(not(target_os = "macos"))]
+        UntrackedNonUtf8Path,
+    }
+
+    for state in [
+        LiveHolderState::RecordedHead,
+        // The macOS filesystem requires UTF-8 names.
+        #[cfg(not(target_os = "macos"))]
+        LiveHolderState::UntrackedNonUtf8Path,
+        LiveHolderState::LaterMergedHead,
+    ] {
+        let repository = CLEAN_MERGED_HOLDER.instantiate();
+        let root = repository.path();
+        let history: AbsentHolderHistory = recorded_history::read(root);
+        assert_clean_integrated_holder(root, &history, &history.holder);
+
+        match state {
+            LiveHolderState::RecordedHead => {},
+            LiveHolderState::LaterMergedHead => {
+                // Keep the reservation active through reconciliation of the shared holder.
+                assert_success(&run_berth_with_session(
+                    &history.holder,
+                    &["claim", "file:sibling.txt", "--target", "main", "--json"],
+                    "live-holder-sibling",
+                ));
+                fs::write(history.holder.join(HOLDER_WORK_PATH), "later merged work\n")
+                    .expect("scoped edit should write");
+                git(&history.holder, &["add", HOLDER_WORK_PATH]);
+                GIT.run_without_hooks(&history.holder, ["commit", "--quiet", "-m", "later work"]);
+                GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "absent-holder"]);
+            },
+            #[cfg(not(target_os = "macos"))]
+            LiveHolderState::UntrackedNonUtf8Path => {
+                let path = std::ffi::OsStr::from_bytes(b"outside-scope-\xff");
+                fs::write(history.holder.join(path), "untracked work\n")
+                    .expect("untracked file should write");
+            },
+        }
+
+        let work_head = git_stdout(&history.holder, &["rev-parse", "HEAD"]);
+        let target = git_stdout(root, &["rev-parse", "HEAD"]);
+        if matches!(state, LiveHolderState::LaterMergedHead) {
+            assert_ne!(work_head, history.work_head);
+        }
+        assert_live_holder_integration(root, &history, &target, &work_head);
+    }
 }
 
 #[test]
-fn checkpoint_free_integration_refuses_a_live_holder_at_a_moved_path() {
+fn checkpoint_free_integration_accepts_a_clean_live_holder_at_a_moved_path() {
     let repository = CLEAN_MERGED_HOLDER.instantiate();
     let history: AbsentHolderHistory = recorded_history::read(repository.path());
     let moved = history.holder.with_file_name("moved-holder");
@@ -2369,6 +2419,38 @@ fn checkpoint_free_integration_refuses_a_live_holder_at_a_moved_path() {
         ],
     );
     assert_clean_integrated_holder(repository.path(), &history, &moved);
+    advance_trunk_past(repository.path());
+    let target = git_stdout(repository.path(), &["rev-parse", "HEAD"]);
+    assert_live_holder_integration(repository.path(), &history, &target, &history.work_head);
+}
+
+#[test]
+fn checkpoint_free_integration_refuses_a_live_holder_with_scoped_changes() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let history: AbsentHolderHistory = recorded_history::read(repository.path());
+    fs::write(
+        history.holder.join(HOLDER_WORK_PATH),
+        "uncommitted holder work\n",
+    )
+    .expect("scoped edit should write");
+    assert_checkpoint_free_refusal(repository.path(), &history, &history.target);
+}
+
+#[test]
+fn checkpoint_free_integration_refuses_a_live_holder_with_an_unmerged_head() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let history: AbsentHolderHistory = recorded_history::read(repository.path());
+    git(&history.holder, &["checkout", "--quiet", "--detach"]);
+    fs::write(
+        history.holder.join(HOLDER_WORK_PATH),
+        "unmerged holder work\n",
+    )
+    .expect("scoped edit should write");
+    git(&history.holder, &["add", HOLDER_WORK_PATH]);
+    GIT.run_without_hooks(
+        &history.holder,
+        ["commit", "--quiet", "-m", "unmerged holder work"],
+    );
     assert_checkpoint_free_refusal(repository.path(), &history, &history.target);
 }
 
@@ -2415,6 +2497,41 @@ fn absent_holder_integrates_work_recorded_after_a_branch_switch() {
         fs::read_to_string(repository.path().join(JOURNAL_PATH)).expect("journal should read");
     assert!(journal.contains("\"op\":\"integrate_absent_holder\""));
     assert!(!journal.contains("\"op\":\"checkpoint\""));
+}
+
+fn assert_live_holder_integration(
+    root: &Path,
+    history: &AbsentHolderHistory,
+    target: &str,
+    work_head: &str,
+) {
+    let resolved = run_berth(
+        root,
+        &[
+            "resolve",
+            &history.reservation_id,
+            "--integrated-as",
+            target,
+            "--json",
+        ],
+    );
+    assert_success(&resolved);
+    let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("journal should read");
+    assert!(!journal.contains("\"op\":\"checkpoint\""));
+    let integrated = journal
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("journal event should decode"))
+        .find(|event| event["op"] == "integrate_absent_holder")
+        .expect("checkpoint-free integration should have an audit event");
+    assert_eq!(integrated["reservation_id"], history.reservation_id);
+    assert_eq!(integrated["evidence"]["reason"], "holder_head_integrated");
+    assert_eq!(integrated["evidence"]["work_head"], work_head);
+    assert_eq!(integrated["evidence"]["target"], target);
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    let board = json_output(&board);
+    let reservation = reservation_row(&board, &history.reservation_id);
+    assert_eq!(reservation["lifecycle"]["stage"], "released");
 }
 
 fn assert_clean_integrated_holder(root: &Path, history: &AbsentHolderHistory, holder: &Path) {

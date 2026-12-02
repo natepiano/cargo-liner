@@ -13,8 +13,9 @@ use std::ops::Deref;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::absent_holder::AbsentHolderIntegration;
-use super::absent_holder::AbsentHolderIntegrationRecord;
+use super::absent_holder::HolderIntegration;
+use super::absent_holder::HolderIntegrationRecord;
+#[cfg(test)]
 use super::absent_holder::RecordedWorkHead;
 use super::conflict::ReservationConflict;
 use super::containment::ActingHeadContainment;
@@ -1717,8 +1718,7 @@ impl ReservationFacts {
             coordination_identity_provenance:                  replayed_claim
                 .coordination_identity_provenance,
             lifecycle:                                         ReservationLifecycle::Active,
-            absent_holder_integration:
-                AbsentHolderIntegrationRecord::NotRecorded,
+            absent_holder_integration:                         HolderIntegrationRecord::NotRecorded,
             retained_protected_tip:
                 RetainedProtectedTip::NotCheckpointed,
             integration_trunk_snapshot:                        IntegrationTrunkSnapshot::AtClaim(
@@ -1930,23 +1930,17 @@ impl ReservationFacts {
     fn apply_absent_holder_integration(
         &mut self,
         reservation_id: ReservationId,
-        evidence: &AbsentHolderIntegration,
+        evidence: &HolderIntegration,
     ) -> Result<(), ReservationReplayError> {
         let reservation = self.find_mut(reservation_id)?;
-        if !matches!(reservation.recorded_work_head(), RecordedWorkHead::Clean(head) if *head == evidence.work_head)
-        {
-            return Err(ReservationReplayError::IntegratedReleaseWithoutEvidence(
-                reservation_id,
-            ));
-        }
+        evidence.validate_replayed_head(reservation)?;
         reservation
             .lifecycle
             .integrate_absent_holder(evidence.target.clone())
             .map_err(|error| {
                 ReservationReplayError::InvalidLifecycleTransition(reservation_id, error)
             })?;
-        reservation.absent_holder_integration =
-            AbsentHolderIntegrationRecord::Verified(evidence.clone());
+        reservation.absent_holder_integration = HolderIntegrationRecord::Verified(evidence.clone());
         reservation.integration_status = evidence.target.integration_status();
         reservation.retain_integration_proof()?;
         reservation.advance_revision()
@@ -2130,7 +2124,7 @@ impl ReservationFacts {
             })?;
         if let ReleaseDisposition::RewrittenIntegration(trunk_commit) = replacement {
             reservation.integration_status = trunk_commit.integration_status();
-            if let AbsentHolderIntegrationRecord::Verified(integration) =
+            if let HolderIntegrationRecord::Verified(integration) =
                 &mut reservation.absent_holder_integration
             {
                 integration.target = trunk_commit.clone();

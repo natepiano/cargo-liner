@@ -1,4 +1,4 @@
-//! Check the persistent cache through the installed reader protocol.
+//! Check fact replies from Git objects through the reader protocol.
 
 #[path = "../src/cache_constants.rs"]
 mod cache_constants;
@@ -22,7 +22,6 @@ use git_command::git_input;
 use process::TestResult;
 use process::start;
 use rusqlite::Connection;
-use rusqlite::OpenFlags;
 use serde_json::Value;
 use serde_json::json;
 use state_directory::STATE_DIRECTORY;
@@ -102,34 +101,6 @@ impl RepositoryFixture {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct StoredBlobFacts {
-    blob_id:        String,
-    reader_version: String,
-    reading:        String,
-}
-
-struct HomeExpansionPaths {
-    named_state:  PathBuf,
-    private_home: PathBuf,
-}
-
-fn rows(database: &Path) -> TestResult<Vec<StoredBlobFacts>> {
-    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut statement = connection.prepare(
-        "SELECT blob_id, reader_version, CAST(reading AS TEXT)
-         FROM blob_readings ORDER BY blob_id, reader_version",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok(StoredBlobFacts {
-            blob_id:        row.get(0)?,
-            reader_version: row.get(1)?,
-            reading:        row.get(2)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
 fn reader(state: &Path) -> FixtureCommand {
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
@@ -164,154 +135,159 @@ fn reply_lines(output: &Output) -> TestResult<Vec<Value>> {
         .collect::<serde_json::Result<_>>()?)
 }
 
-fn command_text(command: &mut FixtureCommand) -> TestResult<String> {
-    let output = start(command)?.wait_with_output()?;
-    assert_success(&output);
-    Ok(String::from_utf8(output.stdout)?.trim_end().to_owned())
+fn coverage_ledger(path: &Path, commit: &str) -> TestResult<()> {
+    let ledger = Connection::open(path)?;
+    ledger.execute_batch(
+        "CREATE TABLE schema_version (version INTEGER NOT NULL);
+         INSERT INTO schema_version VALUES (52);
+         CREATE TABLE ledger_revision (revision INTEGER NOT NULL);
+         INSERT INTO ledger_revision VALUES (1);
+         CREATE TABLE sync (id INTEGER PRIMARY KEY, tip TEXT, style_branch TEXT);
+         CREATE TABLE judgments (
+             id INTEGER, rule TEXT, path TEXT, ticket TEXT, recorded_at TEXT, rule_blob TEXT,
+             input_fingerprint TEXT, \"commit\" TEXT, verdict TEXT, input_scope TEXT,
+             declared_scope TEXT, read_files TEXT
+         );
+         CREATE VIEW active_judgments AS SELECT * FROM judgments;
+         CREATE TABLE listed_rules (tip TEXT, rule TEXT, rule_blob TEXT);
+         CREATE TABLE listed_sites (tip TEXT, rule TEXT, path TEXT);",
+    )?;
+    let _ = ledger.execute("INSERT INTO sync VALUES (1, ?1, '')", [commit])?;
+    Ok(())
 }
 
-fn home_expansion_paths(root: &Path) -> TestResult<HomeExpansionPaths> {
-    let account = command_text(FixtureCommand::new("id").arg("-un"))?;
-    assert_ne!(account, "");
-    assert!(
-        account
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+fn coverage_reply(fixture: &RepositoryFixture, state: &Path) -> TestResult<Vec<u8>> {
+    let root = fixture.directory.path();
+    let output = start(
+        reader(state)
+            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .arg("coverage")
+            .arg("--repo")
+            .arg(fixture.repository())
+            .arg("--ledger")
+            .arg(root.join("ledger.sqlite"))
+            .arg("--rules")
+            .arg(root.join("rules.json")),
+    )?
+    .wait_with_output()?;
+    assert_success(&output);
+    Ok(output.stdout)
+}
+
+fn assert_coverage_uses_legacy_store(
+    fixture: &RepositoryFixture,
+    unavailable: &Path,
+) -> TestResult<()> {
+    let root = fixture.directory.path();
+    let commit = fixture.commit_files(&[("sample.rs", SAMPLE_SOURCE)])?;
+    coverage_ledger(&root.join("ledger.sqlite"), &commit)?;
+    std::fs::write(root.join("rules.json"), br#"{"rules":{}}"#)?;
+    let fresh = coverage_reply(fixture, unavailable)?;
+    assert_eq!(coverage_reply(fixture, &fixture.state())?, fresh);
+
+    let database = Connection::open(fixture.database())?;
+    let mut stored: Vec<u8> =
+        database.query_row("SELECT summary FROM cell_summaries", [], |row| row.get(0))?;
+    assert_eq!(
+        stored.as_slice(),
+        fresh.strip_suffix(b"\n").ok_or("no final newline")?
     );
-    let home = command_text(
-        FixtureCommand::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("printf '%s\\n' ~{account}")),
+    // Add JSON whitespace to distinguish a stored reply from a fresh reply.
+    stored.push(b' ');
+    assert_eq!(
+        database.execute("UPDATE cell_summaries SET summary = ?1", [&stored])?,
+        1
+    );
+    drop(database);
+
+    stored.push(b'\n');
+    let warm = coverage_reply(fixture, &fixture.state())?;
+    assert_eq!(warm, stored);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&warm)?,
+        serde_json::from_slice::<Value>(&fresh)?
+    );
+    let database = Connection::open(fixture.database())?;
+    let reading: String = database.query_row(
+        "SELECT reading FROM blob_readings WHERE blob_id = 'legacy-blob'",
+        [],
+        |row| row.get(0),
     )?;
-    let home = Path::new(&home).canonicalize()?;
-    let root = root.canonicalize()?;
-    let mut named_state = PathBuf::from(format!("~{account}"));
-    let mut private_home = root.join("private-home");
-    // Keep the state path inside root even if the reader does not expand the user name.
-    for _ in home.ancestors().skip(1) {
-        named_state.push("..");
-        private_home.push("level");
-    }
-    named_state.push(root.strip_prefix("/")?);
-    named_state.push("named-state");
-    Ok(HomeExpansionPaths {
-        named_state,
-        private_home,
-    })
+    let last_use: i64 = database.query_row(
+        "SELECT last_use FROM reader_versions WHERE reader_version = 'legacy-version'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(reading, "legacy-reading");
+    assert_eq!(last_use, 1);
+    Ok(())
 }
 
 #[test]
-fn cold_and_warm_replies_match_the_uncached_reply_byte_for_byte() -> TestResult<()> {
+fn facts_replies_match_with_and_without_a_usable_store() -> TestResult<()> {
     let fixture = RepositoryFixture::new()?;
     let blob = fixture.write_blob(SAMPLE_SOURCE)?;
     let request = fixture.explicit_request(&[blob], &ALL_FACTS);
-    let uncached = answer(&mut reader(&fixture.unavailable_state()?), &request)?;
-    let cold = fixture.read(&request, 1)?;
-    let warm = fixture.read(&request, 0)?;
-    assert_eq!(reply_lines(&uncached)?.len(), ALL_FACTS.len());
-    assert_eq!(cold.stdout, uncached.stdout);
-    assert_eq!(warm.stdout, uncached.stdout);
-    Ok(())
+    let database = fixture.database();
+    std::fs::create_dir_all(fixture.state().join(REPOSITORY_NAME))?;
+    Connection::open(&database)?.execute_batch(
+        "CREATE TABLE membership_summaries (
+            summary_key TEXT NOT NULL,
+            program_version TEXT NOT NULL,
+            membership TEXT NOT NULL,
+            PRIMARY KEY (summary_key, program_version)
+        ) WITHOUT ROWID;
+        CREATE TABLE blob_readings (
+            blob_id TEXT NOT NULL,
+            reader_version TEXT NOT NULL,
+            reading TEXT NOT NULL,
+            UNIQUE (blob_id, reader_version)
+        );
+        CREATE TABLE reader_versions (
+            reader_version TEXT PRIMARY KEY,
+            last_use INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        INSERT INTO reader_versions VALUES ('legacy-version', 1);
+        INSERT INTO blob_readings VALUES ('legacy-blob', 'legacy-version', 'legacy-reading');",
+    )?;
+    let before = std::fs::read(&database)?;
+
+    let available = answer(&mut reader(&fixture.state()), &request)?;
+    let unavailable_state = fixture.unavailable_state()?;
+    let unavailable = answer(&mut reader(&unavailable_state), &request)?;
+    assert_eq!(reply_lines(&available)?.len(), ALL_FACTS.len());
+    assert_eq!(available.stdout, unavailable.stdout);
+    assert_eq!(available.stderr.as_slice(), b"");
+    assert_eq!(unavailable.stderr.as_slice(), b"");
+    assert_eq!(std::fs::read(database)?, before);
+    assert_coverage_uses_legacy_store(&fixture, &unavailable_state)
 }
 
 #[test]
-fn a_warm_request_parses_zero_blobs_when_it_asks_for_more_fact_kinds() -> TestResult<()> {
-    let fixture = RepositoryFixture::new()?;
-    let blobs = [fixture.write_blob(SAMPLE_SOURCE)?];
-    fixture.read(&fixture.explicit_request(&blobs, &["lines"]), 1)?;
-    let request = fixture.explicit_request(&blobs, &ALL_FACTS);
-    let warm = fixture.read(&request, 0)?;
-    let uncached = answer(&mut reader(&fixture.unavailable_state()?), &request)?;
-    assert_eq!(warm.stdout, uncached.stdout);
-    let connection =
-        Connection::open_with_flags(fixture.database(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let journal_mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-    assert_eq!(journal_mode, "wal");
-    Ok(())
-}
-
-#[test]
-fn two_paths_with_the_same_blob_id_parse_once_and_share_the_worktree_cache() -> TestResult<()> {
+fn two_paths_with_the_same_blob_id_parse_once() -> TestResult<()> {
     let fixture = RepositoryFixture::new()?;
     let commit =
         fixture.commit_files(&[("first.rs", SAMPLE_SOURCE), ("second.rs", SAMPLE_SOURCE)])?;
-    let repository = fixture.repository();
-    let mut request = json!({"repository":repository, "commits":[commit], "facts":["lines"]});
-    let cold = fixture.read(&request, 1)?;
-    assert_eq!(reply_lines(&cold)?.len(), 1);
-    assert_eq!(rows(&fixture.database())?.len(), 1);
-
-    let checkout = fixture.directory.path().join("linked-checkout");
-    git_input(
-        &repository,
-        &[
-            "worktree",
-            "add",
-            "--detach",
-            checkout.to_str().ok_or("invalid checkout path")?,
-            &commit,
-        ],
-        &[],
-    )?;
-    request["repository"] = json!(checkout);
-    let warm = fixture.read(&request, 0)?;
-    assert_eq!(warm.stdout, cold.stdout);
-    assert!(!fixture.state().join("linked-checkout").exists());
+    let request = json!({"repository":fixture.repository(), "commits":[commit], "facts":["lines"]});
+    let output = fixture.read(&request, 1)?;
+    assert_eq!(reply_lines(&output)?.len(), 1);
     Ok(())
 }
 
 #[test]
-fn changing_the_stored_reader_version_causes_a_cache_miss() -> TestResult<()> {
-    let fixture = RepositoryFixture::new()?;
-    let blobs = [fixture.write_blob(SAMPLE_SOURCE)?];
-    let request = fixture.explicit_request(&blobs, &ALL_FACTS);
-    let cold = fixture.read(&request, 1)?;
-    let current = rows(&fixture.database())?;
-    assert_eq!(current.len(), 1);
-    let previous_version = "previous-reader-version";
-    {
-        let connection = Connection::open(fixture.database())?;
-        assert_eq!(
-            connection.execute(
-                "UPDATE blob_readings SET reader_version = ?1",
-                [previous_version]
-            )?,
-            1,
-        );
-    }
-    let reparsed = fixture.read(&request, 1)?;
-    assert_eq!(reparsed.stdout, cold.stdout);
-    let after = rows(&fixture.database())?;
-    assert_eq!(after.len(), 2);
-    assert!(after.contains(&current[0]));
-    assert!(
-        after
-            .iter()
-            .any(|row| row.reader_version == previous_version)
-    );
-    Ok(())
-}
-
-#[test]
-fn malformed_utf8_has_a_stored_reading_and_the_same_warm_reply() -> TestResult<()> {
+fn malformed_utf8_has_tokens_and_no_code_identity() -> TestResult<()> {
     let fixture = RepositoryFixture::new()?;
     let blob = fixture.write_blob(b"fn sample() {} // \xff\n")?;
     let request = fixture.explicit_request(slice::from_ref(&blob), &["rust_code", "tokens"]);
-    let cold = fixture.read(&request, 1)?;
-    let lines = reply_lines(&cold)?;
+    let output = fixture.read(&request, 1)?;
+    let lines = reply_lines(&output)?;
     assert!(lines.contains(&json!({"blob":blob, "fact":"rust_code", "unreadable":"not_utf8"})));
     assert!(
         lines
             .iter()
             .any(|line| line["fact"] == "tokens" && line["value"].is_array())
     );
-    let stored = rows(&fixture.database())?;
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].blob_id, blob);
-    let reading: Value = serde_json::from_str(&stored[0].reading)?;
-    assert!(reading.get("malformed_utf8").is_some(), "{reading}");
-    let warm = fixture.read(&request, 0)?;
-    assert_eq!(warm.stdout, cold.stdout);
     Ok(())
 }
 
@@ -329,21 +305,17 @@ fn a_missing_object_is_read_after_it_appears() -> TestResult<()> {
         reply_lines(&missing)?,
         [json!({"blob":blob, "fact":"lines", "unreadable":"missing_blob"})],
     );
-    if fixture.database().exists() {
-        assert_eq!(rows(&fixture.database())?, [] as [StoredBlobFacts; 0]);
-    }
     assert_eq!(fixture.write_blob(SAMPLE_SOURCE)?, blob);
     let found = fixture.read(&request, 1)?;
     assert_eq!(
         reply_lines(&found)?,
         [json!({"blob":blob, "fact":"lines", "value":1})]
     );
-    assert_eq!(rows(&fixture.database())?.len(), 1);
     Ok(())
 }
 
 #[test]
-fn a_warm_request_reports_a_cached_object_that_git_no_longer_has() -> TestResult<()> {
+fn a_removed_object_is_reported_missing() -> TestResult<()> {
     let fixture = RepositoryFixture::new()?;
     let blob = fixture.write_blob(SAMPLE_SOURCE)?;
     let request = fixture.explicit_request(slice::from_ref(&blob), &["lines"]);
@@ -352,7 +324,6 @@ fn a_warm_request_reports_a_cached_object_that_git_no_longer_has() -> TestResult
         reply_lines(&cold)?,
         [json!({"blob":blob, "fact":"lines", "value":1})],
     );
-    assert_eq!(rows(&fixture.database())?.len(), 1);
 
     let (prefix, suffix) = blob.split_at(2);
     std::fs::remove_file(
@@ -367,13 +338,11 @@ fn a_warm_request_reports_a_cached_object_that_git_no_longer_has() -> TestResult
         reply_lines(&missing)?,
         [json!({"blob":blob, "fact":"lines", "unreadable":"missing_blob"})],
     );
-    let uncached = answer(&mut reader(&fixture.unavailable_state()?), &request)?;
-    assert_eq!(missing.stdout, uncached.stdout);
     Ok(())
 }
 
 #[test]
-fn cold_and_warm_requests_ignore_blob_replacements() -> TestResult<()> {
+fn facts_requests_ignore_blob_replacements() -> TestResult<()> {
     let fixture = RepositoryFixture::new()?;
     let repository = fixture.repository();
     let blob = fixture.write_blob(SAMPLE_SOURCE)?;
@@ -389,18 +358,12 @@ fn cold_and_warm_requests_ignore_blob_replacements() -> TestResult<()> {
         &[],
     )?;
     git_input(&repository, &["replace", &blob, &replacement], &[])?;
-    assert_eq!(reply_lines(&fixture.read(&request, 0)?)?, expected);
-
-    let cold_state = fixture.directory.path().join("cold-state");
-    let cold = answer(&mut reader(&cold_state), &request)?;
-    let warm = answer(&mut reader(&cold_state), &request)?;
-    assert_eq!(reply_lines(&cold)?, expected);
-    assert_eq!(reply_lines(&warm)?, expected);
+    assert_eq!(reply_lines(&fixture.read(&request, 1)?)?, expected);
     Ok(())
 }
 
 #[test]
-fn a_warm_request_propagates_a_pack_index_error() -> TestResult<()> {
+fn a_facts_request_propagates_a_pack_index_error() -> TestResult<()> {
     let fixture = RepositoryFixture::new()?;
     let repository = fixture.repository();
     let blob = fixture.write_blob(SAMPLE_SOURCE)?;
@@ -415,79 +378,19 @@ fn a_warm_request_propagates_a_pack_index_error() -> TestResult<()> {
 
     let request = fixture.explicit_request(slice::from_ref(&blob), &["lines"]);
     fixture.read(&request, 1)?;
-    fixture.read(&request, 0)?;
     let index = objects.join("pack").join(format!("pack-{pack}.idx"));
     std::fs::remove_file(&index)?;
     std::fs::write(index, b"invalid pack index")?;
 
-    for state in [fixture.unavailable_state()?, fixture.state()] {
-        let output =
-            start(&mut reader(&state))?.output_with_input(&serde_json::to_vec(&request)?)?;
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        let reply = std::str::from_utf8(&output.stdout)?;
-        assert!(
-            !output.status.success(),
-            "{} returned {reply}",
-            state.display()
-        );
-        assert_eq!(reply, "");
-        assert!(
-            diagnostic.contains(&format!("cannot read blob {blob}")),
-            "{diagnostic}"
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn the_state_directory_expands_direct_and_dot_prefixed_home_forms() -> TestResult<()> {
-    let fixture = RepositoryFixture::new()?;
-    let root = fixture.directory.path();
-    let HomeExpansionPaths {
-        named_state,
-        private_home,
-    } = home_expansion_paths(root)?;
-    std::fs::create_dir_all(&private_home)?;
-    let blob = fixture.write_blob(SAMPLE_SOURCE)?;
-    let request = fixture.explicit_request(slice::from_ref(&blob), &["lines"]);
-    for (configured_state, expanded_state) in [
-        (
-            PathBuf::from("~/unnamed-state"),
-            private_home.join("unnamed-state"),
-        ),
-        (
-            PathBuf::from("./~/dot-unnamed-state"),
-            private_home.join("dot-unnamed-state"),
-        ),
-        (
-            Path::new(".").join(named_state.with_file_name("dot-named-state")),
-            root.join("dot-named-state"),
-        ),
-        (named_state, root.join("named-state")),
-    ] {
-        let output = answer(
-            reader(&configured_state)
-                .env("HOME", &private_home)
-                .current_dir(&private_home),
-            &request,
-        )?;
-        assert!(
-            output.stderr.is_empty(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let database = expanded_state
-            .join(REPOSITORY_NAME)
-            .join(FACT_DATABASE_NAME);
-        assert!(
-            database.is_file(),
-            "expected cache at {}",
-            database.display()
-        );
-        let stored = rows(&database)?;
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0].blob_id, blob);
-    }
+    let output =
+        start(&mut reader(&fixture.state()))?.output_with_input(&serde_json::to_vec(&request)?)?;
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{diagnostic}");
+    assert_eq!(output.stdout.as_slice(), b"");
+    assert!(
+        diagnostic.contains(&format!("cannot read blob {blob}")),
+        "{diagnostic}"
+    );
     Ok(())
 }
 
@@ -508,26 +411,6 @@ fn an_explicit_blob_request_parses_only_the_object_named_by_one_path() -> TestRe
     assert_eq!(
         reply_lines(&output)?,
         [json!({"blob":blob, "fact":"lines", "value":1})]
-    );
-    let stored = rows(&fixture.database())?;
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].blob_id, blob);
-    Ok(())
-}
-
-#[test]
-fn an_unavailable_cache_reports_one_warning_and_preserves_the_reply() -> TestResult<()> {
-    let fixture = RepositoryFixture::new()?;
-    let blob = fixture.write_blob(SAMPLE_SOURCE)?;
-    let request = fixture.explicit_request(&[blob], &ALL_FACTS);
-    let cached = fixture.read(&request, 1)?;
-    let uncached = answer(&mut reader(&fixture.unavailable_state()?), &request)?;
-    assert_eq!(uncached.stdout, cached.stdout);
-    let diagnostic = std::str::from_utf8(&uncached.stderr)?;
-    assert_eq!(diagnostic.lines().count(), 1, "{diagnostic}");
-    assert!(
-        diagnostic.starts_with("cargo-style: fact cache unavailable:"),
-        "{diagnostic}"
     );
     Ok(())
 }

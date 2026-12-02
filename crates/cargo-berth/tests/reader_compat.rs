@@ -134,6 +134,58 @@ fn init_pins_legacy_claim_target_once_and_keeps_it_after_trunk_edit() -> TestRes
 }
 
 #[test]
+fn reader_replays_live_holder_integration_after_a_dirty_observation() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    fs::remove_file(root.join("claimed.txt"))?;
+    let path = root.join(JOURNAL_PATH);
+    let journal = fs::read_to_string(&path)?;
+    let mut records = journal.lines();
+    let claim: Value = serde_json::from_str(records.next().ok_or("fixture needs a claim")?)?;
+    let previous: Value =
+        serde_json::from_str(records.last().ok_or("fixture needs a later record")?)?;
+    let reservation_id = claim["reservation_id"]
+        .as_str()
+        .ok_or("fixture claim needs a reservation ID")?;
+    let head = &claim["head_snapshot"]["head"];
+    let previous_generation = previous["projection_generation"]
+        .as_u64()
+        .ok_or("fixture needs a projection generation")?;
+    let event = serde_json::json!({
+        "schema_version": previous["schema_version"],
+        "event_id": uuid::Uuid::now_v7().to_string(),
+        "actor": previous["actor"],
+        "identity_inputs": previous["identity_inputs"],
+        "at": previous["at"],
+        "projection_generation": previous_generation + 1,
+        "op": "integrate_absent_holder",
+        "reservation_id": reservation_id,
+        "evidence": {
+            "work_head": head,
+            "target": head,
+            "reason": "holder_head_integrated",
+        },
+    });
+    fs::write(path, format!("{journal}{event}\n"))?;
+
+    let reader = Path::new(BUILT_EXECUTABLE);
+    let repaired = run_reader(reader, root, &["init", "--repair-projection", "--json"])?;
+    require_readable(&repaired, "replay live holder integration")?;
+    let board = run_reader(
+        reader,
+        root,
+        &["board", "--reservation", reservation_id, "--json"],
+    )?;
+    require_readable(&board, "read the released reservation")?;
+    let response: Value = serde_json::from_slice(&board.stdout)?;
+    assert_eq!(
+        response["payload"]["data"]["lifecycle"]["status"],
+        "released_without_checkpoint"
+    );
+    Ok(())
+}
+
+#[test]
 fn compact_journal_leaves_the_frozen_fixture_unchanged() -> TestResult {
     let repository = fixture_repository()?;
     let root = repository.path();
