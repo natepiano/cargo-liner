@@ -41,7 +41,7 @@ pub(crate) struct AdmittedLocalRename {
     pub(super) edit_mapping:         Vec<(usize, usize)>,
 }
 
-#[derive(Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Hash, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) struct OwnedRename {
     line: usize,
     text: String,

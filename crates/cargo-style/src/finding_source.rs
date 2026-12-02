@@ -27,15 +27,20 @@ use crate::commit_ancestry::Ancestry;
 use crate::declarations;
 use crate::error::ReaderError;
 use crate::fact_store::AnswerRow;
+use crate::fact_store::BlobCodeIdentity;
 use crate::fact_store::CachedAnswer;
 use crate::fact_store::CachedCells;
+use crate::fact_store::CachedCodeIdentity;
 use crate::fact_store::CachedFact;
+use crate::fact_store::CachedMemos;
 use crate::fact_store::CellRow;
 use crate::fact_store::FactCache;
+use crate::fact_store::StoredMemo;
 use crate::facts;
 use crate::facts::BlobSource;
 use crate::facts::CodeIdentity;
 use crate::facts::StoredSyntax;
+use crate::git_objects::ReplacementRefs;
 use crate::history_reader::HistoryReader;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerSnapshot;
@@ -47,6 +52,7 @@ use crate::source_lines::LineMapping;
 use crate::source_lines::PatchLineMap;
 use crate::source_lines::SiteLine;
 use crate::source_lines::SourceLines;
+use crate::tip_reads;
 use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
 use crate::tip_view::WorkspaceReadFailure;
@@ -77,6 +83,52 @@ pub(crate) struct FindingSource<'a> {
     names:         HashMap<(String, String, SearchFiles), NamingMatches>,
     /// Cell summaries to store after the ledger snapshot proves consistent.
     pending_cells: Vec<PendingCells>,
+    pending_code:  HashMap<String, BlobCodeIdentity>,
+    follow_memos:  FollowMemoWrites,
+    cell_reads:    CellReadRecord,
+}
+
+/// The Git reads that a fresh cell calculation must confirm on a later hit.
+enum CellReadRecord {
+    Idle,
+    Recording {
+        revisions:        BTreeSet<String>,
+        comparison_blobs: BTreeSet<String>,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+struct CellReads {
+    commits:          BTreeMap<String, CommitResolution>,
+    comparison_blobs: BTreeSet<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct AnswerReads {
+    outside:  Vec<OutsideRead>,
+    ancestry: Vec<AncestryRead>,
+}
+
+/// The result of one ancestry check that can change if Git loses a commit.
+#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+struct AncestryRead {
+    base:     String,
+    tip:      String,
+    ancestor: bool,
+}
+
+/// Whether the stored reply still matches its inputs.
+pub(crate) enum AnswerRecall {
+    Hit(Vec<u8>),
+    Miss,
+}
+
+enum FollowMemoWrites {
+    Inactive,
+    Collecting {
+        unit: String,
+        rows: BTreeMap<String, StoredMemo>,
+    },
 }
 
 struct MyersPatch {
@@ -167,7 +219,7 @@ pub(crate) enum CommitResolution {
 struct PendingCells {
     request: String,
     key:     String,
-    commits: String,
+    reads:   String,
     summary: Vec<u8>,
 }
 
@@ -182,7 +234,31 @@ pub(crate) enum TreeBlobs {
     Undecodable(BTreeMap<Vec<u8>, String>),
 }
 
-#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+/// The paths whose entries differ between two commits. Each question reads one path.
+#[derive(Clone)]
+pub(crate) struct ChangedPaths {
+    paths: Rc<HashSet<String>>,
+    read:  String,
+    tip:   String,
+}
+
+impl ChangedPaths {
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        tip_reads::path(&self.read, path);
+        tip_reads::path(&self.tip, path);
+        self.paths.contains(path)
+    }
+
+    /// Every changed path: a read of the whole tip.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &String> {
+        tip_reads::whole(&self.read);
+        tip_reads::whole(&self.tip);
+        self.paths.iter()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum SearchFiles {
     Rust,
     RustAndMarkdown,
@@ -231,6 +307,9 @@ impl<'a> FindingSource<'a> {
             changes: HashMap::new(),
             names: HashMap::new(),
             pending_cells: Vec::new(),
+            pending_code: HashMap::new(),
+            cell_reads: CellReadRecord::Idle,
+            follow_memos: FollowMemoWrites::Inactive,
         })
     }
 
@@ -299,6 +378,9 @@ impl<'a> FindingSource<'a> {
         &mut self,
         revision: &str,
     ) -> Result<&CommitResolution, FindingSourceFailure> {
+        if let CellReadRecord::Recording { revisions, .. } = &mut self.cell_reads {
+            let _ = revisions.insert(revision.to_owned());
+        }
         let commit = match self.commits.entry(revision.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -320,6 +402,12 @@ impl<'a> FindingSource<'a> {
                 entry.insert(commit)
             },
         };
+        // A name other than a full commit id reads the refs, which no tip change can prove.
+        if matches!(commit, CommitResolution::Resolved(resolved) if resolved == revision) {
+            tip_reads::fixed_commit(revision, commit);
+        } else {
+            tip_reads::outside();
+        }
         Ok(commit)
     }
 
@@ -328,7 +416,8 @@ impl<'a> FindingSource<'a> {
         commit: &str,
         path: &str,
     ) -> Result<Option<&str>, FindingSourceFailure> {
-        Ok(match self.tree(commit)? {
+        tip_reads::path(commit, path);
+        Ok(match &self.read_tree(commit)?.blobs {
             TreeBlobs::Listed(entries) => entries
                 .get(path)
                 .filter(|entry| entry.kind == EntryKind::Blob)
@@ -350,7 +439,8 @@ impl<'a> FindingSource<'a> {
         if path.contains('\r') {
             return Err(missing_path());
         }
-        match self.tree(commit)? {
+        tip_reads::path(commit, path);
+        match &self.read_tree(commit)?.blobs {
             TreeBlobs::Listed(entries) => entries
                 .get(path)
                 .filter(|entry| entry.kind == EntryKind::Blob)
@@ -370,6 +460,7 @@ impl<'a> FindingSource<'a> {
             NamingSearch::DeclarationProof => SearchFiles::Rust,
             NamingSearch::Footprint(files) => files,
         };
+        tip_reads::name(commit, name, files);
         let matches = match self
             .names
             .entry((commit.to_owned(), name.to_owned(), files))
@@ -394,7 +485,8 @@ impl<'a> FindingSource<'a> {
         commit: &str,
         path: &str,
     ) -> Result<TreeFile<'_>, FindingSourceFailure> {
-        let TreeBlobs::Listed(entries) = self.tree(commit)? else {
+        tip_reads::folder(commit, path);
+        let TreeBlobs::Listed(entries) = &self.read_tree(commit)?.blobs else {
             return Err(FindingSourceFailure::UndecodableSyncedTree(
                 commit.to_owned(),
             ));
@@ -429,90 +521,118 @@ impl<'a> FindingSource<'a> {
         }
     }
 
-    /// The stored cell summary for `request` under `key`, when object ids name their contents
-    /// and each commit resolution that the summary read still gives the same commit.
+    /// Read a summary if its commit resolutions and comparison blobs still hold.
+    /// Record Git reads if the caller computes a new summary.
     pub(crate) fn cached_cells(
         &mut self,
         request: &str,
         key: &str,
     ) -> Result<Option<Vec<u8>>, FindingSourceFailure> {
-        if !self.blob_reader.has_stable_objects() {
+        self.cell_reads = CellReadRecord::Recording {
+            revisions:        BTreeSet::new(),
+            comparison_blobs: BTreeSet::new(),
+        };
+        if !self.can_memo_history() {
             return Ok(None);
         }
         let CachedCells::Found(stored) = self.fact_cache.lookup_cells(request, key) else {
             return Ok(None);
         };
-        let Ok(recorded) = serde_json::from_str(&stored.commits) else {
+        let Ok(reads) = serde_json::from_str::<CellReads>(&stored.reads) else {
             return Ok(None);
         };
-        Ok(match self.confirm_commits(recorded)? {
-            RecordedCommits::Unchanged => Some(stored.summary),
-            RecordedCommits::Changed => None,
-        })
+        if matches!(
+            self.confirm_commits(reads.commits)?,
+            RecordedCommits::Changed
+        ) || !reads
+            .comparison_blobs
+            .iter()
+            .all(|blob| matches!(self.blob_reader.raw_bytes(blob), Ok(Some(_))))
+        {
+            return Ok(None);
+        }
+        Ok(Some(stored.summary))
     }
 
-    /// Keep a cell summary with every commit resolution of this request so far. `read_ledger`
-    /// stores it after the ledger snapshot proves consistent.
-    pub(crate) fn store_cells(&mut self, request: &str, key: &str, summary: Vec<u8>) {
-        if !self.blob_reader.has_stable_objects()
-            || self
-                .commits
-                .keys()
-                .any(|revision| !batch_checkable(revision))
+    /// Record one blob that a code comparison needs.
+    pub(crate) fn record_comparison_blob(&mut self, blob: &str) {
+        if let CellReadRecord::Recording {
+            comparison_blobs, ..
+        } = &mut self.cell_reads
         {
+            let _ = comparison_blobs.insert(blob.to_owned());
+        }
+    }
+
+    /// Keep the new cell summary with the Git reads since `cached_cells`.
+    /// The caller keys every other input.
+    /// `read_ledger` stores the summary after it confirms the ledger snapshot.
+    pub(crate) fn store_cells(&mut self, request: &str, key: &str, summary: Vec<u8>) {
+        let CellReadRecord::Recording {
+            revisions,
+            comparison_blobs,
+        } = std::mem::replace(&mut self.cell_reads, CellReadRecord::Idle)
+        else {
+            return;
+        };
+        if !self.can_memo_history() || revisions.iter().any(|revision| !batch_checkable(revision)) {
             return;
         }
-        let recorded: BTreeMap<_, _> = self.commits.iter().collect();
-        let Ok(commits) = serde_json::to_string(&recorded) else {
+        let commits = self
+            .commits
+            .iter()
+            .filter(|(revision, _)| revisions.contains(*revision))
+            .map(|(revision, resolution)| (revision.clone(), resolution.clone()))
+            .collect();
+        let Ok(reads) = serde_json::to_string(&CellReads {
+            commits,
+            comparison_blobs,
+        }) else {
             return;
         };
         self.pending_cells.push(PendingCells {
             request: request.to_owned(),
             key: key.to_owned(),
-            commits,
+            reads,
             summary,
         });
     }
 
-    /// The stored `next` reply of `unit` under `key`, when object ids name their contents, each
-    /// commit resolution that the answer read gives the same commit, and each outside read gives
-    /// the same result.
-    pub(crate) fn cached_answer(
-        &mut self,
-        unit: &str,
-        key: &str,
-    ) -> Result<Option<Vec<u8>>, FindingSourceFailure> {
-        if !self.blob_reader.has_stable_objects() {
-            return Ok(None);
+    /// The stored `next` reply if its commit resolutions, ancestry and outside reads still hold.
+    pub(crate) fn cached_answer(&mut self, unit: &str, key: &str) -> AnswerRecall {
+        if !self.can_memo_history() {
+            return AnswerRecall::Miss;
         }
         let CachedAnswer::Found(stored) = self.fact_cache.lookup_answer(unit, key) else {
-            return Ok(None);
+            return AnswerRecall::Miss;
         };
         let (Ok(commits), Ok(reads)) = (
             serde_json::from_str(&stored.commits),
-            serde_json::from_str::<Vec<OutsideRead>>(&stored.reads),
+            serde_json::from_str::<AnswerReads>(&stored.reads),
         ) else {
-            return Ok(None);
+            return AnswerRecall::Miss;
         };
-        if matches!(self.confirm_commits(commits)?, RecordedCommits::Changed) {
-            return Ok(None);
+        if matches!(self.confirm_commits(commits), Ok(RecordedCommits::Unchanged))
+            && matches!(outside_reads::check(&reads.outside), ReadCheck::Unchanged)
+            && reads.ancestry.iter().all(|read| {
+                matches!(self.read_ancestry(&read.base, &read.tip), Ok(current) if current == read.ancestor)
+            })
+        {
+            AnswerRecall::Hit(stored.reply)
+        } else {
+            AnswerRecall::Miss
         }
-        Ok(match outside_reads::check(&reads) {
-            ReadCheck::Unchanged => Some(stored.reply),
-            ReadCheck::Changed => None,
-        })
     }
 
-    /// Store a `next` reply of `unit` with every commit resolution of this request and the
-    /// outside reads it made. The caller stores only a reply from a consistent ledger snapshot.
+    /// Store a `next` reply with its Git and outside reads after the ledger confirms the read.
     pub(crate) fn store_answer(
         &mut self,
         unit: &str,
         key: &str,
-        reads: &[OutsideRead],
+        outside: Vec<OutsideRead>,
         reply: &[u8],
     ) {
-        if !self.blob_reader.has_stable_objects()
+        if !self.can_memo_history()
             || self
                 .commits
                 .keys()
@@ -521,9 +641,19 @@ impl<'a> FindingSource<'a> {
             return;
         }
         let recorded: BTreeMap<_, _> = self.commits.iter().collect();
+        let mut ancestry: Vec<_> = self
+            .ancestors
+            .iter()
+            .map(|((base, tip), &ancestor)| AncestryRead {
+                base: base.clone(),
+                tip: tip.clone(),
+                ancestor,
+            })
+            .collect();
+        ancestry.sort_unstable();
         let (Ok(commits), Ok(reads)) = (
             serde_json::to_string(&recorded),
-            serde_json::to_string(reads),
+            serde_json::to_string(&AnswerReads { outside, ancestry }),
         ) else {
             return;
         };
@@ -539,9 +669,95 @@ impl<'a> FindingSource<'a> {
         self.fact_cache = self.blob_reader.existing_fact_cache();
     }
 
-    /// Read one consistent ledger snapshot, then store the cell summaries that the read made.
-    /// A read that the snapshot discards stores no summary, because its rows can mix two
-    /// ledger states under one revision.
+    fn can_memo_history(&self) -> bool {
+        matches!(self.history, HistoryReader::InProcess { .. }) && history_is_stable(self.repo)
+    }
+
+    /// Read the stored proposal path text from the document's history.
+    pub(crate) fn cached_document_history(&mut self, document: &str, refs: &str) -> CachedFact {
+        self.fact_cache.lookup_history(document, refs)
+    }
+
+    /// Store the proposal path text from the document's history.
+    pub(crate) fn store_document_history(&mut self, document: &str, refs: &str, paths: &str) {
+        let mut writer = self.blob_reader.writable_fact_cache();
+        writer.store_history(document, refs, paths);
+        writer.finish();
+        self.fact_cache = self.blob_reader.existing_fact_cache();
+    }
+
+    /// Collect the follow memos for this unit until the ledger confirms the read.
+    pub(crate) fn start_follow_memos(&mut self, unit: &str) {
+        if self.can_memo_history() {
+            self.follow_memos = FollowMemoWrites::Collecting {
+                unit: unit.to_owned(),
+                rows: BTreeMap::new(),
+            };
+        }
+    }
+
+    pub(crate) fn follow_memos(&mut self) -> Vec<StoredMemo> {
+        let FollowMemoWrites::Collecting { unit, .. } = &self.follow_memos else {
+            return Vec::new();
+        };
+        if !self.can_memo_history() {
+            return Vec::new();
+        }
+        match self.fact_cache.lookup_memos(unit) {
+            CachedMemos::Found(memos) => memos,
+            CachedMemos::Unavailable => Vec::new(),
+        }
+    }
+
+    pub(crate) fn keep_follow_memos(&mut self, memos: Vec<StoredMemo>) {
+        if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
+            rows.extend(
+                memos
+                    .into_iter()
+                    .map(|memo| (memo.finding_id.clone(), memo)),
+            );
+        }
+    }
+
+    /// Confirm fixed commit resolutions and add them to the enclosing answer record.
+    pub(crate) fn confirm_follow_commits(
+        &mut self,
+        mut commits: BTreeMap<String, CommitResolution>,
+    ) -> bool {
+        commits.retain(|revision, expected| self.commits.get(revision) != Some(expected));
+        matches!(
+            self.confirm_commits(commits),
+            Ok(RecordedCommits::Unchanged)
+        )
+    }
+
+    pub(crate) fn cached_code_identity(
+        &mut self,
+        blob: &str,
+    ) -> Result<CachedCodeIdentity, FindingSourceFailure> {
+        if !self.blob_reader.has_stable_objects() {
+            return Ok(CachedCodeIdentity::Unavailable);
+        }
+        if let Some(identity) = self.pending_code.get(blob) {
+            return Ok(CachedCodeIdentity::Found(identity.clone()));
+        }
+        let identity = self.fact_cache.lookup_code_identity(blob);
+        if matches!(identity, CachedCodeIdentity::Found(_))
+            && self.blob_reader.raw_bytes(blob)?.is_none()
+        {
+            return Err(FindingSourceFailure::MissingBlob(blob.to_owned()));
+        }
+        Ok(identity)
+    }
+
+    pub(crate) fn queue_code_identity(&mut self, blob: &str, identity: &BlobCodeIdentity) {
+        if self.blob_reader.has_stable_objects() {
+            let _ = self.pending_code.insert(blob.to_owned(), identity.clone());
+        }
+    }
+
+    /// Store cell summaries after a consistent ledger read. Code identities survive a failed
+    /// read because they depend only on the blobs.
     pub(crate) fn read_ledger<R, E: From<LedgerReadFailure>>(
         &mut self,
         ledger: &Path,
@@ -549,22 +765,37 @@ impl<'a> FindingSource<'a> {
     ) -> Result<R, E> {
         let result = LedgerSnapshot::read_projection(ledger, |connection| {
             self.pending_cells.clear();
-            read(self, connection)
-        })?;
-        if !self.pending_cells.is_empty() {
-            let mut writer = self.blob_reader.writable_fact_cache();
-            for pending in self.pending_cells.drain(..) {
-                writer.store_cells(&CellRow {
-                    request: &pending.request,
-                    key:     &pending.key,
-                    commits: &pending.commits,
-                    summary: &pending.summary,
-                });
+            if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
+                rows.clear();
             }
+            read(self, connection)
+        });
+        let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
+        let store_history = result.is_ok() && self.can_memo_history();
+        let store_cells = store_history && !self.pending_cells.is_empty();
+        let store_memos =
+            store_history && matches!(follow_memos, FollowMemoWrites::Collecting { .. });
+        if store_cells || store_memos || !self.pending_code.is_empty() {
+            let mut writer = self.blob_reader.writable_fact_cache();
+            if store_memos && let FollowMemoWrites::Collecting { unit, rows } = follow_memos {
+                writer.store_memos(&unit, &rows);
+            }
+            if store_cells {
+                for pending in self.pending_cells.drain(..) {
+                    writer.store_cells(&CellRow {
+                        request: &pending.request,
+                        key:     &pending.key,
+                        reads:   &pending.reads,
+                        summary: &pending.summary,
+                    });
+                }
+            }
+            writer.store_code_identities(&std::mem::take(&mut self.pending_code));
             writer.finish();
             self.fact_cache = self.blob_reader.existing_fact_cache();
         }
-        Ok(result)
+        self.pending_cells.clear();
+        result
     }
 
     /// Resolve each recorded revision again with one batch read, and keep the resolutions
@@ -621,10 +852,12 @@ impl<'a> FindingSource<'a> {
     }
 
     pub(crate) fn tree(&mut self, commit: &str) -> Result<&TreeBlobs, FindingSourceFailure> {
+        tip_reads::whole(commit);
         Ok(&self.read_tree(commit)?.blobs)
     }
 
     pub(crate) fn tree_id(&mut self, commit: &str) -> Result<&str, FindingSourceFailure> {
+        tip_reads::whole(commit);
         Ok(&self.read_tree(commit)?.id)
     }
 
@@ -695,7 +928,9 @@ impl<'a> FindingSource<'a> {
         if let Some(tip) = self.tips.get(commit) {
             return Ok(Rc::clone(tip));
         }
-        let TipReading::Read(tip) = RepositoryTip::read(self, commit)? else {
+        // RepositoryTip accessors record their reads of entries, crate layout, and ignore rules.
+        let TipReading::Read(tip) = tip_reads::unrecorded(|| RepositoryTip::read(self, commit))?
+        else {
             return Err(FindingSourceFailure::UnreadableTip(commit.to_owned()));
         };
         let tip = Rc::new(tip);
@@ -707,6 +942,26 @@ impl<'a> FindingSource<'a> {
         &self,
         synced: &str,
         pushed: &str,
+    ) -> Result<BTreeSet<String>, FindingSourceFailure> {
+        tip_reads::whole(synced);
+        tip_reads::whole(pushed);
+        self.history_paths(synced, pushed, "--diff-merges=first-parent")
+    }
+
+    /// Read the paths changed by any commit in a verified memo interval.
+    pub(crate) fn memo_touched_since(
+        &self,
+        stored: &str,
+        tip: &str,
+    ) -> Result<BTreeSet<String>, FindingSourceFailure> {
+        self.history_paths(stored, tip, "--diff-merges=separate")
+    }
+
+    fn history_paths(
+        &self,
+        synced: &str,
+        pushed: &str,
+        merge_diffs: &str,
     ) -> Result<BTreeSet<String>, FindingSourceFailure> {
         let range = format!("{synced}..{pushed}");
         let output = git(
@@ -720,7 +975,7 @@ impl<'a> FindingSource<'a> {
                 "--no-textconv",
                 "--no-relative",
                 "--no-renames",
-                "--diff-merges=first-parent",
+                merge_diffs,
                 &range,
                 "--",
             ],
@@ -765,6 +1020,8 @@ impl<'a> FindingSource<'a> {
         synced: &str,
         base: &str,
     ) -> Result<HashMap<String, String>, FindingSourceFailure> {
+        tip_reads::whole(synced);
+        tip_reads::whole(base);
         let range = format!("{synced}..{base}");
         let output = git(
             self.repo,
@@ -808,6 +1065,8 @@ impl<'a> FindingSource<'a> {
         end: &str,
         excluded: &BTreeSet<String>,
     ) -> Result<HashSet<String>, FindingSourceFailure> {
+        tip_reads::whole(base);
+        tip_reads::whole(end);
         let base = format!("^{base}");
         let excluded: Vec<_> = excluded.iter().map(|commit| format!("^{commit}")).collect();
         let mut arguments = vec![
@@ -856,7 +1115,7 @@ impl<'a> FindingSource<'a> {
         &mut self,
         read: &str,
         tip: &str,
-    ) -> Result<Rc<HashSet<String>>, FindingSourceFailure> {
+    ) -> Result<ChangedPaths, FindingSourceFailure> {
         let paths = match self.changes.entry((read.to_owned(), tip.to_owned())) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -879,7 +1138,11 @@ impl<'a> FindingSource<'a> {
                 entry.insert(Rc::new(paths))
             },
         };
-        Ok(Rc::clone(paths))
+        Ok(ChangedPaths {
+            paths: Rc::clone(paths),
+            read:  read.to_owned(),
+            tip:   tip.to_owned(),
+        })
     }
 
     pub(crate) fn paths_deleted_since(
@@ -887,6 +1150,8 @@ impl<'a> FindingSource<'a> {
         synced: &str,
         base: &str,
     ) -> Result<HashSet<String>, FindingSourceFailure> {
+        tip_reads::whole(synced);
+        tip_reads::whole(base);
         let range = format!("{synced}...{base}");
         let output = git(
             self.repo,
@@ -929,9 +1194,17 @@ impl<'a> FindingSource<'a> {
     ) -> Result<bool, FindingSourceFailure> {
         let key = (base.to_owned(), tip.to_owned());
         if let Some(&answer) = self.ancestors.get(&key) {
+            tip_reads::ancestor(base, tip, answer);
             return Ok(answer);
         }
-        let answer = match self.history.ancestry(base, tip) {
+        let answer = self.read_ancestry(base, tip)?;
+        self.ancestors.insert(key, answer);
+        tip_reads::ancestor(base, tip, answer);
+        Ok(answer)
+    }
+
+    fn read_ancestry(&mut self, base: &str, tip: &str) -> Result<bool, FindingSourceFailure> {
+        Ok(match self.history.ancestry(base, tip) {
             Ancestry::Ancestor => true,
             Ancestry::NotAncestor => false,
             Ancestry::Unproved => {
@@ -943,9 +1216,7 @@ impl<'a> FindingSource<'a> {
                     true
                 }
             },
-        };
-        self.ancestors.insert(key, answer);
-        Ok(answer)
+        })
     }
 
     pub(crate) fn line_continuity(
@@ -989,6 +1260,8 @@ impl<'a> FindingSource<'a> {
         tip: &str,
         path: &str,
     ) -> Result<&MyersPatch, FindingSourceFailure> {
+        tip_reads::path(base, path);
+        tip_reads::path(tip, path);
         let key = (base.to_owned(), tip.to_owned(), path.to_owned());
         Ok(match self.patches.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -1118,6 +1391,23 @@ impl NamingMatches {
     }
 }
 
+/// Whether Git reads the full history with the original objects.
+pub(crate) fn history_is_stable(path: &Path) -> bool {
+    if outside_reads::var_os("GIT_SHALLOW_FILE").is_some()
+        || outside_reads::var_os("GIT_GRAFT_FILE").is_some()
+    {
+        return false;
+    }
+    let Ok(repository) = gix::discover_with_environment_overrides(path) else {
+        return false;
+    };
+    let replacements = ReplacementRefs::read(&repository).can_change_tree();
+    matches!(
+        HistoryReader::open(repository, replacements),
+        HistoryReader::InProcess { .. }
+    )
+}
+
 /// Whether `git cat-file --batch-check` reads the revision as one input line.
 fn batch_checkable(revision: &str) -> bool { !revision.contains(['\n', '\r']) }
 
@@ -1189,11 +1479,15 @@ pub(crate) fn git_text<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::env;
     use std::error::Error;
+    use std::fs;
 
+    use cargo_berth_test_support::FixtureCommand;
     use cargo_berth_test_support::fixture_tempdir;
 
     use super::*;
+    use crate::state_directory::STATE_DIRECTORY;
 
     #[test]
     fn a_missing_commit_has_an_unresolved_state() -> Result<(), Box<dyn Error>> {
@@ -1205,5 +1499,80 @@ mod tests {
             &CommitResolution::Unresolved
         );
         Ok(())
+    }
+
+    #[test]
+    fn failed_ledger_read_keeps_only_code_identities() -> Result<(), Box<dyn Error>> {
+        const STATE_PROBE: &str = "CARGO_STYLE_TEST_FAILED_SNAPSHOT";
+        if let Some(root) = env::var_os(STATE_PROBE) {
+            let root = Path::new(&root);
+            let repo = root.join("repo");
+            fs::create_dir(&repo)?;
+            let repository = gix::init(&repo)?;
+            let blob = repository
+                .write_blob(
+                    b"fn source() {}
+",
+                )?
+                .to_string();
+            let ledger = root.join("ledger.sqlite");
+            Connection::open(&ledger)?.execute_batch(
+                "CREATE TABLE schema_version (version INTEGER);
+                 INSERT INTO schema_version VALUES (52);",
+            )?;
+
+            let mut source = FindingSource::open(&repo)?;
+            let SourceText::Utf8(text) = source.source(&blob)? else {
+                return Err("fixture source is not UTF-8".into());
+            };
+            let CodeIdentity::Digest(digest) = text.code_identity()? else {
+                return Err("fixture source has no digest".into());
+            };
+            let identity = BlobCodeIdentity::Digest(digest.clone());
+            let result = source.read_ledger(&ledger, |source, connection| {
+                assert!(source.cached_cells("coverage", "fixture-key")?.is_none());
+                source.store_cells("coverage", "fixture-key", br#"{"cells":[]}"#.to_vec());
+                source.queue_code_identity(&blob, &identity);
+                connection.query_row("SELECT rule FROM absent_judgments", [], |_| Ok(()))?;
+                Ok::<_, SnapshotTestFailure>(())
+            });
+            assert!(matches!(result, Err(SnapshotTestFailure::Query(_))));
+            let mut source = FindingSource::open(&repo)?;
+            assert_eq!(
+                source.cached_code_identity(&blob)?,
+                CachedCodeIdentity::Found(identity)
+            );
+            assert!(source.cached_cells("coverage", "fixture-key")?.is_none());
+            return Ok(());
+        }
+
+        let fixture = fixture_tempdir("cargo-style-failed-snapshot-");
+        let output = FixtureCommand::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "finding_source::tests::failed_ledger_read_keeps_only_code_identities",
+            ])
+            .env(STATE_PROBE, fixture.path())
+            .env(STATE_DIRECTORY, fixture.path().join("state"))
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}
+{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        Ok(())
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    enum SnapshotTestFailure {
+        #[error(transparent)]
+        Source(#[from] FindingSourceFailure),
+        #[error(transparent)]
+        Ledger(#[from] LedgerReadFailure),
+        #[error(transparent)]
+        Query(#[from] rusqlite::Error),
     }
 }

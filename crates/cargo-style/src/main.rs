@@ -51,6 +51,7 @@ mod source_lines;
 mod source_sites;
 mod sqlite_read;
 mod state_directory;
+mod tip_reads;
 mod tip_view;
 mod tokenizer;
 mod trait_identity;

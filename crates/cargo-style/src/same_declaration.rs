@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::rc::Rc;
 
+use serde::Deserialize;
 use serde::Serialize;
 use serde::Serializer;
 
@@ -192,14 +193,14 @@ pub(crate) enum InPlaceBasis {
     MatchingItem,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Declaration {
     keyword: String,
     name:    String,
     owner:   Owner,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum Owner {
     ModuleItem,

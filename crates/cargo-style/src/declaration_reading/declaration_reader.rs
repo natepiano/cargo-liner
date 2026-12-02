@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 
+use serde::Deserialize;
 use serde::Serialize;
 
 use super::approvals::ApprovalSnapshot;
@@ -31,13 +32,15 @@ use crate::same_declaration::InPlaceBasis;
 use crate::same_declaration::NotReadCause;
 use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
+use crate::tip_reads;
+use crate::tip_reads::CapturedReads;
 
 /// One reply's approvals and built findings.
 pub(crate) struct DeclarationReader {
     approvals: ApprovalSnapshot,
     rows:      Vec<BuiltRow>,
     /// The built renames, read at the first finding that needs them.
-    renames:   OnceCell<Vec<BuiltRename>>,
+    renames:   OnceCell<(Vec<BuiltRename>, CapturedReads)>,
 }
 
 /// The proofs of one finding that its declaration reading starts from.
@@ -48,7 +51,7 @@ pub(crate) struct DeclarationInput<'a> {
     pub(crate) same:          &'a SameDeclaration,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct DeclarationAnswer {
     pub(crate) declaration: DeclarationOutcome,
     site_evidence:          FilingEvidence,
@@ -248,17 +251,19 @@ impl DeclarationReader {
 }
 
 fn read_renames<'r>(
-    renames: &'r OnceCell<Vec<BuiltRename>>,
+    renames: &'r OnceCell<(Vec<BuiltRename>, CapturedReads)>,
     rows: &[BuiltRow],
     source: &mut FindingSource<'_>,
     relocation: &mut RelocationReader,
 ) -> Result<&'r [BuiltRename], Stop> {
-    if let Some(read) = renames.get() {
+    if let Some((read, reads)) = renames.get() {
+        tip_reads::replay(reads);
         return Ok(read);
     }
     let (declarations, _) = relocation.source_readers();
-    let read = built::read_renames(rows, source, declarations).map_err(Stop::Built)?;
-    Ok(renames.get_or_init(|| read))
+    let (read, reads) = tip_reads::capture(|| built::read_renames(rows, source, declarations));
+    let read = read.map_err(Stop::Built)?;
+    Ok(&renames.get_or_init(|| (read, reads)).0)
 }
 
 /// A refused declaration proof keeps the finding's original site when that site is unchanged.

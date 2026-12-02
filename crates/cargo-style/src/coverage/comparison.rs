@@ -6,6 +6,8 @@ use std::collections::hash_map::Entry;
 
 use super::CoverageError;
 use super::ledger::Judgment;
+use crate::fact_store::BlobCodeIdentity;
+use crate::fact_store::CachedCodeIdentity;
 use crate::facts::CodeIdentity;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SourceText;
@@ -29,11 +31,6 @@ enum InputMember {
     Explicit(String, Vec<String>),
 }
 
-enum CodeReading {
-    Read(String),
-    Unreadable,
-}
-
 /// The fingerprint of a cell's inputs at one commit.
 enum InputFingerprint {
     Read(String),
@@ -44,7 +41,7 @@ enum InputFingerprint {
 #[derive(Default)]
 pub(super) struct InputComparison {
     fingerprints: HashMap<String, HashMap<InputMember, String>>,
-    code:         HashMap<String, CodeReading>,
+    code:         HashMap<String, BlobCodeIdentity>,
 }
 
 impl InputComparison {
@@ -156,11 +153,12 @@ impl InputComparison {
             {
                 return Ok(false);
             }
-            let CodeReading::Read(old) = self.code(source, &before.object)? else {
+            let BlobCodeIdentity::Digest(old) = self.code(source, &before.object)? else {
                 return Ok(false);
             };
             let old = old.clone();
-            if !matches!(self.code(source, &after.object)?, CodeReading::Read(new) if *new == old) {
+            if !matches!(self.code(source, &after.object)?, BlobCodeIdentity::Digest(new) if *new == old)
+            {
                 return Ok(false);
             }
         }
@@ -171,18 +169,30 @@ impl InputComparison {
         &mut self,
         source: &mut FindingSource<'_>,
         blob: &str,
-    ) -> Result<&CodeReading, CoverageError> {
+    ) -> Result<&BlobCodeIdentity, CoverageError> {
+        source.record_comparison_blob(blob);
         Ok(match self.code.entry(blob.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let source = match source.source(blob)? {
-                    SourceText::Utf8(source) => match source.code_identity()? {
-                        CodeIdentity::Digest(digest) => CodeReading::Read(digest.clone()),
-                        CodeIdentity::UnreadableTokens => CodeReading::Unreadable,
+                let identity = match source.cached_code_identity(blob)? {
+                    CachedCodeIdentity::Found(identity) => identity,
+                    CachedCodeIdentity::Missing | CachedCodeIdentity::Unavailable => {
+                        let identity = match source.source(blob)? {
+                            SourceText::Utf8(source) => match source.code_identity()? {
+                                CodeIdentity::Digest(digest) => {
+                                    BlobCodeIdentity::Digest(digest.clone())
+                                },
+                                CodeIdentity::UnreadableTokens => {
+                                    BlobCodeIdentity::UnreadableTokens
+                                },
+                            },
+                            SourceText::NotUtf8(_) => BlobCodeIdentity::NotUtf8,
+                        };
+                        source.queue_code_identity(blob, &identity);
+                        identity
                     },
-                    SourceText::NotUtf8(_) => CodeReading::Unreadable,
                 };
-                entry.insert(source)
+                entry.insert(identity)
             },
         })
     }

@@ -24,6 +24,7 @@ use crate::declaration_source::SourceLocation;
 use crate::outside_mapping::MappedSite;
 use crate::outside_mapping::OutsidePatch;
 use crate::same_declaration::Declaration;
+use crate::tip_reads;
 use crate::trait_identity::TraitIdentity;
 
 #[derive(Clone, Copy)]
@@ -43,26 +44,29 @@ impl OutsideSearch<'_, '_> {
             crate_name.to_owned(),
             name.to_owned(),
         );
-        if let Some(&found) = self.reader.crate_names.get(&key) {
-            return Ok(found);
+        if let Some((found, reads)) = self.reader.crate_names.get(&key) {
+            tip_reads::replay(reads);
+            return Ok(*found);
         }
-        let mut found = NameInCrate::Absent;
-        for path in self
-            .tip
-            .crate_rust_paths(crate_name)
-            .filter(|path| self.tip.has_rust_path(path))
-        {
-            let file = self.file(
-                self.commit,
-                path,
-                "check for the original name in the crate",
-            )?;
-            if file.items().iter().any(|item| item.name == name) {
-                found = NameInCrate::Declared;
-                break;
+        let (found, reads) = tip_reads::capture(|| -> SourceResult<NameInCrate> {
+            for path in self
+                .tip
+                .crate_rust_paths(crate_name)
+                .filter(|path| self.tip.has_rust_path(path))
+            {
+                let file = self.file(
+                    self.commit,
+                    path,
+                    "check for the original name in the crate",
+                )?;
+                if file.items().iter().any(|item| item.name == name) {
+                    return Ok(NameInCrate::Declared);
+                }
             }
-        }
-        self.reader.crate_names.insert(key, found);
+            Ok(NameInCrate::Absent)
+        });
+        let found = found?;
+        self.reader.crate_names.insert(key, (found, reads));
         Ok(found)
     }
 

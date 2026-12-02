@@ -15,6 +15,7 @@ use crate::declarations::ImportPosition;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::NamingSearch;
+use crate::tip_reads;
 use crate::word_syntax;
 
 #[derive(Default)]
@@ -258,6 +259,7 @@ impl TraitReader {
         path: &[String],
         position: &ImportPosition,
     ) -> Result<TraitPath, FindingSourceFailure> {
+        tip_reads::path(location.commit, location.path);
         let key = (location.commit.to_owned(), location.path.to_owned());
         let imports = match self.imports.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),

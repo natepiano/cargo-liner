@@ -49,7 +49,7 @@ pub(crate) struct LedgerSnapshot<T, B = ()> {
 }
 
 /// One held finding in state `built`, as its built rename reads it.
-#[derive(Clone)]
+#[derive(Hash, Clone)]
 pub(crate) struct BuiltRow {
     pub(crate) id:       String,
     pub(crate) path:     String,
@@ -74,12 +74,14 @@ pub(crate) enum FindingLookup<T> {
     Unknown,
 }
 
+#[derive(Hash)]
 pub(crate) struct HeldSite {
     pub(crate) finding:    HeldRename,
     pub(crate) site:       SiteEvidence,
     pub(crate) relocation: RelocationEvidence,
 }
 
+#[derive(Hash)]
 pub(crate) struct HeldRename {
     pub(crate) anchor:     HeldAnchor,
     pub(crate) edit:       FindingEdit,
@@ -92,14 +94,14 @@ pub(crate) struct HeldRename {
     pub(crate) comparison: BuildComparison,
 }
 
-#[derive(Clone)]
+#[derive(Hash, Clone)]
 pub(crate) struct FindingEdit {
     pub(crate) kind:   FindingKind,
     pub(crate) before: String,
     pub(crate) after:  String,
 }
 
-#[derive(Clone)]
+#[derive(Hash, Clone)]
 pub(crate) enum FindingKind {
     Rename,
     Restructure,
@@ -129,7 +131,7 @@ impl From<String> for FindingKind {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Hash, Clone, Serialize)]
 #[serde(untagged)]
 pub(crate) enum FindingFollow {
     NotFollowed {},
@@ -140,7 +142,7 @@ pub(crate) enum FindingFollow {
     },
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Hash, Clone, Serialize)]
 pub(crate) struct FindingSourceHistory {
     anchor_commit:        String,
     judging:              Vec<[String; 2]>,
@@ -188,6 +190,7 @@ impl FindingSourceHistory {
     }
 }
 
+#[derive(Hash)]
 pub(crate) struct HeldAnchor {
     pub(crate) path:     String,
     pub(crate) line:     usize,
@@ -195,6 +198,7 @@ pub(crate) struct HeldAnchor {
     pub(crate) evidence: AnchorEvidence,
 }
 
+#[derive(Hash)]
 pub(crate) enum AnchorEvidence {
     Followed(String),
     Recorded(String),
@@ -202,14 +206,17 @@ pub(crate) enum AnchorEvidence {
     NoJudgingTicket,
 }
 
+#[derive(Hash)]
 pub(crate) enum OriginalJudgment {
     Recorded(String),
     Anchor,
     PriorTicket(Vec<String>),
 }
 
+#[derive(Hash)]
 pub(crate) struct JudgingRevisions(JudgingCommits);
 
+#[derive(Hash)]
 enum JudgingCommits {
     One(String),
     CheckpointAndBase([String; 2]),

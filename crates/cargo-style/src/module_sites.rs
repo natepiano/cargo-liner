@@ -543,7 +543,9 @@ fn type_item(value: &str) -> bool {
     )
 }
 
-fn file_name(path: &str) -> &str { path.trim_end_matches('/').rsplit('/').next().unwrap_or("") }
+pub(crate) fn file_name(path: &str) -> &str {
+    path.trim_end_matches('/').rsplit('/').next().unwrap_or("")
+}
 
 fn file_stem(path: &str) -> &str {
     let name = file_name(path);

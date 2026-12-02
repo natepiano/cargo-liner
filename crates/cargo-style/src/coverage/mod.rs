@@ -270,8 +270,7 @@ impl CoverageRequest {
             .map_err(CoverageError::Output)
     }
 
-    /// The reply from the stored summary when its key and commit resolutions hold, else a
-    /// fresh calculation that replaces the stored summary.
+    /// Serve a stored summary while its inputs hold. A fresh calculation replaces it.
     fn reply(
         &self,
         ledger: CoverageLedger<'_>,

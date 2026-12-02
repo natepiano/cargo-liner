@@ -26,6 +26,7 @@ use super::take::TicketSelection;
 use super::take::Turn;
 use crate::facts;
 use crate::finding::FilingSites;
+use crate::finding_source::AnswerRecall;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
@@ -299,7 +300,7 @@ impl<'a> Refill<'a> {
             }
         }
         if self.decisions.is_none() {
-            self.decisions = Some(self.read_decisions()?);
+            self.decisions = Some(self.read_decisions(source)?);
         }
         if let CommitResolution::Resolved(unit) = &self.unit
             && !source.is_ancestor(synced, unit)?
@@ -332,7 +333,7 @@ impl<'a> Refill<'a> {
         let unclassified = self.unclassified();
         let decisions = match self.decisions.take() {
             Some(decisions) => decisions,
-            None => self.read_decisions()?,
+            None => self.read_decisions(source)?,
         };
         let inputs = match self.inputs.take() {
             Some(inputs) => inputs,
@@ -379,8 +380,11 @@ impl<'a> Refill<'a> {
         selection.take()
     }
 
-    fn read_decisions(&self) -> Result<DecisionProjection, QueueError> {
-        let files = DecisionFiles::read(self.state, self.catalog)?;
+    fn read_decisions(
+        &self,
+        source: &mut FindingSource<'_>,
+    ) -> Result<DecisionProjection, QueueError> {
+        let files = DecisionFiles::read(self.state, self.catalog, source)?;
         let needs_rows = !files.approved.is_empty()
             || self.tickets.queued.iter().any(|ticket| {
                 self.state.queue.families.contains(&ticket.family) && !ticket.finding_ids.is_empty()
@@ -441,7 +445,7 @@ impl<'a> Refill<'a> {
 }
 
 /// Answer one `next` request. A stored answer for the same request at the same ledger revision
-/// is the reply when each commit resolution and each outside read that it made still give the
+/// is the reply when its commit resolutions, ancestry and outside reads still give the
 /// same result; otherwise the refill runs and stores its reply.
 pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
     let mut source = FindingSource::open(&request.repo)?;
@@ -449,12 +453,13 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
         Ok::<_, QueueError>(LedgerRevision::read(connection)?)
     })?;
     if let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
-        && let Some(reply) = source.cached_answer(&request.unit, &key)?
+        && let AnswerRecall::Hit(reply) = source.cached_answer(&request.unit, &key)
     {
         queue::reply::write_line(&reply)?;
         return Ok(ExitCode::SUCCESS);
     }
     outside_reads::start();
+    source.start_follow_memos(&request.unit);
     let state = NextState::read(&request.state, &request.unit)?;
     let catalog = Catalog::read(&request.repo)?;
     let (reply, code, revision) = source.read_ledger(&request.ledger, |source, connection| {
@@ -468,7 +473,7 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
         && let RecordedReads::Checkable(reads) = outside_reads::finish()
         && let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
     {
-        source.store_answer(&request.unit, &key, &reads, &reply);
+        source.store_answer(&request.unit, &key, reads, &reply);
     }
     queue::reply::write_line(&reply)?;
     Ok(code)

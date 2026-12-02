@@ -6,7 +6,6 @@ mod type_identity;
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use serde::Serialize;
@@ -23,6 +22,7 @@ use crate::declarations::DeclaredItem;
 use crate::declarations::ImplMembership;
 use crate::declarations::ImplementedPath;
 use crate::finding_anchor::FindingAnchor;
+use crate::finding_source::ChangedPaths;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::NamingSearch;
@@ -36,6 +36,7 @@ use crate::same_declaration::AnchoredItem;
 use crate::same_declaration::Declaration;
 use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
+use crate::tip_reads::CapturedReads;
 use crate::tip_view::RepositoryTip;
 use crate::trait_identity::TraitIdentity;
 use crate::trait_identity::TraitReader;
@@ -285,8 +286,8 @@ impl Serialize for OutsideFailure {
 
 #[derive(Default)]
 pub(crate) struct OutsideReader {
-    crate_names:  HashMap<(String, String, String), NameInCrate>,
-    extern_names: HashMap<(String, String), Rc<ExternNames>>,
+    crate_names:  HashMap<(String, String, String), (NameInCrate, CapturedReads)>,
+    extern_names: HashMap<(String, String), (Rc<ExternNames>, CapturedReads)>,
 }
 
 struct OutsideSearch<'a, 'repo> {
@@ -297,7 +298,7 @@ struct OutsideSearch<'a, 'repo> {
     tip:          &'a RepositoryTip,
     read:         &'a str,
     commit:       &'a str,
-    changed:      &'a HashSet<String>,
+    changed:      &'a ChangedPaths,
 }
 
 #[derive(Clone, Copy)]
@@ -329,7 +330,7 @@ pub(crate) enum RenameEvidence {
 
 struct OutsideRevision {
     tip:     Rc<RepositoryTip>,
-    changed: Rc<HashSet<String>>,
+    changed: ChangedPaths,
 }
 
 impl OutsideRevision {
@@ -449,7 +450,7 @@ impl<'a> OutsideSearch<'a, '_> {
         let tip = self.tip;
         let changed = self.changed;
         tip.crate_rust_paths(tip.crate_of(path))
-            .filter(move |path| tip.has_rust_path(path) && changed.contains(*path))
+            .filter(move |path| tip.has_rust_path(path) && changed.contains(path))
     }
 
     fn prove(&mut self, site: OriginalSite<'_>) -> SourceResult<RenameEvidence> {
