@@ -1,6 +1,11 @@
+use std::io;
 use std::os::fd::AsFd;
+use std::path::Path;
+use std::path::PathBuf;
 
+use rustc_hash::FxHashMap;
 use rustix::io::Errno;
+use thiserror::Error;
 
 use super::Drive;
 use crate::file_handle::FileHandle;
@@ -16,12 +21,20 @@ pub(super) enum WalkProgress {
     Complete,
 }
 
-/// Why a folder has no [`FolderContents`].
-enum Unread {
-    /// The drive has the folder at another path, or does not have it.
-    Moved,
-    /// The folder is not in the tree, or the drive refuses to read it.
-    Refused,
+/// Why a folder in the tree has no current contents.
+enum FolderIssue {
+    Detached,
+    Moved(PathBuf),
+    Refused { path: PathBuf, source: io::Error },
+}
+
+/// Why a walk could not read all folders.
+#[derive(Debug, Error)]
+pub(super) enum WalkError {
+    #[error("cannot resolve a folder move at {}", .0.display())]
+    Move(PathBuf),
+    #[error("cannot read folder {}: {source}", .path.display())]
+    Read { path: PathBuf, source: io::Error },
 }
 
 /// What [`Walk::scan`] did with a folder.
@@ -31,30 +44,71 @@ enum FolderScan {
 }
 
 /// The folders to scan, the last one first.
-struct Walk {
+pub(super) struct Walk {
     pending: Vec<FolderId>,
-    moved:   Vec<FolderId>,
+    unread:  FxHashMap<FolderId, FolderIssue>,
 }
 
 impl Walk {
     /// Walk the complete drive of `tree`.
-    fn start(tree: &mut FolderTree) -> Self {
+    pub(super) fn start(tree: &mut FolderTree) -> Self {
         tree.start_walk();
         Self {
             pending: vec![tree.root()],
-            moved:   Vec::new(),
+            unread:  FxHashMap::default(),
         }
     }
 
     /// Scan the changed folder `folder` next.
+    #[cfg(test)]
     fn add(&mut self, folder: FolderId) { self.pending.push(folder); }
 
     /// Scan again each folder that was not at its path. Call this after the
     /// scans of one batch of changes: they give the new path.
-    fn retry_moved(&mut self) { self.pending.append(&mut self.moved); }
+    pub(super) fn retry_moved(&mut self) {
+        self.unread.retain(|&id, issue| match issue {
+            FolderIssue::Refused { .. } => true,
+            FolderIssue::Detached | FolderIssue::Moved(_) => {
+                self.pending.push(id);
+                false
+            },
+        });
+    }
+
+    /// Scan again each folder that the walk could not read.
+    pub(super) fn retry_unread(&mut self) {
+        self.retry_moved();
+        self.pending.extend(self.unread.drain().map(|(id, _)| id));
+    }
+
+    /// Check the folders that still have no current contents.
+    pub(super) fn result(self, tree: &FolderTree, mount: &Path) -> Result<(), WalkError> {
+        let mut moved = None;
+        for (id, issue) in self.unread {
+            if matches!(tree.location(id), Location::Gone) {
+                continue;
+            }
+            match issue {
+                FolderIssue::Refused { path, source } => {
+                    return Err(WalkError::Read {
+                        path: mount.join(path),
+                        source,
+                    });
+                },
+                FolderIssue::Detached => {
+                    moved.get_or_insert_with(|| mount.to_path_buf());
+                },
+                FolderIssue::Moved(path) => {
+                    moved = Some(mount.join(path));
+                },
+            }
+        }
+        moved.map_or(Ok(()), |path| Err(WalkError::Move(path)))
+    }
 
     /// Read the link count of the hard-linked file `file_handle` again, from the first
     /// folder that still has a name of it.
+    #[cfg(test)]
     fn scan_link(&mut self, tree: &mut FolderTree, drive: &Drive, file_handle: FileHandle) {
         for holder in tree.holders_of(file_handle) {
             match self.scan(tree, drive, holder) {
@@ -65,7 +119,7 @@ impl Walk {
     }
 
     /// Scan one folder.
-    fn step(&mut self, tree: &mut FolderTree, drive: &Drive) -> WalkProgress {
+    pub(super) fn step(&mut self, tree: &mut FolderTree, drive: &Drive) -> WalkProgress {
         if let Some(id) = self.pending.pop() {
             self.scan(tree, drive, id);
         }
@@ -77,36 +131,51 @@ impl Walk {
     }
 
     fn scan(&mut self, tree: &mut FolderTree, drive: &Drive, id: FolderId) -> FolderScan {
-        match read(tree, drive, id) {
+        let result = match tree.location(id) {
+            Location::Reachable { path, file_handle } => read(drive, path, file_handle),
+            Location::Detached => Err(FolderIssue::Detached),
+            Location::Gone => {
+                self.unread.remove(&id);
+                return FolderScan::NotApplied;
+            },
+        };
+        match result {
             Ok(contents) => {
+                self.unread.remove(&id);
                 self.pending.extend(tree.apply(id, contents));
                 FolderScan::Applied
             },
-            Err(Unread::Moved) => {
-                self.moved.push(id);
+            Err(issue) => {
+                self.unread.insert(id, issue);
                 FolderScan::NotApplied
             },
-            Err(Unread::Refused) => FolderScan::NotApplied,
         }
     }
 }
 
-fn read(tree: &FolderTree, drive: &Drive, id: FolderId) -> Result<FolderContents, Unread> {
-    let (path, file_handle) = match tree.location(id) {
-        Location::Reachable { path, file_handle } => (path, file_handle),
-        Location::Detached => return Err(Unread::Moved),
-        Location::Gone => return Err(Unread::Refused),
+fn read(
+    drive: &Drive,
+    path: PathBuf,
+    file_handle: FileHandle,
+) -> Result<FolderContents, FolderIssue> {
+    let folder = match drive.open_folder(&path) {
+        Ok(folder) => folder,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::AGAIN) => {
+            return Err(FolderIssue::Moved(path));
+        },
+        Err(error) => {
+            return Err(FolderIssue::Refused {
+                path,
+                source: error.into(),
+            });
+        },
     };
-    let folder = drive.open_folder(&path).map_err(|error| match error {
-        Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::AGAIN => Unread::Moved,
-        _ => Unread::Refused,
-    })?;
     match FileHandle::of_open(folder.as_fd()) {
         Ok(opened) if opened == file_handle => {},
-        Ok(_) => return Err(Unread::Moved),
-        Err(_) => return Err(Unread::Refused),
+        Ok(_) => return Err(FolderIssue::Moved(path)),
+        Err(source) => return Err(FolderIssue::Refused { path, source }),
     }
-    FolderContents::read(folder.as_fd()).map_err(|_| Unread::Refused)
+    FolderContents::read(folder.as_fd()).map_err(|source| FolderIssue::Refused { path, source })
 }
 
 #[cfg(test)]
@@ -133,6 +202,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::Walk;
+    use super::WalkError;
     use super::WalkProgress;
     use crate::drive::Drive;
     use crate::file_handle::FileHandle;
@@ -397,6 +467,44 @@ mod tests {
 
         disk.scan(&["", "two"]);
 
+        assert_eq!(disk.sizes(), du(disk.folder.path()));
+    }
+
+    #[test]
+    fn a_move_to_a_folder_already_read_requires_another_walk() {
+        let folder = pair();
+        let drive = Drive::folder(folder.path()).expect("open the drive");
+        let mut tree = drive.new_tree().expect("make the tree");
+        let mut walk = Walk::start(&mut tree);
+        assert_eq!(walk.step(&mut tree, &drive), WalkProgress::Working);
+        let paths = tree
+            .folders_of(0)
+            .into_iter()
+            .map(|(path, _)| path)
+            .skip(1)
+            .collect::<Vec<_>>();
+        let [destination, source] = paths.as_slice() else {
+            assert_eq!(paths.len(), 2);
+            return;
+        };
+        assert_eq!(walk.step(&mut tree, &drive), WalkProgress::Working);
+        fs::rename(source, destination.join("moved")).expect("move the folder");
+        let mut disk = Disk {
+            folder,
+            drive,
+            tree,
+            walk,
+        };
+        disk.finish();
+        disk.walk.retry_moved();
+        disk.finish();
+        assert!(matches!(
+            disk.walk.result(&disk.tree, disk.folder.path()),
+            Err(WalkError::Move(path)) if path == *source
+        ));
+
+        disk.walk = Walk::start(&mut disk.tree);
+        disk.finish();
         assert_eq!(disk.sizes(), du(disk.folder.path()));
     }
 

@@ -85,6 +85,7 @@ impl LinkTable {
     }
 
     /// One folder for each known name of the file `file_handle`.
+    #[cfg(test)]
     pub(super) fn holders(&self, file_handle: FileHandle) -> &[FolderId] {
         self.by_handle
             .get(&file_handle)

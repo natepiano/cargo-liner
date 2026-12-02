@@ -117,6 +117,7 @@ impl FolderTree {
     pub(crate) const fn root(&self) -> FolderId { self.root }
 
     /// The folder with `file_handle`, when the tree has it.
+    #[cfg(test)]
     pub(crate) fn find(&self, file_handle: FileHandle) -> Option<FolderId> {
         self.by_handle.get(&file_handle).copied()
     }
@@ -169,6 +170,7 @@ impl FolderTree {
 
     /// The folders with a name of the hard-linked file `file_handle`, the one with
     /// the fewest hard-link names first.
+    #[cfg(test)]
     pub(crate) fn holders_of(&self, file_handle: FileHandle) -> Vec<FolderId> {
         let mut holders = self.link_table.holders(file_handle).to_vec();
         holders.sort_by_key(|&id| {
