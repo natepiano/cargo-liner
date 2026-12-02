@@ -149,6 +149,35 @@ Other tests:
 - The phase report names, for each case, the function, file and line, and refusing value, and the case test's failure on today's code.
 - `docs/cargo-berth/as-built/phase-reservations.md` states the group rule.
 
+### Phase 4 — Release proof accepts clean landed imports and the hana releases that still refuse  · status: todo
+
+**Depends on:** Phase 1
+
+#### Work Order
+
+**Goal:** `cargo-berth release` checkpoints a clean import of landed trunk work (F025) and each hana case below that still refuses after Phase 1. Release never checkpoints a claimed edit on an unclaimed path (F023 stays refused).
+
+**Spec:**
+
+1. **F025 (blocker, from the Phase 1 closure review).** `crates/cargo-berth/src/git/paths.rs:118` requires both merge replays to pass. History: from one base, local `main` edits unowned `src/a.rs`; `origin/main` renames it to `other/a.rs`; the phase edits only `phase.rs` and merges both. The no-renames replay reports an unowned modify/delete conflict, so release refuses. Expected: release exits 0, `checkpointed`. Astra's notes on attribution per parent: `/tmp/claude/astra/20261202T185859Z-2435825/review.md` items 2 and 4.
+2. **F026 (minor).** `crates/cargo-berth/src/git/reachability.rs:779` passes `-Xno-renames` to `git merge-tree`. Git 2.42 rejects it, so a clean trunk merge fails the proof. Remove the need, or refuse with a message that names the Git version.
+3. **hana cases (refused before Phase 1).** Replay each against the Phase 1 build. A case that still refuses gets its function, file, line and refusing value, a fixture, and a fix by the Phase 1 rules.
+   - fusion P1: `01a22f67` and `01a22ad1-36e1` in one checkout, HEAD `b95dd9ebc901`. Records: `/session/worktree-3/run/67128948-6a55-4b85-aadf-db80afbf64dd/berth-release-p1/README.txt`.
+   - errors P22: `01a23454` and `01a23425`, checkout removed. Records: `/session/hana_catalyst-errors/run/a14ea863-3acc-4120-ad9d-0e0f30714f41/berth_release_p22/README.md`.
+   - inspectors P17: `01a1e7d2` and `01a1f5ac` (active), `01a1dd1d` (outstanding), HEAD `c18e8a96c2` in `/home/natepiano/worktrees/hana/inspectors/p17`. Records: `/session/hana/claude-1000/-home-natepiano-worktrees-hana-hana-worktree/439f9cfc-4aef-41ce-931a-c7abac39327e/scratchpad/berth_refusals/README.md`.
+   - research Margins: `01a231ce`, tip `e3eb554191`, start `bddad46e0b`. Records: the P17 folder above.
+4. **Phase 1 minors carried here.** F005 (`verb/release.rs:677`: the landed test uses the upstream tip, which can lag local trunk). F006 (`phase_session_base` splits at the first `.phase-` infix; parse in the session module).
+5. Add fixture rows for a criss-cross merge with a rename and for the documented pre-start phase rename.
+
+**Files:** `crates/cargo-berth/src/git/paths.rs`, `crates/cargo-berth/src/git/reachability.rs`, `crates/cargo-berth/src/reservation/phase_boundary/`, `crates/cargo-berth/src/verb/release.rs`, `crates/cargo-berth/src/session/mod.rs`, `crates/cargo-berth/tests/support/integration_templates.rs`, `crates/cargo-berth/tests/recorded_templates.rs`, `crates/cargo-berth/tests/lifecycle.rs`, `docs/cargo-berth/as-built/phase-reservations.md`.
+
+**Workers:** 1 writer + 1 tester, as in Phase 1.
+
+**Acceptance gate:**
+- `bash ~/.claude/scripts/direct/verify.sh test cargo-berth` and `bash ~/.claude/scripts/direct/verify.sh lint cargo-berth` pass. Each new test runs in under 1 s.
+- The F025 row checkpoints; the F023 and F022 rows still refuse.
+- The phase report gives each hana case's outcome on the Phase 4 build.
+
 ### Phase 2 — resolve --integrated-as accepts an active reservation whose work the target holds  · status: done
 
 #### As-built
