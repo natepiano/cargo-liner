@@ -39,6 +39,7 @@ use crate::name_sites::NameSiteReading;
 use crate::name_sites::UnreadableBody;
 use crate::source_lines::SiteLine;
 use crate::source_lines::SourceLines;
+use crate::tip_reads::CapturedReads;
 use crate::tokenizer;
 use crate::tokenizer::Token;
 
@@ -46,7 +47,7 @@ use crate::tokenizer::Token;
 pub(crate) struct DeclarationSource {
     files:   HashMap<String, Rc<DeclarationFile>>,
     empty:   OnceCell<Rc<DeclarationFile>>,
-    modules: HashMap<(String, String), FileModules>,
+    modules: HashMap<(String, String), (FileModules, CapturedReads)>,
 }
 
 enum DeclarationText {

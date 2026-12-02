@@ -5,12 +5,14 @@ use rusqlite::Row;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 
+#[derive(Hash)]
 pub(crate) struct RelocationEvidence {
     pub(crate) finding: RelocationFindingState,
     pub(crate) judging: JudgingState,
     pub(crate) build:   LinkedBuild,
 }
 
+#[derive(Hash)]
 pub(crate) enum RelocationFindingState {
     /// A filed finding and the decision file that holds it.
     Filed {
@@ -20,11 +22,13 @@ pub(crate) enum RelocationFindingState {
     Closed,
 }
 
+#[derive(Hash)]
 pub(crate) enum JudgingState {
     AssignedOrCheckpointed,
     OtherOrMissing,
 }
 
+#[derive(Hash)]
 pub(crate) enum LinkedBuild {
     NoOpenBuild,
     Open { ticket: String },

@@ -1,6 +1,7 @@
 //! Read the staff records that identify proposal owners.
 
 use std::collections::HashMap;
+use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
@@ -18,6 +19,7 @@ use std::time::Instant;
 
 use nix::unistd::gethostname;
 use serde::Deserialize;
+use serde::Serialize;
 use serde::de::value::StrDeserializer;
 use serde_json::Value;
 
@@ -33,7 +35,8 @@ use crate::home_path::HomePathError;
 use crate::outside_reads;
 use crate::queue::request::QueueError;
 
-pub(super) struct DecisionStaff {
+#[derive(Serialize)]
+pub(crate) struct DecisionStaff {
     rows: Vec<Member>,
 }
 
@@ -49,7 +52,7 @@ enum StaffAuthority {
     Natedev,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct Member {
     pub(super) id:     String,
     pub(super) kind:   MemberKind,
@@ -61,7 +64,7 @@ pub(super) struct Member {
     pub(super) doc:    Option<Document>,
 }
 
-#[derive(Deserialize, Eq, PartialEq)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum MemberKind {
     Unit,
@@ -72,14 +75,14 @@ pub(super) enum MemberKind {
     Unknown,
 }
 
-#[derive(Deserialize, Eq, PartialEq)]
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
 #[serde(untagged)]
 pub(super) enum Parent {
     ReportsTo(String),
     Root,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub(super) struct Document {
     pub(super) path:    PathBuf,
     pub(super) machine: String,
@@ -87,9 +90,30 @@ pub(super) struct Document {
 
 impl DecisionStaff {
     pub(super) fn read() -> Result<Self, QueueError> {
-        let bytes = StaffAuthority::find()?.read()?;
+        match StaffAuthority::find()? {
+            StaffAuthority::Local(path) => {
+                let staff = Self::read_local(&path)?;
+                outside_reads::record_decision_staff(&path, &staff);
+                Ok(staff)
+            },
+            StaffAuthority::Natedev => {
+                outside_reads::unrecordable();
+                Self::decode(&read_natedev()?)
+            },
+        }
+    }
+
+    pub(crate) fn read_local(path: &Path) -> Result<Self, QueueError> {
+        let bytes = fs::read(path).map_err(|source| QueueError::StaffRecord {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, QueueError> {
         let document: StaffDocument =
-            serde_json::from_slice(&bytes).map_err(QueueError::StaffDecode)?;
+            serde_json::from_slice(bytes).map_err(QueueError::StaffDecode)?;
         if !matches!(document.schema.as_u64(), Some(1 | 2)) {
             return Err(QueueError::StaffSchema(document.schema));
         }
@@ -178,19 +202,6 @@ impl StaffAuthority {
         }
         let home = home_path::directory().map_err(|_| QueueError::StaffHome)?;
         Ok(Self::Local(home.join(".local/state/staff/staff.json")))
-    }
-
-    fn read(self) -> Result<Vec<u8>, QueueError> {
-        match self {
-            Self::Local(path) => outside_reads::read(&path)
-                .map_err(|source| QueueError::StaffRecord { path, source }),
-            Self::Natedev => {
-                // The record is read over ssh with a time limit, which no later request reads
-                // again.
-                outside_reads::unrecordable();
-                read_natedev()
-            },
-        }
     }
 }
 

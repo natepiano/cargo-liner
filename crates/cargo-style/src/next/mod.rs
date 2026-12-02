@@ -6,6 +6,7 @@ mod decision_staff;
 mod decision_work;
 mod decisions;
 mod follow;
+mod follow_memo;
 mod phase_data;
 mod reply;
 mod selection;
@@ -15,5 +16,6 @@ mod take;
 mod worktree;
 
 pub(crate) use constants::SUBCOMMAND;
+pub(crate) use decision_staff::DecisionStaff;
 pub(crate) use phase_data::PhaseDataFailure;
 pub(crate) use selection::run;

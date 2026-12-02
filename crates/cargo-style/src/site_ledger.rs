@@ -15,6 +15,7 @@ use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::tip_view;
 
+#[derive(Hash)]
 pub(crate) struct SiteEvidence {
     pub(crate) kind:     FindingKind,
     pub(crate) state:    FindingState,
@@ -26,22 +27,26 @@ pub(crate) struct SiteEvidence {
     pub(crate) history:  Rc<[JudgmentHistory]>,
 }
 
+#[derive(Hash)]
 pub(crate) enum FindingState {
     Open,
     Closed,
 }
 
+#[derive(Hash)]
 pub(crate) enum FindingKind {
     Type { subject: String },
     Other,
 }
 
+#[derive(Hash)]
 pub(crate) enum PinnedFamily {
     Known(Family),
     Unspecified,
     Unreadable,
 }
 
+#[derive(Hash)]
 pub(crate) enum HolderEvidence {
     InactiveGeneration,
     NoActiveCoveringRow,
@@ -52,6 +57,7 @@ pub(crate) enum HolderEvidence {
     },
 }
 
+#[derive(Hash)]
 pub(crate) struct JudgmentRow {
     pub(crate) path:        String,
     pub(crate) blob:        String,
@@ -63,11 +69,13 @@ pub(crate) struct JudgmentRow {
     pub(crate) reads:       ReadScope,
 }
 
+#[derive(Hash)]
 pub(crate) struct JudgmentHistory {
     pub(crate) commit:  String,
     pub(crate) verdict: JudgmentVerdict,
 }
 
+#[derive(Hash)]
 pub(crate) enum JudgmentVerdict {
     Removed,
     Judged,
@@ -86,7 +94,7 @@ impl JudgmentVerdict {
     pub(crate) const fn is_removed(&self) -> bool { matches!(self, Self::Removed) }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Hash, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InputScope {
     File,
     Module,
@@ -94,11 +102,13 @@ pub(crate) enum InputScope {
     Manifest,
 }
 
+#[derive(Hash)]
 enum DeclaredScope {
     Rule,
     File,
 }
 
+#[derive(Hash)]
 pub(crate) enum ReadScope {
     Inferred,
     Explicit(Vec<String>),

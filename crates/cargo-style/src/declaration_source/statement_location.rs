@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use serde::Deserialize;
 use serde::Serialize;
 
 use super::DeclarationFile;
@@ -14,7 +15,7 @@ use crate::tokenizer;
 use crate::tokenizer::Token;
 use crate::tokenizer::TokenKind;
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum StatementRefusal {
     #[serde(rename = "text not on a statement line of the moved function")]
     TextNotFound,
