@@ -57,6 +57,7 @@ pub(crate) use paths::first_parent_commit_paths;
 pub(crate) use paths::incursion_path_log;
 pub(crate) use paths::marked_log_records;
 pub(crate) use paths::phase_committed_path_diffs;
+pub(crate) use paths::unlanded_commit_paths_fit;
 pub(crate) use reachability::AheadBehind;
 pub(crate) use reachability::CandidateHeadReachability;
 pub(crate) use reachability::CommitCandidateReachability;

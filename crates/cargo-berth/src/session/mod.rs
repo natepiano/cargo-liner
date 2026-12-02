@@ -58,6 +58,14 @@ static EDIT_HOOK_PHASE_SESSION: OnceLock<HarnessSessionId> = OnceLock::new();
 /// The text that joins a harness session to the label of one of its phase identities.
 pub(crate) const PHASE_SESSION_INFIX: &str = ".phase-";
 
+/// Get the base session before the last phase suffix.
+pub(crate) fn phase_session_base(session: &str) -> &str {
+    match session.rsplit_once(PHASE_SESSION_INFIX) {
+        Some((base, label)) if !base.is_empty() && !label.is_empty() => base,
+        _ => session,
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HARNESS_SESSION: std::cell::RefCell<Option<HarnessSessionIdentity>> = const {

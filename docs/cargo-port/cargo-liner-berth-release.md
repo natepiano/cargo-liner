@@ -52,7 +52,7 @@
 
 ## Phases
 
-### Phase 1 — Release records a checkpoint for each member of a shared group  · status: todo
+### Phase 1 — Release records a checkpoint for each member of a shared group  · status: done
 
 **Depends on:** none
 

@@ -26,6 +26,7 @@ use crate::ledger;
 use crate::ledger::CommittedActionValidation;
 use crate::ledger::CoordinationRunMarkerRemoval;
 use crate::ledger::IntegrationTarget;
+use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::JournalRelease;
 use crate::ledger::Ledger;
@@ -97,6 +98,7 @@ pub(crate) enum ReleaseSelection {
 struct ReleaseTransactionContext<'context> {
     repository:           &'context RepositorySnapshot,
     repository_trunk:     &'context IntegrationTarget,
+    coordination_events:  &'context [JournalEvent],
     reservation_id:       ReservationId,
     invoking_worktree_id: WorktreeId,
     lifecycle_admission:  ReleaseLifecycleAdmission,
@@ -339,6 +341,7 @@ fn execute_release(
                     ReleaseTransactionContext {
                         repository: &repository,
                         repository_trunk: &repository_trunk,
+                        coordination_events: state.coordination_events(),
                         reservation_id: release_request.reservation_id,
                         invoking_worktree_id: journal_mutation_actor.worktree_id,
                         lifecycle_admission,
@@ -517,9 +520,8 @@ fn release_operation_for_request(
                 return Err(ReleaseRejection::RequiresReconcileFirst);
             }
             return operation_for_state(
-                context.repository,
+                context,
                 judging_branch,
-                context.invoking_worktree_id,
                 reservations,
                 reservation,
                 evidence,
@@ -596,19 +598,20 @@ fn release_retention_deletions(
 }
 
 fn operation_for_state(
-    repository: &RepositorySnapshot,
+    context: ReleaseTransactionContext<'_>,
     judging_branch: ReservationJudgingBranch<'_>,
-    invoking_worktree_id: WorktreeId,
     reservations: &RetainedReservationSet,
     reservation: &Reservation,
     evidence_state: ReservationEvidenceState,
 ) -> Result<ReleaseAppend, ReleaseRejection> {
     let release_repository_context = ReleaseRepositoryContext {
-        repository,
+        repository: context.repository,
+        repository_trunk: context.repository_trunk,
+        coordination_events: context.coordination_events,
         reservations,
         judging_branch,
         holder_worktree: HolderWorktree::classify(
-            invoking_worktree_id,
+            context.invoking_worktree_id,
             reservation.actor().worktree,
         ),
         phase_start_head: reservation.phase_start_head(),
@@ -672,6 +675,8 @@ fn checkpoint_operation(
         reservation,
         &checkpoint_commits.protected_tip,
         &checkpoint_commits.trunk,
+        release_repository_context.repository_trunk,
+        release_repository_context.coordination_events,
     )
     .map_err(|_| ReleaseRejection::AmbiguousCheckpoint)?;
     if tip != checkpoint_commits.protected_tip
@@ -943,6 +948,7 @@ fn resnapshot_operation(
         protected_tip.as_ref(),
         head,
         current_trunk,
+        release_repository_context.repository_trunk,
     ) {
         return None;
     }
@@ -1077,14 +1083,16 @@ fn already_settled_operation(
 }
 
 struct ReleaseRepositoryContext<'repository> {
-    repository:       &'repository RepositorySnapshot,
-    reservations:     &'repository RetainedReservationSet,
-    judging_branch:   ReservationJudgingBranch<'repository>,
-    holder_worktree:  HolderWorktree,
-    phase_start_head: &'repository ProtectedPhaseStartHead,
-    scopes:           &'repository ReservationScopeSet,
+    repository:          &'repository RepositorySnapshot,
+    repository_trunk:    &'repository IntegrationTarget,
+    coordination_events: &'repository [JournalEvent],
+    reservations:        &'repository RetainedReservationSet,
+    judging_branch:      ReservationJudgingBranch<'repository>,
+    holder_worktree:     HolderWorktree,
+    phase_start_head:    &'repository ProtectedPhaseStartHead,
+    scopes:              &'repository ReservationScopeSet,
     /// The observed paths used when the target lacks the protected tip.
-    merge_extent:     &'repository MergeExtent,
+    merge_extent:        &'repository MergeExtent,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

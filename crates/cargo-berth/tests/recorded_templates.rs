@@ -369,7 +369,7 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 42] {
+const fn round_two_histories() -> [LedgerTemplate; 57] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -379,6 +379,21 @@ const fn round_two_histories() -> [LedgerTemplate; 42] {
         integration_templates::ACTIVE_WITH_SHARED_KEPT_ANCESTOR,
         ACTIVE_WITH_LATER_PHASE_AND_MISSING_TARGET,
         ACTIVE_WITH_SHARED_PHASE_START,
+        integration_templates::LONE_PHASE_AFTER_TARGET_MERGES,
+        integration_templates::DIRECTOR_AND_PHASE_ON_TARGET,
+        integration_templates::DIRECTOR_PLAN_AND_PHASE_CHECKPOINT,
+        integration_templates::PHASES_OF_ONE_BASE_MIXED_WORK,
+        integration_templates::GROUP_WITH_PRECLAIM_SIDE_MERGE,
+        integration_templates::LANE_WITH_INHERITED_MERGE_CONFLICT,
+        integration_templates::GROUP_WITH_PHASE_EDIT_RENAMED_BY_TRUNK,
+        integration_templates::GROUP_WITH_TRUNK_ONLY_RENAME,
+        integration_templates::SAME_SESSION_MIXED_WORK,
+        integration_templates::FOREIGN_CHECKPOINT_ON_TRUNK_ONLY,
+        integration_templates::NEXT_PHASE_AFTER_LANDED_CHECKPOINT,
+        integration_templates::DIFFERENT_SESSION_AFTER_LANDED_CHECKPOINT,
+        integration_templates::DIFFERENT_TARGET_AFTER_LANDED_CHECKPOINT,
+        integration_templates::BOTH_SYNC_PARENTS_ON_TRUNK,
+        integration_templates::MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS,
         integration_templates::ACTIVE_WITH_INTERLEAVED_OLDER_PHASE,
         integration_templates::ACTIVE_AFTER_OUTSTANDING_PHASE,
         integration_templates::ACTIVE_WITH_DISJOINT_FOREIGN_MERGE,

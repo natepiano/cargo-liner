@@ -11,6 +11,7 @@ use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::TemplateBuildTiming;
 use cargo_berth_test_support::assert_success;
+use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::json;
 
@@ -284,7 +285,7 @@ fn build_release_lane(root: &Path) {
     fs::write(root.join(STATE), id).expect("lane id should write");
 }
 
-/// An outstanding checkpoint followed by an unmerged commit.
+/// A reservation and its expected checkpoint tip in a recorded history.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CheckpointWithLaterWork {
     pub(super) reservation_id: String,
@@ -450,6 +451,593 @@ pub(super) const ACTIVE_WITH_SHARED_PHASE_START: LedgerTemplate = LedgerTemplate
     },
     ..CHECKPOINT_WITH_LATER_WORK
 };
+
+pub(super) const DIRECTOR_PLAN_AND_PHASE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "director-plan-and-phase-checkpoint",
+        build: build_director_plan_and_phase_checkpoint,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const DIRECTOR_AND_PHASE_ON_TARGET: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "director-and-phase-on-target",
+        build: build_director_and_phase_on_target,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const LONE_PHASE_AFTER_TARGET_MERGES: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lone-phase-after-target-merges",
+        build: build_lone_phase_after_target_merges,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const PHASES_OF_ONE_BASE_MIXED_WORK: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "phases-of-one-base-mixed-work",
+        build: build_phases_of_one_base_mixed_work,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const GROUP_WITH_PRECLAIM_SIDE_MERGE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-preclaim-side-merge",
+        build: build_group_with_preclaim_side_merge,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const LANE_WITH_INHERITED_MERGE_CONFLICT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lane-with-inherited-merge-conflict",
+        build: build_lane_with_inherited_merge_conflict,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const GROUP_WITH_PHASE_EDIT_RENAMED_BY_TRUNK: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-phase-edit-renamed-by-trunk",
+        build: |root| build_group_with_trunk_rename(root, PhaseEdit::RenamedFile),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const GROUP_WITH_TRUNK_ONLY_RENAME: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-trunk-only-rename",
+        build: |root| build_group_with_trunk_rename(root, PhaseEdit::SeparateFile),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const SAME_SESSION_MIXED_WORK: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "same-session-mixed-work",
+        build: build_same_session_mixed_work,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const FOREIGN_CHECKPOINT_ON_TRUNK_ONLY: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "foreign-checkpoint-on-trunk-only",
+        build: build_foreign_checkpoint_on_trunk_only,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const NEXT_PHASE_AFTER_LANDED_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "next-phase-after-landed-checkpoint",
+        build: |root| build_landed_checkpoint_history(root, LandedCheckpointHistory::SharedBase),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const DIFFERENT_SESSION_AFTER_LANDED_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "different-session-after-landed-checkpoint",
+        build: |root| build_landed_checkpoint_history(root, LandedCheckpointHistory::SeparateBases),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const DIFFERENT_TARGET_AFTER_LANDED_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "different-target-after-landed-checkpoint",
+        build: |root| {
+            build_landed_checkpoint_history(root, LandedCheckpointHistory::SeparateTargets);
+        },
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const BOTH_SYNC_PARENTS_ON_TRUNK: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "both-sync-parents-on-trunk",
+        build: build_both_sync_parents_on_trunk,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "mixed-work-from-different-nested-sessions",
+        build: |root| {
+            build_mixed_session_work(root, "unit.phase-a.phase-1", "unit.phase-b.phase-1");
+        },
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const DIRECTOR_RESERVATION_ID: &str = ".git/director-reservation-id";
+pub(super) const SIBLING_PHASE_RESERVATION_ID: &str = ".git/sibling-phase-reservation-id";
+const PHASE_PATH: &str = "phase.rs";
+const PLAN_PATH: &str = "plan.md";
+
+fn build_lone_phase_after_target_merges(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    recycle_foreign_worktree(&repo);
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let phase = claim_for_session(
+        &holder,
+        PHASE_PATH,
+        "70f44494-9d6b-48ea-8231-2870af189ac1.phase-11",
+    );
+    repo.commit_file(&holder, PHASE_PATH, "phase work\n", "start phase work");
+    for content in ["first target change\n", "second target change\n"] {
+        repo.commit_file(repo.root(), "target.txt", content, "advance target");
+        repo.git(
+            &holder,
+            &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+        );
+    }
+    repo.commit_file(
+        &holder,
+        PHASE_PATH,
+        "phase checkpoint\n",
+        "checkpoint phase 11",
+    );
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn recycle_foreign_worktree(repo: &IntegrationRepository) {
+    let branch = "recycled-foreign-lane";
+    let previous = repo.main_lane(branch);
+    assert_success(&repo.claim(&previous, "file:previous.rs", SECOND_RUN, None));
+    repo.git(
+        repo.root(),
+        &[
+            "worktree",
+            "remove",
+            previous.to_str().expect("foreign lane path"),
+        ],
+    );
+    repo.git(repo.root(), &["branch", "-d", branch]);
+    let replacement = repo.main_lane(branch);
+    assert_success(&repo.claim(&replacement, "file:replacement.rs", SECOND_RUN, None));
+}
+
+fn build_director_and_phase_on_target(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    recycle_foreign_worktree(&repo);
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let director = claim_for_session(&holder, PLAN_PATH, "70f44494-9d6b-48ea-8231-2870af189ac1");
+    let phase = claim_for_session(
+        &holder,
+        PHASE_PATH,
+        "70f44494-9d6b-48ea-8231-2870af189ac1.phase-22",
+    );
+    commit_plan_and_phase_work(&repo, &holder);
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    repo.git(
+        repo.root(),
+        &["merge", "--quiet", "--no-ff", "--no-edit", CHECKPOINT_LANE],
+    );
+    repo.commit_file(repo.root(), "target.txt", "target work\n", "advance target");
+    record_checkpoint_fixture(root, &repo, phase, tip);
+    fs::write(root.join(DIRECTOR_RESERVATION_ID), director).expect("director ID should write");
+}
+
+fn build_director_plan_and_phase_checkpoint(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let director = claim_for_session(&holder, PLAN_PATH, "7fd6889c-889f-45d3-8a50-88ba068e7e5f");
+    repo.commit_file(&holder, PLAN_PATH, "phase plan\n", "write phase plan");
+    let phase = claim_for_session(
+        &holder,
+        PHASE_PATH,
+        "7fd6889c-889f-45d3-8a50-88ba068e7e5f.phase-1",
+    );
+    commit_plan_and_phase_work(&repo, &holder);
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+    fs::write(root.join(DIRECTOR_RESERVATION_ID), director).expect("director ID should write");
+}
+
+fn build_phases_of_one_base_mixed_work(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    repo.git(
+        repo.root(),
+        &["merge", "--quiet", "--ff-only", "integration"],
+    );
+    let holder = repo.lane(CHECKPOINT_LANE, "integration");
+    let phase = claim_for_session(
+        &holder,
+        PHASE_PATH,
+        "0edf4098-5129-49ec-8a1d-d9b105c7e5d9.phase-8",
+    );
+    let sibling = claim_for_session(
+        &holder,
+        PLAN_PATH,
+        "0edf4098-5129-49ec-8a1d-d9b105c7e5d9.phase-10",
+    );
+    claim_for_session(
+        &holder,
+        "third-phase.rs",
+        "0edf4098-5129-49ec-8a1d-d9b105c7e5d9.phase-11",
+    );
+    commit_plan_and_phase_work(&repo, &holder);
+    repo.commit_file(
+        &holder,
+        "third-phase.rs",
+        "phase 11 work\n",
+        "start phase 11",
+    );
+    repo.commit_file(
+        repo.root(),
+        "trunk.rs",
+        "landed trunk work\n",
+        "advance trunk",
+    );
+    repo.git(
+        &holder,
+        &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+    );
+    repo.commit_file(
+        &holder,
+        PHASE_PATH,
+        "phase checkpoint\n",
+        "checkpoint phase 8",
+    );
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+    fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), sibling).expect("sibling ID should write");
+}
+
+fn build_group_with_preclaim_side_merge(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let side = repo.main_lane("preclaim-side");
+    repo.git(&side, &["commit", "--allow-empty", "-m", "start side work"]);
+    let side_tip = repo.git_stdout(&side, &["rev-parse", "HEAD"]);
+    repo.git(&side, &["reset", "--hard", "main"]);
+    repo.git(
+        &side,
+        &["merge", "--quiet", "--no-ff", "--no-edit", &side_tip],
+    );
+
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    repo.commit_file(
+        &holder,
+        "README.md",
+        "inherited lane work\n",
+        "prepare lane",
+    );
+    let phase = claim_for_session(&holder, PHASE_PATH, "group.phase-1");
+    let sibling = claim_for_session(&holder, PLAN_PATH, "group.phase-2");
+    commit_plan_and_phase_work(&repo, &holder);
+    repo.git(
+        &holder,
+        &["merge", "--quiet", "--no-ff", "--no-edit", "preclaim-side"],
+    );
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+    fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), sibling).expect("sibling ID should write");
+}
+
+fn build_lane_with_inherited_merge_conflict(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    repo.commit_file(
+        &holder,
+        "README.md",
+        "inherited lane work\n",
+        "prepare lane",
+    );
+    let phase = claim_for_session(&holder, PHASE_PATH, "holder.phase-1");
+    repo.commit_file(
+        repo.root(),
+        "README.md",
+        "independent trunk work\n",
+        "advance trunk",
+    );
+    repo.git(
+        &holder,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-edit",
+            "-Xtheirs",
+            "main",
+        ],
+    );
+    repo.commit_file(&holder, PHASE_PATH, "phase work\n", "checkpoint phase");
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    claim_for_session(&holder, "later.rs", "other.phase-1");
+    repo.commit_file(
+        &holder,
+        "later.rs",
+        "later work\n",
+        "checkpoint later claim",
+    );
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+#[derive(Clone, Copy)]
+enum PhaseEdit {
+    RenamedFile,
+    SeparateFile,
+}
+
+fn build_group_with_trunk_rename(root: &Path, edit: PhaseEdit) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let original_path = "src/a.rs";
+    repo.commit_file(repo.root(), original_path, "base\n", "add file to rename");
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let phase_path = match edit {
+        PhaseEdit::RenamedFile => original_path,
+        PhaseEdit::SeparateFile => PHASE_PATH,
+    };
+    let phase = claim_for_session(&holder, phase_path, "rename-group.phase-1");
+    claim_for_session(&holder, PLAN_PATH, "rename-group.phase-2");
+    repo.commit_file(&holder, phase_path, "phase work\n", "record phase work");
+    fs::create_dir_all(repo.root().join("other")).expect("the rename destination should exist");
+    repo.git(repo.root(), &["mv", original_path, "other/a.rs"]);
+    repo.git(repo.root(), &["commit", "--quiet", "-m", "rename on trunk"]);
+    repo.git(
+        &holder,
+        &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+    );
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn build_same_session_mixed_work(root: &Path) {
+    let session = "70f44494-9d6b-48ea-8231-2870af189ac1";
+    build_mixed_session_work(root, session, session);
+}
+
+fn build_mixed_session_work(root: &Path, first_session: &str, second_session: &str) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let first = claim_for_session(&holder, PHASE_PATH, first_session);
+    claim_for_session(&holder, PLAN_PATH, second_session);
+    commit_plan_and_phase_work(&repo, &holder);
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, first, tip);
+}
+
+fn build_foreign_checkpoint_on_trunk_only(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    repo.git(
+        repo.root(),
+        &["merge", "--quiet", "--ff-only", "integration"],
+    );
+    let foreign = repo.lane("foreign-checkpoint", "integration");
+    let foreign_id = claim_for_session(&foreign, PLAN_PATH, "foreign.phase-1");
+    repo.commit_file(
+        &foreign,
+        PLAN_PATH,
+        "foreign work\n",
+        "checkpoint foreign work",
+    );
+    let release = repo.run(&foreign, &["release", &foreign_id, "--json"]);
+    assert_success(&release);
+    assert_eq!(json(&release)["status"], "outstanding");
+
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let phase = claim_for_session(&holder, PHASE_PATH, "holder.phase-1");
+    repo.commit_file(&holder, PHASE_PATH, "phase work\n", "checkpoint phase");
+    repo.git(
+        &holder,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-edit",
+            "foreign-checkpoint",
+        ],
+    );
+    repo.git(
+        repo.root(),
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-edit",
+            "foreign-checkpoint",
+        ],
+    );
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+    fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), foreign_id)
+        .expect("foreign ID should write");
+}
+
+#[derive(Clone, Copy)]
+enum LandedCheckpointHistory {
+    SharedBase,
+    SeparateBases,
+    SeparateTargets,
+}
+
+fn build_landed_checkpoint_history(root: &Path, history: LandedCheckpointHistory) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let holder = match history {
+        LandedCheckpointHistory::SeparateTargets => repo.lane(CHECKPOINT_LANE, "integration"),
+        LandedCheckpointHistory::SharedBase | LandedCheckpointHistory::SeparateBases => {
+            repo.main_lane(CHECKPOINT_LANE)
+        },
+    };
+    let (earlier_scope, earlier_path, earlier_session, next_path, next_session) = match history {
+        LandedCheckpointHistory::SharedBase => (
+            "file:plan.md",
+            PLAN_PATH,
+            "tonnage.phase-2",
+            PHASE_PATH,
+            "tonnage.phase-3",
+        ),
+        LandedCheckpointHistory::SeparateBases => (
+            "tree:src",
+            "src/phase.rs",
+            "x.phase-2",
+            "src/phase.rs",
+            "y.phase-3",
+        ),
+        LandedCheckpointHistory::SeparateTargets => (
+            "file:earlier.rs",
+            "earlier.rs",
+            "x.phase-2",
+            "src/phase.rs",
+            "y.phase-3",
+        ),
+    };
+    let earlier =
+        claim_scope_for_run_and_session(&holder, earlier_scope, FIRST_RUN, earlier_session);
+    repo.commit_file(
+        &holder,
+        earlier_path,
+        "earlier work\n",
+        "checkpoint earlier phase",
+    );
+    let release = repo.run(&holder, &["release", &earlier, "--json"]);
+    assert_success(&release);
+    assert_eq!(json(&release)["status"], "outstanding");
+    let landing = match history {
+        LandedCheckpointHistory::SeparateTargets => repo.lane("phase-landing", "integration"),
+        LandedCheckpointHistory::SharedBase | LandedCheckpointHistory::SeparateBases => {
+            repo.main_lane("phase-landing")
+        },
+    };
+    repo.git(
+        &landing,
+        &["merge", "--quiet", "--no-ff", "--no-edit", CHECKPOINT_LANE],
+    );
+    repo.git(
+        &holder,
+        &["merge", "--quiet", "--no-ff", "--no-edit", "phase-landing"],
+    );
+
+    let earlier_target: &Path = match history {
+        LandedCheckpointHistory::SeparateTargets => {
+            repo.git(
+                &holder,
+                &[
+                    "config",
+                    &format!("branch.{CHECKPOINT_LANE}.cargoBerthTarget"),
+                    "main",
+                ],
+            );
+            &repo.integration
+        },
+        LandedCheckpointHistory::SharedBase | LandedCheckpointHistory::SeparateBases => repo.root(),
+    };
+    let next = claim_for_run_and_session(&holder, next_path, SECOND_RUN, next_session);
+    repo.git(
+        earlier_target,
+        &["merge", "--quiet", "--ff-only", "phase-landing"],
+    );
+    match history {
+        LandedCheckpointHistory::SharedBase => commit_plan_and_phase_work(&repo, &holder),
+        LandedCheckpointHistory::SeparateBases | LandedCheckpointHistory::SeparateTargets => {
+            repo.commit_file(&holder, next_path, "later work\n", "checkpoint later phase");
+        },
+    }
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, next, tip);
+    fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), earlier).expect("earlier ID should write");
+}
+
+fn build_both_sync_parents_on_trunk(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    repo.git(
+        repo.root(),
+        &["merge", "--quiet", "--ff-only", "integration"],
+    );
+    let holder = repo.lane(CHECKPOINT_LANE, "integration");
+    let phase = claim_for_session(&holder, PHASE_PATH, "holder.phase-1");
+    claim_for_session(&holder, PLAN_PATH, "holder.phase-2");
+    repo.commit_file(
+        repo.root(),
+        "integration.txt",
+        "new trunk version\n",
+        "update trunk file",
+    );
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn commit_plan_and_phase_work(repo: &IntegrationRepository, holder: &Path) {
+    fs::write(holder.join(PLAN_PATH), "phase report\n").expect("plan should write");
+    fs::write(holder.join(PHASE_PATH), "phase work\n").expect("phase work should write");
+    repo.git(holder, &["add", "--", PLAN_PATH, PHASE_PATH]);
+    repo.git(holder, &["commit", "-qm", "checkpoint the phase"]);
+}
+
+fn claim_for_session(holder: &Path, path: &str, session: &str) -> String {
+    claim_for_run_and_session(holder, path, FIRST_RUN, session)
+}
+
+fn claim_for_run_and_session(holder: &Path, path: &str, run: &str, session: &str) -> String {
+    claim_scope_for_run_and_session(holder, &format!("file:{path}"), run, session)
+}
+
+fn claim_scope_for_run_and_session(holder: &Path, scope: &str, run: &str, session: &str) -> String {
+    let claim = berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
+        .args(["claim", scope, "--run", run, "--json"])
+        .current_dir(holder)
+        .env("CARGO_BERTH_SESSION_ID", session)
+        .env_remove("CARGO_BERTH_RUN")
+        .env_remove("CARGO_BERTH_BYPASS")
+        .output()
+        .expect("session claim should run");
+    assert_success(&claim);
+    claim_id(&claim)
+}
 
 pub(super) const ACTIVE_WITH_LATER_PHASE_AND_MISSING_TARGET: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {

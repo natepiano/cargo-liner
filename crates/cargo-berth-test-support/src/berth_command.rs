@@ -1,4 +1,4 @@
-//! `cargo-berth` invocation that keeps the test process's Claude Code session out.
+//! Run fixture commands with their own Berth coordination state.
 
 use std::ffi::OsStr;
 
@@ -6,7 +6,7 @@ use crate::FixtureCommand as Command;
 use crate::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use crate::git_driver;
 
-/// Start the `cargo-berth` under test without this process's Claude Code session.
+/// Start the `cargo-berth` under test with the fixture's coordination state.
 ///
 /// Its git children inherit disabled auto maintenance, so they leave no background process in a
 /// test repository.
@@ -17,6 +17,9 @@ use crate::git_driver;
 pub fn berth_command(executable: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(executable);
     command.env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT);
+    for name in git_driver::BERTH_COORDINATION_ENVIRONMENT {
+        command.env_remove(name);
+    }
     git_driver::disable_git_auto_maintenance(&mut command);
     command
 }
