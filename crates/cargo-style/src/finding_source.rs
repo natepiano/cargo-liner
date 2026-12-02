@@ -40,6 +40,7 @@ use crate::facts;
 use crate::facts::BlobSource;
 use crate::facts::CodeIdentity;
 use crate::facts::StoredSyntax;
+use crate::git_objects;
 use crate::git_objects::ReplacementRefs;
 use crate::history_reader::HistoryReader;
 use crate::ledger_read::LedgerReadFailure;
@@ -52,6 +53,8 @@ use crate::source_lines::LineMapping;
 use crate::source_lines::PatchLineMap;
 use crate::source_lines::SiteLine;
 use crate::source_lines::SourceLines;
+use crate::stage_times;
+use crate::stage_times::Stage;
 use crate::tip_reads;
 use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
@@ -319,7 +322,7 @@ impl<'a> FindingSource<'a> {
         if !self.blob_reader.has_stable_objects() {
             return None;
         }
-        match self.fact_cache.lookup_membership(key) {
+        match stage_times::during!(Stage::Cache, || self.fact_cache.lookup_membership(key)) {
             CachedFact::Found(membership) => Some(membership),
             CachedFact::Missing | CachedFact::Unavailable => None,
         }
@@ -331,10 +334,12 @@ impl<'a> FindingSource<'a> {
         if !self.blob_reader.has_stable_objects() {
             return;
         }
-        let mut writer = self.blob_reader.writable_fact_cache();
-        writer.store_membership(key, membership);
-        writer.finish();
-        self.fact_cache = self.blob_reader.existing_fact_cache();
+        stage_times::during!(Stage::Cache, || {
+            let mut writer = self.blob_reader.writable_fact_cache();
+            writer.store_membership(key, membership);
+            writer.finish();
+            self.fact_cache = self.blob_reader.existing_fact_cache();
+        });
     }
 
     pub(crate) fn resolve_branch_point(
@@ -344,11 +349,13 @@ impl<'a> FindingSource<'a> {
         let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let remotes = successful(
             "remote",
-            outside_reads::output(Command::new("git").arg("-C").arg(self.repo).arg("remote"))
-                .map_err(|source| FindingSourceFailure::GitStart {
-                    command: "remote",
-                    source,
-                })?,
+            git_objects::recorded_output(
+                Command::new("git").arg("-C").arg(self.repo).arg("remote"),
+            )
+            .map_err(|source| FindingSourceFailure::GitStart {
+                command: "remote",
+                source,
+            })?,
         )?;
         if git_text("remote", &remotes)?
             .lines()
@@ -535,7 +542,9 @@ impl<'a> FindingSource<'a> {
         if !self.can_memo_history() {
             return Ok(None);
         }
-        let CachedCells::Found(stored) = self.fact_cache.lookup_cells(request, key) else {
+        let CachedCells::Found(stored) =
+            stage_times::during!(Stage::Cache, || self.fact_cache.lookup_cells(request, key))
+        else {
             return Ok(None);
         };
         let Ok(reads) = serde_json::from_str::<CellReads>(&stored.reads) else {
@@ -675,15 +684,19 @@ impl<'a> FindingSource<'a> {
 
     /// Read the stored proposal path text from the document's history.
     pub(crate) fn cached_document_history(&mut self, document: &str, refs: &str) -> CachedFact {
-        self.fact_cache.lookup_history(document, refs)
+        stage_times::during!(Stage::Cache, || {
+            self.fact_cache.lookup_history(document, refs)
+        })
     }
 
     /// Store the proposal path text from the document's history.
     pub(crate) fn store_document_history(&mut self, document: &str, refs: &str, paths: &str) {
-        let mut writer = self.blob_reader.writable_fact_cache();
-        writer.store_history(document, refs, paths);
-        writer.finish();
-        self.fact_cache = self.blob_reader.existing_fact_cache();
+        stage_times::during!(Stage::Cache, || {
+            let mut writer = self.blob_reader.writable_fact_cache();
+            writer.store_history(document, refs, paths);
+            writer.finish();
+            self.fact_cache = self.blob_reader.existing_fact_cache();
+        });
     }
 
     /// Collect the follow memos for this unit until the ledger confirms the read.
@@ -703,7 +716,7 @@ impl<'a> FindingSource<'a> {
         if !self.can_memo_history() {
             return Vec::new();
         }
-        match self.fact_cache.lookup_memos(unit) {
+        match stage_times::during!(Stage::Cache, || self.fact_cache.lookup_memos(unit)) {
             CachedMemos::Found(memos) => memos,
             CachedMemos::Unavailable => Vec::new(),
         }
@@ -741,7 +754,8 @@ impl<'a> FindingSource<'a> {
         if let Some(identity) = self.pending_code.get(blob) {
             return Ok(CachedCodeIdentity::Found(identity.clone()));
         }
-        let identity = self.fact_cache.lookup_code_identity(blob);
+        let identity =
+            stage_times::during!(Stage::Cache, || self.fact_cache.lookup_code_identity(blob));
         if matches!(identity, CachedCodeIdentity::Found(_))
             && self.blob_reader.raw_bytes(blob)?.is_none()
         {
@@ -763,12 +777,14 @@ impl<'a> FindingSource<'a> {
         ledger: &Path,
         mut read: impl FnMut(&mut Self, &Connection) -> Result<R, E>,
     ) -> Result<R, E> {
-        let result = LedgerSnapshot::read_projection(ledger, |connection| {
-            self.pending_cells.clear();
-            if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
-                rows.clear();
-            }
-            read(self, connection)
+        let result = stage_times::during!(Stage::Ledger, || {
+            LedgerSnapshot::read_projection(ledger, |connection| {
+                self.pending_cells.clear();
+                if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
+                    rows.clear();
+                }
+                read(self, connection)
+            })
         });
         let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
         let store_history = result.is_ok() && self.can_memo_history();
@@ -776,23 +792,25 @@ impl<'a> FindingSource<'a> {
         let store_memos =
             store_history && matches!(follow_memos, FollowMemoWrites::Collecting { .. });
         if store_cells || store_memos || !self.pending_code.is_empty() {
-            let mut writer = self.blob_reader.writable_fact_cache();
-            if store_memos && let FollowMemoWrites::Collecting { unit, rows } = follow_memos {
-                writer.store_memos(&unit, &rows);
-            }
-            if store_cells {
-                for pending in self.pending_cells.drain(..) {
-                    writer.store_cells(&CellRow {
-                        request: &pending.request,
-                        key:     &pending.key,
-                        reads:   &pending.reads,
-                        summary: &pending.summary,
-                    });
+            stage_times::during!(Stage::Cache, || {
+                let mut writer = self.blob_reader.writable_fact_cache();
+                if store_memos && let FollowMemoWrites::Collecting { unit, rows } = follow_memos {
+                    writer.store_memos(&unit, &rows);
                 }
-            }
-            writer.store_code_identities(&std::mem::take(&mut self.pending_code));
-            writer.finish();
-            self.fact_cache = self.blob_reader.existing_fact_cache();
+                if store_cells {
+                    for pending in self.pending_cells.drain(..) {
+                        writer.store_cells(&CellRow {
+                            request: &pending.request,
+                            key:     &pending.key,
+                            reads:   &pending.reads,
+                            summary: &pending.summary,
+                        });
+                    }
+                }
+                writer.store_code_identities(&std::mem::take(&mut self.pending_code));
+                writer.finish();
+                self.fact_cache = self.blob_reader.existing_fact_cache();
+            });
         }
         self.pending_cells.clear();
         result
@@ -815,16 +833,17 @@ impl<'a> FindingSource<'a> {
             writeln!(input, "{revision}^{{commit}}").map_err(FindingSourceFailure::CommitCheck)?;
         }
         input.rewind().map_err(FindingSourceFailure::CommitCheck)?;
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(self.repo)
-            .args(["cat-file", "--batch-check=%(objectname)"])
-            .stdin(input)
-            .output()
-            .map_err(|source| FindingSourceFailure::GitStart {
-                command: "cat-file",
-                source,
-            })?;
+        let output = git_objects::output(
+            Command::new("git")
+                .arg("-C")
+                .arg(self.repo)
+                .args(["cat-file", "--batch-check=%(objectname)"])
+                .stdin(input),
+        )
+        .map_err(|source| FindingSourceFailure::GitStart {
+            command: "cat-file",
+            source,
+        })?;
         let response = successful("cat-file", output)?;
         let response = git_text("cat-file", &response)?;
         let mut lines = response.lines();
@@ -1097,17 +1116,18 @@ impl<'a> FindingSource<'a> {
         worktree: &Path,
         commit: &str,
     ) -> Result<bool, FindingSourceFailure> {
-        let status = outside_reads::status(Command::new("git").arg("-C").arg(worktree).args([
-            "merge-base",
-            "--is-ancestor",
-            "--",
-            commit,
-            "HEAD",
-        ]))
-        .map_err(|source| FindingSourceFailure::GitStart {
-            command: "merge-base",
-            source,
-        })?;
+        let status =
+            git_objects::recorded_status(Command::new("git").arg("-C").arg(worktree).args([
+                "merge-base",
+                "--is-ancestor",
+                "--",
+                commit,
+                "HEAD",
+            ]))
+            .map_err(|source| FindingSourceFailure::GitStart {
+                command: "merge-base",
+                source,
+            })?;
         Ok(status.success())
     }
 
@@ -1332,23 +1352,27 @@ impl Utf8Source {
             return Ok(code_identity);
         }
         let parsed = self.parse();
-        let chars: Vec<_> = self.lines.text().chars().collect();
-        let code_identity = facts::rust_code(&chars, &parsed.syntax.tokens, &parsed.comments)?;
+        let code_identity = stage_times::during!(Stage::Facts, || {
+            let chars: Vec<_> = self.lines.text().chars().collect();
+            facts::rust_code(&chars, &parsed.syntax.tokens, &parsed.comments)
+        })?;
         Ok(self.code_identity.get_or_init(|| code_identity))
     }
 
     fn parse(&self) -> &ParsedSyntax {
         self.parsed.get_or_init(|| {
-            let chars: Vec<_> = self.lines.text().chars().collect();
-            let TokenReading { tokens, comments } = tokenizer::read_with_comments(&chars);
-            let declarations = Rc::new(declarations::read_tokens(&tokens));
-            ParsedSyntax {
-                syntax: StoredSyntax {
-                    tokens,
-                    declarations,
-                },
-                comments,
-            }
+            stage_times::during!(Stage::Facts, || {
+                let chars: Vec<_> = self.lines.text().chars().collect();
+                let TokenReading { tokens, comments } = tokenizer::read_with_comments(&chars);
+                let declarations = Rc::new(declarations::read_tokens(&tokens));
+                ParsedSyntax {
+                    syntax: StoredSyntax {
+                        tokens,
+                        declarations,
+                    },
+                    comments,
+                }
+            })
         })
     }
 }
@@ -1416,13 +1440,14 @@ pub(crate) fn git(
     command: &'static str,
     arguments: &[&str],
 ) -> Result<Output, FindingSourceFailure> {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .arg(command)
-        .args(arguments)
-        .output()
-        .map_err(|source| FindingSourceFailure::GitStart { command, source })
+    git_objects::output(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .arg(command)
+            .args(arguments),
+    )
+    .map_err(|source| FindingSourceFailure::GitStart { command, source })
 }
 
 pub(crate) fn successful(

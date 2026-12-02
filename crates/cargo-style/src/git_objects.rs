@@ -6,12 +6,17 @@ use std::io::Seek as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
+use std::process::ExitStatus;
 use std::process::Output;
 
 use gix::ObjectId;
 use gix::Repository;
 
 use crate::outside_reads;
+use crate::outside_reads::Capture;
+use crate::outside_reads::ProgramKind;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 pub(crate) enum ReplacementRefs {
     Listed(BTreeSet<ObjectId>),
@@ -61,24 +66,36 @@ impl ReplacementRefs {
 }
 
 pub(crate) fn read(repo: &Path, arguments: &[&str]) -> io::Result<Vec<u8>> {
-    let output = command(repo).args(arguments).output()?;
-    contents(output)
+    contents(output(command(repo).args(arguments))?)
+}
+
+pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
+    stage_times::during!(Stage::Git, || command.output())
 }
 
 /// Run `git` with `arguments` as a recorded outside read: a stored answer runs it again.
 pub(crate) fn read_recorded(repo: &Path, arguments: &[&str]) -> io::Result<Vec<u8>> {
-    contents(outside_reads::output(command(repo).args(arguments))?)
+    contents(recorded_output(command(repo).args(arguments))?)
+}
+
+/// Run Git with no standard input and record its status and standard output.
+pub(crate) fn recorded_output(command: &mut Command) -> io::Result<Output> {
+    outside_reads::run(command, Capture::StatusAndOutput, ProgramKind::Git, output)
+}
+
+/// Run Git with no standard input and record its status.
+pub(crate) fn recorded_status(command: &mut Command) -> io::Result<ExitStatus> {
+    outside_reads::run(command, Capture::Status, ProgramKind::Git, output)
+        .map(|output| output.status)
 }
 
 pub(crate) fn blob(repo: &Path, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
     let mut input = tempfile::tempfile()?;
     writeln!(input, "{id}")?;
     input.rewind()?;
-    let output = command(repo)
-        .args(["cat-file", "--batch"])
-        .stdin(input)
-        .output()?;
-    let reply = contents(output)?;
+    let reply = contents(output(
+        command(repo).args(["cat-file", "--batch"]).stdin(input),
+    )?)?;
     let mut lines = reply.splitn(2, |&byte| byte == b'\n');
     let header = std::str::from_utf8(lines.next().unwrap_or_default()).map_err(io::Error::other)?;
     let mut fields = header.split(' ');

@@ -36,6 +36,8 @@ use crate::sites::Catalog;
 use crate::sites::SiteMembership;
 use crate::sites::SiteProjection;
 use crate::sites::Tier;
+use crate::stage_times;
+use crate::stage_times::Stage;
 use crate::tip_view::RepositoryTip;
 
 pub(crate) struct Selection<'a> {
@@ -105,7 +107,7 @@ impl Selection<'_> {
             &tip,
             SiteProjection::Coordinates,
         )?;
-        let rows = SelectionRows::read(connection)?;
+        let rows = stage_times::during!(Stage::Ledger, || SelectionRows::read(connection))?;
         let pins = RuleSnapshot::from_catalog(self.catalog, &rows.historical_pins);
         let cells =
             coverage::project_cells(connection, self.synced, source, self.catalog, &pins, &sites)?;

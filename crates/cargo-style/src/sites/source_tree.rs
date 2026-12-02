@@ -19,6 +19,7 @@ use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeEntries;
 use crate::finding_source::TreeEntry;
 use crate::finding_source::TreeFile;
+use crate::git_objects;
 use crate::source_lines::SourceLines;
 
 #[derive(Clone)]
@@ -110,12 +111,13 @@ impl SourceTree {
             writeln!(input, "{blob}")?;
         }
         input.rewind()?;
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(repo)
-            .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
-            .stdin(input)
-            .output()?;
+        let output = git_objects::output(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+                .stdin(input),
+        )?;
         if !output.status.success() {
             return Err(SourceReadFailure::Verify(
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),

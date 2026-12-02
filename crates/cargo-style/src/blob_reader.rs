@@ -29,6 +29,8 @@ use crate::history_reader::HistoryReader;
 use crate::module_sites::ModuleSitesQuery;
 use crate::request::FactKind;
 use crate::request::NameWordClass;
+use crate::stage_times::Stage;
+use crate::stage_times::during;
 use crate::tree_inventory::TreeInventory;
 
 /// One repository, shared by the reader threads.
@@ -40,14 +42,17 @@ pub(crate) struct BlobReader<'a> {
 
 impl<'a> BlobReader<'a> {
     pub(crate) fn open(path: &'a Path) -> Result<Self, ReaderError> {
-        let repository = gix::open(path).map_err(|source| ReaderError::Open {
-            path: path.to_owned(),
-            source,
+        let (repository, replacements) = during!(Stage::Git, || {
+            let repository = gix::open(path).map_err(|source| ReaderError::Open {
+                path: path.to_owned(),
+                source,
+            })?;
+            let replacements = ReplacementRefs::read(&repository);
+            Ok::<_, ReaderError>((repository.into_sync(), replacements))
         })?;
-        let replacements = ReplacementRefs::read(&repository);
         Ok(Self {
             path,
-            repository: repository.into_sync(),
+            repository,
             replacements,
         })
     }
@@ -64,19 +69,25 @@ impl<'a> BlobReader<'a> {
     }
 
     pub(crate) fn inventory(&self, commit: &str) -> Result<TreeInventory, ReaderError> {
-        if self.replacements.can_change_tree() {
-            TreeInventory::read_git(self.path, commit)
-        } else {
-            TreeInventory::read(&self.repository.to_thread_local(), commit)
-        }
+        during!(Stage::Git, || {
+            if self.replacements.can_change_tree() {
+                TreeInventory::read_git(self.path, commit)
+            } else {
+                TreeInventory::read(&self.repository.to_thread_local(), commit)
+            }
+        })
     }
 
     pub(crate) fn existing_fact_cache(&self) -> FactCache {
-        FactCache::open_existing(self.repository.to_thread_local().common_dir())
+        during!(Stage::Cache, || {
+            FactCache::open_existing(self.repository.to_thread_local().common_dir())
+        })
     }
 
     pub(crate) fn writable_fact_cache(&self) -> FactCache {
-        FactCache::open(self.repository.to_thread_local().common_dir())
+        during!(Stage::Cache, || {
+            FactCache::open(self.repository.to_thread_local().common_dir())
+        })
     }
 
     /// Whether object ids name their contents: no replacement ref can change a tree or blob.
@@ -91,22 +102,26 @@ impl<'a> BlobReader<'a> {
 
     /// Read the text of `blob` from the Git object database.
     pub(crate) fn source(&self, blob: &str) -> Result<BlobSource, ReaderError> {
-        let (repository, id) = self.blob_lookup(blob)?;
-        if self.replacements.can_change_blob(id) {
-            return Ok(git_blob(self.path, id)?
-                .as_deref()
-                .map_or(BlobSource::Missing, unparsed_source));
-        }
-        Ok(read_blob_object(&repository, id)?
-            .map_or(BlobSource::Missing, |blob| unparsed_source(&blob.data)))
+        during!(Stage::Git, || {
+            let (repository, id) = self.blob_lookup(blob)?;
+            if self.replacements.can_change_blob(id) {
+                return Ok(git_blob(self.path, id)?
+                    .as_deref()
+                    .map_or(BlobSource::Missing, unparsed_source));
+            }
+            Ok(read_blob_object(&repository, id)?
+                .map_or(BlobSource::Missing, |blob| unparsed_source(&blob.data)))
+        })
     }
 
     pub(crate) fn raw_bytes(&self, blob: &str) -> Result<Option<Vec<u8>>, ReaderError> {
-        let (repository, id) = self.blob_lookup(blob)?;
-        if self.replacements.can_change_blob(id) {
-            return git_blob(self.path, id);
-        }
-        Ok(read_blob_object(&repository, id)?.map(|blob| blob.detach().data))
+        during!(Stage::Git, || {
+            let (repository, id) = self.blob_lookup(blob)?;
+            if self.replacements.can_change_blob(id) {
+                return git_blob(self.path, id);
+            }
+            Ok(read_blob_object(&repository, id)?.map(|blob| blob.detach().data))
+        })
     }
 
     fn blob_lookup(&self, blob: &str) -> Result<(Repository, ObjectId), ReaderError> {
@@ -186,10 +201,10 @@ struct BlobOutput {
 }
 
 fn unparsed_source(bytes: &[u8]) -> BlobSource {
-    match String::from_utf8_lossy(bytes) {
+    during!(Stage::Facts, || match String::from_utf8_lossy(bytes) {
         Cow::Borrowed(text) => BlobSource::Utf8(text.to_owned()),
         Cow::Owned(text) => BlobSource::NotUtf8(text),
-    }
+    })
 }
 
 fn git_blob(repo: &Path, blob: ObjectId) -> Result<Option<Vec<u8>>, ReaderError> {
