@@ -16,91 +16,27 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
-use std::process::Stdio;
 use std::sync::Barrier;
 use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 use std::time::SystemTime;
 
 use serde_json::Value;
-use tempfile::TempDir;
 
-const BINARY: &str = env!("CARGO_BIN_EXE_cargo-tonnage");
-const KEEP_BYTES: u64 = 1;
-const RESPONSE_LIMIT: Duration = Duration::from_millis(800);
-const RETRY_INTERVAL: Duration = Duration::from_millis(2);
+use self::support::BINARY;
+use self::support::KEEP_BYTES;
+use self::support::RESPONSE_LIMIT;
+use self::support::ServicePaths;
+use self::support::TonnageProcess;
+use self::support::exit_output;
+use self::support::parse_sizes;
+use self::support::within_response_limit;
 
-struct ServicePaths {
-    directory: TempDir,
-    drive:     PathBuf,
-    runtime:   PathBuf,
-}
+mod support;
 
 impl ServicePaths {
-    fn new() -> Self {
-        let directory = tempfile::tempdir().expect("create the test directory");
-        let drive = directory.path().join("drive folder");
-        let runtime = directory.path().join("run");
-        fs::create_dir(&drive).expect("create the drive folder");
-        let paths = Self {
-            directory,
-            drive,
-            runtime,
-        };
-        paths.write_settings(&paths.settings(KEEP_BYTES));
-        paths
-    }
-
-    fn settings(&self, keep_bytes: u64) -> [(&'static str, String); 5] {
-        let quote_path = |path: &Path| serde_json::to_string(path).expect("quote a UTF-8 path");
-        [
-            ("drives", format!("[{}]", quote_path(&self.drive))),
-            ("keep_bytes", keep_bytes.to_string()),
-            ("settle_seconds", "1".to_owned()),
-            ("refresh_seconds", "60".to_owned()),
-            ("runtime_directory", quote_path(&self.runtime)),
-        ]
-    }
-
-    fn config_path(&self) -> PathBuf { self.directory.path().join("tonnage.toml") }
-
     fn socket_path(&self) -> PathBuf { self.runtime.join("control.sock") }
-
-    fn sizes_path(&self) -> PathBuf { self.runtime.join("sizes.json") }
-
-    fn write_settings(&self, settings: &[(&str, String)]) {
-        let mut config = File::create(self.config_path()).expect("create the settings file");
-        for (key, value) in settings {
-            writeln!(config, "{key} = {value}").expect("write a setting");
-        }
-    }
-
-    fn command(&self, arguments: &[&str]) -> Command {
-        let mut command = Command::new(BINARY);
-        command
-            .args(arguments)
-            .arg("--config")
-            .arg(self.config_path());
-        command
-    }
-
-    fn first_sizes(&self, service: &mut TonnageProcess) -> Value {
-        within_response_limit("publish the first sizes file", || {
-            assert!(
-                service.exited().is_none(),
-                "service exited: {}",
-                service.stderr()
-            );
-            match fs::read(self.sizes_path()) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-                bytes => Some(parse_sizes(&bytes.expect("read the sizes file"))),
-            }
-        })
-    }
 
     fn connect(&self) -> UnixStream {
         let socket = UnixStream::connect(self.socket_path()).expect("connect to the service");
@@ -111,69 +47,10 @@ impl ServicePaths {
     }
 }
 
-/// Kills and reaps the subprocess when the test ends.
-struct TonnageProcess(Child);
-
-impl TonnageProcess {
-    fn start(command: &mut Command) -> Self {
-        Self(
-            command
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("start the subprocess"),
-        )
-    }
-
-    fn exited(&mut self) -> Option<ExitStatus> { self.0.try_wait().expect("check the subprocess") }
-
-    fn stderr(&mut self) -> String {
-        let mut text = String::new();
-        self.0
-            .stderr
-            .take()
-            .expect("take the subprocess stderr")
-            .read_to_string(&mut text)
-            .expect("read the subprocess stderr");
-        text
-    }
-}
-
-impl Drop for TonnageProcess {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn within_response_limit<T>(operation: &str, mut observe: impl FnMut() -> Option<T>) -> T {
-    let start = Instant::now();
-    loop {
-        if let Some(result) = observe() {
-            return result;
-        }
-        assert!(
-            start.elapsed() < RESPONSE_LIMIT,
-            "timed out waiting to {operation}"
-        );
-        thread::sleep(RETRY_INTERVAL);
-    }
-}
-
-fn exit_output(command: &mut Command) -> (ExitStatus, String) {
-    let mut process = TonnageProcess::start(command);
-    let status = within_response_limit("exit", || process.exited());
-    (status, process.stderr())
-}
-
 fn one_error_line(status: ExitStatus, stderr: &str) {
     assert_eq!(status.code(), Some(1), "{stderr}");
     assert_eq!(stderr.lines().count(), 1, "{stderr}");
     assert_ne!(stderr.trim(), "");
-}
-
-fn parse_sizes(bytes: &[u8]) -> Value {
-    serde_json::from_slice(bytes).expect("the sizes file contains a complete JSON document")
 }
 
 fn ordered_fields(object: &Value) -> Vec<&str> {
@@ -198,16 +75,12 @@ fn drive_record<'a>(sizes: &'a Value, paths: &ServicePaths, keep_bytes: u64) -> 
     let updated_at = sizes["updated_at"].as_u64().expect("get the update time");
     assert!((now.as_secs().saturating_sub(2)..=now.as_secs()).contains(&updated_at));
     assert_eq!(sizes["keep_bytes"], keep_bytes);
-    let drives = sizes["drives"].as_array().expect("get the drive list");
-    assert_eq!(drives.len(), 1);
-
-    let drive = &drives[0];
+    let drive = support::single_drive(sizes, &paths.drive);
     assert_eq!(
         ordered_fields(drive),
         ["mount", "state", "walked_at", "error", "folders"]
     );
     let mount = paths.drive.to_str().expect("get the UTF-8 drive path");
-    assert_eq!(drive["mount"], mount);
     assert!(drive["folders"][mount].is_u64(), "{drive}");
     drive
 }
@@ -412,18 +285,6 @@ fn service_without_admin(paths: &ServicePaths) -> Command {
     command
 }
 
-/// Trace a failed open because the second failure can leave the JSON unchanged.
-fn trace_opens(command: &Command, trace_path: &Path) -> Command {
-    let mut traced = Command::new("strace");
-    traced
-        .args(["-D", "-f", "-e", "trace=open_tree", "-o"])
-        .arg(trace_path)
-        .arg("--")
-        .arg(command.get_program())
-        .args(command.get_args());
-    traced
-}
-
 fn count_open_attempts(trace_path: &Path) -> usize {
     fs::read_to_string(trace_path)
         .expect("read the system call trace")
@@ -441,7 +302,7 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
         .output();
     let trace_available = probe.as_ref().is_ok_and(|output| output.status.success());
     if trace_available {
-        command = trace_opens(&command, &trace_path);
+        command = support::traced(&command, &trace_path, &["-e", "trace=open_tree"]);
     } else {
         eprintln!("Skip the retry observation. strace cannot trace a child process.");
     }
@@ -488,24 +349,13 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
 #[test]
 fn a_first_walk_reports_its_mount_and_null_history() {
     let paths = ServicePaths::new();
-    let probe = Command::new("unshare")
-        .args(["-Urm", "--", "true"])
-        .output();
-    if !probe.as_ref().is_ok_and(|output| output.status.success()) {
-        let reason = match probe {
-            Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            Err(error) => error.to_string(),
-        };
-        eprintln!("Skip the first walk. unshare -Urm failed. {reason}");
+    if !support::can_unshare("the first walk") {
         return;
     }
 
-    let mut command = Command::new("unshare");
+    let mut command = Command::new("sh");
     command
         .args([
-            "-Urm",
-            "--",
-            "sh",
             "-c",
             r#"mount -t tmpfs tmpfs "$1" && exec "$2" serve --config "$3""#,
             "tonnage-test",
@@ -513,9 +363,20 @@ fn a_first_walk_reports_its_mount_and_null_history() {
         .arg(&paths.drive)
         .arg(BINARY)
         .arg(paths.config_path());
-    let mut service = TonnageProcess::start(&mut command);
+    let mut service = TonnageProcess::start(&mut support::user_mount_namespace(&command));
     let sizes = paths.first_sizes(&mut service);
     let drive = drive_record(&sizes, &paths, KEEP_BYTES);
+    if drive["state"] == "error"
+        && drive["error"]
+            .as_str()
+            .is_some_and(support::mark_permission_error)
+        && support::kernel_predates_namespace_tmpfs_marks()
+    {
+        eprintln!(
+            "Skip the first walk. The kernel refuses the filesystem mark on namespace-owned tmpfs."
+        );
+        return;
+    }
     assert_eq!(drive["state"], "walking", "{sizes}");
     assert!(drive["walked_at"].is_null(), "{drive}");
     assert!(drive["error"].is_null(), "{drive}");

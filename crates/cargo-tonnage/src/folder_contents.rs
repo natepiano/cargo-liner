@@ -22,6 +22,7 @@ use crate::file_handle::FileHandle;
 #[derive(Debug)]
 pub(crate) struct LinkedName {
     pub(crate) file_handle: FileHandle,
+    pub(crate) inode:       u64,
     pub(crate) bytes:       u64,
     pub(crate) link_count:  u32,
 }
@@ -37,9 +38,10 @@ pub(crate) struct Subfolder {
 #[derive(Debug)]
 pub(crate) struct FolderContents {
     /// The blocks of the folder and of each entry that has one name.
-    pub(crate) own_bytes:  u64,
-    pub(crate) links:      Vec<LinkedName>,
-    pub(crate) subfolders: Vec<Subfolder>,
+    pub(crate) own_bytes:    u64,
+    pub(crate) single_names: Vec<u64>,
+    pub(crate) links:        Vec<LinkedName>,
+    pub(crate) subfolders:   Vec<Subfolder>,
 }
 
 impl FolderContents {
@@ -50,9 +52,10 @@ impl FolderContents {
     pub(crate) fn read(folder: BorrowedFd<'_>) -> io::Result<Self> {
         let own = measure(folder, c"", AtFlags::EMPTY_PATH)?;
         let mut contents = Self {
-            own_bytes:  bytes_of(&own),
-            links:      Vec::new(),
-            subfolders: Vec::new(),
+            own_bytes:    bytes_of(&own),
+            single_names: Vec::new(),
+            links:        Vec::new(),
+            subfolders:   Vec::new(),
         };
         let mut buffer = Vec::with_capacity(DIRECTORY_BUFFER_BYTES);
         let mut entries = RawDir::new(folder, buffer.spare_capacity_mut());
@@ -71,6 +74,7 @@ impl FolderContents {
                 FileType::from_raw_mode(measured.stx_mode.into()) == FileType::Directory;
             if !is_folder && measured.stx_nlink == 1 {
                 contents.own_bytes += bytes_of(&measured);
+                contents.single_names.push(measured.stx_ino);
                 continue;
             }
             if is_folder && device_of(&measured) != device_of(&own) {
@@ -89,17 +93,19 @@ impl FolderContents {
             } else {
                 contents.links.push(LinkedName {
                     file_handle,
+                    inode: measured.stx_ino,
                     bytes: bytes_of(&measured),
                     link_count: measured.stx_nlink,
                 });
             }
         }
+        contents.single_names.sort_unstable();
         Ok(contents)
     }
 }
 
 fn measure(folder: BorrowedFd<'_>, name: &CStr, flags: AtFlags) -> rustix::io::Result<Statx> {
-    let wanted = StatxFlags::TYPE | StatxFlags::NLINK | StatxFlags::BLOCKS;
+    let wanted = StatxFlags::TYPE | StatxFlags::NLINK | StatxFlags::BLOCKS | StatxFlags::INO;
     statx(folder, name, flags, wanted)
 }
 

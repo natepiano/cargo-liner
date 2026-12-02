@@ -19,6 +19,7 @@ use std::time::Duration;
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
 use cargo_berth_test_support::FixtureCommand;
+use cargo_berth_test_support::fixture_git_command;
 use cargo_berth_test_support::fixture_output_with_deadline;
 use cargo_berth_test_support::fixture_tempdir;
 use cell_summary::clear_summaries;
@@ -29,6 +30,7 @@ use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
 use parity_checkout::ParityCheckout;
 use parity_checkout::parity_checkout;
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -216,6 +218,213 @@ fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
         set_ledger_revision(&ledger, 1)?;
     }
     Ok(())
+}
+
+#[test]
+fn code_identity_checks_blob_availability() -> TestResult<()> {
+    check_comparison_blob_availability(ComparisonCache::CodeIdentity)
+}
+
+#[test]
+fn cell_summary_checks_historical_blob_availability() -> TestResult<()> {
+    check_comparison_blob_availability(ComparisonCache::CellSummary)
+}
+
+#[derive(Clone, Copy)]
+enum ComparisonCache {
+    CodeIdentity,
+    CellSummary,
+}
+
+fn check_comparison_blob_availability(cache: ComparisonCache) -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+        return Ok(());
+    };
+    let fixture = fixture_tempdir("cargo-style-identity-availability-");
+    let root = fixture.path();
+    fs::create_dir(root.join("home"))?;
+    let case = repository_coverage_case(&checkout, root)?;
+    let ledger = root.join(&case.ledger);
+    let state = root.join("state");
+    compare_case(root, &state, &case)?;
+
+    let repo = root.join("repo");
+    let (judged, blob, tip) = comparison_history(&repo)?;
+    let path = "crates/alpha/src/comment.rs";
+    {
+        let connection = Connection::open(&ledger)?;
+        let synced = connection.execute("UPDATE sync SET tip = ?1", [&tip])?;
+        assert_eq!(synced, 1);
+        let judgment = connection.execute(
+            r#"UPDATE judgments SET "commit" = ?1, input_fingerprint = ?2
+               WHERE rule = 'local:docs/style/modules.md' AND path = ?3"#,
+            [judged.as_str(), blob.as_str(), path],
+        )?;
+        assert_eq!(judgment, 1);
+    }
+    match cache {
+        ComparisonCache::CodeIdentity => drop_ledger_revision(&ledger)?,
+        ComparisonCache::CellSummary => set_ledger_revision(&ledger, 1)?,
+    }
+    let seeded = run_case(root, &state, &case)?;
+    assert!(
+        seeded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+    let database = state.join("repo").join(FACT_DATABASE_NAME);
+    if matches!(cache, ComparisonCache::CellSummary) {
+        let summaries = stored_summaries(&database)?;
+        assert_eq!(summaries.len(), 1);
+        let reads: Value = serde_json::from_str(&summaries[0].commits)?;
+        let blobs = reads["comparison_blobs"]
+            .as_array()
+            .ok_or("no comparison blobs")?;
+        assert!(blobs.contains(&json!(blob)), "{reads}");
+    }
+    let stored: String = Connection::open(&database)?.query_row(
+        "SELECT identity FROM blob_code_identities WHERE blob_id = ?1",
+        [&blob],
+        |row| row.get(0),
+    )?;
+    let (prefix, suffix) = blob.split_at(2);
+    fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
+    let warm = run_case(root, &state, &case)?;
+    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let fresh = run_case(root, fresh_store.path(), &case)?;
+    assert!(!fresh.status.success());
+    let diagnostic = String::from_utf8(fresh.stderr)?;
+    assert_eq!(
+        diagnostic,
+        format!("cargo-style: cannot find source blob {blob}\n")
+    );
+    assert_eq!(warm.status, fresh.status);
+    assert_eq!(warm.stdout, fresh.stdout);
+    assert_eq!(warm.stderr, diagnostic.as_bytes());
+    let retained: String = Connection::open(database)?.query_row(
+        "SELECT identity FROM blob_code_identities WHERE blob_id = ?1",
+        [&blob],
+        |row| row.get(0),
+    )?;
+    assert_eq!(retained, stored);
+    Ok(())
+}
+
+/// Give the judgment a blob that the current tree no longer contains.
+fn comparison_history(repo: &Path) -> TestResult<(String, String, String)> {
+    let relative = "crates/alpha/src/comment.rs";
+    let path = repo.join(relative);
+    let text = fs::read_to_string(&path)?;
+    fs::write(&path, format!("// At the judgment.\n{text}"))?;
+    let _ = coverage_git(repo, &["add", "--", relative])?;
+    let _ = coverage_git(repo, &["commit", "-qm", "Add the historical comment"])?;
+    let judged = coverage_git(repo, &["rev-parse", "HEAD"])?;
+    let blob = coverage_git(repo, &["rev-parse", &format!("HEAD:{relative}")])?;
+    fs::write(path, format!("// At the synced tip.\n{text}"))?;
+    let _ = coverage_git(repo, &["commit", "-qam", "Change only the comment"])?;
+    let tip = coverage_git(repo, &["rev-parse", "HEAD"])?;
+    Ok((judged, blob, tip))
+}
+
+#[test]
+fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+        return Ok(());
+    };
+    let fixture = fixture_tempdir("cargo-style-cell-commits-");
+    let root = fixture.path();
+    fs::create_dir(root.join("home"))?;
+    let case = repository_coverage_case(&checkout, root)?;
+    set_ledger_revision(&root.join(&case.ledger), 1)?;
+    let state = root.join("state");
+    compare_case(root, &state, &case)?;
+
+    let database_path = state.join("repo").join(FACT_DATABASE_NAME);
+    let before = stored_summaries(&database_path)?;
+    assert_eq!(before.len(), 1);
+    let reads: Value = serde_json::from_str(&before[0].commits)?;
+    let reference = "refs/heads/style/main";
+    let (revision, resolved) = reads["commits"]
+        .as_object()
+        .ok_or("no recorded commits")?
+        .iter()
+        .find(|(name, _)| name.as_str() == reference || name.as_str() == "style/main")
+        .ok_or("coverage did not read the style branch")?;
+    let old = resolved["Resolved"]
+        .as_str()
+        .ok_or("the style branch did not resolve")?;
+    let repo = root.join("repo");
+    let moved = coverage_git(
+        &repo,
+        &[
+            "commit-tree",
+            &format!("{old}^{{tree}}"),
+            "-p",
+            old,
+            "-m",
+            "Move a fixture branch",
+        ],
+    )?;
+    let _ = coverage_git(&repo, &["update-ref", "refs/heads/unrelated", old])?;
+    let _ = coverage_git(&repo, &["update-ref", "refs/heads/unrelated", &moved])?;
+    Connection::open(&database_path)?.execute_batch(
+        "CREATE TABLE summary_replacements (request TEXT);
+         CREATE TRIGGER count_cell_replacements AFTER INSERT ON cell_summaries
+         BEGIN INSERT INTO summary_replacements VALUES (NEW.request); END;",
+    )?;
+    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let warm = run_case(root, &state, &case)?;
+    let fresh = run_case(root, fresh_store.path(), &case)?;
+    assert_eq!(warm.status, fresh.status);
+    assert_eq!(warm.stdout, fresh.stdout);
+    assert_eq!(warm.stderr, fresh.stderr);
+    assert_eq!(stored_summaries(&database_path)?, before);
+    let writes: i64 = Connection::open(&database_path)?.query_row(
+        "SELECT count(*) FROM summary_replacements",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(writes, 0);
+
+    let _ = coverage_git(&repo, &["update-ref", reference, &moved])?;
+    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let warm = run_case(root, &state, &case)?;
+    let fresh = run_case(root, fresh_store.path(), &case)?;
+    assert_eq!(warm.status, fresh.status);
+    assert_eq!(warm.stdout, fresh.stdout);
+    assert_eq!(warm.stderr, fresh.stderr);
+    let after = stored_summaries(&database_path)?;
+    assert_eq!(after.len(), 1);
+    let reads: Value = serde_json::from_str(&after[0].commits)?;
+    assert_eq!(reads["commits"][revision], json!({"Resolved": moved}));
+    let writes: i64 = Connection::open(&database_path)?.query_row(
+        "SELECT count(*) FROM summary_replacements",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(writes, 1);
+    Ok(())
+}
+
+fn repository_coverage_case(checkout: &Path, root: &Path) -> TestResult<CoverageCase> {
+    oracle_cases(checkout, root, CoverageGroup::Judgments)?
+        .into_iter()
+        .find(|case| case.name == "repository coverage")
+        .ok_or_else(|| "no repository coverage case".into())
+}
+
+fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
+    let output = fixture_git_command()
+        .arg("-C")
+        .arg(repo)
+        .args(arguments)
+        .output()?;
+    assert!(
+        output.status.success(),
+        "git {arguments:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
 fn oracle_cases(

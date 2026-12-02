@@ -16,6 +16,7 @@ use crate::declarations::ImplMembership;
 use crate::declarations::ImplementationState;
 use crate::declarations::ImplementedPath;
 use crate::declarations::ImportPosition;
+use crate::tip_reads;
 use crate::tokenizer;
 use crate::trait_identity::TraitIdentity;
 use crate::trait_identity::TraitPath;
@@ -247,9 +248,19 @@ impl OutsideSearch<'_, '_> {
 
     fn extern_names(&mut self, location: SourceLocation<'_>) -> SourceResult<Rc<ExternNames>> {
         let key = (location.commit.to_owned(), location.path.to_owned());
-        if let Some(names) = self.reader.extern_names.get(&key) {
+        if let Some((names, reads)) = self.reader.extern_names.get(&key) {
+            tip_reads::replay(reads);
             return Ok(Rc::clone(names));
         }
+        let (reading, reads) = tip_reads::capture(|| self.read_extern_names(location));
+        let reading = reading?;
+        self.reader
+            .extern_names
+            .insert(key, (Rc::clone(&reading), reads));
+        Ok(reading)
+    }
+
+    fn read_extern_names(&mut self, location: SourceLocation<'_>) -> SourceResult<Rc<ExternNames>> {
         let tip = self.source.tip(location.commit).map_err(source_failure(
             "read the tip for extern crates",
             location.path,
@@ -278,9 +289,7 @@ impl OutsideSearch<'_, '_> {
         if matches!(reading, ExternNames::Known(_)) {
             reading = ExternNames::Known(names);
         }
-        let reading = Rc::new(reading);
-        self.reader.extern_names.insert(key, Rc::clone(&reading));
-        Ok(reading)
+        Ok(Rc::new(reading))
     }
 }
 

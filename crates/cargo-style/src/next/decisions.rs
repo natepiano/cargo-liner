@@ -3,9 +3,20 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
+use std::ffi::OsStr;
+use std::io;
+use std::io::ErrorKind;
+use std::io::Seek as _;
+use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Child;
 use std::process::Command;
+use std::process::Output;
+use std::process::Stdio;
+
+use sha2::Digest;
+use sha2::Sha256;
 
 use super::constants::GENERATED_END;
 use super::constants::GENERATED_START;
@@ -16,13 +27,19 @@ use super::decision_staff::Parent;
 use super::state::NextState;
 use super::state::ProposalsFolder;
 use crate::declaration_reading::Answer;
+use crate::fact_store::CachedFact;
+use crate::facts;
+use crate::finding_source;
+use crate::finding_source::FindingSource;
 use crate::outside_reads;
+use crate::outside_reads::Links;
 use crate::outside_reads::PathKind;
 use crate::queue::proposal_header::ProposalHeader;
 use crate::queue::request::QueueError;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
+use crate::sites;
 use crate::sites::Catalog;
 
 #[derive(Default)]
@@ -93,6 +110,7 @@ impl<'a> DecisionStore<'a> {
         state: &'a NextState,
         catalog: &'a Catalog,
         families: &'a [Family],
+        source: &mut FindingSource<'_>,
     ) -> Result<Self, QueueError> {
         let staff = DecisionStaff::read()?;
         let owner = match staff
@@ -110,7 +128,7 @@ impl<'a> DecisionStore<'a> {
                 folders
                     .entry(production.id.clone())
                     .or_default()
-                    .extend(document_folders(&doc.path));
+                    .extend(document_folders(&doc.path, source));
             }
         }
         Ok(Self {
@@ -257,11 +275,16 @@ impl<'a> DecisionStore<'a> {
 }
 
 impl DecisionFiles {
-    pub(super) fn read(state: &NextState, catalog: &Catalog) -> Result<Self, QueueError> {
+    pub(super) fn read(
+        state: &NextState,
+        catalog: &Catalog,
+        source: &mut FindingSource<'_>,
+    ) -> Result<Self, QueueError> {
         match &state.proposals_folder {
-            ProposalsFolder::Configured(folder) if !folder.as_os_str().is_empty() => {
-                Ok(DecisionStore::read(state, catalog, &state.queue.families)?.decisions(folder))
-            },
+            ProposalsFolder::Configured(folder) if !folder.as_os_str().is_empty() => Ok(
+                DecisionStore::read(state, catalog, &state.queue.families, source)?
+                    .decisions(folder),
+            ),
             _ => Ok(Self::default()),
         }
     }
@@ -362,50 +385,261 @@ fn canonical_folder(folder: PathBuf) -> PathBuf {
     outside_reads::canonicalize(&folder).unwrap_or(folder)
 }
 
-fn document_folders(doc: &Path) -> BTreeSet<PathBuf> {
+fn document_folders(doc: &Path, source: &mut FindingSource<'_>) -> BTreeSet<PathBuf> {
     let mut folders = BTreeSet::new();
     if let Ok(text) = outside_reads::read_to_string(doc)
         && let Some(folder) = text.lines().find_map(|line| document_folder(doc, line))
     {
         let _ = folders.insert(folder);
     }
-    let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) else {
-        return folders;
+    if let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) {
+        folders.extend(history_folders(doc, parent, name, source));
+    }
+    folders
+}
+
+/// Resolve the proposal paths in the document history under the current request.
+fn history_folders(
+    doc: &Path,
+    parent: &Path,
+    name: &OsStr,
+    source: &mut FindingSource<'_>,
+) -> BTreeSet<PathBuf> {
+    let document = doc.to_string_lossy();
+    let stable = finding_source::history_is_stable(parent);
+    let history = HistorySnapshot::read(parent, stable);
+    if let HistorySnapshot::Pinned(pinned) = &history
+        && let CachedFact::Found(stored) = source.cached_document_history(&document, &pinned.key)
+        && let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored)
+    {
+        return paths
+            .iter()
+            .filter_map(|path| resolve_document_path(doc, path))
+            .collect();
+    }
+    let Ok((output, history)) = history.read_log(parent, name) else {
+        outside_reads::unrecordable();
+        return BTreeSet::new();
     };
-    // The patches of the commits that touch the document follow from the commit list, which
-    // costs a small part of the patch text to read again.
-    if let Ok(output) = outside_reads::output_proved_by(
-        Command::new("git")
-            .arg("-C")
-            .arg(parent)
-            .args([
+    if !output.status.success() {
+        outside_reads::unrecordable();
+        return BTreeSet::new();
+    }
+    let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        outside_reads::unrecordable();
+        return BTreeSet::new();
+    };
+    let paths: BTreeSet<&str> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix(['+', '-']).and_then(document_path))
+        .collect();
+    // This comparison cannot detect an attributes edit that reverts during the log read.
+    if let HistorySnapshot::Pinned(pinned) = &history
+        && HistorySnapshot::read(parent, finding_source::history_is_stable(parent)) == history
+    {
+        if let Ok(encoded) = serde_json::to_string(&paths) {
+            source.store_document_history(&document, &pinned.key, &encoded);
+        }
+    } else if matches!(history, HistorySnapshot::Pinned(_)) || !stable {
+        outside_reads::unrecordable();
+    }
+    paths
+        .into_iter()
+        .filter_map(|path| resolve_document_path(doc, path))
+        .collect()
+}
+
+/// The commit IDs and patch inputs of one proposal history read.
+#[derive(PartialEq, Eq)]
+enum HistorySnapshot {
+    Pinned(PinnedHistory),
+    Unkeyed,
+}
+
+#[derive(PartialEq, Eq)]
+struct PinnedHistory {
+    commits: Vec<u8>,
+    key:     String,
+}
+
+impl PinnedHistory {
+    fn start_log(&self, command: &mut Command, name: &OsStr) -> io::Result<Child> {
+        let mut input = tempfile::tempfile()?;
+        input.write_all(&self.commits)?;
+        input.rewind()?;
+        command
+            .arg("--stdin")
+            .arg("--")
+            .arg(name)
+            .stdin(input)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    }
+}
+
+impl HistorySnapshot {
+    fn read(parent: &Path, stable: bool) -> Self {
+        if stable {
+            pinned_history(parent).map_or(Self::Unkeyed, Self::Pinned)
+        } else {
+            Self::Unkeyed
+        }
+    }
+
+    fn read_log(self, parent: &Path, name: &OsStr) -> io::Result<(Output, Self)> {
+        let log = || {
+            let mut command = Command::new("git");
+            let _ = command.arg("-C").arg(parent).args([
+                "--literal-pathspecs",
                 "log",
-                "--all",
                 "--follow",
                 "--format=",
                 "--no-ext-diff",
                 "--no-textconv",
                 "-p",
-                "--",
-            ])
-            .arg(name),
-        Command::new("git")
-            .arg("-C")
-            .arg(parent)
-            .args(["log", "--all", "--follow", "--format=%H", "--"])
-            .arg(name),
-    ) && output.status.success()
-        && let Ok(text) = std::str::from_utf8(&output.stdout)
-    {
-        folders.extend(text.lines().filter_map(|line| {
-            line.strip_prefix(['+', '-'])
-                .and_then(|line| document_folder(doc, line))
-        }));
+            ]);
+            command
+        };
+        let unkeyed_log = || {
+            outside_reads::output(log().arg("--all").arg("--").arg(name))
+                .map(|output| (output, Self::Unkeyed))
+        };
+        match self {
+            Self::Pinned(pinned) => pinned.start_log(&mut log(), name).map_or_else(
+                |_| {
+                    outside_reads::unrecordable();
+                    unkeyed_log()
+                },
+                |child| {
+                    child
+                        .wait_with_output()
+                        .map(|output| (output, Self::Pinned(pinned)))
+                },
+            ),
+            Self::Unkeyed => unkeyed_log(),
+        }
     }
-    folders
+}
+
+fn pinned_history(parent: &Path) -> Option<PinnedHistory> {
+    // Use the log's ref expansion, including detached heads and peeled tags.
+    let ids = history_git(parent, &["rev-list", "--all", "--no-walk=unsorted"])?;
+    if ids.is_empty()
+        || std::str::from_utf8(&ids)
+            .ok()?
+            .lines()
+            .any(|id| gix::ObjectId::from_hex(id.as_bytes()).is_err())
+    {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    sites::update_part(&mut digest, &ids);
+    history_patch_inputs(parent, &mut digest)?;
+    Some(PinnedHistory {
+        commits: ids,
+        key:     facts::hexadecimal(&digest.finalize()),
+    })
+}
+
+fn history_patch_inputs(parent: &Path, digest: &mut Sha256) -> Option<()> {
+    if outside_reads::var_os("GIT_ATTR_SOURCE").is_some()
+        || outside_reads::var_os("GIT_CONFIG").is_some()
+    {
+        return None;
+    }
+    // Retain the settings that Python's log uses and read the files they name.
+    let config = history_git(parent, &["config", "--null", "--list", "--includes"])?;
+    if config
+        .split(|byte| *byte == 0)
+        .any(|row| row.starts_with(b"attr.tree\n"))
+    {
+        return None;
+    }
+    sites::update_part(digest, &config);
+    if let Some(value) = outside_reads::var_os("GIT_DIFF_OPTS") {
+        sites::update_part(digest, value.as_encoded_bytes());
+    }
+    let root = history_git(parent, &["rev-parse", "--show-toplevel"])?;
+    let root = git_output_path(&root)?;
+    let root = Path::new(root);
+    let info = history_git(
+        parent,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/attributes",
+        ],
+    )?;
+    history_file(digest, Path::new(git_output_path(&info)?))?;
+    for name in ["GIT_ATTR_SYSTEM", "GIT_ATTR_GLOBAL"] {
+        let path = history_git(parent, &["var", name])?;
+        if !path.is_empty() {
+            history_file(digest, &root.join(git_output_path(&path)?))?;
+        }
+        sites::update_part(digest, &path);
+    }
+    for row in config.split(|byte| *byte == 0) {
+        if row.starts_with(b"diff.orderfile\n") {
+            let order = history_git(parent, &["config", "--path", "--get", "diff.orderFile"])?;
+            history_file(digest, &root.join(git_output_path(&order)?))?;
+            break;
+        }
+    }
+    history_worktree_attributes(root, digest)
+}
+
+fn history_worktree_attributes(root: &Path, digest: &mut Sha256) -> Option<()> {
+    let attributes = ":(glob)**/.gitattributes";
+    let staged = history_git(root, &["ls-files", "--stage", "-z", "--", attributes])?;
+    sites::update_part(digest, &staged);
+    let paths = history_git(
+        root,
+        &["ls-files", "--cached", "--others", "-z", "--", attributes],
+    )?;
+    for path in paths
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+    {
+        let path = std::str::from_utf8(path).ok()?;
+        history_file(digest, &root.join(path))?;
+    }
+    Some(())
+}
+
+fn history_file(digest: &mut Sha256, path: &Path) -> Option<()> {
+    sites::update_part(digest, path.as_os_str().as_encoded_bytes());
+    match outside_reads::path_kind(path, Links::Follow) {
+        PathKind::File | PathKind::Absent => {},
+        PathKind::Folder | PathKind::Link | PathKind::Other => return None,
+    }
+    match outside_reads::read(path) {
+        Ok(bytes) => {
+            sites::update_part(digest, b"file");
+            sites::update_part(digest, &bytes);
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => sites::update_part(digest, b"absent"),
+        Err(_) => return None,
+    }
+    Some(())
+}
+
+fn git_output_path(bytes: &[u8]) -> Option<&str> {
+    std::str::from_utf8(bytes).ok()?.strip_suffix('\n')
+}
+
+fn history_git(parent: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
+    let output =
+        outside_reads::output(Command::new("git").arg("-C").arg(parent).args(arguments)).ok()?;
+    output.status.success().then_some(output.stdout)
 }
 
 fn document_folder(doc: &Path, line: &str) -> Option<PathBuf> {
+    resolve_document_path(doc, document_path(line)?)
+}
+
+fn document_path(line: &str) -> Option<&str> {
     let value = line.strip_prefix("- **Proposals:**")?.trim();
     let value = value
         .split_once('`')
@@ -415,9 +649,10 @@ fn document_folder(doc: &Path, line: &str) -> Option<PathBuf> {
             || value.split(" — ").next().unwrap_or_default().trim(),
             |(quoted, _)| quoted,
         );
-    if value.is_empty() {
-        return None;
-    }
+    (!value.is_empty()).then_some(value)
+}
+
+fn resolve_document_path(doc: &Path, value: &str) -> Option<PathBuf> {
     let path = if let Some(tail) = value.strip_prefix("~/") {
         outside_reads::home_dir()?.join(tail)
     } else {

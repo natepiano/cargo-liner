@@ -104,3 +104,97 @@ pub(crate) const UNCOVERED: &str = "#uncovered";
 // tip inputs
 pub(crate) const IGNORE_FILES: [&str; 3] =
     [".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"];
+
+// selection database
+pub(crate) const CREATE_MEMBERSHIP: &str = "CREATE TABLE IF NOT EXISTS membership_summaries (
+    summary_key TEXT NOT NULL,
+    program_version TEXT NOT NULL,
+    membership TEXT NOT NULL,
+    PRIMARY KEY (summary_key, program_version)
+) WITHOUT ROWID";
+pub(crate) const MEMBERSHIP_TABLE: &str = "membership_summaries";
+pub(crate) const SELECT_TABLE: &str =
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1";
+pub(crate) const SELECT_MEMBERSHIP: &str = "SELECT membership FROM membership_summaries \
+     WHERE summary_key = ?1 AND program_version = ?2";
+// A stored membership is a function of its key, so a new row may replace a damaged one.
+pub(crate) const INSERT_MEMBERSHIP: &str = "INSERT OR REPLACE INTO membership_summaries \
+     (summary_key, program_version, membership) VALUES (?1, ?2, ?3)";
+// One row for each request shape, so that a new key replaces the old row and the table stays
+// small. A large summary goes to overflow pages, so the table keeps its rowid.
+pub(crate) const CREATE_CELLS: &str = "CREATE TABLE IF NOT EXISTS cell_summaries (
+    request TEXT PRIMARY KEY,
+    program_version TEXT NOT NULL,
+    summary_key TEXT NOT NULL,
+    commits TEXT NOT NULL,
+    summary BLOB NOT NULL
+)";
+pub(crate) const CELL_TABLE: &str = "cell_summaries";
+pub(crate) const SELECT_CELLS: &str = "SELECT commits, summary FROM cell_summaries \
+     WHERE request = ?1 AND program_version = ?2 AND summary_key = ?3";
+pub(crate) const INSERT_CELLS: &str = "INSERT OR REPLACE INTO cell_summaries \
+     (request, program_version, summary_key, commits, summary) VALUES (?1, ?2, ?3, ?4, ?5)";
+
+// One row for each unit, so that a new answer replaces the old one and the table stays small.
+pub(crate) const CREATE_ANSWERS: &str = "CREATE TABLE IF NOT EXISTS next_answers (
+    unit TEXT PRIMARY KEY,
+    program_version TEXT NOT NULL,
+    answer_key TEXT NOT NULL,
+    commits TEXT NOT NULL,
+    reads TEXT NOT NULL,
+    reply BLOB NOT NULL
+)";
+pub(crate) const ANSWER_TABLE: &str = "next_answers";
+pub(crate) const SELECT_ANSWER: &str = "SELECT commits, reads, reply FROM next_answers \
+     WHERE unit = ?1 AND program_version = ?2 AND answer_key = ?3";
+pub(crate) const INSERT_ANSWER: &str = "INSERT OR REPLACE INTO next_answers \
+     (unit, program_version, answer_key, commits, reads, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+
+// One row for each followed finding of a unit. A result is large, so the table keeps its rowid.
+pub(crate) const CREATE_MEMOS: &str = "CREATE TABLE IF NOT EXISTS follow_memos (
+    unit TEXT NOT NULL,
+    finding_id TEXT NOT NULL,
+    program_version TEXT NOT NULL,
+    memo_key TEXT NOT NULL,
+    tip TEXT NOT NULL,
+    reads TEXT NOT NULL,
+    result BLOB NOT NULL,
+    PRIMARY KEY (unit, finding_id)
+)";
+pub(crate) const MEMO_SCHEMA_CURRENT: &str =
+    "SELECT 1 FROM pragma_table_info('follow_memos') WHERE name = 'unit'";
+pub(crate) const DROP_OLD_MEMO_TABLE: &str = "DROP TABLE IF EXISTS follow_memos";
+// One row for each document, so that a new refs digest replaces the old row.
+pub(crate) const CREATE_HISTORIES: &str = "CREATE TABLE IF NOT EXISTS document_histories (
+    document TEXT PRIMARY KEY,
+    program_version TEXT NOT NULL,
+    refs TEXT NOT NULL,
+    folders TEXT NOT NULL
+)";
+pub(crate) const HISTORY_TABLE: &str = "document_histories";
+pub(crate) const SELECT_HISTORY: &str = "SELECT folders FROM document_histories \
+     WHERE document = ?1 AND program_version = ?2 AND refs = ?3";
+pub(crate) const INSERT_HISTORY: &str = "INSERT OR REPLACE INTO document_histories \
+     (document, program_version, refs, folders) VALUES (?1, ?2, ?3, ?4)";
+pub(crate) const SELECT_MEMOS: &str = "SELECT finding_id, memo_key, tip, reads, result FROM follow_memos \
+     WHERE unit = ?1 AND program_version = ?2";
+pub(crate) const SELECT_MEMO_IDS: &str = "SELECT finding_id FROM follow_memos WHERE unit = ?1";
+pub(crate) const DELETE_MEMO: &str = "DELETE FROM follow_memos WHERE unit = ?1 AND finding_id = ?2";
+pub(crate) const INSERT_MEMO: &str = "INSERT INTO follow_memos \
+     (unit, finding_id, program_version, memo_key, tip, reads, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+     ON CONFLICT (unit, finding_id) DO UPDATE SET program_version = excluded.program_version, \
+     memo_key = excluded.memo_key, tip = excluded.tip, reads = excluded.reads, result = excluded.result \
+     WHERE (program_version, memo_key, tip, reads, result) IS NOT \
+     (excluded.program_version, excluded.memo_key, excluded.tip, excluded.reads, excluded.result)";
+
+pub(crate) const CREATE_CODE_IDENTITIES: &str = "CREATE TABLE IF NOT EXISTS blob_code_identities (
+    blob_id TEXT NOT NULL,
+    program_version TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    PRIMARY KEY (blob_id, program_version)
+) WITHOUT ROWID";
+pub(crate) const CODE_IDENTITY_TABLE: &str = "blob_code_identities";
+pub(crate) const SELECT_CODE_IDENTITY: &str = "SELECT identity FROM blob_code_identities \
+     WHERE blob_id = ?1 AND program_version = ?2";
+pub(crate) const INSERT_CODE_IDENTITY: &str = "INSERT OR REPLACE INTO blob_code_identities \
+     (blob_id, program_version, identity) VALUES (?1, ?2, ?3)";

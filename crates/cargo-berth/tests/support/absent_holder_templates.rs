@@ -33,6 +33,8 @@ pub(super) const CLEAN_MERGED_HOLDER: LedgerTemplate =
         build(root, WorkLanding::MergedBeforeClaim);
     });
 
+pub(super) const HOLDER_WORK_PATH: &str = "work.txt";
+
 #[derive(Clone, Copy)]
 enum WorkLanding {
     Merged,
@@ -58,7 +60,8 @@ fn build(destination: &Path, landing: WorkLanding) {
         merge_holder(&repository, "absent-holder");
     }
     let claim_head = repository.git_stdout(&holder, &["rev-parse", "HEAD"]);
-    let claim = repository.claim(&holder, "file:work.txt", FIRST_RUN, Some("main"));
+    let scope = format!("file:{HOLDER_WORK_PATH}");
+    let claim = repository.claim(&holder, &scope, FIRST_RUN, Some("main"));
     assert_success(&claim);
     let reservation_id = claim_id(&claim);
     let work_branch = if matches!(landing, WorkLanding::SwitchedBranch) {
@@ -111,8 +114,8 @@ fn merge_holder(repository: &IntegrationRepository, branch: &str) {
 }
 
 fn commit_without_hooks(repository: &IntegrationRepository, holder: &Path, content: &str) {
-    fs::write(holder.join("work.txt"), content).expect("holder work should write");
-    repository.git(holder, &["add", "work.txt"]);
+    fs::write(holder.join(HOLDER_WORK_PATH), content).expect("holder work should write");
+    repository.git(holder, &["add", HOLDER_WORK_PATH]);
     repository.git(
         holder,
         &[

@@ -357,48 +357,25 @@ fn parse_phase_name_status_path<'output>(
 pub(super) fn parse_working_tree_status(
     bytes: &[u8],
 ) -> Result<WorkingTreeChangePartition, DriftFingerprintError> {
-    let fields = nul_fields(bytes);
     let mut staged = Vec::new();
     let mut unstaged = Vec::new();
     let mut untracked = Vec::new();
-    let mut index = 0;
-    while index < fields.len() {
-        let record = fields[index];
-        index += 1;
-        if record.len() < 4 || record[2] != b' ' {
-            return Err(DriftFingerprintError::MalformedGitOutput(
-                "porcelain status record did not contain XY and a path".to_owned(),
-            ));
-        }
-        let status = &record[..2];
-        let mut record_paths = vec![parse_path(&record[3..])?];
-        if status.iter().any(|column| matches!(column, b'R' | b'C')) {
-            let Some(second_path) = fields.get(index) else {
-                return Err(DriftFingerprintError::MalformedGitOutput(
-                    "porcelain rename or copy ended before its second path".to_owned(),
-                ));
-            };
-            index += 1;
-            record_paths.push(parse_path(second_path)?);
-        }
+    visit_working_tree_status(bytes, |status, path| {
+        let path = parse_path(path)?;
         match status {
-            b"??" => untracked.extend(record_paths),
+            b"??" => untracked.push(path),
             b"!!" => {},
             [index_status, worktree_status] => {
                 if *index_status != b' ' {
-                    staged.extend(record_paths.iter().cloned());
+                    staged.push(path.clone());
                 }
                 if *worktree_status != b' ' {
-                    unstaged.extend(record_paths);
+                    unstaged.push(path);
                 }
             },
-            _ => {
-                return Err(DriftFingerprintError::MalformedGitOutput(
-                    "porcelain status record did not contain two status columns".to_owned(),
-                ));
-            },
         }
-    }
+        Ok(())
+    })?;
     ordering::normalize_paths(&mut staged);
     ordering::normalize_paths(&mut unstaged);
     ordering::normalize_paths(&mut untracked);
@@ -407,6 +384,49 @@ pub(super) fn parse_working_tree_status(
         unstaged,
         untracked,
     })
+}
+
+/// Read changed path bytes so scope checks can include paths outside UTF-8.
+pub(crate) fn unparsed_working_tree_changed_paths(bytes: &[u8]) -> Result<Vec<Vec<u8>>, GitError> {
+    let mut paths = Vec::new();
+    visit_working_tree_status(bytes, |status, path| {
+        if !matches!(status, b"!!" | b"  ") {
+            paths.push(path.to_vec());
+        }
+        Ok(())
+    })
+    .map_err(|error| GitError::RepositoryReadFailed {
+        activity:   "read working tree status paths",
+        diagnostic: error.to_string(),
+    })?;
+    Ok(paths)
+}
+
+fn visit_working_tree_status<'status>(
+    bytes: &'status [u8],
+    mut visit: impl FnMut(&[u8; 2], &'status [u8]) -> Result<(), DriftFingerprintError>,
+) -> Result<(), DriftFingerprintError> {
+    let mut fields = bytes
+        .split(|byte| *byte == b'\0')
+        .filter(|field| !field.is_empty());
+    while let Some(record) = fields.next() {
+        let [index_status, worktree_status, b' ', _, ..] = record else {
+            return Err(DriftFingerprintError::MalformedGitOutput(
+                "porcelain status record did not contain XY and a path".to_owned(),
+            ));
+        };
+        let status = [*index_status, *worktree_status];
+        visit(&status, &record[3..])?;
+        if status.iter().any(|column| matches!(column, b'R' | b'C')) {
+            let Some(previous_path) = fields.next() else {
+                return Err(DriftFingerprintError::MalformedGitOutput(
+                    "porcelain rename or copy ended before its second path".to_owned(),
+                ));
+            };
+            visit(&status, previous_path)?;
+        }
+    }
+    Ok(())
 }
 
 fn nul_fields(bytes: &[u8]) -> Vec<&[u8]> {

@@ -1,5 +1,6 @@
 //! Prove the source coordinate stored for a held finding.
 
+use serde::Deserialize;
 use serde::Serialize;
 
 use crate::finding_source::CommitResolution;
@@ -11,7 +12,7 @@ use crate::source_lines::LineContinuity;
 use crate::source_lines::SiteLine;
 use crate::source_sites;
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub(crate) enum NeedsJudgmentReason {
     #[serde(rename = "last follow commit is missing")]
     LastFollowCommitMissing,
@@ -28,14 +29,14 @@ pub(crate) enum NeedsJudgmentReason {
 }
 
 /// The result of checking a held finding's source history and coordinate.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum FindingAnchor {
     Anchored(ResolvedAnchor),
     NeedsJudgment { reason: NeedsJudgmentReason },
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ResolvedAnchor {
     pub(crate) commit: String,
     pub(crate) path:   String,

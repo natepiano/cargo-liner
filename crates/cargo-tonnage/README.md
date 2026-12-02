@@ -5,13 +5,13 @@ service.
 
 ## Commands
 
-- `cargo tonnage serve` starts the service and walks each configured drive.
+- `cargo tonnage serve` starts the service and follows changes after a walk of each configured drive.
 - `cargo tonnage rewalk` asks the service to walk all drives again.
 - `cargo tonnage rewalk --drive /build` asks it to walk one drive again.
 
 Both commands read `/etc/cargo-tonnage.toml`. Use `--config <path>` after
 the command to read a different file. The service needs `CAP_SYS_ADMIN` to
-open each drive.
+open and watch each drive.
 
 ## Configuration
 
@@ -44,9 +44,13 @@ of the last successful walk, or `null` before the first success.
 
 ## Limits
 
-The service measures changes on a rewalk. It keeps the existing sizes while
-the rewalk reads the drive.
+The service keeps the existing sizes while a rewalk reads the drive.
 
-A file that was read with one name can get a second name. If the file then
-grows through the second name only, its old size stays until the folder of its
-first name changes or the drive is read again.
+A deleted file that stays open can still take space on the drive. The
+service stops counting the file when its last name goes away.
+
+A file that grows through a shared writable mapping shows its new size
+when the file closes.
+
+A write through a file opened by handle can give no folder event. A change
+to a file with one name can then stay unreported until its folder is read.

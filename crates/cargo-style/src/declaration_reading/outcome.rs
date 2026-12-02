@@ -1,11 +1,14 @@
 //! What the declaration reading says about one finding, and the site evidence it files with.
 
+use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
 use super::DeclarationInput;
 use crate::declaration_source::StatementRefusal;
 use crate::finding_anchor::FindingAnchor;
+use crate::finding_anchor::ResolvedAnchor;
 use crate::ledger_read::JudgingHistory;
 use crate::original_site::OriginalSite;
 use crate::original_site::SiteRefusal;
@@ -13,7 +16,7 @@ use crate::original_site::SourceCoordinate;
 use crate::same_declaration::Declaration;
 
 /// Where a finding's declaration is at the synced tip.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum DeclarationOutcome {
     #[serde(rename = "declaration_not_read")]
@@ -77,7 +80,7 @@ pub(crate) enum DeclarationOutcome {
 }
 
 /// Whether an outcome rests on the outside-rename refusal in the same reply.
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OutsideEvidence {
     #[serde(rename = "no_outside_evidence")]
@@ -99,7 +102,7 @@ pub(crate) enum FilingEligibility {
     Refused,
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(super) enum RefusedTransition {
     #[serde(rename = "no source site after proved declaration removal")]
     AfterRemoval,
@@ -175,5 +178,49 @@ impl Serialize for FilingEvidence {
             Self::ApprovalUnobserved => EvidenceReply::ApprovalUnobserved,
         };
         reply.serialize(serializer)
+    }
+}
+
+/// Read the reply form back. A refusal string names either a refused transition or a site
+/// refusal, and the two sets of strings are disjoint.
+impl<'de> Deserialize<'de> for FilingEvidence {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Refusal {
+            Transition(RefusedTransition),
+            Site(SiteRefusal),
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "status", rename_all = "snake_case")]
+        enum EvidenceReply {
+            Unchanged {
+                site:   SourceCoordinate,
+                anchor: ResolvedAnchor,
+            },
+            NeedsJudgment {
+                reason: Refusal,
+            },
+            FilingEligibleWithoutHistory {
+                path: String,
+                line: usize,
+            },
+            ApprovalUnobserved,
+        }
+        Ok(match EvidenceReply::deserialize(deserializer)? {
+            EvidenceReply::Unchanged { site, anchor } => {
+                Self::Site(OriginalSite::Unchanged { site, anchor })
+            },
+            EvidenceReply::NeedsJudgment {
+                reason: Refusal::Transition(reason),
+            } => Self::Refused(reason),
+            EvidenceReply::NeedsJudgment {
+                reason: Refusal::Site(reason),
+            } => Self::Site(OriginalSite::NeedsJudgment(reason)),
+            EvidenceReply::FilingEligibleWithoutHistory { path, line } => {
+                Self::WithoutHistory { path, line }
+            },
+            EvidenceReply::ApprovalUnobserved => Self::ApprovalUnobserved,
+        })
     }
 }

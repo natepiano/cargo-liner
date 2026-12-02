@@ -8,7 +8,6 @@ use std::rc::Rc;
 use gix::ObjectId;
 #[cfg(test)]
 use libc::LC_CTYPE;
-use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Error;
 use sha2::Digest;
@@ -92,8 +91,7 @@ struct DeclarationFacts<'a> {
     body_tokens: &'a BodyTokens,
 }
 
-/// The stored, locale-independent facts of an object that Git supplied.
-#[derive(Deserialize, Serialize)]
+/// The locale-independent facts of an object that Git supplied.
 pub(crate) struct FactBundle {
     text:         String,
     tokens:       Vec<Token>,
@@ -105,8 +103,6 @@ pub(crate) struct FactBundle {
 }
 
 /// The blob facts, including facts that use text from `String::from_utf8_lossy`.
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub(crate) enum FactReading {
     Read {
         bundle:        FactBundle,
@@ -128,8 +124,6 @@ pub(crate) struct StoredSyntax {
 }
 
 /// The Rust code identity of a UTF-8 blob.
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
 pub(crate) enum CodeIdentity {
     Digest(String),
     UnreadableTokens,
@@ -405,22 +399,11 @@ fn ascii_names(data: &[u8]) -> BTreeSet<String> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Error;
-
-    use super::FactReading;
     use super::LC_CTYPE;
     use super::line_count;
     use super::names;
 
     fn characters(text: &str) -> Vec<char> { text.chars().collect() }
-
-    #[test]
-    fn valid_utf8_cache_rows_reject_a_not_utf8_code_identity() -> Result<(), Error> {
-        let mut stored = serde_json::to_value(FactReading::parse(b"fn example() {}\n")?)?;
-        stored["read"]["code_identity"] = serde_json::json!({"unreadable": "not_utf8"});
-        assert!(serde_json::from_value::<FactReading>(stored).is_err());
-        Ok(())
-    }
 
     #[test]
     fn line_count_follows_python_splitlines() {

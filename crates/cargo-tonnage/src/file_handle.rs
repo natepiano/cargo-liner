@@ -2,6 +2,7 @@
 
 use std::ffi::CStr;
 use std::io;
+use std::io::ErrorKind;
 use std::mem;
 use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
@@ -34,6 +35,22 @@ impl FileHandle {
     /// handle.
     pub(crate) fn of(folder: BorrowedFd<'_>, name: &CStr) -> io::Result<Self> {
         read_handle(folder, name, 0)
+    }
+
+    /// Read a fanotify handle with the same padding as a handle from a name.
+    pub(crate) fn from_event(kind: c_int, handle: &[u8]) -> io::Result<Self> {
+        let mut bytes = [0; HANDLE_BYTES as usize];
+        if handle.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "an empty file handle",
+            ));
+        }
+        let destination = bytes
+            .get_mut(..handle.len())
+            .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "a file handle is too long"))?;
+        destination.copy_from_slice(handle);
+        Ok(Self { kind, bytes })
     }
 
     /// The handle of the open file `fd`.

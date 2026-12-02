@@ -11,6 +11,7 @@ use super::DeclarationSource;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::SourceText;
+use crate::tip_reads;
 use crate::tip_view;
 use crate::tip_view::RepositoryTip;
 use crate::word_syntax;
@@ -42,11 +43,15 @@ impl DeclarationSource {
         let tip = source.tip(location.commit)?;
         let crate_name = tip.crate_of(location.path);
         let key = (location.commit.to_owned(), crate_name.to_owned());
-        if !self.modules.contains_key(&key) {
-            let modules = self.read_modules(source, &tip, location.commit, crate_name)?;
-            self.modules.insert(key.clone(), modules);
+        if let Some((_, reads)) = self.modules.get(&key) {
+            tip_reads::replay(reads);
+        } else {
+            let (modules, reads) =
+                tip_reads::capture(|| self.read_modules(source, &tip, location.commit, crate_name));
+            self.modules.insert(key.clone(), (modules?, reads));
         }
         Ok(self.modules[&key]
+            .0
             .get(location.path)
             .map_or(FileModule::Unreadable, |chain| {
                 FileModule::Rooted(chain.clone())

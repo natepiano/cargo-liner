@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fmt;
 use std::fmt::Formatter;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
@@ -19,7 +21,7 @@ use crate::outside_reads;
 use crate::tip_view;
 
 /// The user's answer on one decision file.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Answer {
     Approved,
@@ -66,10 +68,22 @@ pub(crate) struct ReadAnswers {
     answers: BTreeMap<String, Answer>,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct ReadAnswer {
     path:   String,
     answer: Answer,
+}
+
+/// The answers in path order, so that equal snapshots give equal hashes.
+impl Hash for ApprovalSnapshot {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let mut entries: Vec<_> = self.decisions.iter().collect();
+        entries.sort_unstable_by_key(|(path, _)| *path);
+        entries.len().hash(state);
+        for entry in entries {
+            entry.hash(state);
+        }
+    }
 }
 
 impl ApprovalSnapshot {

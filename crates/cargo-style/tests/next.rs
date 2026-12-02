@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
@@ -523,7 +525,60 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 }
 
 #[test]
-fn next_checks_decision_store_ownership() -> TestResult<()> { compare_group("decision-stores") }
+fn next_checks_decision_store_ownership() -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+        return Ok(());
+    };
+    let fixture = fixture_tempdir("cargo-style-decision-stores-");
+    let root = fixture.path();
+    for case in oracle_cases(&checkout, root, "decision-stores")? {
+        if case.name == "decision-in-former-store" {
+            check_document_history_without_temp(root, &root.join(&case.name), &case.unit)?;
+        }
+        compare_case(&checkout, root, case)?;
+    }
+    Ok(())
+}
+
+fn check_document_history_without_temp(
+    root: &Path,
+    directory: &Path,
+    unit: &str,
+) -> TestResult<()> {
+    let registered = run_next(root, directory, unit, StaffSource::Local)?;
+    assert!(
+        registered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&registered.stderr)
+    );
+    let _ = git(root, &["init", "-qb", "main"])?;
+    let doc = root.join("production.md");
+    let current = fs::read_to_string(&doc)?;
+    let former = directory.join("former-proposals");
+    fs::write(
+        &doc,
+        format!("{current}\n- **Proposals:** `{}`\n", former.display()),
+    )?;
+    let _ = git(root, &["add", "--", "production.md"])?;
+    let _ = git(root, &["commit", "-qm", "Record the former proposal store"])?;
+    fs::write(&doc, current)?;
+    let _ = git(
+        root,
+        &["commit", "-qam", "Remove the former proposal store"],
+    )?;
+    fs::remove_dir_all(directory.join("showrunners/review-folders"))?;
+
+    let fallback = output_with_input(
+        next_command(root, directory, unit, StaffSource::Local)?
+            .env("TMPDIR", root.join("missing-temp"))
+            .env(STATE_DIRECTORY, root.join("fallback-state")),
+        &[],
+    )?;
+    assert_eq!(fallback.stderr, registered.stderr);
+    assert_eq!(fallback.status, registered.status);
+    assert_eq!(fallback.stdout, registered.stdout);
+    Ok(())
+}
 
 #[test]
 fn next_checks_legacy_decision_store_ownership() -> TestResult<()> {
@@ -611,9 +666,16 @@ fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
     );
     answers.assert_stored_answer_is_the_reply()?;
 
+    answers.change_staff_field("paused", json!(true))?;
+    let unchanged = answers.next(&case.unit)?;
+    assert_eq!(
+        unchanged.stdout, STORED_MARK_LINE,
+        "the staff pause keeps the stored answer"
+    );
+
     for change in [
         AnswerInput::StateFile,
-        AnswerInput::StaffFile,
+        AnswerInput::StaffParent,
         AnswerInput::LedgerRevision,
         AnswerInput::BranchTip,
         AnswerInput::DamagedRow,
@@ -636,6 +698,834 @@ fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum FollowMemoResult {
+    Reused,
+    Replaced,
+    Bypassed,
+    Deleted,
+}
+
+#[test]
+fn follow_memo_reuses_unaffected_synced_tip_reads() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let old_tip = answers.memo_tip()?;
+        let tip = answers.commit_after(
+            &old_tip,
+            "Add an unrelated file",
+            &[(
+                "README.md",
+                "note
+",
+            )],
+        )?;
+        answers.sync_to(&tip)?;
+        answers.check_follow_memo(FollowMemoResult::Reused)?;
+        assert_eq!(answers.memo_tip()?, tip);
+
+        let database = Connection::open(answers.directory.join("ledger.sqlite"))?;
+        let removed = database.execute("UPDATE held_findings SET state = 'waived'", [])?;
+        assert!(removed > 0, "the ledger had no finding to remove");
+        answers.check_follow_memo(FollowMemoResult::Deleted)
+    })
+}
+
+#[test]
+fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let changed_path = answers.memo_path()?;
+        let source = answers.directory.join("repo").join(&changed_path);
+        let changed_text = fs::read_to_string(source)? + "\n// Change a recorded source.\n";
+        let changes = [
+            (changed_path.as_str(), changed_text.as_str()),
+            (
+                "crates/alpha/src/extra.md",
+                "New crate file.
+",
+            ),
+            (
+                "new-probe.rs",
+                "struct Parent;
+",
+            ),
+            (
+                "crates/alpha/src/dependency.rs",
+                "fn dependency() {}
+",
+            ),
+            (
+                "rustfmt.toml",
+                "max_width = 95
+",
+            ),
+        ];
+        let recorded = [
+            json!({"read": "path", "path": changed_path}),
+            json!({"read": "folder", "folder": "crates/alpha/src"}),
+            json!({"read": "name", "name": "Parent", "files": "rust"}),
+            json!({"read": "path", "path": "crates/alpha/src/dependency.rs"}),
+            json!({"read": "path", "path": "unrelated.md"}),
+        ];
+        let baseline = answers.memo_tip()?;
+        for (change, read) in changes.into_iter().zip(recorded) {
+            answers.sync_to(&baseline)?;
+            answers.clear_answer()?;
+            let _ = answers.next(answers.unit)?;
+            answers.mark_follow_memo()?;
+            answers.add_memo_read(read)?;
+            let tip = answers.commit_after(&baseline, "Change a memo input", &[change])?;
+            answers.sync_to(&tip)?;
+            answers.check_follow_memo(FollowMemoResult::Replaced)?;
+        }
+        answers.sync_to(&baseline)?;
+        answers.clear_answer()?;
+        let _ = answers.next(answers.unit)?;
+        answers.mark_follow_memo()?;
+        let manifest = answers.directory.join("repo/Cargo.toml");
+        let manifest = fs::read_to_string(manifest)? + "\n# Change the manifest.\n";
+        let tip = answers.commit_after(
+            &baseline,
+            "Change the manifest",
+            &[("Cargo.toml", &manifest)],
+        )?;
+        answers.sync_to(&tip)?;
+        answers.check_follow_memo(FollowMemoResult::Replaced)?;
+        Ok(())
+    })?;
+    with_follow_memo(check_replayed_rename_reads)
+}
+
+fn check_replayed_rename_reads(answers: &StoredAnswers<'_>) -> TestResult<()> {
+    let path = answers.memo_path()?;
+    let dependency = "crates/alpha/src/dependency.rs";
+    let tip = answers.commit_after(
+        &answers.memo_tip()?,
+        "Remove the filed declaration",
+        &[
+            (&path, "// Declaration removed.\n"),
+            (dependency, "struct Renamed;\n"),
+        ],
+    )?;
+    answers.sync_to(&tip)?;
+    let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
+    let inserted = ledger.execute(
+        "INSERT INTO tickets (id, unit, kind, family, rule, crate, files, sites, rules,
+                              rule_blobs, state, branch, checkpoint, created_at, updated_at)
+         SELECT '9991', t.unit, t.kind, t.family, t.rule, t.crate, t.files, t.sites, t.rules,
+                t.rule_blobs, 'merged', '', ?1, t.created_at, t.updated_at
+         FROM tickets t JOIN held_findings h ON h.ticket = t.id WHERE h.state = 'filed'",
+        [&tip],
+    )?;
+    assert_eq!(inserted, 1);
+    let columns = "finding_id, rule, path, line, text, kind, before, after,
+                   rule_blob, ticket, state, proposal, created_at, updated_at, anchor_commit";
+    let inserted = ledger.execute(
+        &format!(
+            "INSERT INTO held_findings ({columns})
+             SELECT 'memo-built-rename', rule, ?1, 1, 'struct Renamed;', 'rename', 'Old', 'Renamed',
+                    rule_blob, '9991', 'built', '', created_at, updated_at, ?2
+             FROM held_findings WHERE state = 'filed'"
+        ),
+        [dependency, &tip],
+    )?;
+    assert_eq!(inserted, 1);
+    let inserted = ledger.execute(
+        &format!(
+            "INSERT INTO held_findings ({columns})
+             SELECT 'memo-replayed-rename', rule, path, line, text, kind, before, after,
+                    rule_blob, ticket, state, proposal, created_at, updated_at, anchor_commit
+             FROM held_findings WHERE state = 'filed'"
+        ),
+        [],
+    )?;
+    assert_eq!(inserted, 1);
+    answers.clear_answer()?;
+    let database = answers.database()?;
+    database.execute_batch("DELETE FROM follow_memos")?;
+    let output = answers.next(answers.unit)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut statement = database.prepare("SELECT reads FROM follow_memos ORDER BY finding_id")?;
+    let reads = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(reads.len(), 2);
+    let expected = json!({"read": "path", "path": dependency});
+    for record in reads {
+        let record: Value = serde_json::from_str(&record)?;
+        assert!(
+            record["tip"]
+                .as_array()
+                .ok_or("no tip reads")?
+                .contains(&expected),
+            "{record}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn follow_memo_rejects_unproved_tip_history() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let baseline = answers.memo_tip()?;
+        let repo = answers.directory.join("repo");
+        let tree = git(&repo, &["rev-parse", &format!("{baseline}^{{tree}}")])?;
+        let path = answers.memo_path()?;
+        let changed = answers.commit_after(
+            &baseline,
+            "Change a recorded path",
+            &[(
+                &path,
+                "// A transient change.
+",
+            )],
+        )?;
+        let reverted = git(
+            &repo,
+            &["commit-tree", &tree, "-p", &changed, "-m", "Revert"],
+        )?;
+        let rewritten = git(
+            &repo,
+            &["commit-tree", &tree, "-m", "Rewrite without a parent"],
+        )?;
+        let pruned = git(
+            &repo,
+            &["commit-tree", &tree, "-p", &baseline, "-m", "Prune"],
+        )?;
+        let (prefix, suffix) = pruned.split_at(2);
+        fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
+
+        for (stored, tip) in [
+            (baseline.as_str(), reverted.as_str()),
+            (rewritten.as_str(), baseline.as_str()),
+            ("invalid commit", baseline.as_str()),
+            (pruned.as_str(), baseline.as_str()),
+        ] {
+            answers.sync_to(&baseline)?;
+            answers.clear_answer()?;
+            let _ = answers.next(answers.unit)?;
+            answers.mark_follow_memo()?;
+            answers.add_memo_read(json!({"read": "path", "path": path}))?;
+            let changed = answers
+                .database()?
+                .execute("UPDATE follow_memos SET tip = ?1", [stored])?;
+            assert_eq!(changed, 1);
+            answers.sync_to(tip)?;
+            answers.check_follow_memo(FollowMemoResult::Replaced)?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn follow_memo_checks_fixed_inputs() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let tip = answers.memo_tip()?;
+        let repo = answers.directory.join("repo");
+        let tree = git(&repo, &["rev-parse", &format!("{tip}^{{tree}}")])?;
+        let anchor = git(
+            &repo,
+            &["commit-tree", &tree, "-p", &tip, "-m", "Fixed anchor"],
+        )?;
+        let recorded = answers.memo_reads()?;
+        let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
+        let anchor_commit: String =
+            ledger.query_row("SELECT anchor_commit FROM held_findings", [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(
+            recorded["fixed"][&anchor_commit],
+            json!({"Resolved": anchor_commit})
+        );
+        let mut extended = recorded.clone();
+        extended["fixed"][&anchor] = json!({"Resolved": anchor});
+        let changed = answers
+            .database()?
+            .execute("UPDATE follow_memos SET reads = ?1", [extended.to_string()])?;
+        assert_eq!(changed, 1);
+        answers.check_follow_memo(FollowMemoResult::Reused)?;
+        let commits: String = answers.database()?.query_row(
+            "SELECT commits FROM next_answers WHERE unit = ?1",
+            [answers.unit],
+            |row| row.get(0),
+        )?;
+        let commits: Value = serde_json::from_str(&commits)?;
+        assert_eq!(commits[&anchor], json!({"Resolved": anchor}));
+
+        let (prefix, suffix) = anchor.split_at(2);
+        fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
+        answers.check_follow_memo(FollowMemoResult::Replaced)?;
+        assert_eq!(answers.memo_reads()?, recorded);
+
+        answers.mark_follow_memo()?;
+        let changed = answers
+            .database()?
+            .execute("UPDATE follow_memos SET program_version = 'old'", [])?;
+        assert_eq!(changed, 1);
+        answers.check_follow_memo(FollowMemoResult::Replaced)?;
+
+        answers.mark_follow_memo()?;
+        let changed = ledger.execute("UPDATE held_findings SET line = line + 1", [])?;
+        assert_eq!(changed, 1);
+        answers.check_follow_memo(FollowMemoResult::Replaced)?;
+        let _ = ledger.execute("UPDATE held_findings SET line = line - 1", [])?;
+        answers.clear_answer()?;
+        let _ = answers.next(answers.unit)?;
+
+        answers.check_built_and_approval_inputs(&ledger)?;
+        answers.mark_follow_memo()?;
+        let tip = answers.commit_after(
+            &tip,
+            "Add an independent rule pin",
+            &[(
+                "docs/style/memo-review.md",
+                "---\ntier: E\n---\n# Review the fixture.\n",
+            )],
+        )?;
+        answers.sync_to(&tip)?;
+        answers.check_follow_memo(FollowMemoResult::Replaced)
+    })
+}
+
+#[test]
+fn follow_memo_checks_same_tip_ancestry() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let repo = answers.directory.join("repo");
+        let tip = answers.memo_tip()?;
+        let shallow = repo.join(".git/shallow");
+        fs::write(
+            &shallow,
+            format!(
+                "{tip}
+"
+            ),
+        )?;
+        answers.check_follow_memo(FollowMemoResult::Bypassed)?;
+        assert_eq!(
+            answers.answer_count()?,
+            0,
+            "shallow history stored an answer"
+        );
+        assert_eq!(answers.memo_tip()?, tip);
+        fs::remove_file(shallow)?;
+        answers.check_follow_memo(FollowMemoResult::Reused)
+    })
+}
+
+#[test]
+fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let repo = answers.directory.join("repo");
+        let tip = answers.memo_tip()?;
+        let tree = format!("{tip}^{{tree}}");
+        let removal = git(&repo, &["commit-tree", &tree, "-p", &tip, "-m", "Removal"])?;
+        let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
+        let inserted = ledger.execute(
+            r#"INSERT INTO judgments (rule, rule_blob, input_scope, input_fingerprint, path,
+                    "commit", verdict, verdict_detail, ticket, worker, recorded_at)
+               SELECT rule, rule_blob, 'file', '', path, ?1, 'removed', '', ticket,
+                    'fixture', '2024-01-01' FROM held_findings"#,
+            [&removal],
+        )?;
+        assert_eq!(inserted, 1);
+        answers.clear_answer()?;
+        let filled = answers.next(answers.unit)?;
+        assert!(
+            filled.status.success(),
+            "{}",
+            String::from_utf8_lossy(&filled.stderr)
+        );
+        let reads = answers.memo_reads()?;
+        let ancestry = json!({"read": "ancestor", "commit": removal, "ancestor": false});
+        assert!(
+            reads["tip"]
+                .as_array()
+                .ok_or("no tip reads")?
+                .contains(&ancestry),
+            "{reads}"
+        );
+        answers.mark_follow_memo()?;
+        answers.check_follow_memo(FollowMemoResult::Reused)?;
+
+        answers.assert_stored_answer_is_the_reply()?;
+        let (prefix, suffix) = removal.split_at(2);
+        fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
+        let warm = answers.next(answers.unit)?;
+        let fresh = answers.next_without_store()?;
+        assert!(!fresh.status.success());
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+        Ok(())
+    })
+}
+
+#[test]
+fn document_history_rechecks_its_inputs() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let doc = answers.root.join("production.md");
+        let current = fs::read_to_string(&doc)?;
+        let home = answers.root.join("home");
+        let alternate = answers.root.join("another-home");
+        let first_target = answers.root.join("first-store");
+        let second_target = answers.root.join("second-store");
+        for folder in [&home, &alternate, &first_target, &second_target] {
+            fs::create_dir_all(folder)?;
+        }
+        symlink(&first_target, home.join("historic"))?;
+        symlink(&second_target, alternate.join("historic"))?;
+        fs::write(
+            &doc,
+            format!(
+                "{current}
+- **Proposals:** `~/historic`
+"
+            ),
+        )?;
+        let _ = git(answers.root, &["add", "--", "production.md"])?;
+        let _ = git(
+            answers.root,
+            &["commit", "-qm", "Record the former proposal store"],
+        )?;
+        fs::write(&doc, &current)?;
+        let _ = git(
+            answers.root,
+            &["commit", "-qam", "Remove the former store setting"],
+        )?;
+
+        answers.clear_answer()?;
+        let initial = answers.next(answers.unit)?;
+        assert!(
+            initial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initial.stderr)
+        );
+        let history: String = answers.database()?.query_row(
+            "SELECT folders FROM document_histories WHERE document = ?1",
+            [&doc.to_string_lossy()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&history)?,
+            json!(["~/historic"])
+        );
+        answers.assert_answer_read(&first_target)?;
+
+        answers.clear_answer()?;
+        let warm = answers.next_under(&alternate, answers.store)?;
+        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
+        let fresh = answers.next_under(&alternate, fresh_store.path())?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+        answers.assert_answer_read(&second_target)?;
+
+        fs::remove_file(alternate.join("historic"))?;
+        symlink(&first_target, alternate.join("historic"))?;
+        answers.clear_answer()?;
+        let warm = answers.next_under(&alternate, answers.store)?;
+        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
+        let fresh = answers.next_under(&alternate, fresh_store.path())?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+        answers.assert_answer_read(&first_target)?;
+
+        let current_tip = git(answers.root, &["rev-parse", "HEAD"])?;
+        let shallow = answers.root.join(".git/shallow");
+        fs::write(
+            &shallow,
+            format!(
+                "{current_tip}
+"
+            ),
+        )?;
+        answers.clear_answer()?;
+        let warm = answers.next(answers.unit)?;
+        let fresh = answers.next_without_store()?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+        assert_eq!(
+            answers.answer_count()?,
+            0,
+            "shallow document history stored an answer"
+        );
+        fs::remove_file(shallow)?;
+
+        answers.check_document_history_ref_change(&current_tip)
+    })
+}
+
+impl StoredAnswers<'_> {
+    fn check_document_history_ref_change(&self, current_tip: &str) -> TestResult<()> {
+        let next_tip = git(
+            self.root,
+            &[
+                "commit-tree",
+                "HEAD^{tree}",
+                "-p",
+                current_tip,
+                "-m",
+                "Move the log input ref",
+            ],
+        )?;
+        let raced = self.read_during_history_ref_change(&next_tip, "")?;
+        let fresh = self.next_without_store()?;
+        assert_eq!(raced.status, fresh.status);
+        assert_eq!(raced.stdout, fresh.stdout);
+        assert_eq!(raced.stderr, fresh.stderr);
+        assert_eq!(git(self.root, &["rev-parse", "HEAD"])?, next_tip);
+        let rows: i64 =
+            self.database()?
+                .query_row("SELECT count(*) FROM document_histories", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(rows, 0, "a ref move during the log read stored a history");
+        Ok(())
+    }
+
+    fn read_during_history_ref_change(&self, next_tip: &str, restore: &str) -> TestResult<Output> {
+        self.database()?
+            .execute_batch("DELETE FROM document_histories")?;
+        let bin = self.root.join("git-wrapper");
+        fs::create_dir(&bin)?;
+        let git_script = bin.join("git");
+        fs::write(
+            &git_script,
+            r#"#!/bin/sh
+export PATH="$FIXTURE_GIT_PATH"
+if [ "$1" = "-C" ] && [ "$2" = "$FIXTURE_DOC_REPO" ] &&
+    { [ "$3" = "log" ] || [ "$4" = "log" ]; }; then
+    git -C "$2" update-ref refs/heads/main "$FIXTURE_LOG_REF" || exit
+    if [ -n "$FIXTURE_LOG_RESTORE" ]; then
+        git "$@"
+        status=$?
+        git -C "$2" update-ref refs/heads/main "$FIXTURE_LOG_RESTORE" || exit
+        printf '%s\n' "$FIXTURE_LOG_REF" > "$FIXTURE_DOC_REPO/log-race"
+        exit "$status"
+    fi
+fi
+exec git "$@"
+"#,
+        )?;
+        fs::set_permissions(&git_script, fs::Permissions::from_mode(0o700))?;
+        let path = env::var_os("PATH").ok_or("PATH is unset")?;
+        let search_path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
+        self.clear_answer()?;
+        let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
+        Ok(start(
+            command
+                .env(STATE_DIRECTORY, self.store)
+                .env("PATH", search_path)
+                .env("FIXTURE_GIT_PATH", path)
+                .env("FIXTURE_DOC_REPO", self.root)
+                .env("FIXTURE_LOG_REF", next_tip)
+                .env("FIXTURE_LOG_RESTORE", restore),
+        )?
+        .output_with_input(&[])?)
+    }
+}
+
+#[test]
+fn document_history_reads_the_pinned_commits_during_a_ref_race() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let head = answers.commit_document_baseline()?;
+        let other = answers.commit_document_path("intervening-store")?;
+        let _ = git(answers.root, &["reset", "--hard", "-q", &head])?;
+        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
+        let expected = answers.next_under(&answers.root.join("home"), fresh_store.path())?;
+        let raced = answers.read_during_history_ref_change(&other, &head)?;
+        assert_eq!(
+            fs::read_to_string(answers.root.join("log-race"))?.trim(),
+            other
+        );
+        assert_eq!(git(answers.root, &["rev-parse", "HEAD"])?, head);
+        assert_eq!(raced.status, expected.status);
+        assert_eq!(raced.stdout, expected.stdout);
+        assert_eq!(raced.stderr, expected.stderr);
+        assert_eq!(answers.document_history_paths()?, BTreeSet::new());
+        Ok(())
+    })
+}
+
+#[test]
+fn document_history_rechecks_patch_inputs() -> TestResult<()> {
+    with_follow_memo(|answers| {
+        let head = answers.commit_document_baseline()?;
+        let former = answers.commit_document_path("historic-store")?;
+        let _ = git(answers.root, &["update-ref", "refs/heads/former", &former])?;
+        let _ = git(answers.root, &["reset", "--hard", "-q", &head])?;
+        let info = answers.root.join(".git/info/attributes");
+        let global = answers.root.join("global-attributes");
+        let _ = git(
+            answers.root,
+            &[
+                "config",
+                "core.attributesFile",
+                global.to_str().ok_or("attribute path is not UTF-8")?,
+            ],
+        )?;
+        let expected = BTreeSet::from(["~/historic-store".to_owned()]);
+        for attributes in [info, global] {
+            fs::create_dir_all(attributes.parent().ok_or("no attributes folder")?)?;
+            answers.clear_answer()?;
+            let output = answers.next(answers.unit)?;
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(answers.document_history_paths()?, expected);
+            fs::write(&attributes, "production.md -diff\n")?;
+            let warm = answers.next(answers.unit)?;
+            let fresh = answers.next_without_store()?;
+            assert_eq!(warm.status, fresh.status);
+            assert_eq!(warm.stdout, fresh.stdout);
+            assert_eq!(warm.stderr, fresh.stderr);
+            assert_eq!(answers.document_history_paths()?, BTreeSet::new());
+            fs::remove_file(attributes)?;
+        }
+        Ok(())
+    })
+}
+
+impl StoredAnswers<'_> {
+    fn commit_document_baseline(&self) -> TestResult<String> {
+        let _ = git(self.root, &["add", "--", "production.md"])?;
+        let _ = git(self.root, &["commit", "-qm", "Record the current document"])?;
+        git(self.root, &["rev-parse", "HEAD"])
+    }
+
+    fn commit_document_path(&self, folder: &str) -> TestResult<String> {
+        let doc = self.root.join("production.md");
+        let text = fs::read_to_string(&doc)?;
+        fs::write(&doc, format!("{text}\n- **Proposals:** `~/{folder}`\n"))?;
+        let _ = git(self.root, &["add", "--", "production.md"])?;
+        let _ = git(self.root, &["commit", "-qm", "Record a proposal store"])?;
+        git(self.root, &["rev-parse", "HEAD"])
+    }
+
+    fn document_history_paths(&self) -> TestResult<BTreeSet<String>> {
+        let paths: String = self.database()?.query_row(
+            "SELECT folders FROM document_histories WHERE document = ?1",
+            [self.root.join("production.md").to_string_lossy()],
+            |row| row.get(0),
+        )?;
+        Ok(serde_json::from_str(&paths)?)
+    }
+}
+
+fn with_follow_memo(check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>) -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+        return Ok(());
+    };
+    let fixture = fixture_tempdir("cargo-style-follow-memo-");
+    let root = fixture.path();
+    let case = oracle_cases(&checkout, root, "followed-rename-new-build-time")?
+        .into_iter()
+        .next()
+        .ok_or("no follow fixture")?;
+    let answers = StoredAnswers {
+        root,
+        directory: &root.join(&case.name),
+        unit: &case.unit,
+        store: &root.join("store"),
+    };
+    Connection::open(answers.directory.join("ledger.sqlite"))?.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ledger_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+         INSERT OR IGNORE INTO ledger_revision VALUES (1, 1);",
+    )?;
+    let output = answers.next(answers.unit)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    answers.mark_follow_memo()?;
+    check(&answers)
+}
+
+impl StoredAnswers<'_> {
+    fn check_built_and_approval_inputs(&self, ledger: &Connection) -> TestResult<()> {
+        let proposal: String = ledger.query_row(
+            "SELECT proposal FROM held_findings WHERE state = 'filed'",
+            [],
+            |row| row.get(0),
+        )?;
+        let proposal = PathBuf::from(proposal);
+        let prior = proposal.with_file_name("memo-approval.md");
+        let approved = fs::read_to_string(&proposal)?;
+        let assignment = format!("unit: {}\n", self.unit);
+        assert!(approved.contains(&assignment));
+        fs::write(&prior, approved.replace(&assignment, ""))?;
+        for (id, created) in [
+            ("memo-built-first", "2020-01-01"),
+            ("memo-built-second", "2020-01-02"),
+        ] {
+            let inserted = ledger.execute(
+                "INSERT INTO held_findings (finding_id, rule, path, line, text, kind, before, after,
+                 rule_blob, ticket, state, proposal, created_at, updated_at, anchor_commit)
+                 SELECT ?1, rule, path, line, text, 'restructure', before, after, rule_blob, ticket, 'built',
+                        ?2, ?3, updated_at, anchor_commit FROM held_findings WHERE state = 'filed'",
+                [id, prior.to_str().ok_or("proposal path is not UTF-8")?, created],
+            )?;
+            assert_eq!(inserted, 1);
+        }
+        self.mark_follow_memo()?;
+        self.check_follow_memo(FollowMemoResult::Replaced)?;
+
+        self.mark_follow_memo()?;
+        let moved = ledger.execute(
+            "UPDATE held_findings SET created_at = '2020-01-03' WHERE finding_id = 'memo-built-first'", [],
+        )?;
+        assert_eq!(moved, 1);
+        self.check_follow_memo(FollowMemoResult::Replaced)?;
+
+        self.mark_follow_memo()?;
+        fs::write(prior, approved)?;
+        self.check_follow_memo(FollowMemoResult::Replaced)
+    }
+
+    fn next_under(&self, home: &Path, state: &Path) -> TestResult<Output> {
+        let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
+        Ok(start(command.env("HOME", home).env(STATE_DIRECTORY, state))?.output_with_input(&[])?)
+    }
+
+    fn answer_count(&self) -> TestResult<i64> {
+        Ok(self
+            .database()?
+            .query_row("SELECT count(*) FROM next_answers", [], |row| row.get(0))?)
+    }
+
+    fn assert_answer_read(&self, path: &Path) -> TestResult<()> {
+        let reads: String = self.database()?.query_row(
+            "SELECT reads FROM next_answers WHERE unit = ?1",
+            [self.unit],
+            |row| row.get(0),
+        )?;
+        assert!(
+            reads.contains(path.to_str().ok_or("path is not UTF-8")?),
+            "{reads}"
+        );
+        Ok(())
+    }
+
+    fn clear_answer(&self) -> TestResult<()> {
+        self.database()?.execute_batch("DELETE FROM next_answers")?;
+        Ok(())
+    }
+
+    fn memo_tip(&self) -> TestResult<String> {
+        Ok(self
+            .database()?
+            .query_row("SELECT tip FROM follow_memos", [], |row| row.get(0))?)
+    }
+
+    fn memo_path(&self) -> TestResult<String> {
+        let ledger = Connection::open(self.directory.join("ledger.sqlite"))?;
+        Ok(ledger.query_row("SELECT path FROM held_findings", [], |row| row.get(0))?)
+    }
+
+    fn memo_reads(&self) -> TestResult<Value> {
+        let reads: String =
+            self.database()?
+                .query_row("SELECT reads FROM follow_memos", [], |row| row.get(0))?;
+        Ok(serde_json::from_str(&reads)?)
+    }
+
+    fn add_memo_read(&self, read: Value) -> TestResult<()> {
+        let mut reads = self.memo_reads()?;
+        reads["tip"]
+            .as_array_mut()
+            .ok_or("no tip reads")?
+            .push(read);
+        let changed = self
+            .database()?
+            .execute("UPDATE follow_memos SET reads = ?1", [reads.to_string()])?;
+        assert_eq!(changed, 1);
+        Ok(())
+    }
+
+    fn mark_follow_memo(&self) -> TestResult<()> {
+        let changed = self.database()?.execute(
+            "UPDATE follow_memos SET result = CAST(json_set(CAST(result AS TEXT), '$.memo_probe', 1) AS BLOB)",
+            [],
+        )?;
+        assert_eq!(changed, 1, "one memo for the followed finding");
+        Ok(())
+    }
+
+    #[track_caller]
+    fn check_follow_memo(&self, expected: FollowMemoResult) -> TestResult<()> {
+        self.clear_answer()?;
+        let warm = self.next(self.unit)?;
+        let fresh = self.next_without_store()?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stderr, fresh.stderr);
+        assert_eq!(warm.stdout, fresh.stdout);
+        let database = self.database()?;
+        let (rows, marked): (i64, i64) = database.query_row(
+            "SELECT count(*), count(json_extract(CAST(result AS TEXT), '$.memo_probe')) FROM follow_memos",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        match expected {
+            FollowMemoResult::Reused | FollowMemoResult::Bypassed => {
+                assert_eq!((rows, marked), (1, 1));
+            },
+            FollowMemoResult::Replaced => assert_eq!(
+                (rows, marked),
+                (1, 0),
+                "{}",
+                String::from_utf8_lossy(&warm.stderr)
+            ),
+            FollowMemoResult::Deleted => assert_eq!((rows, marked), (0, 0)),
+        }
+        Ok(())
+    }
+
+    fn sync_to(&self, tip: &str) -> TestResult<()> {
+        let repo = self.directory.join("repo");
+        for name in ["HEAD", "refs/heads/main", "refs/heads/style/main"] {
+            let _ = git(&repo, &["update-ref", name, tip])?;
+        }
+        for name in ["refs/remotes/origin/main", "refs/remotes/origin/style/main"] {
+            if git(&repo, &["rev-parse", "--verify", name]).is_ok() {
+                let _ = git(&repo, &["update-ref", name, tip])?;
+            }
+        }
+        let _ = git(&repo, &["reset", "--hard", "-q", tip])?;
+        let ledger = Connection::open(self.directory.join("ledger.sqlite"))?;
+        let updated = ledger.execute("UPDATE sync SET tip = ?1", [tip])?;
+        assert_eq!(updated, 1);
+        Ok(())
+    }
+
+    fn commit_after(
+        &self,
+        parent: &str,
+        message: &str,
+        files: &[(&str, &str)],
+    ) -> TestResult<String> {
+        let repo = self.directory.join("repo");
+        let _ = git(&repo, &["reset", "--hard", "-q", parent])?;
+        for &(path, text) in files {
+            let file = repo.join(path);
+            if let Some(directory) = file.parent() {
+                fs::create_dir_all(directory)?;
+            }
+            fs::write(&file, text)?;
+            let _ = git(&repo, &["add", "--", path])?;
+        }
+        let tree = git(&repo, &["write-tree"])?;
+        git(&repo, &["commit-tree", &tree, "-p", parent, "-m", message])
+    }
+}
+
 /// A reply that only a stored answer can give.
 const STORED_MARK: &str = r#"{"stored":"mark"}"#;
 const STORED_MARK_LINE: &[u8] = b"{\"stored\":\"mark\"}\n";
@@ -644,7 +1534,7 @@ const STORED_MARK_LINE: &[u8] = b"{\"stored\":\"mark\"}\n";
 #[derive(Clone, Copy, Debug)]
 enum AnswerInput {
     StateFile,
-    StaffFile,
+    StaffParent,
     LedgerRevision,
     BranchTip,
     DamagedRow,
@@ -692,7 +1582,7 @@ impl StoredAnswers<'_> {
     fn change(&self, input: AnswerInput) -> TestResult<()> {
         match input {
             AnswerInput::StateFile => append_line(&self.directory.join("state.json")),
-            AnswerInput::StaffFile => append_line(&self.root.join("staff.json")),
+            AnswerInput::StaffParent => self.change_staff_field("parent", Value::Null),
             AnswerInput::LedgerRevision => {
                 let _ = Connection::open(self.directory.join("ledger.sqlite"))?
                     .execute("UPDATE ticket_counter SET value = value WHERE id = 1", [])?;
@@ -712,6 +1602,20 @@ impl StoredAnswers<'_> {
                 Ok(())
             },
         }
+    }
+
+    fn change_staff_field(&self, field: &str, value: Value) -> TestResult<()> {
+        let path = self.root.join("staff.json");
+        let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let row = staff["rows"]
+            .as_array_mut()
+            .ok_or("no staff rows")?
+            .iter_mut()
+            .find(|row| row["id"] == self.unit)
+            .ok_or("no staff row for the unit")?;
+        assert_ne!(row[field], value, "{field} must change");
+        row[field] = value;
+        Ok(fs::write(path, serde_json::to_vec(&staff)?)?)
     }
 
     /// Move one ref that the stored answer resolved to a new commit with the same tree.

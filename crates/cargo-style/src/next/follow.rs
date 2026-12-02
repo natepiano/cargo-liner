@@ -14,6 +14,8 @@ use super::constants::GITHUB_SSH_PREFIX;
 use super::constants::NOTHING_LEFT;
 use super::decisions::DecisionFiles;
 use super::decisions::DecisionPreflight;
+use super::follow_memo::FollowMemos;
+use super::follow_memo::MemoRecall;
 use super::reply::Effect;
 use super::reply::FollowedFinding;
 use super::reply::Note;
@@ -44,6 +46,7 @@ use crate::relocation_ledger::LinkedBuild;
 use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::SiteRows;
+use crate::tip_reads;
 use crate::tokenizer;
 
 #[derive(Default)]
@@ -222,29 +225,34 @@ impl FollowInputs<'_> {
                 }),
         );
         let built = self.built.ordered(connection, &positions)?.to_vec();
+        let mut memos = FollowMemos::load(source, pins, &approvals, &built);
         let mut reader = RuleFindingReader::new(pins.clone(), approvals, built);
-        ids.into_iter()
-            .filter_map(|id| {
-                let index = *positions.get(id.as_str())?;
-                let site = self.held.get(&id)?;
-                Some(
-                    reader
-                        .declaration(site, tip, source)
-                        .map(|(anchor, answer, outside)| {
-                            (
-                                index,
-                                FollowedFinding {
-                                    finding_id: id,
-                                    anchor,
-                                    answer,
-                                    outside_refusal: outside.refusal_line(),
-                                },
-                            )
-                        })
-                        .map_err(QueueError::from),
-                )
-            })
-            .collect()
+        let mut followed = Vec::new();
+        for id in ids {
+            let (Some(&index), Some(site)) = (positions.get(id.as_str()), self.held.get(&id))
+            else {
+                continue;
+            };
+            let key = memos.key(site);
+            if let MemoRecall::Hit(item) = memos.recall(source, &id, &key, tip) {
+                followed.push((index, *item));
+                continue;
+            }
+            tip_reads::start(tip);
+            let read = reader.declaration(site, tip, source);
+            let reads = tip_reads::finish();
+            let (anchor, answer, outside) = read?;
+            let item = FollowedFinding {
+                finding_id: id,
+                anchor,
+                answer,
+                outside_refusal: outside.refusal_line(),
+            };
+            memos.keep(key, tip, reads, &item);
+            followed.push((index, item));
+        }
+        memos.store(source);
+        Ok(followed)
     }
 
     fn check_decisions(&mut self, followed: &[(usize, FollowedFinding)], run: &mut FollowRun) {

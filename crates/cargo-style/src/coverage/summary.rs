@@ -107,7 +107,7 @@ impl CellSummary {
         })
     }
 
-    /// The stored summary, when one exists under the key and its commit resolutions hold.
+    /// The stored summary when its commit resolutions and comparison blobs still hold.
     pub(super) fn cached(
         &self,
         source: &mut FindingSource<'_>,

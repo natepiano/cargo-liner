@@ -15,9 +15,7 @@ pub(super) struct LinkId(ArenaIndex);
 /// The folder that carries the bytes of a hard-linked file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Charge {
-    /// A name of the file is not known here. Its folder was read when the file
-    /// had one name, so that folder's own bytes hold the file, or its folder is
-    /// not read yet.
+    /// The tree has no name for the file.
     Nobody,
     Folder {
         folder: FolderId,
@@ -43,11 +41,11 @@ struct LinkedFile {
 impl LinkedFile {
     fn charge(&self) -> Charge {
         match self.holders.first() {
-            Some(&folder) if self.holders.len() >= self.link_count as usize => Charge::Folder {
+            Some(&folder) => Charge::Folder {
                 folder,
                 bytes: self.bytes,
             },
-            Some(_) | None => Charge::Nobody,
+            None => Charge::Nobody,
         }
     }
 }
@@ -85,12 +83,19 @@ impl LinkTable {
     }
 
     /// One folder for each known name of the file `file_handle`.
-    #[cfg(test)]
     pub(super) fn holders(&self, file_handle: FileHandle) -> &[FolderId] {
         self.by_handle
             .get(&file_handle)
             .and_then(|link| self.files.get(link.0))
             .map_or(&[], |file| &file.holders)
+    }
+
+    /// Check for names outside the table after a folder scan.
+    pub(super) fn has_unlisted_names(&self, handle: FileHandle) -> bool {
+        self.by_handle
+            .get(&handle)
+            .and_then(|link| self.files.get(link.0))
+            .is_some_and(|file| file.holders.len() < file.link_count as usize)
     }
 
     /// Record one more name of `link` in `folder`.

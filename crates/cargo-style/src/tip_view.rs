@@ -23,8 +23,10 @@ use crate::finding_source::TreeEntry;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
 use crate::sites;
+use crate::tip_reads;
 
 pub(crate) struct RepositoryTip {
+    commit:     String,
     entries:    Rc<TreeEntries>,
     crates:     Vec<String>,
     rust_files: BTreeMap<String, String>,
@@ -80,6 +82,7 @@ impl RepositoryTip {
             .map(|(path, entry)| (path.clone(), entry.object.clone()))
             .collect();
         Ok(TipReading::Read(Self {
+            commit: commit.to_owned(),
             entries,
             crates,
             rust_files,
@@ -87,12 +90,14 @@ impl RepositoryTip {
     }
 
     pub(crate) fn entry(&self, path: &str) -> Option<&TreeEntry> {
+        tip_reads::path(&self.commit, path);
         self.entries
             .get(path)
             .filter(|entry| entry.kind != EntryKind::Directory)
     }
 
     pub(crate) fn blob(&self, path: &str) -> Option<&str> {
+        tip_reads::path(&self.commit, path);
         self.rust_files.get(path).map(String::as_str).or_else(|| {
             self.entry(path)
                 .filter(|entry| entry.kind == EntryKind::Blob)
@@ -112,15 +117,20 @@ impl RepositoryTip {
     }
 
     pub(crate) fn rust_paths(&self) -> impl Iterator<Item = &str> {
+        tip_reads::whole(&self.commit);
         self.rust_files.keys().map(String::as_str)
     }
 
-    pub(crate) fn has_rust_path(&self, path: &str) -> bool { self.rust_files.contains_key(path) }
+    pub(crate) fn has_rust_path(&self, path: &str) -> bool {
+        tip_reads::path(&self.commit, path);
+        self.rust_files.contains_key(path)
+    }
 
     pub(crate) fn crate_rust_paths<'a>(
         &'a self,
         crate_name: &'a str,
     ) -> impl Iterator<Item = &'a str> {
+        tip_reads::folder(&self.commit, crate_name);
         self.entries
             .iter()
             .filter(move |(path, entry)| {
@@ -141,6 +151,7 @@ impl RepositoryTip {
             return std::iter::once(path)
                 .chain(paths.iter().map(String::as_str))
                 .map(|name| {
+                    tip_reads::path(&self.commit, name);
                     self.entries
                         .get_key_value(name)
                         .filter(|(_, entry)| entry.kind == EntryKind::Blob)
@@ -159,6 +170,16 @@ impl RepositoryTip {
         let crate_dir = self.crate_of(path);
         let directory = parent(path);
         let parent_module = format!("{directory}.rs");
+        // A workspace manifest change drops every record, so the manifest scope records nothing.
+        match scope {
+            InputScope::File => tip_reads::path(&self.commit, path),
+            InputScope::Module => {
+                tip_reads::folder(&self.commit, directory);
+                tip_reads::path(&self.commit, &parent_module);
+            },
+            InputScope::Manifest => {},
+            InputScope::Crate => tip_reads::folder(&self.commit, crate_dir),
+        }
         Ok(self
             .entries
             .iter()
@@ -191,6 +212,7 @@ impl RepositoryTip {
         match scope {
             FingerprintSource::FileBlob(path) => return Ok(inputs[path].object.clone()),
             FingerprintSource::CrateTree(directory) => {
+                tip_reads::folder(&self.commit, directory);
                 if directory != "."
                     && let Some(entry) = self.entries.get(directory)
                 {
@@ -216,6 +238,8 @@ pub(crate) enum FingerprintSource<'a> {
 }
 
 pub(crate) fn is_rust_path(path: &str) -> bool { path.as_bytes().ends_with(b".rs") }
+
+pub(crate) fn is_markdown_path(path: &str) -> bool { path.as_bytes().ends_with(b".md") }
 
 pub(crate) fn under(path: &str, directory: &str) -> bool {
     directory == "."

@@ -166,6 +166,19 @@ impl ReservationScope {
         antichain::contains(self, other, path_case)
     }
 
+    /// Return whether the scope contains this Git path under the repository case policy.
+    pub(crate) fn contains_file_path(&self, path: &[u8], path_case: PathCase) -> bool {
+        self.covers_path_by(path, |scope_component, path_component| {
+            let (Ok(scope_component), Ok(path_component)) = (
+                str::from_utf8(scope_component),
+                str::from_utf8(path_component),
+            ) else {
+                return false;
+            };
+            path_case.component_eq(scope_component, path_component)
+        })
+    }
+
     /// Spell each path component so two scopes share a path exactly when their keys are equal.
     pub(crate) fn component_keys(&self, path_case: PathCase) -> Vec<String> {
         antichain::component_keys(self, path_case)
