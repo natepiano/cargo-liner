@@ -28,6 +28,8 @@ use sha2::Digest as _;
 use sha2::Sha256;
 
 use crate::facts;
+use crate::next::DecisionStaff;
+use crate::tip_reads;
 
 /// One input read outside Git and the ledger, with what the read gave.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +39,11 @@ pub(crate) enum OutsideRead {
     File {
         path:    String,
         content: ReadResult,
+    },
+    /// The staff fields that proposal selection reads.
+    DecisionStaff {
+        path:       String,
+        projection: String,
     },
     /// The names and kinds of the entries of a folder.
     Folder {
@@ -162,6 +169,7 @@ pub(crate) fn finish() -> RecordedReads {
 
 /// Mark the current record as one that no later request can check.
 pub(crate) fn unrecordable() {
+    tip_reads::outside();
     let mut recording = recording();
     if matches!(*recording, Recording::On(_)) {
         *recording = Recording::Unrecordable;
@@ -171,7 +179,10 @@ pub(crate) fn unrecordable() {
 /// Read each recorded input again, and stop at the first one that gives a different result.
 /// The reads run in parallel: the program reads wait on child processes.
 pub(crate) fn check(reads: &[OutsideRead]) -> ReadCheck {
-    if reads.par_iter().all(|read| read.again() == *read) {
+    if reads
+        .par_iter()
+        .all(|read| read.again().as_ref() == Some(read))
+    {
         ReadCheck::Unchanged
     } else {
         ReadCheck::Changed
@@ -191,6 +202,15 @@ pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
 
 pub(crate) fn read_to_string(path: &Path) -> io::Result<String> {
     String::from_utf8(read(path)?).map_err(|error| io::Error::new(ErrorKind::InvalidData, error))
+}
+
+pub(crate) fn record_decision_staff(path: &Path, staff: &DecisionStaff) {
+    record(|| {
+        Some(OutsideRead::DecisionStaff {
+            path:       text(path)?,
+            projection: decision_staff_digest(staff)?,
+        })
+    });
 }
 
 pub(crate) fn read_dir(path: &Path) -> io::Result<Vec<FolderEntry>> {
@@ -282,14 +302,6 @@ pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
     run(command, Capture::StatusAndOutput)
 }
 
-/// Run a program whose standard output another, cheaper program proves: equal output of
-/// `proof` gives equal output of `command`. Only `proof` is recorded, and it runs first, so a
-/// change between the two runs makes a later check fail, never pass.
-pub(crate) fn output_proved_by(command: &mut Command, proof: &mut Command) -> io::Result<Output> {
-    let _proof = run(proof, Capture::StatusAndOutput);
-    command.stdin(Stdio::null()).output()
-}
-
 /// Run a program that reads no standard input and writes nothing that the caller reads.
 pub(crate) fn status(command: &mut Command) -> io::Result<ExitStatus> {
     let _ = command.stdout(Stdio::null()).stderr(Stdio::null());
@@ -322,11 +334,18 @@ fn run(command: &mut Command, capture: Capture) -> io::Result<Output> {
 
 impl OutsideRead {
     /// The same read, made now.
-    fn again(&self) -> Self {
-        match self {
+    fn again(&self) -> Option<Self> {
+        Some(match self {
             Self::File { path, .. } => Self::File {
                 path:    path.clone(),
                 content: read_result(fs::read(path).as_deref().map_err(io::Error::kind)),
+            },
+            Self::DecisionStaff { path, .. } => {
+                let staff = DecisionStaff::read_local(Path::new(path)).ok()?;
+                Self::DecisionStaff {
+                    path:       path.clone(),
+                    projection: decision_staff_digest(&staff)?,
+                }
             },
             Self::Folder { path, .. } => Self::Folder {
                 path:    path.clone(),
@@ -395,7 +414,7 @@ impl OutsideRead {
                     ),
                 }
             },
-        }
+        })
     }
 }
 
@@ -406,6 +425,7 @@ fn recording() -> MutexGuard<'static, Recording> {
 /// Add one read to the record. A read that `build` cannot express, such as a path that is not
 /// UTF-8, makes the record unrecordable.
 fn record(build: impl FnOnce() -> Option<OutsideRead>) {
+    tip_reads::outside();
     if !matches!(*recording(), Recording::On(_)) {
         return;
     }
@@ -427,6 +447,10 @@ fn variable_result(value: Option<&OsStr>) -> ReadResult {
 }
 
 fn digest(bytes: &[u8]) -> String { facts::hexadecimal(&Sha256::digest(bytes)) }
+
+fn decision_staff_digest(staff: &DecisionStaff) -> Option<String> {
+    serde_json::to_vec(staff).ok().map(|bytes| digest(&bytes))
+}
 
 fn read_result(result: Result<&[u8], ErrorKind>) -> ReadResult {
     match result {

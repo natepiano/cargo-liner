@@ -19,6 +19,7 @@ use crate::ledger_read::LedgerReadFailure;
 use crate::rename_admission::BindingRename;
 use crate::rename_admission::OwnedRename;
 
+#[derive(Hash)]
 pub(crate) enum BuildComparison {
     NotBinding,
     NoBase,
@@ -29,12 +30,14 @@ pub(crate) enum BuildComparison {
     },
 }
 
+#[derive(Hash)]
 pub(crate) struct TicketComparison {
     pub(crate) id:      String,
     pub(crate) base:    String,
     pub(crate) members: Vec<TicketRename>,
 }
 
+#[derive(Hash)]
 pub(crate) struct TicketRename {
     pub(crate) kind:   String,
     pub(crate) before: String,

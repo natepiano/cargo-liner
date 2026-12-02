@@ -2,7 +2,6 @@
 //! the outside-rename answer.
 
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use super::approvals::ApprovalSnapshot;
@@ -24,6 +23,7 @@ use crate::declaration_source::DeclarationFile;
 use crate::declaration_source::SourceLocation;
 use crate::declarations::DeclaredItem;
 use crate::declarations::ImplMembership;
+use crate::finding_source::ChangedPaths;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::NamingSearch;
@@ -59,7 +59,7 @@ pub(super) struct Branches<'a, 's> {
     pub(super) read:       &'a str,
     pub(super) tip_commit: &'a str,
     pub(super) tip:        Rc<RepositoryTip>,
-    pub(super) changed:    Rc<HashSet<String>>,
+    pub(super) changed:    ChangedPaths,
 }
 
 /// Why a finding's declaration reading stopped before its outcome.

@@ -12,7 +12,7 @@ use super::TestResult;
 pub(crate) struct StoredSummary {
     pub(crate) request: String,
     pub(crate) key:     String,
-    commits:            String,
+    pub(crate) commits: String,
     pub(crate) summary: Vec<u8>,
 }
 
@@ -74,10 +74,12 @@ pub(crate) fn set_summaries(database: &Path, summary: &[u8]) -> TestResult<()> {
     Ok(())
 }
 
-/// Replace the recorded commit resolutions of every stored cell summary.
+/// Replace the commit resolutions and keep the comparison blobs of each summary.
 pub(crate) fn set_commits(database: &Path, commits: &str) -> TestResult<()> {
-    let _ =
-        Connection::open(database)?.execute("UPDATE cell_summaries SET commits = ?1", [commits])?;
+    let _ = Connection::open(database)?.execute(
+        "UPDATE cell_summaries SET commits = json_set(commits, '$.commits', json(?1))",
+        [commits],
+    )?;
     Ok(())
 }
 

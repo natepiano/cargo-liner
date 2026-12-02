@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
+use serde::Deserialize;
 use serde::Serialize;
 use serde::Serializer;
 use serde_json::Error as JsonError;
@@ -50,7 +51,7 @@ pub(crate) enum OriginalSite {
     NeedsJudgment(SiteRefusal),
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SourceCoordinate {
     path: String,
     line: usize,
@@ -64,7 +65,7 @@ impl SourceCoordinate {
     pub(crate) const fn line(&self) -> usize { self.line }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) enum SiteRefusal {
     #[serde(rename = "not an open Rust finding")]
     NotOpenRust,
