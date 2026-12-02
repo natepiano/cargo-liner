@@ -1,5 +1,6 @@
 use super::constants::CONFIG_HANDLERS;
 use crate::config::CargoPortConfig;
+use crate::config::NonRustInclusion;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ConfigKey {
@@ -146,8 +147,10 @@ pub(super) const fn mark_include_non_rust(
         return;
     }
 
-    let enabling_non_rust = !old.tui.include_non_rust.includes_non_rust()
-        && new.tui.include_non_rust.includes_non_rust();
+    let enabling_non_rust = matches!(
+        (old.tui.include_non_rust, new.tui.include_non_rust),
+        (NonRustInclusion::Exclude, NonRustInclusion::Include)
+    );
     if enabling_non_rust && !context.non_rust_cache.is_present() {
         actions.tree.escalate(TreeReaction::FullRescan);
     } else {

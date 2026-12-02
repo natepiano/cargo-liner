@@ -2293,7 +2293,7 @@ impl ProjectList {
         let result = expanded.press_row(self, &row);
         self.expanded = expanded;
         if matches!(result, RowPressResult::Toggled(_)) {
-            self.recompute_visibility(include_non_rust.includes_non_rust());
+            self.recompute_visibility(bool::from(include_non_rust));
         }
         result
     }

@@ -176,7 +176,7 @@ fn confirm_finder(app: &mut App) {
 
     // `project_list.select_project_in_tree` selects `item.project_path` before any target or
     // pull-request navigation.
-    let include_non_rust = app.config.include_non_rust().includes_non_rust();
+    let include_non_rust = bool::from(app.config.include_non_rust());
     app.project_list
         .select_project_in_tree(finder_item.project_path.as_path(), include_non_rust);
     app.record_selection_choice();

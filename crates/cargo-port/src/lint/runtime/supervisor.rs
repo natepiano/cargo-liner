@@ -132,7 +132,7 @@ fn spawn_with_timing(
     background_tx: Sender<BackgroundMsg>,
     timing: LintTiming,
 ) -> SpawnResult {
-    if !cargo_port_config.lint.enabled.is_enabled() {
+    if !bool::from(cargo_port_config.lint.enabled) {
         return SpawnResult {
             handle:                  None,
             warning:                 None,

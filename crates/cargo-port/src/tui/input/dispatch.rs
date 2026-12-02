@@ -28,6 +28,8 @@ use tui_pane::SLOW_INPUT_EVENT_MS;
 use tui_pane::ScrollDirection;
 
 use super::editor_terminal;
+use crate::config::NavigationKeys;
+use crate::config::ScrollDirection as ScrollInversion;
 use crate::tui::app::App;
 use crate::tui::app::ConfirmAction;
 use crate::tui::app::ConfirmationAcceptance;
@@ -278,7 +280,7 @@ fn dispatch_framework_overlay_key(app: &mut App, bind: &KeyBind, normalized: &Ke
 /// consumed. Caller guards on Output focus and non-text-input mode.
 fn dispatch_output_selection_gesture(app: &mut App, raw: &KeyEvent) -> bool {
     let code = raw.code;
-    if app.config.navigation_keys().uses_vim()
+    if app.config.navigation_keys() == NavigationKeys::ArrowsAndVim
         && code == KeyCode::Char('V')
         && !raw.modifiers.contains(KeyModifiers::CONTROL)
         && !raw.modifiers.contains(KeyModifiers::ALT)
@@ -547,7 +549,9 @@ fn normalize_nav(app: &App, raw: &KeyEvent) -> KeyEvent {
                 | PaneBehavior::Toasts
         );
 
-    let code = if raw.modifiers == KeyModifiers::NONE && app.config.navigation_keys().uses_vim() {
+    let code = if raw.modifiers == KeyModifiers::NONE
+        && app.config.navigation_keys() == NavigationKeys::ArrowsAndVim
+    {
         if folds_horizontal {
             match raw.code {
                 KeyCode::Char('h' | 'k') => KeyCode::Up,
@@ -661,7 +665,7 @@ fn handle_output_drag(app: &mut App, column: u16, row: u16) {
 }
 
 fn scroll_pane_at(app: &mut App, column: u16, row: u16, direction: ScrollDirection) {
-    let direction = if app.config.invert_scroll().is_inverted() {
+    let direction = if app.config.invert_scroll() == ScrollInversion::Inverted {
         match direction {
             ScrollDirection::Up => ScrollDirection::Down,
             ScrollDirection::Down => ScrollDirection::Up,
@@ -813,7 +817,7 @@ fn handle_mouse_click(app: &mut App, column: u16, row: u16, mode: ClickMode) {
     }
 }
 pub fn dispatch_project_list_action(action: ProjectListAction, app: &mut App) {
-    let include_non_rust = app.config.include_non_rust().includes_non_rust();
+    let include_non_rust = bool::from(app.config.include_non_rust());
     match action {
         ProjectListAction::ExpandAll => app.project_list.expand_all(include_non_rust),
         ProjectListAction::CollapseAll => app.project_list.collapse_all(include_non_rust),
@@ -905,12 +909,12 @@ mod tests {
             keymap.dispatch_framework_global(action, &mut app);
             app.overlays.set_inline_error("previous settings error");
 
-            let down = if inversion.is_inverted() {
+            let down = if inversion == ScrollInversion::Inverted {
                 MouseEventKind::ScrollUp
             } else {
                 MouseEventKind::ScrollDown
             };
-            let up = if inversion.is_inverted() {
+            let up = if inversion == ScrollInversion::Inverted {
                 MouseEventKind::ScrollDown
             } else {
                 MouseEventKind::ScrollUp

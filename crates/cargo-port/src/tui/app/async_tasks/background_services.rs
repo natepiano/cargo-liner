@@ -10,6 +10,7 @@ use tui_pane::PERF_LOG_TARGET;
 
 use super::constants::CRATES_IO_FETCH_WORKERS;
 use crate::config::CratesIoReleaseGroupConfig;
+use crate::config::WorkspaceMemberInclusion;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::Package;
@@ -456,7 +457,8 @@ fn collect_plan_children(
     ) {
         let workspace_group = workspace.crates_io_name().and_then(|name| {
             release_groups.iter().find(|release_group| {
-                release_group.includes_workspace_members() && release_group.representative == name
+                release_group.workspace_members == WorkspaceMemberInclusion::Include
+                    && release_group.representative == name
             })
         });
         push_entry(workspace, plan, workspace_group, release_groups);

@@ -94,6 +94,6 @@ impl Drop for TreeMutation<'_> {
     fn drop(&mut self) {
         self.panes.clear_for_tree_change();
         self.projects
-            .recompute_visibility(self.non_rust.includes_non_rust());
+            .recompute_visibility(bool::from(self.non_rust));
     }
 }

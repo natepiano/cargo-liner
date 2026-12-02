@@ -234,7 +234,7 @@ fn project_panel_title_with_counts(
         return project_roots_title("Configure Include dirs in Settings", max_width);
     }
 
-    let include_non_rust = ctx.config.include_non_rust().includes_non_rust();
+    let include_non_rust = bool::from(ctx.config.include_non_rust());
     let selected_root = focused
         .then(|| selected_top_level_node_index(ctx.project_list))
         .flatten();
