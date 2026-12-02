@@ -50,6 +50,15 @@ impl<T> Arena<T> {
         }
     }
 
+    pub(super) fn iter(&self) -> impl Iterator<Item = (ArenaIndex, &T)> {
+        (0..self.next)
+            .zip(&self.slots)
+            .filter_map(|(index, slot)| match slot {
+                Slot::Used(value) => Some((ArenaIndex(index), value)),
+                Slot::Free => None,
+            })
+    }
+
     pub(super) fn remove(&mut self, index: ArenaIndex) -> Option<T> {
         let slot = self.slots.get_mut(index.0 as usize)?;
         match std::mem::replace(slot, Slot::Free) {

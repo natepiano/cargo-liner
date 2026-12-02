@@ -1,18 +1,23 @@
 use std::io;
+use std::mem;
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::path::PathBuf;
 
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use rustix::io::Errno;
 use thiserror::Error;
 
 use super::Drive;
 use crate::file_handle::FileHandle;
 use crate::folder_contents::FolderContents;
+use crate::folder_tree::DetachedFolders;
 use crate::folder_tree::FolderId;
+use crate::folder_tree::FolderLookup;
 use crate::folder_tree::FolderTree;
 use crate::folder_tree::Location;
+use crate::folder_tree::ScanKind;
 
 /// What is left of a [`Walk`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,27 +28,19 @@ pub(super) enum WalkProgress {
 
 /// Why a folder in the tree has no current contents.
 enum FolderIssue {
-    Detached,
-    Moved(PathBuf),
+    MovedOrRemoved,
     Refused { path: PathBuf, source: io::Error },
 }
 
-/// Why a walk could not read all folders.
+/// A read that the drive refused.
 #[derive(Debug, Error)]
-pub(super) enum WalkError {
-    #[error("cannot resolve a folder move at {}", .0.display())]
-    Move(PathBuf),
-    #[error("cannot read folder {}: {source}", .path.display())]
-    Read { path: PathBuf, source: io::Error },
+#[error("cannot read folder {}: {source}", .path.display())]
+pub(super) struct WalkRefusal<'a> {
+    path:   PathBuf,
+    source: &'a io::Error,
 }
 
-/// What [`Walk::scan`] did with a folder.
-enum FolderScan {
-    Applied,
-    NotApplied,
-}
-
-/// The folders to scan, the last one first.
+/// The pending reads and unresolved issues for one walk.
 pub(super) struct Walk {
     pending: Vec<FolderId>,
     unread:  FxHashMap<FolderId, FolderIssue>,
@@ -53,75 +50,119 @@ impl Walk {
     /// Walk the complete drive of `tree`.
     pub(super) fn start(tree: &mut FolderTree) -> Self {
         tree.start_walk();
+        let mut walk = Self::follow();
+        walk.pending.push(tree.root());
+        walk
+    }
+
+    /// Follow new changes without changing the walk number.
+    pub(super) fn follow() -> Self {
         Self {
-            pending: vec![tree.root()],
+            pending: Vec::new(),
             unread:  FxHashMap::default(),
         }
     }
 
-    /// Scan the changed folder `folder` next.
-    #[cfg(test)]
-    fn add(&mut self, folder: FolderId) { self.pending.push(folder); }
-
-    /// Scan again each folder that was not at its path. Call this after the
-    /// scans of one batch of changes: they give the new path.
-    pub(super) fn retry_moved(&mut self) {
+    /// Scan again each folder that was not at its path.
+    fn retry_moved(&mut self) {
         self.unread.retain(|&id, issue| match issue {
             FolderIssue::Refused { .. } => true,
-            FolderIssue::Detached | FolderIssue::Moved(_) => {
+            FolderIssue::MovedOrRemoved => {
                 self.pending.push(id);
                 false
             },
         });
     }
 
-    /// Scan again each folder that the walk could not read.
-    pub(super) fn retry_unread(&mut self) {
+    /// Retry refused reads one time before the completion drain.
+    pub(super) fn retry_refused(&mut self) {
+        self.pending.extend(
+            self.unread.iter().filter_map(|(&id, issue)| {
+                matches!(issue, FolderIssue::Refused { .. }).then_some(id)
+            }),
+        );
+    }
+
+    /// Give a read that the drive still refuses.
+    pub(super) fn result(&self, tree: &FolderTree, mount: &Path) -> Result<(), WalkRefusal<'_>> {
+        for (&id, issue) in &self.unread {
+            if let FolderIssue::Refused { path, source } = issue
+                && matches!(tree.location(id), Location::Reachable { .. })
+            {
+                return Err(WalkRefusal {
+                    path: mount.join(path),
+                    source,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Scan the changed folders before the remaining steps of the full walk.
+    pub(super) fn scan_batch(
+        &mut self,
+        tree: &mut FolderTree,
+        drive: &Drive,
+        folders: FxHashSet<FileHandle>,
+        links: FxHashSet<FileHandle>,
+    ) {
+        let remaining_walk = mem::take(&mut self.pending);
+        self.pending.extend(
+            folders
+                .into_iter()
+                .filter_map(|handle| match tree.find(handle) {
+                    FolderLookup::Known(id) => Some(id),
+                    FolderLookup::UnknownToTree => None,
+                }),
+        );
+        let mut scanned = FxHashSet::default();
+        self.scan_pending(tree, drive, &mut scanned);
+        for link in links {
+            self.scan_link(tree, drive, link, &mut scanned);
+        }
         self.retry_moved();
-        self.pending.extend(self.unread.drain().map(|(id, _)| id));
+        self.scan_pending(tree, drive, &mut FxHashSet::default());
+        self.pending.extend(
+            remaining_walk
+                .into_iter()
+                .filter(|id| !scanned.contains(id)),
+        );
     }
 
-    /// Check the folders that still have no current contents.
-    pub(super) fn result(self, tree: &FolderTree, mount: &Path) -> Result<(), WalkError> {
-        let mut moved = None;
-        for (id, issue) in self.unread {
-            if matches!(tree.location(id), Location::Gone) {
-                continue;
-            }
-            match issue {
-                FolderIssue::Refused { path, source } => {
-                    return Err(WalkError::Read {
-                        path: mount.join(path),
-                        source,
-                    });
-                },
-                FolderIssue::Detached => {
-                    moved.get_or_insert_with(|| mount.to_path_buf());
-                },
-                FolderIssue::Moved(path) => {
-                    moved = Some(mount.join(path));
-                },
-            }
-        }
-        moved.map_or(Ok(()), |path| Err(WalkError::Move(path)))
-    }
-
-    /// Read the link count of the hard-linked file `file_handle` again, from the first
-    /// folder that still has a name of it.
-    #[cfg(test)]
-    fn scan_link(&mut self, tree: &mut FolderTree, drive: &Drive, file_handle: FileHandle) {
-        for holder in tree.holders_of(file_handle) {
-            match self.scan(tree, drive, holder) {
-                FolderScan::Applied if tree.holders_of(file_handle).contains(&holder) => return,
-                FolderScan::Applied | FolderScan::NotApplied => {},
+    /// Scan the holders of a linked file until a read finds a name.
+    fn scan_link(
+        &mut self,
+        tree: &mut FolderTree,
+        drive: &Drive,
+        handle: FileHandle,
+        scanned: &mut FxHashSet<FolderId>,
+    ) {
+        for holder in tree.holders_of(handle) {
+            self.pending.push(holder);
+            self.scan_pending(tree, drive, scanned);
+            if !self.unread.contains_key(&holder) && tree.holders_of(handle).contains(&holder) {
+                return;
             }
         }
     }
 
-    /// Scan one folder.
+    fn scan_pending(
+        &mut self,
+        tree: &mut FolderTree,
+        drive: &Drive,
+        scanned: &mut FxHashSet<FolderId>,
+    ) {
+        while let Some(id) = self.pending.pop() {
+            if scanned.insert(id) {
+                self.scan(tree, drive, id, ScanKind::Change);
+            }
+        }
+    }
+
+    /// Scan one folder during a full walk.
     pub(super) fn step(&mut self, tree: &mut FolderTree, drive: &Drive) -> WalkProgress {
         if let Some(id) = self.pending.pop() {
-            self.scan(tree, drive, id);
+            self.scan(tree, drive, id, ScanKind::FullWalk);
         }
         if self.pending.is_empty() {
             WalkProgress::Complete
@@ -130,24 +171,30 @@ impl Walk {
         }
     }
 
-    fn scan(&mut self, tree: &mut FolderTree, drive: &Drive, id: FolderId) -> FolderScan {
+    /// Remove old detached folders and forget their read issues.
+    pub(super) fn sweep(&mut self, tree: &mut FolderTree) -> DetachedFolders {
+        let detached = tree.drop_detached();
+        self.unread
+            .retain(|&id, _| !matches!(tree.location(id), Location::Gone));
+        detached
+    }
+
+    fn scan(&mut self, tree: &mut FolderTree, drive: &Drive, id: FolderId, kind: ScanKind) {
         let result = match tree.location(id) {
             Location::Reachable { path, file_handle } => read(drive, path, file_handle),
-            Location::Detached => Err(FolderIssue::Detached),
+            Location::Detached => Err(FolderIssue::MovedOrRemoved),
             Location::Gone => {
                 self.unread.remove(&id);
-                return FolderScan::NotApplied;
+                return;
             },
         };
         match result {
             Ok(contents) => {
                 self.unread.remove(&id);
-                self.pending.extend(tree.apply(id, contents));
-                FolderScan::Applied
+                self.pending.extend(tree.apply(id, contents, kind));
             },
             Err(issue) => {
                 self.unread.insert(id, issue);
-                FolderScan::NotApplied
             },
         }
     }
@@ -158,24 +205,19 @@ fn read(
     path: PathBuf,
     file_handle: FileHandle,
 ) -> Result<FolderContents, FolderIssue> {
-    let folder = match drive.open_folder(&path) {
-        Ok(folder) => folder,
-        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::AGAIN) => {
-            return Err(FolderIssue::Moved(path));
+    let contents = (|| {
+        let folder = drive.open_folder(&path)?;
+        if FileHandle::of_open(folder.as_fd())? != file_handle {
+            return Err(Errno::STALE.into());
+        }
+        FolderContents::read(folder.as_fd())
+    })();
+    contents.map_err(|source| match Errno::from_io_error(&source) {
+        Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::AGAIN | Errno::STALE) => {
+            FolderIssue::MovedOrRemoved
         },
-        Err(error) => {
-            return Err(FolderIssue::Refused {
-                path,
-                source: error.into(),
-            });
-        },
-    };
-    match FileHandle::of_open(folder.as_fd()) {
-        Ok(opened) if opened == file_handle => {},
-        Ok(_) => return Err(FolderIssue::Moved(path)),
-        Err(source) => return Err(FolderIssue::Refused { path, source }),
-    }
-    FolderContents::read(folder.as_fd()).map_err(|source| FolderIssue::Refused { path, source })
+        _ => FolderIssue::Refused { path, source },
+    })
 }
 
 #[cfg(test)]
@@ -197,16 +239,22 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
     use std::process::Command;
+    use std::time::Instant;
 
     use rustc_hash::FxHashSet;
     use tempfile::TempDir;
 
     use super::Walk;
-    use super::WalkError;
     use super::WalkProgress;
+    use crate::drive;
     use crate::drive::Drive;
     use crate::file_handle::FileHandle;
+    use crate::folder_tree::DetachedFolders;
+    use crate::folder_tree::FolderLookup;
     use crate::folder_tree::FolderTree;
+    use crate::follow;
+    use crate::follow::ChangeBatch;
+    use crate::follow::DriveWatch;
 
     const BATCHES: usize = 25;
     const CHANGES_IN_A_BATCH: usize = 8;
@@ -236,6 +284,7 @@ mod tests {
                 walk,
             };
             disk.finish();
+            disk.walk = Walk::follow();
             disk
         }
 
@@ -251,18 +300,13 @@ mod tests {
             folders: impl IntoIterator<Item = FileHandle>,
             links: impl IntoIterator<Item = FileHandle>,
         ) {
-            for folder in folders {
-                if let Some(id) = self.tree.find(folder) {
-                    self.walk.add(id);
-                }
-            }
-            self.finish();
-            for link in links {
-                self.walk.scan_link(&mut self.tree, &self.drive, link);
-            }
-            self.walk.retry_moved();
-            self.finish();
-            self.tree.drop_detached();
+            self.walk.scan_batch(
+                &mut self.tree,
+                &self.drive,
+                folders.into_iter().collect(),
+                links.into_iter().collect(),
+            );
+            self.walk.sweep(&mut self.tree);
         }
 
         /// One batch of changes in folders that the disk has now.
@@ -471,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn a_move_to_a_folder_already_read_requires_another_walk() {
+    fn the_completion_batch_reads_a_move_to_a_folder_already_read() {
         let folder = pair();
         let drive = Drive::folder(folder.path()).expect("open the drive");
         let mut tree = drive.new_tree().expect("make the tree");
@@ -496,15 +540,18 @@ mod tests {
             walk,
         };
         disk.finish();
-        disk.walk.retry_moved();
-        disk.finish();
-        assert!(matches!(
-            disk.walk.result(&disk.tree, disk.folder.path()),
-            Err(WalkError::Move(path)) if path == *source
-        ));
+        let moved = folder_handle(&destination.join("moved"));
+        let known = disk.tree.find(moved);
 
-        disk.walk = Walk::start(&mut disk.tree);
-        disk.finish();
+        disk.scan_batch(
+            [
+                folder_handle(disk.folder.path()),
+                folder_handle(destination),
+            ],
+            [],
+        );
+        assert!(disk.walk.result(&disk.tree, disk.folder.path()).is_ok());
+        assert_eq!(disk.tree.find(moved), known);
         assert_eq!(disk.sizes(), du(disk.folder.path()));
     }
 
@@ -518,8 +565,11 @@ mod tests {
         disk.scan(&[""]);
         disk.tree.drop_detached();
 
-        assert_eq!(disk.tree.find(first), None);
-        assert!(disk.tree.find(folder_handle(&disk.path("one"))).is_some());
+        assert_eq!(disk.tree.find(first), FolderLookup::UnknownToTree);
+        assert!(matches!(
+            disk.tree.find(folder_handle(&disk.path("one"))),
+            FolderLookup::Known(_)
+        ));
         assert_eq!(disk.sizes(), du(disk.folder.path()));
     }
 
@@ -533,12 +583,30 @@ mod tests {
         disk.scan_batch([folder_handle(&disk.path("two"))], [file]);
         assert_eq!(disk.total(), disk.du_total(), "a name added");
 
+        append(&disk.path("two/link"), FILE_BYTES);
+        disk.scan(&["two"]);
+        assert_eq!(
+            disk.total(),
+            disk.du_total(),
+            "growth through the second name"
+        );
+        let combined =
+            |sizes: BTreeMap<PathBuf, u64>| sizes[&disk.path("one")] + sizes[&disk.path("two")];
+        assert_eq!(combined(disk.sizes()), combined(du(disk.folder.path())));
+
         fs::hard_link(disk.path("one/file"), disk.path("two/other")).expect("add a name");
         disk.scan(&["one", "two"]);
         assert_eq!(disk.total(), disk.du_total(), "a second name added");
 
         fs::remove_file(disk.path("one/file")).expect("remove the first name");
-        disk.scan_batch([folder_handle(&disk.path("one"))], [file]);
+        let outside = empty();
+        disk.scan_batch(
+            [
+                folder_handle(&disk.path("one")),
+                folder_handle(outside.path()),
+            ],
+            [file],
+        );
         assert_eq!(disk.total(), disk.du_total(), "the first name removed");
 
         append(&disk.path("two/link"), FILE_BYTES);
@@ -549,6 +617,89 @@ mod tests {
         fs::remove_file(disk.path("two/link")).expect("remove a name");
         disk.scan_batch([folder_handle(&disk.path("two"))], [file]);
         assert_eq!(disk.total(), disk.du_total(), "one name left");
+        assert_eq!(disk.sizes(), du(disk.folder.path()));
+    }
+
+    #[test]
+    fn a_write_through_an_outside_name_updates_the_in_view_size() {
+        let parent = empty();
+        let view = tempfile::tempdir_in(parent.path()).expect("make the drive view");
+        let outside = tempfile::tempdir_in(parent.path()).expect("make a folder outside the view");
+        let file = view.path().join("file");
+        let link = outside.path().join("link");
+        write(&file, FILE_BYTES);
+        fs::hard_link(&file, &link).expect("add the outside name");
+        let mut disk = Disk::walked(view);
+        let before = disk.total();
+        let folder = File::open(outside.path()).expect("open the outside folder");
+        let group = follow::test_inode_watch(folder.as_fd()).expect("mark the outside folder");
+
+        append(&link, FILE_BYTES);
+
+        let watch = DriveWatch::test();
+        let now = Instant::now();
+        for change in
+            follow::read_test_changes(&group).expect("read changes through the outside name")
+        {
+            watch.inject(change, now);
+        }
+        let batch = watch.take().expect("take the batch");
+        let ChangeBatch::Pending { folders, links } = batch else {
+            assert!(matches!(batch, ChangeBatch::Pending { .. }), "{batch:?}");
+            return;
+        };
+        assert_eq!(
+            folders,
+            FxHashSet::from_iter([folder_handle(outside.path())])
+        );
+        assert_eq!(links, FxHashSet::from_iter([file_handle(&file)]));
+        disk.scan_batch(folders, links);
+        assert!(disk.total() > before);
+        assert_eq!(disk.sizes(), du(disk.folder.path()));
+    }
+
+    #[test]
+    fn a_sweep_keeps_the_charge_of_a_link_to_a_deleted_folder() {
+        let folder = pair();
+        fs::hard_link(
+            folder.path().join("one/file"),
+            folder.path().join("two/link"),
+        )
+        .expect("add another name");
+        let mut disk = Disk::walked(folder);
+        let removed = folder_handle(&disk.path("one"));
+        let known = disk.tree.find(removed);
+        let file = file_handle(&disk.path("two/link"));
+        fs::remove_dir_all(disk.path("one")).expect("remove the folder");
+
+        disk.scan_batch([folder_handle(disk.folder.path())], [file]);
+        assert_eq!(
+            disk.tree.find(removed),
+            known,
+            "the first batch preserves the folder"
+        );
+
+        assert_eq!(disk.walk.sweep(&mut disk.tree), DetachedFolders::None);
+        assert_eq!(disk.tree.find(removed), FolderLookup::UnknownToTree);
+        assert_eq!(disk.sizes(), du(disk.folder.path()));
+    }
+
+    #[test]
+    fn a_close_after_a_shared_mapping_write_updates_the_size() {
+        let mut disk = Disk::walked(pair());
+        let path = disk.path("one/mapped");
+        File::create(&path)
+            .and_then(|file| file.set_len(SPARSE_BYTES))
+            .expect("make a sparse file");
+        disk.scan(&["one"]);
+        let old_size = disk.total();
+        let status =
+            drive::write_shared_mapping(&path).expect("write through a mapping and close the file");
+        assert!(status.success());
+
+        disk.scan(&["one"]);
+
+        assert!(disk.total() > old_size);
         assert_eq!(disk.sizes(), du(disk.folder.path()));
     }
 

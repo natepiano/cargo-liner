@@ -51,18 +51,20 @@ enum Place {
 }
 
 struct Folder {
-    name:        Box<OsStr>,
-    place:       Place,
-    file_handle: FileHandle,
-    last_scan:   LastScan,
+    name:         Box<OsStr>,
+    place:        Place,
+    file_handle:  FileHandle,
+    last_scan:    LastScan,
     /// The blocks of the folder and of each of its files with one name.
-    own_bytes:   u64,
+    own_bytes:    u64,
+    /// The sorted inode numbers of the files with one name.
+    single_names: Box<[u64]>,
     /// [`Self::own_bytes`], the hard-linked files that the folder carries, and
     /// [`Self::total_bytes`] of each child.
-    total_bytes: u64,
-    children:    Vec<FolderId>,
+    total_bytes:  u64,
+    children:     Vec<FolderId>,
     /// One [`LinkId`] for each name of a hard-linked file, in order.
-    links:       Box<[LinkId]>,
+    links:        Box<[LinkId]>,
 }
 
 /// Where a folder of a [`FolderTree`] is on the drive.
@@ -76,6 +78,27 @@ pub(crate) enum Location {
     Detached,
     /// The folder is not in the tree.
     Gone,
+}
+
+/// Whether the tree knows a folder with a given handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FolderLookup {
+    Known(FolderId),
+    UnknownToTree,
+}
+
+/// Whether a sweep must check detached folders again.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DetachedFolders {
+    None,
+    AwaitingSweep,
+}
+
+/// Which work caused a folder read.
+#[derive(Clone, Copy)]
+pub(crate) enum ScanKind {
+    FullWalk,
+    Change,
 }
 
 /// The folders of one drive. Each size is current after each change.
@@ -102,6 +125,7 @@ impl FolderTree {
             total_bytes: 0,
             children: Vec::new(),
             links: Box::default(),
+            single_names: Box::default(),
         }));
         Self {
             folders,
@@ -117,9 +141,10 @@ impl FolderTree {
     pub(crate) const fn root(&self) -> FolderId { self.root }
 
     /// The folder with `file_handle`, when the tree has it.
-    #[cfg(test)]
-    pub(crate) fn find(&self, file_handle: FileHandle) -> Option<FolderId> {
-        self.by_handle.get(&file_handle).copied()
+    pub(crate) fn find(&self, file_handle: FileHandle) -> FolderLookup {
+        self.by_handle
+            .get(&file_handle)
+            .map_or(FolderLookup::UnknownToTree, |&id| FolderLookup::Known(id))
     }
 
     pub(crate) fn location(&self, id: FolderId) -> Location {
@@ -153,11 +178,17 @@ impl FolderTree {
 
     /// Make the folder `id` equal to `contents`, and give the folders whose scan
     /// is due.
-    pub(crate) fn apply(&mut self, id: FolderId, contents: FolderContents) -> Vec<FolderId> {
+    pub(crate) fn apply(
+        &mut self,
+        id: FolderId,
+        contents: FolderContents,
+        kind: ScanKind,
+    ) -> Vec<FolderId> {
         let Some(folder) = self.folders.get_mut(id.0) else {
             return Vec::new();
         };
         folder.last_scan = LastScan::In(self.walk_number);
+        folder.single_names = contents.single_names.into_boxed_slice();
         let before = mem::replace(&mut folder.own_bytes, contents.own_bytes);
         if before < contents.own_bytes {
             self.grow(id, contents.own_bytes - before);
@@ -165,12 +196,34 @@ impl FolderTree {
             self.shrink(id, before - contents.own_bytes);
         }
         self.apply_links(id, &contents.links);
-        self.apply_subfolders(id, contents.subfolders)
+        let mut due = self.apply_subfolders(id, contents.subfolders);
+        if matches!(kind, ScanKind::Change) {
+            due.extend(contents.links.iter().filter_map(|link| {
+                if self.link_table.has_unlisted_names(link.file_handle) {
+                    self.single_name_folder(link.inode)
+                } else {
+                    None
+                }
+            }));
+        }
+        due
+    }
+
+    fn single_name_folder(&self, inode: u64) -> Option<FolderId> {
+        self.folders.iter().find_map(|(index, folder)| {
+            let id = FolderId(index);
+            if folder.single_names.binary_search(&inode).is_ok()
+                && matches!(self.location(id), Location::Reachable { .. })
+            {
+                Some(id)
+            } else {
+                None
+            }
+        })
     }
 
     /// The folders with a name of the hard-linked file `file_handle`, the one with
     /// the fewest hard-link names first.
-    #[cfg(test)]
     pub(crate) fn holders_of(&self, file_handle: FileHandle) -> Vec<FolderId> {
         let mut holders = self.link_table.holders(file_handle).to_vec();
         holders.sort_by_key(|&id| {
@@ -189,7 +242,7 @@ impl FolderTree {
     ///
     /// The two halves of a move can be in different batches of changes, so a
     /// detached folder lives through one complete batch.
-    pub(crate) fn drop_detached(&mut self) {
+    pub(crate) fn drop_detached(&mut self) -> DetachedFolders {
         self.sweep.0 += 1;
         for id in mem::take(&mut self.detached) {
             let Some(folder) = self.folders.get(id.0) else {
@@ -203,6 +256,11 @@ impl FolderTree {
             } else {
                 self.detached.push(id);
             }
+        }
+        if self.detached.is_empty() {
+            DetachedFolders::None
+        } else {
+            DetachedFolders::AwaitingSweep
         }
     }
 
@@ -287,14 +345,15 @@ impl FolderTree {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
                 let id = FolderId(self.folders.insert(Folder {
-                    name:        subfolder.name.clone(),
-                    place:       Place::Detached(self.sweep),
-                    file_handle: subfolder.file_handle,
-                    last_scan:   LastScan::Never,
-                    own_bytes:   0,
-                    total_bytes: 0,
-                    children:    Vec::new(),
-                    links:       Box::default(),
+                    name:         subfolder.name.clone(),
+                    place:        Place::Detached(self.sweep),
+                    file_handle:  subfolder.file_handle,
+                    last_scan:    LastScan::Never,
+                    own_bytes:    0,
+                    total_bytes:  0,
+                    children:     Vec::new(),
+                    links:        Box::default(),
+                    single_names: Box::default(),
                 }));
                 *entry.insert(id)
             },

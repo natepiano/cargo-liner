@@ -652,6 +652,7 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "nix",
  "rustc-hash",
  "rustix",
  "serde",
