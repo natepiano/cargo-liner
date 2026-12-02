@@ -1,19 +1,30 @@
+use std::fmt::Display;
 use std::io;
 use std::io::Error;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::SendError;
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use super::Drive;
-use super::walk::Walk;
-use super::walk::WalkError;
-use super::walk::WalkProgress;
+#[cfg(test)]
+pub(super) use self::tests::SETTLE;
+#[cfg(test)]
+pub(super) use self::tests::Worker;
+#[cfg(test)]
+pub(super) use self::tests::du_bytes;
+#[cfg(test)]
+pub(super) use self::tests::handle;
+use super::open_drive::DriveWake;
+use super::open_drive::OpenDrive;
+use super::open_drive::WatchInstaller;
+use super::open_drive::WatchState;
 use crate::constants::BINARY_NAME;
 use crate::folder_tree::FolderTree;
 use crate::output::DriveIndex;
@@ -21,17 +32,16 @@ use crate::output::DriveReport;
 use crate::output::DriveState;
 use crate::output::FolderSizes;
 use crate::output::ReportUpdate;
-use crate::output::UnixSeconds;
 use crate::output::WalkHistory;
-
-/// The cause in the report of a drive that does not open.
-const OPEN_FAILURE: &str = "cannot open the drive";
+use crate::text;
 
 /// A request to the thread of a drive.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DriveCommand {
     /// Walk the complete drive again.
     Rewalk,
+    /// The watch has changes or a reader failure.
+    Changed,
 }
 
 /// The settings of each drive thread.
@@ -39,7 +49,7 @@ pub(crate) enum DriveCommand {
 pub(crate) struct WorkerSettings {
     /// The size from which a folder is in a report.
     pub(crate) keep_bytes: u64,
-    /// The time between two reports during a walk.
+    /// The time to collect changes before a scan.
     pub(crate) settle:     Duration,
 }
 
@@ -47,7 +57,7 @@ pub(crate) struct WorkerSettings {
 #[derive(Debug)]
 pub(crate) struct DriveWorker {
     mount:    PathBuf,
-    commands: Sender<DriveCommand>,
+    commands: Arc<Sender<DriveCommand>>,
 }
 
 impl DriveWorker {
@@ -64,20 +74,31 @@ impl DriveWorker {
             index,
             keep_bytes: settings.keep_bytes,
             reports,
+            #[cfg(test)]
+            diagnostics: mpsc::channel().0,
         };
+        let (commands, received) = mpsc::channel();
+        let commands = Arc::new(commands);
+        let mut installer = WatchInstaller::Kernel(Arc::downgrade(&commands));
         let history = WalkHistory::NeverCompleted;
-        let (session, state) = match OpenDrive::open(&mount) {
-            Ok(opened) => (DriveSession::Open(opened), DriveState::FirstWalk),
+        let (session, state) = match OpenDrive::open(&mount, &mut installer) {
+            Ok(opened) => {
+                let state = match &opened.watch {
+                    WatchState::Following(_) => DriveState::FirstWalk,
+                    WatchState::Failed(error) => DriveState::error(error, history),
+                };
+                (DriveSession::Open(opened), state)
+            },
             Err(error) => (DriveSession::Closed, open_error(&error, history)),
         };
         let first = DriveReport {
             state,
             folders: FolderSizes::unread(&mount),
         };
-        let (commands, received) = mpsc::channel();
         let drive_thread = DriveThread {
             reporter,
             commands: received,
+            installer,
             settle: settings.settle,
             session,
             history,
@@ -102,104 +123,17 @@ enum DriveSession {
     Open(OpenDrive),
 }
 
-/// The open drive and its folders.
-struct OpenDrive {
-    drive: Drive,
-    tree:  Box<FolderTree>,
-}
-
-impl OpenDrive {
-    fn open(mount: &Path) -> io::Result<Self> { Self::new(Drive::open(mount)?) }
-
-    fn new(drive: Drive) -> io::Result<Self> {
-        let tree = Box::new(drive.new_tree()?);
-        Ok(Self { drive, tree })
-    }
-
-    fn measure(
-        &mut self,
-        reporter: &Reporter,
-        history: &mut WalkHistory,
-        settle: Duration,
-    ) -> Result<(), Stopped> {
-        reporter.send_tree(DriveState::walking(*history), &self.tree)?;
-        let mut last_report = Instant::now();
-        let result = walk_with_retry(|| self.walk(reporter, *history, settle, &mut last_report));
-        let state = match result {
-            Ok(()) => {
-                // The walk has read each parent, so only removed folders remain detached.
-                // FolderTree::drop_detached removes a folder on the second call.
-                self.tree.drop_detached();
-                self.tree.drop_detached();
-                let time = UnixSeconds::now();
-                *history = WalkHistory::LastCompleted(time);
-                DriveState::Ready(time)
-            },
-            Err(InterruptedWalk::Stopped) => return Err(Stopped),
-            Err(InterruptedWalk::Incomplete(error)) => DriveState::error(error, *history),
-        };
-        reporter.send_tree(state, &self.tree)
-    }
-
-    fn walk(
-        &mut self,
-        reporter: &Reporter,
-        history: WalkHistory,
-        settle: Duration,
-        last_report: &mut Instant,
-    ) -> Result<(), InterruptedWalk> {
-        let mut walk = Walk::start(&mut self.tree);
-        self.scan(&mut walk, reporter, history, settle, last_report)
-            .map_err(|Stopped| InterruptedWalk::Stopped)?;
-        walk.retry_unread();
-        self.scan(&mut walk, reporter, history, settle, last_report)
-            .map_err(|Stopped| InterruptedWalk::Stopped)?;
-        walk.result(&self.tree, &reporter.mount)
-            .map_err(InterruptedWalk::Incomplete)
-    }
-
-    fn scan(
-        &mut self,
-        walk: &mut Walk,
-        reporter: &Reporter,
-        history: WalkHistory,
-        settle: Duration,
-        last_report: &mut Instant,
-    ) -> Result<(), Stopped> {
-        while walk.step(&mut self.tree, &self.drive) == WalkProgress::Working {
-            if last_report.elapsed() >= settle {
-                reporter.send_tree(DriveState::walking(history), &self.tree)?;
-                *last_report = Instant::now();
-            }
-        }
-        Ok(())
-    }
-}
-
 /// The drive thread cannot continue.
-struct Stopped;
-
-enum InterruptedWalk {
-    Incomplete(WalkError),
-    Stopped,
-}
-
-fn walk_with_retry(
-    mut walk: impl FnMut() -> Result<(), InterruptedWalk>,
-) -> Result<(), InterruptedWalk> {
-    match walk() {
-        // The destination can be in a folder that the first walk already read.
-        Err(InterruptedWalk::Incomplete(WalkError::Move(_))) => walk(),
-        result => result,
-    }
-}
+pub(super) struct Stopped;
 
 /// Sends the reports of one drive to the publisher.
-struct Reporter {
-    mount:      PathBuf,
-    index:      DriveIndex,
-    keep_bytes: u64,
-    reports:    Sender<ReportUpdate>,
+pub(super) struct Reporter {
+    pub(super) mount: PathBuf,
+    index:            DriveIndex,
+    keep_bytes:       u64,
+    reports:          Sender<ReportUpdate>,
+    #[cfg(test)]
+    diagnostics:      Sender<String>,
 }
 
 impl Reporter {
@@ -211,46 +145,107 @@ impl Reporter {
         self.reports.send(update).map_err(|_| Stopped)
     }
 
-    fn send_tree(&self, state: DriveState, tree: &FolderTree) -> Result<(), Stopped> {
+    pub(super) fn send_tree(&self, state: DriveState, tree: &FolderTree) -> Result<(), Stopped> {
         let folders = FolderSizes::from_tree(&self.mount, tree.folders_of(self.keep_bytes))
             .map_err(|error| {
-                eprintln!("{BINARY_NAME}: {}: {error}", self.mount.display());
+                self.diagnostic(&error);
                 Stopped
             })?;
         self.send(state, folders)
+    }
+
+    pub(super) fn diagnostic(&self, cause: &impl Display) {
+        let line = text::one_line(&format_args!(
+            "{BINARY_NAME}: {}: {cause}",
+            self.mount.display()
+        ));
+        eprintln!("{line}");
+        #[cfg(test)]
+        let _ = self.diagnostics.send(line);
     }
 }
 
 /// The thread of one drive. It alone has the tree, so the tree needs no lock.
 struct DriveThread {
-    reporter: Reporter,
-    commands: Receiver<DriveCommand>,
-    settle:   Duration,
-    session:  DriveSession,
-    history:  WalkHistory,
+    reporter:  Reporter,
+    commands:  Receiver<DriveCommand>,
+    installer: WatchInstaller,
+    settle:    Duration,
+    session:   DriveSession,
+    history:   WalkHistory,
 }
 
 impl DriveThread {
-    /// Walk the drive once. Run one rewalk for each batch of queued commands.
     fn run(mut self) {
-        if let DriveSession::Open(opened) = &mut self.session
-            && opened
-                .measure(&self.reporter, &mut self.history, self.settle)
-                .is_err()
-        {
-            return;
+        if self.first_walk().is_ok() {
+            while self.step().is_ok() {}
         }
-        while matches!(self.commands.recv(), Ok(DriveCommand::Rewalk)) {
-            while matches!(self.commands.try_recv(), Ok(DriveCommand::Rewalk)) {}
-            if self.rewalk().is_err() {
-                return;
+    }
+
+    fn first_walk(&mut self) -> Result<(), Stopped> {
+        if let DriveSession::Open(opened) = &self.session
+            && matches!(opened.watch, WatchState::Following(_))
+        {
+            self.rewalk()?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self) -> Result<(), Stopped> {
+        match self.receive() {
+            DriveWork::Closed => Err(Stopped),
+            DriveWork::Rewalk => self.rewalk(),
+            DriveWork::CheckChanges => self.check_changes(Instant::now()),
+        }
+    }
+
+    fn receive(&self) -> DriveWork {
+        let now = Instant::now();
+        let received = match self.next_wake(now) {
+            DriveWake::OnCommand => self
+                .commands
+                .recv()
+                .map_err(|_| RecvTimeoutError::Disconnected),
+            DriveWake::After(remaining) => self.commands.recv_timeout(remaining),
+        };
+        let mut work = match received {
+            Ok(DriveCommand::Rewalk) => DriveWork::Rewalk,
+            Ok(DriveCommand::Changed) | Err(RecvTimeoutError::Timeout) => DriveWork::CheckChanges,
+            Err(RecvTimeoutError::Disconnected) => return DriveWork::Closed,
+        };
+        for command in self.commands.try_iter() {
+            if matches!(command, DriveCommand::Rewalk) {
+                work = DriveWork::Rewalk;
             }
         }
+        work
+    }
+
+    fn next_wake(&self, now: Instant) -> DriveWake {
+        match &self.session {
+            DriveSession::Closed => DriveWake::OnCommand,
+            DriveSession::Open(opened) => opened.next_wake(self.settle, now),
+        }
+    }
+
+    fn check_changes(&mut self, now: Instant) -> Result<(), Stopped> {
+        if self.next_wake(now).is_due()
+            && let DriveSession::Open(opened) = &mut self.session
+        {
+            opened.scan_changes(
+                &self.reporter,
+                &mut self.history,
+                self.settle,
+                now,
+                &mut self.installer,
+            )?;
+        }
+        Ok(())
     }
 
     fn rewalk(&mut self) -> Result<(), Stopped> {
         if matches!(self.session, DriveSession::Closed) {
-            self.session = match OpenDrive::open(&self.reporter.mount) {
+            self.session = match OpenDrive::open(&self.reporter.mount, &mut self.installer) {
                 Ok(opened) => DriveSession::Open(opened),
                 Err(error) => {
                     return self.reporter.send(
@@ -259,16 +254,31 @@ impl DriveThread {
                     );
                 },
             };
+        } else if let DriveSession::Open(opened) = &mut self.session
+            && matches!(opened.watch, WatchState::Failed(_))
+        {
+            opened.retry_watch(&mut self.installer);
         }
         if let DriveSession::Open(opened) = &mut self.session {
-            opened.measure(&self.reporter, &mut self.history, self.settle)?;
+            opened.measure(
+                &self.reporter,
+                &mut self.history,
+                self.settle,
+                &mut self.installer,
+            )?;
         }
         Ok(())
     }
 }
 
+enum DriveWork {
+    Closed,
+    Rewalk,
+    CheckChanges,
+}
+
 fn open_error(error: &Error, history: WalkHistory) -> DriveState {
-    DriveState::error(format_args!("{OPEN_FAILURE}: {error}"), history)
+    DriveState::error(format_args!("cannot open the drive: {error}"), history)
 }
 
 #[cfg(test)]
@@ -278,32 +288,188 @@ fn open_error(error: &Error, history: WalkHistory) -> DriveState {
 )]
 mod tests {
     use std::fs;
-    use std::io;
-    use std::os::unix::fs::PermissionsExt;
+    use std::fs::File;
+    use std::os::fd::AsFd;
     use std::path::Path;
-    use std::path::PathBuf;
     use std::process::Command;
     use std::sync::mpsc;
     use std::sync::mpsc::Receiver;
+    use std::sync::mpsc::Sender;
+    use std::thread;
     use std::time::Duration;
+    use std::time::Instant;
 
-    use rustix::io::Errno;
+    use serde_json::Value;
+    use tempfile::TempDir;
 
-    use super::Drive;
     use super::DriveCommand;
     use super::DriveSession;
     use super::DriveThread;
-    use super::InterruptedWalk;
+    use super::DriveWake;
     use super::OpenDrive;
     use super::Reporter;
-    use super::WalkError;
-    use super::walk_with_retry;
+    use super::WatchInstaller;
+    use super::WatchState;
+    use crate::drive::Drive;
+    use crate::file_handle::FileHandle;
+    use crate::follow::DriveWatch;
+    use crate::follow::TestChange;
     use crate::output::DriveIndex;
+    use crate::output::DriveReport;
     use crate::output::DriveState;
     use crate::output::ReportUpdate;
+    use crate::output::UnixSeconds;
     use crate::output::WalkHistory;
 
-    fn du_bytes(path: &Path) -> u64 {
+    pub(in crate::drive) const SETTLE: Duration = Duration::from_millis(30);
+
+    pub(in crate::drive) struct Worker {
+        pub(in crate::drive) folder:      TempDir,
+        thread:                           DriveThread,
+        send:                             Sender<DriveCommand>,
+        pub(in crate::drive) reports:     Receiver<ReportUpdate>,
+        pub(in crate::drive) diagnostics: Receiver<String>,
+    }
+
+    impl Worker {
+        pub(in crate::drive) fn new() -> Self {
+            Self::with_installer(
+                tempfile::tempdir().expect("make a drive folder"),
+                WatchInstaller::Test(Box::new(|| Ok(DriveWatch::test()))),
+            )
+        }
+
+        pub(in crate::drive) fn with_watch(folder: TempDir, watch: DriveWatch) -> Self {
+            let mut watch = Some(watch);
+            Self::with_installer(
+                folder,
+                WatchInstaller::Test(Box::new(move || Ok(watch.take().expect("install once")))),
+            )
+        }
+
+        pub(in crate::drive) const fn history(&self) -> WalkHistory { self.thread.history }
+
+        pub(in crate::drive) fn next_wake(&self, now: Instant) -> DriveWake {
+            self.thread.next_wake(now)
+        }
+
+        pub(in crate::drive) fn with_installer(
+            folder: TempDir,
+            mut installer: WatchInstaller,
+        ) -> Self {
+            let drive = Drive::folder(folder.path()).expect("open the drive folder");
+            let opened = OpenDrive::new(drive, &mut installer).expect("make the drive tree");
+            let (send, commands) = mpsc::channel();
+            let (updates, reports) = mpsc::channel();
+            let (diagnostic, diagnostics) = mpsc::channel();
+            let thread = DriveThread {
+                reporter: Reporter {
+                    mount:       folder.path().to_path_buf(),
+                    index:       DriveIndex(0),
+                    keep_bytes:  0,
+                    reports:     updates,
+                    diagnostics: diagnostic,
+                },
+                commands,
+                installer,
+                settle: SETTLE,
+                session: DriveSession::Open(opened),
+                history: WalkHistory::NeverCompleted,
+            };
+            Self {
+                folder,
+                thread,
+                send,
+                reports,
+                diagnostics,
+            }
+        }
+
+        pub(in crate::drive) fn opened(&self) -> &OpenDrive {
+            match &self.thread.session {
+                DriveSession::Open(opened) => Some(opened),
+                DriveSession::Closed => None,
+            }
+            .expect("the test drive is open")
+        }
+
+        pub(in crate::drive) fn watch(&self) -> &DriveWatch {
+            match &self.opened().watch {
+                WatchState::Following(watch) => Some(watch),
+                WatchState::Failed(_) => None,
+            }
+            .expect("the test drive has a watch")
+        }
+
+        pub(in crate::drive) fn note_folder(&self, path: &Path, at: Instant) {
+            self.watch().inject(TestChange::Folder(handle(path)), at);
+        }
+
+        pub(in crate::drive) fn check(&mut self, now: Instant) {
+            assert!(self.thread.check_changes(now).is_ok());
+        }
+
+        pub(in crate::drive) fn rewalk(&mut self) {
+            assert!(self.thread.rewalk().is_ok());
+        }
+
+        pub(in crate::drive) fn complete_walk(&mut self) -> UnixSeconds {
+            let expected = DriveState::walking(self.thread.history);
+            self.rewalk();
+            assert_eq!(self.next_report().state, expected);
+            let time = self.check_ready(self.next_report());
+            assert_eq!(self.thread.history, WalkHistory::LastCompleted(time));
+            time
+        }
+
+        pub(in crate::drive) fn next_report(&self) -> DriveReport {
+            self.reports.try_recv().expect("read the report").report
+        }
+
+        pub(in crate::drive) fn check_ready(&self, report: DriveReport) -> UnixSeconds {
+            let time = match report.state {
+                DriveState::Ready(time) => Some(time),
+                _ => None,
+            }
+            .expect("a ready drive has a completion time");
+            let record = self.check_du(report);
+            assert_eq!(
+                record["walked_at"],
+                serde_json::to_value(time).expect("serialize the time")
+            );
+            time
+        }
+
+        pub(in crate::drive) fn check_du(&self, report: DriveReport) -> Value {
+            let record = serde_json::to_value(report).expect("serialize the report");
+            let mount = self.folder.path();
+            assert_eq!(
+                record["folders"][mount.to_string_lossy().as_ref()],
+                du_bytes(mount)
+            );
+            record
+        }
+
+        pub(in crate::drive) fn diagnostic(&self, cause: &str) -> String {
+            let line = self.diagnostics.try_recv().expect("read the diagnostic");
+            assert!(
+                line.contains(self.folder.path().to_string_lossy().as_ref()),
+                "{line}"
+            );
+            assert!(line.contains(cause), "{line}");
+            assert_eq!(line.lines().count(), 1);
+            line
+        }
+
+        pub(in crate::drive) fn verify_follow(&mut self, name: &str, at: Instant) {
+            fs::write(self.folder.path().join(name), vec![1; 8192]).expect("write a file");
+            self.note_folder(self.folder.path(), at);
+            self.check(at + SETTLE);
+            self.check_ready(self.next_report());
+        }
+    }
+
+    pub(in crate::drive) fn du_bytes(path: &Path) -> u64 {
         let output = Command::new("du")
             .args(["-sx", "-B1"])
             .arg(path)
@@ -315,174 +481,77 @@ mod tests {
         bytes.parse().expect("read the du size")
     }
 
-    fn check_ready(
-        opened: &mut OpenDrive,
-        reporter: &Reporter,
-        history: &mut WalkHistory,
-        updates: &Receiver<ReportUpdate>,
-    ) {
-        let expected_walking = DriveState::walking(*history);
-        assert!(
-            opened
-                .measure(reporter, history, Duration::from_secs(2))
-                .is_ok()
-        );
-        let walking = updates.try_recv().expect("read the walking report").report;
-        assert_eq!(walking.state, expected_walking);
-        let ready = updates.try_recv().expect("read the ready report").report;
-        let time = match ready.state {
-            DriveState::Ready(time) => Some(time),
-            _ => None,
-        }
-        .expect("a ready drive has a completion time");
-        assert_eq!(*history, WalkHistory::LastCompleted(time));
-        let record = serde_json::to_value(ready).expect("serialize the ready report");
-        let mount = &reporter.mount;
-        assert_eq!(
-            record["folders"][mount.to_string_lossy().as_ref()],
-            du_bytes(mount)
-        );
-        assert_eq!(
-            record["walked_at"],
-            serde_json::to_value(time).expect("serialize the time")
-        );
-    }
-
-    #[test]
-    fn a_successful_walk_reports_the_du_total_and_records_its_time() {
-        let folder = tempfile::tempdir().expect("make the drive folder");
-        let mount = folder.path();
-        let drive = Drive::folder(mount).expect("open the drive folder");
-        let mut opened = OpenDrive::new(drive).expect("make the drive tree");
-        let (reports, updates) = mpsc::channel();
-        let reporter = Reporter {
-            mount: mount.to_path_buf(),
-            index: DriveIndex(0),
-            keep_bytes: 0,
-            reports,
-        };
-        let mut history = WalkHistory::NeverCompleted;
-
-        let removed = mount.join("removed");
-        let kept = mount.join("kept");
-        fs::create_dir(&removed).expect("make a folder to remove");
-        fs::create_dir(&kept).expect("make a folder to keep");
-        fs::write(removed.join("file"), vec![1; 8192]).expect("write a file");
-        fs::hard_link(removed.join("file"), kept.join("file")).expect("add a link");
-
-        check_ready(&mut opened, &reporter, &mut history, &updates);
-
-        fs::remove_dir_all(&removed).expect("remove the folder");
-        check_ready(&mut opened, &reporter, &mut history, &updates);
-    }
-
-    #[test]
-    fn a_refused_folder_reports_its_path_and_preserves_walk_history() {
-        let folder = tempfile::tempdir().expect("make the drive folder");
-        let mount = folder.path();
-        let refused = mount.join("refused");
-        fs::create_dir(&refused).expect("make the folder");
-        let drive = Drive::folder(mount).expect("open the drive folder");
-        let mut opened = OpenDrive::new(drive).expect("make the drive tree");
-        let (reports, updates) = mpsc::channel();
-        let reporter = Reporter {
-            mount: mount.to_path_buf(),
-            index: DriveIndex(0),
-            keep_bytes: 0,
-            reports,
-        };
-        let mut history = WalkHistory::NeverCompleted;
-        check_ready(&mut opened, &reporter, &mut history, &updates);
-        let completed = history;
-
-        fs::set_permissions(&refused, fs::Permissions::from_mode(0o000)).expect("deny access");
-        if opened.drive.open_folder(Path::new("refused")).is_ok() {
-            fs::set_permissions(&refused, fs::Permissions::from_mode(0o700))
-                .expect("restore access");
-            eprintln!("Skip the refused folder check. The test user can read the folder.");
-            return;
-        }
-        let measured = opened.measure(&reporter, &mut history, Duration::from_secs(2));
-        fs::set_permissions(&refused, fs::Permissions::from_mode(0o700)).expect("restore access");
-
-        assert!(measured.is_ok());
-        let walking = updates.try_recv().expect("read the walking report").report;
-        assert_eq!(walking.state, DriveState::walking(completed));
-        let report = updates.try_recv().expect("read the error report").report;
-        let message = format!(
-            "cannot read folder {}: {}",
-            refused.display(),
-            io::Error::from(Errno::ACCESS)
-        );
-        assert_eq!(
-            report.state,
-            DriveState::Error {
-                message,
-                history: completed
-            }
-        );
-        assert_eq!(history, completed);
-    }
-
-    #[test]
-    fn a_move_retries_once_and_uses_the_retry_result() {
-        let moved = |path| {
-            Err(InterruptedWalk::Incomplete(WalkError::Move(PathBuf::from(
-                path,
-            ))))
-        };
-        for retry in [Ok(()), moved("/moved-again")] {
-            let expected_success = retry.is_ok();
-            let mut outcomes = [moved("/moved"), retry].into_iter();
-            let result = walk_with_retry(|| outcomes.next().expect("at most two walks"));
-            assert!(outcomes.next().is_none(), "the walk must retry");
-            if expected_success {
-                assert!(result.is_ok());
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(InterruptedWalk::Incomplete(WalkError::Move(path))) if path == Path::new("/moved-again")
-                ));
-            }
-        }
+    pub(in crate::drive) fn handle(path: &Path) -> FileHandle {
+        let file = File::open(path).expect("open a folder");
+        FileHandle::of_open(file.as_fd()).expect("read the folder handle")
     }
 
     #[test]
     fn queued_commands_give_one_rewalk() {
-        let folder = tempfile::tempdir().expect("make the drive folder");
-        let drive = Drive::folder(folder.path()).expect("open the drive folder");
-        let opened = OpenDrive::new(drive).expect("make the drive tree");
-        let (commands, received) = mpsc::channel();
-        let (reports, updates) = mpsc::channel();
-        let drive_thread = DriveThread {
-            reporter: Reporter {
-                mount: folder.path().to_path_buf(),
-                index: DriveIndex(0),
-                keep_bytes: 0,
-                reports,
-            },
-            commands: received,
-            settle:   Duration::from_secs(2),
-            session:  DriveSession::Open(opened),
-            history:  WalkHistory::NeverCompleted,
-        };
-        for _ in 0..5 {
-            commands.send(DriveCommand::Rewalk).expect("queue a rewalk");
+        let mut worker = Worker::new();
+        assert!(worker.thread.first_walk().is_ok());
+        assert_eq!(worker.next_report().state, DriveState::FirstWalk);
+        let first = worker.check_ready(worker.next_report());
+
+        let mount = worker.folder.path();
+        fs::write(mount.join("file"), vec![1; 8192]).expect("write a file");
+        worker.note_folder(mount, Instant::now());
+        for command in [
+            DriveCommand::Changed,
+            DriveCommand::Rewalk,
+            DriveCommand::Changed,
+            DriveCommand::Rewalk,
+        ] {
+            worker.send.send(command).expect("queue a command");
         }
-        drop(commands);
 
-        drive_thread.run();
+        assert!(worker.thread.step().is_ok());
+        assert_eq!(worker.next_report().state, DriveState::Rewalking(first));
+        let rewalked = worker.check_ready(worker.next_report());
+        assert!(worker.reports.try_recv().is_err(), "queue only one rewalk");
+        assert!(worker.thread.commands.try_recv().is_err());
 
-        let states: Vec<_> = updates
-            .into_iter()
-            .map(|update| update.report.state)
-            .collect();
+        // This change arrives after the completion drain and has no new command.
+        fs::write(mount.join("late"), vec![1; 32_768]).expect("write a late file");
+        let arrival = Instant::now();
+        worker.note_folder(mount, arrival);
+        assert!(matches!(worker.next_wake(arrival), DriveWake::After(delay) if delay == SETTLE));
+
+        let report = thread::scope(|scope| {
+            let drive = &mut worker.thread;
+            let step = scope.spawn(move || drive.step());
+            let report = worker.reports.recv_timeout(Duration::from_millis(400));
+            drop(worker.send);
+            assert!(step.join().expect("join the drive thread").is_ok());
+            report.expect("read the report after settle").report
+        });
+        assert_eq!(report.state, DriveState::Ready(rewalked));
+        let record = serde_json::to_value(report).expect("serialize the report");
+        assert_eq!(
+            record["folders"][mount.to_string_lossy().as_ref()],
+            du_bytes(mount)
+        );
+    }
+
+    #[test]
+    fn a_large_settle_keeps_the_drive_waiting_for_a_change() {
+        let mut worker = Worker::new();
+        worker.complete_walk();
+        let settle = Duration::from_secs(u64::MAX - 1);
+        worker.thread.settle = settle;
+        let arrival = Instant::now();
+
+        worker.note_folder(worker.folder.path(), arrival);
+        assert!(matches!(worker.next_wake(arrival), DriveWake::After(delay) if delay == settle));
+        worker
+            .send
+            .send(DriveCommand::Changed)
+            .expect("queue a change notification");
+
+        assert!(worker.thread.step().is_ok());
         assert!(
-            matches!(
-                states.as_slice(),
-                [DriveState::FirstWalk, DriveState::Ready(first), DriveState::Rewalking(previous), DriveState::Ready(_)] if first == previous
-            ),
-            "{states:?}"
+            worker.reports.try_recv().is_err(),
+            "the batch must still wait"
         );
     }
 }

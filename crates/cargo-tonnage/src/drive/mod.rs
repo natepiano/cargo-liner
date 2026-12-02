@@ -1,5 +1,7 @@
 //! Opens a drive and reads its folders.
 
+mod drive_walk;
+mod open_drive;
 mod walk;
 mod worker;
 
@@ -8,6 +10,12 @@ use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(test)]
+use std::process::Command;
+#[cfg(test)]
+use std::process::ExitStatus;
+use std::sync::Weak;
+use std::sync::mpsc::Sender;
 
 use rustix::fs::CWD;
 use rustix::fs::Mode;
@@ -17,10 +25,13 @@ use rustix::fs::openat2;
 use rustix::mount::OpenTreeFlags;
 use rustix::mount::open_tree;
 
+pub(crate) use self::worker::DriveCommand;
 pub(crate) use self::worker::DriveWorker;
 pub(crate) use self::worker::WorkerSettings;
 use crate::file_handle::FileHandle;
 use crate::folder_tree::FolderTree;
+use crate::follow::DriveWatch;
+use crate::follow::WatchFailure;
 
 /// A drive, open at its root folder.
 struct Drive {
@@ -48,6 +59,11 @@ impl Drive {
         })
     }
 
+    /// Mark this drive's filesystem and start its reader.
+    fn watch(&self, commands: Weak<Sender<DriveCommand>>) -> Result<DriveWatch, WatchFailure> {
+        DriveWatch::install(self.folder.as_fd(), commands)
+    }
+
     /// A tree that has only the root folder of this drive.
     fn new_tree(&self) -> io::Result<FolderTree> {
         let handle = FileHandle::of_open(self.folder.as_fd())?;
@@ -71,6 +87,26 @@ const fn folder_flags() -> OFlags {
     OFlags::RDONLY
         .union(OFlags::DIRECTORY)
         .union(OFlags::CLOEXEC)
+}
+
+#[cfg(test)]
+pub(crate) fn write_shared_mapping(path: &Path) -> io::Result<ExitStatus> {
+    Command::new("python3")
+        .args([
+            "-c",
+            concat!(
+                "import mmap, sys
+",
+                "with open(sys.argv[1], 'r+b') as file:
+",
+                "    with mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_WRITE) as mapped:
+",
+                "        mapped[:8192] = b'x' * 8192
+",
+            ),
+        ])
+        .arg(path)
+        .status()
 }
 
 #[cfg(test)]

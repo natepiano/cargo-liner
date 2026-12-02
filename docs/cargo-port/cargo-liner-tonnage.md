@@ -107,7 +107,7 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 
 **Ruled out:** a deploy of this phase alone — a known folder moved during a rewalk into a folder already read loses its bytes until change events exist.
 
-### Phase 3 — Follow changes with fanotify  · status: todo
+### Phase 3 — Follow changes with fanotify  · status: done
 
 **Depends on:** Phase 1, Phase 2
 
@@ -208,7 +208,7 @@ One more test has `#[ignore]` with its reason (kernel 6.16 or later and user nam
 
 **Constraints from prior phases:** Use the Phase 2 checkpoint text for the NixOS package, configuration and service. Pin the main commit of Phase 3 in the `cargo-liner` flake input before nate rebuilds. Make sure that `/build` is mounted before the service starts. Measure `du -x -B1` on the same drive view that Phase 1 scans: a non-recursive clone of the mount, so files below a mount point count.
 
-**Acceptance gate:** `verify.sh test cargo-tonnage` and `verify.sh lint cargo-tonnage` pass. Each limit of Spec 3 passes on natedev. natedev is never quiet, so each drive total and each reported folder is within 0.1% of `du -x -B1` beyond the changes during `du`; exact equality is the Phase 3 gate on a test filesystem. For folders that differ only in which folder carries a shared inode, the combined total of the group is the measure, and the README records those groups. The installed `cargo-tonnage rewalk` is accepted by the live service. The report unit confirms that the Disks page shows both drives after the deploy, keeps the sizes and the last walk time during a requested rewalk, and shows the one-line cause of a drive in `error`.
+**Acceptance gate:** `verify.sh test cargo-tonnage` and `verify.sh lint cargo-tonnage` pass. Each limit of Spec 3 passes on natedev. natedev is never quiet, so each drive total and each reported folder is within 0.1% of `du -x -B1` beyond the changes during `du`; exact equality is the Phase 3 gate on a test filesystem. For folders that differ only in which folder carries a shared inode, the combined total of the group is the measure, and the README records those groups. The installed `cargo-tonnage rewalk` is accepted by the live service. Carried from Phase 3, which ran without `CAP_SYS_ADMIN`: under the live service, an extended attribute that allocates a block on a file in `/build` (ext4) reaches `sizes.json` within 5 s, and the folder equals `du -x -B1`. The report unit confirms that the Disks page shows both drives after the deploy, keeps the sizes and the last walk time during a requested rewalk, and shows the one-line cause of a drive in `error`.
 
 ## Source
 
