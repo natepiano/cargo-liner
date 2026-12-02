@@ -80,65 +80,32 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 
 **Depends on:** Phase 1
 
-#### Work Order
+#### As-built
 
-**Goal:** `cargo-tonnage serve` walks each drive, writes `sizes.json` in the contract form, and obeys `cargo-tonnage rewalk`.
-
-**Spec:**
-
-1. `config::Config` reads TOML from `--config <path>`, default `/etc/cargo-tonnage.toml`:
-
-   ```toml
-   drives           = ["/", "/build"]
-   keep_bytes       = 268435456
-   settle_seconds   = 2
-   refresh_seconds  = 60
-   runtime_directory = "/run/cargo-tonnage"
-   ```
-
-   Every key is required. An unknown key, an empty drive list, a drive that is not absolute, or a zero time is an error that names the key. `serve` and `rewalk` read the same file.
-2. `cli::Cli` has `serve` and `rewalk [--drive <mount>]`. `cargo tonnage ...` works as `cargo tile ...` does. A hidden `tonnage` subcommand holds the same commands, so `without_subcommand_name` (`cargo-tile`, `cargo-handler`) gets no third copy.
-3. `output::SizesFile` and `output::DriveReport` serialize the flat output contract from `DriveState`. `DriveState` distinguishes `FirstWalk`, `Rewalking`, `Ready` and `Error`. Use `WalkHistory::{NeverCompleted, LastCompleted(UnixSeconds)}` wherever a drive state needs walk history. Convert it to a nullable `walked_at` only in the JSON record. `host` is the node name from `rustix::system::uname`.
-4. `output::Publisher` runs on the main thread. It receives `DriveReport` values on a channel. It writes a temporary file in the runtime folder, sets mode 0644 and renames it. It writes at a changed report, and at `refresh_seconds` with no change. Two writes are at least `settle_seconds` apart.
-5. `drive::DriveWorker` is one thread for each drive. It owns the tree, the root and the walk, with no locks on the tree. It receives `DriveCommand::Rewalk`. During a walk it sends a report each `settle_seconds`. After a walk it sends `Ready`. A failure to open the drive sends `Error`, and the thread tries again at each rewalk. The drive session is `DriveSession::{Closed, Open(OpenDrive)}`. Keep missing tree entries and transient moves inside the walk. Resolve pending moves (`Walk::retry_moved`) before success. A persistent folder read failure is `Error`, with the path and cause on one line. Set `walked_at` only after a successful walk.
-6. `control::ControlSocket` binds `<runtime_directory>/control.sock`, mode 0600, and removes a stale socket first only when a connect to it is refused. One request is one line: `rewalk` or `rewalk <mount>`. The answer is `ok` or `error: <one line>`. A one-second deadline applies to the complete request line, so one client cannot stop the next. Use the socket ownership pattern of `crates/cargo-tile/src/hook.rs` (`capture_pty`). Serialize ownership of the runtime files across concurrent starts. Replace a stale socket only after a check of its file type and a refused connection.
-7. `rewalk` converts the clap argument to `RewalkTarget::{AllDrives, OneDrive(PathBuf)}`, connects, sends, reads the answer, prints an error on stderr and exits 1, or exits 0.
-8. The phase 2 checkpoint notice carries the NixOS text of Phase 4 Spec 1: the package, `/etc/cargo-tonnage.toml` and the service. The nixos owner then has it before Phase 3 is on main. (dwight, 2026-12-01 19:00 EST; agreed by the unit.)
+- `cargo-tonnage serve` reads `/etc/cargo-tonnage.toml` (or `--config <path>`), opens each drive in its own `DriveWorker` thread, walks it, and writes `sizes.json` in the output contract form. `cargo-tonnage rewalk [--drive <mount>]` asks the running service for a rewalk over `control.sock`. `cargo tonnage ...` and a hidden `tonnage` subcommand hold the same commands.
+- `config::Config`: every key (`drives`, `keep_bytes`, `settle_seconds`, `refresh_seconds`, `runtime_directory`) is required, and each error names its key. `Problem::ShorterThanSettle` refuses a refresh below the settle time.
+- `drive/worker.rs`: `DriveWorker` and `DriveCommand::Rewalk` (its only variant). `DriveThread::run` blocks on `recv`, then drains queued commands with `try_recv` before one rewalk. `DriveSession::{Closed, Open(OpenDrive)}`; `OpenDrive::{measure, walk, scan}`. `measure` walks, then calls `FolderTree::drop_detached` two times. `walk_with_retry` runs the walk again once on `WalkError::Move`. `Reporter::send_tree` sends each report.
+- `drive/walk.rs`: `Walk { pending, unread: FxHashMap<FolderId, FolderIssue> }` with `FolderIssue::{Refused { path, source }, Detached, Moved(path)}`, `retry_moved`, `retry_unread` and `result(&tree, mount) -> Result<(), WalkError>` (`WalkError::{Read, Move}`). A refused folder read is `error` with the path and cause on one line; `walked_at` changes only after a successful walk.
+- `output/`: `DriveReport { state, folders }`, `DriveState` (`walking` / `ready` / `error`), `WalkHistory::{NeverCompleted, LastCompleted(UnixSeconds)}` (nullable `walked_at` only in JSON), `FolderSizes` (mount first), `SizesFile`. `Publisher` and `WriteSchedule` write at a change, at least `settle_seconds` apart, and at `refresh_seconds` with no change. `SizesWriter` writes the fixed `sizes.json.new` (`O_NOFOLLOW`, truncate, mode 0644) and renames it.
+- `control/`: `ControlSocket::bind` binds, sets mode 0600 and listens. It replaces a stale socket only after a file-type check and a refused connect. One one-second deadline covers the request line. `RewalkTarget::{AllDrives, OneDrive}`; the answer is `ok` or `error: <line>`, and the client exits 0 or 1.
+- `service.rs` (`serve`, `host_name` from `uname`), `text.rs` (`one_line`); `anyhow` carries startup errors.
 
 **Files:**
-- `crates/cargo-tonnage/src/cli.rs` — commands and configuration
-- `crates/cargo-tonnage/src/config.rs` — commands and configuration
-- `crates/cargo-tonnage/src/main.rs` — commands and configuration
-- `crates/cargo-tonnage/src/constants.rs` — commands and configuration
-- `crates/cargo-tonnage/src/output/mod.rs` — file form and writes
-- `crates/cargo-tonnage/src/output/publisher.rs` — file form and writes
-- `crates/cargo-tonnage/src/control/mod.rs` — socket and client
-- `crates/cargo-tonnage/src/drive/mod.rs` — drive thread
+- `crates/cargo-tonnage/src/{cli,config,constants,service,text,main}.rs` — commands, configuration, startup
 - `crates/cargo-tonnage/src/drive/worker.rs` — drive thread
-- `crates/cargo-tonnage/tests/serve.rs` — process test
-- `crates/cargo-tonnage/Cargo.toml`
-- `crates/cargo-tonnage/README.md`
-- `crates/cargo-tonnage/src/drive/walk.rs` — walk access and completion
-- `crates/cargo-tonnage/src/folder_tree/mod.rs` — tree methods used by the worker
-- `crates/cargo-tonnage/src/folder_tree/link_table.rs` — test-only holder lookup
-- `Cargo.lock` — service dependencies
+- `crates/cargo-tonnage/src/drive/walk.rs` — walk access, retries and result
+- `crates/cargo-tonnage/src/output/{mod,drive_report,sizes_file,publisher}.rs` — file form and writes
+- `crates/cargo-tonnage/src/control/{mod,client,request,line,server}.rs` — socket and client
+- `crates/cargo-tonnage/tests/serve.rs` — process tests in `unshare -Urm`
 
-**Workers:** 1 writer + 1 tester
-- `impl` — the source files, manifests, README, unit tests and the Phase 2 checkpoint text. Start from the director's Phase 2 draft. Hub: `crates/cargo-tonnage/Cargo.toml`, `src/main.rs`
-- `test` — `crates/cargo-tonnage/tests/serve.rs`: the CLI, socket and JSON contracts
+**Binds later work:** `DriveThread::run` drains only `Rewalk`; change following must keep each queued change. `Walk::add`, `Walk::scan_link`, `FolderTree::find` (returns `Option<FolderId>`), `FolderTree::holders_of` and `LinkTable::holders` are still test-only. The publisher writes only the newest report, so a lasting `error` reaches `sizes.json` and a short one that a later report replaces does not. `tests/serve.rs` runs `serve` in `unshare -Urm` and reads only the first sizes.
 
-**State:** writes `sizes.json` and `control.sock` in the runtime folder; both are made again at each start.
+**Gotchas:**
+- `FolderTree::drop_detached` removes a folder only at the second call after it detaches.
+- `the_publisher_writes_a_change_then_refreshes_the_same_report` uses a 150 ms real-time window.
+- A test run is canceled when a source file changes before its build.
 
-**Constraints from prior phases:** Open the drive with `Drive::open`, then make its tree with `Drive::new_tree`. Start the first walk and each rewalk with `Walk::start(&mut tree)`. Advance it with `Walk::step(&mut tree, &drive)`. Use `FolderTree::folders_of` for reports and keep the tree during a rewalk. Compile the Phase 1 modules on Linux (remove `test` from the `main.rs` cfg) and keep the exit on other systems. Make `Walk`, `start` and `step` visible to the drive worker. Keep the Phase 3 methods (`Walk::add`, `retry_moved`, `scan_link`, `FolderTree::find`, `holders_of`, `LinkTable::holders`) test-only until Phase 3 uses them. `Drive::open` needs `CAP_SYS_ADMIN`; tests give `serve` a configuration with a temporary folder, and run it in `unshare -Urm` only when the kernel permits it.
-
-**Acceptance gate:** `verify.sh check cargo-tonnage`, `verify.sh lint cargo-tonnage` and `verify.sh test cargo-tonnage` pass. Tests prove:
-1. The JSON has the exact fields and order of the contract in each of the three states.
-2. Each configuration error names its key.
-3. With a controlled clock and the shipped settings (`settle_seconds = 2`, `refresh_seconds = 60`): the publisher writes at a change, at least 2 s between writes, and within 60 s with no change.
-4. A reader never sees a part of a file.
-5. `rewalk` exits 0 with the service, and 1 with one line without it and for an unknown mount.
-6. A stale socket is replaced. Two services that start together leave one reachable winner, and the other exits with an error. A partial request does not block the next client.
-7. Without `CAP_SYS_ADMIN` the drive is `error` with a one-line cause and a null `walked_at`; a rewalk tries the open again. A successful walk reaches `ready` with the `du` totals and a time. A move during a walk and a refused folder read never publish incomplete totals as `ready`.
+**Ruled out:** a deploy of this phase alone — a known folder moved during a rewalk into a folder already read loses its bytes until change events exist.
 
 ### Phase 3 — Follow changes with fanotify  · status: todo
 
@@ -150,20 +117,24 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 
 **Spec:**
 
-1. Make one `follow::DriveWatch` for each configured drive. Each watch owns one fanotify group, one `FAN_MARK_FILESYSTEM` mark on the filesystem of the opened drive, and one reader, so an overflow names its drive. Init flags: `FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_REPORT_FID | FAN_REPORT_DIR_FID`. Mask: `FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_MODIFY | FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_ONDIR`. `FAN_CLOSE_WRITE` gives the blocks that a mapped write made; such a write sends no `FAN_MODIFY`. Count those blocks at close. A file that grows through a writable mapping shows its new size only when it closes: add this limit to the README beside the limit for deleted files that are still open. (dwight, 2026-12-02 00:49 EST.)
+1. Make one `follow::DriveWatch` for each configured drive. Each watch owns one fanotify group, one `FAN_MARK_FILESYSTEM` mark on the filesystem of the opened drive, and one reader, so an overflow names its drive. The mark covers the complete filesystem, and the drive is the view of its configured path: a handle outside the view is unknown to the tree and is skipped. Init flags: `FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_REPORT_FID | FAN_REPORT_DIR_FID`. Mask: `FAN_CREATE | FAN_DELETE | FAN_MOVED_FROM | FAN_MOVED_TO | FAN_MODIFY | FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_ONDIR`. `FAN_CLOSE_WRITE` gives the blocks that a mapped write made; such a write sends no `FAN_MODIFY`. Count those blocks at close. A file that grows through a writable mapping shows its new size only when it closes: add this limit to the README beside the limit for deleted files that are still open. (dwight, 2026-12-02 00:49 EST.)
 2. The mark is set before the walk starts, so no change between them is lost.
 3. The event parser is safe code over the read buffer. It gives:
 
    ```rust
-   pub(crate) enum Change { Folder(FileHandle), LinkCount(FileHandle), Overflow }
+   pub(crate) enum Change { Folder(FileHandle), RecheckLinkCount(FileHandle), Lost(LostChanges) }
+   pub(crate) enum LostChanges { QueueOverflow, MalformedBuffer(String) }
    ```
 
-   A record with a folder handle (`FAN_EVENT_INFO_TYPE_DFID`) is `Folder`. Keep `FAN_ATTRIB` for folders, because an ext4 extended attribute can allocate blocks. A record with only a file handle and `FAN_ATTRIB` is `LinkCount`: the kernel sends it when a link is added or removed. Measured on natedev 2026-12-01, kernel 6.18. Validate record lengths and handle lengths before conversion. Convert event handles in `file_handle.rs` with the same kind and zero-padding rules as `name_to_handle_at`, so they equal Phase 1 handles. A malformed buffer counts as lost changes: the drive rewalks. A stopped reader reports `error` with its cause; reinstall the watch and complete a rewalk before `ready`.
-4. A reader thread for each drive does only this: read events and add them to `Mutex<ChangeBatch>` (`FxHashSet<FileHandle>` of folders, one of links, and the overflow state). It sends `DriveCommand::Changed` when the batch changes from empty. The kernel queue (16384 events) then stays near empty.
-5. At `Changed` the drive thread waits `settle_seconds`, takes the batch, and scans each known folder in it one time. For each `LinkCount` handle in the link table it also scans each holder. Then it calls `drop_detached()` and sends a report when a reported size changed. An unknown handle is skipped: the walk or the parent's scan reads that folder later. Resolve folder handles with `FolderTree::find` (`FolderLookup::{Known(FolderId), UnknownToTree}`). Use `Walk::scan_link` to scan holders until one still has the file. Call `Walk::retry_moved` after the batch and process the retries before the sweep. When detached folders still need a sweep, schedule the next one without a new kernel event, and publish its size correction. With no change and no pending sweep the thread sleeps with no timer.
-6. During a walk the drive thread takes the batch each `settle_seconds` between two folder reads.
-7. `Overflow` writes one line to stderr with the drive and starts `Walk::start(&mut tree)`. A second overflow in a rewalk starts it again.
-8. The watch needs `CAP_SYS_ADMIN`. Without it the drive reports `error` with the cause.
+   A record with a folder handle (`FAN_EVENT_INFO_TYPE_DFID`) is `Folder`. Keep `FAN_ATTRIB` for folders, because an ext4 extended attribute can allocate blocks. A record with only a file handle and `FAN_ATTRIB` is `RecheckLinkCount`: the kernel sends it when a link is added or removed. Measured on natedev 2026-12-01, kernel 6.18. Validate record lengths and handle lengths before conversion. Convert event handles in `file_handle.rs` with the same kind and zero-padding rules as `name_to_handle_at`, so they equal Phase 1 handles. A malformed buffer is `Lost(MalformedBuffer(cause))`.
+4. A reader thread for each drive does only this: wait with `poll` on the group, read events until `EAGAIN`, and add them to `Mutex<ChangeBatch>`. `ChangeBatch::{Empty, Pending { folders, links }, Lost(LostChanges)}`: `folders` and `links` are `FxHashSet<FileHandle>`, and `Lost` absorbs pending changes, because a rewalk reads them all. It sends `DriveCommand::Changed` when the batch leaves `Empty`. The kernel queue (16384 events) then stays near empty.
+5. Change batches use `Walk::follow()`: a walk with no pending folders that keeps the current walk number. The drive thread keeps it between batches, so a move whose second half is in a later batch survives. At `Changed` the drive thread waits `settle_seconds` from the first change of the batch; later changes do not extend the wait. Then it takes the batch and scans each known folder in it one time. Resolve folder handles with `FolderTree::find`, which returns `FolderLookup::{Known(FolderId), UnknownToTree}` (convert the map's `Option` inside `find`). An unknown handle is skipped: the walk or the parent's scan reads that folder later. For each `RecheckLinkCount` handle in the link table, `Walk::scan_link` scans its holders until one still has a name of the file; the folder that lost a name has its own `Folder` change. Call `Walk::retry_moved` after the batch and process the retries. Then call `drop_detached()` one time and send a report when a reported size changed. When detached folders remain, schedule one more sweep with no kernel event (`SweepSchedule::{Idle, Due(Instant)}`) and publish its size correction. With no change and `Idle`, the thread sleeps with no timer.
+6. During a walk the drive thread takes the batch each `settle_seconds` between two folder reads. At walk completion, after the last step, the drive thread drains the group: it reads the group until `EAGAIN` under the batch lock, takes the batch, scans it, calls `retry_moved`, and steps until `pending` is empty. Events queue during the syscall, so this drain sees each change made before it. `Walk::result` then fails only for a refused read: a folder that is still not at its path goes with its issue into the follow walk, and the next batch reads it. Remove `WalkError::Move` and `walk_with_retry`: they served walks without events. Then call `drop_detached()` two times, as now, and publish `ready`. This closes the routed finding: a known folder moved during a rewalk into a folder already read keeps its bytes.
+7. `Lost` writes one line to stderr with the drive and the cause, and starts `Walk::start(&mut tree)`. A second loss in a rewalk starts it again.
+8. The watch needs `CAP_SYS_ADMIN`. Without it the drive reports `error` with the cause. A reader failure (a read error other than `EAGAIN`) writes one line to stderr with the drive and the cause; the drive thread installs a new watch and starts a rewalk. When the install fails, the drive is `error` with the cause and keeps its `walked_at`, and each `rewalk` tries the install again. Keep the watch state in a type, for example `WatchState::{Following(DriveWatch), Failed(WatchFailure)}`.
+9. A folder whose read is refused in a batch (not a missing folder) makes the drive `error` with the path and the cause on one line. `walked_at` keeps its value and the sizes stay in the file. A `rewalk` after access returns gives `ready`.
+10. Single-name files: `FolderContents::read` records the inode number of each file with one name, and the tree keeps them for each folder (8 bytes a file, for example a sorted `Box<[u64]>`). When a scan in a change batch finds a linked file with fewer known names than its link count, the tree finds the folder that holds that inode as a single-name file, and the batch scans that folder. A hard-linked inode then counts once with no rewalk (Delegation Context invariant). Remove the README limit for a file that gets a second name. Phase 4 measures the memory. (unit, 2026-12-02, architect review of Phase 2.)
+11. `DriveThread::run` must never lose a `Changed`: replace the rewalk-only `try_recv` drain. A queued `Rewalk` takes priority, and the changes stay in the batch for the rewalk.
 
 **Files:**
 - `crates/cargo-tonnage/src/follow/mod.rs` — watch, parser, batch
@@ -175,29 +146,33 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 - `crates/cargo-tonnage/README.md`
 - `crates/cargo-tonnage/src/main.rs` — Linux module declaration
 - `crates/cargo-tonnage/src/file_handle.rs` — event handle conversion
+- `crates/cargo-tonnage/src/folder_contents.rs` — single-name inode numbers
 - `crates/cargo-tonnage/src/drive/mod.rs` — mark the opened drive
-- `crates/cargo-tonnage/src/drive/walk.rs` — scan changes
-- `crates/cargo-tonnage/src/folder_tree/mod.rs` — Linux batch methods
+- `crates/cargo-tonnage/src/drive/walk.rs` — scan changes, walk completion
+- `crates/cargo-tonnage/src/folder_tree/mod.rs` — Linux batch methods, folder lookup
+- `crates/cargo-tonnage/src/folder_tree/arena.rs` — single-name inode lookup
 - `crates/cargo-tonnage/src/folder_tree/link_table.rs` — Linux batch methods
+- `crates/cargo-tonnage/tests/serve.rs` — shared process fixture
 - `Cargo.lock` — fanotify dependency
 
 **Workers:** 1 writer + 1 tester
-- `impl` — the source files, manifests, README, and parser and batch unit tests; the `drive/worker.rs` integration. Hub: `crates/cargo-tonnage/src/drive/worker.rs`
-- `test` — `crates/cargo-tonnage/tests/follow.rs`: kernel handle delivery and live following
+- `impl` — the source files, `Cargo.toml`, `Cargo.lock`, README, and the in-crate tests (parser, batch, walk completion, command drain). Hub: `crates/cargo-tonnage/src/drive/worker.rs`
+- `test` — `crates/cargo-tonnage/tests/follow.rs` and any process fixture it moves out of `tests/serve.rs`: kernel handle delivery and live following. Start the final kernel test run only after the writer's handoff, on a stable source tree.
 
 **State:** none
 
-**Constraints from prior phases:** Phase 1 supplies `file_handle::FileHandle`, `Drive`, `Walk::start`, `step`, `add`, `retry_moved` and `scan_link`, and `FolderTree::find`, `folders_of` and `drop_detached`. Turn on the batch methods in Linux service builds (remove their `cfg(test)`). Phase 2 supplies `DriveWorker`, `DriveCommand` and `DriveReport`. cargo-tonnage keeps its own size code (`folder_tree/`, `LinkTable`): `tui_pane` and `cargo-port` do not change. (dwight, 2026-12-02 00:49 EST.)
+**Constraints from prior phases:** Phase 1 supplies `file_handle::FileHandle`, `Drive`, `Walk::start`, `step`, `add`, `retry_moved` and `scan_link`, and `FolderTree::find`, `folders_of` and `drop_detached`. Turn on the batch methods in Linux service builds (remove their `cfg(test)`); `Walk::add`, `Walk::scan_link`, `FolderTree::find`, `FolderTree::holders_of` and `LinkTable::holders` are still test-only. `FolderTree::find` returns `Option<FolderId>` now. `FolderTree::drop_detached` removes a folder at the second call after it detaches, so a detached folder lives through one batch. `Walk` keeps `unread: FxHashMap<FolderId, FolderIssue>` (`Refused { path, source }`, `Detached`, `Moved(path)`), with `retry_unread()` and `result(&tree, mount)`. Phase 2 supplies `drive/worker.rs`: `DriveWorker`, `DriveCommand::Rewalk`, `DriveThread::run` (blocks on `recv`, then drains queued commands with `try_recv`), `DriveSession::{Closed, Open(OpenDrive)}`, `OpenDrive::{measure, walk, scan}` and `Reporter::send_tree`; and `output/drive_report.rs`: `DriveReport`, `DriveState`, `WalkHistory`, `FolderSizes`. The publisher writes only the newest report, so a lasting `error` reaches `sizes.json` and a short one that a recovery replaces does not. `tests/serve.rs` runs `serve` in `unshare -Urm`. A test run is canceled when a source file changes before its build. cargo-tonnage keeps its own size code (`folder_tree/`, `LinkTable`): `tui_pane` and `cargo-port` do not change. (dwight, 2026-12-02 00:49 EST.)
 
 **Acceptance gate:** `verify.sh check cargo-tonnage`, `verify.sh lint cargo-tonnage` and `verify.sh test cargo-tonnage` pass. Tests prove:
 1. The parser reads recorded kernel buffers for each event kind, a merged event, an overflow, and a short buffer.
 2. A real fanotify group without rights (a folder inode mark with `FAN_EVENT_ON_CHILD` on a temporary folder) gives the handles that `FileHandle::of` gives.
-3. A batch with a folder, a removed link and an unknown handle gives the `du` sizes. A move across two batches, and a deleted folder with a hard link that stays in another folder, also give the `du` sizes after the events stop.
+3. A batch with a folder, a removed link and an unknown handle gives the `du` sizes. A move across two batches, and a deleted folder with a hard link that stays in another folder, also give the `du` sizes after the events stop; the hard link keeps its charge. A detached folder lives through one batch, then the scheduled sweep removes it with no new event. During a rewalk: a known folder moved into a folder already read keeps its bytes, and the first `ready` report equals `du`; a deleted folder does not fail the walk.
 4. One of two drive queues overflows. One diagnostic names that drive, a `walking` report has sizes, and the next `ready` report is correct. The other drive keeps following changes. A second overflow of the first drive during its rewalk starts the rewalk again.
 5. After the first walk, a file with one name gets a second name in another folder and grows through that name. The first folder does not change. The drive total and the folder charges equal `du` with no manual rewalk.
 6. A file written through a shared writable mapping and then closed gives the `du` sizes.
-7. An injected malformed buffer and an injected reader failure each give a recovery or a drive `error` in `sizes.json`. A rewalk then restores the watch.
-8. From a filesystem change to the updated `sizes.json` takes 5 s or less, with steady traffic and during a rewalk. The time includes the scan and the publisher delay.
+7. An injected malformed buffer gives one diagnostic and a rewalk to a `ready` report equal to `du`. An injected reader failure gives one diagnostic, a new watch and a rewalk. An injected install failure gives `error` with its cause and the last `walked_at` in `sizes.json`; a rewalk after the fault clears gives the watch and `ready` again. A folder read refused in a batch gives `error` with its path; a rewalk after access returns gives `ready`. In each case the other drive keeps following changes.
+8. With controlled time: the batch wait starts at the first change, and steady changes do not extend it. The ignored test below proves 5 s or less from a filesystem change to the updated `sizes.json`, with steady traffic and during a rewalk; the time includes the scan and the publisher delay.
+9. `queued_commands_give_one_rewalk` covers a `Changed` before and after a `Rewalk`: one rewalk runs, and no change is lost.
 
 One more test has `#[ignore]` with its reason (kernel 6.16 or later and user namespaces). The director runs it on natedev. It mounts a fresh tmpfs in `unshare -Urm` and proves that the production `FAN_MARK_FILESYSTEM` mark succeeds. The service then follows a 10,000-change sequence, and `sizes.json` equals `du` within 5 s. When the namespace cannot give the rights, run the test with the service capabilities. With those capabilities it also proves, on an ext4 folder, that blocks from an extended attribute reach `sizes.json` within 5 s.
 
@@ -211,15 +186,15 @@ One more test has `#[ignore]` with its reason (kernel 6.16 or later and user nam
 
 **Spec:**
 
-1. The NixOS part is outside this repository. The phase 2 checkpoint notice carries its text. The nixos owner adds a package in the form of `modules/common/pkgs/cargo-tile.nix` (`-p cargo-tonnage`, pinned `cargo-liner` input), `/etc/cargo-tonnage.toml`, and a service. nate rebuilds. The service: `User = natepiano`; `AmbientCapabilities` and `CapabilityBoundingSet` = `CAP_SYS_ADMIN CAP_DAC_READ_SEARCH`; `NoNewPrivileges = true`; `RuntimeDirectory = cargo-tonnage`; `RuntimeDirectoryMode = 0755` (report unit, 2026-12-01); `Restart = on-failure`; `Nice = 10`; `IOSchedulingClass = idle`; `MemoryMax = 2G`. The binary is in the Nix store, because a program of natepiano must not change a file that runs with `CAP_SYS_ADMIN`.
+1. The NixOS part is outside this repository. The phase 2 checkpoint notice carried its text (sent 2026-12-02 02:20 EST): `modules/common/pkgs/cargo-tonnage.nix`, `modules/linux/cargo-tonnage.nix` and an import in `configuration.nix` of the nixos repo. Before the deploy, check with `findmnt` that `/` and `/build` are the roots of two filesystems. After a crate repair under Spec 3 reaches main, the nixos owner pins that main commit, nate rebuilds, and the affected measurements run again. The nixos owner adds a package in the form of `modules/common/pkgs/cargo-tile.nix` (`-p cargo-tonnage`, pinned `cargo-liner` input), `/etc/cargo-tonnage.toml`, and a service. nate rebuilds. The service: `User = natepiano`; `AmbientCapabilities` and `CapabilityBoundingSet` = `CAP_SYS_ADMIN CAP_DAC_READ_SEARCH`; `NoNewPrivileges = true`; `RuntimeDirectory = cargo-tonnage`; `RuntimeDirectoryMode = 0755` (report unit, 2026-12-01); `Restart = on-failure`; `Nice = 10`; `IOSchedulingClass = idle`; `MemoryMax = 2G`. The binary is in the Nix store, because a program of natepiano must not change a file that runs with `CAP_SYS_ADMIN`.
 2. Measure on natedev, three times each, and write the median and spread in the README:
    - first walk time and memory for each drive;
-   - memory and CPU after 1 hour of normal builds;
+   - memory and CPU after 1 hour of normal builds, with the part of the single-name inode index;
    - overflow count in that hour;
    - time of 100,000 small writes with the service on and off;
    - the largest difference from `du -x -B1` over each reported folder.
 3. Repair each cause in the crate when a limit fails: memory 1.5 GB, mean CPU 5% of one core, no overflow in the hour, 10% more time for small writes, 0.1% difference from `du` beyond the changes that occur during `du`.
-4. README: purpose, commands, configuration, file form, service needs, limits (Linux; a file below a mount point counts for its own drive; files that are deleted and still open do not count; a file that grows through a writable mapping shows its new size only when it closes).
+4. README: the commands, configuration, file form, Linux support and rewalk are in it now. Add the service needs, the measured results, the limits (a file below a mount point counts for its own drive; files that are deleted and still open do not count; a file that grows through a writable mapping shows its new size only when it closes), and the recovery of each `error` (open failure, watch failure, refused read: `cargo-tonnage rewalk` after the cause is repaired).
 
 **Files:**
 - `crates/cargo-tonnage/README.md` — measured facts and use
@@ -233,7 +208,7 @@ One more test has `#[ignore]` with its reason (kernel 6.16 or later and user nam
 
 **Constraints from prior phases:** Use the Phase 2 checkpoint text for the NixOS package, configuration and service. Pin the main commit of Phase 3 in the `cargo-liner` flake input before nate rebuilds. Make sure that `/build` is mounted before the service starts. Measure `du -x -B1` on the same drive view that Phase 1 scans: a non-recursive clone of the mount, so files below a mount point count.
 
-**Acceptance gate:** `verify.sh test cargo-tonnage` and `verify.sh lint cargo-tonnage` pass. Each limit of Spec 3 passes on natedev. Each drive total and each reported folder equals `du`. For folders that differ only in which folder carries a shared inode, the combined total of the group equals `du`, and the README records those groups. The report unit confirms that the Disks page reads both drives after the deploy, and keeps reading sizes during a requested rewalk.
+**Acceptance gate:** `verify.sh test cargo-tonnage` and `verify.sh lint cargo-tonnage` pass. Each limit of Spec 3 passes on natedev. natedev is never quiet, so each drive total and each reported folder is within 0.1% of `du -x -B1` beyond the changes during `du`; exact equality is the Phase 3 gate on a test filesystem. For folders that differ only in which folder carries a shared inode, the combined total of the group is the measure, and the README records those groups. The installed `cargo-tonnage rewalk` is accepted by the live service. The report unit confirms that the Disks page shows both drives after the deploy, keeps the sizes and the last walk time during a requested rewalk, and shows the one-line cause of a drive in `error`.
 
 ## Source
 
