@@ -19,11 +19,14 @@ use tempfile::TempDir;
 
 #[path = "../src/finding/constants.rs"]
 mod constants;
+#[path = "support/ledger_revision.rs"]
+mod ledger_revision;
 mod support;
 
 use constants::FINDING_LEDGER_FLAG;
 use constants::FINDING_REPO_FLAG;
 use constants::FINDING_SUBCOMMAND;
+use ledger_revision::observed_revision;
 use support::ParityCheckout;
 use support::TestResult;
 use support::git;
@@ -350,21 +353,23 @@ fn assert_cached_finding(fixture: &AnchorFixture) -> TestResult<()> {
     assert_eq!(warm.stdout, cold.stdout);
     assert_directory_bytes(&state, &before)?;
 
-    assert_cached_text_is_used(&cache, &blob, read)?;
+    assert_cached_text_is_ignored(&cache, &blob, &warm, read)?;
     assert!(!marker.exists(), "finding invoked git cat-file");
     Ok(())
 }
 
-fn assert_cached_text_is_used(
+fn assert_cached_text_is_ignored(
     cache: &Path,
     blob: &str,
+    warm: &Output,
     read: impl FnOnce() -> TestResult<Output>,
 ) -> TestResult<()> {
-    // Change only the cached text to prove that the warm reader uses it.
+    // Change only the cached text to prove that the reader reads the object database, not the
+    // stored reading: lexing the text costs less than decoding the reading.
     {
         let database = Connection::open(cache)?;
         let mut reading: Value = serde_json::from_str(&database.query_row(
-            "SELECT reading FROM blob_facts WHERE blob_id = ?1",
+            "SELECT reading FROM blob_readings WHERE blob_id = ?1",
             [blob],
             |row| row.get::<_, String>(0),
         )?)?;
@@ -372,7 +377,7 @@ fn assert_cached_text_is_used(
         reading["read"]["bundle"]["text"] = json!("text absent from both commits");
         assert_eq!(
             database.execute(
-                "UPDATE blob_facts SET reading = ?1 WHERE blob_id = ?2",
+                "UPDATE blob_readings SET reading = ?1 WHERE blob_id = ?2",
                 params![serde_json::to_string(&reading)?, blob],
             )?,
             1
@@ -380,11 +385,7 @@ fn assert_cached_text_is_used(
     }
     let altered = read()?;
     assert!(altered.status.success());
-    let reply: Value = serde_json::from_slice(&altered.stdout)?;
-    assert_eq!(
-        reply["findings"][0]["reason"],
-        "no source anchor matches the stored coordinate"
-    );
+    assert_eq!(altered.stdout, warm.stdout);
     Ok(())
 }
 
@@ -394,7 +395,10 @@ fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()>
         return Ok(());
     };
     let fixture = AnchorFixture::new(&checkout)?;
-    fixture.assert_reply(LEDGER_FILENAME, &json!("absent"))?;
+    fixture.assert_reply(
+        LEDGER_FILENAME,
+        &observed_revision(&fixture.ledger(LEDGER_FILENAME))?,
+    )?;
     fixture.assert_reply(
         "revision.sqlite",
         &json!({"revision":fixture.oracle.revision}),

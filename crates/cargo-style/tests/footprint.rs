@@ -12,8 +12,11 @@ use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
+#[path = "support/ledger_revision.rs"]
+mod ledger_revision;
 mod support;
 
+use ledger_revision::observed_revision;
 use support::ParityCheckout;
 use support::TestResult;
 use support::git;
@@ -178,7 +181,7 @@ impl FootprintFixture {
         assert_eq!(reply["schema"], 5);
         assert_eq!(
             reply["observed"],
-            json!({"synced_tip":self.oracle.tip, "ledger_revision":"absent"})
+            json!({"synced_tip":self.oracle.tip, "ledger_revision":observed_revision(&self.directory.path().join(LEDGER))?})
         );
         Ok(())
     }

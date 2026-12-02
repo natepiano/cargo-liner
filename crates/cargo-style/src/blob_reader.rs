@@ -26,10 +26,10 @@ use crate::fact_store::CachedFact;
 use crate::fact_store::FactCache;
 use crate::fact_store::NewFactRow;
 use crate::facts::BlobSource;
-use crate::facts::BlobSyntax;
 use crate::facts::FactReading;
 use crate::git_objects;
 use crate::git_objects::ReplacementRefs;
+use crate::history_reader::HistoryReader;
 use crate::module_sites::ModuleSitesQuery;
 use crate::request::FactKind;
 use crate::request::NameWordClass;
@@ -86,22 +86,21 @@ impl<'a> BlobReader<'a> {
     /// Whether object ids name their contents: no replacement ref can change a tree or blob.
     pub(crate) fn has_stable_objects(&self) -> bool { !self.replacements.can_change_tree() }
 
-    pub(crate) fn source(
-        &self,
-        blob: &str,
-        cache: &mut FactCache,
-    ) -> Result<BlobSource, ReaderError> {
+    pub(crate) fn history_reader(&self) -> HistoryReader {
+        HistoryReader::open(
+            self.repository.to_thread_local(),
+            self.replacements.can_change_tree(),
+        )
+    }
+
+    /// The text of `blob`. A source is read from the object database, not the fact store: lexing
+    /// the text costs less than decoding its stored reading.
+    pub(crate) fn source(&self, blob: &str) -> Result<BlobSource, ReaderError> {
         let (repository, id) = self.blob_lookup(blob)?;
         if self.replacements.can_change_blob(id) {
             return Ok(git_blob(self.path, id)?
                 .as_deref()
                 .map_or(BlobSource::Missing, unparsed_source));
-        }
-        if let CachedFact::Found(encoded) = cache.lookup(id) {
-            match validated_cached_blob(&repository, id, &encoded)? {
-                Ok(reading) => return Ok(reading.into_source()),
-                Err(error) => cache.disable(CacheFailure::from(error)),
-            }
         }
         Ok(read_blob_object(&repository, id)?
             .map_or(BlobSource::Missing, |blob| unparsed_source(&blob.data)))
@@ -222,10 +221,7 @@ enum BlobReadOutcome {
 
 fn unparsed_source(bytes: &[u8]) -> BlobSource {
     match String::from_utf8_lossy(bytes) {
-        Cow::Borrowed(text) => BlobSource::Utf8 {
-            text:   text.to_owned(),
-            syntax: BlobSyntax::Unparsed,
-        },
+        Cow::Borrowed(text) => BlobSource::Utf8(text.to_owned()),
         Cow::Owned(text) => BlobSource::NotUtf8(text),
     }
 }

@@ -84,7 +84,7 @@ pub(crate) enum QueueError {
     StaffSchema(Value),
     #[error("cannot read staff configuration {path}")]
     StaffConfig { path: PathBuf, source: io::Error },
-    #[error("invalid REMOTE_SECONDS in staff configuration {0}")]
+    #[error("invalid remote_seconds in staff configuration {0}")]
     StaffRemoteSeconds(PathBuf),
     #[error("natedev not reached")]
     StaffAuthorityUnavailable,

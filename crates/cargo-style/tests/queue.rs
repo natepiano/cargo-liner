@@ -4,6 +4,8 @@
 mod cache_constants;
 #[path = "support/cell_summary.rs"]
 mod cell_summary;
+#[path = "support/ledger_revision.rs"]
+mod ledger_revision;
 #[path = "support/parity.rs"]
 mod support;
 
@@ -23,6 +25,7 @@ use cell_summary::set_commits;
 use cell_summary::set_ledger_revision;
 use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
+use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -253,7 +256,13 @@ fn compare_case(root: &Path, state: &Path, case: &QueueCase) -> TestResult<()> {
     if expected_diagnostic.is_empty() {
         assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
         let actual: Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(sorted(actual), sorted(reply.clone()), "{name}");
+        let mut expected = reply.clone();
+        // A queue reply observes the case ledger; an unavailable reply reads no ledger.
+        if expected["status"] == "queue" {
+            let ledger = root.join(name).join("ledger.sqlite");
+            observe_revision(&mut expected, &observed_revision(&ledger)?);
+        }
+        assert_eq!(sorted(actual), sorted(expected), "{name}");
     } else {
         assert!(
             diagnostic.contains(expected_diagnostic.as_str()),

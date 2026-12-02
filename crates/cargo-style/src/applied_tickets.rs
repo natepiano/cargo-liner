@@ -1,7 +1,9 @@
 //! Read ticket membership and batch companions in the finding snapshot.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::btree_map::Entry;
+use std::collections::hash_map;
 use std::rc::Rc;
 
 use rusqlite::CachedStatement;
@@ -44,7 +46,16 @@ pub(crate) struct TicketRename {
 pub(crate) struct AppliedTickets<'a> {
     connection:  &'a Connection,
     target:      &'a str,
+    linked:      LinkedTickets,
     comparisons: BTreeMap<(String, String), Rc<TicketComparison>>,
+}
+
+/// The merged tickets at the target checkpoint, by each finding they hold.
+///
+/// One read replaces a scan of every ticket for each finding without a build ticket.
+enum LinkedTickets {
+    Unread,
+    Read(HashMap<String, Rc<EligibleTicket>>),
 }
 
 struct EligibleTicket {
@@ -57,7 +68,7 @@ struct EligibleTicket {
 
 enum Projection {
     DirectTicket,
-    LinkedTicket,
+    LinkedTickets,
     Members,
 }
 
@@ -70,11 +81,14 @@ impl Projection {
             Self::DirectTicket => {
                 "SELECT id, base, branch, checkpoint, rules FROM tickets WHERE id = ?1"
             },
-            Self::LinkedTicket => {
-                "SELECT id, base, branch, checkpoint, rules FROM tickets t \
-                 WHERE state = 'merged' AND checkpoint = ?2 AND base <> '' \
-                   AND EXISTS (SELECT 1 FROM json_each(t.finding_ids) f WHERE f.value = ?1) \
-                 ORDER BY id LIMIT 1"
+            // A text value is the only kind equal to a bound finding id.
+            Self::LinkedTickets => {
+                "SELECT f.value AS finding, t.id AS id, t.base AS base, t.branch AS branch, \
+                        t.checkpoint AS checkpoint, t.rules AS rules \
+                 FROM tickets t JOIN json_each(t.finding_ids) f \
+                 WHERE t.state = 'merged' AND t.checkpoint = ?1 AND t.base <> '' \
+                   AND f.type = 'text' \
+                 ORDER BY t.id"
             },
             Self::Members => {
                 "SELECT h.finding_id, h.kind, h.before, h.after, h.line, h.text \
@@ -96,7 +110,7 @@ impl Projection {
     const fn failure(&self, source: SqliteError) -> LedgerReadFailure {
         let projection = match self {
             Self::DirectTicket => "direct build ticket",
-            Self::LinkedTicket => "linked build ticket",
+            Self::LinkedTickets => "linked build ticket",
             Self::Members => "build ticket members",
         };
         LedgerReadFailure::TicketProjection { projection, source }
@@ -108,8 +122,44 @@ impl<'a> AppliedTickets<'a> {
         Self {
             connection,
             target,
+            linked: LinkedTickets::Unread,
             comparisons: BTreeMap::new(),
         }
+    }
+
+    /// The lowest merged ticket at the target checkpoint that holds `finding`.
+    fn linked_ticket(
+        &mut self,
+        finding: &str,
+    ) -> Result<Option<Rc<EligibleTicket>>, LedgerReadFailure> {
+        let tickets = match &self.linked {
+            LinkedTickets::Read(tickets) => return Ok(tickets.get(finding).map(Rc::clone)),
+            LinkedTickets::Unread => self.read_linked_tickets()?,
+        };
+        let ticket = tickets.get(finding).map(Rc::clone);
+        self.linked = LinkedTickets::Read(tickets);
+        Ok(ticket)
+    }
+
+    fn read_linked_tickets(
+        &self,
+    ) -> Result<HashMap<String, Rc<EligibleTicket>>, LedgerReadFailure> {
+        let projection = Projection::LinkedTickets;
+        let mut statement = projection.prepare(self.connection)?;
+        let mut rows = statement
+            .query([self.target])
+            .map_err(|source| projection.failure(source))?;
+        let mut tickets = HashMap::new();
+        while let Some(row) = rows.next().map_err(|source| projection.failure(source))? {
+            let finding: String = row
+                .get("finding")
+                .map_err(|source| projection.failure(source))?;
+            // Rows come in ticket order, so the first ticket for a finding is the lowest.
+            if let hash_map::Entry::Vacant(entry) = tickets.entry(finding) {
+                let _ = entry.insert(Rc::new(EligibleTicket::read(row, &projection)?));
+            }
+        }
+        Ok(tickets)
     }
 
     pub(crate) fn read(
@@ -119,26 +169,21 @@ impl<'a> AppliedTickets<'a> {
         build_ticket: &str,
         rename: &BindingRename<'_>,
     ) -> Result<BuildComparison, LedgerReadFailure> {
-        let projection = if build_ticket.is_empty() {
-            Projection::LinkedTicket
+        let ticket = if build_ticket.is_empty() {
+            let Some(ticket) = self.linked_ticket(finding)? else {
+                return Ok(BuildComparison::NoBase);
+            };
+            ticket
         } else {
-            Projection::DirectTicket
-        };
-        let ticket = {
+            let projection = Projection::DirectTicket;
             let mut statement = projection.prepare(self.connection)?;
-            let rows = if build_ticket.is_empty() {
-                statement.query(params![finding, self.target])
-            } else {
-                statement.query([build_ticket])
-            };
-            let mut rows = rows.map_err(|source| projection.failure(source))?;
+            let mut rows = statement
+                .query([build_ticket])
+                .map_err(|source| projection.failure(source))?;
             let Some(row) = rows.next().map_err(|source| projection.failure(source))? else {
-                return Ok(match projection {
-                    Projection::LinkedTicket => BuildComparison::NoBase,
-                    _ => BuildComparison::MissingTicket(build_ticket.to_owned()),
-                });
+                return Ok(BuildComparison::MissingTicket(build_ticket.to_owned()));
             };
-            EligibleTicket::read(row, &projection)?
+            Rc::new(EligibleTicket::read(row, &projection)?)
         };
         if ticket.base.is_empty() {
             return Ok(BuildComparison::NoBase);
@@ -173,8 +218,8 @@ impl<'a> AppliedTickets<'a> {
                     members.push(TicketRename::read(row)?);
                 }
                 let comparison = Rc::new(TicketComparison {
-                    id: ticket.id,
-                    base: ticket.base,
+                    id: ticket.id.clone(),
+                    base: ticket.base.clone(),
                     members,
                 });
                 Rc::clone(entry.insert(comparison))
@@ -230,5 +275,42 @@ impl TicketRename {
             line:   ledger_read::read_finding_line(row, &id)?,
             text:   field("text")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use rusqlite::Connection;
+
+    use super::AppliedTickets;
+
+    #[test]
+    fn a_released_finding_takes_the_lowest_merged_ticket_at_the_target()
+    -> Result<(), Box<dyn Error>> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE tickets (id TEXT PRIMARY KEY, base TEXT, branch TEXT, checkpoint TEXT,
+                                   rules TEXT, state TEXT, finding_ids TEXT);
+             INSERT INTO tickets VALUES
+               ('20', 'base', 'side', 'tip', '[]', 'merged', '[\"f\", \"g\"]'),
+               ('10', 'base', 'side', 'tip', '[]', 'merged', '[\"f\"]'),
+               ('05', 'base', 'side', 'older', '[]', 'merged', '[\"f\", \"g\"]'),
+               ('07', '', 'side', 'tip', '[]', 'merged', '[\"g\"]'),
+               ('08', 'base', 'side', 'tip', '[]', 'checkpointed', '[\"g\"]'),
+               ('09', 'base', 'side', 'tip', '[]', 'merged', '[3]');",
+        )?;
+        let mut tickets = AppliedTickets::new(&connection, "tip");
+
+        for (finding, expected) in [("f", Some("10")), ("g", Some("20")), ("3", None)] {
+            let ticket = tickets.linked_ticket(finding)?;
+            assert_eq!(
+                ticket.as_deref().map(|ticket| ticket.id.as_str()),
+                expected,
+                "{finding}"
+            );
+        }
+        Ok(())
     }
 }

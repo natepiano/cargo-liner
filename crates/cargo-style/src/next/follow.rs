@@ -38,6 +38,7 @@ use crate::ledger_read::decisions::DecisionFindingState;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::decisions::JudgmentObservation;
 use crate::ledger_read::decisions::Withdrawal;
+use crate::outside_reads;
 use crate::queue::request::QueueError;
 use crate::relocation_ledger::LinkedBuild;
 use crate::rule_snapshot;
@@ -413,8 +414,8 @@ fn validate_rule_link(
     if linked_roots.contains(root) {
         return Ok(());
     }
-    let resolved = root.canonicalize().unwrap_or_else(|_| root.to_owned());
-    let remote = git_objects::read(&resolved, &["remote", "get-url", "origin"])
+    let resolved = outside_reads::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+    let remote = git_objects::read_recorded(&resolved, &["remote", "get-url", "origin"])
         .map_err(|error| format!("{}: cannot read origin: {error}", resolved.display()))?;
     let origin = String::from_utf8_lossy(&remote);
     let origin = origin.trim_matches(tokenizer::python_space);

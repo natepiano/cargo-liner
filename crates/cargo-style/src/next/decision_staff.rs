@@ -1,8 +1,6 @@
 //! Read the staff records that identify proposal owners.
 
 use std::collections::HashMap;
-use std::env;
-use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
@@ -32,6 +30,7 @@ use super::constants::STAFF_POLL_MILLIS;
 use super::constants::STAFF_SNAPSHOT_COMMAND;
 use crate::home_path;
 use crate::home_path::HomePathError;
+use crate::outside_reads;
 use crate::queue::request::QueueError;
 
 pub(super) struct DecisionStaff {
@@ -171,7 +170,7 @@ fn unique<'a>(mut rows: impl Iterator<Item = &'a Member>) -> Option<&'a Member> 
 
 impl StaffAuthority {
     fn find() -> Result<Self, QueueError> {
-        if let Some(path) = env::var_os(STAFF_FILE_ENV).filter(|path| !path.is_empty()) {
+        if let Some(path) = outside_reads::var_os(STAFF_FILE_ENV).filter(|path| !path.is_empty()) {
             return Ok(Self::Local(expand_home(Path::new(&path))?));
         }
         if other_machine()? == STAFF_AUTHORITY {
@@ -183,10 +182,14 @@ impl StaffAuthority {
 
     fn read(self) -> Result<Vec<u8>, QueueError> {
         match self {
-            Self::Local(path) => {
-                fs::read(&path).map_err(|source| QueueError::StaffRecord { path, source })
+            Self::Local(path) => outside_reads::read(&path)
+                .map_err(|source| QueueError::StaffRecord { path, source }),
+            Self::Natedev => {
+                // The record is read over ssh with a time limit, which no later request reads
+                // again.
+                outside_reads::unrecordable();
+                read_natedev()
             },
-            Self::Natedev => read_natedev(),
         }
     }
 }
@@ -260,12 +263,12 @@ fn read_output(file: &mut File) -> Result<Vec<u8>, QueueError> {
 }
 
 fn remote_seconds() -> Result<Duration, QueueError> {
-    let explicit = env::var_os(STAFF_CONFIG_ENV).filter(|path| !path.is_empty());
+    let explicit = outside_reads::var_os(STAFF_CONFIG_ENV).filter(|path| !path.is_empty());
     let path = match &explicit {
         Some(path) => expand_home(Path::new(path))?,
         None => config_directory()?.join("staff.conf"),
     };
-    let text = fs::read_to_string(&path).map_err(|source| QueueError::StaffConfig {
+    let text = outside_reads::read_to_string(&path).map_err(|source| QueueError::StaffConfig {
         path: path.clone(),
         source,
     })?;
@@ -281,9 +284,12 @@ fn remote_seconds() -> Result<Duration, QueueError> {
 
 fn other_machine() -> Result<String, QueueError> {
     let path = config_directory()?.join("machines.conf");
-    let text = match fs::read_to_string(&path) {
+    let text = match outside_reads::read_to_string(&path) {
         Ok(text) => text,
-        Err(error) if error.kind() == ErrorKind::NotFound && env::var_os("CONF_DIR").is_none() => {
+        Err(error)
+            if error.kind() == ErrorKind::NotFound
+                && outside_reads::var_os("CONF_DIR").is_none() =>
+        {
             return Ok(if cfg!(target_os = "macos") {
                 STAFF_AUTHORITY
             } else {
@@ -312,7 +318,7 @@ fn other_machine() -> Result<String, QueueError> {
 }
 
 fn config_directory() -> Result<PathBuf, QueueError> {
-    match env::var_os("CONF_DIR").filter(|value| !value.is_empty()) {
+    match outside_reads::var_os("CONF_DIR").filter(|value| !value.is_empty()) {
         Some(path) => expand_home(Path::new(&path)),
         None => Ok(home_path::directory()
             .map_err(|_| QueueError::StaffHome)?

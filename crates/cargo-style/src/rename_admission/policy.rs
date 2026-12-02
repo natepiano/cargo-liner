@@ -1,7 +1,6 @@
 //! Read the rename policy only when a proof reaches the presence check.
 
 use std::cell::OnceCell;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -13,6 +12,7 @@ use super::RenameRefusal;
 use super::outcome::python_repr;
 use super::policy_syntax;
 use crate::constants::FINDING_RENAME_POLICY_FLAG;
+use crate::outside_reads;
 
 pub(crate) enum PolicyInput {
     ErrorOnMissingFlag,
@@ -99,7 +99,7 @@ impl PolicyInput {
 }
 
 fn read(path: &Path) -> Result<RenamePolicy, PolicyError> {
-    let bytes = fs::read(path).map_err(|error| {
+    let bytes = outside_reads::read(path).map_err(|error| {
         let number = error.raw_os_error().unwrap_or(0);
         let message = error.to_string();
         let message = message.split(" (os error ").next().unwrap_or(&message);

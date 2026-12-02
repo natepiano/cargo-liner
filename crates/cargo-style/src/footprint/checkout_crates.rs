@@ -1,12 +1,12 @@
 //! Find crate roots and library names in the repository checkout.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
 use crate::module_sites::CrateLibrary;
 use crate::module_sites::NoLibrary;
+use crate::outside_reads;
 
 enum CrateRootFiles {
     Crate(CrateLibrary),
@@ -53,21 +53,21 @@ impl<'a> CheckoutCrates<'a> {
 
 fn read_root_files(checkout: &Path, folder: &Path) -> CrateRootFiles {
     let directory = checkout.join(folder);
-    if directory.join("lib.rs").is_file() {
+    if outside_reads::is_file(&directory.join("lib.rs")) {
         let manifest = checkout
             .join(folder.parent().unwrap_or_else(|| Path::new("")))
             .join("Cargo.toml");
         return CrateRootFiles::Crate(crate_library(&manifest));
     }
-    if directory.join("main.rs").is_file() {
+    if outside_reads::is_file(&directory.join("main.rs")) {
         return CrateRootFiles::Crate(CrateLibrary::None(NoLibrary::None));
     }
     CrateRootFiles::NoCrate
 }
 
 fn crate_library(manifest: &Path) -> CrateLibrary {
-    if manifest.is_file()
-        && let Ok(text) = fs::read_to_string(manifest)
+    if outside_reads::is_file(manifest)
+        && let Ok(text) = outside_reads::read_to_string(manifest)
         && let Ok(data) = toml::from_str::<toml::Table>(&text)
     {
         for table in ["lib", "package"] {

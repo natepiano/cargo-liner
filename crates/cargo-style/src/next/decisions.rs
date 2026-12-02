@@ -3,8 +3,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
-use std::env;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -18,6 +16,8 @@ use super::decision_staff::Parent;
 use super::state::NextState;
 use super::state::ProposalsFolder;
 use crate::declaration_reading::Answer;
+use crate::outside_reads;
+use crate::outside_reads::PathKind;
 use crate::queue::proposal_header::ProposalHeader;
 use crate::queue::request::QueueError;
 use crate::rule_snapshot;
@@ -172,19 +172,17 @@ impl<'a> DecisionStore<'a> {
         paths: &mut BTreeSet<PathBuf>,
         files: &mut DecisionFiles,
     ) {
-        let Ok(entries) = fs::read_dir(folder) else {
+        let Ok(entries) = outside_reads::read_dir(folder) else {
             return;
         };
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if matches!(search, ArchiveSearch::Recursive)
-                && entry.file_type().is_ok_and(|kind| kind.is_dir())
-            {
+        for entry in entries {
+            let path = entry.path;
+            if matches!(search, ArchiveSearch::Recursive) && entry.kind == PathKind::Folder {
                 self.read_folder(&path, search, location, paths, files);
                 continue;
             }
             if path.extension().is_none_or(|suffix| suffix != "md")
-                || !path.is_file()
+                || !outside_reads::is_file(&path)
                 || !paths.insert(path.clone())
             {
                 continue;
@@ -270,7 +268,7 @@ impl DecisionFiles {
 
     pub(super) fn document(&mut self, path: &Path) -> Option<&DecisionDocument> {
         if let Entry::Vacant(entry) = self.files.entry(path.to_owned()) {
-            let text = fs::read_to_string(path).ok()?;
+            let text = outside_reads::read_to_string(path).ok()?;
             let _ = entry.insert(DecisionDocument { text });
         }
         self.files.get(path)
@@ -330,21 +328,21 @@ fn is_approved(header: &ProposalHeader<'_>) -> bool {
 }
 
 fn registered_folders() -> BTreeMap<String, BTreeSet<PathBuf>> {
-    let root = env::var_os("SHOWRUNNER_STATE_DIR")
+    let root = outside_reads::var_os("SHOWRUNNER_STATE_DIR")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .or_else(|| env::home_dir().map(|home| home.join(".local/state/showrunner")));
+        .or_else(|| outside_reads::home_dir().map(|home| home.join(".local/state/showrunner")));
     let Some(root) = root else {
         return BTreeMap::new();
     };
-    let Ok(entries) = fs::read_dir(root.join("review-folders")) else {
+    let Ok(entries) = outside_reads::read_dir(&root.join("review-folders")) else {
         return BTreeMap::new();
     };
     entries
-        .filter_map(Result::ok)
+        .into_iter()
         .filter_map(|entry| {
-            let owner = entry.file_name().into_string().ok()?;
-            let bytes = fs::read(entry.path().join("proposal.json")).ok()?;
+            let owner = entry.name.into_string().ok()?;
+            let bytes = outside_reads::read(&entry.path.join("proposal.json")).ok()?;
             let folders: Vec<PathBuf> = serde_json::from_slice(&bytes).ok()?;
             Some((owner, folders.into_iter().map(canonical_folder).collect()))
         })
@@ -360,11 +358,13 @@ fn holds(folder: &Path, path: &Path) -> bool {
     path.parent() == Some(folder) || archives(folder).any(|archive| path.starts_with(archive))
 }
 
-fn canonical_folder(folder: PathBuf) -> PathBuf { fs::canonicalize(&folder).unwrap_or(folder) }
+fn canonical_folder(folder: PathBuf) -> PathBuf {
+    outside_reads::canonicalize(&folder).unwrap_or(folder)
+}
 
 fn document_folders(doc: &Path) -> BTreeSet<PathBuf> {
     let mut folders = BTreeSet::new();
-    if let Ok(text) = fs::read_to_string(doc)
+    if let Ok(text) = outside_reads::read_to_string(doc)
         && let Some(folder) = text.lines().find_map(|line| document_folder(doc, line))
     {
         let _ = folders.insert(folder);
@@ -372,22 +372,29 @@ fn document_folders(doc: &Path) -> BTreeSet<PathBuf> {
     let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) else {
         return folders;
     };
-    if let Ok(output) = Command::new("git")
-        .arg("-C")
-        .arg(parent)
-        .args([
-            "log",
-            "--all",
-            "--follow",
-            "--format=",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-p",
-            "--",
-        ])
-        .arg(name)
-        .output()
-        && output.status.success()
+    // The patches of the commits that touch the document follow from the commit list, which
+    // costs a small part of the patch text to read again.
+    if let Ok(output) = outside_reads::output_proved_by(
+        Command::new("git")
+            .arg("-C")
+            .arg(parent)
+            .args([
+                "log",
+                "--all",
+                "--follow",
+                "--format=",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-p",
+                "--",
+            ])
+            .arg(name),
+        Command::new("git")
+            .arg("-C")
+            .arg(parent)
+            .args(["log", "--all", "--follow", "--format=%H", "--"])
+            .arg(name),
+    ) && output.status.success()
         && let Ok(text) = std::str::from_utf8(&output.stdout)
     {
         folders.extend(text.lines().filter_map(|line| {
@@ -412,7 +419,7 @@ fn document_folder(doc: &Path, line: &str) -> Option<PathBuf> {
         return None;
     }
     let path = if let Some(tail) = value.strip_prefix("~/") {
-        env::home_dir()?.join(tail)
+        outside_reads::home_dir()?.join(tail)
     } else {
         PathBuf::from(value)
     };
