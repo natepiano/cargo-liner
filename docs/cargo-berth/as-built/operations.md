@@ -85,7 +85,15 @@ Reconciliation judges each reservation at its recorded target. If an unreleased 
 
 A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof. No command fetches.
 
-`resolve <id> --integrated-as <commit>` accepts a carrying commit only when it is reachable from that reservation's target proof commit. Drift compares committed incursion origins with the acting session reservation's target, or each reporting reservation's target when no session reservation is mapped. Commits already on that target are attributed as upstream history.
+`resolve <id> --integrated-as <commit>` requires the named commit to be reachable
+from the reservation's target proof commit. It can release an active
+reservation without a checkpoint if the named commit contains the live
+holder's head and the reservation's scopes are clean.
+
+Drift compares committed incursion origins with the acting session
+reservation's target. If the session has no mapped reservation, drift uses
+each reporting reservation's target. Drift reports commits on that target as
+upstream history.
 
 A present non-trunk target needs a cover in the worktree where it is checked out. Any live reservation there aimed at the target's parent serves as the cover; otherwise reconciliation claims the target branch's full diff and dirty paths. A lane reaches a final integrated release at that target only after the cover has a fresh extent at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target; explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. A deleted target instead raises `target_missing` and is judged at the repository trunk.
 
@@ -304,8 +312,13 @@ reservation's ordering constraints. Neither claims integration.
 cannot prove:
 
 - `--recovered` rebinds a reservation to the worktree running the command.
-- `--integrated-as <target-oid>` records a verified alternate commit already
-  reachable from the reservation's target.
+- `--integrated-as <target-oid>` records a verified integration commit reachable
+  from the reservation's target. For an active reservation, the commit must be
+  on the repository trunk and contain any existing claim branch tip. A live
+  holder must have a resolved head that the commit contains. The holder must
+  have no staged, unstaged, or untracked changes in the reservation's scopes.
+  For an absent holder, the commit must contain the last recorded clean work
+  head.
 - `--abandon --why <text>` records deliberate abandonment, the same
   disposition as `release --abandon`.
 - `--retire-orphan --why <text>` is the only confirmed orphan-retirement route,

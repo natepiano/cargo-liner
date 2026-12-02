@@ -1,78 +1,205 @@
-//! Verified integration of recorded work after its holder identity is absent.
+//! Verified integration of work without a checkpoint.
+
+use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::HolderScopeChanges;
 use super::Reservation;
+use super::ReservationReplayError;
 use super::RewrittenIntegrationTrunkCommit;
+use super::ScopeChangeEvidence;
+use crate::git;
+use crate::git::GitError;
 use crate::git::Reachability;
+use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
+use crate::scope::PathCase;
 use crate::worktree::HolderIdentityPresence;
+use crate::worktree::WorktreeHead;
+use crate::worktree::WorktreeLiveness;
+use crate::worktree::WorktreeRegistry;
+use crate::worktree::WorktreeRelocation;
+use crate::worktree::liveness::WorktreeLivenessObservation;
+
+/// The facts that permit integration without a checkpoint.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HolderIntegrationReason {
+    /// The registry proves absence and the trunk commit contains the recorded work head.
+    HolderAbsentAndHeadIntegrated,
+    /// The trunk commit contains the live holder's clean head.
+    HolderHeadIntegrated,
+}
 
 /// The recorded facts that permit an integration without a checkpoint.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct AbsentHolderIntegration {
-    /// The clean head in the last successful merge extent observation.
+pub(crate) struct HolderIntegration {
+    /// The clean head from the holder checkout or the last successful merge extent observation.
     pub(crate) work_head: GitObjectId,
     /// The trunk commit verified to contain that head.
     pub(crate) target:    RewrittenIntegrationTrunkCommit,
     /// The reason this recovery can omit the holder's checkpoint.
-    reason:               AbsentHolderIntegrationReason,
+    reason:               HolderIntegrationReason,
 }
 
 /// The journaled integration retained independently of later merge observations.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) enum AbsentHolderIntegrationRecord {
+pub(crate) enum HolderIntegrationRecord {
     /// No checkpoint-free integration was recorded.
     #[default]
     NotRecorded,
-    /// The journal verified the work head and its trunk witness.
-    Verified(AbsentHolderIntegration),
+    /// The journal verified that the named integration commit contains the work head.
+    Verified(HolderIntegration),
 }
 
-/// The registry and ancestry facts needed for checkpoint-free integration.
-pub(crate) struct AbsentHolderIntegrationChecks {
-    /// The registry result for the previous holder identity.
-    pub(crate) holder_presence:        HolderIdentityPresence,
-    /// Whether the supplied witness contains the recorded work head.
+/// The commit relationships required for integration without a checkpoint.
+pub(crate) struct HolderIntegrationChecks {
+    /// Whether the named integration commit contains the work head.
     pub(crate) work_head_at_target:    Reachability,
-    /// Whether the supplied witness contains any remaining claim branch tip.
+    /// Whether the named integration commit contains any remaining claim branch tip.
     pub(crate) claim_branch_at_target: Reachability,
-    /// Whether the repository trunk contains the supplied witness.
+    /// Whether the repository trunk contains the named integration commit.
     pub(crate) target_at_trunk:        Reachability,
 }
 
-/// A refusal when the facts do not prove checkpoint-free integration.
-pub(crate) struct AbsentHolderIntegrationRefusal;
+/// A head with no pending changes that prevent integration.
+pub(crate) struct CleanHolderHead {
+    id:     GitObjectId,
+    origin: CleanHolderHeadOrigin,
+}
 
-impl AbsentHolderIntegration {
-    /// Construct evidence only when absence and every required ancestry check succeed.
+enum CleanHolderHeadOrigin {
+    LiveCheckout,
+    JournalObservation,
+}
+
+impl CleanHolderHead {
+    pub(crate) const fn id(&self) -> &GitObjectId { &self.id }
+}
+
+/// The reason a checkpoint-free integration could not proceed.
+pub(crate) enum HolderIntegrationRefusal {
+    CheckpointRequired,
+    Git(GitError),
+}
+
+impl From<GitError> for HolderIntegrationRefusal {
+    fn from(error: GitError) -> Self { Self::Git(error) }
+}
+
+impl HolderIntegration {
+    /// Read the clean work head from the validated holder or its recorded observation.
+    pub(crate) fn observe_work_head(
+        repository: &RepositorySnapshot,
+        registry: &WorktreeRegistry,
+        reservation: &Reservation,
+    ) -> Result<CleanHolderHead, HolderIntegrationRefusal> {
+        match registry.holder_identity_presence(reservation.actor().worktree) {
+            HolderIdentityPresence::Live => Ok(CleanHolderHead {
+                id:     scoped_clean_live_head(repository, registry, reservation)?,
+                origin: CleanHolderHeadOrigin::LiveCheckout,
+            }),
+            HolderIdentityPresence::Absent => {
+                let RecordedWorkHead::Clean(head) = reservation.recorded_work_head() else {
+                    return Err(HolderIntegrationRefusal::CheckpointRequired);
+                };
+                Ok(CleanHolderHead {
+                    id:     head.clone(),
+                    origin: CleanHolderHeadOrigin::JournalObservation,
+                })
+            },
+            HolderIdentityPresence::Unverifiable => {
+                Err(HolderIntegrationRefusal::CheckpointRequired)
+            },
+        }
+    }
+
+    /// Construct evidence when every required ancestry check succeeds.
     pub(crate) fn verify(
-        work_head: GitObjectId,
+        work_head: CleanHolderHead,
         target: RewrittenIntegrationTrunkCommit,
-        checks: &AbsentHolderIntegrationChecks,
-    ) -> Result<Self, AbsentHolderIntegrationRefusal> {
-        if !matches!(checks.holder_presence, HolderIdentityPresence::Absent)
-            || !matches!(checks.work_head_at_target, Reachability::Ancestor)
+        checks: &HolderIntegrationChecks,
+    ) -> Result<Self, HolderIntegrationRefusal> {
+        if !matches!(checks.work_head_at_target, Reachability::Ancestor)
             || !matches!(checks.claim_branch_at_target, Reachability::Ancestor)
             || !matches!(checks.target_at_trunk, Reachability::Ancestor)
         {
-            return Err(AbsentHolderIntegrationRefusal);
+            return Err(HolderIntegrationRefusal::CheckpointRequired);
         }
+        let reason = match work_head.origin {
+            CleanHolderHeadOrigin::LiveCheckout => HolderIntegrationReason::HolderHeadIntegrated,
+            CleanHolderHeadOrigin::JournalObservation => {
+                HolderIntegrationReason::HolderAbsentAndHeadIntegrated
+            },
+        };
         Ok(Self {
-            work_head,
+            work_head: work_head.id,
             target,
-            reason: AbsentHolderIntegrationReason::HolderAbsentAndHeadIntegrated,
+            reason,
         })
+    }
+
+    /// Check the preceding journal observation when the holder was absent.
+    pub(crate) fn validate_replayed_head(
+        &self,
+        reservation: &Reservation,
+    ) -> Result<(), ReservationReplayError> {
+        match self.reason {
+            HolderIntegrationReason::HolderHeadIntegrated => Ok(()),
+            HolderIntegrationReason::HolderAbsentAndHeadIntegrated => {
+                match reservation.recorded_work_head() {
+                    RecordedWorkHead::Clean(head) if *head == self.work_head => Ok(()),
+                    RecordedWorkHead::Clean(_) | RecordedWorkHead::Unverified => Err(
+                        ReservationReplayError::IntegratedReleaseWithoutEvidence(reservation.id()),
+                    ),
+                }
+            },
+        }
     }
 }
 
-/// The verification that replaces a checkpoint for an absent holder.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum AbsentHolderIntegrationReason {
-    /// The registry proves absence and the trunk commit contains the recorded work head.
-    HolderAbsentAndHeadIntegrated,
+/// Read the validated live head if no working tree change is in the reservation's scopes.
+fn scoped_clean_live_head(
+    repository: &RepositorySnapshot,
+    registry: &WorktreeRegistry,
+    reservation: &Reservation,
+) -> Result<GitObjectId, HolderIntegrationRefusal> {
+    let WorktreeLivenessObservation {
+        liveness: WorktreeLiveness::Live,
+        relocation,
+        head: WorktreeHead::Resolved(head),
+    } = registry.classify(
+        reservation.actor().repository,
+        repository.common_directory(),
+        reservation,
+    )
+    else {
+        return Err(HolderIntegrationRefusal::CheckpointRequired);
+    };
+    let root: &Path = match &relocation {
+        WorktreeRelocation::Unchanged => reservation.worktree_root().as_ref(),
+        WorktreeRelocation::Relocated { current_root } => current_root.as_ref(),
+    };
+    let status = repository.working_tree_status_at(root)?;
+    if git::head_object_id(root)? != head {
+        return Err(HolderIntegrationRefusal::CheckpointRequired);
+    }
+    let changes = HolderScopeChanges::from_working_tree(&status.porcelain, &head)?;
+    let path_case = PathCase::read(repository.common_directory()).map_err(|error| {
+        GitError::RepositoryReadFailed {
+            activity:   "read Git path case policy",
+            diagnostic: error.to_string(),
+        }
+    })?;
+    if matches!(
+        changes.for_scopes(reservation.scopes(), path_case),
+        ScopeChangeEvidence::Changed
+    ) {
+        return Err(HolderIntegrationRefusal::CheckpointRequired);
+    }
+    Ok(head)
 }
 
 /// Whether the journal identifies a clean work head after the claim.

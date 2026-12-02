@@ -579,12 +579,12 @@ pub(crate) enum JournalOperation {
         #[serde(flatten)]
         release:        JournalRelease,
     },
-    /// Release an absent holder after verifying its recorded head on the trunk.
+    /// Release a reservation after verifying its work head on the trunk.
     IntegrateAbsentHolder {
-        /// The active reservation whose holder identity is absent.
+        /// The active reservation that has no checkpoint.
         reservation_id: ReservationId,
         /// The verified work head, trunk witness, and audit reason.
-        evidence: crate::reservation::AbsentHolderIntegration,
+        evidence: crate::reservation::HolderIntegration,
     },
     /// Replace a released reservation's disposition after its git evidence was invalidated.
     ///

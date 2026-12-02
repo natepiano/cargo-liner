@@ -12,8 +12,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::absent_holder::AbsentHolderIntegration;
-use super::absent_holder::AbsentHolderIntegrationRecord;
+use super::absent_holder::HolderIntegration;
+use super::absent_holder::HolderIntegrationRecord;
 use super::evidence::ProtectedReservationTip;
 use super::lifecycle::EditBlockingStatus;
 use super::lifecycle::IntegrationEvidenceStatus;
@@ -86,9 +86,9 @@ pub(crate) struct Reservation {
     pub(super) retained_protected_tip:                            RetainedProtectedTip,
     pub(super) integration_trunk_snapshot:                        IntegrationTrunkSnapshot,
     pub(super) integration_status:                                IntegrationEvidenceStatus,
-    /// The journaled work head and witness for an integration without a checkpoint.
+    /// The work head and its integration commit when there is no checkpoint.
     #[serde(default)]
-    pub(super) absent_holder_integration:                         AbsentHolderIntegrationRecord,
+    pub(super) absent_holder_integration:                         HolderIntegrationRecord,
     /// Every commit that has proved this reservation's work at its target.
     pub(super) target_proof_commits:                              Vec<GitObjectId>,
     pub(super) worktree_root:                                     CanonicalWorktreeRoot,
@@ -586,7 +586,7 @@ impl Reservation {
                 RetainedProtectedTip::NotCheckpointed
                     if matches!(disposition, ReleaseDisposition::RewrittenIntegration(_)) =>
                 {
-                    let AbsentHolderIntegrationRecord::Verified(integration) =
+                    let HolderIntegrationRecord::Verified(integration) =
                         &self.absent_holder_integration
                     else {
                         return Err(ReservationReplayError::MissingProtectedTip(self.id));
@@ -696,11 +696,11 @@ pub(crate) enum ReservationEvidenceState {
         /// The most recently materialized integration result.
         integration_status: IntegrationEvidenceStatus,
     },
-    /// An absent holder's recorded work was verified on the trunk without a checkpoint.
+    /// The journal records integration without a checkpoint.
     IntegrationVerifiedWithoutCheckpoint {
-        /// The journaled work head and verified trunk witness.
-        integration:        AbsentHolderIntegration,
-        /// The current result of witness revalidation.
+        /// The work head and the integration commit that contains it.
+        integration:        HolderIntegration,
+        /// Whether the current trunk contains the integration commit.
         integration_status: IntegrationEvidenceStatus,
     },
     /// A user-confirmed active-work retirement that has no checkpoint evidence.

@@ -52,15 +52,15 @@ use crate::reconcile;
 use crate::reconcile::RecoveredBypassReporting;
 use crate::reservation;
 use crate::reservation::AbandonmentReason;
-use crate::reservation::AbsentHolderIntegration;
-use crate::reservation::AbsentHolderIntegrationChecks;
+use crate::reservation::HolderIntegration;
+use crate::reservation::HolderIntegrationChecks;
+use crate::reservation::HolderIntegrationRefusal;
 use crate::reservation::IncursionIncident;
 use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::OrphanRetirementReason;
 use crate::reservation::PriorIntegrationStatus;
 use crate::reservation::ProtectedReservationTip;
-use crate::reservation::RecordedWorkHead;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReleaseRevalidationSubject;
 use crate::reservation::Reservation;
@@ -114,7 +114,7 @@ pub(crate) enum ReservationRecoveryDecision {
     /// Record a verified alternate commit already reachable from the reservation's target.
     IntegratedAs(RewrittenIntegrationTrunkCommit),
     /// The registry and Git verified an active reservation without a checkpoint.
-    IntegratedAbsentHolder(AbsentHolderIntegration),
+    IntegratedAbsentHolder(HolderIntegration),
     /// Record deliberate user-confirmed abandonment.
     Abandon(AbandonmentReason),
     /// Retire a confirmed orphan while preserving that distinct audit outcome.
@@ -658,17 +658,19 @@ fn validate_recovery_request(
     }
 }
 
-/// Verify absence, a clean recorded work head, and ancestry at the repository trunk.
+/// Verify a clean work head and ancestry at the repository trunk.
 fn validate_absent_holder_integration(
     repository: &RepositorySnapshot,
     reservation: &Reservation,
     trunk: &IntegrationTarget,
     target: RewrittenIntegrationTrunkCommit,
 ) -> Result<ReservationRecoveryDecision, RecoveryRejection> {
-    let registry = WorktreeRegistry::read(repository).map_err(RecoveryRejection::Registry)?;
-    let RecordedWorkHead::Clean(work_head) = reservation.recorded_work_head() else {
-        return Err(RecoveryRejection::CheckpointRequired);
-    };
+    let holder_observation = repository.fresh_observation();
+    let registry =
+        WorktreeRegistry::read(&holder_observation).map_err(RecoveryRejection::Registry)?;
+    let work_head =
+        HolderIntegration::observe_work_head(&holder_observation, &registry, reservation)
+            .map_err(RecoveryRejection::from)?;
     let claim_branch_at_target = match reservation.head_snapshot() {
         ClaimHeadSnapshot::Branch { full_ref, .. } => {
             match git::reference_lookup(repository.repository_root(), &full_ref.to_string())
@@ -685,24 +687,26 @@ fn validate_absent_holder_integration(
     };
     let trunk_head = reservation::current_trunk(&repository.object_reader(), trunk.short_name())
         .map_err(RecoveryRejection::Git)?;
-    let work_head_at_target =
-        git::reachability(repository.repository_root(), work_head, target.as_ref())
-            .map_err(RecoveryRejection::Git)?;
+    let work_head_at_target = git::reachability(
+        repository.repository_root(),
+        work_head.id(),
+        target.as_ref(),
+    )
+    .map_err(RecoveryRejection::Git)?;
     let target_at_trunk =
         git::reachability(repository.repository_root(), target.as_ref(), &trunk_head)
             .map_err(RecoveryRejection::Git)?;
-    AbsentHolderIntegration::verify(
-        work_head.clone(),
+    HolderIntegration::verify(
+        work_head,
         target,
-        &AbsentHolderIntegrationChecks {
-            holder_presence: registry.holder_identity_presence(reservation.actor().worktree),
+        &HolderIntegrationChecks {
             work_head_at_target,
             claim_branch_at_target,
             target_at_trunk,
         },
     )
     .map(ReservationRecoveryDecision::IntegratedAbsentHolder)
-    .map_err(|_| RecoveryRejection::CheckpointRequired)
+    .map_err(RecoveryRejection::from)
 }
 
 fn configured_recovery_trunk(config: &BerthConfig) -> Result<IntegrationTarget, RecoveryError> {
@@ -1178,6 +1182,15 @@ enum RecoveryRejection {
     },
     Git(GitError),
     EdgeReplay(EdgeReplayError),
+}
+
+impl From<HolderIntegrationRefusal> for RecoveryRejection {
+    fn from(refusal: HolderIntegrationRefusal) -> Self {
+        match refusal {
+            HolderIntegrationRefusal::CheckpointRequired => Self::CheckpointRequired,
+            HolderIntegrationRefusal::Git(error) => Self::Git(error),
+        }
+    }
 }
 
 #[derive(Debug)]

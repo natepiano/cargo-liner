@@ -9,13 +9,12 @@ use serde::Serialize;
 use crate::drift;
 use crate::git;
 use crate::git::GitCommandOutputAvailability;
+use crate::git::GitError;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::InvalidReservationScopePath;
 use crate::ids::ReservationScopePath;
-use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
-use crate::ledger::ScopeKind;
 use crate::scope::PathCase;
 
 /// A successful observation against this exact target found no differing scope path.
@@ -34,7 +33,7 @@ impl UnchangedScopesEvidence {
 /// Complete changed paths shared by every stale reservation in one holder and target.
 pub(crate) struct HolderScopeChanges {
     target_commit: GitObjectId,
-    paths:         Vec<ReservationScopePath>,
+    paths:         Vec<Vec<u8>>,
 }
 
 /// Whether a successful holder observation proves these declared scopes empty.
@@ -73,7 +72,21 @@ impl HolderScopeChanges {
         paths.extend(drift::working_tree_changed_paths(&status.porcelain)?);
         Ok(Self {
             target_commit: target.clone(),
-            paths,
+            paths:         paths
+                .iter()
+                .map(|path| path.as_str().as_bytes().to_vec())
+                .collect(),
+        })
+    }
+
+    /// Read the changed paths in a worktree whose commit was checked separately.
+    pub(crate) fn from_working_tree(
+        porcelain: &[u8],
+        head: &GitObjectId,
+    ) -> Result<Self, GitError> {
+        Ok(Self {
+            target_commit: head.clone(),
+            paths:         drift::unparsed_working_tree_changed_paths(porcelain)?,
         })
     }
 
@@ -102,14 +115,10 @@ impl HolderScopeChanges {
         path_case: PathCase,
     ) -> ScopeChangeEvidence {
         if self.paths.iter().any(|path| {
-            let changed = ReservationScope {
-                path: path.clone(),
-                kind: ScopeKind::File,
-            };
             scopes
                 .as_slice()
                 .iter()
-                .any(|scope| scope.overlaps(&changed, path_case))
+                .any(|scope| scope.contains_file_path(path, path_case))
         }) {
             ScopeChangeEvidence::Changed
         } else {
