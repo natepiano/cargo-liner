@@ -49,6 +49,8 @@ use crate::queue::selection::SelectionInputs;
 use crate::queue::state::Board;
 use crate::sites::Catalog;
 use crate::sites::Tier;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 struct Refill<'a> {
     connection:   &'a Connection,
@@ -74,19 +76,22 @@ impl<'a> Refill<'a> {
         catalog: &'a Catalog,
         source: &mut FindingSource<'_>,
     ) -> Result<Self, QueueError> {
-        let tickets = UnitTickets::read(connection, &state.queue.unit.staff_id)?;
+        let tickets = stage_times::during!(Stage::Ledger, || {
+            UnitTickets::read(connection, &state.queue.unit.staff_id)
+        })?;
         let main = source
             .resolve_branch_point(&state.queue.branch_point)?
             .clone();
         let unit = source
             .resolve_unit_branch(&state.queue.unit.branch)?
             .clone();
-        let (synced, style_branch) = match StoredSync::read(connection)? {
-            StoredSync::Absent => (CommitResolution::Unresolved, String::new()),
-            StoredSync::Present { tip, style_branch } => {
-                (CommitResolution::Resolved(tip), style_branch)
-            },
-        };
+        let (synced, style_branch) =
+            match stage_times::during!(Stage::Ledger, || StoredSync::read(connection))? {
+                StoredSync::Absent => (CommitResolution::Unresolved, String::new()),
+                StoredSync::Present { tip, style_branch } => {
+                    (CommitResolution::Resolved(tip), style_branch)
+                },
+            };
         Ok(Self {
             connection,
             state,
@@ -211,7 +216,9 @@ impl<'a> Refill<'a> {
                     });
                 },
             };
-            let busy = BusyFiles::read(self.connection, &state.queue, reservations)?;
+            let busy = stage_times::during!(Stage::Ledger, || {
+                BusyFiles::read(self.connection, &state.queue, reservations)
+            })?;
             let selected = self.select(source, request, peers, &busy);
             let mut outcome = match selected {
                 Ok(outcome) => outcome.with_family_reasons(&state.queue.families),
@@ -390,7 +397,7 @@ impl<'a> Refill<'a> {
                 self.state.queue.families.contains(&ticket.family) && !ticket.finding_ids.is_empty()
             });
         let rows = if needs_rows {
-            DecisionRows::read(self.connection)?
+            stage_times::during!(Stage::Ledger, || DecisionRows::read(self.connection))?
         } else {
             DecisionRows::default()
         };
@@ -433,7 +440,9 @@ impl<'a> Refill<'a> {
                     .rules()
                     .map(|rule| (rule.id.as_str(), rule.pin.as_str()))
                     .collect(),
-                ledger_revision: LedgerRevision::read(self.connection)?,
+                ledger_revision: stage_times::during!(Stage::Ledger, || {
+                    LedgerRevision::read(self.connection)
+                })?,
             },
             changed: &self.changed,
             outcome,
@@ -453,29 +462,37 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
         Ok::<_, QueueError>(LedgerRevision::read(connection)?)
     })?;
     if let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
-        && let AnswerRecall::Hit(reply) = source.cached_answer(&request.unit, &key)
+        && let AnswerRecall::Hit(reply) =
+            stage_times::during!(Stage::Cache, || source.cached_answer(&request.unit, &key))
     {
-        queue::reply::write_line(&reply)?;
+        stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
         return Ok(ExitCode::SUCCESS);
     }
     outside_reads::start();
     source.start_follow_memos(&request.unit);
-    let state = NextState::read(&request.state, &request.unit)?;
-    let catalog = Catalog::read(&request.repo)?;
+    let state = stage_times::during!(Stage::Request, || {
+        NextState::read(&request.state, &request.unit)
+    })?;
+    let catalog = stage_times::during!(Stage::Request, || Catalog::read(&request.repo))?;
     let (reply, code, revision) = source.read_ledger(&request.ledger, |source, connection| {
-        let mut refill = Refill::read(connection, &state, &catalog, source)?;
-        let outcome = refill.refill(source, request)?;
-        let revision = LedgerRevision::read(connection)?;
-        let (reply, code) = refill.reply(outcome)?;
-        Ok::<_, QueueError>((reply, code, revision))
+        stage_times::during!(Stage::Selection, || {
+            let mut refill = Refill::read(connection, &state, &catalog, source)?;
+            let outcome = refill.refill(source, request)?;
+            let revision =
+                stage_times::during!(Stage::Ledger, || LedgerRevision::read(connection))?;
+            let (reply, code) = stage_times::during!(Stage::Reply, || refill.reply(outcome))?;
+            Ok::<_, QueueError>((reply, code, revision))
+        })
     })?;
     if code == ExitCode::SUCCESS
         && let RecordedReads::Checkable(reads) = outside_reads::finish()
         && let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
     {
-        source.store_answer(&request.unit, &key, reads, &reply);
+        stage_times::during!(Stage::Cache, || {
+            source.store_answer(&request.unit, &key, reads, &reply);
+        });
     }
-    queue::reply::write_line(&reply)?;
+    stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
     Ok(code)
 }
 
@@ -507,14 +524,15 @@ impl AnswerKey {
 }
 
 pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
-    match UnitRequest::parse(arguments, SUBCOMMAND).and_then(|request| answer(&request)) {
+    let request = UnitRequest::parse(arguments, SUBCOMMAND);
+    match request.and_then(|request| stage_times::during!(Stage::Selection, || answer(&request))) {
         Ok(code) => code,
-        Err(error) => {
+        Err(error) => stage_times::during!(Stage::Reply, || {
             eprintln!(
                 "cargo-style: {}",
                 crate::error_chain(&error).replace(['\r', '\n'], " ")
             );
             ExitCode::FAILURE
-        },
+        }),
     }
 }

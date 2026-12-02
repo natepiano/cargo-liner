@@ -43,6 +43,8 @@ use super::trait_sites;
 use super::type_sites;
 use crate::facts;
 use crate::finding_source::FindingSource;
+use crate::stage_times;
+use crate::stage_times::Stage;
 use crate::tip_view::RepositoryTip;
 
 pub(super) struct CommittedSites<'a, 'repo> {
@@ -111,13 +113,15 @@ impl<'a> CommittedSites<'a, '_> {
             let _ = RegexTool::read_once(&regex_tool)?;
         }
         let key = summary_key(self.source, self.catalog, commit, regex_tool.get())?;
-        if matches!(
+        let listing = stage_times::during!(Stage::Ledger, || {
             ledger::listing_source(connection, self.catalog, commit)
-                .map_err(SitesLedgerFailure::from)?,
-            ListedMembership::KeepRows
-        ) {
-            let membership = SiteMembership::read_legacy(connection, commit, projection)
-                .map_err(SitesLedgerFailure::from)?;
+        })
+        .map_err(SitesLedgerFailure::from)?;
+        if matches!(listing, ListedMembership::KeepRows) {
+            let membership = stage_times::during!(Stage::Ledger, || {
+                SiteMembership::read_legacy(connection, commit, projection)
+            })
+            .map_err(SitesLedgerFailure::from)?;
             return Ok(membership.keyed(key));
         }
         if let SummaryKey::Keyed(stored_key) = &key
@@ -128,7 +132,8 @@ impl<'a> CommittedSites<'a, '_> {
             ledger::validate_listing_keys(self.catalog)?;
             return Ok(membership.keyed(key));
         }
-        let membership = self.enumerate_membership(tip, &regex_tool)?;
+        let membership =
+            stage_times::during!(Stage::Facts, || self.enumerate_membership(tip, &regex_tool))?;
         // Python inserts `listed_rules` after it enumerates all sites.
         ledger::validate_listing_keys(self.catalog)?;
         if let SummaryKey::Keyed(stored_key) = &key

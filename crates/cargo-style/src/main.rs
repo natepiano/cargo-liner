@@ -50,6 +50,8 @@ mod sites;
 mod source_lines;
 mod source_sites;
 mod sqlite_read;
+mod stage_times;
+mod stage_times_constants;
 mod state_directory;
 mod tip_reads;
 mod tip_view;
@@ -119,7 +121,7 @@ impl From<Vec<OsString>> for ReaderCommand {
 fn main() -> ExitCode {
     match ReaderCommand::from(std::env::args_os().skip(1).collect::<Vec<_>>()) {
         ReaderCommand::Coverage(arguments) => return coverage::run(arguments),
-        ReaderCommand::Next(arguments) => return next::run(arguments),
+        ReaderCommand::Next(arguments) => return stage_times::record(|| next::run(arguments)),
         ReaderCommand::Queue(arguments) => return queue::run(arguments),
         ReaderCommand::Version => {
             println!(

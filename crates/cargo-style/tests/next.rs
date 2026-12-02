@@ -2,6 +2,8 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "../src/stage_times_constants.rs"]
+mod stage_times_constants;
 #[path = "support/parity.rs"]
 mod support;
 
@@ -14,6 +16,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
+use std::time::Duration;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
@@ -25,6 +28,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
+use stage_times_constants::STAGE_TIMES_ENV;
+use stage_times_constants::STAGE_TIMES_SCHEMA;
 use support::ParityCheckout;
 use support::STATE_DIRECTORY;
 use support::TestResult;
@@ -33,6 +38,27 @@ use support::parity_checkout;
 use support::process::start;
 
 const ORACLE: &[u8] = include_bytes!("next/oracle.py");
+const GIT_REPLAY_DELAY: Duration = Duration::from_secs(2);
+const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
+
+#[derive(Deserialize)]
+struct StageReport {
+    schema:        u32,
+    total_seconds: f64,
+    stages:        Vec<StageTime>,
+}
+
+#[derive(Deserialize)]
+struct StageTime {
+    name:    String,
+    seconds: f64,
+}
+
+#[derive(Debug)]
+enum ProgramRecordFormat {
+    WithKind,
+    Legacy,
+}
 
 #[derive(Deserialize)]
 struct NextCase {
@@ -266,6 +292,185 @@ enum Entry {
 
 #[test]
 fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
+
+#[test]
+fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
+    let fixture = fixture_tempdir("cargo-style-next-timing-");
+    let root = fixture.path();
+    let reports = root.join("reports");
+    fs::create_dir(&reports)?;
+    let unset = root.join("unset-state");
+    let empty = root.join("empty-state");
+    let timed = root.join("timed-state");
+    let fresh_stores = [unset.as_path(), empty.as_path(), timed.as_path()];
+    let mut refusal = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    refusal.current_dir(&reports).arg("next");
+    check_stage_report(
+        &mut refusal,
+        &reports,
+        fresh_stores,
+        1,
+        &["request", "reply"],
+    )?;
+
+    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+        return Ok(());
+    };
+    let cases = oracle_cases(&checkout, root, "selected")?;
+    let selected = cases
+        .iter()
+        .find(|case| case.name == "new-read")
+        .ok_or("no new-read case")?;
+    let directory = root.join(&selected.name);
+    let mut command = next_command(root, &directory, &selected.unit, StaffSource::Local)?;
+    install_replay_git_wrapper(&mut command, root, &directory.join("repo"))?;
+    check_stage_report(
+        &mut command,
+        &reports,
+        fresh_stores,
+        0,
+        &["request", "ledger", "git", "cache", "selection", "reply"],
+    )?;
+
+    let answers = StoredAnswers {
+        root,
+        directory: &directory,
+        unit: &selected.unit,
+        store: &timed,
+    };
+    answers.mark_reply()?;
+    command.env("FIXTURE_GIT_DELAY", GIT_REPLAY_DELAY.as_secs().to_string());
+    for format in [ProgramRecordFormat::WithKind, ProgramRecordFormat::Legacy] {
+        if matches!(format, ProgramRecordFormat::Legacy) {
+            answers.remove_saved_program_kinds()?;
+        }
+        let (stored, report) = check_stage_report(
+            &mut command,
+            &reports,
+            [&timed; 3],
+            0,
+            &["request", "ledger", "git", "cache", "reply"],
+        )?;
+        assert_eq!(stored, STORED_MARK_LINE, "{format:?}");
+        let stages: BTreeMap<_, _> = report
+            .stages
+            .iter()
+            .map(|stage| (stage.name.as_str(), stage.seconds))
+            .collect();
+        let delay = GIT_REPLAY_DELAY.as_secs_f64();
+        assert!(stages["git"] >= delay, "{format:?}: {stages:?}");
+        assert!(stages["cache"] < delay, "{format:?}: {stages:?}");
+    }
+    Ok(())
+}
+
+fn install_replay_git_wrapper(
+    command: &mut FixtureCommand,
+    root: &Path,
+    repo: &Path,
+) -> TestResult<()> {
+    let bin = root.join("replay-git");
+    fs::create_dir(&bin)?;
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        format!(
+            r#"#!/bin/sh
+export PATH="$FIXTURE_GIT_PATH"
+if [ -n "${{FIXTURE_GIT_DELAY:-}}" ] && [ -n "${{{STAGE_TIMES_ENV}:-}}" ] &&
+    [ "$#" -eq 3 ] && [ "$1" = "-C" ] && [ "$2" = "$FIXTURE_REPLAY_REPO" ] && [ "$3" = "remote" ]; then
+    sleep "$FIXTURE_GIT_DELAY" || exit
+fi
+exec git "$@"
+"#
+        ),
+    )?;
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700))?;
+    let path = env::var_os("PATH").ok_or("PATH is unset")?;
+    let search_path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
+    command
+        .env("PATH", search_path)
+        .env("FIXTURE_GIT_PATH", path)
+        .env("FIXTURE_REPLAY_REPO", repo)
+        .env_remove("FIXTURE_GIT_DELAY");
+    Ok(())
+}
+
+fn check_stage_report(
+    command: &mut FixtureCommand,
+    reports: &Path,
+    [unset, empty, timed_store]: [&Path; 3],
+    exit_code: i32,
+    active: &[&str],
+) -> TestResult<(Vec<u8>, StageReport)> {
+    let baseline = start(
+        command
+            .env_remove(STAGE_TIMES_ENV)
+            .env(STATE_DIRECTORY, unset),
+    )?
+    .wait_with_output()?;
+    assert_eq!(fs::read_dir(reports)?.count(), 0);
+    let empty =
+        start(command.env(STAGE_TIMES_ENV, "").env(STATE_DIRECTORY, empty))?.wait_with_output()?;
+    assert_eq!(fs::read_dir(reports)?.count(), 0);
+    assert_eq!(baseline.status, empty.status);
+    assert_eq!(baseline.stdout, empty.stdout);
+    assert_eq!(baseline.stderr, empty.stderr);
+
+    let mut child = start(
+        command
+            .env(STAGE_TIMES_ENV, reports)
+            .env(STATE_DIRECTORY, timed_store),
+    )?;
+    let pid = child.child_mut().id();
+    let timed = child.wait_with_output()?;
+    assert_eq!(
+        timed.status.code(),
+        Some(exit_code),
+        "{}",
+        String::from_utf8_lossy(&timed.stderr)
+    );
+    assert_eq!(baseline.status, timed.status);
+    assert_eq!(baseline.stdout, timed.stdout);
+    assert_eq!(baseline.stderr, timed.stderr);
+
+    let path = reports.join(format!("cargo-style-{pid}.json"));
+    let report: StageReport = serde_json::from_slice(&fs::read(&path)?)?;
+    fs::remove_file(path)?;
+    assert_eq!(fs::read_dir(reports)?.count(), 0);
+    assert_eq!(report.schema, STAGE_TIMES_SCHEMA);
+    let names: Vec<_> = report
+        .stages
+        .iter()
+        .map(|stage| stage.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "request",
+            "ledger",
+            "git",
+            "cache",
+            "facts",
+            "selection",
+            "reply"
+        ]
+    );
+    assert!(report.total_seconds > 0.0);
+    for stage in &report.stages {
+        assert!(stage.seconds >= 0.0, "negative time in {}", stage.name);
+        if active.contains(&stage.name.as_str()) {
+            assert!(stage.seconds > 0.0, "no time in {}", stage.name);
+        }
+    }
+    let stage_sum = report.stages.iter().map(|stage| stage.seconds).sum::<f64>();
+    assert!(
+        (stage_sum - report.total_seconds).abs() <= STAGE_ROUNDING_TOLERANCE_SECONDS,
+        "stages sum to {stage_sum}, total is {}",
+        report.total_seconds,
+    );
+    Ok((timed.stdout, report))
+}
 
 #[test]
 fn next_reads_read_windows_and_crate_targets() -> TestResult<()> { compare_group("phase-read") }
@@ -1564,11 +1769,7 @@ impl StoredAnswers<'_> {
 
     /// Replace the stored reply with a mark, and prove that the next request returns the mark.
     fn assert_stored_answer_is_the_reply(&self) -> TestResult<()> {
-        let marked = self.database()?.execute(
-            "UPDATE next_answers SET reply = CAST(?1 AS BLOB) WHERE unit = ?2",
-            [STORED_MARK, self.unit],
-        )?;
-        assert_eq!(marked, 1, "one stored answer for {}", self.unit);
+        self.mark_reply()?;
         let output = self.next(self.unit)?;
         assert_eq!(
             output.stdout,
@@ -1576,6 +1777,40 @@ impl StoredAnswers<'_> {
             "the stored answer: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        Ok(())
+    }
+
+    fn mark_reply(&self) -> TestResult<()> {
+        let marked = self.database()?.execute(
+            "UPDATE next_answers SET reply = CAST(?1 AS BLOB) WHERE unit = ?2",
+            [STORED_MARK, self.unit],
+        )?;
+        assert_eq!(marked, 1, "one stored answer for {}", self.unit);
+        Ok(())
+    }
+
+    fn remove_saved_program_kinds(&self) -> TestResult<()> {
+        let database = self.database()?;
+        let reads: String = database.query_row(
+            "SELECT reads FROM next_answers WHERE unit = ?1",
+            [self.unit],
+            |row| row.get(0),
+        )?;
+        let mut reads: Value = serde_json::from_str(&reads)?;
+        for read in reads["outside"]
+            .as_array_mut()
+            .ok_or("no saved outside reads")?
+        {
+            if read["read"] == "program"
+                && let Some(fields) = read.as_object_mut()
+            {
+                let _ = fields.remove("kind");
+            }
+        }
+        let _ = database.execute(
+            "UPDATE next_answers SET reads = ?1 WHERE unit = ?2",
+            [serde_json::to_string(&reads)?.as_str(), self.unit],
+        )?;
         Ok(())
     }
 

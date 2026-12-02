@@ -31,6 +31,7 @@ use crate::fact_store::CachedFact;
 use crate::facts;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
+use crate::git_objects;
 use crate::outside_reads;
 use crate::outside_reads::Links;
 use crate::outside_reads::PathKind;
@@ -41,6 +42,8 @@ use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::sites;
 use crate::sites::Catalog;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 #[derive(Default)]
 pub(super) struct DecisionFiles {
@@ -502,10 +505,10 @@ impl HistorySnapshot {
             command
         };
         let unkeyed_log = || {
-            outside_reads::output(log().arg("--all").arg("--").arg(name))
+            git_objects::recorded_output(log().arg("--all").arg("--").arg(name))
                 .map(|output| (output, Self::Unkeyed))
         };
-        match self {
+        stage_times::during!(Stage::Git, || match self {
             Self::Pinned(pinned) => pinned.start_log(&mut log(), name).map_or_else(
                 |_| {
                     outside_reads::unrecordable();
@@ -518,7 +521,7 @@ impl HistorySnapshot {
                 },
             ),
             Self::Unkeyed => unkeyed_log(),
-        }
+        })
     }
 }
 
@@ -631,7 +634,8 @@ fn git_output_path(bytes: &[u8]) -> Option<&str> {
 
 fn history_git(parent: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
     let output =
-        outside_reads::output(Command::new("git").arg("-C").arg(parent).args(arguments)).ok()?;
+        git_objects::recorded_output(Command::new("git").arg("-C").arg(parent).args(arguments))
+            .ok()?;
     output.status.success().then_some(output.stdout)
 }
 
