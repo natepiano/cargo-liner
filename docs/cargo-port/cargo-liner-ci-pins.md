@@ -227,6 +227,7 @@ Edits in `.github/workflows/ci.yml`. Change no other line. A change to this file
    ```
 
 5. The `mend_test` job's first step (`dtolnay/rust-toolchain@master`, `toolchain: "1.100.1"`) stays. The job's default toolchain is then 1.100.1, as on natedev and the Mac. Before this change the second `dtolnay` step made the default the moving `nightly`.
+6. The phase As-built carries this line under **Gotchas** (showrunner, 2026-12-03): "Root cause of the `nightly` link: cargo-mend runs `rustup run nightly rustfmt` with a fixed toolchain name."
 
 **Files:**
 - `.github/workflows/ci.yml` — `FMT_NIGHTLY` env, `format` job steps, `mend_test` nightly step.
