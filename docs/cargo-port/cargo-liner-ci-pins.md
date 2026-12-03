@@ -1,0 +1,7 @@
+# ci-pins
+
+## Source
+
+2026-12-03 16:18 EST
+
+List 2307 (nate, via bob; owner cargo-liner showrunner): Each CI file names its Rust toolchain version, so no repo expects a toolchain that does not exist. Done when each CI file in nate's repos names one exact Rust version, and a new stable Rust release changes no CI run until the repo moves its version. Work, one phase per repo, each pushed with validate_and_push: 1. nateroids and obsidian_knife: add rust-toolchain.toml (channel 1.100.1); change the toolchain: stable jobs to rustup toolchain install from that file (model: bevy_brp and hana CI); change 'cargo install cargo-mend' to 'cargo install cargo-mend --version 0.23.0 --locked'. 2. bevy_brp: name cargo-mend 0.23.0 the same way. 3. Each toolchain: nightly fmt job (nateroids, obsidian_knife, bevy_brp, cargo-liner) names a dated nightly, as hana does with FMT_NIGHTLY. 4. cargo-liner and bevy_hana: each dtolnay/rust-toolchain step names its version. Out of scope: bevy and bevy-0.20.0 (upstream clones); ~/.claude rust_generate.sh (sdlc does it). Keep crates.io as the cargo-mend source (nate's order). Done check: grep finds no 'toolchain: stable', no bare 'nightly' and no unversioned 'cargo install cargo-mend' in those workflow files, and CI is green in each repo. Due Dec 4 12:00 EST. Report each repo's pushed hash to the showrunner. This is nate's order after the pause, so it runs; other cargo-liner units stay paused.
