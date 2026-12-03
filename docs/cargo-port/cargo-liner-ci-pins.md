@@ -111,7 +111,7 @@ Edits in `.github/workflows/ci.yml`. Change no other line.
 #### As-built
 
 bevy_brp CI (`.github/workflows/ci.yml`) names exact versions for rustfmt and cargo-mend:
-- The workflow `env:` block sets `FMT_NIGHTLY: nightly-2026-11-10` after `CARGO_DENY_VERSION`, with hana's two-line comment.
+- The workflow `env:` block sets `FMT_NIGHTLY: nightly-2026-11-10` after `CARGO_DENY_VERSION`. Its comment says that a dated nightly keeps CI on the formatter that the sessions run.
 - The `format` job runs `rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt`, then `cargo "+$FMT_NIGHTLY" fmt -- --check`.
 - The `mend` job runs `cargo install cargo-mend --version 0.23.0 --locked` with `RUSTC_BOOTSTRAP: 1`.
 
