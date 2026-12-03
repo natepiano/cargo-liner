@@ -123,9 +123,9 @@ bevy_brp CI (`.github/workflows/ci.yml`) names exact versions for rustfmt and ca
 #### As-built
 
 cargo-liner CI (`.github/workflows/ci.yml`) runs rustfmt from one dated nightly:
-- The workflow `env:` block sets `FMT_NIGHTLY: nightly-2026-11-10` after `TAPLO_VERSION`, with hana's two-line comment.
+- The workflow `env:` block sets `FMT_NIGHTLY: nightly-2026-11-10` after `TAPLO_VERSION`. Its comment says that a dated nightly keeps CI on the formatter that the sessions run.
 - The `format` job runs `rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt`, then `cargo "+$FMT_NIGHTLY" fmt --all -- --check`.
-- The `mend_test` job installs `FMT_NIGHTLY` the same way, links `$RUSTUP_HOME/toolchains/$FMT_NIGHTLY-x86_64-unknown-linux-gnu` as `nightly-x86_64-unknown-linux-gnu` with `ln -sT`, and prints the linked rustfmt version. Its first `dtolnay/rust-toolchain` step keeps `toolchain: "1.100.1"` as the job default.
+- The `mend_test` job installs `FMT_NIGHTLY` the same way. It links `${RUSTUP_HOME:-$HOME/.rustup}/toolchains/$FMT_NIGHTLY-x86_64-unknown-linux-gnu` as `nightly-x86_64-unknown-linux-gnu` with `ln -sT`, then prints the linked rustfmt version. Its first `dtolnay/rust-toolchain` step keeps `toolchain: "1.100.1"` as the job default.
 
 **Files:**
 - `.github/workflows/ci.yml` — `FMT_NIGHTLY` env, `format` job steps, `mend_test` nightly step.
