@@ -153,65 +153,20 @@ Edits in `.github/workflows/ci.yml`. Change no other line.
 4. The showrunner has the pushed hash.
 
 ### Phase 4 — cargo-liner pins the rustfmt nightly  · status: done
-**Depends on:** none
 
-#### Work Order
+#### As-built
 
-**Goal:** cargo-liner CI checks formatting with `nightly-2026-11-10`, the `mend_test` job gets the same nightly under the name `nightly`, and the pushed CI run is green.
-
-**Spec:**
-Edits in `.github/workflows/ci.yml`. Change no other line. A change to this file turns on every job filter, so the CI run proves each job.
-
-1. In the workflow `env:` block, after `TAPLO_VERSION: 0.10.0` (:19), add:
-
-   ```yaml
-     # rustfmt needs nightly. A dated nightly keeps CI on the formatter the
-     # sessions run, so a new nightly never reformats code on its own.
-     FMT_NIGHTLY: nightly-2026-11-10
-   ```
-
-2. In the `format` job, replace the `Install Rust nightly` step (:71–75, `dtolnay/rust-toolchain@master` with `toolchain: nightly` and `components: rustfmt`) with:
-
-   ```yaml
-         - name: Install Rust nightly rustfmt
-           run: rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt
-   ```
-
-3. In the `format` job, change `run: cargo +nightly fmt --all -- --check` (:78) to `run: cargo "+$FMT_NIGHTLY" fmt --all -- --check`.
-4. In the `mend_test` job, replace the comment and the `Install Rust nightly rustfmt` step (:254–259) with the block below. cargo-mend runs `rustup run nightly rustfmt` and `rustup which --toolchain nightly rustfmt` (`constants.rs` :5, :7). `rustup toolchain link` refuses the name `nightly` ("invalid custom toolchain name"), so a directory link gives the dated toolchain that name. `ln -T` fails if a `nightly` toolchain is already present, so a runner change cannot hide behind the link.
-
-   ```yaml
-         # The formatter batch test runs nightly rustfmt, which cargo-mend prefers
-         # when a user has it. cargo-mend asks rustup for the toolchain named
-         # `nightly`, and rustup refuses to link a toolchain under that name, so a
-         # directory link gives the dated nightly that name.
-         - name: Install Rust nightly rustfmt
-           run: |
-             rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt
-             toolchains="${RUSTUP_HOME:-$HOME/.rustup}/toolchains"
-             ln -sT "$toolchains/$FMT_NIGHTLY-x86_64-unknown-linux-gnu" "$toolchains/nightly-x86_64-unknown-linux-gnu"
-             "$toolchains/nightly-x86_64-unknown-linux-gnu/bin/rustfmt" --version
-   ```
-
-5. The `mend_test` job's first step (`dtolnay/rust-toolchain@master`, `toolchain: "1.100.1"`) stays. The job's default toolchain is then 1.100.1, as on natedev and the Mac. Before this change the second `dtolnay` step made the default the moving `nightly`.
-6. The phase As-built carries this line under **Gotchas** (showrunner, 2026-12-03): "Root cause of the `nightly` link: cargo-mend runs `rustup run nightly rustfmt` with a fixed toolchain name."
+cargo-liner CI (`.github/workflows/ci.yml`) runs rustfmt from one dated nightly:
+- The workflow `env:` block sets `FMT_NIGHTLY: nightly-2026-11-10` after `TAPLO_VERSION`, with hana's two-line comment.
+- The `format` job runs `rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt`, then `cargo "+$FMT_NIGHTLY" fmt --all -- --check`.
+- The `mend_test` job installs `FMT_NIGHTLY` the same way, links `$RUSTUP_HOME/toolchains/$FMT_NIGHTLY-x86_64-unknown-linux-gnu` as `nightly-x86_64-unknown-linux-gnu` with `ln -sT`, and prints the linked rustfmt version. Its first `dtolnay/rust-toolchain` step keeps `toolchain: "1.100.1"` as the job default.
 
 **Files:**
 - `.github/workflows/ci.yml` — `FMT_NIGHTLY` env, `format` job steps, `mend_test` nightly step.
 
-**Workers:** 1 writer — one workflow file; nothing splits.
-- `impl` — `.github/workflows/ci.yml`
-
-**State:** none
-
-**Constraints from prior phases:** Phase 1 sets the same `env:` and `format` lines in nateroids. Use the same step name and comment text.
-
-**Acceptance gate:**
-1. The Delegation Context done check, run on `.github/workflows/ci.yml`, prints nothing.
-2. The bevy_hana done check (`/home/natepiano/rust/bevy_hana`, origin/main) prints nothing.
-3. The phase checkpoint commits on this unit's branch. The showrunner merges it to main and pushes with `validate_and_push --to main`, by the production rule that only the showrunner pushes cargo-liner main.
-4. The pushed CI run is green, with Format Check and cargo-mend Test Suite included.
-5. The showrunner has the checkpoint hash.
+**Gotchas:**
+- Root cause of the `nightly` link: cargo-mend runs `rustup run nightly rustfmt` with a fixed toolchain name.
+- `rustup toolchain link` refuses the name `nightly`, so the link is a directory symlink. `ln -sT` fails when the runner already has a `nightly` toolchain, so a runner change cannot hide behind the link.
 
 ## Source
 
