@@ -17,6 +17,9 @@ env:
   CARGO_TERM_PROGRESS_WIDTH: 80
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   TAPLO_VERSION: 0.10.0
+  # rustfmt needs nightly. A dated nightly keeps CI on the formatter the
+  # sessions run, so a new nightly never reformats code on its own.
+  FMT_NIGHTLY: nightly-2026-11-10
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -68,14 +71,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly
-          components: rustfmt
+      - name: Install Rust nightly rustfmt
+        run: rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt
 
       - name: Check formatting
-        run: cargo +nightly fmt --all -- --check
+        run: cargo "+$FMT_NIGHTLY" fmt --all -- --check
 
   taplo:
     name: Taplo Check
@@ -251,12 +251,16 @@ jobs:
           toolchain: "1.100.1"
           components: rust-src, rustc-dev, llvm-tools-preview
 
-      # The formatter batch test runs nightly rustfmt, which cargo-mend prefers when a user has it.
+      # The formatter batch test runs nightly rustfmt, which cargo-mend prefers
+      # when a user has it. cargo-mend asks rustup for the toolchain named
+      # `nightly`, and rustup refuses to link a toolchain under that name, so a
+      # directory link gives the dated nightly that name.
       - name: Install Rust nightly rustfmt
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: nightly
-          components: rustfmt
+        run: |
+          rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt
+          toolchains="${RUSTUP_HOME:-$HOME/.rustup}/toolchains"
+          ln -sT "$toolchains/$FMT_NIGHTLY-x86_64-unknown-linux-gnu" "$toolchains/nightly-x86_64-unknown-linux-gnu"
+          "$toolchains/nightly-x86_64-unknown-linux-gnu/bin/rustfmt" --version
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest

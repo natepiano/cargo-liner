@@ -152,7 +152,7 @@ Edits in `.github/workflows/ci.yml`. Change no other line.
 3. The pushed CI run is green, with Format Check and Mend Check included.
 4. The showrunner has the pushed hash.
 
-### Phase 4 — cargo-liner pins the rustfmt nightly  · status: todo
+### Phase 4 — cargo-liner pins the rustfmt nightly  · status: done
 **Depends on:** none
 
 #### Work Order
