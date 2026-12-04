@@ -2495,12 +2495,15 @@ mod tests {
     fn changing_the_stored_constraint_shape_requires_a_schema_version_bump() {
         let stored = serde_json::to_value(constraint(StoredFacadeConstraint::Absent, None))
             .expect("serialize stored constraint");
-        let fields: Vec<&str> = stored
+        let mut fields: Vec<&str> = stored
             .as_object()
             .expect("stored constraint serializes to a JSON object")
             .keys()
             .map(String::as_str)
             .collect();
+
+        // Workspace feature unification enables the serde_json `preserve_order` feature.
+        fields.sort_unstable();
 
         assert_eq!(
             fields,
