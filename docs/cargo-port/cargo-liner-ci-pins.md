@@ -60,51 +60,17 @@ nateroids CI (`.github/workflows/ci.yml`) names exact versions for rustfmt and c
 **Files:**
 - `.github/workflows/ci.yml` (nateroids) — `FMT_NIGHTLY` env, `format` job steps, `mend` install line.
 
-### Phase 2 — obsidian_knife pins cargo-mend and the rustfmt nightly  · status: todo
-**Depends on:** none
+### Phase 2 — obsidian_knife pins cargo-mend and the rustfmt nightly  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** obsidian_knife CI installs cargo-mend 0.23.0 and checks formatting with `nightly-2026-11-10`, and the pushed CI run is green.
-
-**Spec:**
-Setup (director): make the worktree with `bash ~/.claude/scripts/worktree/make_worktree.sh obsidian_knife ci-pins worktree`. Then run `git -C /home/natepiano/worktrees/obsidian_knife/ci-pins/worktree fetch origin` and `git -C /home/natepiano/worktrees/obsidian_knife/ci-pins/worktree merge --ff-only origin/main`. The local main checkout is 3 commits behind origin.
-
-Edits in `.github/workflows/ci.yml`. Change no other line.
-
-1. In the workflow `env:` block, after `TAPLO_VERSION: 0.10.0` (:16), add:
-
-   ```yaml
-     # rustfmt needs nightly. A dated nightly keeps CI on the formatter the
-     # sessions run, so a new nightly never reformats code on its own.
-     FMT_NIGHTLY: nightly-2026-11-10
-   ```
-
-2. In the `format` job, replace the `Install Rust nightly` step (:29–33, `dtolnay/rust-toolchain@master` with `toolchain: nightly` and `components: rustfmt`) with:
-
-   ```yaml
-         - name: Install Rust nightly rustfmt
-           run: rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt
-   ```
-
-3. In the `format` job, change `run: cargo +nightly fmt --all --check` (:36) to `run: cargo "+$FMT_NIGHTLY" fmt --all --check`.
-4. In the `mend` job, change `run: cargo install cargo-mend` (:115) to `run: cargo install cargo-mend --version 0.23.0 --locked`. Keep its `env:` with `RUSTC_BOOTSTRAP: 1`.
+obsidian_knife CI (`.github/workflows/ci.yml`) names exact versions for rustfmt and cargo-mend:
+- The workflow `env:` block sets `FMT_NIGHTLY: nightly-2026-11-10` after `TAPLO_VERSION`. Its comment says that a dated nightly keeps CI on the formatter that the sessions run.
+- The `format` job runs `rustup toolchain install "$FMT_NIGHTLY" --profile minimal --component rustfmt`, then `cargo "+$FMT_NIGHTLY" fmt --all --check`.
+- The `mend` job runs `cargo install cargo-mend --version 0.23.0 --locked` with `RUSTC_BOOTSTRAP: 1`.
 
 **Files:**
-- `/home/natepiano/worktrees/obsidian_knife/ci-pins/worktree/.github/workflows/ci.yml` — `FMT_NIGHTLY` env, `format` job steps, `mend` install line.
-
-**Workers:** 1 writer — one workflow file; nothing splits.
-- `impl` — `/home/natepiano/worktrees/obsidian_knife/ci-pins/worktree/.github/workflows/ci.yml`
-
-**State:** none
-
-**Constraints from prior phases:** Phase 1 sets the same lines in nateroids. Use the same step name and comment text.
-
-**Acceptance gate:**
-1. The Delegation Context done check, run on the worktree's `.github/workflows/ci.yml`, prints nothing.
-2. `validate_and_push --to main` from the worktree passes and pushes.
-3. The pushed CI run is green, with Format Check and Mend Check included.
-4. The showrunner has the pushed hash.
+- `.github/workflows/ci.yml` (obsidian_knife) — `FMT_NIGHTLY` env, `format` job steps, `mend` install line.
 
 ### Phase 3 — bevy_brp pins cargo-mend and the rustfmt nightly  · status: done
 
