@@ -4,9 +4,12 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::checkpoint;
-use super::checkpoint::AmbiguousCheckpoint;
 use crate::git;
+use crate::git::CheckpointPathOwnership;
+use crate::git::CheckpointRefusal;
+use crate::git::Reachability;
 use crate::ids::GitObjectId;
+use crate::ids::ReservationId;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::ReservationScope;
@@ -124,38 +127,56 @@ impl<'claim> PhaseGroup<'claim> {
         range: PhaseCheckpointRange<'_>,
         proof: CheckpointScopeProof<'_>,
         path_case: PathCase,
-        excludes_earlier_work: impl Fn(&ReservationScope) -> bool,
-    ) -> Result<(), AmbiguousCheckpoint> {
+        protecting_claim: impl Fn(&ReservationScope) -> Option<ReservationId>,
+    ) -> Result<(), CheckpointRefusal> {
         if range.start == range.tip {
             return Ok(());
         }
-        if !checkpoint::is_ancestor(repository_root, range.start, range.tip) {
-            return Err(AmbiguousCheckpoint);
+        match git::reachability(repository_root, range.start, range.tip) {
+            Ok(Reachability::Ancestor) => {},
+            Ok(Reachability::NotAncestor | Reachability::ObjectUnknown) | Err(_) => {
+                return Err(CheckpointRefusal::UnavailableEvidence);
+            },
         }
-        let fits = match proof {
-            CheckpointScopeProof::ExcludeEarlierWork => checkpoint::range_touches_only(
-                repository_root,
-                range.start,
-                range.tip,
-                excludes_earlier_work,
-            ),
+        let assess = |path: &[u8]| {
+            let scope =
+                checkpoint::file_scope(path).ok_or(CheckpointRefusal::UnavailableEvidence)?;
+            if matches!(proof, CheckpointScopeProof::RequireOwnership { .. })
+                && !self.owns_scope(&scope, path_case)
+            {
+                return Ok(CheckpointPathOwnership::OutsideGroup(scope.path));
+            }
+            let reservation_id = protecting_claim(&scope).or_else(|| {
+                self.resumed
+                    .iter()
+                    .find(|claim| checkpoint::overlaps_scope(claim, &scope, path_case))
+                    .map(|claim| claim.id())
+            });
+            Ok(match reservation_id {
+                Some(reservation_id) => CheckpointPathOwnership::ProtectedByOtherWork {
+                    path: scope.path,
+                    reservation_id,
+                },
+                None => CheckpointPathOwnership::Owned,
+            })
+        };
+        match proof {
+            CheckpointScopeProof::ExcludeEarlierWork => {
+                CheckpointPathOwnership::prove_commit_diffs(
+                    repository_root,
+                    range.start,
+                    range.tip,
+                    std::convert::identity,
+                    assess,
+                )
+            },
             CheckpointScopeProof::RequireOwnership { landed } => git::unlanded_commit_paths_fit(
                 repository_root,
                 range.start,
                 range.tip,
                 landed,
-                |path| {
-                    checkpoint::file_scope(path).is_some_and(|scope| {
-                        self.owns_scope(&scope, path_case)
-                            && excludes_earlier_work(&scope)
-                            && self
-                                .resumed
-                                .iter()
-                                .all(|claim| !checkpoint::overlaps_scope(claim, &scope, path_case))
-                    })
-                },
+                assess,
             ),
-        };
-        fits.then_some(()).ok_or(AmbiguousCheckpoint)
+        }
     }
 }

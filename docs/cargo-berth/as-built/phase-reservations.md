@@ -87,9 +87,15 @@ A full checkpoint drift for phase B can see phase A's last commit inside B's pha
 
 `unlanded_commit_paths_fit` walks every commit that the checkpoint tip reaches. It excludes commits that the phase start or a recorded landed tip reaches. One Git log lists changes against each ordinary commit's parent. The list includes edits that later commits revert and all paths in root commits.
 
-For a two-parent merge, `merge-tree --write-tree` computes the expected tree from those parents. Git computes a virtual merge base when the parents have multiple merge bases. The ownership proof checks each reported conflict path and every change from the expected tree. A second replay disables rename detection and uses the same checks. This detects a trunk rename that moves a phase edit outside the scopes. Release refuses when Git fails, a conflict lacks its file paths, or a merge has more than two parents.
+For a two-parent merge, `merge-tree --write-tree` first replays the real parents. The ownership proof checks each reported conflict path and every change from the expected tree.
 
-If the phase renamed an unowned file before its start and trunk later edited the old path, the second replay causes a refusal.
+The proof also keeps an inherited tree for each parent. A parent reached by the phase start or a landed tip keeps its full tree. An ordinary commit keeps its parent's inherited tree. A merge replays both inherited trees to carry imports into later merges. Git uses temporary parent commits with the real parent commits as ancestors. Each replay computes its own virtual base from the same history.
+
+The proof compares the real replay with the inherited replay. Every path that depends on work inside the range must fit the scopes. This detects a trunk rename that carries a phase edit outside the scopes. A pre-start phase rename and edits from landed parents remain in the inherited trees. Release can accept the effects of those imports outside the scopes.
+
+Release refuses when Git cannot replay the merge, conflict evidence is incomplete, or a merge has more than two parents. A conflict outside the scopes in the inherited replay leaves attribution unproved. The proof uses merge messages only for conflict evidence. The replay writes temporary Git objects without changing refs or the index.
+
+An ownership refusal reports its findings in `payload.checkpoint_ownership`. Each path entry names the commit, the check, the path, and the command to request scope. Checks cover ordinary commits, merge conflicts, merge resolutions, merge attribution, first-parent merge changes, and changes after a later claim's start. A `protected_by_other_work` path also names the protecting reservation in `reservation_id`. Different checks can report the same path. The command uses the normal overlap rules. A `foreign_work` entry names a blocking reservation and one shared unlanded commit. The same refusal can include path entries and `foreign_work` entries.
 
 An ownership proof accepts a range of empty commits. An exclusion-only proof needs at least one changed path when the start differs from the tip. Both proofs accept a range whose start is its tip.
 

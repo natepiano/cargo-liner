@@ -82,7 +82,7 @@
 
 **Ruled out:** merge messages as a rename map (a clean one-side rename emits no message); a no-renames replay in place of the normal replay (it loses rename-conflict protection).
 
-### Phase 4 — Release proof accepts clean landed imports and the hana releases that still refuse  · status: todo
+### Phase 4 — Release proof accepts clean landed imports and the hana releases that still refuse  · status: done
 
 **Depends on:** Phase 1
 
@@ -119,6 +119,7 @@
 
    Each refusal row selects `RequireOwnership` through a group member or a qualifying later claim. The proof evidence needs no new command and no new journal field.
 6. **Already fixed by Phase 1, kept as regression rows.** F005 (local trunk counts when its upstream lags, `phase_boundary/checkpoint.rs:83`; row `lifecycle.rs:4948`). F006 (the final `.phase-` suffix parse, `session/mod.rs:62`; row `lifecycle.rs:5180`). No source task.
+7. **One refusal names every unfitting path.** Source: showrunner ruling, 2026-12-02 17:59 EST (P17 needed three widen rounds). A release ownership refusal lists every unfitting path in the range at once: each claimed-edit path, merge-conflict path and rename destination that no group claim owns, with its commit, its check, and the claim or widen command that fixes it. Keep it in the existing refusal JSON payload; add no verb. The other refusal kinds (unsupported Git, unavailable evidence) keep their own message.
 
 **Files:**
 - `crates/cargo-berth/src/git/paths.rs` — per-parent attribution in the commit path proof.

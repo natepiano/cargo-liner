@@ -56,6 +56,7 @@ use crate::gate::install::ActiveManagedHookInstallation;
 use crate::gate::install::ManagedHookActivationOutcome;
 use crate::gate::install::ManagedHookInstallation;
 use crate::gate::permit::ForcedIntegrationPermitReplayError;
+use crate::git::CheckpointOwnershipCheck;
 use crate::git::GitLockRefusal;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
@@ -797,10 +798,44 @@ declare_output_contract_metadata! {
 struct OutputPayload {
     /// The verb-keyed result whose serialized `kind` and `data` layout is stable.
     #[serde(flatten)]
-    facts:  OutputFacts,
+    facts:                OutputFacts,
     /// Durable coordination alerts relevant to this response.
     #[serde(default)]
-    alerts: Vec<Alert>,
+    alerts:               Vec<Alert>,
+    /// Ownership findings that prevent a release checkpoint.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    checkpoint_ownership: Vec<CheckpointOwnershipFinding>,
+}
+
+/// Evidence that prevents a release checkpoint.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "checkpoint_ownership_finding")]
+#[serde(untagged)]
+pub(crate) enum CheckpointOwnershipFinding {
+    Path(CheckpointOwnershipPath),
+    Foreign(CheckpointForeignWorkFinding),
+}
+
+/// Evidence that a checkpoint would include another checkout's unlanded work.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "checkpoint_foreign_work_finding")]
+#[serde(tag = "check", rename_all = "snake_case")]
+pub(crate) enum CheckpointForeignWorkFinding {
+    ForeignWork {
+        commit:         GitObjectId,
+        reservation_id: ReservationId,
+    },
+}
+
+/// One path that prevents the checkpoint proof.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "checkpoint_ownership_path")]
+pub(crate) struct CheckpointOwnershipPath {
+    pub(crate) path:    ReservationScopePath,
+    pub(crate) commit:  GitObjectId,
+    #[serde(flatten)]
+    pub(crate) check:   CheckpointOwnershipCheck,
+    pub(crate) command: String,
 }
 
 /// Structured facts that correspond to the response's verb.
@@ -3207,6 +3242,15 @@ impl OutputEnvelope {
         }
     }
 
+    /// Include the ownership findings in a release refusal.
+    pub(crate) fn with_checkpoint_ownership(
+        mut self,
+        findings: Vec<CheckpointOwnershipFinding>,
+    ) -> Self {
+        self.payload.checkpoint_ownership = findings;
+        self
+    }
+
     /// Convert a drift envelope into the commit hook's silent-or-warning behavior.
     pub(crate) fn post_commit_rendering(&self) -> PostCommitRendering {
         let message = self.published_message();
@@ -4095,6 +4139,7 @@ impl OutputPayload {
         Self {
             facts,
             alerts: Vec::new(),
+            checkpoint_ownership: Vec::new(),
         }
     }
 
