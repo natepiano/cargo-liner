@@ -1,7 +1,5 @@
 //! Prove that a held judgment still covers a source site.
 
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use serde::Deserialize;
@@ -9,6 +7,7 @@ use serde::Serialize;
 use serde::Serializer;
 use serde_json::Error as JsonError;
 
+use crate::constants::SITE_PROOF_BYTES;
 use crate::enclosing_items::UnreadableItems;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_anchor::NeedsJudgmentReason;
@@ -20,6 +19,7 @@ use crate::finding_source::SourceText;
 use crate::finding_source::Utf8Source;
 use crate::ledger_read::HeldAnchor;
 use crate::ledger_read::OriginalJudgment;
+use crate::retained_reads::RetainedReads;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::PinComparison;
 use crate::rule_snapshot::RuleFamily;
@@ -142,7 +142,13 @@ impl From<UnreadableItems> for SiteProofError {
 
 pub(crate) struct SiteReader {
     rules: RuleSnapshot,
-    sites: HashMap<Option<String>, Result<Rc<SourceSites>, UnreadableItems>>,
+    sites: RetainedReads<SiteSource, Result<Rc<SourceSites>, UnreadableItems>>,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+enum SiteSource {
+    Missing,
+    Blob(String),
 }
 
 pub(crate) struct SyncedSiteTip<'a> {
@@ -160,7 +166,7 @@ impl SiteReader {
     pub(crate) fn new(rules: RuleSnapshot) -> Self {
         Self {
             rules,
-            sites: HashMap::new(),
+            sites: RetainedReads::new(SITE_PROOF_BYTES),
         }
     }
 
@@ -282,19 +288,20 @@ impl SiteReader {
         source: &mut FindingSource<'_>,
         blob: Option<&str>,
     ) -> Result<Rc<SourceSites>, SiteProofError> {
-        let parsed = match self.sites.entry(blob.map(str::to_owned)) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let text = match blob {
-                    Some(blob) => match source.source(blob)? {
-                        SourceText::Utf8(source) => Rc::clone(source),
-                        SourceText::NotUtf8(_) => return Err(SiteRefusal::UnreadableProof.into()),
-                    },
-                    None => Rc::new(Utf8Source::new(String::new())),
-                };
-                entry.insert(SourceSites::read(text).map(Rc::new))
-            },
-        };
+        let key = blob.map_or(SiteSource::Missing, |blob| {
+            SiteSource::Blob(blob.to_owned())
+        });
+        let parsed = self.sites.read(key, |key| {
+            let parsed = match key {
+                SiteSource::Missing => SourceSites::read(&Utf8Source::new(String::new())),
+                SiteSource::Blob(blob) => match source.source(blob)? {
+                    SourceText::Utf8(source) => SourceSites::read(source),
+                    SourceText::NotUtf8(_) => return Err(SiteRefusal::UnreadableProof.into()),
+                },
+            };
+            let bytes = parsed.as_ref().map_or(0, SourceSites::retained_bytes);
+            Ok::<_, SiteProofError>((parsed.map(Rc::new), bytes))
+        })?;
         parsed
             .as_ref()
             .map(Rc::clone)

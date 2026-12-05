@@ -33,6 +33,28 @@ pub(super) enum NameInCrate {
     Absent,
 }
 
+enum PassingItems<'a> {
+    None,
+    One(PassingItem<'a>),
+    SeveralInFile(&'a str),
+    SeveralFiles,
+}
+
+impl<'a> PassingItems<'a> {
+    fn record(self, path: &'a str, file: &Rc<DeclarationFile>, index: usize) -> Self {
+        match self {
+            Self::None => Self::One(PassingItem {
+                path,
+                file: Rc::clone(file),
+                index,
+            }),
+            Self::One(first) if first.path == path => Self::SeveralInFile(path),
+            Self::SeveralInFile(first) if first == path => Self::SeveralInFile(path),
+            Self::One(_) | Self::SeveralInFile(_) | Self::SeveralFiles => Self::SeveralFiles,
+        }
+    }
+}
+
 impl OutsideSearch<'_, '_> {
     pub(super) fn crate_declares(
         &mut self,
@@ -89,7 +111,7 @@ impl OutsideSearch<'_, '_> {
             }));
         }
         let mut examined = Vec::new();
-        let mut passing = Vec::new();
+        let mut passing = PassingItems::None;
         let old_body = site.file.readable_body(old.item);
         for path in self.changed_paths(old.location.path) {
             let file = self.file(self.commit, path, "read candidate declarations")?;
@@ -109,11 +131,7 @@ impl OutsideSearch<'_, '_> {
                 };
                 let row = self.examine(site, old_body, candidate, &file, target)?;
                 if row.checks.is_empty() {
-                    passing.push(PassingItem {
-                        path,
-                        file: Rc::clone(&file),
-                        index,
-                    });
+                    passing = passing.record(path, &file, index);
                 }
                 examined.push(row);
             }
@@ -207,7 +225,7 @@ fn finish_search(
     site: OriginalSite<'_>,
     mapped: MappedSite,
     examined: Vec<OutsideCandidate>,
-    passing: &[PassingItem<'_>],
+    passing: &PassingItems<'_>,
 ) -> RenameEvidence {
     let mut examined = examined.into_iter();
     let candidates = examined.next().map_or(OutsideCandidates::None, |first| {
@@ -218,8 +236,12 @@ fn finish_search(
             },
         }
     });
-    let [selected] = passing else {
-        let reasons = rejected_candidates(passing, &candidates);
+    let PassingItems::One(selected) = passing else {
+        let reasons = match passing {
+            PassingItems::SeveralFiles => OutsideFailure::SeveralFiles.into(),
+            PassingItems::SeveralInFile(_) => OutsideFailure::AmbiguousItems.into(),
+            PassingItems::None | PassingItems::One(_) => no_passing_files(&candidates),
+        };
         return RenameEvidence::Refused(OutsideRefusal {
             mapped,
             candidates,
@@ -281,18 +303,7 @@ fn finish_search(
     })
 }
 
-fn rejected_candidates(
-    passing: &[PassingItem<'_>],
-    candidates: &OutsideCandidates,
-) -> OutsideReasons {
-    if let Some(first) = passing.first() {
-        return if passing.iter().any(|item| item.path != first.path) {
-            OutsideFailure::SeveralFiles
-        } else {
-            OutsideFailure::AmbiguousItems
-        }
-        .into();
-    }
+fn no_passing_files(candidates: &OutsideCandidates) -> OutsideReasons {
     let mut reasons = OutsideReasons::from(OutsideFailure::NoPassingFiles);
     if let OutsideCandidates::Examined { items } = candidates {
         let mut seen = HashSet::new();

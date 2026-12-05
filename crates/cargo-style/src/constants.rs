@@ -94,6 +94,13 @@ pub(crate) const PUNCTUATION_SINGLES: &str = "{}()[];:,.<>!&|+*/%=-?#@'$^~";
 /// The token value that the Python reader gives a block comment with no end.
 pub(crate) const UNTERMINATED_COMMENT: &str = "unterminated comment";
 
+// retained proof reads
+/// Source text bytes that each cache can keep. Parsed data derives from those bytes.
+pub(crate) const PROOF_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const RAW_BLOB_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const SITE_PROOF_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const TREE_BYTES: usize = 32 * 1024 * 1024;
+
 // revision display
 pub(crate) const SHORT_COMMIT_WIDTH: usize = 7;
 pub(crate) const SHORT_RULE_BLOB_WIDTH: usize = 8;

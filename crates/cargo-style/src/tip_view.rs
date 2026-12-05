@@ -89,6 +89,20 @@ impl RepositoryTip {
         }))
     }
 
+    pub(crate) fn retained_index_bytes(&self) -> usize {
+        self.rust_files
+            .iter()
+            .map(|(path, object)| {
+                size_of::<(String, String)>() + path.capacity() + object.capacity()
+            })
+            .sum::<usize>()
+            + self
+                .crates
+                .iter()
+                .map(|name| size_of::<String>() + name.capacity())
+                .sum::<usize>()
+    }
+
     pub(crate) fn entry(&self, path: &str) -> Option<&TreeEntry> {
         tip_reads::path(&self.commit, path);
         self.entries

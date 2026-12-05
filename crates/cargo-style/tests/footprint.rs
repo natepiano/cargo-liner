@@ -1,7 +1,6 @@
 //! Compare finding footprints with the Python ledger on private Git fixtures.
 
 use std::fs;
-use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
@@ -18,6 +17,7 @@ mod support;
 
 use ledger_revision::observed_revision;
 use support::ParityCheckout;
+use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::output_with_input;
@@ -79,7 +79,7 @@ struct FootprintFixture {
 }
 
 impl FootprintFixture {
-    fn create(checkout: &Path) -> TestResult<Self> {
+    fn create(checkout: &ParityPython) -> TestResult<Self> {
         let directory = fixture_tempdir("cargo-style-footprint-");
         let root = directory.path();
         let repository = root.join("repo");
@@ -96,8 +96,8 @@ impl FootprintFixture {
         let home = root.join("home");
         fs::create_dir(&home)?;
         let output = output_with_input(
-            FixtureCommand::new(checkout.join("scripts/lib/py"))
-                .current_dir(checkout)
+            checkout
+                .command()
                 .env("HOME", home)
                 .env("XDG_CACHE_HOME", root.join("python-cache"))
                 .env("CONF_DIR", root.join("config"))
@@ -225,7 +225,7 @@ impl FootprintFixture {
 
 #[test]
 fn finding_footprints_match_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = FootprintFixture::create(&checkout)?;

@@ -8,9 +8,7 @@ use super::CoverageError;
 use super::ledger::Judgment;
 use crate::fact_store::BlobCodeIdentity;
 use crate::fact_store::CachedCodeIdentity;
-use crate::facts::CodeIdentity;
 use crate::finding_source::FindingSource;
-use crate::finding_source::SourceText;
 use crate::finding_source::TreeEntry;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -177,17 +175,7 @@ impl InputComparison {
                 let identity = match source.cached_code_identity(blob)? {
                     CachedCodeIdentity::Found(identity) => identity,
                     CachedCodeIdentity::Missing | CachedCodeIdentity::Unavailable => {
-                        let identity = match source.source(blob)? {
-                            SourceText::Utf8(source) => match source.code_identity()? {
-                                CodeIdentity::Digest(digest) => {
-                                    BlobCodeIdentity::Digest(digest.clone())
-                                },
-                                CodeIdentity::UnreadableTokens => {
-                                    BlobCodeIdentity::UnreadableTokens
-                                },
-                            },
-                            SourceText::NotUtf8(_) => BlobCodeIdentity::NotUtf8,
-                        };
+                        let identity = source.read_code_identity(blob)?;
                         source.queue_code_identity(blob, &identity);
                         identity
                     },

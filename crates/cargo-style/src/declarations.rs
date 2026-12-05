@@ -176,6 +176,10 @@ pub(crate) enum DeclarationIndexAt {
 }
 
 impl DeclaredFile {
+    pub(crate) const fn span_storage_bytes(&self) -> usize {
+        (self.spans.capacity() + self.others.capacity()) * size_of::<ItemSpan>()
+    }
+
     pub(crate) fn at(&self, word_lines: &[usize], line: usize) -> DeclarationAt<'_> {
         match self.index_at(word_lines, line) {
             DeclarationIndexAt::Named(index) => DeclarationAt::Named(&self.items[index]),
@@ -588,9 +592,23 @@ mod tests {
     use std::error::Error;
 
     use super::DeclarationOwner;
+    use super::DeclaredFile;
     use super::ImplMembership;
     use super::ImportPosition;
+    use super::ItemSpan;
     use super::read;
+
+    #[test]
+    fn span_storage_counts_unused_capacity_in_both_vectors() {
+        let file = DeclaredFile {
+            items:  Vec::new(),
+            spans:  Vec::with_capacity(3),
+            others: Vec::with_capacity(7),
+        };
+        let named_bytes = file.spans.capacity() * size_of::<ItemSpan>();
+        let unnamed_bytes = file.others.capacity() * size_of::<ItemSpan>();
+        assert_eq!(file.span_storage_bytes(), named_bytes + unnamed_bytes);
+    }
 
     #[test]
     fn members_keep_their_owner_paths_and_import_scope() -> Result<(), Box<dyn Error>> {

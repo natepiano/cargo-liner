@@ -43,6 +43,7 @@ mod rename_admission;
 mod rename_applied;
 mod rename_classifiers;
 mod request;
+mod retained_reads;
 mod rule_snapshot;
 mod same_declaration;
 mod site_ledger;

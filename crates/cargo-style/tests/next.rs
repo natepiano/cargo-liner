@@ -31,6 +31,7 @@ use serde_json::json;
 use stage_times_constants::STAGE_TIMES_ENV;
 use stage_times_constants::STAGE_TIMES_SCHEMA;
 use support::ParityCheckout;
+use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
@@ -265,7 +266,7 @@ struct SiteCoordinate {
 }
 
 struct DecisionReplay<'a> {
-    checkout: &'a Path,
+    checkout: &'a ParityPython,
     root:     &'a Path,
     case:     &'a Path,
 }
@@ -313,7 +314,7 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
         &["request", "reply"],
     )?;
 
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let cases = oracle_cases(&checkout, root, "selected")?;
@@ -731,7 +732,7 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-decision-stores-");
@@ -830,7 +831,7 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 
 #[test]
 fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-next-");
@@ -1525,7 +1526,7 @@ impl StoredAnswers<'_> {
 }
 
 fn with_follow_memo(check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-follow-memo-");
@@ -1922,7 +1923,7 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-next-");
@@ -1934,7 +1935,7 @@ fn compare_group(group: &str) -> TestResult<()> {
 }
 
 /// Build the fixtures of one oracle group under `root` and return its cases.
-fn oracle_cases(checkout: &Path, root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
+fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
     fs::create_dir(root.join("home"))?;
     let output = output_with_input(
         oracle_command(checkout, root)?
@@ -1956,12 +1957,11 @@ fn oracle_cases(checkout: &Path, root: &Path, group: &str) -> TestResult<Vec<Nex
     Ok(cases)
 }
 
-fn oracle_command(checkout: &Path, root: &Path) -> TestResult<FixtureCommand> {
+fn oracle_command(checkout: &ParityPython, root: &Path) -> TestResult<FixtureCommand> {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let helpers = env::join_paths([tests.join("queue"), tests.join("oracle")])?;
-    let mut command = FixtureCommand::new(checkout.join("scripts/lib/py"));
+    let mut command = checkout.command();
     command
-        .current_dir(checkout)
         .env("HOME", root.join("home"))
         .env("XDG_CACHE_HOME", root.join("python-cache"))
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))
@@ -1975,7 +1975,7 @@ fn oracle_command(checkout: &Path, root: &Path) -> TestResult<FixtureCommand> {
     Ok(command)
 }
 
-fn compare_case(checkout: &Path, root: &Path, case: NextCase) -> TestResult<()> {
+fn compare_case(checkout: &ParityPython, root: &Path, case: NextCase) -> TestResult<()> {
     let NextCase {
         name,
         unit,

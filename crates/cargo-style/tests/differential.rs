@@ -11,6 +11,7 @@ use serde_json::json;
 mod support;
 
 use support::ParityCheckout;
+use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::git_input;
@@ -91,15 +92,10 @@ fn output_lines(command: Command, request: &Value) -> TestResult<BTreeMap<String
     Ok(lines)
 }
 
-fn compare(request: &Value) -> TestResult<()> {
-    let ParityCheckout::Enabled(root) = parity_checkout() else {
-        return Ok(());
-    };
+fn compare(checkout: &ParityPython, request: &Value) -> TestResult<()> {
     let rust = output_lines(Command::new(env!("CARGO_BIN_EXE_cargo-style")), request)?;
-    let mut python = Command::new(root.join("scripts/lib/py"));
-    python
-        .current_dir(root)
-        .args(["-m", "scripts.style.style_reader_oracle"]);
+    let mut python = checkout.command();
+    python.args(["-m", "scripts.style.style_reader_oracle"]);
     let expected = output_lines(python, request)?;
     assert_eq!(
         rust.keys().collect::<Vec<_>>(),
@@ -179,9 +175,9 @@ fn write_source_fixtures(repository: &Path) -> TestResult<()> {
 
 #[test]
 fn all_facts_match_python_on_declarations_paths_bodies_and_unreadable_source() -> TestResult<()> {
-    if matches!(parity_checkout(), ParityCheckout::Disabled) {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
-    }
+    };
     let directory = fixture_tempdir("cargo-style-parity-");
     let repository = directory.path();
     git(repository, &["init", "-q"])?;
@@ -238,29 +234,41 @@ fn all_facts_match_python_on_declarations_paths_bodies_and_unreadable_source() -
     let query_blob = git(repository, &["hash-object", "-w", "query_only.rs"])?;
     std::fs::remove_file(repository.join("query_only.rs"))?;
     queries.push(json!({"blob":query_blob, "path":"src/query_only.rs", "moves":moves}));
-    compare(&json!({
-        "repository":repository, "commits":[first,second],
-        "facts":["tokens","lines","names","module_scan","declarations","name_sites","rust_code"],
-        "module_sites":queries
-    }))?;
+    compare(
+        &checkout,
+        &json!({
+            "repository":repository, "commits":[first,second],
+            "facts":["tokens","lines","names","module_scan","declarations","name_sites","rust_code"],
+            "module_sites":queries
+        }),
+    )?;
     let tree = git(repository, &["rev-parse", HEAD_TREE_REVISION])?;
-    compare(&json!({
-        "repository":repository, "commits":[first,second,tree], "trees":true,
-        "extensions":["rs","md"], "facts":["names"]
-    }))?;
+    compare(
+        &checkout,
+        &json!({
+            "repository":repository, "commits":[first,second,tree], "trees":true,
+            "extensions":["rs","md"], "facts":["names"]
+        }),
+    )?;
     let markdown = git(repository, &["rev-parse", "HEAD:notes.md"])?;
-    compare(&json!({
-        "repository":repository, "commits":[], "facts":["names"],
-        "blobs":[markdown, "1111111111111111111111111111111111111111"]
-    }))?;
-    compare(&json!({
-        "repository":repository, "commits":[first,second], "facts":["names"],
-        "extensions":["rs","md"], "name_word_class":"ascii"
-    }))?;
-    compare_unreadable_paths(repository)
+    compare(
+        &checkout,
+        &json!({
+            "repository":repository, "commits":[], "facts":["names"],
+            "blobs":[markdown, "1111111111111111111111111111111111111111"]
+        }),
+    )?;
+    compare(
+        &checkout,
+        &json!({
+            "repository":repository, "commits":[first,second], "facts":["names"],
+            "extensions":["rs","md"], "name_word_class":"ascii"
+        }),
+    )?;
+    compare_unreadable_paths(&checkout, repository)
 }
 
-fn compare_unreadable_paths(repository: &Path) -> TestResult<()> {
+fn compare_unreadable_paths(checkout: &ParityPython, repository: &Path) -> TestResult<()> {
     let blob = git_input(
         repository,
         &["hash-object", "-w", "--stdin"],
@@ -273,20 +281,18 @@ fn compare_unreadable_paths(repository: &Path) -> TestResult<()> {
         entries.push(0);
     }
     let raw_paths = git_input(repository, &["mktree", "-z"], &entries)?;
-    compare(&json!({
-        "repository":repository, "commits":[raw_paths], "facts":["names"]
-    }))?;
+    compare(
+        checkout,
+        &json!({
+            "repository":repository, "commits":[raw_paths], "facts":["names"]
+        }),
+    )?;
     let request = json!({
         "repository":repository, "commits":[raw_paths], "facts":[], "trees":true
     });
     let rust = reader_output(Command::new(env!("CARGO_BIN_EXE_cargo-style")), &request)?;
-    let ParityCheckout::Enabled(root) = parity_checkout() else {
-        return Ok(());
-    };
-    let mut python = Command::new(root.join("scripts/lib/py"));
-    python
-        .current_dir(root)
-        .args(["-m", "scripts.style.style_reader_oracle"]);
+    let mut python = checkout.command();
+    python.args(["-m", "scripts.style.style_reader_oracle"]);
     let expected = reader_output(python, &request)?;
     assert!(
         !expected.status.success(),
