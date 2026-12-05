@@ -162,10 +162,13 @@ impl FollowInputs<'_> {
                     | DeclarationOutcome::RenameAwaitingApproval
             ) {
                 self.notes.push(Note::Follow {
-                    finding_id: row.id.clone(),
-                    path:       row.path.clone(),
-                    line:       row.line,
-                    outcome:    Box::new(item.answer.clone()),
+                    finding_id:      row.id.clone(),
+                    rule:            row.rule.clone(),
+                    path:            row.path.clone(),
+                    line:            row.line,
+                    tip:             tip.to_owned(),
+                    outcome:         Box::new(item.answer.clone()),
+                    outside_refusal: item.outside_refusal.clone(),
                 });
             }
             if let Some(sites) = &mut sites {
@@ -246,7 +249,7 @@ impl FollowInputs<'_> {
                 finding_id: id,
                 anchor,
                 answer,
-                outside_refusal: outside.refusal_line(),
+                outside_refusal: outside.into(),
             };
             memos.keep(key, tip, reads, &item);
             followed.push((index, item));
@@ -588,14 +591,16 @@ fn left_reason(item: &FollowedFinding) -> Option<String> {
                 OutsideEvidence::None,
             )
         },
-        DeclarationOutcome::OutsideRenameUnresolved { .. } => return item.outside_refusal.clone(),
+        DeclarationOutcome::OutsideRenameUnresolved { .. } => {
+            return item.outside_refusal.summary();
+        },
         _ => return None,
     };
     if matches!(outside, OutsideEvidence::OutsideRenameNotProven)
-        && let Some(refusal) = &item.outside_refusal
+        && let Some(refusal) = item.outside_refusal.summary()
     {
         reason.push_str("; ");
-        reason.push_str(refusal);
+        reason.push_str(&refusal);
     }
     Some(reason)
 }

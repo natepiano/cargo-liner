@@ -3,7 +3,10 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::de::Error as _;
 
 use crate::constants::AUTOJUNK_MIN_LINES;
 use crate::constants::AUTOJUNK_POPULARITY_DIVISOR;
@@ -14,7 +17,7 @@ use crate::same_declaration::Owner;
 use crate::source_lines;
 use crate::source_sites;
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum MappedSite {
     MappedDeclaration {
@@ -54,7 +57,7 @@ impl MappedSite {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct MappedDeclaration {
     path:                   String,
     pub(crate) line:        usize,
@@ -70,6 +73,13 @@ pub(crate) enum MappingFailure {
 }
 
 impl MappingFailure {
+    const ALL: [Self; 4] = [
+        Self::Deleted,
+        Self::Unreadable,
+        Self::Ambiguous,
+        Self::Outside,
+    ];
+
     const fn label(self) -> &'static str {
         match self {
             Self::Deleted => "source site deleted",
@@ -83,6 +93,16 @@ impl MappingFailure {
 impl Serialize for MappingFailure {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.label())
+    }
+}
+
+impl<'de> Deserialize<'de> for MappingFailure {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let label = String::deserialize(deserializer)?;
+        Self::ALL
+            .into_iter()
+            .find(|failure| failure.label() == label)
+            .ok_or_else(|| D::Error::custom(format!("unknown outside mapping failure {label:?}")))
     }
 }
 

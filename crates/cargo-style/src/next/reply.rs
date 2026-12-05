@@ -3,12 +3,17 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use serde::Deserialize;
 use serde::Serialize;
+use serde::Serializer;
 
 use super::phase_data::PhaseData;
 use super::sync::MainChanges;
 use crate::declaration_reading::DeclarationAnswer;
 use crate::finding_anchor::FindingAnchor;
+use crate::outside_rename::OutsideRefusal;
+use crate::outside_rename::OutsideRename;
+use crate::outside_rename::RenameEvidence;
 use crate::queue::reply::Observation;
 use crate::queue::reply::TicketWithSiteRules;
 use crate::rule_snapshot::Family;
@@ -149,7 +154,59 @@ pub(super) struct FollowedFinding {
     #[serde(flatten)]
     pub(super) answer:          DeclarationAnswer,
     #[serde(skip)]
-    pub(super) outside_refusal: Option<String>,
+    pub(super) outside_refusal: FollowOutsideRefusal,
+}
+
+/// The reference evidence that a follow note needs to explain a refused rename.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub(super) enum FollowOutsideRefusal {
+    None,
+    Refused { proof: Box<OutsideRefusal> },
+}
+
+impl From<OutsideRename> for FollowOutsideRefusal {
+    fn from(outside: OutsideRename) -> Self {
+        let OutsideRename::Read(evidence) = outside else {
+            return Self::None;
+        };
+        match *evidence {
+            RenameEvidence::Refused(proof) => Self::Refused {
+                proof: Box::new(proof),
+            },
+            RenameEvidence::Proven(_) => Self::None,
+        }
+    }
+}
+
+impl FollowOutsideRefusal {
+    pub(super) fn summary(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Refused { proof } => Some(proof.summary()),
+        }
+    }
+
+    fn serialize_note<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        #[serde(tag = "status", rename_all = "snake_case")]
+        enum RefusalNote<'a> {
+            None,
+            Refused {
+                proof:   &'a OutsideRefusal,
+                summary: String,
+            },
+        }
+
+        match self {
+            Self::None => RefusalNote::None,
+            Self::Refused { proof } => RefusalNote::Refused {
+                proof,
+                summary: proof.summary(),
+            },
+        }
+        .serialize(serializer)
+    }
 }
 
 impl Effect {
@@ -185,10 +242,14 @@ pub(super) enum Note {
         reason: String,
     },
     Follow {
-        finding_id: String,
-        path:       String,
-        line:       usize,
-        outcome:    Box<DeclarationAnswer>,
+        finding_id:      String,
+        rule:            String,
+        path:            String,
+        line:            usize,
+        tip:             String,
+        outcome:         Box<DeclarationAnswer>,
+        #[serde(serialize_with = "FollowOutsideRefusal::serialize_note")]
+        outside_refusal: FollowOutsideRefusal,
     },
     DecisionSkip {
         issue:  PathBuf,

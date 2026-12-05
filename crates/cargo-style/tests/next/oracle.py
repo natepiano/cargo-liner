@@ -26,13 +26,14 @@ from unittest.mock import patch
 from declaration import evidence_fields, outcome_fields
 from oracle import ALPHA, BETA, BRANCH, SOURCE, STAMP, Fixture, Selection
 from oracle import board_value, fixture, git, missing_pushed_branch, save_open_ticket, source_path, write_state
+from outside_rename import outside_fields
 from scripts.agents import remote
 from scripts.copies.copies_test_support import copies_environment
 from scripts.lib import berth_board
 from scripts.production import proposal_issue, staff, unit_config
 from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_unit_location, isolated_staff_file, recorded_showrunner
-from scripts.style import mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
+from scripts.style import declarations, mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
 from scripts.style.add_style import NoStyleProduction
 from scripts.style.approved_renames import OuterBindingBlocked, OuterBindingUnproved
 from scripts.style.ledger_test_support import write_style_units
@@ -254,6 +255,16 @@ class Reconciliation(Enum):
     FINISHED = "finished"
 
 
+def follow_note(outcome: style_proposals.DeclarationChange, tip: str, answer: dict[str, object]) -> dict[str, object]:
+    finding = outcome.finding
+    evidence = getattr(outcome, "evidence", None)
+    refusal = ({"status": "refused", "proof": outside_fields(evidence),
+                "summary": style_ledger.outside_evidence_line(evidence)}
+               if isinstance(evidence, style_ledger.OutsideRenameNotProven) else {"status": "none"})
+    return {"kind": "follow", "finding_id": finding.finding_id, "rule": finding.rule, "path": finding.path,
+            "line": finding.line, "tip": tip, "outcome": answer, "outside_refusal": refusal}
+
+
 @dataclass
 class DecisionRun:
     former: tuple[Path, ...] = ()
@@ -346,9 +357,9 @@ class DecisionRun:
                 planned[finding.finding_id] = {"finding_id": finding.finding_id, "anchor": serialized_anchor, **answer}
                 if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                             style_ledger.RenameAwaitingApproval)):
-                    self.follow_notes[style_proposals.follow_line(outcome, reading.tip)] = {
-                        "kind": "follow", "finding_id": finding.finding_id, "path": finding.path,
-                        "line": finding.line, "outcome": answer}
+                    change = cast(style_proposals.DeclarationChange, outcome)
+                    self.follow_notes[style_proposals.follow_line(change, reading.tip)] = follow_note(
+                        change, reading.tip, answer)
             return reading
 
         def follow(ledger: style_ledger.Ledger, finding_ids: Iterable[str], tip: str,
@@ -1326,12 +1337,39 @@ def left_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, 
             case.fixture.write(OTHER, DECLARATION)
         tip = case.start()
         _, (finding,) = write_decision(case, rule, tip, (FindingInput(KEEP, 2, "old: u32,"),), anchored=True)
+        if name == "several-files":
+            follow_diagnostic_rendering(finding, tip)
         _ = advance_tip(case, changes, () if name == "kept-file" else (KEEP,))
         reply = select(case, "selected", decision=DecisionRun())
         assert_note(reply, reason)
         assert reply["after"]["findings"][finding.finding_id] == reply["before"]["findings"][finding.finding_id]
         replies.append(reply)
     return replies
+
+
+def follow_diagnostic_rendering(finding: style_ledger.HeldFinding, tip: str) -> None:
+    item = declarations.Declaration("fn", "probe", declarations.ImplOrTraitItem("Owner"))
+    target = declarations.Declaration("fn", "replacement", declarations.ImplOrTraitItem("Owner"))
+    failure = style_ledger.OutsideFailure
+    candidates = style_ledger.OutsideCandidates((
+        style_ledger.OutsideCandidate(OTHER, target, 1, 0, 2, (failure.BODY_FAILED,)),
+        style_ledger.OutsideCandidate(DESTINATION, target, 1, 2, 2, ()),
+    ))
+    refusal = style_ledger.OutsideRenameNotProven(
+        declarations.MappedDeclaration(OTHER, 1, target), candidates, (failure.CHILD_UNPROVED,))
+    outcomes = (
+        style_ledger.OutsideRenameUnresolved(finding, item, refusal),
+        style_ledger.DeclarationGoneFromFile(finding, item, refusal),
+        style_ledger.StatementNotFollowed(finding, item, OTHER, declarations.StatementRefusal.TEXT_NOT_FOUND),
+        style_ledger.TraitIdentityUncertain(finding, item),
+        style_ledger.DeclaredInAnotherCrate(finding, item, BETA_FILE, refusal),
+        style_ledger.DeclaredInSeveralFiles(finding, item, (OTHER, DESTINATION), refusal),
+    )
+    for outcome in outcomes:
+        answer = {"declaration": outcome_fields(outcome), "site_evidence": {}, "approvals": []}
+        note = follow_note(outcome, tip, answer)
+        decoded = json.loads(json.dumps(note))
+        assert style_plan._note_line(decoded) == style_proposals.follow_line(outcome, tip), note
 
 
 def waiver_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, object]]:
@@ -1587,6 +1625,35 @@ def reserved_split_destination_case(root: Path, unit: str) -> list[dict[str, obj
     reply = select(case, "selected", decision=DecisionRun())
     assert_note(reply, f"edits {destination}, busy")
     assert reply["after"]["findings"][finding.finding_id]["state"] == "filed", reply
+    return [reply]
+
+
+def split_destinations_wait_for_structure(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "split-destinations-structure", members=("alpha", "cargo-port"))
+    crate = "crates/cargo-port/src"
+    origin = f"{crate}/project/info.rs"
+    stats = "scan/language_stats/mod.rs"
+    counts = "scan/test_counts.rs"
+    case.fixture.write(origin, "struct LanguageStats;\nstruct TestCounts;\n")
+    for destination in (stats, counts):
+        case.fixture.write(f"{crate}/{destination}", "fn structure_probe() {}\n")
+    structure = case.fixture.regex_rule("structure", "D", "modules", "structure_probe")
+    tip = case.start()
+    case.fixture.judgment(structure, origin, tip)
+    _, findings = write_decision(case, rule, tip, (
+        FindingInput(origin, 1, "struct LanguageStats;", "restructure", "LanguageStats",
+                     f"Move LanguageStats and its direct LangEntry payload to {stats} alongside its API."),
+        FindingInput(origin, 2, "struct TestCounts;", "restructure", "TestCounts",
+                     f"Move TestCounts and its merged impl to {counts} alongside its constructor."),
+    ))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        blocked = style_plan.structure_blocked_files(ledger, tuple(ledger.cells()))
+        assert origin not in blocked and {f"{crate}/{stats}", f"{crate}/{counts}"} <= blocked, blocked
+    reply = select(case, "selected", decision=DecisionRun())
+    assert reply["outcome"]["ticket"]["kind"] == "read", reply
+    for finding, destination in zip(findings, (stats, counts), strict=True):
+        assert_note(reply, f"edits {crate}/{destination}, waiting for structure")
+        assert reply["after"]["findings"][finding.finding_id]["build_ticket"] == "", reply
     return [reply]
 
 
@@ -2855,6 +2922,7 @@ def main(root: Path, group: str) -> None:
                  "queued-proposal-blocked-need": queued_proposal_blocked_need_case,
                  "waiver-releases-rank": waiver_releases_rank_case,
                  "reserved-split-destination": reserved_split_destination_case,
+                 "split-destinations-structure": split_destinations_wait_for_structure,
                  "drop-keeps-followed-finding": drop_keeps_followed_finding_case,
                  "follow-after-queue-drop": follow_after_queue_drop_case,
                  "site-after-queue-drop": site_after_queue_drop_case,

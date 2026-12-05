@@ -17,6 +17,7 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::reply::FollowOutsideRefusal;
 use super::reply::FollowedFinding;
 use crate::constants::IGNORE_FILES;
 use crate::declaration_reading::ApprovalSnapshot;
@@ -205,7 +206,7 @@ impl FollowMemos {
 struct FollowResult {
     anchor:          FindingAnchor,
     answer:          DeclarationAnswer,
-    outside_refusal: Option<String>,
+    outside_refusal: FollowOutsideRefusal,
 }
 
 pub(super) enum MemoRecall {

@@ -618,6 +618,11 @@ fn next_waits_for_a_reserved_split_destination_named_in_the_finding() -> TestRes
 }
 
 #[test]
+fn next_waits_for_structure_at_crate_source_relative_split_destinations() -> TestResult<()> {
+    compare_group("split-destinations-structure")
+}
+
+#[test]
 fn next_keeps_a_followed_finding_after_its_queued_proposal_drops() -> TestResult<()> {
     compare_group("drop-keeps-followed-finding")
 }
@@ -1525,13 +1530,53 @@ impl StoredAnswers<'_> {
     }
 }
 
+#[test]
+fn follow_memo_keeps_outside_refusal_evidence() -> TestResult<()> {
+    with_follow_memo_case("left-missing-declaration", |answers| {
+        let reply: Value = serde_json::from_slice(&answers.next_without_store()?.stdout)?;
+        let notes = reply["notes"].as_array().ok_or("no follow notes")?;
+        let note = notes
+            .iter()
+            .find(|note| note["kind"] == "follow")
+            .ok_or("no follow note")?;
+        assert_eq!(
+            note["outcome"]["declaration"]["status"],
+            "declaration_gone_from_file"
+        );
+        assert_eq!(note["outside_refusal"]["proof"]["status"], "not_proven");
+        let database = answers.database()?;
+        let stored: Vec<u8> =
+            database.query_row("SELECT result FROM follow_memos", [], |row| row.get(0))?;
+        let memo: Value = serde_json::from_slice(&stored)?;
+        let refusal = &memo["outside_refusal"];
+        assert_eq!(refusal["proof"], note["outside_refusal"]["proof"]);
+        assert!(refusal.get("summary").is_none());
+        database.execute(
+            "UPDATE follow_memos SET result = CAST(
+                 json_set(CAST(result AS TEXT), '$.outside_refusal.summary', 'stale summary')
+                 AS BLOB
+             )",
+            [],
+        )?;
+        drop(database);
+        answers.check_follow_memo(FollowMemoResult::Reused)
+    })
+}
+
 fn with_follow_memo(check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>) -> TestResult<()> {
+    with_follow_memo_case("followed-rename-new-build-time", check)
+}
+
+fn with_follow_memo_case(
+    group: &str,
+    check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>,
+) -> TestResult<()> {
     let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-follow-memo-");
     let root = fixture.path();
-    let case = oracle_cases(&checkout, root, "followed-rename-new-build-time")?
+    let case = oracle_cases(&checkout, root, group)?
         .into_iter()
         .next()
         .ok_or("no follow fixture")?;

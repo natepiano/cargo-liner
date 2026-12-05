@@ -8,8 +8,11 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use serde::de::Error as _;
 
 use self::search::NameInCrate;
 use self::type_identity::ExternNames;
@@ -50,27 +53,6 @@ pub(crate) enum OutsideRename {
     Read(Box<RenameEvidence>),
 }
 
-impl OutsideRename {
-    pub(crate) fn refusal_line(&self) -> Option<String> {
-        let Self::Read(evidence) = self else {
-            return None;
-        };
-        let RenameEvidence::Refused(refusal) = evidence.as_ref() else {
-            return None;
-        };
-        let reasons = refusal
-            .reasons()
-            .map(OutsideFailure::label)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let candidates = refusal.candidates.description();
-        Some(format!(
-            "outside rename not proved: {reasons}; candidates: {candidates}; {}",
-            refusal.mapped.description()
-        ))
-    }
-}
-
 type SourceResult<T> = Result<T, OutsideSourceFailure>;
 
 #[derive(Serialize)]
@@ -81,7 +63,8 @@ pub(crate) struct ProvenRename {
     proof:       RenameProof,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename = "not_proven")]
 pub(crate) struct OutsideRefusal {
     mapped:     MappedSite,
     candidates: OutsideCandidates,
@@ -97,6 +80,19 @@ impl ProvenRename {
 }
 
 impl OutsideRefusal {
+    pub(crate) fn summary(&self) -> String {
+        let reasons = self
+            .reasons()
+            .map(OutsideFailure::label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let candidates = self.candidates.description();
+        format!(
+            "outside rename not proved: {reasons}; candidates: {candidates}; {}",
+            self.mapped.description()
+        )
+    }
+
     /// Whether the crate still declares the old name.
     pub(crate) fn old_name_present(&self) -> bool {
         self.reasons()
@@ -158,7 +154,7 @@ enum RenameProof {
     },
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum OutsideCandidates {
     #[serde(rename = "no_candidates")]
@@ -198,6 +194,7 @@ impl OutsideCandidates {
     }
 }
 
+#[derive(Clone)]
 struct ExaminedCandidates {
     first: OutsideCandidate,
     rest:  Vec<OutsideCandidate>,
@@ -215,6 +212,15 @@ impl Serialize for ExaminedCandidates {
     }
 }
 
+impl<'de> Deserialize<'de> for ExaminedCandidates {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (first, rest) =
+            deserialize_nonempty(deserializer, "examined candidates must not be empty")?;
+        Ok(Self { first, rest })
+    }
+}
+
+#[derive(Clone)]
 struct OutsideReasons {
     first: OutsideFailure,
     rest:  Vec<OutsideFailure>,
@@ -235,7 +241,24 @@ impl Serialize for OutsideReasons {
     }
 }
 
-#[derive(Serialize)]
+impl<'de> Deserialize<'de> for OutsideReasons {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let (first, rest) =
+            deserialize_nonempty(deserializer, "outside refusal reasons must not be empty")?;
+        Ok(Self { first, rest })
+    }
+}
+
+fn deserialize_nonempty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+    empty: &'static str,
+) -> Result<(T, Vec<T>), D::Error> {
+    let mut items = Vec::<T>::deserialize(deserializer)?.into_iter();
+    let first = items.next().ok_or_else(|| D::Error::custom(empty))?;
+    Ok((first, items.collect()))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct OutsideCandidate {
     path:               String,
     declaration:        Declaration,
@@ -261,6 +284,20 @@ enum OutsideFailure {
 }
 
 impl OutsideFailure {
+    const ALL: [Self; 11] = [
+        Self::OldNamePresent,
+        Self::NoPassingFiles,
+        Self::SeveralFiles,
+        Self::AmbiguousItems,
+        Self::BodyFailed,
+        Self::BodyUnreadable,
+        Self::WrongOwner,
+        Self::TraitUncertain,
+        Self::NotGained,
+        Self::Unmapped,
+        Self::ChildUnproved,
+    ];
+
     const fn label(self) -> &'static str {
         match self {
             Self::OldNamePresent => "old name still declared in crate",
@@ -281,6 +318,16 @@ impl OutsideFailure {
 impl Serialize for OutsideFailure {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(self.label())
+    }
+}
+
+impl<'de> Deserialize<'de> for OutsideFailure {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let label = String::deserialize(deserializer)?;
+        Self::ALL
+            .into_iter()
+            .find(|failure| failure.label() == label)
+            .ok_or_else(|| D::Error::custom(format!("unknown outside rename check {label:?}")))
     }
 }
 
@@ -324,7 +371,7 @@ struct PassingItem<'a> {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum RenameEvidence {
     Proven(ProvenRename),
-    #[serde(rename = "not_proven")]
+    #[serde(untagged)]
     Refused(OutsideRefusal),
 }
 
