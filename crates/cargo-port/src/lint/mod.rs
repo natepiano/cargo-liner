@@ -14,17 +14,14 @@ mod runtime;
 mod status;
 mod trigger;
 
+use std::path::Path;
+
 pub use history::CacheUsage;
 pub use history::read_history;
 pub use history::retained_cache_usage;
 #[cfg(test)]
 pub use paths::latest_path_under;
 pub use paths::project_dir;
-pub(crate) fn reclaim_project_cache(project_root: &Path) {
-    reclaim::reclaim_project_cache(project_root);
-}
-use std::path::Path;
-
 pub(crate) use pause::is_project_set_under;
 pub(crate) use pause::is_set;
 pub(crate) use pause::record_paused;
@@ -58,3 +55,7 @@ pub(crate) use trigger::CargoMetadataTriggerKind;
 pub(crate) use trigger::classify_cargo_metadata_basename;
 pub(crate) use trigger::classify_cargo_metadata_event_path;
 pub(crate) use trigger::classify_event_path;
+
+pub(crate) fn reclaim_project_cache(project_root: &Path) {
+    reclaim::reclaim_project_cache(project_root);
+}

@@ -41,7 +41,6 @@ use super::constants::FINDER_COLUMN_COUNT;
 use super::constants::FINDER_DIR_COLUMN;
 use super::constants::FINDER_HEADERS;
 use super::constants::MIN_POPUP_WIDTH;
-use super::index::FinderKind;
 use crate::tui::constants::FINDER_POPUP_HEIGHT;
 use crate::tui::constants::FIT_ELLIPSIS;
 use crate::tui::constants::READABLE_TEXT_CONTRAST_FLOOR;
@@ -342,7 +341,7 @@ fn render_finder_results(
         .enumerate()
         .map(|(row_index, &idx)| {
             let finder_item = &pane_render_ctx.project_list.finder.index[idx];
-            let parent = if finder_item.kind == FinderKind::Project {
+            let parent = if finder_item.target.is_project() {
                 String::new()
             } else {
                 finder_item.parent_label.clone()
@@ -350,7 +349,7 @@ fn render_finder_results(
             let selection =
                 tui_pane::selection_state(&pane.viewport, row_index, pane.focus.pane_focus_state);
             let row_style = theme_roles::selection_style(selection, mode);
-            let kind_color = row_style.fg.unwrap_or_else(|| finder_item.kind.color());
+            let kind_color = row_style.fg.unwrap_or_else(|| finder_item.target.color());
             let name = render::truncate_with_ellipsis(
                 &finder_item.display_name,
                 col_widths[0],
@@ -366,7 +365,7 @@ fn render_finder_results(
                 Cell::from(highlighted_spans(&branch, &query, text_default())),
                 Cell::from(highlighted_spans(&dir, &query, text_default())),
                 Cell::from(highlighted_spans(
-                    finder_item.kind.label(),
+                    finder_item.target.label(),
                     &query,
                     kind_color,
                 )),
@@ -456,7 +455,7 @@ mod tests {
     use crate::tui::app::App;
     use crate::tui::constants::READABLE_TEXT_CONTRAST_FLOOR;
     use crate::tui::finder;
-    use crate::tui::finder::index::FinderKind;
+    use crate::tui::finder::index::FinderTarget;
     use crate::tui::input;
     use crate::tui::render;
     use crate::tui::test_support;
@@ -493,7 +492,7 @@ mod tests {
             let mut app = test_support::make_app(&projects);
             input::open_finder(&mut app);
             for item in &mut app.project_list.finder.index {
-                if item.kind == FinderKind::Project {
+                if item.target.is_project() {
                     item.display_name = name.to_string();
                 }
             }
@@ -539,7 +538,7 @@ mod tests {
                 );
             }
 
-            let label = FinderKind::Project.label();
+            let label = FinderTarget::Project.label();
             let label_x = row
                 .char_indices()
                 .filter_map(|(byte, _)| row[byte..].starts_with(label).then_some(byte))
@@ -573,7 +572,7 @@ mod tests {
             let mut example_rows = 0;
             for (row, index) in app.project_list.finder.results.iter().enumerate() {
                 let item = &app.project_list.finder.index[*index];
-                if item.kind != FinderKind::Example {
+                if !matches!(item.target, FinderTarget::Example { .. }) {
                     continue;
                 }
                 example_rows += 1;
@@ -582,7 +581,7 @@ mod tests {
                     item.parent_label.as_str(),
                     item.branch.as_str(),
                     item.dir.as_str(),
-                    item.kind.label(),
+                    item.target.label(),
                 ]) {
                     let (x, _) = test_support::find_text_cell(
                         &buffer,

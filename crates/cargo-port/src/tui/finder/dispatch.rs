@@ -11,7 +11,8 @@ use tui_pane::AppContext;
 use tui_pane::FocusedPane;
 
 use super::index::FinderItem;
-use super::index::FinderKind;
+use super::index::FinderTarget;
+use super::index::PullRequestTarget;
 use crate::ci;
 use crate::tui::app::App;
 use crate::tui::constants::MAX_FINDER_RESULTS;
@@ -181,16 +182,12 @@ fn confirm_finder(app: &mut App) {
         .select_project_in_tree(finder_item.project_path.as_path(), include_non_rust);
     app.record_selection_choice();
 
-    match finder_item.kind {
-        FinderKind::Project => {
-            // `FinderKind::Project` needs no further action after `select_project_in_tree`.
-        },
-        FinderKind::Binary | FinderKind::Example | FinderKind::Bench => {
-            navigate_to_target(app, &finder_item);
-        },
-        FinderKind::PullRequest => {
-            navigate_to_pull_request(app, &finder_item);
-        },
+    match &finder_item.target {
+        FinderTarget::Project => {},
+        FinderTarget::Binary { name } => navigate_to_target(app, name, RunTargetKind::Binary),
+        FinderTarget::Example { name } => navigate_to_target(app, name, RunTargetKind::Example),
+        FinderTarget::Bench { name } => navigate_to_target(app, name, RunTargetKind::Bench),
+        FinderTarget::PullRequest(target) => navigate_to_pull_request(app, target),
     }
 }
 
@@ -205,7 +202,7 @@ fn repopulate_selected_detail_panes(app: &mut App) {
 
 /// After selecting the parent project, focus the targets column and scroll
 /// to the matching target entry.
-fn navigate_to_target(app: &mut App, item: &FinderItem) {
+fn navigate_to_target(app: &mut App, target_name: &str, target_kind: RunTargetKind) {
     repopulate_selected_detail_panes(app);
     let TargetsContent::Available(targets_data) =
         app.panes.targets.available_content(&app.project_list)
@@ -217,16 +214,7 @@ fn navigate_to_target(app: &mut App, item: &FinderItem) {
     }
     app.set_focus(FocusedPane::App(AppPaneId::Targets));
 
-    // Match `entry.name` and `entry.run_target_kind` against `target_name` and `target_kind`, then
-    // call `app.panes.targets.viewport.set_pos(i)`.
     let target_entries = panes::build_target_list_from_data(&targets_data);
-    let target_kind = match item.kind {
-        FinderKind::Binary => RunTargetKind::Binary,
-        FinderKind::Example => RunTargetKind::Example,
-        FinderKind::Bench => RunTargetKind::Bench,
-        FinderKind::Project | FinderKind::PullRequest => return,
-    };
-    let target_name = item.target_name.as_deref().unwrap_or("");
     for (i, target_entry) in target_entries.iter().enumerate() {
         if target_entry.name == target_name
             && std::mem::discriminant(&target_entry.run_target_kind)
@@ -238,10 +226,7 @@ fn navigate_to_target(app: &mut App, item: &FinderItem) {
     }
 }
 
-fn navigate_to_pull_request(app: &mut App, item: &FinderItem) {
-    let Some(pull_request_target) = item.pr_target.as_ref() else {
-        return;
-    };
+fn navigate_to_pull_request(app: &mut App, pull_request_target: &PullRequestTarget) {
     repopulate_selected_detail_panes(app);
     let selected_owner_repo = app
         .project_list
@@ -275,7 +260,7 @@ mod tests {
     use crate::project::AbsolutePath;
     use crate::tui::finder::index;
     use crate::tui::finder::index::FinderItem;
-    use crate::tui::finder::index::FinderKind;
+    use crate::tui::finder::index::FinderTarget;
 
     fn test_path(path: &str) -> AbsolutePath {
         let pb = if path == "~" {
@@ -300,15 +285,13 @@ mod tests {
                 "clay-layout",
                 "~/rust/fake_widgets/clay-layout",
                 "vendored",
-                FinderKind::Project.label(),
+                FinderTarget::Project.label(),
             ]),
-            kind:          FinderKind::Project,
+            target:        FinderTarget::Project,
             project_path:  test_path("~/rust/fake_widgets/clay-layout"),
-            target_name:   None,
             parent_label:  "clay-layout".to_string(),
             branch:        String::new(),
             dir:           "~/rust/fake_widgets/clay-layout".to_string(),
-            pr_target:     None,
         };
 
         let (results, total) = search_finder(&[finder_item], "android", 50);
@@ -318,22 +301,23 @@ mod tests {
 
     #[test]
     fn single_word_matches_directory_token() {
+        let target = FinderTarget::Example {
+            name: "raylib_renderer".to_string(),
+        };
         let finder_item = FinderItem {
-            display_name:  "raylib_renderer".to_string(),
+            display_name: "raylib_renderer".to_string(),
             search_tokens: index::build_search_tokens(&[
                 "raylib_renderer",
                 "clay-layout",
                 "~/rust/fake_widgets/clay-layout",
                 "",
-                FinderKind::Example.label(),
+                target.label(),
             ]),
-            kind:          FinderKind::Example,
-            project_path:  test_path("~/rust/fake_widgets/clay-layout"),
-            target_name:   Some("raylib_renderer".to_string()),
-            parent_label:  "clay-layout".to_string(),
-            branch:        String::new(),
-            dir:           "~/rust/fake_widgets/clay-layout".to_string(),
-            pr_target:     None,
+            target,
+            project_path: test_path("~/rust/fake_widgets/clay-layout"),
+            parent_label: "clay-layout".to_string(),
+            branch: String::new(),
+            dir: "~/rust/fake_widgets/clay-layout".to_string(),
         };
 
         let (results, total) = search_finder(&[finder_item], "widgets", 50);
@@ -343,22 +327,23 @@ mod tests {
 
     #[test]
     fn multi_word_matches_across_tokens() {
+        let target = FinderTarget::Binary {
+            name: "build-easefunction-graphs".to_string(),
+        };
         let finder_item = FinderItem {
-            display_name:  "build-easefunction-graphs".to_string(),
+            display_name: "build-easefunction-graphs".to_string(),
             search_tokens: index::build_search_tokens(&[
                 "build-easefunction-graphs",
                 "build-easefunction-graphs",
                 "~/rust/bevy/tools/build-easefunction-graphs",
                 "fix/position-before-size-v0.19",
-                FinderKind::Binary.label(),
+                target.label(),
             ]),
-            kind:          FinderKind::Binary,
-            project_path:  test_path("~/rust/bevy/tools/build-easefunction-graphs"),
-            target_name:   Some("build-easefunction-graphs".to_string()),
-            parent_label:  "build-easefunction-graphs".to_string(),
-            branch:        "fix/position-before-size-v0.19".to_string(),
-            dir:           "~/rust/bevy/tools/build-easefunction-graphs".to_string(),
-            pr_target:     None,
+            target,
+            project_path: test_path("~/rust/bevy/tools/build-easefunction-graphs"),
+            parent_label: "build-easefunction-graphs".to_string(),
+            branch: "fix/position-before-size-v0.19".to_string(),
+            dir: "~/rust/bevy/tools/build-easefunction-graphs".to_string(),
         };
 
         let (results, total) = search_finder(&[finder_item], "tools graphs", 50);
@@ -375,15 +360,13 @@ mod tests {
                 "bevy",
                 "~/rust/bevy",
                 "main",
-                FinderKind::Project.label(),
+                FinderTarget::Project.label(),
             ]),
-            kind:          FinderKind::Project,
+            target:        FinderTarget::Project,
             project_path:  test_path("~/rust/bevy"),
-            target_name:   None,
             parent_label:  "bevy".to_string(),
             branch:        "main".to_string(),
             dir:           "~/rust/bevy".to_string(),
-            pr_target:     None,
         };
         let index = [finder_item];
         let (with_slash, total_slash) = search_finder(&index, "rust/", 50);

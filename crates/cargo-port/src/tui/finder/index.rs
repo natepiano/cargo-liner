@@ -25,6 +25,44 @@ use crate::tui::constants::TARGET_KIND_EXAMPLE_LABEL;
 use crate::tui::panes::RunTargetKind;
 use crate::tui::project_list_state::ProjectList;
 
+#[derive(Clone)]
+pub(in crate::tui) struct PullRequestTarget {
+    pub owner_repo: OwnerRepo,
+    pub number:     u32,
+}
+
+#[derive(Clone)]
+pub(in crate::tui) enum FinderTarget {
+    Project,
+    Binary { name: String },
+    Example { name: String },
+    Bench { name: String },
+    PullRequest(PullRequestTarget),
+}
+
+impl FinderTarget {
+    pub(super) const fn is_project(&self) -> bool { matches!(self, Self::Project) }
+
+    pub(super) const fn label(&self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Binary { .. } => TARGET_KIND_BIN_LABEL,
+            Self::Example { .. } => TARGET_KIND_EXAMPLE_LABEL,
+            Self::Bench { .. } => TARGET_KIND_BENCH_LABEL,
+            Self::PullRequest(_) => "pr",
+        }
+    }
+
+    pub(super) fn color(&self) -> Color {
+        match self {
+            Self::Project | Self::PullRequest(_) => title_color(),
+            Self::Binary { .. } => RunTargetKind::Binary.color(),
+            Self::Example { .. } => RunTargetKind::Example.color(),
+            Self::Bench { .. } => RunTargetKind::Bench.color(),
+        }
+    }
+}
+
 /// A searchable item in the universal finder.
 #[derive(Clone)]
 pub(in crate::tui) struct FinderItem {
@@ -32,55 +70,16 @@ pub(in crate::tui) struct FinderItem {
     pub display_name:  String,
     /// Search tokens derived from visible fields and path segments.
     pub search_tokens: Vec<String>,
-    /// What kind of item this is.
-    pub kind:          FinderKind,
+    /// Target that the finder opens.
+    pub target:        FinderTarget,
     /// Path of the project this item belongs to (for navigation).
     pub project_path:  AbsolutePath,
-    /// For targets: the cargo target name (used with --example/--bench).
-    pub target_name:   Option<String>,
     /// Parent project display name (shown dimmed for non-project items).
     pub parent_label:  String,
     /// Git branch, if known. Distinguishes worktrees.
     pub branch:        String,
     /// Directory name (last path component).
     pub dir:           String,
-    pub pr_target:     Option<PullRequestTarget>,
-}
-
-#[derive(Clone)]
-pub(in crate::tui) struct PullRequestTarget {
-    pub owner_repo: OwnerRepo,
-    pub number:     u32,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::tui) enum FinderKind {
-    Project,
-    Binary,
-    Example,
-    Bench,
-    PullRequest,
-}
-
-impl FinderKind {
-    pub(super) const fn label(self) -> &'static str {
-        match self {
-            Self::Project => "project",
-            Self::Binary => TARGET_KIND_BIN_LABEL,
-            Self::Example => TARGET_KIND_EXAMPLE_LABEL,
-            Self::Bench => TARGET_KIND_BENCH_LABEL,
-            Self::PullRequest => "pr",
-        }
-    }
-
-    pub(super) fn color(self) -> Color {
-        match self {
-            Self::Project | Self::PullRequest => title_color(),
-            Self::Binary => RunTargetKind::Binary.color(),
-            Self::Example => RunTargetKind::Example.color(),
-            Self::Bench => RunTargetKind::Bench.color(),
-        }
-    }
 }
 
 /// Build a flat index of all searchable items from the project list.
@@ -151,14 +150,14 @@ pub(in crate::tui) fn build_finder_index(
     let mut col_widths: [usize; FINDER_COLUMN_COUNT] = FINDER_HEADERS.map(str::len);
     for item in &finder_items {
         col_widths[0] = col_widths[0].max(item.display_name.len());
-        col_widths[1] = col_widths[1].max(if item.kind == FinderKind::Project {
+        col_widths[1] = col_widths[1].max(if item.target.is_project() {
             0
         } else {
             item.parent_label.len()
         });
         col_widths[2] = col_widths[2].max(item.branch.len());
         col_widths[3] = col_widths[3].max(item.dir.len());
-        col_widths[4] = col_widths[4].max(item.kind.label().len());
+        col_widths[4] = col_widths[4].max(item.target.label().len());
     }
 
     (finder_items, col_widths)
@@ -191,6 +190,10 @@ fn add_pull_request_items(
         let state_label = pull_request.state.label();
         let head_owner = pull_request.head_owner.as_deref().unwrap_or("");
         let head_repo = pull_request.head_repo.as_deref().unwrap_or("");
+        let target = FinderTarget::PullRequest(PullRequestTarget {
+            owner_repo: info.owner_repo.clone(),
+            number:     pull_request.number,
+        });
         items.push(FinderItem {
             search_tokens: build_search_tokens(&[
                 &number,
@@ -202,19 +205,14 @@ fn add_pull_request_items(
                 head_owner,
                 head_repo,
                 &info.viewer_login,
-                FinderKind::PullRequest.label(),
+                target.label(),
             ]),
             display_name,
-            kind: FinderKind::PullRequest,
+            target,
             project_path: entry.root_item.path().clone(),
-            target_name: None,
             parent_label: project_label.clone(),
             branch,
             dir: dir.clone(),
-            pr_target: Some(PullRequestTarget {
-                owner_repo: info.owner_repo.clone(),
-                number:     pull_request.number,
-            }),
         });
     }
 }
@@ -309,22 +307,20 @@ fn add_vendored_items_typed(
             parent_name,
             &dir,
             "vendored",
-            FinderKind::Project.label(),
+            FinderTarget::Project.label(),
         ]),
         display_name,
-        kind: FinderKind::Project,
+        target: FinderTarget::Project,
         project_path: project_path.clone(),
-        target_name: None,
         parent_label: parent_name.to_string(),
         branch: branch.clone(),
         dir: dir.clone(),
-        pr_target: None,
     });
 
     let cargo = &project.cargo;
 
     for name in cargo.binaries() {
-        let kind = FinderKind::Binary;
+        let target = FinderTarget::Binary { name: name.clone() };
         items.push(FinderItem {
             search_tokens: build_search_tokens(&[
                 name,
@@ -332,16 +328,14 @@ fn add_vendored_items_typed(
                 parent_name,
                 &dir,
                 "vendored",
-                kind.label(),
+                target.label(),
             ]),
             display_name: name.clone(),
-            kind,
+            target,
             project_path: project_path.clone(),
-            target_name: Some(name.clone()),
             parent_label: project_name.clone(),
             branch: branch.clone(),
             dir: dir.clone(),
-            pr_target: None,
         });
     }
 
@@ -352,7 +346,7 @@ fn add_vendored_items_typed(
             } else {
                 format!("{}/{name}", example_group.category)
             };
-            let kind = FinderKind::Example;
+            let target = FinderTarget::Example { name: name.clone() };
             items.push(FinderItem {
                 search_tokens: build_search_tokens(&[
                     &display,
@@ -360,22 +354,20 @@ fn add_vendored_items_typed(
                     parent_name,
                     &dir,
                     "vendored",
-                    kind.label(),
+                    target.label(),
                 ]),
                 display_name: display,
-                kind,
+                target,
                 project_path: project_path.clone(),
-                target_name: Some(name.clone()),
                 parent_label: project_name.clone(),
                 branch: branch.clone(),
                 dir: dir.clone(),
-                pr_target: None,
             });
         }
     }
 
     for name in cargo.benches() {
-        let kind = FinderKind::Bench;
+        let target = FinderTarget::Bench { name: name.clone() };
         items.push(FinderItem {
             search_tokens: build_search_tokens(&[
                 name,
@@ -383,16 +375,14 @@ fn add_vendored_items_typed(
                 parent_name,
                 &dir,
                 "vendored",
-                kind.label(),
+                target.label(),
             ]),
             display_name: name.clone(),
-            kind,
+            target,
             project_path: project_path.clone(),
-            target_name: Some(name.clone()),
             parent_label: project_name.clone(),
             branch: branch.clone(),
             dir: dir.clone(),
-            pr_target: None,
         });
     }
 }
@@ -414,43 +404,39 @@ fn add_project_items_from_typed(
         .chain(cargo_name.as_deref())
         .collect();
 
-    // Add a `FinderKind::Project` result for `context.abs_path`.
-    let kind = FinderKind::Project;
+    // Add a `FinderTarget::Project` result for `context.abs_path`.
+    let target = FinderTarget::Project;
     let mut project_tokens = base_fields.clone();
-    project_tokens.push(kind.label());
+    project_tokens.push(target.label());
     items.push(FinderItem {
         search_tokens: build_search_tokens(&project_tokens),
         display_name: project_name.clone(),
-        kind,
+        target,
         project_path: context.abs_path.into(),
-        target_name: None,
         parent_label: String::new(),
         branch: branch.clone(),
         dir: dir.clone(),
-        pr_target: None,
     });
 
-    // Add a `FinderKind::Binary` result for each name in `Cargo::binaries`.
+    // Add a `FinderTarget::Binary` result for each name in `Cargo::binaries`.
     for name in cargo.binaries() {
-        let kind = FinderKind::Binary;
+        let target = FinderTarget::Binary { name: name.clone() };
         let mut tokens = vec![name.as_str()];
         tokens.extend_from_slice(&base_fields);
-        tokens.push(kind.label());
+        tokens.push(target.label());
         items.push(FinderItem {
             search_tokens: build_search_tokens(&tokens),
             display_name: name.clone(),
-            kind,
+            target,
             project_path: context.abs_path.into(),
-            target_name: Some(name.clone()),
             parent_label: project_name.clone(),
             branch: branch.clone(),
             dir: dir.clone(),
-            pr_target: None,
         });
     }
 
-    // Add `FinderKind::Example` results from `Cargo::examples`, prefixing `display` with
-    // `ExampleGroup::category` when present.
+    // Add a `FinderTarget::Example` result for each name in `Cargo::examples`.
+    // Add `ExampleGroup::category` before the display name when the category has text.
     for example_group in cargo.examples() {
         for name in &example_group.names {
             let display = if example_group.category.is_empty() {
@@ -458,40 +444,36 @@ fn add_project_items_from_typed(
             } else {
                 format!("{}/{name}", example_group.category)
             };
-            let kind = FinderKind::Example;
+            let target = FinderTarget::Example { name: name.clone() };
             let mut tokens = vec![display.as_str()];
             tokens.extend_from_slice(&base_fields);
-            tokens.push(kind.label());
+            tokens.push(target.label());
             items.push(FinderItem {
                 search_tokens: build_search_tokens(&tokens),
                 display_name: display,
-                kind,
+                target,
                 project_path: context.abs_path.into(),
-                target_name: Some(name.clone()),
                 parent_label: project_name.clone(),
                 branch: branch.clone(),
                 dir: dir.clone(),
-                pr_target: None,
             });
         }
     }
 
-    // Add a `FinderKind::Bench` result for each name in `Cargo::benches`.
+    // Add a `FinderTarget::Bench` result for each name in `Cargo::benches`.
     for name in cargo.benches() {
-        let kind = FinderKind::Bench;
+        let target = FinderTarget::Bench { name: name.clone() };
         let mut tokens = vec![name.as_str()];
         tokens.extend_from_slice(&base_fields);
-        tokens.push(kind.label());
+        tokens.push(target.label());
         items.push(FinderItem {
             search_tokens: build_search_tokens(&tokens),
             display_name: name.clone(),
-            kind,
+            target,
             project_path: context.abs_path.into(),
-            target_name: Some(name.clone()),
             parent_label: project_name.clone(),
             branch: branch.clone(),
             dir: dir.clone(),
-            pr_target: None,
         });
     }
 }
