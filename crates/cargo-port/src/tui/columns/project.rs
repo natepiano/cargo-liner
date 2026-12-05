@@ -4,15 +4,26 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
+use tui_pane::Align;
+use tui_pane::CellAlignment;
+use tui_pane::CellContent;
+use tui_pane::CellSuffix;
+use tui_pane::CellText;
+use tui_pane::ColumnDef;
 use tui_pane::ColumnSpec;
+use tui_pane::ColumnWidth;
 use tui_pane::ColumnWidths;
+use tui_pane::HeaderMode;
+use tui_pane::StyledSegment;
+use tui_pane::display_width;
 use tui_pane::error_color;
 use tui_pane::label_color;
 use tui_pane::on_error_color;
+use tui_pane::pad_left;
+use tui_pane::pad_right;
 use tui_pane::secondary_text_color;
 use tui_pane::text_default;
 use tui_pane::title_color;
-use unicode_width::UnicodeWidthStr;
 
 use super::constants::COL_CI;
 use super::constants::COL_DISK;
@@ -44,8 +55,6 @@ pub(in crate::tui) const PROJECTS_HEADER: &str = "   Projects";
 
 // Imported `COL_*` constants index the `ColumnDef` array returned by `column_defs`.
 
-// `ColumnWidth`, `Align` and `HeaderMode` describe each `ColumnDef` layout policy.
-
 /// Set the Projects width and preserve space for the Lint column.
 #[derive(Clone, Copy)]
 pub(in crate::tui) struct ProjectColumnLayout {
@@ -55,170 +64,6 @@ pub(in crate::tui) struct ProjectColumnLayout {
     /// cells from the list only down to this width.
     pub shown_width:     u16,
     pub lint_column:     LintColumnStatus,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ColumnWidth {
-    Fixed(usize),
-    Fit { min: usize },
-}
-
-#[derive(Clone, Copy, PartialEq)]
-pub(in crate::tui) enum Align {
-    Left,
-    Right,
-    Center,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum HeaderMode {
-    Standard,
-    Hidden,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct ColumnDef {
-    /// Header labels in ascending width order. The renderer picks the longest
-    /// label whose display width fits the resolved column. Single-element
-    /// slices behave like a static header.
-    pub header_levels: &'static [&'static str],
-    pub width:         ColumnWidth,
-    pub align:         Align,
-    pub gap:           usize,
-    pub header_mode:   HeaderMode,
-}
-
-impl ColumnDef {
-    /// Shortest label — defines the column's minimum header footprint.
-    pub(super) fn header_min(&self) -> &'static str {
-        self.header_levels.first().copied().unwrap_or("")
-    }
-
-    /// Pick the longest label whose display width fits `width`. Falls back to
-    /// the shortest label so the header is never empty when a label exists.
-    pub(super) fn header_for_width(&self, width: usize) -> &'static str {
-        self.header_levels
-            .iter()
-            .rev()
-            .copied()
-            .find(|label| display_width(label) <= width)
-            .unwrap_or_else(|| self.header_min())
-    }
-
-    pub(super) fn seed_width(&self) -> usize {
-        let base = match self.width {
-            ColumnWidth::Fixed(width) | ColumnWidth::Fit { min: width } => width,
-        };
-        if matches!(self.width, ColumnWidth::Fit { .. }) && self.header_mode == HeaderMode::Standard
-        {
-            base.max(display_width(self.header_min()))
-        } else {
-            base
-        }
-    }
-}
-
-/// The canonical column layout — single source of truth.
-pub(super) const fn column_defs(lint_column: LintColumnStatus) -> [ColumnDef; NUM_COLS] {
-    let (lint_headers, lint_width, lint_header_mode): (&[&str], usize, HeaderMode) =
-        match lint_column {
-            LintColumnStatus::Enabled => (&["Lint"], 4, HeaderMode::Standard),
-            LintColumnStatus::Hidden => (&[""], 0, HeaderMode::Hidden),
-        };
-    [
-        // `COL_NAME` uses this `ColumnDef` for the project name.
-        ColumnDef {
-            header_levels: &[PROJECTS_HEADER],
-            width:         ColumnWidth::Fit {
-                min: PROJECTS_HEADER.len(),
-            },
-            align:         Align::Left,
-            gap:           0,
-            header_mode:   HeaderMode::Standard,
-        },
-        // `COL_LINT` is as wide as its heading, so the heading sits over the icon.
-        ColumnDef {
-            header_levels: lint_headers,
-            width:         ColumnWidth::Fixed(lint_width),
-            align:         Align::Left,
-            gap:           1,
-            header_mode:   lint_header_mode,
-        },
-        // `COL_CI` reserves two columns for the CI glyph.
-        ColumnDef {
-            header_levels: &["CI"],
-            width:         ColumnWidth::Fixed(2),
-            align:         Align::Left,
-            gap:           1,
-            header_mode:   HeaderMode::Standard,
-        },
-        // The Type column names the project icon.
-        ColumnDef {
-            header_levels: &["Type"],
-            width:         ColumnWidth::Fixed(4),
-            align:         Align::Left,
-            gap:           1,
-            header_mode:   HeaderMode::Standard,
-        },
-        // The Git column keeps enough width for its heading.
-        ColumnDef {
-            header_levels: &["Git"],
-            width:         ColumnWidth::Fixed(3),
-            align:         Align::Right,
-            gap:           1,
-            header_mode:   HeaderMode::Standard,
-        },
-        // The Sync column shows the origin or upstream comparison.
-        ColumnDef {
-            header_levels: &["Sync"],
-            width:         ColumnWidth::Fit { min: 0 },
-            align:         Align::Right,
-            gap:           1,
-            header_mode:   HeaderMode::Standard,
-        },
-        // The Main column shows the local main comparison.
-        ColumnDef {
-            header_levels: &["Main"],
-            width:         ColumnWidth::Fit {
-                min: MAIN_COMPARISON_VALUE_RESERVE,
-            },
-            align:         Align::Right,
-            gap:           1,
-            header_mode:   HeaderMode::Standard,
-        },
-        // `COL_DISK` sets `gap: 1` so its size stays separated even when `COL_MAIN` is nonempty
-        // (for example "↑5" beside "107.7 GiB").
-        ColumnDef {
-            header_levels: &["Disk"],
-            width:         ColumnWidth::Fit { min: 4 },
-            align:         Align::Right,
-            gap:           1,
-            header_mode:   HeaderMode::Standard,
-        },
-    ]
-}
-
-// `CellContent`, `StyledSegment`, `LintCell` and `ProjectRow` hold styled table output.
-
-#[derive(Default, PartialEq)]
-pub(in crate::tui) struct CellContent {
-    pub text:           String,
-    pub style:          Style,
-    pub segments:       Option<Vec<StyledSegment>>,
-    pub align_override: Option<Align>,
-    pub suffix:         Option<String>,
-    pub suffix_style:   Option<Style>,
-    /// Bytes at the start of a member name that it shares with its workspace
-    /// root. A name that does not fit drops them before it cuts.
-    pub shared_prefix:  usize,
-    /// Bytes shared with sibling names that can produce the same cut label.
-    pub sibling_prefix: usize,
-}
-
-#[derive(Clone, PartialEq)]
-pub(in crate::tui) struct StyledSegment {
-    pub text:  String,
-    pub style: Style,
 }
 
 /// Resolved Lint column cell — bundles the icon glyph and its style so the
@@ -309,30 +154,109 @@ impl From<bool> for LintColumnStatus {
 }
 
 #[derive(Clone)]
+pub(in crate::tui) enum ProjectNamePresentation {
+    Plain,
+    Segmented(Vec<StyledSegment>),
+}
+
+impl From<Option<Vec<StyledSegment>>> for ProjectNamePresentation {
+    fn from(segments: Option<Vec<StyledSegment>>) -> Self {
+        segments.map_or(Self::Plain, Self::Segmented)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::tui) enum ProjectGitIndicator {
+    NotReported,
+    Status(GitStatus),
+}
+
+impl ProjectGitIndicator {
+    const fn icon(self) -> &'static str {
+        match self {
+            Self::NotReported => "",
+            Self::Status(status) => status.icon(),
+        }
+    }
+}
+
+impl From<Option<GitStatus>> for ProjectGitIndicator {
+    fn from(status: Option<GitStatus>) -> Self { status.map_or(Self::NotReported, Self::Status) }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::tui) enum ProjectDiskAnnotation<'a> {
+    Omitted,
+    InheritStyle(&'a str),
+    Styled { text: &'a str, style: Style },
+}
+
+impl<'a> ProjectDiskAnnotation<'a> {
+    pub(in crate::tui) const fn from_parts(text: Option<&'a str>, style: Option<Style>) -> Self {
+        match (text, style) {
+            (None, _) => Self::Omitted,
+            (Some(text), None) => Self::InheritStyle(text),
+            (Some(text), Some(style)) => Self::Styled { text, style },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::tui) enum ProjectCiIndicator {
+    Hidden,
+    Status(CiStatus),
+}
+
+impl From<Option<CiStatus>> for ProjectCiIndicator {
+    fn from(status: Option<CiStatus>) -> Self { status.map_or(Self::Hidden, Self::Status) }
+}
+
+#[derive(Clone)]
 pub(in crate::tui) struct ProjectRow<'a> {
     pub prefix:            &'a str,
     pub name:              &'a str,
-    pub name_segments:     Option<Vec<StyledSegment>>,
-    pub git_status:        Option<GitStatus>,
+    pub name_presentation: ProjectNamePresentation,
+    pub git_status:        ProjectGitIndicator,
     pub lint:              LintCell,
     pub disk:              &'a str,
     pub disk_style:        Style,
-    pub disk_suffix:       Option<&'a str>,
-    pub disk_suffix_style: Option<Style>,
+    pub disk_annotation:   ProjectDiskAnnotation<'a>,
     pub lang_icon:         &'a str,
     pub git_origin_sync:   &'a str,
     pub git_main:          &'a str,
-    pub ci:                Option<CiStatus>,
+    pub ci:                ProjectCiIndicator,
     pub lifecycle:         RowLifecycle,
     pub worktree_health:   WorktreeHealth,
+}
+
+/// Store the source of a styled project name and its shared prefix lengths.
+#[derive(Default, PartialEq)]
+pub(in crate::tui) struct ProjectNameFit {
+    styled_source:      String,
+    /// Bytes shared with the workspace root name.
+    pub shared_prefix:  usize,
+    /// Bytes shared with sibling names that can produce the same cut name.
+    pub sibling_prefix: usize,
+}
+
+enum MemberName {
+    Original,
+    WithoutSharedPrefix(CellText),
 }
 
 #[derive(PartialEq)]
 pub(in crate::tui) struct RowCells {
     pub cells:           [CellContent; NUM_COLS],
+    pub name_fit:        ProjectNameFit,
     pub prefix:          String,
     pub lifecycle:       RowLifecycle,
     pub worktree_health: WorktreeHealth,
+}
+
+/// Keep whole storage units in narrow windows and decimals elsewhere.
+enum DiskFormat {
+    Decimal,
+    Whole,
 }
 
 // `ProjectListWidths` wraps `ColumnWidths` with lint visibility and generation invalidation.
@@ -348,16 +272,6 @@ pub(in crate::tui) struct ProjectListWidths {
     disk_format:    DiskFormat,
     shown_name:     usize,
     pub generation: u64,
-}
-
-/// Keep whole storage units in narrow windows and decimals elsewhere.
-enum DiskFormat {
-    Decimal,
-    Whole,
-}
-
-impl Default for ProjectListWidths {
-    fn default() -> Self { Self::new(LintColumnStatus::Enabled) }
 }
 
 impl ProjectListWidths {
@@ -510,7 +424,91 @@ impl ProjectListWidths {
     }
 }
 
-/// Keep the Projects heading and the cells that the Lint heading borrows.
+impl Default for ProjectListWidths {
+    fn default() -> Self { Self::new(LintColumnStatus::Enabled) }
+}
+
+/// Define the Projects columns for the selected lint visibility.
+pub(super) const fn column_defs(lint_column: LintColumnStatus) -> [ColumnDef; NUM_COLS] {
+    let (lint_headers, lint_width, lint_header_mode): (&[&str], usize, HeaderMode) =
+        match lint_column {
+            LintColumnStatus::Enabled => (&["Lint"], 4, HeaderMode::Standard),
+            LintColumnStatus::Hidden => (&[""], 0, HeaderMode::Hidden),
+        };
+    [
+        // `COL_NAME` uses this `ColumnDef` for the project name.
+        ColumnDef {
+            header_levels: &[PROJECTS_HEADER],
+            width:         ColumnWidth::Fit {
+                min: PROJECTS_HEADER.len(),
+            },
+            align:         Align::Left,
+            gap:           0,
+            header_mode:   HeaderMode::Standard,
+        },
+        // `COL_LINT` is as wide as its heading, so the heading sits over the icon.
+        ColumnDef {
+            header_levels: lint_headers,
+            width:         ColumnWidth::Fixed(lint_width),
+            align:         Align::Left,
+            gap:           1,
+            header_mode:   lint_header_mode,
+        },
+        // `COL_CI` reserves two columns for the CI glyph.
+        ColumnDef {
+            header_levels: &["CI"],
+            width:         ColumnWidth::Fixed(2),
+            align:         Align::Left,
+            gap:           1,
+            header_mode:   HeaderMode::Standard,
+        },
+        // The Type column names the project icon.
+        ColumnDef {
+            header_levels: &["Type"],
+            width:         ColumnWidth::Fixed(4),
+            align:         Align::Left,
+            gap:           1,
+            header_mode:   HeaderMode::Standard,
+        },
+        // The Git column keeps enough width for its heading.
+        ColumnDef {
+            header_levels: &["Git"],
+            width:         ColumnWidth::Fixed(3),
+            align:         Align::Right,
+            gap:           1,
+            header_mode:   HeaderMode::Standard,
+        },
+        // The Sync column shows the origin or upstream comparison.
+        ColumnDef {
+            header_levels: &["Sync"],
+            width:         ColumnWidth::Fit { min: 0 },
+            align:         Align::Right,
+            gap:           1,
+            header_mode:   HeaderMode::Standard,
+        },
+        // The Main column shows the local main comparison.
+        ColumnDef {
+            header_levels: &["Main"],
+            width:         ColumnWidth::Fit {
+                min: MAIN_COMPARISON_VALUE_RESERVE,
+            },
+            align:         Align::Right,
+            gap:           1,
+            header_mode:   HeaderMode::Standard,
+        },
+        // `COL_DISK` sets `gap: 1` so its size stays separated even when `COL_MAIN` is nonempty
+        // (for example "↑5" beside "107.7 GiB").
+        ColumnDef {
+            header_levels: &["Disk"],
+            width:         ColumnWidth::Fit { min: 4 },
+            align:         Align::Right,
+            gap:           1,
+            header_mode:   HeaderMode::Standard,
+        },
+    ]
+}
+
+/// Get the minimum width of the Projects column heading.
 fn name_heading_floor(defs: &[ColumnDef; NUM_COLS]) -> usize { defs[COL_NAME].seed_width() }
 
 /// Convert the column definitions to width rules.
@@ -525,35 +523,6 @@ fn project_list_specs(lint_column: LintColumnStatus) -> Vec<ColumnSpec> {
             }
         })
         .collect()
-}
-
-// `display_width` and the `pad_*` helpers measure and align terminal text.
-
-/// Terminal display width of a string, accounting for multi-byte and wide
-/// characters. Use this for ALL layout calculations — never `.len()`.
-pub(in crate::tui) fn display_width(s: &str) -> usize { UnicodeWidthStr::width(s) }
-
-/// Pad a string to a target display width using trailing spaces (left-aligned).
-pub(super) fn pad_right(s: &str, target: usize) -> String {
-    let w = display_width(s);
-    let pad = target.saturating_sub(w);
-    format!("{s}{}", " ".repeat(pad))
-}
-
-/// Pad a string to a target display width using leading spaces (right-aligned).
-pub(super) fn pad_left(s: &str, target: usize) -> String {
-    let w = display_width(s);
-    let pad = target.saturating_sub(w);
-    format!("{}{s}", " ".repeat(pad))
-}
-
-/// Pad a string to a target display width, centered.
-fn pad_center(s: &str, target: usize) -> String {
-    let w = display_width(s);
-    let total_pad = target.saturating_sub(w);
-    let left = total_pad / 2;
-    let right = total_pad - left;
-    format!("{}{s}{}", " ".repeat(left), " ".repeat(right))
 }
 
 /// Keep the first visible grapheme and its ellipsis inside a cut name.
@@ -619,22 +588,25 @@ pub(in crate::tui) fn shared_name_prefix(member: &str, root: &str) -> usize {
         .unwrap_or(0)
 }
 
-/// Select the original name or the name without its shared prefix.
-enum MemberName {
-    Original,
-    WithoutSharedPrefix(CellContent),
-}
-
 /// Drop the shared member prefix when the whole name does not fit.
-fn without_shared_prefix(cell: &CellContent, prefix: &str, width: usize) -> MemberName {
-    if display_width(prefix) + display_width(&cell.text) <= width {
+fn without_shared_prefix(
+    text: &CellText,
+    name_fit: &ProjectNameFit,
+    prefix: &str,
+    width: usize,
+) -> MemberName {
+    let source = match text {
+        CellText::Plain(source) => source,
+        CellText::Styled(_) => &name_fit.styled_source,
+    };
+    if display_width(prefix) + display_width(source) <= width {
         return MemberName::Original;
     }
     let available = width.saturating_sub(display_width(prefix));
-    let root_drop = cell.shared_prefix;
-    let sibling_drop = cell.sibling_prefix;
-    let short = &cell.text[root_drop..];
-    let collision_width = display_width(&cell.text[root_drop..sibling_drop.max(root_drop)]);
+    let root_drop = name_fit.shared_prefix;
+    let sibling_drop = name_fit.sibling_prefix;
+    let short = &source[root_drop..];
+    let collision_width = display_width(&source[root_drop..sibling_drop.max(root_drop)]);
     let drop = if sibling_drop > root_drop
         && display_width(short) > available
         && available.saturating_sub(1) <= collision_width
@@ -646,50 +618,67 @@ fn without_shared_prefix(cell: &CellContent, prefix: &str, width: usize) -> Memb
     if drop == 0 {
         return MemberName::Original;
     }
-    let segments = cell.segments.as_ref().map(|segments| {
-        let mut skipped = 0;
-        segments
-            .iter()
-            .filter_map(|segment| {
-                let start = drop.saturating_sub(skipped).min(segment.text.len());
-                skipped += segment.text.len();
-                segment
-                    .text
-                    .get(start..)
-                    .filter(|text| !text.is_empty())
-                    .map(|text| StyledSegment {
-                        text:  text.to_string(),
-                        style: segment.style,
+    let shortened = match text {
+        CellText::Plain(_) => CellText::Plain(source[drop..].to_string()),
+        CellText::Styled(segments) => {
+            let mut skipped = 0;
+            CellText::Styled(
+                segments
+                    .iter()
+                    .filter_map(|segment| {
+                        let start = drop.saturating_sub(skipped).min(segment.text.len());
+                        skipped += segment.text.len();
+                        segment
+                            .text
+                            .get(start..)
+                            .filter(|text| !text.is_empty())
+                            .map(|text| StyledSegment {
+                                text:  text.to_string(),
+                                style: segment.style,
+                            })
                     })
-            })
-            .collect()
-    });
-    MemberName::WithoutSharedPrefix(CellContent {
-        text: cell.text[drop..].to_string(),
-        style: cell.style,
-        segments,
-        align_override: cell.align_override,
-        suffix: cell.suffix.clone(),
-        suffix_style: cell.suffix_style,
-        shared_prefix: 0,
-        sibling_prefix: 0,
-    })
+                    .collect(),
+            )
+        },
+    };
+    MemberName::WithoutSharedPrefix(shortened)
+}
+
+fn name_segment_style(segments: &[StyledSegment], offset: usize, base: Style) -> Style {
+    segments
+        .iter()
+        .scan(0, |end, segment| {
+            *end += segment.text.len();
+            Some((*end, segment.style))
+        })
+        .find_map(|(end, style)| (end > offset).then_some(style))
+        .unwrap_or(base)
 }
 
 /// Keep the prefix and the worktree mark outside the shortened name.
-fn name_cell_spans(cell: &CellContent, prefix: &str, width: usize) -> Vec<Span<'static>> {
-    if let MemberName::WithoutSharedPrefix(short) = without_shared_prefix(cell, prefix, width) {
-        return name_cell_spans(&short, prefix, width);
-    }
-    let fallback = [StyledSegment {
-        text:  cell.text.clone(),
-        style: cell.style,
-    }];
-    let segments = cell.segments.as_deref().unwrap_or(&fallback);
-    let text: String = segments
-        .iter()
-        .map(|segment| segment.text.as_str())
-        .collect();
+fn name_cell_spans(
+    cell: &CellContent,
+    name_fit: &ProjectNameFit,
+    prefix: &str,
+    width: usize,
+) -> Vec<Span<'static>> {
+    let shortened = without_shared_prefix(&cell.text, name_fit, prefix, width);
+    let content = match &shortened {
+        MemberName::Original => &cell.text,
+        MemberName::WithoutSharedPrefix(content) => content,
+    };
+    let fallback;
+    let segments = match content {
+        CellText::Plain(source) => {
+            fallback = [StyledSegment {
+                text:  source.clone(),
+                style: cell.style,
+            }];
+            &fallback[..]
+        },
+        CellText::Styled(segments) => segments.as_slice(),
+    };
+    let text = content.as_text();
     let mark_start = text
         .rfind(" 🌲:")
         .or_else(|| text.strip_suffix(" (p)").map(str::len));
@@ -734,14 +723,7 @@ fn name_cell_spans(cell: &CellContent, prefix: &str, width: usize) -> Vec<Span<'
         let separator = if label.is_empty() { "" } else { " " };
         let padding = available
             .saturating_sub(display_width(&label) + separator.len() + display_width(&suffix));
-        let suffix_style = segments
-            .iter()
-            .scan(0, |end, segment| {
-                *end += segment.text.len();
-                Some((*end, segment.style))
-            })
-            .find_map(|(end, style)| (end > bracket).then_some(style))
-            .unwrap_or(cell.style);
+        let suffix_style = name_segment_style(segments, bracket, cell.style);
         return vec![
             Span::styled(prefix, cell.style),
             Span::styled(format!("{label}{separator}"), cell.style),
@@ -771,7 +753,7 @@ fn name_cell_spans(cell: &CellContent, prefix: &str, width: usize) -> Vec<Span<'
     }
     let padding = available.saturating_sub(display_width(name));
     spans.push(Span::styled(" ".repeat(padding), cell.style));
-    if cell.segments.is_none() {
+    if matches!(content, CellText::Plain(_)) {
         let text: String = spans
             .into_iter()
             .map(|span| span.content.into_owned())
@@ -793,61 +775,48 @@ pub(in crate::tui) fn row_to_line(row: &RowCells, widths: &ProjectListWidths) ->
 
     for (i, cell) in row.cells.iter().enumerate() {
         let col_width = widths.get(i);
-        let align = cell.align_override.unwrap_or(defs[i].align);
+        let align = cell.alignment.resolve(defs[i].align);
 
         if col_width == 0 {
             spans.push(Span::styled(String::new(), cell.style));
             continue;
         }
 
-        // Split `cell.text` and `cell.suffix` into separate `Span` values so the suffix retains its
-        // own style.
-        if let Some(suffix) = &cell.suffix {
-            let suffix_w = display_width(suffix);
-            let text_w = col_width.saturating_sub(suffix_w);
+        // Give `cell.suffix` its own span to preserve its style.
+        if let Some((suffix, suffix_style)) = cell.suffix.styled_text(cell.style) {
+            let text_w = col_width.saturating_sub(display_width(suffix));
             let text_padded = pad_left(
-                &render::truncate_with_ellipsis(&cell.text, text_w, "…"),
+                &render::truncate_with_ellipsis(&cell.text.as_text(), text_w, "…"),
                 text_w,
             );
             let gap = " ".repeat(defs[i].gap);
             spans.push(Span::styled(format!("{gap}{text_padded}"), cell.style));
-            let suffix_style = cell.suffix_style.unwrap_or(cell.style);
             suffix_indices.push(spans.len());
-            spans.push(Span::styled(suffix.clone(), suffix_style));
+            spans.push(Span::styled(suffix.to_string(), suffix_style));
             continue;
         }
 
         if i == COL_NAME {
-            spans.extend(name_cell_spans(cell, &row.prefix, col_width));
+            spans.extend(name_cell_spans(cell, &row.name_fit, &row.prefix, col_width));
             continue;
         }
 
-        let content = if i == COL_SYNC || i == COL_MAIN {
-            let value = if display_width(&cell.text) > col_width {
-                Cow::Owned(panes::fit_sync_text(&cell.text, col_width))
-            } else {
-                Cow::Borrowed(cell.text.as_str())
-            };
-            let padded = match align {
-                _ if cell.text == IN_SYNC => pad_left(&value, col_width),
-                Align::Left => pad_right(&value, col_width),
-                Align::Right => pad_left(&value, col_width),
-                Align::Center => pad_center(&value, col_width),
-            };
-            format!("{}{padded}", " ".repeat(defs[i].gap))
-        } else {
-            let value = if i == COL_DISK && display_width(&cell.text) > col_width {
-                Cow::Owned(render::truncate_with_ellipsis(&cell.text, col_width, "…"))
-            } else {
-                Cow::Borrowed(cell.text.as_str())
-            };
-            let padded = match align {
-                Align::Left => pad_right(&value, col_width),
-                Align::Right => pad_left(&value, col_width),
-                Align::Center => pad_center(&value, col_width),
-            };
-            format!("{}{padded}", " ".repeat(defs[i].gap))
+        let text = cell.text.as_text();
+        let value = match i {
+            COL_SYNC | COL_MAIN if display_width(&text) > col_width => {
+                Cow::Owned(panes::fit_sync_text(&text, col_width))
+            },
+            COL_DISK if display_width(&text) > col_width => {
+                Cow::Owned(render::truncate_with_ellipsis(&text, col_width, "…"))
+            },
+            _ => Cow::Borrowed(text.as_ref()),
         };
+        let padded = if (i == COL_SYNC || i == COL_MAIN) && text == IN_SYNC {
+            pad_left(&value, col_width)
+        } else {
+            align.pad(&value, col_width)
+        };
+        let content = format!("{}{padded}", " ".repeat(defs[i].gap));
 
         if matches!(i, COL_LANG | COL_LINT | COL_CI | COL_GIT_PATH) {
             suffix_indices.push(spans.len());
@@ -934,20 +903,7 @@ pub(in crate::tui) fn header_line(widths: &ProjectListWidths, name_text: &str) -
             };
             pad_right(&heading, slot_width)
         } else {
-            match def.header_mode {
-                HeaderMode::Standard => {
-                    let gap = def.gap.min(slot_width);
-                    let content_width = slot_width.saturating_sub(gap);
-                    let header = def.header_for_width(content_width);
-                    let padded = match def.align {
-                        Align::Left => pad_right(header, content_width),
-                        Align::Right => pad_left(header, content_width),
-                        Align::Center => pad_center(header, content_width),
-                    };
-                    format!("{}{padded}", " ".repeat(gap))
-                },
-                HeaderMode::Hidden => " ".repeat(slot_width),
-            }
+            def.header_text(slot_width)
         };
 
         spans.push(Span::styled(content, header_style));
@@ -966,29 +922,36 @@ fn name_heading_text(name_text: &str, width: usize) -> String {
 
 // `build_row_cells`, `build_summary_cells` and `build_group_header_cells` construct table cells.
 
+fn project_name_content(
+    name: &str,
+    presentation: ProjectNamePresentation,
+) -> (CellText, ProjectNameFit) {
+    match presentation {
+        ProjectNamePresentation::Plain => {
+            (CellText::Plain(name.to_string()), ProjectNameFit::default())
+        },
+        ProjectNamePresentation::Segmented(segments) => (
+            CellText::Styled(segments),
+            ProjectNameFit {
+                styled_source: name.to_string(),
+                ..ProjectNameFit::default()
+            },
+        ),
+    }
+}
+
 /// Build a `RowCells` for a project row. Single construction site replaces all
 /// scattered project row literals.
 pub(in crate::tui) fn build_row_cells(row: ProjectRow<'_>) -> RowCells {
-    let (git_path_icon, name_style, origin_sync, main_sync) =
-        match (row.worktree_health, row.git_status) {
-            (
-                WorktreeHealth::Broken,
-                Some(
-                    GitStatus::Unreadable
-                    | GitStatus::Clean
-                    | GitStatus::Modified
-                    | GitStatus::Untracked
-                    | GitStatus::Ignored,
-                )
-                | None,
-            ) => ("", Style::default(), "", ""),
-            (WorktreeHealth::Normal, status) => (
-                status.map_or("", GitStatus::icon),
-                project_name_style(status),
-                row.git_origin_sync,
-                row.git_main,
-            ),
-        };
+    let (git_path_icon, name_style, origin_sync, main_sync) = match row.worktree_health {
+        WorktreeHealth::Broken => ("", Style::default(), "", ""),
+        WorktreeHealth::Normal => (
+            row.git_status.icon(),
+            project_name_style(row.git_status),
+            row.git_origin_sync,
+            row.git_main,
+        ),
+    };
 
     let compact_status_style = |value: &str| {
         if value == IN_SYNC {
@@ -1000,9 +963,9 @@ pub(in crate::tui) fn build_row_cells(row: ProjectRow<'_>) -> RowCells {
 
     let compact_status_align = |value: &str| {
         if value == IN_SYNC {
-            Some(Align::Center)
+            CellAlignment::Override(Align::Center)
         } else {
-            None
+            CellAlignment::ColumnDefault
         }
     };
 
@@ -1011,170 +974,124 @@ pub(in crate::tui) fn build_row_cells(row: ProjectRow<'_>) -> RowCells {
     let origin_sync_align = compact_status_align(origin_sync);
     let main_align = compact_status_align(main_sync);
 
-    let ci_style = render::ci_status_style(row.ci);
-    let git_path_style = Style::default();
+    let (ci_text, ci_style) = match row.ci {
+        ProjectCiIndicator::Hidden => (String::new(), render::ci_status_style(None)),
+        ProjectCiIndicator::Status(status) => (
+            String::from(status.icon()),
+            render::ci_status_style(Some(status)),
+        ),
+    };
+    let (name, name_fit) = project_name_content(row.name, row.name_presentation);
 
     let mut cells = std::array::from_fn::<CellContent, NUM_COLS, _>(|_| CellContent::default());
     cells[COL_NAME] = CellContent {
-        text: String::from(row.name),
+        text: name,
         style: name_style,
-        segments: row.name_segments,
-        align_override: None,
         ..CellContent::default()
     };
     cells[COL_LINT] = CellContent {
-        text: String::from(row.lint.icon()),
+        text: CellText::Plain(String::from(row.lint.icon())),
         style: row.lint.style(),
-        align_override: None,
         ..CellContent::default()
     };
     cells[COL_CI] = CellContent {
-        text: row
-            .ci
-            .map_or(String::new(), |ci_status| String::from(ci_status.icon())),
+        text: CellText::Plain(ci_text),
         style: ci_style,
-        align_override: None,
         ..CellContent::default()
     };
     cells[COL_LANG] = CellContent {
-        text: String::from(row.lang_icon),
+        text: CellText::Plain(String::from(row.lang_icon)),
         style: Style::default(),
-        align_override: None,
         ..CellContent::default()
     };
     cells[COL_GIT_PATH] = CellContent {
-        text: String::from(git_path_icon),
-        style: git_path_style,
-        align_override: Some(Align::Center),
+        text: CellText::Plain(String::from(git_path_icon)),
+        style: Style::default(),
+        alignment: CellAlignment::Override(Align::Center),
         ..CellContent::default()
     };
     cells[COL_SYNC] = CellContent {
-        text: String::from(origin_sync),
+        text: CellText::Plain(String::from(origin_sync)),
         style: origin_sync_style,
-        align_override: origin_sync_align,
+        alignment: origin_sync_align,
         ..CellContent::default()
     };
     cells[COL_MAIN] = CellContent {
-        text: String::from(main_sync),
+        text: CellText::Plain(String::from(main_sync)),
         style: main_style,
-        align_override: main_align,
+        alignment: main_align,
         ..CellContent::default()
     };
     cells[COL_DISK] = CellContent {
-        text: String::from(row.disk),
+        text: CellText::Plain(String::from(row.disk)),
         style: row.disk_style,
-        align_override: None,
-        suffix: row.disk_suffix.map(String::from),
-        suffix_style: row.disk_suffix_style,
+        suffix: match row.disk_annotation {
+            ProjectDiskAnnotation::Omitted => CellSuffix::Absent,
+            ProjectDiskAnnotation::InheritStyle(text) => CellSuffix::InheritStyle(text.to_string()),
+            ProjectDiskAnnotation::Styled { text, style } => CellSuffix::Styled {
+                text: text.to_string(),
+                style,
+            },
+        },
         ..CellContent::default()
     };
 
     RowCells {
         cells,
+        name_fit,
         prefix: String::from(row.prefix),
         lifecycle: row.lifecycle,
         worktree_health: row.worktree_health,
     }
 }
 
-pub(in crate::tui) fn project_name_style(git_status: Option<GitStatus>) -> Style {
+pub(in crate::tui) fn project_name_style(git_status: ProjectGitIndicator) -> Style {
     match git_status {
-        Some(GitStatus::Unreadable) => Style::default().fg(error_color()),
-        Some(GitStatus::Modified) => Style::default().fg(theme_roles::git_modified_color()),
-        Some(GitStatus::Untracked) => Style::default().fg(theme_roles::git_untracked_color()),
-        Some(GitStatus::Ignored) => Style::default().fg(theme_roles::git_ignored_color()),
-        Some(GitStatus::Clean) | None => Style::default(),
-    }
-}
-
-pub(in crate::tui) fn project_name_shimmer_style(git_status: Option<GitStatus>) -> Style {
-    match git_status {
-        Some(GitStatus::Unreadable) => Style::default().fg(error_color()),
-        Some(GitStatus::Modified) => Style::default().fg(theme_roles::git_modified_color()),
-        Some(GitStatus::Untracked) => Style::default().fg(theme_roles::git_untracked_color()),
-        Some(GitStatus::Ignored) => Style::default().fg(secondary_text_color()),
-        Some(GitStatus::Clean) | None => {
-            Style::default().fg(theme_roles::discovery_shimmer_color())
+        ProjectGitIndicator::Status(GitStatus::Unreadable) => Style::default().fg(error_color()),
+        ProjectGitIndicator::Status(GitStatus::Modified) => {
+            Style::default().fg(theme_roles::git_modified_color())
+        },
+        ProjectGitIndicator::Status(GitStatus::Untracked) => {
+            Style::default().fg(theme_roles::git_untracked_color())
+        },
+        ProjectGitIndicator::Status(GitStatus::Ignored) => {
+            Style::default().fg(theme_roles::git_ignored_color())
+        },
+        ProjectGitIndicator::Status(GitStatus::Clean) | ProjectGitIndicator::NotReported => {
+            Style::default()
         },
     }
 }
 
-/// The shimmer segment's emphasis selects its style as consecutive characters are grouped.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ShimmerInk {
-    Base,
-    Accent,
-}
-
-impl ShimmerInk {
-    const fn style(self, base: Style, accent: Style) -> Style {
-        match self {
-            Self::Base => base,
-            Self::Accent => accent,
-        }
+pub(in crate::tui) fn project_name_shimmer_style(git_status: ProjectGitIndicator) -> Style {
+    match git_status {
+        ProjectGitIndicator::Status(GitStatus::Unreadable) => Style::default().fg(error_color()),
+        ProjectGitIndicator::Status(GitStatus::Modified) => {
+            Style::default().fg(theme_roles::git_modified_color())
+        },
+        ProjectGitIndicator::Status(GitStatus::Untracked) => {
+            Style::default().fg(theme_roles::git_untracked_color())
+        },
+        ProjectGitIndicator::Status(GitStatus::Ignored) => {
+            Style::default().fg(secondary_text_color())
+        },
+        ProjectGitIndicator::Status(GitStatus::Clean) | ProjectGitIndicator::NotReported => {
+            Style::default().fg(theme_roles::discovery_shimmer_color())
+        },
     }
-}
-
-pub(in crate::tui) fn build_shimmer_segments(
-    name: &str,
-    base_style: Style,
-    accent_style: Style,
-    head: usize,
-    window_len: usize,
-) -> Vec<StyledSegment> {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.is_empty() || window_len == 0 {
-        return vec![StyledSegment {
-            text:  name.to_string(),
-            style: base_style,
-        }];
-    }
-    let len = chars.len();
-    let head = head % len;
-    let window_len = window_len.min(len);
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut ink = ShimmerInk::Base;
-
-    for (index, ch) in chars.iter().enumerate() {
-        let next_ink = if (index + len - head) % len < window_len {
-            ShimmerInk::Accent
-        } else {
-            ShimmerInk::Base
-        };
-        if current.is_empty() {
-            ink = next_ink;
-        } else if next_ink != ink {
-            segments.push(StyledSegment {
-                text:  std::mem::take(&mut current),
-                style: ink.style(base_style, accent_style),
-            });
-            ink = next_ink;
-        }
-        current.push(*ch);
-    }
-
-    if !current.is_empty() {
-        segments.push(StyledSegment {
-            text:  current,
-            style: ink.style(base_style, accent_style),
-        });
-    }
-
-    segments
 }
 
 /// Build a `RowCells` for a group header (only Name column has content).
 pub(in crate::tui) fn build_group_header_cells(prefix: &str, label: &str) -> RowCells {
     let mut cells = std::array::from_fn::<CellContent, NUM_COLS, _>(|_| CellContent::default());
     cells[COL_NAME] = CellContent {
-        text: String::from(label),
+        text: CellText::Plain(String::from(label)),
         style: Style::default().fg(title_color()),
-        align_override: None,
         ..CellContent::default()
     };
     RowCells {
         cells,
+        name_fit: ProjectNameFit::default(),
         prefix: String::from(prefix),
         lifecycle: RowLifecycle::Present,
         worktree_health: Normal,
@@ -1197,27 +1114,26 @@ pub(in crate::tui) fn build_summary_cells(widths: &ProjectListWidths, disk: &str
     let mut cells = std::array::from_fn::<CellContent, NUM_COLS, _>(|_| CellContent::default());
     let sigma_col = summary_label_col(widths);
     cells[sigma_col] = CellContent {
-        text: String::from("Σ"),
+        text: CellText::Plain(String::from("Σ")),
         style: total_style,
-        align_override: Some(Align::Right),
+        alignment: CellAlignment::Override(Align::Right),
         ..CellContent::default()
     };
     cells[COL_DISK] = CellContent {
-        text: String::from(disk),
+        text: CellText::Plain(String::from(disk)),
         style: total_style,
-        align_override: None,
         ..CellContent::default()
     };
     if sigma_col != COL_LANG {
         cells[COL_LANG] = CellContent {
-            text: String::from("  "),
+            text: CellText::Plain(String::from("  ")),
             style: Style::default(),
-            align_override: None,
             ..CellContent::default()
         };
     }
     RowCells {
         cells,
+        name_fit: ProjectNameFit::default(),
         prefix: " ".repeat(
             widths
                 .get(COL_NAME)
@@ -1362,8 +1278,8 @@ mod tests {
         assert_eq!(shared_name_prefix("cargo", "cargo-liner"), 0);
         let text = |name: &str, width: usize| -> String {
             let mut row = build_group_header_cells("├── ", name);
-            row.cells[COL_NAME].shared_prefix = shared_name_prefix(name, "cargo-liner");
-            name_cell_spans(&row.cells[COL_NAME], &row.prefix, width)
+            row.name_fit.shared_prefix = shared_name_prefix(name, "cargo-liner");
+            name_cell_spans(&row.cells[COL_NAME], &row.name_fit, &row.prefix, width)
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect::<String>()
@@ -1380,12 +1296,13 @@ mod tests {
             ("cargo-berth-data", "cargo-berth-core", "├── data"),
         ] {
             let mut row = build_group_header_cells("├── ", name);
-            row.cells[COL_NAME].shared_prefix = shared_name_prefix(name, "cargo-liner");
-            row.cells[COL_NAME].sibling_prefix = shared_name_prefix(name, sibling);
-            let text: String = name_cell_spans(&row.cells[COL_NAME], &row.prefix, 10)
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect();
+            row.name_fit.shared_prefix = shared_name_prefix(name, "cargo-liner");
+            row.name_fit.sibling_prefix = shared_name_prefix(name, sibling);
+            let text: String =
+                name_cell_spans(&row.cells[COL_NAME], &row.name_fit, &row.prefix, 10)
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect();
             assert_eq!(text.trim_end(), expected);
         }
     }
@@ -1402,7 +1319,7 @@ mod tests {
             (" ▼ ", "proof_crate [alpha-team] 🌲:3", 12, " ▼ [al… 🌲:3"),
         ] {
             let row = build_group_header_cells(prefix, label);
-            let text = name_cell_spans(&row.cells[COL_NAME], &row.prefix, width)
+            let text = name_cell_spans(&row.cells[COL_NAME], &row.name_fit, &row.prefix, width)
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect::<String>();
@@ -1507,24 +1424,6 @@ mod tests {
     }
 
     #[test]
-    fn emoji_display_widths() {
-        assert_eq!(display_width("🌲"), 2);
-        assert_eq!(display_width("🦀"), 2);
-        assert_eq!(display_width("bevy_brp"), 8);
-        assert_eq!(display_width("bevy_brp 🌲:2"), 13);
-
-        let padded = pad_right("bevy_brp 🌲:2", 27);
-        assert_eq!(display_width(&padded), 27, "padded display width");
-
-        let padded_ascii = pad_right("bevy_brp", 27);
-        assert_eq!(
-            display_width(&padded_ascii),
-            27,
-            "ascii padded display width"
-        );
-    }
-
-    #[test]
     fn row_to_line_same_width_with_and_without_emoji() {
         let mut widths = ProjectListWidths::new(LintColumnStatus::Enabled);
         widths.observe(COL_NAME, 32);
@@ -1535,34 +1434,32 @@ mod tests {
         let row_emoji = build_row_cells(ProjectRow {
             prefix:            "▶",
             name:              "bevy_brp 🌲:2",
-            name_segments:     None,
-            git_status:        Some(GitStatus::Clean),
+            name_presentation: ProjectNamePresentation::Plain,
+            git_status:        ProjectGitIndicator::Status(GitStatus::Clean),
             lint:              LintCell::with_icon(LINT_PASSED),
             disk:              "36.3 GiB",
             disk_style:        Style::default(),
-            disk_suffix:       None,
-            disk_suffix_style: None,
+            disk_annotation:   ProjectDiskAnnotation::Omitted,
             lang_icon:         "🦀",
             git_origin_sync:   "↑2",
             git_main:          "",
-            ci:                Some(CiStatus::Passed),
+            ci:                ProjectCiIndicator::Status(CiStatus::Passed),
             lifecycle:         RowLifecycle::Present,
             worktree_health:   WorktreeHealth::Normal,
         });
         let row_ascii = build_row_cells(ProjectRow {
             prefix:            "▶",
             name:              "bevy_mesh_outline_benchmark",
-            name_segments:     None,
-            git_status:        Some(GitStatus::Clean),
+            name_presentation: ProjectNamePresentation::Plain,
+            git_status:        ProjectGitIndicator::Status(GitStatus::Clean),
             lint:              LintCell::with_icon(LINT_PASSED),
             disk:              "36.3 GiB",
             disk_style:        Style::default(),
-            disk_suffix:       None,
-            disk_suffix_style: None,
+            disk_annotation:   ProjectDiskAnnotation::Omitted,
             lang_icon:         "🦀",
             git_origin_sync:   "↑2",
             git_main:          "",
-            ci:                Some(CiStatus::Passed),
+            ci:                ProjectCiIndicator::Status(CiStatus::Passed),
             lifecycle:         RowLifecycle::Present,
             worktree_health:   WorktreeHealth::Normal,
         });
@@ -1694,17 +1591,16 @@ mod tests {
         let row = build_row_cells(ProjectRow {
             prefix:            "▶",
             name:              "demo",
-            name_segments:     None,
-            git_status:        Some(GitStatus::Clean),
+            name_presentation: ProjectNamePresentation::Plain,
+            git_status:        ProjectGitIndicator::Status(GitStatus::Clean),
             lint:              LintCell::with_icon(LINT_PASSED),
             disk:              "36.3 GiB",
             disk_style:        Style::default(),
-            disk_suffix:       None,
-            disk_suffix_style: None,
+            disk_annotation:   ProjectDiskAnnotation::Omitted,
             lang_icon:         "🦀",
             git_origin_sync:   "↑2",
             git_main:          "",
-            ci:                Some(CiStatus::Passed),
+            ci:                ProjectCiIndicator::Status(CiStatus::Passed),
             lifecycle:         RowLifecycle::Present,
             worktree_health:   WorktreeHealth::Normal,
         });
@@ -1721,7 +1617,8 @@ mod tests {
     #[test]
     fn cut_project_segments_keep_a_visible_ellipsis() -> anyhow::Result<()> {
         let mut row = build_group_header_cells("", "demo");
-        row.cells[COL_NAME].segments = Some(vec![
+        row.name_fit.styled_source = String::from("demo");
+        row.cells[COL_NAME].text = CellText::Styled(vec![
             StyledSegment {
                 text:  "demo".to_string(),
                 style: Style::default(),
@@ -1767,17 +1664,16 @@ mod tests {
         let modified = build_row_cells(ProjectRow {
             prefix:            "  ",
             name:              "demo",
-            name_segments:     None,
-            git_status:        Some(GitStatus::Modified),
+            name_presentation: ProjectNamePresentation::Plain,
+            git_status:        ProjectGitIndicator::Status(GitStatus::Modified),
             lint:              LintCell::hidden(),
             disk:              "—",
             disk_style:        Style::default(),
-            disk_suffix:       None,
-            disk_suffix_style: None,
+            disk_annotation:   ProjectDiskAnnotation::Omitted,
             lang_icon:         "🦀",
             git_origin_sync:   "",
             git_main:          "",
-            ci:                None,
+            ci:                ProjectCiIndicator::Hidden,
             lifecycle:         RowLifecycle::Present,
             worktree_health:   WorktreeHealth::Normal,
         });
@@ -1785,22 +1681,24 @@ mod tests {
             modified.cells[COL_NAME].style.fg,
             Some(theme_roles::git_modified_color())
         );
-        assert_eq!(modified.cells[COL_GIT_PATH].text, GIT_STATUS_MODIFIED);
+        assert_eq!(
+            modified.cells[COL_GIT_PATH].text.as_text(),
+            GIT_STATUS_MODIFIED
+        );
 
         let untracked = build_row_cells(ProjectRow {
             prefix:            "  ",
             name:              "demo",
-            name_segments:     None,
-            git_status:        Some(GitStatus::Untracked),
+            name_presentation: ProjectNamePresentation::Plain,
+            git_status:        ProjectGitIndicator::Status(GitStatus::Untracked),
             lint:              LintCell::hidden(),
             disk:              "—",
             disk_style:        Style::default(),
-            disk_suffix:       None,
-            disk_suffix_style: None,
+            disk_annotation:   ProjectDiskAnnotation::Omitted,
             lang_icon:         "🦀",
             git_origin_sync:   "",
             git_main:          "",
-            ci:                None,
+            ci:                ProjectCiIndicator::Hidden,
             lifecycle:         RowLifecycle::Present,
             worktree_health:   WorktreeHealth::Normal,
         });
@@ -1808,41 +1706,42 @@ mod tests {
             untracked.cells[COL_NAME].style.fg,
             Some(theme_roles::git_untracked_color())
         );
-        assert_eq!(untracked.cells[COL_GIT_PATH].text, GIT_STATUS_UNTRACKED);
+        assert_eq!(
+            untracked.cells[COL_GIT_PATH].text.as_text(),
+            GIT_STATUS_UNTRACKED
+        );
 
         let clean = build_row_cells(ProjectRow {
             prefix:            "  ",
             name:              "demo",
-            name_segments:     None,
-            git_status:        Some(GitStatus::Clean),
+            name_presentation: ProjectNamePresentation::Plain,
+            git_status:        ProjectGitIndicator::Status(GitStatus::Clean),
             lint:              LintCell::hidden(),
             disk:              "—",
             disk_style:        Style::default(),
-            disk_suffix:       None,
-            disk_suffix_style: None,
+            disk_annotation:   ProjectDiskAnnotation::Omitted,
             lang_icon:         "🦀",
             git_origin_sync:   "",
             git_main:          "",
-            ci:                None,
+            ci:                ProjectCiIndicator::Hidden,
             lifecycle:         RowLifecycle::Present,
             worktree_health:   WorktreeHealth::Normal,
         });
-        assert_eq!(clean.cells[COL_GIT_PATH].text, GIT_STATUS_CLEAN);
+        assert_eq!(clean.cells[COL_GIT_PATH].text.as_text(), GIT_STATUS_CLEAN);
 
         let ignored = build_row_cells(ProjectRow {
             prefix:            "  ",
             name:              "demo",
-            name_segments:     None,
-            git_status:        Some(GitStatus::Ignored),
+            name_presentation: ProjectNamePresentation::Plain,
+            git_status:        ProjectGitIndicator::Status(GitStatus::Ignored),
             lint:              LintCell::hidden(),
             disk:              "—",
             disk_style:        Style::default(),
-            disk_suffix:       None,
-            disk_suffix_style: None,
+            disk_annotation:   ProjectDiskAnnotation::Omitted,
             lang_icon:         "🦀",
             git_origin_sync:   "",
             git_main:          "",
-            ci:                None,
+            ci:                ProjectCiIndicator::Hidden,
             lifecycle:         RowLifecycle::Present,
             worktree_health:   WorktreeHealth::Normal,
         });
@@ -1850,7 +1749,7 @@ mod tests {
             ignored.cells[COL_NAME].style.fg,
             Some(theme_roles::git_ignored_color())
         );
-        assert_eq!(ignored.cells[COL_GIT_PATH].text, "");
+        assert_eq!(ignored.cells[COL_GIT_PATH].text.as_text(), "");
     }
 
     #[test]
@@ -1887,10 +1786,12 @@ mod tests {
             row.lifecycle = lifecycle;
             row.worktree_health = health;
             row.cells[COL_DISK] = CellContent {
-                text: String::from("1"),
+                text: CellText::Plain(String::from("1")),
                 style: base,
-                suffix: Some(String::from("!")),
-                suffix_style: Some(suffix),
+                suffix: CellSuffix::Styled {
+                    text:  String::from("!"),
+                    style: suffix,
+                },
                 ..CellContent::default()
             };
             let line = row_to_line(&row, &widths);
@@ -1917,46 +1818,6 @@ mod tests {
     }
 
     #[test]
-    fn shimmer_ink_preserves_base_accent_and_empty_output() {
-        let base = Style::default();
-        let accent = Style::default().fg(title_color());
-        for (name, window, expected_text, expected_style) in [
-            ("abcd", 0, "abcd", base),
-            ("abcd", 4, "abcd", accent),
-            ("", 2, "", base),
-        ] {
-            let segments = build_shimmer_segments(name, base, accent, 0, window);
-            assert_eq!(segments.len(), 1);
-            assert_eq!(segments[0].text, expected_text);
-            assert_eq!(segments[0].style, expected_style);
-        }
-    }
-
-    #[test]
-    fn build_shimmer_segments_wraps_around_name_end() {
-        let segments = build_shimmer_segments(
-            "abcd",
-            Style::default(),
-            Style::default().fg(title_color()),
-            3,
-            2,
-        );
-
-        let actual: Vec<_> = segments
-            .iter()
-            .map(|segment| (segment.text.as_str(), segment.style.fg))
-            .collect();
-        assert_eq!(
-            actual,
-            vec![
-                ("a", Some(title_color())),
-                ("bc", None),
-                ("d", Some(title_color())),
-            ]
-        );
-    }
-
-    #[test]
     fn shimmer_style_never_uses_bold() {
         for state in [
             Some(GitStatus::Clean),
@@ -1966,7 +1827,7 @@ mod tests {
             None,
         ] {
             assert!(
-                !project_name_shimmer_style(state)
+                !project_name_shimmer_style(ProjectGitIndicator::from(state))
                     .add_modifier
                     .contains(Modifier::BOLD)
             );
@@ -1976,11 +1837,11 @@ mod tests {
     #[test]
     fn clean_shimmer_style_uses_explicit_high_contrast_foreground() {
         assert_eq!(
-            project_name_shimmer_style(Some(GitStatus::Clean)).fg,
+            project_name_shimmer_style(ProjectGitIndicator::Status(GitStatus::Clean)).fg,
             Some(theme_roles::discovery_shimmer_color())
         );
         assert_eq!(
-            project_name_shimmer_style(None).fg,
+            project_name_shimmer_style(ProjectGitIndicator::NotReported).fg,
             Some(theme_roles::discovery_shimmer_color())
         );
     }

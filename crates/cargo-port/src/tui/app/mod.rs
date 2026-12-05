@@ -10660,6 +10660,8 @@ mod tests {
         use crate::tui::app::startup;
         use crate::tui::columns;
         use crate::tui::columns::LintColumnStatus;
+        use crate::tui::columns::ProjectDiskAnnotation;
+        use crate::tui::columns::ProjectNamePresentation;
         use crate::tui::columns::ProjectRow;
         use crate::tui::columns::RowLifecycle;
         use crate::tui::input;
@@ -11360,19 +11362,22 @@ mod tests {
             let row = columns::build_row_cells(ProjectRow {
                 prefix:            PREFIX_ROOT_LEAF,
                 name:              &item.root_directory_name().into_string(),
-                name_segments:     None,
-                git_status:        app.project_list.git_status_for(item.path()),
+                name_presentation: ProjectNamePresentation::Plain,
+                git_status:        app.project_list.git_status_for(item.path()).into(),
                 lint:              app.lint_cell(&crate::tui::state::Lint::status_for_root(item)),
                 disk:              "0.0",
                 disk_style:        Style::default(),
-                disk_suffix:       Some(" [x]"),
-                disk_suffix_style: Some(Style::default().fg(Color::DarkGray)),
+                disk_annotation:   ProjectDiskAnnotation::Styled {
+                    text:  " [x]",
+                    style: Style::default().fg(Color::DarkGray),
+                },
                 lang_icon:         item.lang_icon(),
                 git_origin_sync:   &app.project_list.git_sync(item.path()),
                 git_main:          &app.project_list.git_main(item.path()),
                 ci:                app
                     .project_list
-                    .ci_status_for_root_item_using_lookup(item, &app.ci.status_lookup()),
+                    .ci_status_for_root_item_using_lookup(item, &app.ci.status_lookup())
+                    .into(),
                 lifecycle:         RowLifecycle::Deleted,
                 worktree_health:   Normal,
             });

@@ -22,8 +22,8 @@ use crate::tui::panes::HeadRelation;
 use crate::tui::panes::OutputPresentation;
 use crate::tui::panes::SyncedDescriptionHeight;
 use crate::tui::panes::constants::FIT_TEXT_ELLIPSIS;
-use crate::tui::panes::lang;
 use crate::tui::panes::pane_data::QuotaObservation;
+use crate::tui::panes::support;
 use crate::tui::render;
 use crate::tui::render_context::PaneRenderCtx;
 use crate::tui::render_context::RenderProjectSelection;
@@ -242,8 +242,8 @@ fn partial_redraw_anchors_the_cursor_after_variation_selector_glyphs() -> anyhow
     let mut terminal = Terminal::new(TestBackend::new(100, 30))?;
     for glyph in [
         IN_SYNC,
-        lang::language_icon("toml"),
-        lang::language_icon("makefile"),
+        support::language_icon("toml"),
+        support::language_icon("makefile"),
     ] {
         app.panes.git.set_content(GitData {
             description: DescriptionState::Known("ab fleet 18.7".to_string()),
