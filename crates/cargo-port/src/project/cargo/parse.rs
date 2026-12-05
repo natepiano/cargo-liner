@@ -4,13 +4,11 @@ use std::fmt::Formatter;
 use std::io;
 use std::path::Path;
 
-use serde::Deserialize;
-use serde::Serialize;
 use toml::Table;
 use toml::Value;
 
+use super::Cargo;
 use super::package::Package;
-use super::rust_info::Cargo;
 use super::rust_info::RustInfo;
 use super::workspace::Workspace;
 use crate::constants::CARGO_BIN_TARGET_DIR;
@@ -20,38 +18,9 @@ use crate::constants::CARGO_MAIN_TARGET;
 use crate::constants::CARGO_TARGET_TABLES;
 use crate::constants::CARGO_TOML;
 use crate::constants::RUST_SOURCE_EXTENSION;
+use crate::project::ProjectInfo;
 use crate::project::git;
-use crate::project::info::ProjectInfo;
-use crate::project::non_rust::NonRustProject;
 use crate::project::paths::AbsolutePath;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum ProjectType {
-    Workspace,
-    Binary,
-    Library,
-    ProcMacro,
-}
-
-impl Display for ProjectType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Workspace => write!(f, "workspace"),
-            Self::Binary => write!(f, "binary"),
-            Self::Library => write!(f, "library"),
-            Self::ProcMacro => write!(f, "proc-macro"),
-        }
-    }
-}
-
-/// A group of examples in a subdirectory, or root-level examples (empty category).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ExampleGroup {
-    /// Subdirectory name, or empty for root-level examples.
-    pub category: String,
-    pub names:    Vec<String>,
-}
 
 pub(crate) enum ProjectLoadError {
     Read(io::Error),
@@ -167,18 +136,6 @@ pub(crate) fn manifest_targets(cargo_toml_path: &Path) -> ManifestTargets {
     }
 }
 
-/// Create a project entry for a non-Rust git repository (no `Cargo.toml`).
-pub(crate) fn from_git_dir(project_dir: &Path) -> NonRustProject {
-    let name = project_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string());
-
-    let mut project = NonRustProject::new(AbsolutePath::from(project_dir), name);
-    project.project_info.worktree_health = git::get_worktree_health(project_dir);
-    project.worktree_status = git::get_worktree_status(project_dir);
-    project
-}
-
 fn read_manifest_table(cargo_toml_path: &Path) -> Result<Table, ProjectLoadError> {
     let contents = std::fs::read_to_string(cargo_toml_path).map_err(ProjectLoadError::Read)?;
     contents.parse().map_err(ProjectLoadError::Parse)
@@ -263,8 +220,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-
-    const PACKAGE_HEADER: &str = "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n";
+    use crate::project::cargo::constants::PACKAGE_HEADER;
 
     /// Write `manifest` as the root `Cargo.toml` and create each path in
     /// `sources` — a trailing `/` marks a directory, anything else a file.

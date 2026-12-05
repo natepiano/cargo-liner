@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::fmt::Formatter;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -37,10 +36,7 @@ use crate::constants::CARGO_TOML;
 use crate::http::HttpClient;
 use crate::project::AbsolutePath;
 use crate::project::ManifestFingerprint;
-use crate::project::PackageRecord;
-use crate::project::PublishPolicy;
 use crate::project::RootItem;
-use crate::project::TargetRecord;
 use crate::project::WorkspaceMetadata;
 use crate::project::WorkspaceMetadataStore;
 
@@ -448,7 +444,7 @@ fn run_cargo_metadata_for_root(
     let manifest_path = workspace_root.as_path().join(CARGO_TOML);
     let started_at = std::time::Instant::now();
     let result = execute_cargo_metadata(&manifest_path).map(|metadata| {
-        build_workspace_metadata(workspace_root.clone(), &metadata, before.clone())
+        WorkspaceMetadata::from_cargo_metadata(workspace_root.clone(), &metadata, before.clone())
     });
     tracing::trace!(
         target: PERF_LOG_TARGET,
@@ -501,52 +497,6 @@ fn execute_metadata_command(command: &MetadataCommand) -> Result<Metadata, Cargo
 fn format_cargo_metadata_error(err: &Error) -> String {
     let text = err.to_string();
     text.lines().next().unwrap_or(&text).to_string()
-}
-
-fn build_workspace_metadata(
-    declared_checkout_root: AbsolutePath,
-    metadata: &Metadata,
-    fingerprint: ManifestFingerprint,
-) -> WorkspaceMetadata {
-    let target_directory =
-        AbsolutePath::from(PathBuf::from(metadata.target_directory.as_std_path()));
-    let packages = metadata
-        .packages
-        .iter()
-        .map(|pkg| {
-            let record = PackageRecord {
-                name:          pkg.name.to_string(),
-                version:       pkg.version.clone(),
-                edition:       pkg.edition.to_string(),
-                description:   pkg.description.clone(),
-                license:       pkg.license.clone(),
-                homepage:      pkg.homepage.clone(),
-                repository:    pkg.repository.clone(),
-                manifest_path: AbsolutePath::from(PathBuf::from(pkg.manifest_path.as_std_path())),
-                targets:       pkg
-                    .targets
-                    .iter()
-                    .map(|target| TargetRecord {
-                        name:              target.name.clone(),
-                        kinds:             target.kind.clone(),
-                        src_path:          AbsolutePath::from(PathBuf::from(
-                            target.src_path.as_std_path(),
-                        )),
-                        required_features: target.required_features.clone(),
-                    })
-                    .collect(),
-                publish:       PublishPolicy::from_cargo_publish(pkg.publish.as_deref()),
-            };
-            (pkg.id.clone(), record)
-        })
-        .collect();
-    WorkspaceMetadata {
-        declared_checkout_root,
-        target_directory,
-        packages,
-        fingerprint,
-        out_of_tree_target_bytes: None,
-    }
 }
 
 #[cfg(test)]

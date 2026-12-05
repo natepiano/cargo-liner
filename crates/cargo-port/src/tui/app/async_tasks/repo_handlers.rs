@@ -194,7 +194,7 @@ impl App {
         if stores_own_git_state {
             match self.project_list.at_path_mut(path) {
                 ProjectPathLookup::Found(project) => {
-                    project.local_git_state = LocalGitState::Detected(Box::new(checkout_info));
+                    project.local_git_state = LocalGitState::detected(checkout_info);
                 },
                 ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => {},
             }

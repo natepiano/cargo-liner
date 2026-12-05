@@ -36,6 +36,7 @@ use crate::ci::CiStatus;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
 use crate::project::GithubRunCount;
+use crate::project::HeadBranch;
 use crate::project::HeadState;
 use crate::project::ProjectCiInfo;
 use crate::project::RepoInfo;
@@ -362,7 +363,8 @@ impl Ci {
         git_info: Option<&CheckoutInfo>,
         display_mode: CiRunDisplayMode,
     ) -> usize {
-        let Some(branch) = git_info.and_then(|g| g.head.branch_name()) else {
+        let Some(HeadBranch::Named(branch)) = git_info.map(|checkout| checkout.head.branch_name())
+        else {
             return info.runs.len();
         };
         if matches!(display_mode, CiRunDisplayMode::All) {

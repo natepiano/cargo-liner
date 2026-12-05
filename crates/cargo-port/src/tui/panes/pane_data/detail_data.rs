@@ -46,6 +46,7 @@ use super::project;
 use crate::project::CratesIoRelease;
 use crate::project::CratesIoReleaseState;
 use crate::project::DiskMeasurement;
+use crate::project::PackageMetadataLookup;
 use crate::project::ProjectFields;
 use crate::scan;
 use crate::tui::panes::DescriptionBlock;
@@ -599,7 +600,11 @@ fn lookup_package_record(app: &App, abs_path: &AbsolutePath) -> Option<PackageRe
         .metadata_store_handle()
         .lock()
         .ok()
-        .and_then(|store| store.package_for_path(abs_path).cloned())
+        .and_then(|store| match store.package_for_path(abs_path) {
+            PackageMetadataLookup::Found(record) => Some(record.clone()),
+            PackageMetadataLookup::NoCachedCheckout
+            | PackageMetadataLookup::PackageMissingFromCachedMetadata => None,
+        })
 }
 
 /// Manifest-derived fields pulled from the workspace metadata.

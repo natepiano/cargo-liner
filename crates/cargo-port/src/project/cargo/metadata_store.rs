@@ -4,29 +4,156 @@
 //! the structure and read-side access for the `cargo_metadata`
 //! integration.
 
-use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::env;
-use std::io;
-use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 
+use cargo_metadata::Metadata;
+use cargo_metadata::Package;
 use cargo_metadata::PackageId;
+use cargo_metadata::Target;
 use cargo_metadata::TargetKind;
 use cargo_metadata::semver::Version;
-pub(crate) use tui_pane::FileContentHash as FileStamp;
 
-use crate::constants::CARGO_CONFIG;
-use crate::constants::CARGO_CONFIG_TOML;
-use crate::constants::CARGO_LOCK;
+use super::manifest_fingerprint::ManifestFingerprint;
 use crate::constants::CARGO_TOML;
-use crate::constants::DOT_CARGO_DIR;
-use crate::constants::RUST_TOOLCHAIN;
-use crate::constants::RUST_TOOLCHAIN_TOML;
 use crate::project::AbsolutePath;
 use crate::scan::DiskUsageMeasurements;
 use crate::scan::MetadataRefreshQueue;
+
+/// A single build target (bin, lib, example, test, bench, proc-macro, …).
+#[derive(Clone, Debug)]
+pub(crate) struct TargetRecord {
+    pub name:              String,
+    pub kinds:             Vec<TargetKind>,
+    pub src_path:          AbsolutePath,
+    /// Cargo `required-features` for this target. Passed as `--features`
+    /// when running so a target gated behind non-default features (e.g. an
+    /// example with `required-features = ["fit_overlay"]`) launches without
+    /// the user having to enable them by hand.
+    pub required_features: Vec<String>,
+}
+
+impl From<&Target> for TargetRecord {
+    fn from(target: &Target) -> Self {
+        Self {
+            name:              target.name.clone(),
+            kinds:             target.kind.clone(),
+            src_path:          AbsolutePath::from(PathBuf::from(target.src_path.as_std_path())),
+            required_features: target.required_features.clone(),
+        }
+    }
+}
+
+/// Publish policy, normalized from `Cargo.toml`'s `publish` field. Cargo
+/// encodes three states: any-registry (omitted), never (`publish = false`),
+/// and allowlisted (`publish = ["crates-io", ...]`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PublishPolicy {
+    Any,
+    Never,
+    Registries(Vec<String>),
+}
+
+impl PublishPolicy {
+    /// Construct from `cargo_metadata::Package::publish` — `None` means any
+    /// registry, `Some(empty)` is the canonical `publish = false`, and a
+    /// non-empty list is an allowlist.
+    pub(crate) fn from_cargo_publish(raw: Option<&[String]>) -> Self {
+        match raw {
+            None => Self::Any,
+            Some([]) => Self::Never,
+            Some(list) => Self::Registries(list.to_vec()),
+        }
+    }
+}
+
+/// Normalized form of a single package's metadata. Field structure mirrors
+/// `cargo_metadata::Package` but keep only the bits the UI and query paths
+/// actually need.
+#[derive(Clone, Debug)]
+pub(crate) struct PackageRecord {
+    pub name:          String,
+    pub version:       Version,
+    pub edition:       String,
+    pub description:   Option<String>,
+    pub license:       Option<String>,
+    pub homepage:      Option<String>,
+    pub repository:    Option<String>,
+    pub manifest_path: AbsolutePath,
+    pub targets:       Vec<TargetRecord>,
+    pub publish:       PublishPolicy,
+}
+
+impl From<&Package> for PackageRecord {
+    fn from(package: &Package) -> Self {
+        Self {
+            name:          package.name.to_string(),
+            version:       package.version.clone(),
+            edition:       package.edition.to_string(),
+            description:   package.description.clone(),
+            license:       package.license.clone(),
+            homepage:      package.homepage.clone(),
+            repository:    package.repository.clone(),
+            manifest_path: AbsolutePath::from(PathBuf::from(package.manifest_path.as_std_path())),
+            targets:       package.targets.iter().map(TargetRecord::from).collect(),
+            publish:       PublishPolicy::from_cargo_publish(package.publish.as_deref()),
+        }
+    }
+}
+
+/// A single workspace's resolved `cargo metadata` output.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkspaceMetadata {
+    /// Dispatch root used as the stable metadata-store key and checkout owner.
+    pub declared_checkout_root:   AbsolutePath,
+    pub target_directory:         AbsolutePath,
+    pub packages:                 HashMap<PackageId, PackageRecord>,
+    pub fingerprint:              ManifestFingerprint,
+    /// Byte size of `target_directory` when it lives *outside*
+    /// `declared_checkout_root` (a sharer — e.g. redirected by
+    /// `CARGO_TARGET_DIR` or an ancestor `.cargo/config.toml`).
+    /// `None` for in-tree targets (the scan walker's
+    /// `in_project_target` covers those) and until the
+    /// out-of-tree walk has reported back. Populated by
+    /// [`crate::scan::BackgroundMsg::OutOfTreeTargetSize`] arrivals
+    /// via `WorkspaceMetadataStore::set_out_of_tree_target_bytes`.
+    pub out_of_tree_target_bytes: Option<u64>,
+}
+
+impl WorkspaceMetadata {
+    pub(crate) fn from_cargo_metadata(
+        declared_checkout_root: AbsolutePath,
+        metadata: &Metadata,
+        fingerprint: ManifestFingerprint,
+    ) -> Self {
+        let target_directory =
+            AbsolutePath::from(PathBuf::from(metadata.target_directory.as_std_path()));
+        let packages = metadata
+            .packages
+            .iter()
+            .map(|package| (package.id.clone(), PackageRecord::from(package)))
+            .collect();
+        Self {
+            declared_checkout_root,
+            target_directory,
+            packages,
+            fingerprint,
+            out_of_tree_target_bytes: None,
+        }
+    }
+}
+
+pub(crate) enum CheckoutMetadataCoverage<T> {
+    Uncovered,
+    Checkout(T),
+}
+
+pub(crate) enum PackageMetadataLookup<T> {
+    NoCachedCheckout,
+    PackageMissingFromCachedMetadata,
+    Found(T),
+}
 
 /// Process-wide cache of `cargo metadata` results, keyed by checkout root.
 ///
@@ -67,7 +194,10 @@ impl WorkspaceMetadataStore {
     /// Walk `path`'s ancestors and return the first checkout root with metadata.
     /// Enables callers to resolve `target_directory` from any path inside a
     /// known checkout without locating the checkout root themselves.
-    pub(crate) fn containing_checkout_root(&self, path: &AbsolutePath) -> Option<&AbsolutePath> {
+    pub(crate) fn containing_checkout_root(
+        &self,
+        path: &AbsolutePath,
+    ) -> CheckoutMetadataCoverage<&AbsolutePath> {
         let mut cursor: Option<&Path> = Some(path.as_path());
         while let Some(p) = cursor {
             if let Some((root, _)) = self
@@ -75,11 +205,11 @@ impl WorkspaceMetadataStore {
                 .iter()
                 .find(|(root, _)| root.as_path() == p)
             {
-                return Some(root);
+                return CheckoutMetadataCoverage::Checkout(root);
             }
             cursor = p.parent();
         }
-        None
+        CheckoutMetadataCoverage::Uncovered
     }
 
     /// Resolve the owning checkout's `target_directory` for any `path`
@@ -87,29 +217,37 @@ impl WorkspaceMetadataStore {
     /// `path` yet; callers should fall back to `<project_root>/target`.
     /// This is the lock-free core of `App::resolve_target_dir`.
     pub(crate) fn resolved_target_dir(&self, path: &AbsolutePath) -> Option<&AbsolutePath> {
-        let checkout_root = self.containing_checkout_root(path)?;
+        let CheckoutMetadataCoverage::Checkout(checkout_root) = self.containing_checkout_root(path)
+        else {
+            return None;
+        };
         self.by_checkout_root
             .get(checkout_root)
             .map(|workspace_metadata| &workspace_metadata.target_directory)
     }
 
-    /// Look up the [`PackageRecord`] whose manifest sits at
-    /// `<path>/Cargo.toml` — i.e. the package whose root directory is
-    /// `path`. Works for standalone packages (where `path` is the
-    /// checkout root) and for workspace members (where `path` is a
-    /// member dir under the checkout root). Returns `None` when no
-    /// metadata covers `path` or when no package in that metadata
-    /// matches — the latter happens transiently when a manifest has
-    /// been edited and the follow-up `cargo metadata` hasn't landed
-    /// yet, so callers should treat `None` as "Loading…".
-    pub(crate) fn package_for_path(&self, path: &AbsolutePath) -> Option<&PackageRecord> {
-        let checkout_root = self.containing_checkout_root(path)?;
-        let workspace_metadata = self.by_checkout_root.get(checkout_root)?;
+    /// Find the record for the manifest at `path/Cargo.toml`.
+    /// A cached checkout can lack a record until Cargo metadata refreshes.
+    pub(crate) fn package_for_path(
+        &self,
+        path: &AbsolutePath,
+    ) -> PackageMetadataLookup<&PackageRecord> {
+        let CheckoutMetadataCoverage::Checkout(checkout_root) = self.containing_checkout_root(path)
+        else {
+            return PackageMetadataLookup::NoCachedCheckout;
+        };
+        let Some(workspace_metadata) = self.by_checkout_root.get(checkout_root) else {
+            return PackageMetadataLookup::NoCachedCheckout;
+        };
         let expected_manifest = path.as_path().join(CARGO_TOML);
         workspace_metadata
             .packages
             .values()
-            .find(|pkg| pkg.manifest_path.as_path() == expected_manifest)
+            .find(|package| package.manifest_path.as_path() == expected_manifest)
+            .map_or(
+                PackageMetadataLookup::PackageMissingFromCachedMetadata,
+                PackageMetadataLookup::Found,
+            )
     }
 
     /// Insert or replace the metadata for `declared_checkout_root`.
@@ -163,256 +301,12 @@ impl WorkspaceMetadataStore {
     }
 }
 
-/// A single workspace's resolved `cargo metadata` output.
-#[derive(Clone, Debug)]
-pub(crate) struct WorkspaceMetadata {
-    /// Dispatch root used as the stable metadata-store key and checkout owner.
-    pub declared_checkout_root:   AbsolutePath,
-    pub target_directory:         AbsolutePath,
-    pub packages:                 HashMap<PackageId, PackageRecord>,
-    pub fingerprint:              ManifestFingerprint,
-    /// Byte size of `target_directory` when it lives *outside*
-    /// `declared_checkout_root` (a sharer — e.g. redirected by
-    /// `CARGO_TARGET_DIR` or an ancestor `.cargo/config.toml`).
-    /// `None` for in-tree targets (the scan walker's
-    /// `in_project_target` covers those) and until the
-    /// out-of-tree walk has reported back. Populated by
-    /// [`crate::scan::BackgroundMsg::OutOfTreeTargetSize`] arrivals
-    /// via `WorkspaceMetadataStore::set_out_of_tree_target_bytes`.
-    pub out_of_tree_target_bytes: Option<u64>,
-}
-
-/// Normalized form of a single package's metadata. Field structure mirrors
-/// `cargo_metadata::Package` but keep only the bits the UI and query paths
-/// actually need.
-#[derive(Clone, Debug)]
-pub(crate) struct PackageRecord {
-    pub name:          String,
-    pub version:       Version,
-    pub edition:       String,
-    pub description:   Option<String>,
-    pub license:       Option<String>,
-    pub homepage:      Option<String>,
-    pub repository:    Option<String>,
-    pub manifest_path: AbsolutePath,
-    pub targets:       Vec<TargetRecord>,
-    pub publish:       PublishPolicy,
-}
-
-/// Publish policy, normalized from `Cargo.toml`'s `publish` field. Cargo
-/// encodes three states: any-registry (omitted), never (`publish = false`),
-/// and allowlisted (`publish = ["crates-io", ...]`).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum PublishPolicy {
-    Any,
-    Never,
-    Registries(Vec<String>),
-}
-
-impl PublishPolicy {
-    /// Construct from `cargo_metadata::Package::publish` — `None` means any
-    /// registry, `Some(empty)` is the canonical `publish = false`, and a
-    /// non-empty list is an allowlist.
-    pub(crate) fn from_cargo_publish(raw: Option<&[String]>) -> Self {
-        match raw {
-            None => Self::Any,
-            Some([]) => Self::Never,
-            Some(list) => Self::Registries(list.to_vec()),
-        }
-    }
-}
-
-/// A single build target (bin, lib, example, test, bench, proc-macro, …).
-#[derive(Clone, Debug)]
-pub(crate) struct TargetRecord {
-    pub name:              String,
-    pub kinds:             Vec<TargetKind>,
-    pub src_path:          AbsolutePath,
-    /// Cargo `required-features` for this target. Passed as `--features`
-    /// when running so a target gated behind non-default features (e.g. an
-    /// example with `required-features = ["fit_overlay"]`) launches without
-    /// the user having to enable them by hand.
-    pub required_features: Vec<String>,
-}
-
-/// Inputs whose bytes determine a cargo-metadata invocation's result.
-/// Equality on the whole fingerprint decides whether a pending metadata
-/// spawn is still relevant or needs to be discarded.
-///
-/// See `docs/cargo_metadata.md` → `ManifestFingerprint` for the full
-/// rationale (content-hash authoritative, `(mtime, len)` as a pre-check,
-/// inode deliberately omitted).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ManifestFingerprint {
-    pub manifest:       FileStamp,
-    pub lockfile:       Option<FileStamp>,
-    pub rust_toolchain: Option<FileStamp>,
-    /// Every ancestor `.cargo/config[.toml]` candidate path, recorded as
-    /// present (`Some`) or absent (`None`). A `None → Some` transition is
-    /// itself a diff and invalidates the cached metadata.
-    pub configs:        BTreeMap<PathBuf, Option<FileStamp>>,
-}
-
 #[cfg(test)]
-thread_local! {
-    /// Counts fingerprint captures for cost tests.
-    pub(crate) static FINGERPRINT_CAPTURES: std::cell::Cell<usize> =
-        const { std::cell::Cell::new(0) };
-}
-
-impl ManifestFingerprint {
-    /// Capture every input that can affect `cargo metadata`'s output for a
-    /// workspace: the manifest, the lockfile, an optional `rust-toolchain`
-    /// file, and every ancestor `.cargo/config[.toml]` candidate up to
-    /// `CARGO_HOME`.
-    ///
-    /// Missing files are represented as `None` in [`Self::configs`]; a
-    /// `None → Some` transition on any config slot is a real change and
-    /// invalidates the cached metadata even though no tracked-file edit occurred.
-    pub(crate) fn capture(workspace_root: &Path) -> io::Result<Self> {
-        #[cfg(test)]
-        FINGERPRINT_CAPTURES.with(|captures| captures.set(captures.get() + 1));
-        let manifest = FileStamp::from_path(&workspace_root.join(CARGO_TOML))?;
-        let lockfile = optional_stamp(&workspace_root.join(CARGO_LOCK))?;
-        let rust_toolchain = toolchain_stamp(workspace_root)?;
-        let configs = capture_config_chain(workspace_root)?;
-        Ok(Self {
-            manifest,
-            lockfile,
-            rust_toolchain,
-            configs,
-        })
-    }
-}
-
-fn optional_stamp(path: &Path) -> io::Result<Option<FileStamp>> {
-    match FileStamp::from_path(path) {
-        Ok(stamp) => Ok(Some(stamp)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
-/// Find `rust-toolchain.toml` or `rust-toolchain` in `workspace_root` or any
-/// ancestor up to (and including) the filesystem root. Cargo uses the first
-/// match it finds walking upward, and toolchain selection can shift
-/// `target_directory` (e.g. via `[build] target = ...`), so the file is
-/// part of the fingerprint.
-fn toolchain_stamp(workspace_root: &Path) -> io::Result<Option<FileStamp>> {
-    for ancestor in workspace_root.ancestors() {
-        for name in [RUST_TOOLCHAIN_TOML, RUST_TOOLCHAIN] {
-            let candidate = ancestor.join(name);
-            if let Some(stamp) = optional_stamp(&candidate)? {
-                return Ok(Some(stamp));
-            }
-        }
-    }
-    Ok(None)
-}
-
-/// Walk from `workspace_root` up to `CARGO_HOME`, recording a `FileStamp`
-/// for every `.cargo/config` and `.cargo/config.toml` candidate path —
-/// present files as `Some`, absent as `None`. Both legal filenames are
-/// probed at each level; the `BTreeMap` keeps the keyset stable across
-/// runs for equality comparisons.
-fn capture_config_chain(workspace_root: &Path) -> io::Result<BTreeMap<PathBuf, Option<FileStamp>>> {
-    let cargo_home = resolve_cargo_home();
-    let mut configs = BTreeMap::new();
-    let mut visited: Option<PathBuf> = None;
-
-    for ancestor in workspace_root.ancestors() {
-        for name in [CARGO_CONFIG_TOML, CARGO_CONFIG] {
-            let candidate = ancestor.join(DOT_CARGO_DIR).join(name);
-            configs.insert(candidate.clone(), optional_stamp(&candidate)?);
-        }
-        visited = Some(ancestor.to_path_buf());
-        if cargo_home.as_ref().is_some_and(|home| ancestor == home) {
-            return Ok(configs);
-        }
-    }
-
-    // If the ancestor walk never reaches `cargo_home`, add its config candidates
-    // to `configs` through `optional_stamp`, so user-wide ~/.cargo/config.toml
-    // outside the project ancestry still affects the fingerprint.
-    if let Some(home) = cargo_home
-        && visited.as_deref() != Some(home.as_path())
-    {
-        for name in [CARGO_CONFIG_TOML, CARGO_CONFIG] {
-            let candidate = home.join(name);
-            configs.insert(candidate.clone(), optional_stamp(&candidate)?);
-        }
-    }
-    Ok(configs)
-}
-
-/// Resolve `CARGO_HOME`: explicit env var wins; otherwise fall back to
-/// `$HOME/.cargo`. Returns `None` only when neither is available — rare
-/// enough that we tolerate an incomplete config chain rather than failing
-/// the whole capture.
-fn resolve_cargo_home() -> Option<PathBuf> {
-    if let Ok(home) = env::var("CARGO_HOME")
-        && !home.is_empty()
-    {
-        return Some(PathBuf::from(home));
-    }
-    dirs::home_dir().map(|home| home.join(DOT_CARGO_DIR))
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    reason = "tests should panic on unexpected values"
-)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "tests should panic on unexpected values"
-)]
 mod tests {
-    use std::fs;
-
-    use tempfile::TempDir;
+    use std::collections::BTreeMap;
 
     use super::*;
-
-    fn write_file(path: &Path, body: &[u8]) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(path, body).unwrap();
-    }
-
-    #[test]
-    fn config_chain_records_absent_files_as_none() {
-        let tmp = TempDir::new().unwrap();
-        let workspace = tmp.path().join("ws");
-        write_file(&workspace.join("Cargo.toml"), b"[package]\nname=\"x\"\n");
-
-        let fp = ManifestFingerprint::capture(&workspace).unwrap();
-        assert!(
-            fp.configs.values().any(Option::is_none),
-            "absent configs are recorded as None, not omitted"
-        );
-    }
-
-    #[test]
-    fn config_chain_none_to_some_invalidates() {
-        let tmp = TempDir::new().unwrap();
-        let workspace = tmp.path().join("ws");
-        write_file(&workspace.join("Cargo.toml"), b"[package]\nname=\"x\"\n");
-
-        let before = ManifestFingerprint::capture(&workspace).unwrap();
-
-        // When `write_file` creates .cargo/config.toml in the ancestor chain,
-        // `ManifestFingerprint::capture` must replace an absent `before.configs`
-        // candidate with a present `FileStamp` in `after.configs`, changing the fingerprint.
-        write_file(&workspace.join(".cargo/config.toml"), b"[build]\n");
-        let after = ManifestFingerprint::capture(&workspace).unwrap();
-
-        assert_ne!(
-            before, after,
-            "None → Some on a tracked config slot invalidates"
-        );
-    }
+    use crate::project::FileStamp;
 
     #[test]
     fn next_generation_is_strictly_monotonic() {
@@ -516,10 +410,13 @@ mod tests {
     }
 
     #[test]
-    fn package_for_path_is_none_without_metadata() {
+    fn package_for_path_reports_missing_checkout_metadata() {
         let store = WorkspaceMetadataStore::new();
         let path = AbsolutePath::from(PathBuf::from("/ws"));
-        assert!(store.package_for_path(&path).is_none());
+        assert!(matches!(
+            store.package_for_path(&path),
+            PackageMetadataLookup::NoCachedCheckout,
+        ));
     }
 
     #[test]
@@ -533,9 +430,11 @@ mod tests {
         snap.packages.insert(pkg_id, pkg);
         store.upsert(snap);
 
-        let found = store.package_for_path(&root).expect("package found");
-        assert_eq!(found.name, "demo");
-        assert_eq!(found.license.as_deref(), Some("MIT"));
+        assert!(matches!(
+            store.package_for_path(&root),
+            PackageMetadataLookup::Found(record)
+                if record.name == "demo" && record.license.as_deref() == Some("MIT"),
+        ));
     }
 
     #[test]
@@ -552,24 +451,25 @@ mod tests {
         snap.packages.insert(pkg_id, pkg);
         store.upsert(snap);
 
-        let found = store
-            .package_for_path(&member_root)
-            .expect("member resolves via its own manifest_path");
-        assert_eq!(found.name, "core");
+        assert!(matches!(
+            store.package_for_path(&member_root),
+            PackageMetadataLookup::Found(record) if record.name == "core",
+        ));
     }
 
     #[test]
-    fn package_for_path_returns_none_when_metadata_has_no_matching_package() {
-        // `store.package_for_path` returns None for `phantom_member` while cached
-        // `WorkspaceMetadata` covers the checkout but has no matching manifest
-        // (e.g. after adding Cargo.toml before refreshed metadata arrives).
-        // Consumers should keep Loading….
+    fn package_for_path_reports_missing_package_in_cached_checkout() {
+        // A new manifest can exist before `WorkspaceMetadata` includes its package.
+        // `package_for_path` distinguishes this case from a checkout without metadata.
         let mut store = WorkspaceMetadataStore::new();
         let root = AbsolutePath::from(PathBuf::from("/ws"));
         let target = AbsolutePath::from(PathBuf::from("/ws/target"));
         store.upsert(fake_metadata(root, target));
         let phantom_member = AbsolutePath::from(PathBuf::from("/ws/crates/never"));
-        assert!(store.package_for_path(&phantom_member).is_none());
+        assert!(matches!(
+            store.package_for_path(&phantom_member),
+            PackageMetadataLookup::PackageMissingFromCachedMetadata,
+        ));
     }
 
     #[test]

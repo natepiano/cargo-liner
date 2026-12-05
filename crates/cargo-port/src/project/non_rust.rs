@@ -1,12 +1,14 @@
 use std::ops::Deref;
 use std::ops::DerefMut;
+use std::path::Path;
 
-use super::fields::ProjectFields;
+use super::git;
 use super::git::CheckoutInfo;
 use super::git::WorktreeStatus;
-use super::info::ProjectInfo;
 use super::info::Visibility;
 use super::info::WorktreeHealth;
+use super::nodes::ProjectFields;
+use super::nodes::ProjectInfo;
 use super::paths;
 use super::paths::AbsolutePath;
 use super::paths::DisplayPath;
@@ -65,4 +67,16 @@ impl Deref for NonRustProject {
 
 impl DerefMut for NonRustProject {
     fn deref_mut(&mut self) -> &mut ProjectInfo { &mut self.project_info }
+}
+
+/// Create a project entry for a non-Rust git repository (no `Cargo.toml`).
+pub(crate) fn from_git_dir(project_dir: &Path) -> NonRustProject {
+    let name = project_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string());
+
+    let mut project = NonRustProject::new(AbsolutePath::from(project_dir), name);
+    project.project_info.worktree_health = git::get_worktree_health(project_dir);
+    project.worktree_status = git::get_worktree_status(project_dir);
+    project
 }

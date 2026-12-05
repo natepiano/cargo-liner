@@ -26,6 +26,7 @@ use crate::lint;
 use crate::process_observation::DiskReadBytes;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
+use crate::project::CheckoutMetadataCoverage;
 use crate::project::CheckoutRefs;
 use crate::project::GitRefreshScope;
 use crate::project::RepoInfo;
@@ -96,7 +97,7 @@ enum DiskProbeScope {
 
 fn disk_probe_scope(dispatch: &MetadataDispatchContext, path: &AbsolutePath) -> DiskProbeScope {
     if let Ok(store) = dispatch.metadata_store.lock()
-        && let Some(root) = store.containing_checkout_root(path)
+        && let CheckoutMetadataCoverage::Checkout(root) = store.containing_checkout_root(path)
         && let Some(target) = store.resolved_target_dir(path)
     {
         if !target.starts_with(root) {
