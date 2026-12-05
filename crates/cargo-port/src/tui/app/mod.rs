@@ -252,6 +252,7 @@ use crate::channel::Sender;
 use crate::ci::OwnerRepo;
 use crate::config;
 use crate::constants::TARGET_DIR;
+use crate::http::RepoMetadataAvailability;
 use crate::http::ServiceKind;
 use crate::lint;
 use crate::lint::CacheUsage;
@@ -1675,14 +1676,9 @@ impl App {
             ServiceKind::GitHub => self.refetch_missing_github_repos(),
         }
     }
-    /// Identify cached GitHub repo entries that look like failed
-    /// fetches (`meta.is_none()` — a successful `batch_fetch_jobs_and_meta`
-    /// always returns a meta payload, even for repos with zero CI
-    /// runs), invalidate them, then re-fire
-    /// [`App::spawn_repo_fetch_for_git_info`] for every leaf with a
-    /// parseable URL. The existing in-flight dedup absorbs duplicate
-    /// calls; cache hits for entries we left alone return immediately
-    /// without spending a request.
+    /// Remove cached GitHub entries with unavailable repository metadata.
+    /// Call [`App::spawn_repo_fetch_for_git_info`] for each leaf with a parseable URL.
+    /// Requests in progress and cache hits prevent duplicate network requests.
     fn refetch_missing_github_repos(&mut self) {
         self.invalidate_failed_github_cache_entries();
         let leaves = self.collect_leaves_with_repo_urls();
@@ -1690,15 +1686,15 @@ impl App {
             self.spawn_repo_fetch_for_git_info(&path, &url);
         }
     }
-    /// Walk the repo cache and drop entries whose `meta.is_none()` —
-    /// the marker for a fetch that ran during the outage and stored
-    /// empty data. Successful entries (any prior good fetch) keep
-    /// their cached meta and are not refetched.
+    /// Remove entries that have no repository metadata snapshot.
+    /// Entries with metadata remain available for the next fetch.
     fn invalidate_failed_github_cache_entries(&self) {
         let to_invalidate: Vec<OwnerRepo> = match self.net.github.fetch_cache.lock() {
             Ok(cache) => cache
                 .iter()
-                .filter(|(_, cached_repo_data)| cached_repo_data.meta.is_none())
+                .filter(|(_, cached_repo_data)| {
+                    matches!(cached_repo_data.meta, RepoMetadataAvailability::Unavailable)
+                })
                 .map(|(owner_repo, _)| owner_repo.clone())
                 .collect(),
             Err(_) => return,
@@ -3020,6 +3016,7 @@ mod tests {
     use crate::config::NonRustInclusion;
     use crate::config::ScrollDirection;
     use crate::constants::WORKTREE;
+    use crate::http::RepoMetadataAvailability;
     use crate::http::ServiceKind;
     use crate::lint::LintRunOrigin;
     use crate::lint::LintStatus;
@@ -3058,6 +3055,7 @@ mod tests {
     use crate::scan;
     use crate::scan::BackgroundMsg;
     use crate::scan::CiFetchResult;
+    use crate::scan::ProjectDiscoveryOutcome;
     use crate::test_support;
     use crate::tui::columns::COL_NAME;
     use crate::tui::columns::ProjectListWidths;
@@ -3081,12 +3079,21 @@ mod tests {
     use crate::tui::test_support as tui_test_support;
     use crate::tui::test_support::TestApp;
 
+    fn discover_project_for_test(path: &Path, expectation: &str) -> RootItem {
+        match scan::discover_project_item(path) {
+            ProjectDiscoveryOutcome::Discovered(item) => item,
+            ProjectDiscoveryOutcome::Unavailable => panic!("{expectation}"),
+        }
+    }
+
     mod background {
         use scan::CachedRepoData;
+        use scan::RepoCacheLookup;
         use scan::RepoMetaInfo;
 
         use super::*;
         use crate::channel;
+        use crate::http::RepoMetadataDescription;
         use crate::project::AbsolutePath;
         use crate::project::GithubRunCount;
         use crate::project::ProjectPrData;
@@ -3691,12 +3698,9 @@ mod tests {
 
         #[test]
         fn recovery_invalidates_failed_github_cache_entries() {
-            // The repo cache stores both successful and failed fetches; the
-            // failed ones are flagged by `meta.is_none()` (a successful
-            // GraphQL call always returns a meta payload). On recovery, the
-            // refetch sweep must drop the failed entries so the next fetch
-            // actually runs against the network, while leaving successful
-            // entries in place to avoid burning quota on data we already have.
+            // Recovery removes entries with unavailable metadata so the next fetch uses the
+            // network. Keeping entries with loaded metadata avoids requests for data the cache
+            // already has.
             let mut app = make_app(&[]);
             let success = crate::ci::OwnerRepo::new("acme", "good");
             let failure = crate::ci::OwnerRepo::new("acme", "bad");
@@ -3705,9 +3709,9 @@ mod tests {
                 &success,
                 CachedRepoData {
                     runs:         Vec::new(),
-                    meta:         Some(RepoMetaInfo {
+                    meta:         RepoMetadataAvailability::Loaded(RepoMetaInfo {
                         stars:       7,
-                        description: Some("ok".to_string()),
+                        description: RepoMetadataDescription::Text("ok".to_string()),
                     }),
                     github_total: GithubRunCount::Known(0),
                     pr_data:      ProjectPrData::Unfetched,
@@ -3718,7 +3722,7 @@ mod tests {
                 &failure,
                 CachedRepoData {
                     runs:         Vec::new(),
-                    meta:         None,
+                    meta:         RepoMetadataAvailability::Unavailable,
                     github_total: GithubRunCount::Known(0),
                     pr_data:      ProjectPrData::Unfetched,
                 },
@@ -3738,12 +3742,18 @@ mod tests {
             });
 
             assert!(
-                scan::load_cached_repo_data(&app.net.github.fetch_cache, &success).is_some(),
+                matches!(
+                    scan::load_cached_repo_data(&app.net.github.fetch_cache, &success),
+                    RepoCacheLookup::Hit(_)
+                ),
                 "successful entry must stay cached so the recovery sweep doesn't refetch known-good data"
             );
             assert!(
-                scan::load_cached_repo_data(&app.net.github.fetch_cache, &failure).is_none(),
-                "meta.is_none() entry was a failed outage-time fetch — must be dropped on recovery"
+                matches!(
+                    scan::load_cached_repo_data(&app.net.github.fetch_cache, &failure),
+                    RepoCacheLookup::Miss
+                ),
+                "recovery must remove an entry with unavailable repository metadata"
             );
         }
 
@@ -16292,7 +16302,7 @@ mod tests {
         #[test]
         fn manifest_metadata_apply_reads_no_fingerprint() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let mut app = make_app(&[project]);
             FINGERPRINT_CAPTURES.with(|captures| captures.set(0));
@@ -16361,7 +16371,7 @@ mod tests {
         #[test]
         fn orphan_manifest_metadata_error_is_on_its_row_without_toast() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let error = orphan_manifest_failure(scratch.path());
             let mut app = make_app(&[project]);
@@ -16404,7 +16414,7 @@ mod tests {
         #[test]
         fn metadata_io_failure_keeps_toast_without_row_error() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered project");
+            let project = discover_project_for_test(scratch.path(), "discovered project");
             let root = project.path().clone();
             let mut app = make_app(&[project]);
             for message in [
@@ -16445,7 +16455,7 @@ mod tests {
         fn non_rust_rescan_drops_retained_cargo_error() {
             let scratch = orphan_manifest_fixture();
             std::fs::create_dir(scratch.path().join(".git")).expect("Git directory");
-            let project = scan::discover_project_item(scratch.path()).expect("Rust project");
+            let project = discover_project_for_test(scratch.path(), "Rust project");
             let root = project.path().clone();
             let mut config = CargoPortConfig::default();
             config.tui.include_non_rust = NonRustInclusion::Include;
@@ -16507,7 +16517,7 @@ mod tests {
         #[test]
         fn completed_scan_drops_absent_manifest_state() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("Rust project");
+            let project = discover_project_for_test(scratch.path(), "Rust project");
             let root = project.path().clone();
             let mut app = make_app(&[project]);
             app.scan
@@ -16533,7 +16543,7 @@ mod tests {
         #[test]
         fn orphan_manifest_metadata_error_survives_completed_rescan_without_toast() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let error = orphan_manifest_failure(scratch.path());
             let mut app = make_app(&[project]);
@@ -16551,9 +16561,10 @@ mod tests {
             );
             assert!(app.project_list.is_empty(), "rescan clears the old rows");
             app.handle_bg_msg(BackgroundMsg::ScanResult {
-                projects:     vec![
-                    scan::discover_project_item(scratch.path()).expect("rediscovered orphan"),
-                ],
+                projects:     vec![discover_project_for_test(
+                    scratch.path(),
+                    "rediscovered orphan",
+                )],
                 disk_entries: Vec::new(),
             });
             assert!(app.scan.is_complete(), "rescan completed");
@@ -16584,7 +16595,7 @@ mod tests {
         #[test]
         fn orphan_manifest_metadata_error_clears_after_manifest_is_fixed() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let error = orphan_manifest_failure(scratch.path());
             let mut app = make_app(&[project]);
@@ -16634,7 +16645,7 @@ mod tests {
         #[test]
         fn stale_manifest_metadata_failure_does_not_mark_fixed_manifest() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let mut app = make_app(&[project]);
             let generation = app
@@ -18142,7 +18153,6 @@ mod tests {
         use crate::project::PublishPolicy;
         use crate::project::TargetRecord;
         use crate::project::WorkspaceMetadata;
-        use crate::scan;
         use crate::tui::keymap::TargetsAction;
         use crate::tui::panes;
         use crate::tui::panes::PackageContent;
@@ -19035,8 +19045,8 @@ mod tests {
             let mut app = make_app(&[primary_item]);
 
             add_git_worktree(&primary_dir, &linked_dir, "test/brp");
-            let linked_item = scan::discover_project_item(&linked_dir)
-                .expect("linked worktree should be discoverable");
+            let linked_item =
+                discover_project_for_test(&linked_dir, "linked worktree should be discoverable");
             assert!(
                 app.handle_bg_msg(BackgroundMsg::ProjectDiscovered { item: linked_item }),
                 "discovery should request a derived-state rebuild"
@@ -19125,8 +19135,8 @@ mod tests {
             );
 
             add_git_worktree(&primary_dir, &linked_dir, "test/brp");
-            let linked_item = scan::discover_project_item(&linked_dir)
-                .expect("linked worktree should be discoverable");
+            let linked_item =
+                discover_project_for_test(&linked_dir, "linked worktree should be discoverable");
             apply_bg_msg(
                 &mut app,
                 BackgroundMsg::ProjectDiscovered { item: linked_item },

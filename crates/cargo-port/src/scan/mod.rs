@@ -35,11 +35,13 @@ pub(crate) use ci_cache::fetch_older_runs;
 pub(crate) use ci_cache::mark_exhausted;
 pub(crate) use ci_cache::pagination;
 pub(crate) use discovery::CachedRepoData;
+pub(crate) use discovery::CratesIoDetailFetch;
 pub(crate) use discovery::FetchContext;
 pub(crate) use discovery::ProjectDetailRequest;
+pub(crate) use discovery::ProjectDiscoveryOutcome;
 pub(crate) use discovery::ProjectGitLayout;
 pub(crate) use discovery::RepoCache;
-pub(crate) use discovery::RepoMetaInfo;
+pub(crate) use discovery::RepoCacheLookup;
 pub(crate) use discovery::discover_project_item;
 pub(crate) use discovery::invalidate_cached_repo_data;
 pub(crate) use discovery::load_cached_repo_data;
@@ -67,3 +69,7 @@ pub(crate) use source_measurements::SourceMeasurements;
 pub(crate) use test_counts::collect_test_counts_single;
 pub(crate) use tree::build_tree;
 pub(crate) use tree::normalize_workspace_path;
+
+use crate::http::RepoMetaInfo as HttpRepoMetaInfo;
+
+pub(crate) type RepoMetaInfo = HttpRepoMetaInfo;

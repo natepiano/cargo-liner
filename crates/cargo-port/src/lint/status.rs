@@ -328,6 +328,7 @@ mod tests {
     use super::*;
     use crate::config::DiscoveryLint;
     use crate::lint::history;
+    use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::runtime;
 
     fn run(status: LintRunStatus) -> LintRun {
@@ -466,7 +467,7 @@ mod tests {
             cache_dir.path(),
             dir.path(),
             &run(LintRunStatus::Failed),
-            None,
+            CacheRetentionPolicy::Unlimited,
         )
         .expect("append history");
         write_latest(cache_dir.path(), dir.path(), &run(LintRunStatus::Passed));

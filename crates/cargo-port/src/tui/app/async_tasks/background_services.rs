@@ -20,6 +20,7 @@ use crate::project::RustProject;
 use crate::project::Workspace;
 use crate::scan;
 use crate::scan::BackgroundMsg;
+use crate::scan::CratesIoDetailFetch;
 use crate::scan::FetchContext;
 use crate::scan::ProjectDetailRequest;
 use crate::scan::ProjectGitLayout;
@@ -97,7 +98,7 @@ impl App {
                 fetch_context: &fetch_context,
                 abs_path: path.as_path(),
                 // The shared fetch plan supplies startup crate names.
-                name: None,
+                crates_io_fetch: CratesIoDetailFetch::Skip,
                 layout,
             };
             rayon::spawn(scan::project_detail_job(request));
