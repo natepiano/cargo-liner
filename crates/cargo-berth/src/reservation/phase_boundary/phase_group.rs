@@ -18,6 +18,7 @@ use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::PathCase;
 use crate::session;
+use crate::session::HarnessSessionId;
 
 /// Claims in one worktree with the same base session.
 pub(super) struct PhaseGroup<'claim> {
@@ -60,32 +61,24 @@ impl<'claim> PhaseGroup<'claim> {
         if checkout_claims.is_empty() {
             return group;
         }
-        let Some(session) =
-            coordination_events
-                .iter()
-                .rev()
-                .find_map(|event| match &event.operation {
-                    JournalOperation::Claim { reservation_id, .. }
-                        if *reservation_id == reservation.id() =>
-                    {
-                        event.harness_session()
-                    },
-                    _ => None,
-                })
+        let selections = coordination_events
+            .iter()
+            .rev()
+            .filter(|event| event.actor.worktree == reservation.actor().worktree)
+            .filter_map(reservation_session);
+        let Some(session) = selections
+            .clone()
+            .find_map(|(id, session)| (id == reservation.id()).then_some(session))
         else {
             return group;
         };
         let base = session::phase_session_base(session.as_str());
-        for event in coordination_events.iter().rev() {
-            let JournalOperation::Claim { reservation_id, .. } = &event.operation else {
-                continue;
-            };
-            if let Some(claim) = checkout_claims.remove(reservation_id)
-                && let Some(claim_session) = event.harness_session()
+        for (reservation_id, claim_session) in selections {
+            if let Some(claim) = checkout_claims.remove(&reservation_id)
                 && session::phase_session_base(claim_session.as_str()) == base
             {
                 group.members.push(claim);
-                // Activity can resume an earlier active claim that this session opened.
+                // Activity can resume an earlier active claim in the same session.
                 if claim_session == session
                     && claim.claimed_at() < reservation.claimed_at()
                     && claim.last_activity_at > *reservation.claimed_at()
@@ -178,5 +171,18 @@ impl<'claim> PhaseGroup<'claim> {
                 assess,
             ),
         }
+    }
+}
+
+fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessSessionId)> {
+    match &event.operation {
+        JournalOperation::Claim { reservation_id, .. } => {
+            Some((*reservation_id, event.harness_session()?))
+        },
+        JournalOperation::SelectSessionReservation {
+            reservation_id,
+            session_id,
+        } => Some((*reservation_id, session_id)),
+        _ => None,
     }
 }

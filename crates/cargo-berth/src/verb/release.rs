@@ -9,12 +9,14 @@ use std::path::PathBuf;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
+use crate::coordination_identity;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingGraph;
 use crate::edge::RepositoryReservationEvidence;
 use crate::exit::BerthExit;
 use crate::git;
+use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
 use crate::git::GitError;
 use crate::git::Reachability;
@@ -283,14 +285,11 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                 let paths = unowned_paths
                     .into_iter()
                     .map(|finding| {
-                        let path = PathBuf::from(finding.path.as_str());
-                        let command = RecoveryCommandLine::scope_command(
-                            std::iter::empty(),
-                            "check",
-                            vec!["--reservation".into(), reservation_id.to_string().into()],
-                            [&path],
-                        )
-                        .render()?;
+                        let command = checkpoint_recovery_command(
+                            reservation_id,
+                            finding.check,
+                            &finding.path,
+                        )?;
                         Some(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
                             path: finding.path,
                             commit: finding.commit,
@@ -344,6 +343,26 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
         },
         error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error.to_string()),
     }
+}
+
+fn checkpoint_recovery_command(
+    reservation_id: ReservationId,
+    check: CheckpointOwnershipCheck,
+    path: &ReservationScopePath,
+) -> Option<String> {
+    if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } = check {
+        return Some(format!(
+            "cargo-berth release {reservation_id} --keep-work --why {}",
+            coordination_identity::shell_quote("Preserve the work on its branch")
+        ));
+    }
+    RecoveryCommandLine::scope_command(
+        std::iter::empty(),
+        "check",
+        vec!["--reservation".into(), reservation_id.to_string().into()],
+        [&PathBuf::from(path.as_str())],
+    )
+    .render()
 }
 
 fn execute_release(

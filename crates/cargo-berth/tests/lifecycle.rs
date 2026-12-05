@@ -5451,6 +5451,44 @@ mod merge_extent {
     }
 
     #[test]
+    fn first_release_checkpoints_work_covered_by_the_directors_selected_claim() {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        let director = session_claim(&holder, "file:plan.md", "previous-director");
+        succeed(&super::run_berth_with_session(
+            &holder,
+            &[
+                "check",
+                "--reservation",
+                &director,
+                "--path",
+                "plan.md",
+                "--json",
+            ],
+            "director",
+        ));
+        assert!(events(repo.root()).iter().any(|event| {
+            event["op"] == "select_session_reservation"
+                && event["reservation_id"] == director
+                && event["session_id"] == "director"
+        }));
+        commit(&holder, "plan.md", "plan before the phase\n");
+        let phase = session_claim(&holder, "file:phase.rs", "director.phase-4");
+        write(&holder, "plan.md", "plan during the phase\n");
+        write(&holder, "phase.rs", "phase work\n");
+        repo.git(&holder, &["add", "plan.md", "phase.rs"]);
+        repo.git(&holder, &["commit", "--quiet", "-m", "phase work"]);
+        let head = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        assert_first_release_tip(&repo, &phase, "checkpointed", &head);
+        assert_eq!(
+            snapshot(&repo.board(), &director)["lifecycle"]["stage"],
+            "active"
+        );
+    }
+
+    #[test]
     fn first_release_reports_work_protected_by_a_renewed_claim() {
         let (repo, holder, earlier, id) = claim_after_earlier_session_claim("phase-owner");
         succeed(&berth(&holder, &["renew", &earlier, "--json"], FIRST_RUN));
@@ -5463,9 +5501,23 @@ mod merge_extent {
                 "check": "protected_by_other_work",
                 "commit": head,
                 "reservation_id": earlier,
-                "command": format!("cargo-berth check --reservation {id} --path earlier.rs"),
+                "command": format!(
+                    "cargo-berth release {earlier} --keep-work --why 'Preserve the work on its branch'"
+                ),
             })]
         );
+        succeed(&berth(
+            &holder,
+            &[
+                "release",
+                &earlier,
+                "--keep-work",
+                "--why",
+                "Preserve the work on its branch",
+            ],
+            FIRST_RUN,
+        ));
+        assert_first_release_tip(&repo, &id, "checkpointed", &head);
     }
 
     /// Claim `earlier.rs` as session `phase-owner`, commit to it, then claim `later.rs` as
