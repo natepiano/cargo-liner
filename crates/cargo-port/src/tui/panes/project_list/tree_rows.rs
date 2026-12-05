@@ -40,7 +40,7 @@ use crate::tui::panes::constants::TREE_PREFIX_BLANK;
 use crate::tui::panes::constants::TREE_PREFIX_CONTINUATION;
 use crate::tui::panes::constants::TreeRowDepth;
 use crate::tui::panes::constants::TreeRowExpansion;
-use crate::tui::panes::lang;
+use crate::tui::panes::support;
 use crate::tui::panes::widths;
 use crate::tui::project_list::ExpandKey;
 use crate::tui::project_list::ProjectListRowDisplayPathResolution;
@@ -629,7 +629,7 @@ fn render_root_item(
             UnknownPath | StaleRoute => None,
         })
         .and_then(|ls| ls.entries.first())
-        .map_or("  ", |e| lang::language_icon(&e.language))
+        .map_or("  ", |e| support::language_icon(&e.language))
     };
     let lint_cell = state::lint_cell_for(
         &Lint::status_for_root(&item.root_item),

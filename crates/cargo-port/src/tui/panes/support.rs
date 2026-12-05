@@ -290,7 +290,7 @@ pub(super) fn detail_header_groups(
 }
 
 /// Map a tokei language name to an icon for the project and Languages panes.
-pub fn language_icon(language: &str) -> &'static str {
+pub(super) fn language_icon(language: &str) -> &'static str {
     // Each trailing comment shows the glyph for its escape in `language_icon`.
     match language.to_ascii_lowercase().as_str() {
         "rust" => "\u{1f980}",                                                 // 🦀

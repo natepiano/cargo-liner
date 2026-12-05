@@ -32,7 +32,7 @@ use super::pane::LangPane;
 use crate::project::LangEntry;
 use crate::project::LanguageStats;
 use crate::tui::panes::ProjectPresentation;
-pub use crate::tui::panes::support::language_icon;
+use crate::tui::panes::support;
 use crate::tui::project_list::ProjectPathLookup::Found;
 use crate::tui::project_list::ProjectPathLookup::StaleRoute;
 use crate::tui::project_list::ProjectPathLookup::UnknownPath;
@@ -152,9 +152,9 @@ fn lang_table_widths(stats: &LanguageStats) -> [Constraint; 7] {
     let icon_width = stats
         .entries
         .iter()
-        .map(|entry| language_icon(&entry.language).width())
+        .map(|entry| support::language_icon(&entry.language).width())
         .max()
-        .unwrap_or_else(|| language_icon("").width())
+        .unwrap_or_else(|| support::language_icon("").width())
         + 1;
     std::array::from_fn(|index| match index {
         0 => Constraint::Length(u16::try_from(icon_width).unwrap_or(u16::MAX)),
@@ -222,7 +222,7 @@ fn lang_entry_row(render_entry: &LangRenderEntry<'_>, name_width: usize) -> Row<
         } => (*lang_entry, Some(*language)),
     };
     let icon = if parent.is_none() {
-        format!(" {}", language_icon(&lang_entry.language))
+        format!(" {}", support::language_icon(&lang_entry.language))
     } else {
         String::new()
     };
