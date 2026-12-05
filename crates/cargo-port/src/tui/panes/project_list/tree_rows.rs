@@ -3,6 +3,7 @@ use std::path::Path;
 
 use ratatui::style::Style;
 use ratatui::widgets::ListItem;
+use tui_pane::CellText;
 use tui_pane::Viewport;
 
 use super::ProjectListPane;
@@ -23,6 +24,7 @@ use crate::tui::app::DiscoveryRowKind;
 use crate::tui::app::ProjectMetadataState;
 use crate::tui::columns;
 use crate::tui::columns::LintCell;
+use crate::tui::columns::ProjectDiskAnnotation;
 use crate::tui::columns::ProjectListWidths;
 use crate::tui::columns::ProjectRow;
 use crate::tui::columns::RowCells;
@@ -543,16 +545,8 @@ impl ProjectRowPresentation {
             .cells
             .iter()
             .map(|cell| {
-                let mut text = cell.segments.as_ref().map_or_else(
-                    || cell.text.clone(),
-                    |segments| {
-                        segments
-                            .iter()
-                            .map(|segment| segment.text.as_str())
-                            .collect::<String>()
-                    },
-                );
-                if let Some(suffix) = &cell.suffix {
+                let mut text = cell.text.as_text().into_owned();
+                if let Some((suffix, _)) = cell.suffix.styled_text(cell.style) {
                     text.push_str(suffix);
                 }
                 text
@@ -566,7 +560,8 @@ impl ProjectRowPresentation {
 
     fn into_item(mut self, widths: &ProjectListWidths, selection: Style) -> ListItem<'static> {
         if let ProjectDiskSize::Measured(bytes) = self.disk_size {
-            self.cells.cells[columns::COL_DISK].text = widths.format_disk_bytes(bytes);
+            self.cells.cells[columns::COL_DISK].text =
+                CellText::Plain(widths.format_disk_bytes(bytes));
         }
         let mut line = columns::row_to_line(&self.cells, widths);
         if self.name_decoration == NameDecoration::MetadataError {
@@ -650,23 +645,26 @@ fn render_root_item(
     let row = columns::build_row_cells(ProjectRow {
         prefix,
         name,
-        name_segments: project_name_segments(
+        name_presentation: project_name_segments(
             ctx,
             item.path(),
             name,
             git_status,
             DiscoveryRowKind::Root,
-        ),
-        git_status,
+        )
+        .into(),
+        git_status: git_status.into(),
         lint: lint_cell,
         disk: disk_cell.text(),
         disk_style: ds,
-        disk_suffix: disk_cell.suffix(),
-        disk_suffix_style: disk_cell.suffix_style(),
+        disk_annotation: ProjectDiskAnnotation::from_parts(
+            disk_cell.suffix(),
+            disk_cell.suffix_style(),
+        ),
         lang_icon: lang,
         git_origin_sync: &origin_sync,
         git_main: &main_sync,
-        ci,
+        ci: ci.into(),
         lifecycle: RowLifecycle::from(deleted),
         worktree_health,
     });
@@ -734,23 +732,26 @@ fn render_child_item<P: project::ProjectFields>(
     let row = columns::build_row_cells(ProjectRow {
         prefix,
         name,
-        name_segments: project_name_segments(
+        name_presentation: project_name_segments(
             ctx,
             path,
             name,
             git_status,
             DiscoveryRowKind::PathOnly,
-        ),
-        git_status,
+        )
+        .into(),
+        git_status: git_status.into(),
         lint: lint_cell,
         disk: disk_cell.text(),
         disk_style: ds,
-        disk_suffix: disk_cell.suffix(),
-        disk_suffix_style: disk_cell.suffix_style(),
+        disk_annotation: ProjectDiskAnnotation::from_parts(
+            disk_cell.suffix(),
+            disk_cell.suffix_style(),
+        ),
         lang_icon: lang,
         git_origin_sync: &origin_sync,
         git_main: &main_sync,
-        ci,
+        ci: ci.into(),
         lifecycle: RowLifecycle::from(deleted),
         worktree_health: project.worktree_health(),
     });
@@ -812,23 +813,26 @@ fn render_worktree_entry(
     let row = columns::build_row_cells(ProjectRow {
         prefix,
         name: &worktree_name,
-        name_segments: project_name_segments(
+        name_presentation: project_name_segments(
             ctx,
             worktree_path,
             &worktree_name,
             git_status,
             DiscoveryRowKind::WorktreeEntry,
-        ),
-        git_status,
+        )
+        .into(),
+        git_status: git_status.into(),
         lint: lint_cell,
         disk: disk_cell.text(),
         disk_style: ds,
-        disk_suffix: disk_cell.suffix(),
-        disk_suffix_style: disk_cell.suffix_style(),
+        disk_annotation: ProjectDiskAnnotation::from_parts(
+            disk_cell.suffix(),
+            disk_cell.suffix_style(),
+        ),
         lang_icon: lang,
         git_origin_sync: &origin_sync,
         git_main: &main_sync,
-        ci,
+        ci: ci.into(),
         lifecycle: RowLifecycle::from(deleted),
         worktree_health,
     });
@@ -945,9 +949,8 @@ fn with_shared_prefix(
     root_name: &str,
     sibling_prefix: usize,
 ) -> ProjectRowPresentation {
-    presentation.cells.cells[columns::COL_NAME].shared_prefix =
-        columns::shared_name_prefix(member_name, root_name);
-    presentation.cells.cells[columns::COL_NAME].sibling_prefix = sibling_prefix;
+    presentation.cells.name_fit.shared_prefix = columns::shared_name_prefix(member_name, root_name);
+    presentation.cells.name_fit.sibling_prefix = sibling_prefix;
     presentation
 }
 
@@ -1134,23 +1137,26 @@ fn render_path_only_entry(
     let row = columns::build_row_cells(ProjectRow {
         prefix,
         name,
-        name_segments: project_name_segments(
+        name_presentation: project_name_segments(
             ctx,
             path,
             name,
             git_status,
             DiscoveryRowKind::PathOnly,
-        ),
-        git_status,
+        )
+        .into(),
+        git_status: git_status.into(),
         lint: LintCell::hidden(),
         disk: disk_cell.text(),
         disk_style: ds,
-        disk_suffix: disk_cell.suffix(),
-        disk_suffix_style: disk_cell.suffix_style(),
+        disk_annotation: ProjectDiskAnnotation::from_parts(
+            disk_cell.suffix(),
+            disk_cell.suffix_style(),
+        ),
         lang_icon: "  ",
         git_origin_sync: "",
         git_main: "",
-        ci: None,
+        ci: None.into(),
         lifecycle: RowLifecycle::from(deleted),
         worktree_health: entry.info().worktree_health,
     });

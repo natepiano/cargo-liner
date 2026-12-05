@@ -10,13 +10,15 @@ use ratatui::widgets::Cell;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Row;
 use ratatui::widgets::Table;
-use ratatui::widgets::TableState;
 use tui_pane::ColorMode;
 use tui_pane::PaneFocusState;
 use tui_pane::PaneFrameChrome;
 use tui_pane::PaneTitleCount;
+use tui_pane::TableFooterLayout;
+use tui_pane::TableFooterPlacement;
 use tui_pane::Viewport;
 use tui_pane::label_color;
+use tui_pane::render_viewport_table;
 use tui_pane::text_default;
 use tui_pane::title_color;
 use unicode_width::UnicodeWidthStr;
@@ -30,6 +32,7 @@ use super::pane::LangPane;
 use crate::project::LangEntry;
 use crate::project::LanguageStats;
 use crate::tui::panes::ProjectPresentation;
+pub use crate::tui::panes::support::language_icon;
 use crate::tui::project_list::ProjectPathLookup::Found;
 use crate::tui::project_list::ProjectPathLookup::StaleRoute;
 use crate::tui::project_list::ProjectPathLookup::UnknownPath;
@@ -39,38 +42,12 @@ use crate::tui::render_context::PaneRenderCtx;
 use crate::tui::render_context::RenderProjectSelection;
 use crate::tui::theme_roles;
 
-/// Map a tokei language name to an icon for the Lang column.
-pub fn language_icon(language: &str) -> &'static str {
-    // Each trailing comment shows the glyph rendered by its escape in `language_icon`.
-    match language.to_ascii_lowercase().as_str() {
-        "rust" => "\u{1f980}",                                                 // 🦀
-        "c" | "c++" | "c header" | "c++ header" | "c++ module" => "\u{1f30a}", // 🌊
-        "java" => "\u{2615}",                                                  // ☕
-        "go" => "Go",
-        "python" => "\u{1f40d}", // 🐍
-        "javascript" | "jsx" => "JS",
-        "typescript" | "tsx" => "TS",
-        "markdown" => "M\u{2193}", // M↓
-        "shell" | "bash" | "zsh" | "fish" => "$_",
-        "liquid" => "\u{1f4a7}",      // 💧
-        "toml" => "\u{2699}\u{fe0f}", // ⚙️
-        "json" => "{}",
-        "html" => "\u{1f310}",       // 🌐
-        "plain text" => "\u{1f4c4}", // 📄
-        "xml" => "<>",
-        "glsl" | "webgpu shader language" => "\u{1f53a}", // 🔺 (shading languages)
-        "svg" => "\u{1f4d0}",                             // 📐
-        "yaml" => "Y:",
-        "bitbake" => "\u{1f35e}",          // 🍞
-        "cmake" => "\u{1f528}",            // 🔨
-        "makefile" => "\u{1f6e0}\u{fe0f}", // 🛠️
-        "autoconf" => "\u{1f527}",         // 🔧
-        "asciidoc" => "A\u{2193}",         // A↓
-        "batch" => "C:",
-        // `language_icon` maps tokei's "Rusty Object Notation" name to the abbreviated RON label.
-        "rusty object notation" => "RON",
-        _ => "  ",
-    }
+enum LangRenderEntry<'a> {
+    Language(&'a LangEntry),
+    Subtotal {
+        entry:    &'a LangEntry,
+        language: &'a str,
+    },
 }
 
 /// The pane width that draws every language name whole.
@@ -296,14 +273,6 @@ fn lang_entry_row(render_entry: &LangRenderEntry<'_>, name_width: usize) -> Row<
     ])
 }
 
-enum LangRenderEntry<'a> {
-    Language(&'a LangEntry),
-    Subtotal {
-        entry:    &'a LangEntry,
-        language: &'a str,
-    },
-}
-
 fn flatten_lang_entries(stats: &LanguageStats) -> Vec<LangRenderEntry<'_>> {
     let mut rows = Vec::new();
     for entry in &stats.entries {
@@ -346,17 +315,12 @@ fn render_lang_table(
     body_area: Rect,
     mode: ColorMode,
 ) {
-    let cursor = pane.viewport.pos();
     let table = Table::new(rows, widths)
         .column_spacing(LANG_COLUMN_GAP)
         .row_highlight_style(Style::default());
-    let mut table_state = TableState::default().with_selected(Some(cursor));
-    *table_state.offset_mut() = pane.viewport.scroll_offset();
-    frame.render_stateful_widget(table, body_area, &mut table_state);
-    pane.viewport.set_scroll_offset(table_state.offset());
-    for slot in 0..usize::from(body_area.height)
-        .min(pane.viewport.len().saturating_sub(table_state.offset()))
-    {
+    render_viewport_table(frame, table, body_area, &mut pane.viewport);
+    let offset = pane.viewport.scroll_offset();
+    for slot in 0..usize::from(body_area.height).min(pane.viewport.len().saturating_sub(offset)) {
         let area = Rect::new(
             body_area.x,
             body_area.y + u16::try_from(slot).unwrap_or(u16::MAX),
@@ -366,11 +330,7 @@ fn render_lang_table(
         theme_roles::paint_selection(
             frame,
             area,
-            tui_pane::selection_state(
-                &pane.viewport,
-                table_state.offset() + slot,
-                pane.focus.pane_focus_state,
-            ),
+            tui_pane::selection_state(&pane.viewport, offset + slot, pane.focus.pane_focus_state),
             mode,
         );
     }
@@ -442,44 +402,26 @@ pub fn render_lang_pane_body(
 
     let name_width = usize::from(inner.width).saturating_sub(fixed_columns_width(&widths));
 
-    let header_area = Rect::new(inner.x, inner.y, inner.width, 1);
+    let layout = TableFooterLayout::new(inner, entry_count);
     frame.render_widget(
         Table::new([lang_header_row()], widths).column_spacing(LANG_COLUMN_GAP),
-        header_area,
+        layout.header,
     );
 
-    let content_below_header = inner.height.saturating_sub(1);
-    let rows_needed = u16::try_from(entry_count + 1).unwrap_or(u16::MAX);
-    let pin_footer = rows_needed > content_below_header;
-
     let mut rows = build_lang_rows(&pane.viewport, &entries, name_width, pane_focus_state, mode);
-
-    if pin_footer {
-        let footer_y = inner.y + inner.height.saturating_sub(1);
-        let footer_area = Rect::new(inner.x, footer_y, inner.width, 1);
-        frame.render_widget(
+    match layout.footer {
+        TableFooterPlacement::Inline => rows.push(lang_footer_row(stats)),
+        TableFooterPlacement::Pinned(area) => frame.render_widget(
             Table::new([lang_footer_row(stats)], widths).column_spacing(LANG_COLUMN_GAP),
-            footer_area,
-        );
-        let body_height = inner.height.saturating_sub(2);
-        let body_area = Rect::new(inner.x, inner.y + 1, inner.width, body_height);
-
-        let viewport = &mut pane.viewport;
-        viewport.set_len(rows.len());
-        viewport.set_content_area(body_area);
-        viewport.set_viewport_rows(usize::from(body_area.height));
-        render_lang_table(frame, pane, rows, widths, body_area, mode);
-    } else {
-        rows.push(lang_footer_row(stats));
-        let body_height = inner.height.saturating_sub(1);
-        let body_area = Rect::new(inner.x, inner.y + 1, inner.width, body_height);
-
-        let viewport = &mut pane.viewport;
-        viewport.set_len(entry_count);
-        viewport.set_content_area(body_area);
-        viewport.set_viewport_rows(usize::from(body_area.height));
-        render_lang_table(frame, pane, rows, widths, body_area, mode);
+            area,
+        ),
     }
+
+    pane.viewport.set_len(entry_count);
+    pane.viewport.set_content_area(layout.body);
+    pane.viewport
+        .set_viewport_rows(usize::from(layout.body.height));
+    render_lang_table(frame, pane, rows, widths, layout.body, mode);
 
     pane_frame_chrome
         .labels

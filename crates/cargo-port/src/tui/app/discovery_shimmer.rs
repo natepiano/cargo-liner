@@ -10,6 +10,7 @@ use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::project::Workspace;
 use crate::tui::columns;
+use crate::tui::columns::ProjectGitIndicator;
 use crate::tui::columns::StyledSegment;
 use crate::tui::project_list_state::ProjectList;
 use crate::tui::state::Config;
@@ -38,6 +39,7 @@ pub(in crate::tui) fn discovery_name_segments_for_path_with_refs(
         return None;
     }
 
+    let git_status = ProjectGitIndicator::from(git_status);
     let base_style = columns::project_name_style(git_status);
     let accent_style = columns::project_name_shimmer_style(git_status);
     let window = discovery_shimmer_window_len(char_count);

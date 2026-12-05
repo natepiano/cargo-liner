@@ -1,8 +1,13 @@
+mod column_definition;
 mod column_widths;
 mod grid;
 mod region;
 mod viewport;
 
+pub use column_definition::Align;
+pub use column_definition::ColumnDef;
+pub use column_definition::ColumnWidth;
+pub use column_definition::HeaderMode;
 pub use column_widths::ColumnSpec;
 pub use column_widths::ColumnWidths;
 pub use grid::PaneAxisSize;
