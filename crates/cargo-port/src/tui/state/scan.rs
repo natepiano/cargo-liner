@@ -17,6 +17,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::project::AbsolutePath;
+use crate::project::CheckoutMetadataCoverage;
 use crate::project::CommitDate;
 use crate::project::ManifestFingerprint;
 use crate::project::WorkspaceMetadataStore;
@@ -191,9 +192,10 @@ impl Scan {
         let Ok(store) = self.metadata_store.lock() else {
             return false;
         };
-        let Some(checkout_root) = store.containing_checkout_root(project_path) else {
-            // No `store.containing_checkout_root(project_path)` exists, so
-            // `should_verify_before_clean` has no metadata to verify against.
+        let CheckoutMetadataCoverage::Checkout(checkout_root) =
+            store.containing_checkout_root(project_path)
+        else {
+            // `should_verify_before_clean` needs a cached fingerprint for comparison.
             return true;
         };
         let Some(metadata) = store.get(checkout_root) else {

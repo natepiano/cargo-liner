@@ -7,17 +7,17 @@ use super::push::PushState;
 use crate::config::CargoPortConfig;
 use crate::constants::GIT_REMOTE_SUFFIX;
 use crate::project::git::branches;
+use crate::project::git::branches::HeadBranch;
 use crate::project::git::branches::ResolvedBranch;
-use crate::project::git::checkout;
+use crate::project::git::branches::TrackedRef;
 use crate::project::git::checkout::Comparison;
-use crate::project::git::checkout::TrackedRef;
-use crate::project::git::command;
-use crate::project::git::command::GitReadError;
 use crate::project::git::constants::GIT_GET_URL_ARG;
 use crate::project::git::constants::GIT_HEAD_REVSPEC_PREFIX;
 use crate::project::git::constants::GIT_REMOTE_COMMAND;
 use crate::project::git::constants::GIT_REMOTE_ORIGIN;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
+use crate::project::git::support;
+use crate::project::git::support::GitReadError;
 
 /// Whether a project is a plain clone or a fork (has an "upstream" remote).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -77,7 +77,7 @@ pub(super) struct RemoteResolveContext<'a> {
     pub(super) upstream_remote:   UpstreamRemote,
     pub(super) current_upstream:  &'a TrackedRef,
     pub(super) default_branch:    &'a ResolvedBranch,
-    pub(super) current_branch:    Option<&'a str>,
+    pub(super) current_branch:    HeadBranch<'a>,
     pub(super) cargo_port_config: &'a CargoPortConfig,
 }
 
@@ -86,7 +86,7 @@ pub(super) fn build_remote_info(
     name: &str,
     pushurl: Option<&str>,
 ) -> Result<RemoteInfo, GitReadError> {
-    let output = command::git_output_logged(
+    let output = support::git_output_logged(
         context.repo_root,
         &format!("remote_get_url_{name}"),
         &[GIT_REMOTE_COMMAND, GIT_GET_URL_ARG, name],
@@ -101,7 +101,7 @@ pub(super) fn build_remote_info(
         context.cargo_port_config,
     );
     let comparison = match &tracked_ref {
-        TrackedRef::Named(reference) => checkout::parse_ahead_behind(
+        TrackedRef::Named(reference) => support::parse_ahead_behind(
             context.repo_root,
             &format!("{GIT_HEAD_REVSPEC_PREFIX}{reference}"),
             &format!("tracked_{name}"),
@@ -128,7 +128,7 @@ pub(super) fn build_remote_info(
 }
 
 pub(super) fn list_remote_names(repo_root: &Path) -> Result<Vec<String>, GitReadError> {
-    let output = command::git_output_logged(repo_root, "remote", &[GIT_REMOTE_COMMAND])?;
+    let output = support::git_output_logged(repo_root, "remote", &[GIT_REMOTE_COMMAND])?;
     Ok(output
         .lines()
         .map(str::trim)

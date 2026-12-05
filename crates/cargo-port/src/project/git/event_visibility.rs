@@ -9,8 +9,6 @@ use ignore::Match;
 use ignore::gitignore::Gitignore;
 use ignore::gitignore::GitignoreBuilder;
 
-use super::command;
-use super::command::GitAnswer;
 use super::constants::GIT_CACHED_ARG;
 use super::constants::GIT_CONFIG_COMMAND;
 use super::constants::GIT_CORE_EXCLUDESFILE_KEY;
@@ -23,6 +21,8 @@ use super::constants::GIT_PATH_ARG;
 use super::constants::GIT_SHOW_ORIGIN_ARG;
 use super::constants::GIT_TYPE_BOOL_ARG;
 use super::discovery;
+use super::support;
+use super::support::GitAnswer;
 use crate::project::AbsolutePath;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -151,7 +151,7 @@ impl GitEventVisibilityCache {
 
 impl CheckoutEventVisibility {
     fn load(root: &AbsolutePath, git_dir: &AbsolutePath) -> Self {
-        let path_case = match command::git_answer_logged(
+        let path_case = match support::git_answer_logged(
             root,
             "watcher_ignore_case",
             &[
@@ -166,7 +166,7 @@ impl CheckoutEventVisibility {
             Ok(GitAnswer::Yes(output)) if output.trimmed() == "false" => GitPathCase::Sensitive,
             _ => GitPathCase::Unresolved,
         };
-        let tracked = command::git_output_logged(
+        let tracked = support::git_output_logged(
             root,
             "watcher_tracked_paths",
             &[GIT_LS_FILES_COMMAND, GIT_NULL_ARG, GIT_CACHED_ARG],
@@ -185,7 +185,7 @@ impl CheckoutEventVisibility {
         });
         let common_git_dir =
             discovery::resolve_common_git_dir(root).unwrap_or_else(|| git_dir.clone());
-        let global_file = match command::git_answer_logged(
+        let global_file = match support::git_answer_logged(
             root,
             "watcher_global_ignore",
             &[
@@ -344,7 +344,7 @@ fn default_config_paths() -> Vec<PathBuf> {
 
 fn include_config_sources(root: &Path, sources: &mut Vec<PathBuf>, global: &mut GitIgnoreRules) {
     // Git lists included configuration files. Unknown origins disable suppression.
-    match command::git_output_logged(
+    match support::git_output_logged(
         root,
         "watcher_config_sources",
         &[

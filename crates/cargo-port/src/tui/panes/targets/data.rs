@@ -6,6 +6,7 @@ use cargo_metadata::TargetKind;
 use ratatui::style::Color;
 
 use crate::project::AbsolutePath;
+use crate::project::CheckoutMetadataCoverage;
 use crate::project::RootItem;
 use crate::project::Visibility;
 use crate::project::WorkspaceMetadata;
@@ -382,7 +383,7 @@ fn lookup_targets_data_for_path(app: &App, abs_path: &AbsolutePath) -> TargetsDa
     let Ok(store) = handle.lock() else {
         return TargetsData::default();
     };
-    let Some(root) = store.containing_checkout_root(abs_path) else {
+    let CheckoutMetadataCoverage::Checkout(root) = store.containing_checkout_root(abs_path) else {
         return TargetsData::default();
     };
     let Some(workspace_metadata) = store.get(root) else {

@@ -1,5 +1,3 @@
-use super::git::LocalGitState;
-use super::git::Submodule;
 use crate::ci::CiRun;
 use crate::ci::OwnerRepo;
 
@@ -339,26 +337,4 @@ impl DiskMeasurement {
             Self::TotalOnly(total) | Self::Measured { total, .. } => Some(total),
         }
     }
-}
-
-/// Shared metadata for all project types (Rust and non-Rust).
-///
-/// Identity fields (`path`, `name`) live on each project struct directly —
-/// they must not be exposed through `info_mut()` to prevent accidental
-/// mutation of lookup keys.
-#[derive(Clone, Default)]
-pub(crate) struct ProjectInfo {
-    pub disk:            DiskMeasurement,
-    pub local_git_state: LocalGitState,
-    pub language_stats:  Option<LanguageStats>,
-    pub test_counts:     Option<TestCounts>,
-    pub visibility:      Visibility,
-    pub worktree_health: WorktreeHealth,
-    pub submodules:      Vec<Submodule>,
-}
-
-impl ProjectInfo {
-    #[cfg(test)]
-    #[expect(dead_code, reason = "Reserved for later-stage test helpers")]
-    pub(crate) fn for_tests() -> Self { Self::default() }
 }

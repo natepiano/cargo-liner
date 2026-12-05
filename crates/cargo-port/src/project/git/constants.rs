@@ -1,21 +1,21 @@
 // `GIT_HEAD`, `GIT_HEAD_REVSPEC_PREFIX` and the remote-name constants identify
 // checkout and tracking references.
-pub(super) const GIT_HEAD: &str = "HEAD";
+pub(in crate::project) const GIT_HEAD: &str = "HEAD";
 pub(super) const GIT_HEAD_REVSPEC_PREFIX: &str = "HEAD...";
 pub(super) const GIT_REMOTE_ORIGIN: &str = "origin";
 pub(super) const GIT_REMOTE_ORIGIN_PREFIX: &str = "origin/";
 pub(super) const GIT_REMOTE_UPSTREAM: &str = "upstream";
 
-// `command::git_command` launches `GIT_BINARY`; the command constants select
+// `support::git_command` launches `GIT_BINARY`; the command constants select
 // Git subcommands.
 pub(super) const GIT_BINARY: &str = "git";
 pub(super) const GIT_CONFIG_COMMAND: &str = "config";
 pub(super) const GIT_FOR_EACH_REF_COMMAND: &str = "for-each-ref";
-pub(super) const GIT_LS_TREE_COMMAND: &str = "ls-tree";
+pub(in crate::project) const GIT_LS_TREE_COMMAND: &str = "ls-tree";
 pub(super) const GIT_LOG_COMMAND: &str = "log";
 pub(super) const GIT_REMOTE_COMMAND: &str = "remote";
 pub(super) const GIT_REV_LIST_COMMAND: &str = "rev-list";
-pub(super) const GIT_REV_PARSE_COMMAND: &str = "rev-parse";
+pub(in crate::project) const GIT_REV_PARSE_COMMAND: &str = "rev-parse";
 pub(super) const GIT_SHOW_REF_COMMAND: &str = "show-ref";
 pub(super) const GIT_STATUS_COMMAND: &str = "status";
 pub(super) const GIT_SYMBOLIC_REF_COMMAND: &str = "symbolic-ref";
@@ -48,7 +48,7 @@ pub(super) const GIT_SHORT_HEAD_ARG: &str = "--short=8";
 pub(super) const GIT_STATUS_IGNORED_MATCHING_ARG: &str = "--ignored=matching";
 pub(super) const GIT_STATUS_PORCELAIN_V1_ARG: &str = "--porcelain=v1";
 pub(super) const GIT_STATUS_UNTRACKED_ALL_ARG: &str = "--untracked-files=all";
-pub(super) const GIT_VERIFY_ARG: &str = "--verify";
+pub(in crate::project) const GIT_VERIFY_ARG: &str = "--verify";
 
 // `GIT_BISECT_BAD_REF`, local/remote reference constants, `GIT_REFLOG_DIR`,
 // `GIT_SYMBOLIC_REF_PREFIX` and `GIT_TREE_SUBMODULE_MODE` identify Git metadata
@@ -64,7 +64,7 @@ pub(super) const GIT_REMOTE_HEAD_REF_SUFFIX: &str = "/HEAD";
 pub(super) const GIT_REMOTE_REF_PREFIX: &str = "refs/remotes/";
 /// The start of a `HEAD` file that names a ref, as in `ref: refs/heads/main`.
 pub(super) const GIT_SYMBOLIC_REF_PREFIX: &str = "ref: ";
-pub(super) const GIT_TREE_SUBMODULE_MODE: &str = "160000";
+pub(in crate::project) const GIT_TREE_SUBMODULE_MODE: &str = "160000";
 
 // `GIT_CHECK_IGNORE_COMMAND`, the change-probe commands and the status-code
 // constants let `checkout::read_git_status` classify a project path.
@@ -78,14 +78,14 @@ pub(super) const GIT_LITERAL_PATHSPEC_PREFIX: &str = ":(literal)";
 pub(super) const GIT_NAME_ONLY_ARG: &str = "--name-only";
 pub(super) const GIT_NO_EXT_DIFF_ARG: &str = "--no-ext-diff";
 pub(super) const GIT_OTHERS_ARG: &str = "--others";
-pub(super) const GIT_QUIET_SHORT_ARG: &str = "-q";
+pub(in crate::project) const GIT_QUIET_SHORT_ARG: &str = "-q";
 pub(super) const GIT_UNTRACKED_STATUS_CODE: &str = "??";
 
 // `GIT_SUBMODULE_BRANCH_KEY`, `GIT_SUBMODULE_PATH_KEY` and `GIT_SUBMODULE_URL_KEY`
 // select `.gitmodules` fields.
-pub(super) const GIT_SUBMODULE_BRANCH_KEY: &str = "branch";
-pub(super) const GIT_SUBMODULE_PATH_KEY: &str = "path";
-pub(super) const GIT_SUBMODULE_URL_KEY: &str = "url";
+pub(in crate::project) const GIT_SUBMODULE_BRANCH_KEY: &str = "branch";
+pub(in crate::project) const GIT_SUBMODULE_PATH_KEY: &str = "path";
+pub(in crate::project) const GIT_SUBMODULE_URL_KEY: &str = "url";
 
 // `GitEventVisibilityCache` reads tracked paths and configuration sources.
 pub(super) const GIT_LS_FILES_COMMAND: &str = "ls-files";

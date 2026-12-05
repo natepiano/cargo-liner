@@ -1,3 +1,5 @@
+mod ahead_behind;
+
 use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
@@ -7,6 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 
+pub(super) use ahead_behind::parse_ahead_behind;
 use tui_pane::PERF_LOG_TARGET;
 
 use super::constants::GIT_BINARY;
@@ -16,7 +19,7 @@ use crate::process_observation::DiskReadBytes;
 
 /// Standard output of a git command that exited 0.
 #[derive(Debug)]
-pub(super) struct GitStdout(String);
+pub(in crate::project) struct GitStdout(String);
 
 impl GitStdout {
     pub(super) fn nul_paths(&self) -> impl Iterator<Item = &Path> {
@@ -27,14 +30,7 @@ impl GitStdout {
     }
 
     pub(super) fn trimmed(&self) -> &str { self.0.trim() }
-    pub(super) fn lines(&self) -> impl Iterator<Item = &str> { self.0.lines() }
-}
-
-/// Why git gave no answer. The runner logs it once at warn with its operation.
-#[derive(Debug)]
-pub(super) struct GitReadError {
-    op:    String,
-    cause: GitReadCause,
+    pub(in crate::project) fn lines(&self) -> impl Iterator<Item = &str> { self.0.lines() }
 }
 
 #[derive(Debug)]
@@ -47,6 +43,13 @@ enum GitReadCause {
     Signalled,
     /// git exited 0, but its output did not parse.
     Unparsable,
+}
+
+/// Why git gave no answer. The runner logs it once at warn with its operation.
+#[derive(Debug)]
+pub(in crate::project) struct GitReadError {
+    op:    String,
+    cause: GitReadCause,
 }
 
 impl GitReadError {
@@ -80,7 +83,7 @@ impl Error for GitReadError {}
 
 /// A command whose documented exit 1 means "no".
 #[derive(Debug)]
-pub(super) enum GitAnswer {
+pub(in crate::project) enum GitAnswer {
     Yes(GitStdout),
     No,
 }
@@ -157,7 +160,7 @@ fn rejected(op: &str, output: &Output) -> GitReadError {
     GitReadError::logged(op, cause)
 }
 
-pub(super) fn git_output_logged(
+pub(in crate::project) fn git_output_logged(
     repo_root: &Path,
     op: &str,
     args: &[&str],
@@ -172,7 +175,7 @@ pub(super) fn git_output_logged(
     }
 }
 
-pub(super) fn git_answer_logged(
+pub(in crate::project) fn git_answer_logged(
     repo_root: &Path,
     op: &str,
     args: &[&str],
