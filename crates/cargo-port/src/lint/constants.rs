@@ -27,3 +27,10 @@ pub(super) const DEFER_EXIT_CODE: i32 = 75;
 /// `Blocking` word. Cargo prints nothing when it finally acquires the lock, so
 /// the next line that does not match is the acquire signal.
 pub(super) const FILE_LOCK_WAIT_MARKER: &str = "waiting for file lock";
+
+/// `record_env_unavailable` uses this name for the probe record.
+#[cfg(not(windows))]
+pub(super) const ENV_PROBE_NAME: &str = "direnv";
+/// `env_probe` runs a no-op to check whether direnv can start the shell.
+#[cfg(not(windows))]
+pub(super) const ENV_PROBE_COMMAND: &str = ":";

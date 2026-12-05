@@ -93,3 +93,6 @@ pub(crate) const XTERM_ANSI_COLORS: [(u8, u8, u8); 16] = [
 /// xterm channel levels for the 6x6x6 indexed color cube.
 #[cfg(any(test, feature = "contrast-test"))]
 pub(crate) const XTERM_CUBE_LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+
+#[cfg(not(windows))]
+pub(crate) const ENVRC: &str = ".envrc";

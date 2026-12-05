@@ -1,9 +1,12 @@
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
-
 use tui_pane::PERF_LOG_TARGET;
+#[cfg(not(windows))]
+use tui_pane::ShellEnvironment;
+use tui_pane::ascii_trimmed_filename_stem;
+use tui_pane::build_shell_command;
+use tui_pane::isolate_process_group;
+#[cfg(not(windows))]
+use tui_pane::shell_command_display;
+use tui_pane::shell_environment;
 
 use super::AbsolutePath;
 use super::Arc;
@@ -14,10 +17,8 @@ use super::BufReader;
 use super::CARGO_TOML;
 use super::CachedLintStatus;
 use super::ChildSlot;
-use super::Command;
 use super::DEFER_EXIT_CODE;
 use super::DateTime;
-use super::ENVRC;
 use super::ExitStatus;
 use super::FILE_LOCK_WAIT_MARKER;
 use super::FixedOffset;
@@ -50,18 +51,25 @@ use super::read_status_from_disk;
 use super::status;
 use super::supervisor::PauseState;
 use super::thread;
+#[cfg(all(test, not(windows)))]
+use crate::constants::ENVRC;
 use crate::lint::LintCommandDuration;
 use crate::lint::LintCommandExitCode;
 use crate::lint::LintRunDuration;
 use crate::lint::LintRunFinishTime;
+#[cfg(not(windows))]
+use crate::lint::constants::ENV_PROBE_COMMAND;
+#[cfg(not(windows))]
+use crate::lint::constants::ENV_PROBE_NAME;
+use crate::lint::history::CacheRetentionPolicy;
 
 pub(super) struct RunCommandsConfig<'a> {
-    pub(super) cache_root:       &'a Path,
-    pub(super) commands:         &'a [LintCommandConfig],
-    pub(super) cache_size_bytes: Option<u64>,
+    pub(super) cache_root:      &'a Path,
+    pub(super) commands:        &'a [LintCommandConfig],
+    pub(super) cache_retention: CacheRetentionPolicy,
     /// Checked between commands so a global or project pause kills the run
     /// mid-flight and leaves no terminal record.
-    pub(super) pause_state:      &'a PauseState,
+    pub(super) pause_state:     &'a PauseState,
 }
 
 /// How [`run_commands_for_project`] left the project.
@@ -96,10 +104,41 @@ impl From<ExitStatus> for CommandOutcome {
     }
 }
 
+enum CommandTermination {
+    Exited(i32),
+    TerminatedWithoutCode,
+    SpawnFailed,
+    WaitFailed,
+    ChildUnavailable,
+}
+
+impl CommandTermination {
+    const fn recorded_exit_code(&self) -> LintCommandExitCode {
+        match self {
+            Self::Exited(code) => LintCommandExitCode::Recorded(*code),
+            Self::TerminatedWithoutCode
+            | Self::SpawnFailed
+            | Self::WaitFailed
+            | Self::ChildUnavailable => LintCommandExitCode::NotRecorded,
+        }
+    }
+}
+
 struct CommandExecution {
     outcome:     CommandOutcome,
-    exit_code:   Option<i32>,
+    termination: CommandTermination,
     duration_ms: u64,
+}
+
+enum LintEnvironmentReadiness {
+    Ready,
+    #[cfg(not(windows))]
+    Unavailable(CommandExecution),
+}
+
+enum LintPhaseTransition {
+    Unchanged,
+    Changed(LintRunPhase),
 }
 
 /// Which of a command's two output pipes a scanned line arrived on. Each pipe
@@ -125,12 +164,12 @@ impl OutputStream {
 /// pipe's most recent line matched [`FILE_LOCK_WAIT_MARKER`]. The bitmask is an
 /// implementation detail; every method speaks `LintRunPhase`.
 #[derive(Clone, Default)]
-struct SharedPhase(Arc<AtomicU8>);
+struct LintPipeWaitState(Arc<AtomicU8>);
 
-impl SharedPhase {
+impl LintPipeWaitState {
     /// Records `phase` for `stream`, returning the combined phase only when it
     /// changed — the caller publishes on transitions, not on every line.
-    fn record(&self, stream: OutputStream, phase: LintRunPhase) -> Option<LintRunPhase> {
+    fn record(&self, stream: OutputStream, phase: LintRunPhase) -> LintPhaseTransition {
         let (before, after) = match phase {
             LintRunPhase::Blocked => {
                 let before = self.0.fetch_or(stream.bit(), Ordering::Relaxed);
@@ -142,14 +181,22 @@ impl SharedPhase {
             },
         };
         let after_phase = Self::phase(after);
-        (Self::phase(before) != after_phase).then_some(after_phase)
+        if Self::phase(before) == after_phase {
+            LintPhaseTransition::Unchanged
+        } else {
+            LintPhaseTransition::Changed(after_phase)
+        }
     }
 
     /// Clears both pipes as a command ends, returning the combined phase only
     /// when that was a change. A command killed while cargo was still waiting
     /// would otherwise leave the run stuck red.
-    fn clear(&self) -> Option<LintRunPhase> {
-        (self.0.swap(0, Ordering::Relaxed) != 0).then_some(LintRunPhase::Executing)
+    fn clear(&self) -> LintPhaseTransition {
+        if self.0.swap(0, Ordering::Relaxed) == 0 {
+            LintPhaseTransition::Unchanged
+        } else {
+            LintPhaseTransition::Changed(LintRunPhase::Executing)
+        }
     }
 
     const fn phase(mask: u8) -> LintRunPhase {
@@ -174,18 +221,18 @@ struct PhaseReporter {
     started_at:    DateTime<FixedOffset>,
     origin:        LintRunOrigin,
     background_tx: Sender<BackgroundMsg>,
-    phase:         SharedPhase,
+    phase:         LintPipeWaitState,
 }
 
 impl PhaseReporter {
     fn record(&self, stream: OutputStream, phase: LintRunPhase) {
-        if let Some(combined) = self.phase.record(stream, phase) {
+        if let LintPhaseTransition::Changed(combined) = self.phase.record(stream, phase) {
             self.publish(combined);
         }
     }
 
     fn clear(&self) {
-        if let Some(combined) = self.phase.clear() {
+        if let LintPhaseTransition::Changed(combined) = self.phase.clear() {
             self.publish(combined);
         }
     }
@@ -238,6 +285,33 @@ impl Drop for RunFinalizeGuard<'_> {
             );
         }
     }
+}
+
+enum CommandsResult {
+    AllPassed,
+    SomeFailed,
+    /// The environment probe failed, so no lint command ran. Reported apart
+    /// from `SomeFailed` because nothing examined the code.
+    #[cfg(not(windows))]
+    EnvUnavailable,
+    ProjectRemoved,
+    /// Lint was paused mid-run; the child was killed. The caller leaves no
+    /// terminal record so the project reverts to its prior status.
+    Interrupted,
+    /// A command exited with `DEFER_EXIT_CODE`; the commands after it did not
+    /// run.
+    Deferred,
+}
+
+/// The values every command in one lint run shares — everything
+/// [`run_command`] needs beyond the command line and its index.
+struct CommandContext<'a> {
+    project_root:  &'a Path,
+    manifest_path: &'a Path,
+    cache_root:    &'a Path,
+    output_dir:    &'a Path,
+    child_slot:    &'a ChildSlot,
+    reporter:      &'a PhaseReporter,
 }
 
 /// Remove `latest.json` only if it is still marked `Running`. Used to
@@ -318,7 +392,9 @@ pub(in crate::lint) fn write_latest_under(
     artifacts::write_latest_bytes_under(cache_root, project_root, &json)
 }
 
-/// `latest.json` as it was before a run, saved so a deferral can put it back.
+/// The bytes of `latest.json` as they are on disk, or
+/// `PriorLatestRecord::Absent` when the project has none. Paired with
+/// [`restore_latest_under`] to put a record back exactly.
 enum PriorLatestRecord {
     /// The project had no `latest.json`.
     Absent,
@@ -326,9 +402,7 @@ enum PriorLatestRecord {
     Bytes(Vec<u8>),
 }
 
-/// The bytes of `latest.json` as they are on disk, or
-/// `PriorLatestRecord::Absent` when the project has none. Paired with
-/// [`restore_latest_under`] to put a record back exactly.
+/// `latest.json` as it was before a run, saved so a deferral can put it back.
 fn read_latest_bytes_under(
     cache_root: &Path,
     project_root: &Path,
@@ -370,7 +444,7 @@ pub(super) fn run_commands_for_project(
 
     let cache_root = config.cache_root;
     let commands = config.commands;
-    let cache_size_bytes = config.cache_size_bytes;
+    let cache_retention = config.cache_retention;
     let output_dir = paths::output_dir_under(cache_root, project_root);
     std::fs::create_dir_all(&output_dir)?;
     let run_started = Instant::now();
@@ -409,7 +483,7 @@ pub(super) fn run_commands_for_project(
                 started_at,
                 origin,
                 background_tx: background_tx.clone(),
-                phase: SharedPhase::default(),
+                phase: LintPipeWaitState::default(),
             },
         },
         commands,
@@ -419,6 +493,7 @@ pub(super) fn run_commands_for_project(
     run.status = match result {
         CommandsResult::AllPassed => LintRunStatus::Passed,
         CommandsResult::SomeFailed => LintRunStatus::Failed,
+        #[cfg(not(windows))]
         CommandsResult::EnvUnavailable => LintRunStatus::EnvUnavailable,
         CommandsResult::ProjectRemoved => {
             let _ = artifacts::clear_latest_under(cache_root, project_root);
@@ -456,7 +531,7 @@ pub(super) fn run_commands_for_project(
         cache_root,
         project_root,
         run,
-        cache_size_bytes,
+        cache_retention,
         background_tx,
     )?;
     finalize.publish(status::read_status_under(cache_root, project_root));
@@ -473,7 +548,7 @@ fn write_terminal_run(
     cache_root: &Path,
     project_root: &Path,
     mut run: LintRun,
-    cache_size_bytes: Option<u64>,
+    cache_retention: CacheRetentionPolicy,
     background_tx: &Sender<BackgroundMsg>,
 ) -> io::Result<()> {
     match history::archive_run_output(cache_root, project_root, &run) {
@@ -485,7 +560,7 @@ fn write_terminal_run(
         ),
     }
     write_latest_under(cache_root, project_root, &run)?;
-    match history::append_history_under(cache_root, project_root, &run, cache_size_bytes) {
+    match history::append_history_under(cache_root, project_root, &run, cache_retention) {
         Ok(prune_stats) if prune_stats.runs_evicted > 0 => {
             let _ = background_tx.send(BackgroundMsg::LintCachePruned {
                 runs_evicted:    prune_stats.runs_evicted,
@@ -500,32 +575,6 @@ fn write_terminal_run(
         ),
     }
     Ok(())
-}
-
-enum CommandsResult {
-    AllPassed,
-    SomeFailed,
-    /// The environment probe failed, so no lint command ran. Reported apart
-    /// from `SomeFailed` because nothing examined the code.
-    EnvUnavailable,
-    ProjectRemoved,
-    /// Lint was paused mid-run; the child was killed. The caller leaves no
-    /// terminal record so the project reverts to its prior status.
-    Interrupted,
-    /// A command exited with `DEFER_EXIT_CODE`; the commands after it did not
-    /// run.
-    Deferred,
-}
-
-/// The values every command in one lint run shares — everything
-/// [`run_command`] needs beyond the command line and its index.
-struct CommandContext<'a> {
-    project_root:  &'a Path,
-    manifest_path: &'a Path,
-    cache_root:    &'a Path,
-    output_dir:    &'a Path,
-    child_slot:    &'a ChildSlot,
-    reporter:      &'a PhaseReporter,
 }
 
 fn execute_commands(
@@ -544,7 +593,10 @@ fn execute_commands(
     if pause_state.is_project_paused(&AbsolutePath::from(project_root)) {
         return Ok(CommandsResult::Interrupted);
     }
-    if let Some(execution) = env_probe(context)? {
+    #[cfg(windows)]
+    let LintEnvironmentReadiness::Ready = env_probe(context)?;
+    #[cfg(not(windows))]
+    if let LintEnvironmentReadiness::Unavailable(execution) = env_probe(context)? {
         record_env_unavailable(run, project_root, &execution);
         return Ok(CommandsResult::EnvUnavailable);
     }
@@ -588,10 +640,7 @@ fn execute_commands(
             command_run.status = command_status;
             command_run.duration_ms =
                 LintCommandDuration::MeasuredMilliseconds(execution.duration_ms);
-            command_run.exit_code = execution.exit_code.map_or(
-                LintCommandExitCode::NotRecorded,
-                LintCommandExitCode::Recorded,
-            );
+            command_run.exit_code = execution.termination.recorded_exit_code();
         }
         write_latest_under(context.cache_root, project_root, run)?;
     }
@@ -658,113 +707,22 @@ fn expand_lint_placeholders(
     expanded
 }
 
-/// Build the shell `Command` that runs a lint command line. `/bin/sh` does
-/// not exist on Windows (spawn fails with os error 3), so route through
-/// `cmd /C` there. The command is passed verbatim via `raw_arg`, wrapped in an
-/// outer quote pair: `cmd` strips the outer pair and preserves inner quotes
-/// (e.g. around a manifest path with spaces) that its default arg quoting
-/// would otherwise pass through to the program literally.
+/// Probe whether direnv can load the project's environment.
 ///
-/// On Unix a project carrying an `.envrc` runs through `direnv exec`, so the
-/// lint sees the same environment a terminal opened in that project would: a
-/// flake devShell's pkg-config and library paths, for one. cargo-port itself
-/// inherits only the environment of the shell that launched it, which is the
-/// wrong one for any project whose native dependencies come from its own
-/// devShell rather than the system. direnv is required in that case; when it
-/// cannot supply an environment the run stops at [`env_probe`] instead of
-/// reporting every command as a lint failure.
+/// A blocked `.envrc`, failed flake evaluation, missing input, or missing direnv can stop the
+/// shell. A failed shell exit can look like a Clippy finding even though Cargo never ran.
+/// Probe first to report the environment failure and skip the lint commands.
+/// `run_command` gives the probe the same process group and pause handling as a lint command.
+/// Its `direnv-latest.log` contains the error.
 #[cfg(windows)]
-fn lint_shell(command_line: &str, environment: ShellEnvironment, _: &Path) -> Command {
-    match environment {
-        ShellEnvironment::Inherited => {
-            let mut shell = Command::new("cmd");
-            shell.raw_arg(format!("/C \"{command_line}\""));
-            shell
-        },
-    }
+fn env_probe(_: &CommandContext<'_>) -> io::Result<LintEnvironmentReadiness> {
+    Ok(LintEnvironmentReadiness::Ready)
 }
 
 #[cfg(not(windows))]
-fn lint_shell(command_line: &str, environment: ShellEnvironment, project_root: &Path) -> Command {
-    match environment {
-        ShellEnvironment::Direnv => {
-            let mut direnv = Command::new("direnv");
-            direnv
-                .arg("exec")
-                .arg(project_root)
-                .arg("/bin/sh")
-                .arg("-c")
-                .arg(command_line);
-            direnv
-        },
-        ShellEnvironment::Inherited => {
-            let mut shell = Command::new("/bin/sh");
-            shell.arg("-c").arg(command_line);
-            shell
-        },
-    }
-}
-
-/// `shell_environment` returns `ShellEnvironment::Direnv` when lint commands
-/// need `direnv exec`, the one strategy whose environment can fail before any
-/// lint program runs. `ShellEnvironment::Inherited` uses the launching environment.
-/// `cmd.exe` has no direnv wrapper, so on Windows an `.envrc` changes nothing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShellEnvironment {
-    Inherited,
-    #[cfg(not(windows))]
-    Direnv,
-}
-
-#[cfg(windows)]
-const fn shell_environment(_: &Path) -> ShellEnvironment { ShellEnvironment::Inherited }
-
-#[cfg(not(windows))]
-fn shell_environment(project_root: &Path) -> ShellEnvironment {
-    if project_root.join(ENVRC).is_file() {
-        ShellEnvironment::Direnv
-    } else {
-        ShellEnvironment::Inherited
-    }
-}
-
-/// Name of the environment probe in the run record, and the shell no-op it
-/// runs. `:` exits 0 without doing anything, so the probe measures only
-/// whether `direnv exec` can build the environment and hand it to `/bin/sh`.
-const ENV_PROBE_NAME: &str = "direnv";
-const ENV_PROBE_COMMAND: &str = ":";
-
-/// The command line as it is actually spawned, read back off the `Command`
-/// that [`lint_shell`] builds so the run record cannot drift from what ran.
-fn spawned_display(command_line: &str, project_root: &Path) -> String {
-    let shell = lint_shell(command_line, shell_environment(project_root), project_root);
-    std::iter::once(shell.get_program())
-        .chain(shell.get_args())
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Run the environment probe for a `direnv` project, returning `None` when the
-/// environment loaded and the lints can proceed.
-///
-/// Without this, a direnv that refuses — a blocked `.envrc`, a flake that fails
-/// to evaluate, a missing flake input, direnv not installed — makes every lint
-/// command exit nonzero, which is the same exit clippy uses to report findings.
-/// The whole project turns red and the log says nothing about cargo, because
-/// cargo never ran. One no-op command separates the two: if the environment
-/// cannot be built, nothing after it would have measured the code anyway.
-///
-/// The probe goes through [`run_command`], so it shares the process group, the
-/// pause handling and the log file every other command gets; its log holds
-/// direnv's own error text under the name `direnv-latest.log`.
-#[cfg(windows)]
-fn env_probe(_: &CommandContext<'_>) -> io::Result<Option<CommandExecution>> { Ok(None) }
-
-#[cfg(not(windows))]
-fn env_probe(context: &CommandContext<'_>) -> io::Result<Option<CommandExecution>> {
+fn env_probe(context: &CommandContext<'_>) -> io::Result<LintEnvironmentReadiness> {
     match shell_environment(context.project_root) {
-        ShellEnvironment::Inherited => return Ok(None),
+        ShellEnvironment::Inherited => return Ok(LintEnvironmentReadiness::Ready),
         ShellEnvironment::Direnv => {},
     }
     let probe = LintCommandConfig {
@@ -773,8 +731,10 @@ fn env_probe(context: &CommandContext<'_>) -> io::Result<Option<CommandExecution
     };
     let execution = run_command(context, &probe, 0)?;
     Ok(match execution.outcome {
-        CommandOutcome::Passed => None,
-        CommandOutcome::Failed | CommandOutcome::Deferred => Some(execution),
+        CommandOutcome::Passed => LintEnvironmentReadiness::Ready,
+        CommandOutcome::Failed | CommandOutcome::Deferred => {
+            LintEnvironmentReadiness::Unavailable(execution)
+        },
     })
 }
 
@@ -782,6 +742,7 @@ fn env_probe(context: &CommandContext<'_>) -> io::Result<Option<CommandExecution
 /// the probe first, carrying direnv's output in its log, then every configured
 /// command marked `Skipped` — none of them ran, and none of them has a log from
 /// this run to open.
+#[cfg(not(windows))]
 fn record_env_unavailable(run: &mut LintRun, project_root: &Path, execution: &CommandExecution) {
     for command in &mut run.commands {
         command.status = LintCommandStatus::Skipped;
@@ -792,27 +753,14 @@ fn record_env_unavailable(run: &mut LintRun, project_root: &Path, execution: &Co
         0,
         LintCommand {
             name:        ENV_PROBE_NAME.to_string(),
-            command:     spawned_display(ENV_PROBE_COMMAND, project_root),
+            command:     shell_command_display(ENV_PROBE_COMMAND, project_root),
             status:      LintCommandStatus::Failed,
             duration_ms: LintCommandDuration::MeasuredMilliseconds(execution.duration_ms),
-            exit_code:   execution.exit_code.map_or(
-                LintCommandExitCode::NotRecorded,
-                LintCommandExitCode::Recorded,
-            ),
+            exit_code:   execution.termination.recorded_exit_code(),
             log_file:    format!("{ENV_PROBE_NAME}-latest.log"),
         },
     );
 }
-
-/// Make the lint command its own process-group leader (group id == child pid)
-/// so a pause can signal the whole group. Mirrors the example runner's
-/// `isolate_example_process`. No-op on non-Unix, where group kill is
-/// unavailable and a plain `Child::kill` is the fallback.
-#[cfg(unix)]
-fn isolate_lint_process(command: &mut Command) { command.process_group(0); }
-
-#[cfg(not(unix))]
-fn isolate_lint_process(_: &mut Command) {}
 
 /// Drains one of a command's output pipes, returning its bytes verbatim for the
 /// log while reporting file-lock waits as they arrive. Reading a line at a time
@@ -866,7 +814,7 @@ fn run_command(
         context.manifest_path,
         output_dir,
     );
-    let mut shell = lint_shell(&expanded, shell_environment(project_root), project_root);
+    let mut shell = build_shell_command(&expanded, shell_environment(project_root), project_root);
     shell
         .current_dir(project_root)
         .env("PROJECT_DIR", project_root)
@@ -875,14 +823,12 @@ fn run_command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // `isolate_lint_process` makes `shell` lead a process group so pause
-    // handling can stop `/bin/sh` and its cargo/rustc descendants.
-    // `Child::kill` alone would only signal the shell, leaving descendants
-    // running and the lint uncancelled.
-    isolate_lint_process(&mut shell);
+    // `isolate_process_group` lets pause handling stop the shell and its descendants.
+    // `Child::kill` alone would leave the lint descendants running.
+    isolate_process_group(&mut shell);
     let spawn_result = shell.spawn();
 
-    let (outcome, exit_code, bytes) = match spawn_result {
+    let (outcome, termination, bytes) = match spawn_result {
         Ok(mut child) => {
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
@@ -905,10 +851,17 @@ fn run_command(
             let taken = child_slot.lock().ok().and_then(|mut slot| slot.take());
             match taken {
                 Some(mut child) => match child.wait() {
-                    Ok(status) => (CommandOutcome::from(status), status.code(), bytes),
+                    Ok(status) => (
+                        CommandOutcome::from(status),
+                        status.code().map_or(
+                            CommandTermination::TerminatedWithoutCode,
+                            CommandTermination::Exited,
+                        ),
+                        bytes,
+                    ),
                     Err(err) => (
                         CommandOutcome::Failed,
-                        None,
+                        CommandTermination::WaitFailed,
                         format!(
                             "failed to await lint command '{}': {err}\n",
                             command.command
@@ -916,12 +869,16 @@ fn run_command(
                         .into_bytes(),
                     ),
                 },
-                None => (CommandOutcome::Failed, None, bytes),
+                None => (
+                    CommandOutcome::Failed,
+                    CommandTermination::ChildUnavailable,
+                    bytes,
+                ),
             }
         },
         Err(err) => (
             CommandOutcome::Failed,
-            None,
+            CommandTermination::SpawnFailed,
             format!(
                 "failed to spawn lint command '{}': {err}\n",
                 command.command
@@ -937,7 +894,7 @@ fn run_command(
     cache_size_index::apply_write_delta(context.cache_root, old_size, new_size);
     Ok(CommandExecution {
         outcome,
-        exit_code,
+        termination,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
 }
@@ -947,26 +904,12 @@ fn command_log_name(label: CommandLabel<'_>, index: usize) -> String {
         CommandLabel::Automatic => format!("command-{}", index + 1),
         CommandLabel::Explicit(name) => name.to_string(),
     };
-    let sanitized = sanitize_name(&base);
+    let sanitized = ascii_trimmed_filename_stem(&base);
     if sanitized.is_empty() {
         format!("command-{}", index + 1)
     } else {
         sanitized
     }
-}
-
-fn sanitize_name(name: &str) -> String {
-    let sanitized: String = name
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    sanitized.trim_matches('-').to_string()
 }
 
 #[cfg(test)]
@@ -1012,10 +955,10 @@ mod tests {
             project_dir.path(),
             "~/rust/demo",
             &RunCommandsConfig {
-                cache_root:       cache_root.as_path(),
-                commands:         &commands,
-                cache_size_bytes: None,
-                pause_state:      &pause_state,
+                cache_root:      cache_root.as_path(),
+                commands:        &commands,
+                cache_retention: CacheRetentionPolicy::Unlimited,
+                pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &tx,
@@ -1054,13 +997,19 @@ mod tests {
         (cache_dir, project_dir, cache_root)
     }
 
+    #[derive(Debug, PartialEq)]
+    enum LastPublishedLintStatus {
+        NoPublication,
+        Published(LintStatus),
+    }
+
     /// Run `commands` once and return the attempt with the last status it
     /// published.
     fn run_once(
         project_root: &Path,
         cache_root: &Path,
         commands: &[LintCommandConfig],
-    ) -> (RunAttempt, Option<LintStatus>) {
+    ) -> (RunAttempt, LastPublishedLintStatus) {
         let (tx, rx) = channel::unbounded();
         let pause_state = PauseState::default();
         let run_attempt = run_commands_for_project(
@@ -1069,7 +1018,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root,
                 commands,
-                cache_size_bytes: None,
+                cache_retention: CacheRetentionPolicy::Unlimited,
                 pause_state: &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1084,7 +1033,11 @@ mod tests {
                 BackgroundMsg::LintStatus { status, .. } => Some(status),
                 _ => None,
             })
-            .last();
+            .last()
+            .map_or(
+                LastPublishedLintStatus::NoPublication,
+                LastPublishedLintStatus::Published,
+            );
         (run_attempt, last_status)
     }
 
@@ -1116,7 +1069,10 @@ mod tests {
         );
 
         assert_eq!(run_attempt, RunAttempt::Deferred);
-        assert_eq!(last_status, Some(LintStatus::Waiting));
+        assert_eq!(
+            last_status,
+            LastPublishedLintStatus::Published(LintStatus::Waiting)
+        );
         assert_eq!(
             std::fs::read(&latest_path).expect("read latest"),
             prior_latest,
@@ -1162,7 +1118,7 @@ mod tests {
             started_at:    Local::now().fixed_offset(),
             origin:        LintRunOrigin::Normal,
             background_tx: background_tx.clone(),
-            phase:         SharedPhase::default(),
+            phase:         LintPipeWaitState::default(),
         }
     }
 
@@ -1270,10 +1226,10 @@ mod tests {
             project_dir.path(),
             "~/rust/demo",
             &RunCommandsConfig {
-                cache_root:       cache_root.as_path(),
-                commands:         &commands,
-                cache_size_bytes: None,
-                pause_state:      &pause_state,
+                cache_root:      cache_root.as_path(),
+                commands:        &commands,
+                cache_retention: CacheRetentionPolicy::Unlimited,
+                pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &background_tx,
@@ -1323,10 +1279,10 @@ mod tests {
             project_dir.path(),
             "~/rust/demo",
             &RunCommandsConfig {
-                cache_root:       cache_root.as_path(),
-                commands:         &commands,
-                cache_size_bytes: None,
-                pause_state:      &pause_state,
+                cache_root:      cache_root.as_path(),
+                commands:        &commands,
+                cache_retention: CacheRetentionPolicy::Unlimited,
+                pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &tx,
@@ -1378,21 +1334,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(windows))]
-    #[test]
-    fn a_project_without_an_envrc_skips_the_probe() {
-        let project_dir = tempfile::tempdir().expect("tempdir");
-        assert_eq!(
-            shell_environment(project_dir.path()),
-            ShellEnvironment::Inherited
-        );
-        write_unloadable_envrc(project_dir.path());
-        assert_eq!(
-            shell_environment(project_dir.path()),
-            ShellEnvironment::Direnv
-        );
-    }
-
     #[test]
     fn skips_non_projects_before_writing_status() {
         let cache_dir = tempfile::tempdir().expect("tempdir");
@@ -1408,10 +1349,10 @@ mod tests {
             project_dir.path(),
             "~/rust/demo",
             &RunCommandsConfig {
-                cache_root:       cache_dir.path(),
-                commands:         &commands,
-                cache_size_bytes: None,
-                pause_state:      &pause_state,
+                cache_root:      cache_dir.path(),
+                commands:        &commands,
+                cache_retention: CacheRetentionPolicy::Unlimited,
+                pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &tx,

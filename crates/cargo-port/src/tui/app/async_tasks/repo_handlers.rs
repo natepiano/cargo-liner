@@ -14,6 +14,7 @@ use crate::ci;
 use crate::ci::OwnerRepo;
 use crate::http::HttpClient;
 use crate::http::PullRequestFetch;
+use crate::http::RepoMetadataAvailability;
 use crate::http::ServiceSignal;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
@@ -41,6 +42,8 @@ use crate::scan::BackgroundMsg;
 use crate::scan::CachedRepoData;
 use crate::scan::CiFetchResult;
 use crate::scan::RepoCache;
+use crate::scan::RepoCacheLookup;
+use crate::scan::RepoMetaInfo;
 use crate::tui::app::App;
 use crate::tui::app::tree_mutation::LeafReplacementOutcome;
 use crate::tui::panes::DetailCacheState;
@@ -78,8 +81,9 @@ impl App {
         let repo_url = repo_url.to_string();
         let ci_run_count = self.config.ci_run_count();
         thread::spawn(move || {
-            let mut data =
-                scan::load_cached_repo_data(&repo_cache, &owner_repo).unwrap_or_else(|| {
+            let mut data = match scan::load_cached_repo_data(&repo_cache, &owner_repo) {
+                RepoCacheLookup::Hit(data) => data,
+                RepoCacheLookup::Miss | RepoCacheLookup::Poisoned => {
                     let _ = sender.send(BackgroundMsg::RepoFetchQueued {
                         repo: owner_repo.clone(),
                     });
@@ -105,7 +109,8 @@ impl App {
                     };
                     scan::store_cached_repo_data(&repo_cache, &owner_repo, data.clone());
                     data
-                });
+                },
+            };
             if data.pr_data.needs_fetch() {
                 let _ = sender.send(BackgroundMsg::RepoFetchQueued {
                     repo: owner_repo.clone(),
@@ -146,11 +151,12 @@ impl App {
                 repo: owner_repo.clone(),
                 data: data.pr_data,
             });
-            if let Some(meta) = data.meta {
+            if let RepoMetadataAvailability::Loaded(RepoMetaInfo { stars, description }) = data.meta
+            {
                 let _ = sender.send(BackgroundMsg::RepoMeta {
                     path,
-                    stars: meta.stars,
-                    description: meta.description,
+                    stars,
+                    description: description.into(),
                 });
             }
             // Send `BackgroundMsg::RepoFetchComplete` from the always-run tail so
@@ -801,7 +807,8 @@ fn fetch_pull_requests_for_check_poll(
     (Some(data), signal)
 }
 fn store_polled_pull_request_data(repo_cache: &RepoCache, repo: &OwnerRepo, data: &ProjectPrData) {
-    let Some(mut cached_repo_data) = scan::load_cached_repo_data(repo_cache, repo) else {
+    let RepoCacheLookup::Hit(mut cached_repo_data) = scan::load_cached_repo_data(repo_cache, repo)
+    else {
         return;
     };
     cached_repo_data.pr_data = data.clone();

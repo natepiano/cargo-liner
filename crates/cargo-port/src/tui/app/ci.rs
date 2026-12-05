@@ -5,6 +5,7 @@ use std::path::Path;
 use super::App;
 use crate::ci;
 use crate::ci::CiRun;
+use crate::http::RepoMetadataAvailability;
 use crate::project::AbsolutePath;
 use crate::project::CiPagination;
 use crate::project::GithubRunCount;
@@ -14,6 +15,7 @@ use crate::project::ProjectPrData;
 use crate::scan;
 use crate::scan::CachedRepoData;
 use crate::scan::CiFetchResult;
+use crate::scan::RepoCacheLookup;
 use crate::tui::panes::CiFetchKind;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,12 +145,14 @@ impl App {
 
         self.ci.viewport.set_pos(merged.len());
         if let Some(repo) = self.project_list.owner_repo_for_path_inner(&absolute_path) {
-            let cached_repo_data = scan::load_cached_repo_data(&self.net.github.fetch_cache, &repo);
-            let repo_meta_info = cached_repo_data
-                .as_ref()
-                .and_then(|cached| cached.meta.clone());
-            let project_pr_data =
-                cached_repo_data.map_or(ProjectPrData::Unfetched, |cached| cached.pr_data);
+            let (repo_meta_info, project_pr_data) =
+                match scan::load_cached_repo_data(&self.net.github.fetch_cache, &repo) {
+                    RepoCacheLookup::Hit(cached) => (cached.meta, cached.pr_data),
+                    RepoCacheLookup::Miss | RepoCacheLookup::Poisoned => (
+                        RepoMetadataAvailability::Unavailable,
+                        ProjectPrData::Unfetched,
+                    ),
+                };
             scan::store_cached_repo_data(
                 &self.net.github.fetch_cache,
                 &repo,

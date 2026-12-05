@@ -64,6 +64,7 @@ pub(crate) const CARGO_TOML: &str = "Cargo.toml";
 /// direnv's per-directory environment file; a project carrying one has its
 /// lint commands run through `direnv exec` so they see the same environment a
 /// terminal opened there would.
+#[cfg(all(test, not(windows)))]
 pub(crate) const ENVRC: &str = ".envrc";
 pub(crate) const DOT_CARGO_DIR: &str = ".cargo";
 pub(crate) const GIT_DIR: &str = ".git";

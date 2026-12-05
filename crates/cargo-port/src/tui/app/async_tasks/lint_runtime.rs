@@ -144,19 +144,12 @@ impl App {
         if startup_effect == StartupEffect::Suppressed {
             return;
         }
-        let cache_size_bytes = self
-            .config
-            .current()
-            .lint
-            .cache_size_bytes()
-            .unwrap_or(None);
         let sender = self.background.background_sender();
         let handle = self.net.http_client().handle;
         handle.spawn(async move {
-            let cache_usage =
-                tokio::task::spawn_blocking(move || lint::retained_cache_usage(cache_size_bytes))
-                    .await
-                    .unwrap_or_default();
+            let cache_usage = tokio::task::spawn_blocking(lint::retained_cache_usage)
+                .await
+                .unwrap_or_default();
             let _ = sender.send(BackgroundMsg::LintCacheUsage { usage: cache_usage });
         });
     }

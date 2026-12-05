@@ -3,12 +3,12 @@ use std::collections::HashSet;
 
 use super::background;
 use super::cache_dir;
-use super::discovery::RepoMetaInfo;
 use crate::ci;
 use crate::ci::CiRun;
 use crate::ci::GhRun;
 use crate::constants::NO_MORE_RUNS_MARKER;
 use crate::http::HttpClient;
+use crate::http::RepoMetadataAvailability;
 use crate::http::ServiceSignal;
 use crate::http::WorkflowRunWindow;
 use crate::project::AbsolutePath;
@@ -106,7 +106,7 @@ fn fetch_recent_runs(
     owner: &str,
     repo: &str,
     gh_runs: &[GhRun],
-) -> (Vec<CiRun>, Option<RepoMetaInfo>, Option<ServiceSignal>) {
+) -> (Vec<CiRun>, RepoMetadataAvailability, Option<ServiceSignal>) {
     let mut result: Vec<CiRun> = Vec::with_capacity(gh_runs.len());
 
     // `load_cached_run` partitions cached `CiRun` hits from `uncached` misses.
@@ -174,7 +174,11 @@ pub(crate) fn fetch_ci_runs_cached(
     owner: &str,
     repo: &str,
     count: u32,
-) -> (CiFetchResult, Option<RepoMetaInfo>, Option<ServiceSignal>) {
+) -> (
+    CiFetchResult,
+    RepoMetadataAvailability,
+    Option<ServiceSignal>,
+) {
     let (gh_list, list_signal) =
         client.list_runs(owner, repo, None, count, WorkflowRunWindow::Unrestricted);
     let (result, meta, detail_signal) = complete_ci_fetch(
@@ -221,8 +225,14 @@ pub(crate) fn fetch_older_runs(
 fn complete_ci_fetch(
     reply: Option<(Vec<GhRun>, u32)>,
     cached: Vec<CiRun>,
-    fetch_details: impl FnOnce(&[GhRun]) -> (Vec<CiRun>, Option<RepoMetaInfo>, Option<ServiceSignal>),
-) -> (CiFetchResult, Option<RepoMetaInfo>, Option<ServiceSignal>) {
+    fetch_details: impl FnOnce(
+        &[GhRun],
+    ) -> (Vec<CiRun>, RepoMetadataAvailability, Option<ServiceSignal>),
+) -> (
+    CiFetchResult,
+    RepoMetadataAvailability,
+    Option<ServiceSignal>,
+) {
     let (listed, total) = match reply {
         Some((runs, total)) => (runs, Some(total)),
         None => (Vec::new(), None),
@@ -274,8 +284,9 @@ mod tests {
                 .rev()
                 .map(|run| run.run_id)
                 .collect::<Vec<_>>();
-            let (result, _, _) =
-                complete_ci_fetch(Some((Vec::new(), 0)), cached, |_| (Vec::new(), None, None));
+            let (result, _, _) = complete_ci_fetch(Some((Vec::new(), 0)), cached, |_| {
+                (Vec::new(), RepoMetadataAvailability::Unavailable, None)
+            });
             assert_eq!(
                 match result {
                     CiFetchResult::Loaded { runs, github_total } => Some((
@@ -293,7 +304,9 @@ mod tests {
     fn failed_ci_request_keeps_cached_runs_without_a_count() {
         for cached in [vec![run(8)], Vec::new()] {
             let expected_ids = cached.iter().map(|run| run.run_id).collect::<Vec<_>>();
-            let (result, _, _) = complete_ci_fetch(None, cached, |_| (Vec::new(), None, None));
+            let (result, _, _) = complete_ci_fetch(None, cached, |_| {
+                (Vec::new(), RepoMetadataAvailability::Unavailable, None)
+            });
             assert_eq!(
                 match result {
                     CiFetchResult::CacheOnly(runs) =>
@@ -310,7 +323,7 @@ mod tests {
         for cached in [vec![run(8)], Vec::new()] {
             let expected_ids = cached.iter().map(|run| run.run_id).collect::<Vec<_>>();
             let (result, _, _) = complete_ci_fetch(Some((Vec::new(), 2104)), cached, |_| {
-                (Vec::new(), None, None)
+                (Vec::new(), RepoMetadataAvailability::Unavailable, None)
             });
             assert_eq!(
                 match result {

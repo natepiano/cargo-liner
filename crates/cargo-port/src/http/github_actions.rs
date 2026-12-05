@@ -13,9 +13,36 @@ use super::constants::GITHUB_GRAPHQL_STARGAZER_COUNT_KEY;
 use super::constants::GITHUB_PR_PAGE_SIZE;
 use crate::ci::GhRun;
 use crate::ci::GqlCheckRun;
-use crate::scan::RepoMetaInfo;
 
-pub(crate) type GitHubJobsAndMeta = (HashMap<u64, Vec<GqlCheckRun>>, Option<RepoMetaInfo>);
+#[derive(Clone)]
+pub(crate) enum RepoMetadataDescription {
+    NotProvided,
+    Text(String),
+}
+
+impl From<RepoMetadataDescription> for Option<String> {
+    fn from(description: RepoMetadataDescription) -> Self {
+        match description {
+            RepoMetadataDescription::NotProvided => None,
+            RepoMetadataDescription::Text(text) => Some(text),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct RepoMetaInfo {
+    pub stars:       u64,
+    pub description: RepoMetadataDescription,
+}
+
+#[derive(Clone, Default)]
+pub(crate) enum RepoMetadataAvailability {
+    Loaded(RepoMetaInfo),
+    #[default]
+    Unavailable,
+}
+
+pub(crate) type GitHubJobsAndMeta = (HashMap<u64, Vec<GqlCheckRun>>, RepoMetadataAvailability);
 #[derive(Deserialize)]
 struct GhRunsResponse {
     total_count:   u32,
@@ -127,15 +154,23 @@ impl HttpClient {
         };
 
         // Build `RepoMetaInfo` from the `GITHUB_GRAPHQL_REPO_KEY` object.
-        let repo_meta_info = data.get(GITHUB_GRAPHQL_REPO_KEY).and_then(|r| {
-            let stars = r.get(GITHUB_GRAPHQL_STARGAZER_COUNT_KEY)?.as_u64()?;
-            let description = r
-                .get(GITHUB_GRAPHQL_DESCRIPTION_KEY)
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(String::from);
-            Some(RepoMetaInfo { stars, description })
-        });
+        let repo_meta_info = data
+            .get(GITHUB_GRAPHQL_REPO_KEY)
+            .and_then(|r| {
+                let stars = r.get(GITHUB_GRAPHQL_STARGAZER_COUNT_KEY)?.as_u64()?;
+                let description = r
+                    .get(GITHUB_GRAPHQL_DESCRIPTION_KEY)
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map_or(RepoMetadataDescription::NotProvided, |text| {
+                        RepoMetadataDescription::Text(text.to_string())
+                    });
+                Some(RepoMetaInfo { stars, description })
+            })
+            .map_or(
+                RepoMetadataAvailability::Unavailable,
+                RepoMetadataAvailability::Loaded,
+            );
 
         // Decode `GqlRunNode` values and index their check runs by `database_id`.
         let jobs = data.as_object().map_or_default(|obj| {

@@ -67,6 +67,7 @@ use crate::lint;
 use crate::lint::LintRunDuration;
 #[cfg(test)]
 use crate::lint::LintRunFinishTime;
+use crate::lint::history::CacheRetentionPolicy;
 #[cfg(unix)]
 use crate::support;
 
@@ -142,7 +143,13 @@ fn spawn_with_timing(
     }
 
     let cache_root = cache_paths::lint_runs_root_for(cargo_port_config);
-    let cache_size_bytes = cargo_port_config.lint.cache_size_bytes().unwrap_or(None);
+    let cache_retention = cargo_port_config
+        .lint
+        .cache_size_bytes()
+        .unwrap_or(None)
+        .map_or(CacheRetentionPolicy::Unlimited, |bytes| {
+            CacheRetentionPolicy::Limited { bytes }
+        });
     let lint = cargo_port_config.lint.clone();
     let (supervisor_sender, supervisor_receiver) = mpsc::channel();
     let pause_state = Arc::new(PauseState::default());
@@ -152,7 +159,7 @@ fn spawn_with_timing(
             &supervisor_receiver,
             &cache_root,
             &lint,
-            cache_size_bytes,
+            cache_retention,
             &background_tx,
             &supervisor_pause_state,
             timing,
@@ -177,7 +184,7 @@ fn supervisor_loop(
     supervisor_receiver: &StdReceiver<SupervisorMsg>,
     cache_root: &AbsolutePath,
     lint: &LintConfig,
-    cache_size_bytes: Option<u64>,
+    cache_retention: CacheRetentionPolicy,
     background_tx: &Sender<BackgroundMsg>,
     pause_state: &Arc<PauseState>,
     timing: LintTiming,
@@ -195,7 +202,7 @@ fn supervisor_loop(
     let worker_config = WorkerConfig {
         cache_root: cache_root.clone(),
         commands: lint.resolved_commands(),
-        cache_size_bytes,
+        cache_retention,
         status_cache: Arc::clone(&status_cache),
         pause_state: Arc::clone(pause_state),
         catch_up: Arc::clone(&catch_up),
@@ -456,17 +463,17 @@ impl From<&LintConfig> for LintTiming {
 
 /// Shared configuration for spawning lint workers.
 pub(super) struct WorkerConfig {
-    pub(super) cache_root:       AbsolutePath,
-    pub(super) commands:         Vec<LintCommandConfig>,
-    pub(super) cache_size_bytes: Option<u64>,
-    pub(super) status_cache:     Arc<Mutex<HashMap<String, CachedLintStatus>>>,
+    pub(super) cache_root:      AbsolutePath,
+    pub(super) commands:        Vec<LintCommandConfig>,
+    pub(super) cache_retention: CacheRetentionPolicy,
+    pub(super) status_cache:    Arc<Mutex<HashMap<String, CachedLintStatus>>>,
     /// Every worker reads this before starting a run and bails mid-run when a
     /// global or project pause kills its child.
-    pub(super) pause_state:      Arc<PauseState>,
+    pub(super) pause_state:     Arc<PauseState>,
     /// Projects whose runs were killed or whose triggers arrived while paused.
     /// Drained on resume to re-dispatch the catch-up runs.
-    pub(super) catch_up:         Arc<Mutex<HashSet<AbsolutePath>>>,
-    pub(super) timing:           LintTiming,
+    pub(super) catch_up:        Arc<Mutex<HashSet<AbsolutePath>>>,
+    pub(super) timing:          LintTiming,
 }
 
 /// Whether a freshly spawned worker runs a lint immediately or waits idle for
@@ -742,20 +749,20 @@ fn resume_catch_up_workers(
 /// worker thread, which drives [`WorkerContext::run`] until the channel closes
 /// or `stop` is set.
 struct WorkerContext {
-    project_root:     AbsolutePath,
-    project_label:    String,
-    cache_root:       AbsolutePath,
-    commands:         Vec<LintCommandConfig>,
-    cache_size_bytes: Option<u64>,
-    status_cache:     Arc<Mutex<HashMap<String, CachedLintStatus>>>,
-    child_slot:       ChildSlot,
-    background_tx:    Sender<BackgroundMsg>,
-    pause_state:      Arc<PauseState>,
-    catch_up:         Arc<Mutex<HashSet<AbsolutePath>>>,
-    stop:             Arc<AtomicBool>,
-    trigger_rx:       StdReceiver<DispatchedTrigger>,
-    start:            WorkerStart,
-    timing:           LintTiming,
+    project_root:    AbsolutePath,
+    project_label:   String,
+    cache_root:      AbsolutePath,
+    commands:        Vec<LintCommandConfig>,
+    cache_retention: CacheRetentionPolicy,
+    status_cache:    Arc<Mutex<HashMap<String, CachedLintStatus>>>,
+    child_slot:      ChildSlot,
+    background_tx:   Sender<BackgroundMsg>,
+    pause_state:     Arc<PauseState>,
+    catch_up:        Arc<Mutex<HashSet<AbsolutePath>>>,
+    stop:            Arc<AtomicBool>,
+    trigger_rx:      StdReceiver<DispatchedTrigger>,
+    start:           WorkerStart,
+    timing:          LintTiming,
 }
 
 /// What [`WorkerContext::claim_run`] decided for one scheduled run.
@@ -953,10 +960,10 @@ impl WorkerContext {
             &self.project_root,
             &self.project_label,
             &RunCommandsConfig {
-                cache_root:       &self.cache_root,
-                commands:         &self.commands,
-                cache_size_bytes: self.cache_size_bytes,
-                pause_state:      &self.pause_state,
+                cache_root:      &self.cache_root,
+                commands:        &self.commands,
+                cache_retention: self.cache_retention,
+                pause_state:     &self.pause_state,
             },
             &self.status_cache,
             &self.background_tx,
@@ -996,7 +1003,7 @@ fn spawn_project_worker(
         project_label,
         cache_root: config.cache_root.clone(),
         commands: config.commands.clone(),
-        cache_size_bytes: config.cache_size_bytes,
+        cache_retention: config.cache_retention,
         status_cache: Arc::clone(&config.status_cache),
         child_slot: Arc::clone(&child),
         background_tx,
@@ -1622,13 +1629,13 @@ mod tests {
             project_dir.path(),
             "~/rust/demo",
             &RunCommandsConfig {
-                cache_root:       cache_root.as_path(),
-                commands:         &[LintCommandConfig {
+                cache_root:      cache_root.as_path(),
+                commands:        &[LintCommandConfig {
                     name:    "policy".to_string(),
                     command: format!("exit {DEFER_EXIT_CODE}"),
                 }],
-                cache_size_bytes: None,
-                pause_state:      &pause_state,
+                cache_retention: CacheRetentionPolicy::Unlimited,
+                pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &background_tx,
@@ -1999,7 +2006,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &run(LintRunStatus::Failed),
-            None,
+            CacheRetentionPolicy::Unlimited,
         )
         .expect("append history");
         runtime::write_latest_under(
@@ -2204,13 +2211,13 @@ mod tests {
         workers.insert(path, worker);
         let (background_tx, background_rx) = channel::unbounded();
         let config = WorkerConfig {
-            cache_root:       cache_dir.path().into(),
-            commands:         Vec::new(),
-            cache_size_bytes: None,
-            status_cache:     Arc::new(Mutex::new(HashMap::new())),
-            pause_state:      Arc::new(PauseState::default()),
-            catch_up:         Arc::new(Mutex::new(HashSet::new())),
-            timing:           TEST_TIMING,
+            cache_root:      cache_dir.path().into(),
+            commands:        Vec::new(),
+            cache_retention: CacheRetentionPolicy::Unlimited,
+            status_cache:    Arc::new(Mutex::new(HashMap::new())),
+            pause_state:     Arc::new(PauseState::default()),
+            catch_up:        Arc::new(Mutex::new(HashSet::new())),
+            timing:          TEST_TIMING,
         };
 
         reconcile_workers(
@@ -2247,13 +2254,13 @@ mod tests {
         let mut workers = HashMap::new();
         let (background_tx, _) = channel::unbounded();
         let config = WorkerConfig {
-            cache_root:       cache_dir.path().into(),
-            commands:         Vec::new(),
-            cache_size_bytes: None,
-            status_cache:     Arc::new(Mutex::new(HashMap::new())),
-            pause_state:      Arc::new(PauseState::default()),
-            catch_up:         Arc::new(Mutex::new(HashSet::new())),
-            timing:           TEST_TIMING,
+            cache_root:      cache_dir.path().into(),
+            commands:        Vec::new(),
+            cache_retention: CacheRetentionPolicy::Unlimited,
+            status_cache:    Arc::new(Mutex::new(HashMap::new())),
+            pause_state:     Arc::new(PauseState::default()),
+            catch_up:        Arc::new(Mutex::new(HashSet::new())),
+            timing:          TEST_TIMING,
         };
         reconcile_workers(
             &mut workers,
