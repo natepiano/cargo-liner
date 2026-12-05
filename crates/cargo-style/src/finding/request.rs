@@ -18,6 +18,7 @@ use crate::constants::FINDING_APPROVALS_FLAG;
 use crate::constants::FINDING_BASE_FLAG;
 use crate::constants::FINDING_PROOF_REPLY_SCHEMA;
 use crate::constants::FINDING_RENAME_POLICY_FLAG;
+use crate::constants::FINDING_RENAME_TARGET_FLAG;
 use crate::constants::FINDING_REPLY_SCHEMA;
 use crate::constants::FINDING_RULES_FLAG;
 use crate::declaration_reading::ApprovalFailure;
@@ -44,6 +45,7 @@ use crate::ledger_read::HeldSite;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
+use crate::ledger_read::RenameProofTarget;
 use crate::original_site::OriginalSite;
 use crate::original_site::SiteProofError;
 use crate::original_site::SiteReader;
@@ -71,6 +73,7 @@ pub(crate) struct FindingRequest {
     ids:    Vec<String>,
     policy: PolicyInput,
     base:   RequestedBase,
+    target: RequestedRenameTarget,
 }
 
 enum FindingScope {
@@ -90,6 +93,25 @@ enum ApprovalSource {
 enum RequestedBase {
     SyncedOnly,
     Revision(String),
+}
+
+enum RequestedRenameTarget {
+    SyncedTip,
+    Revision(String),
+}
+
+impl RequestedRenameTarget {
+    fn resolve(self, source: &mut FindingSource<'_>) -> Result<RenameProofTarget, FindingFailure> {
+        match self {
+            Self::SyncedTip => Ok(RenameProofTarget::SyncedTip),
+            Self::Revision(revision) => match source.resolve_commit(&revision)? {
+                CommitResolution::Resolved(commit) => Ok(RenameProofTarget::Commit(commit.clone())),
+                CommitResolution::Unresolved => {
+                    Err(FindingFailure::UnresolvedRenameTarget(revision))
+                },
+            },
+        }
+    }
 }
 
 impl RequestedBase {
@@ -115,11 +137,13 @@ impl RequestedBase {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FindingFailure {
     #[error(
-        "usage: cargo style finding --repo <path> --ledger <ledger.sqlite> [--rules <rules.json> [--approvals <approvals.json>]] [--rename-policy <rename_policy.toml>] [--base <commit>] <finding id>..."
+        "usage: cargo style finding --repo <path> --ledger <ledger.sqlite> [--rules <rules.json> [--approvals <approvals.json>]] [--rename-policy <rename_policy.toml>] [--base <commit>] [--rename-target <commit>] <finding id>..."
     )]
     Usage,
     #[error("cannot resolve finding base {0:?} to a commit")]
     UnresolvedBase(String),
+    #[error("cannot resolve finding rename target {0:?} to a commit")]
+    UnresolvedRenameTarget(String),
     #[error(transparent)]
     Ledger(#[from] LedgerReadFailure),
     #[error(transparent)]
@@ -185,6 +209,7 @@ impl FindingRequest {
         let mut approvals = None;
         let mut policy = PolicyInput::ErrorOnMissingFlag;
         let mut base = RequestedBase::SyncedOnly;
+        let mut target = RequestedRenameTarget::SyncedTip;
         let mut ids = Vec::new();
         while let Some(argument) = arguments.next() {
             match argument.to_str() {
@@ -220,12 +245,12 @@ impl FindingRequest {
                     policy = PolicyInput::from(path);
                 },
                 Some(FINDING_BASE_FLAG) if matches!(base, RequestedBase::SyncedOnly) => {
-                    let revision = arguments
-                        .next()
-                        .and_then(|argument| argument.into_string().ok())
-                        .filter(|revision| !revision.is_empty() && !revision.starts_with('-'))
-                        .ok_or(FindingFailure::Usage)?;
-                    base = RequestedBase::Revision(revision);
+                    base = RequestedBase::Revision(revision_argument(arguments.next())?);
+                },
+                Some(FINDING_RENAME_TARGET_FLAG)
+                    if matches!(target, RequestedRenameTarget::SyncedTip) =>
+                {
+                    target = RequestedRenameTarget::Revision(revision_argument(arguments.next())?);
                 },
                 Some(id) if !id.is_empty() && !id.starts_with('-') => ids.push(id.to_owned()),
                 _ => return Err(FindingFailure::Usage),
@@ -247,6 +272,7 @@ impl FindingRequest {
                 ids,
                 policy,
                 base,
+                target,
             }),
             _ => Err(FindingFailure::Usage),
         }
@@ -263,12 +289,26 @@ impl FindingRequest {
                 FindingProof::WithSite(SiteReader::new(RuleSnapshot::read(&rules)?), approvals)
             },
         };
-        let reply = proof.read(&self.repo, &self.ledger, self.ids, &self.policy, self.base)?;
+        let reply = proof.read(
+            &self.repo,
+            &self.ledger,
+            self.ids,
+            &self.policy,
+            self.base,
+            self.target,
+        )?;
         let mut stdout = io::stdout().lock();
         serde_json::to_writer(&mut stdout, &reply)?;
         writeln!(stdout)?;
         Ok(())
     }
+}
+
+fn revision_argument(argument: Option<OsString>) -> Result<String, FindingFailure> {
+    argument
+        .and_then(|argument| argument.into_string().ok())
+        .filter(|revision| !revision.is_empty() && !revision.starts_with('-'))
+        .ok_or(FindingFailure::Usage)
 }
 
 enum FindingProof {
@@ -284,23 +324,25 @@ impl FindingProof {
         ids: Vec<String>,
         policy: &PolicyInput,
         base: RequestedBase,
+        target: RequestedRenameTarget,
     ) -> Result<FindingReply, FindingFailure> {
+        let mut source = FindingSource::open(repo)?;
+        let target = target.resolve(&mut source)?;
         match self {
             Self::Anchor => {
-                let snapshot = LedgerSnapshot::read_renames(ledger, &ids)?;
-                let mut source = FindingSource::open(repo)?;
+                let snapshot = LedgerSnapshot::read_renames(ledger, &ids, &target)?;
                 let mut edits =
                     FindingEditReader::new(base, repo, &snapshot.synced_tip, &mut source, policy)?;
                 reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding, tip| {
                     let anchor = FindingAnchor::prove(&finding.anchor, &mut source)?;
-                    let edits = edits.prove(&id, &finding, &anchor, tip, &mut source)?;
+                    let edits =
+                        edits.prove(&id, &finding, &anchor, target.commit(tip), &mut source)?;
                     Ok(FindingAnswer::Known { id, anchor, edits })
                 })
             },
             Self::WithSite(reader, approvals) => {
-                let mut snapshot = LedgerSnapshot::read_sites(ledger, &ids)?;
+                let mut snapshot = LedgerSnapshot::read_sites(ledger, &ids, &target)?;
                 let built = std::mem::take(&mut snapshot.beside);
-                let mut source = FindingSource::open(repo)?;
                 let policy = match policy {
                     PolicyInput::ErrorOnMissingFlag => &PolicyInput::RefuseMissingFlag,
                     policy => policy,
@@ -319,8 +361,13 @@ impl FindingProof {
                     snapshot,
                     |id, finding, tip| {
                         let (anchor, site) = rules.prove(&finding, tip, &mut source)?;
-                        let edits =
-                            edits.prove(&id, &finding.finding, &anchor, tip, &mut source)?;
+                        let edits = edits.prove(
+                            &id,
+                            &finding.finding,
+                            &anchor,
+                            target.commit(tip),
+                            &mut source,
+                        )?;
                         Ok(FindingAnswer::WithSite {
                             id,
                             anchor,
@@ -552,16 +599,16 @@ impl<'a> FindingEditReader<'a> {
         id: &str,
         finding: &HeldRename,
         anchor: &FindingAnchor,
-        tip: &str,
+        target: &str,
         source: &mut FindingSource<'_>,
     ) -> Result<FindingEditAnswers, FindingFailure> {
         Ok(FindingEditAnswers {
-            rename_admission: prove_rename(id, finding, anchor, tip, source, self.policy)?,
+            rename_admission: prove_rename(id, finding, anchor, target, source, self.policy)?,
             rename_applied:   prove_applied(
                 &mut self.applied,
                 id,
                 finding,
-                tip,
+                target,
                 source,
                 self.policy,
             )?,

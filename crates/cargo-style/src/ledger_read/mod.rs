@@ -62,6 +62,20 @@ pub(crate) struct BuiltRow {
 
 type FindingRead<T, B> = (Vec<FindingLookup<T>>, B);
 
+pub(crate) enum RenameProofTarget {
+    SyncedTip,
+    Commit(String),
+}
+
+impl RenameProofTarget {
+    pub(crate) fn commit<'a>(&'a self, synced_tip: &'a str) -> &'a str {
+        match self {
+            Self::SyncedTip => synced_tip,
+            Self::Commit(commit) => commit,
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum LedgerRevision {
@@ -261,9 +275,13 @@ impl From<io::Error> for LedgerReadFailure {
 }
 
 impl LedgerSnapshot<HeldRename> {
-    pub(crate) fn read_renames(path: &Path, ids: &[String]) -> Result<Self, LedgerReadFailure> {
+    pub(crate) fn read_renames(
+        path: &Path,
+        ids: &[String],
+        target: &RenameProofTarget,
+    ) -> Result<Self, LedgerReadFailure> {
         Self::read_findings_snapshot(path, |connection, tip| {
-            let mut tickets = AppliedTickets::new(connection, tip);
+            let mut tickets = AppliedTickets::new(connection, target.commit(tip));
             let findings = read_findings(connection, ids, |row, id| {
                 read_rename(connection, row, id, &mut tickets)
             })?;
@@ -273,9 +291,13 @@ impl LedgerSnapshot<HeldRename> {
 }
 
 impl LedgerSnapshot<HeldSite, Vec<BuiltRow>> {
-    pub(crate) fn read_sites(path: &Path, ids: &[String]) -> Result<Self, LedgerReadFailure> {
+    pub(crate) fn read_sites(
+        path: &Path,
+        ids: &[String],
+        target: &RenameProofTarget,
+    ) -> Result<Self, LedgerReadFailure> {
         Self::read_findings_snapshot(path, |connection, tip| {
-            Self::read_sites_in(connection, tip, ids)
+            Self::read_sites_in(connection, target.commit(tip), ids)
         })
     }
 

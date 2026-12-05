@@ -70,9 +70,19 @@ struct AppliedRequest {
 
 #[derive(Deserialize)]
 struct OracleAnswers {
-    synced_tip: String,
-    requests:   Vec<AppliedRequest>,
-    failures:   Vec<FailureCase>,
+    synced_tip:   String,
+    requests:     Vec<AppliedRequest>,
+    failures:     Vec<FailureCase>,
+    proof_target: ProofTargetCase,
+}
+
+#[derive(Deserialize)]
+struct ProofTargetCase {
+    commit:             String,
+    targeted:           Vec<Value>,
+    reverted:           Vec<AppliedCase>,
+    target_fingerprint: String,
+    tip_fingerprint:    String,
 }
 
 #[test]
@@ -106,7 +116,7 @@ fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
     for failure in &oracle.failures {
         assert_failed_request(root, &first.id, failure)?;
     }
-    Ok(())
+    assert_proof_target(root, &oracle.proof_target, &oracle.synced_tip)
 }
 
 fn read_oracle(checkout: &ParityPython, root: &Path) -> TestResult<OracleAnswers> {
@@ -139,6 +149,7 @@ fn finding(
     fixture: &LedgerFixture,
     policy: &RenamePolicy,
     ids: &[&str],
+    flags: &[&str],
 ) -> TestResult<Output> {
     let ledger = root.join(fixture.filename());
     let before = std::fs::read(&ledger)?;
@@ -157,7 +168,7 @@ fn finding(
             .arg("--rename-policy")
             .arg(root.join("rename_policy.toml"));
     }
-    let output = output_with_input(command.args(ids), &[])?;
+    let output = output_with_input(command.args(flags).args(ids), &[])?;
     assert_eq!(std::fs::read(ledger)?, before, "the ledger bytes changed");
     Ok(output)
 }
@@ -168,7 +179,7 @@ fn assert_answers(root: &Path, request: &AppliedRequest, tip: &str) -> TestResul
         .iter()
         .map(|case| case.id.as_str())
         .collect::<Vec<_>>();
-    let output = finding(root, &request.ledger, &request.policy, &ids)?;
+    let output = finding(root, &request.ledger, &request.policy, &ids, &[])?;
     assert!(
         output.status.success(),
         "cargo style finding: {}",
@@ -208,6 +219,7 @@ fn assert_failed_request(root: &Path, first: &str, failure: &FailureCase) -> Tes
         &LedgerFixture::Main,
         &RenamePolicy::Supplied,
         &[first, &failure.id],
+        &[],
     )?;
     assert!(!output.status.success(), "{}", failure.name);
     assert_eq!(output.stdout.as_slice(), b"", "{}", failure.name);
@@ -224,6 +236,65 @@ fn assert_failed_request(root: &Path, first: &str, failure: &FailureCase) -> Tes
             "{}: expected {expected:?} in {diagnostic}",
             failure.name
         );
+    }
+    Ok(())
+}
+
+fn assert_proof_target(root: &Path, case: &ProofTargetCase, tip: &str) -> TestResult<()> {
+    let ids = case
+        .reverted
+        .iter()
+        .map(|case| case.id.as_str())
+        .collect::<Vec<_>>();
+    let default = finding(
+        root,
+        &LedgerFixture::Main,
+        &RenamePolicy::Supplied,
+        &ids,
+        &[],
+    )?;
+    let target = finding(
+        root,
+        &LedgerFixture::Main,
+        &RenamePolicy::Supplied,
+        &ids,
+        &["--base", tip, "--rename-target", &case.commit],
+    )?;
+    for output in [&default, &target] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let default: Value = serde_json::from_slice(&default.stdout)?;
+    let target: Value = serde_json::from_slice(&target.stdout)?;
+    assert_eq!(target["observed"], default["observed"]);
+    assert_eq!(target["observed"]["synced_tip"], tip);
+    assert_eq!(target["findings"].as_array().map(Vec::len), Some(ids.len()));
+    for (index, expected) in case.reverted.iter().enumerate() {
+        let current = &default["findings"][index];
+        let historical = &target["findings"][index];
+        assert_eq!(
+            current["rename_applied"], expected.result,
+            "{}",
+            expected.name
+        );
+        assert_eq!(
+            historical["rename_applied"], case.targeted[index],
+            "{}",
+            expected.name
+        );
+        assert_eq!(historical["id"], expected.id);
+        assert_eq!(
+            historical["rename_admission"]["source_fingerprint"],
+            case.target_fingerprint
+        );
+        assert_eq!(
+            current["rename_admission"]["source_fingerprint"],
+            case.tip_fingerprint
+        );
+        assert_eq!(historical["footprint"], current["footprint"]);
     }
     Ok(())
 }

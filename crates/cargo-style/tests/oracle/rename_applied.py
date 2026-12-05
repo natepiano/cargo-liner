@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -23,6 +24,7 @@ LOCAL = "fn f() {\n    let old = input;\n    consume(old);\n}\n"
 EDITED = LOCAL.replace("old", "fresh")
 MISSING_BLOB_SOURCE = "// Unique source for the failed read.\n" + LOCAL
 MISSING_BLOB_PATH = "src/failed-read.rs"
+REVERTED_PATH = "src/reverted.rs"
 
 
 class Revision(Enum):
@@ -32,6 +34,7 @@ class Revision(Enum):
     EMPTY = "before the source files"
     BASE = "original source"
     CHECKPOINT = "previous checkpoint"
+    BEFORE_REVERT = "checkpoint before the rename was reverted"
     TIP = "synced tip"
 
 
@@ -393,12 +396,14 @@ def source_revisions(repo: Path, cases: Cases) -> dict[Revision, str]:
     write_files(repo, cases.base)
     base = commit(repo, "Record source before the edits")
     checkpoint = commit(repo, "Record a separate checkpoint")
+    write_files(repo, {REVERTED_PATH: EDITED})
+    before_revert = commit(repo, "Apply the rename")
     for path in cases.base.keys() - cases.tip.keys():
         (repo / path).unlink()
     write_files(repo, cases.tip)
     tip = commit_empty_stem_tree(repo, commit(repo, "Sync the target source"))
     return {Revision.NONE: "", Revision.EMPTY: empty, Revision.BASE: base,
-            Revision.CHECKPOINT: checkpoint, Revision.TIP: tip}
+            Revision.CHECKPOINT: checkpoint, Revision.BEFORE_REVERT: before_revert, Revision.TIP: tip}
 
 
 def seed_ledger(database: Path, revisions: dict[Revision, str], cases: Cases) -> None:
@@ -540,6 +545,12 @@ def main(root: Path) -> None:
     failed_read = cases.add(Finding("failed base source read", MISSING_BLOB_PATH, LOCAL.splitlines()[1],
                                     "error", anchor=Revision.TIP, build_ticket="bad-source"))
     cases.tickets.append(Ticket("bad-source", (failed_read,)))
+    cases.source(REVERTED_PATH, LOCAL, LOCAL)
+    direct = cases.add(Finding("reverted direct rename", REVERTED_PATH, LOCAL.splitlines()[1],
+                               "not_applied", build_ticket="reverted-direct"))
+    linked = cases.add(Finding("reverted linked rename", REVERTED_PATH, LOCAL.splitlines()[1], "no_applied_check"))
+    cases.tickets.extend((Ticket("reverted-direct", (direct,), checkpoint=Revision.BEFORE_REVERT),
+                          Ticket("reverted-linked", (linked,), checkpoint=Revision.BEFORE_REVERT)))
     revisions = source_revisions(repo, cases)
     with Ledger(repo, database):
         pass
@@ -547,6 +558,10 @@ def main(root: Path) -> None:
     tip = revisions[Revision.TIP]
     with Ledger(repo, database, access=LedgerAccess.READ_ONLY) as ledger:
         readings = answers(ledger, tip, cases, policy_ids)
+        target = revisions[Revision.BEFORE_REVERT]
+        targeted = [result_value(ledger.applied_check(ledger._held(identity), target)) for identity in (direct, linked)]
+        assert [result["status"] for result in targeted] == ["applied_in_code", "applied_in_code"], targeted
+        reverted = answers(ledger, tip, cases, [direct, linked])
     with Ledger(repo, database, access=LedgerAccess.READ_ONLY) as ledger:
         renames.__file__ = str(root / "absent" / "approved_renames.py")
         no_policy = answers(ledger, tip, cases, no_policy_ids)
@@ -556,7 +571,11 @@ def main(root: Path) -> None:
         failures = failure_rows(ledger, repo, revisions, missing_ticket, failed_read)
     requests = [{"ledger": "main", "policy": "supplied", "cases": readings},
                 {"ledger": "main", "policy": "omitted", "cases": no_policy}, *malformed]
-    print(json.dumps({"synced_tip": tip, "requests": requests, "failures": failures}, sort_keys=True))
+    proof_target = {"commit": target, "targeted": targeted, "reverted": reverted,
+                    "target_fingerprint": hashlib.sha256(EDITED.encode()).hexdigest(),
+                    "tip_fingerprint": hashlib.sha256(LOCAL.encode()).hexdigest()}
+    print(json.dumps({"synced_tip": tip, "requests": requests, "failures": failures, "proof_target": proof_target},
+                     sort_keys=True))
 
 
 if __name__ == "__main__":
