@@ -41,8 +41,6 @@ pub(super) use constants::PREFIX_ROOT_LEAF;
 #[cfg(test)]
 pub(super) use constants::PREFIX_WORKTREE_FLAT;
 pub(super) use cpu::CpuPane;
-#[cfg(test)]
-pub(super) use cpu::cpu_required_pane_height;
 pub(super) use data::DetailCacheKey;
 pub(super) use data::DetailCacheState;
 pub(super) use description::DescriptionBlock;
@@ -56,6 +54,8 @@ pub(super) use lang::LangPane;
 pub(super) use lang::selected_language_stats;
 pub(super) use layout::BottomRow;
 pub(super) use layout::MiddlePaneNeeds;
+#[cfg(test)]
+pub(super) use layout::cpu_required_pane_height;
 pub(super) use layout::resolve_layout;
 pub(super) use layout::tab_order;
 pub(super) use layout::top_pane_widths;

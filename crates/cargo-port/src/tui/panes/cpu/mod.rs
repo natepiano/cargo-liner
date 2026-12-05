@@ -1,6 +1,5 @@
+mod monitor_slot;
 mod pane;
-mod render;
+mod panel_layout;
 
 pub use pane::CpuPane;
-pub use render::cpu_required_pane_height;
-use render::render_cpu_pane_body;
