@@ -4,6 +4,7 @@
 mod ledger_revision;
 mod support;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Output;
 
@@ -70,10 +71,11 @@ struct AppliedRequest {
 
 #[derive(Deserialize)]
 struct OracleAnswers {
-    synced_tip:   String,
-    requests:     Vec<AppliedRequest>,
-    failures:     Vec<FailureCase>,
-    proof_target: ProofTargetCase,
+    synced_tip:           String,
+    requests:             Vec<AppliedRequest>,
+    failures:             Vec<FailureCase>,
+    proof_target:         ProofTargetCase,
+    companion_admissions: BTreeMap<String, Value>,
 }
 
 #[derive(Deserialize)]
@@ -116,7 +118,39 @@ fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
     for failure in &oracle.failures {
         assert_failed_request(root, &first.id, failure)?;
     }
-    assert_proof_target(root, &oracle.proof_target, &oracle.synced_tip)
+    assert_proof_target(root, &oracle.proof_target, &oracle.synced_tip)?;
+    assert_companion_admissions(root, &oracle.companion_admissions, &oracle.synced_tip)
+}
+
+fn assert_companion_admissions(
+    root: &Path,
+    expected: &BTreeMap<String, Value>,
+    target: &str,
+) -> TestResult<()> {
+    let ids = expected.keys().map(String::as_str).collect::<Vec<_>>();
+    let output = finding(
+        root,
+        &LedgerFixture::Main,
+        &RenamePolicy::Supplied,
+        &ids,
+        &["--rename-target", target],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    let findings = reply["findings"]
+        .as_array()
+        .ok_or("missing finding replies")?;
+    assert_eq!(findings.len(), 2);
+    for (finding, (id, admission)) in findings.iter().zip(expected) {
+        assert_eq!(finding["id"], id.as_str());
+        assert_eq!(finding["rename_applied"]["status"], "applied_in_code");
+        assert_eq!(&finding["rename_admission"], admission, "{id}");
+    }
+    Ok(())
 }
 
 fn read_oracle(checkout: &ParityPython, root: &Path) -> TestResult<OracleAnswers> {

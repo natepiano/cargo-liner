@@ -11,6 +11,7 @@ use super::read_source;
 use crate::applied_tickets::BuildComparison;
 use crate::applied_tickets::TicketComparison;
 use crate::binding;
+use crate::binding::AppliedCompanions;
 use crate::binding::BindingOutcome;
 use crate::binding::BindingProof;
 use crate::binding::ComparisonSource;
@@ -29,6 +30,11 @@ pub(crate) struct AppliedReader {
     proofs: BTreeMap<(String, String), BindingProof>,
 }
 
+pub(crate) struct AppliedReading<'a> {
+    pub(crate) outcome:    RenameApplied,
+    pub(crate) companions: AppliedCompanions<'a>,
+}
+
 impl AppliedReader {
     pub(crate) fn check(
         &mut self,
@@ -36,7 +42,7 @@ impl AppliedReader {
         target: &str,
         source: &mut FindingSource<'_>,
         policy: &PolicyInput,
-    ) -> Result<RenameApplied, AppliedError> {
+    ) -> Result<AppliedReading<'_>, AppliedError> {
         let anchor = &finding.anchor;
         match &finding.comparison {
             BuildComparison::Ticket { ticket, rename } => {
@@ -47,7 +53,10 @@ impl AppliedReader {
             },
             BuildComparison::NotBinding | BuildComparison::NoBase => {},
         }
-        applied_at(&finding.edit, &anchor.path, target, source)
+        Ok(AppliedReading {
+            outcome:    applied_at(&finding.edit, &anchor.path, target, source)?,
+            companions: AppliedCompanions::NoTicketProof,
+        })
     }
 
     fn binding_check(
@@ -58,7 +67,7 @@ impl AppliedReader {
         rename: &OwnedRename,
         source: &mut FindingSource<'_>,
         policy: &PolicyInput,
-    ) -> Result<RenameApplied, AppliedError> {
+    ) -> Result<AppliedReading<'_>, AppliedError> {
         let key = (ticket.id.clone(), path.to_owned());
         let proof = match self.proofs.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -85,7 +94,7 @@ impl AppliedReader {
                 entry.insert(proof)
             },
         };
-        Ok(match proof.check(rename) {
+        let outcome = match proof.check(rename) {
             BindingOutcome::Applied => RenameApplied::AppliedInCode,
             BindingOutcome::Unchanged => RenameApplied::NotApplied {
                 path: path.to_owned(),
@@ -95,6 +104,10 @@ impl AppliedReader {
             },
             BindingOutcome::Blocked(binding) => RenameApplied::Blocked(binding),
             BindingOutcome::Unproved(refusal) => RenameApplied::Unproved(refusal),
+        };
+        Ok(AppliedReading {
+            outcome,
+            companions: AppliedCompanions::TicketProof(proof),
         })
     }
 }

@@ -201,7 +201,7 @@ def ticket_rows(cases: Cases) -> None:
                               Ticket(first, (identity,), base=first_base)))
 
 
-def companion_rows(cases: Cases) -> None:
+def companion_rows(cases: Cases) -> tuple[str, str]:
     """Prove the scoped pair with the exact ticket membership."""
     source = "fn f(old: T, other: T) { consume(old); consume(other); }\n"
     edited = "\n" + source.replace("old", "fresh").replace("other", "second")
@@ -222,6 +222,7 @@ def companion_rows(cases: Cases) -> None:
         cases.add(Finding(name, path, LOCAL.splitlines()[1], "no_applied_check", build_ticket=name))
         member = cases.add(Finding(f"{name} companion", member_path, text, "unproved", line=line))
         cases.tickets.append(Ticket(name, (member,)))
+    return first, second
 
 
 def batch_rows(cases: Cases) -> None:
@@ -444,6 +445,21 @@ def result_value(result: renames.AppliedCheck) -> dict[str, object]:
     return {"status": "unproved", **asdict(result)}
 
 
+def companion_admissions(ledger: Ledger, tip: str, ids: tuple[str, ...]) -> dict[str, object]:
+    """Project held built admission against the finding's recorded anchor."""
+    answers: dict[str, object] = {}
+    for identity in ids:
+        evidence = ledger._built_check(ledger._held(identity), tip)
+        admission = evidence.admission
+        assert isinstance(evidence.outcome, renames.AppliedInCode), evidence
+        assert isinstance(admission, renames.AdmittedLocalRename), admission
+        fields = asdict(admission)
+        fields["anchor"] = {"commit": admission.anchor.commit, "path": admission.anchor.path,
+                            "line": admission.anchor.line}
+        answers[identity] = {"status": "admitted", **fields}
+    return answers
+
+
 def assert_edit_proof(cases: Cases) -> None:
     """Check that the override and the whole-file result can change independently."""
     for name in ("applied with unexplained file edit", "unproved override after edit proof"):
@@ -528,7 +544,7 @@ def main(root: Path) -> None:
     cases = Cases()
     binding_rows(cases)
     ticket_rows(cases)
-    companion_rows(cases)
+    companion_ids = companion_rows(cases)
     batch_rows(cases)
     unparsed_rows(cases)
     first, *remaining = cases.findings
@@ -558,6 +574,7 @@ def main(root: Path) -> None:
     tip = revisions[Revision.TIP]
     with Ledger(repo, database, access=LedgerAccess.READ_ONLY) as ledger:
         readings = answers(ledger, tip, cases, policy_ids)
+        admissions = companion_admissions(ledger, tip, companion_ids)
         target = revisions[Revision.BEFORE_REVERT]
         targeted = [result_value(ledger.applied_check(ledger._held(identity), target)) for identity in (direct, linked)]
         assert [result["status"] for result in targeted] == ["applied_in_code", "applied_in_code"], targeted
@@ -574,8 +591,8 @@ def main(root: Path) -> None:
     proof_target = {"commit": target, "targeted": targeted, "reverted": reverted,
                     "target_fingerprint": hashlib.sha256(EDITED.encode()).hexdigest(),
                     "tip_fingerprint": hashlib.sha256(LOCAL.encode()).hexdigest()}
-    print(json.dumps({"synced_tip": tip, "requests": requests, "failures": failures, "proof_target": proof_target},
-                     sort_keys=True))
+    print(json.dumps({"synced_tip": tip, "requests": requests, "failures": failures, "proof_target": proof_target,
+                      "companion_admissions": admissions}, sort_keys=True))
 
 
 if __name__ == "__main__":

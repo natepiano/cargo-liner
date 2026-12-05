@@ -24,6 +24,29 @@ pub(crate) struct BindingProof {
     checks: BTreeMap<OwnedRename, BindingOutcome>,
 }
 
+pub(crate) enum AppliedCompanions<'a> {
+    NoTicketProof,
+    TicketProof(&'a BindingProof),
+}
+
+impl AppliedCompanions<'_> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = (&str, &str)> {
+        let proof = match self {
+            Self::NoTicketProof => None,
+            Self::TicketProof(proof) => Some(*proof),
+        };
+        proof.into_iter().flat_map(|proof| {
+            proof
+                .checks
+                .iter()
+                .filter_map(|(rename, outcome)| match outcome {
+                    BindingOutcome::Applied => Some(rename.names()),
+                    _ => None,
+                })
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum BindingOutcome {
     Applied,

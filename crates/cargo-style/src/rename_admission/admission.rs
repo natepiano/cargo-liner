@@ -12,6 +12,7 @@ use super::outcome::RenameRefusal;
 use super::policy::MissingPolicyFlag;
 use super::policy::PolicyInput;
 use crate::binding;
+use crate::binding::AppliedCompanions;
 use crate::binding::BindingScan;
 use crate::binding::CurrentAdmission;
 use crate::binding::Declaration;
@@ -43,9 +44,10 @@ pub(crate) fn admit(
     id: &str,
     finding: &HeldRename,
     anchor: &FindingAnchor,
-    synced_tip: &str,
+    target: &str,
     source: &mut FindingSource<'_>,
     policy: &PolicyInput,
+    companions: &AppliedCompanions<'_>,
 ) -> Result<RenameAdmission, AdmissionError> {
     let PairReading::Local { old, new } = name_pair(finding) else {
         return Ok(RenameAdmission::NonLocalReferenceCompanion);
@@ -88,14 +90,15 @@ pub(crate) fn admit(
         },
         Err(cause) => return Ok(refuse(cause)),
     };
-    let current = match read_source(source, synced_tip, &finding.anchor.path)? {
+    let current = match read_source(source, target, &finding.anchor.path)? {
         TreeFile::Bytes(bytes) => String::from_utf8_lossy(bytes),
         TreeFile::Folder | TreeFile::Missing => {
             return Ok(refuse(RefusalCause::CurrentFileMissing));
         },
     };
-    let outcome = match binding::map_current_rename(&current, &anchored, &previous, &scope, policy)
-    {
+    let outcome = match binding::map_current_rename(
+        &current, &anchored, &previous, &scope, policy, companions,
+    ) {
         CurrentAdmission::Mapped(mapped) => RenameAdmission::Admitted(AdmittedLocalRename {
             finding_version:      finding_version(id, finding)?,
             rename:               (&rename).into(),

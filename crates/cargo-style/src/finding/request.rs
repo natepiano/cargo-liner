@@ -14,6 +14,7 @@ use serde::Serialize;
 
 use super::constants::FINDING_LEDGER_FLAG;
 use super::constants::FINDING_REPO_FLAG;
+use crate::binding::AppliedCompanions;
 use crate::constants::FINDING_APPROVALS_FLAG;
 use crate::constants::FINDING_BASE_FLAG;
 use crate::constants::FINDING_PROOF_REPLY_SCHEMA;
@@ -58,6 +59,7 @@ use crate::rename_admission::PolicyInput;
 use crate::rename_admission::RenameAdmission;
 use crate::rename_applied::AppliedError;
 use crate::rename_applied::AppliedReader;
+use crate::rename_applied::AppliedReading;
 use crate::rename_applied::RenameApplied;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::rule_snapshot::RuleSnapshotFailure;
@@ -602,16 +604,19 @@ impl<'a> FindingEditReader<'a> {
         target: &str,
         source: &mut FindingSource<'_>,
     ) -> Result<FindingEditAnswers, FindingFailure> {
+        let applied = prove_applied(&mut self.applied, id, finding, target, source, self.policy)?;
+        let admission = prove_rename(
+            id,
+            finding,
+            anchor,
+            target,
+            source,
+            self.policy,
+            &applied.companions,
+        )?;
         Ok(FindingEditAnswers {
-            rename_admission: prove_rename(id, finding, anchor, target, source, self.policy)?,
-            rename_applied:   prove_applied(
-                &mut self.applied,
-                id,
-                finding,
-                target,
-                source,
-                self.policy,
-            )?,
+            rename_admission: admission,
+            rename_applied:   applied.outcome,
             footprint:        self.footprints.read(finding, source)?,
         })
     }
@@ -624,25 +629,26 @@ fn prove_rename(
     tip: &str,
     source: &mut FindingSource<'_>,
     policy: &PolicyInput,
+    companions: &AppliedCompanions<'_>,
 ) -> Result<RenameAdmission, FindingFailure> {
-    rename_admission::admit(id, finding, anchor, tip, source, policy).map_err(|source| {
-        FindingFailure::Rename {
+    rename_admission::admit(id, finding, anchor, tip, source, policy, companions).map_err(
+        |source| FindingFailure::Rename {
             id:     id.to_owned(),
             path:   finding.anchor.path.clone(),
             tip:    tip.to_owned(),
             source: Box::new(source),
-        }
-    })
+        },
+    )
 }
 
-fn prove_applied(
-    reader: &mut AppliedReader,
+fn prove_applied<'a>(
+    reader: &'a mut AppliedReader,
     id: &str,
     finding: &HeldRename,
     tip: &str,
     source: &mut FindingSource<'_>,
     policy: &PolicyInput,
-) -> Result<RenameApplied, FindingFailure> {
+) -> Result<AppliedReading<'a>, FindingFailure> {
     reader
         .check(finding, tip, source, policy)
         .map_err(|source| FindingFailure::Applied {

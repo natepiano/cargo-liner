@@ -49,6 +49,10 @@ pub(crate) struct OwnedRename {
     new:  String,
 }
 
+impl OwnedRename {
+    pub(crate) fn names(&self) -> (&str, &str) { (&self.old, &self.new) }
+}
+
 impl From<&BindingRename<'_>> for OwnedRename {
     fn from(rename: &BindingRename<'_>) -> Self {
         Self {
