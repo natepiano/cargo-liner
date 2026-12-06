@@ -166,9 +166,9 @@ impl InstructionPatterns {
             ))?,
             description: regex(&format!("(?i){RENAME_DESCRIPTION}"))?,
             reference:   regex(&format!(
-                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*"
+                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*(?:\s+crate-w[iİı]de)?"
             ))?,
-            end:         regex(END_OF_RENAME)?,
+            end:         regex(&format!("(?i){END_OF_RENAME}"))?,
             file_verb:   regex(&format!("(?i){FILE_INSTRUCTION_VERB}"))?,
             file_side:   regex(&format!(r"\A(?:{RUST_FILE}|\x60{RUST_FILE}\x60)\z"))?,
         })
