@@ -1,8 +1,6 @@
 //! Prove the anchor and bind the current result to the finding history.
 
-use serde::Serialize;
 use serde_json::Error as JsonError;
-use serde_json::ser::Formatter;
 
 use super::outcome::AdmittedLocalRename;
 use super::outcome::BindingRename;
@@ -12,6 +10,7 @@ use super::outcome::RenameRefusal;
 use super::policy::MissingPolicyFlag;
 use super::policy::PolicyInput;
 use crate::binding;
+use crate::binding::AppliedCompanions;
 use crate::binding::BindingScan;
 use crate::binding::CurrentAdmission;
 use crate::binding::Declaration;
@@ -43,9 +42,10 @@ pub(crate) fn admit(
     id: &str,
     finding: &HeldRename,
     anchor: &FindingAnchor,
-    synced_tip: &str,
+    target: &str,
     source: &mut FindingSource<'_>,
     policy: &PolicyInput,
+    companions: &AppliedCompanions<'_>,
 ) -> Result<RenameAdmission, AdmissionError> {
     let PairReading::Local { old, new } = name_pair(finding) else {
         return Ok(RenameAdmission::NonLocalReferenceCompanion);
@@ -88,14 +88,15 @@ pub(crate) fn admit(
         },
         Err(cause) => return Ok(refuse(cause)),
     };
-    let current = match read_source(source, synced_tip, &finding.anchor.path)? {
+    let current = match read_source(source, target, &finding.anchor.path)? {
         TreeFile::Bytes(bytes) => String::from_utf8_lossy(bytes),
         TreeFile::Folder | TreeFile::Missing => {
             return Ok(refuse(RefusalCause::CurrentFileMissing));
         },
     };
-    let outcome = match binding::map_current_rename(&current, &anchored, &previous, &scope, policy)
-    {
+    let outcome = match binding::map_current_rename(
+        &current, &anchored, &previous, &scope, policy, companions,
+    ) {
         CurrentAdmission::Mapped(mapped) => RenameAdmission::Admitted(AdmittedLocalRename {
             finding_version:      finding_version(id, finding)?,
             rename:               (&rename).into(),
@@ -176,37 +177,6 @@ fn is_qualified_pair(before: &str, after: &str) -> bool {
         if owner == next_owner && old != new && word_syntax::identifier(old) && word_syntax::identifier(new))
 }
 
-struct PythonSeparators;
-
-impl Formatter for PythonSeparators {
-    fn begin_array_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        output: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            output.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W: ?Sized + std::io::Write>(
-        &mut self,
-        output: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        self.begin_array_value(output, first)
-    }
-
-    fn begin_object_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        output: &mut W,
-    ) -> std::io::Result<()> {
-        output.write_all(b": ")
-    }
-}
-
 fn finding_version(id: &str, finding: &HeldRename) -> Result<String, AdmissionError> {
     let fields = (
         &finding.rule,
@@ -221,9 +191,6 @@ fn finding_version(id: &str, finding: &HeldRename) -> Result<String, AdmissionEr
         &finding.follow,
         &finding.history,
     );
-    let mut encoded = Vec::new();
-    let mut serializer = serde_json::Serializer::with_formatter(&mut encoded, PythonSeparators);
-    fields.serialize(&mut serializer)?;
-    let digest = facts::python_serialized_json_digest(&String::from_utf8_lossy(&encoded))?;
+    let digest = facts::source_digest(&facts::spaced_python_json(&fields)?);
     Ok(format!("{id}:{digest}"))
 }

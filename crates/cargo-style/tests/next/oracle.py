@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, closing, redirect_stdout
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from errno import ENOENT
 from enum import Enum
 from functools import partial
+from hashlib import sha256
 from io import StringIO
 import json
 import os
@@ -20,21 +22,25 @@ import sqlite3
 import subprocess
 import sys
 from types import FrameType, MappingProxyType
-from typing import Concatenate, TypedDict, cast
+from typing import Concatenate, Literal, TypedDict, cast
 from unittest.mock import patch
 
 from declaration import evidence_fields, outcome_fields
 from oracle import ALPHA, BETA, BRANCH, SOURCE, STAMP, Fixture, Selection
 from oracle import board_value, fixture, git, missing_pushed_branch, save_open_ticket, source_path, write_state
+from outside_rename import outside_fields
 from scripts.agents import remote
 from scripts.copies.copies_test_support import copies_environment
 from scripts.lib import berth_board
-from scripts.production import proposal_issue, staff, unit_config
+from scripts.production import proposal_issue, record_store, staff, unit_config
 from scripts.production.issues import Issue
-from scripts.production.staff_test_support import fixture_unit_location, isolated_staff_file, recorded_showrunner
-from scripts.style import mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
+from scripts.production.staff_test_support import (
+    fixture_member, fixture_unit_location, isolated_staff_file, recorded_showrunner,
+)
+from scripts.style import declarations, mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
 from scripts.style.add_style import NoStyleProduction
 from scripts.style.approved_renames import OuterBindingBlocked, OuterBindingUnproved
+from scripts.style.style_reader import json_integer, json_object
 from scripts.style.ledger_test_support import write_style_units
 from scripts.style.style_plan_test_support import CLASS_RULES
 from scripts.style.unit_files import UnitWorktree
@@ -141,8 +147,8 @@ class Effects:
     def notes(self, repo: Path, output: str, decision: DecisionRun | None) -> list[dict[str, object]]:
         notes = []
         for line in output.splitlines():
-            if line.startswith("dropped "):
-                ticket, reason = line.removeprefix("dropped ").split(": ", 1)
+            if line.startswith("dropped ") or re.match(r"skipped \d+: ", line):
+                ticket, reason = line.split(" ", 1)[1].split(": ", 1)
                 effect = next(value for value in self.values if value["kind"] == "ticket_drop"
                               and value["ticket"] == ticket)
                 effect["reason"] = reason
@@ -254,6 +260,27 @@ class Reconciliation(Enum):
     FINISHED = "finished"
 
 
+def outside_evidence_line(evidence: style_ledger.OutsideRenameNotProven) -> dict[str, object]:
+    proof = outside_fields(evidence)
+    if isinstance(evidence.candidates, style_ledger.OutsideCandidates):
+        items = evidence.candidates.items
+        no_checks = sum(not item.checks for item in items)
+        proof["candidates"] = {"kind": "examined_candidates", "total": len(items), "passed": no_checks,
+                               "check_counts": dict(Counter(check for item in items for check in set(item.checks))),
+                               "no_checks": no_checks}
+    return proof
+
+
+def follow_note(outcome: style_proposals.DeclarationChange, tip: str, answer: dict[str, object]) -> dict[str, object]:
+    finding = outcome.finding
+    evidence = getattr(outcome, "evidence", None)
+    refusal = ({"status": "refused", "proof": outside_evidence_line(evidence),
+                "summary": style_ledger.outside_evidence_line(evidence)}
+               if isinstance(evidence, style_ledger.OutsideRenameNotProven) else {"status": "none"})
+    return {"kind": "follow", "finding_id": finding.finding_id, "rule": finding.rule, "path": finding.path,
+            "line": finding.line, "tip": tip, "outcome": answer, "outside_refusal": refusal}
+
+
 @dataclass
 class DecisionRun:
     former: tuple[Path, ...] = ()
@@ -283,7 +310,7 @@ class DecisionRun:
         self.stores = tuple(reference / folder.relative_to(root)
                             for folder in (case.fixture.proposals, *self.former))
         for source, copy in zip((case.fixture.proposals, *self.former), self.stores, strict=True):
-            _ = shutil.copytree(source, copy)
+            _ = shutil.copytree(source, copy, symlinks=True)
         with doc.open("a", encoding="utf-8") as file:
             _ = file.write(f"- **Proposals:** {self.stores[0]}\n")
         registry = root / "showrunners"
@@ -317,7 +344,6 @@ class DecisionRun:
         original_read = style_ledger.Ledger.declaration_reading
         original_follow = style_ledger.Ledger.follow_declarations
         original_decline = style_ledger.Ledger.decline_findings
-        original_drop = style_ledger.Ledger.ticket_drop
         original_refresh = style_proposals.DecisionWriter.refresh
         planned: dict[str, dict[str, object]] = {}
 
@@ -346,9 +372,9 @@ class DecisionRun:
                 planned[finding.finding_id] = {"finding_id": finding.finding_id, "anchor": serialized_anchor, **answer}
                 if not isinstance(outcome, (style_ledger.DeclarationNotRead, style_ledger.DeclarationInPlace,
                                             style_ledger.RenameAwaitingApproval)):
-                    self.follow_notes[style_proposals.follow_line(outcome, reading.tip)] = {
-                        "kind": "follow", "finding_id": finding.finding_id, "path": finding.path,
-                        "line": finding.line, "outcome": answer}
+                    change = cast(style_proposals.DeclarationChange, outcome)
+                    self.follow_notes[style_proposals.follow_line(change, reading.tip)] = follow_note(
+                        change, reading.tip, answer)
             return reading
 
         def follow(ledger: style_ledger.Ledger, finding_ids: Iterable[str], tip: str,
@@ -372,10 +398,6 @@ class DecisionRun:
             effects.values.append({"kind": "waive", "finding_ids": identities, "reason": reason})
             return result
 
-        def drop(ledger: style_ledger.Ledger, identity: str) -> None:
-            with patch.object(style_ledger, "_now", return_value=finding_effect_stamp(len(effects.values))):
-                original_drop(ledger, identity)
-
         def command(*args: str) -> None:
             self.commands.append(list(args))
             match args:
@@ -387,6 +409,7 @@ class DecisionRun:
                     raise AssertionError(args)
 
         add = stamped(style_ledger.Ledger.ticket_add, effects)
+        drop = stamped(style_ledger.Ledger.ticket_drop, effects)
 
         def refresh(writer: style_proposals.DecisionWriter, issue: Issue) -> None:
             original_refresh(writer, issue)
@@ -1326,12 +1349,66 @@ def left_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, 
             case.fixture.write(OTHER, DECLARATION)
         tip = case.start()
         _, (finding,) = write_decision(case, rule, tip, (FindingInput(KEEP, 2, "old: u32,"),), anchored=True)
+        if name == "several-files":
+            follow_diagnostic_rendering(finding, tip)
         _ = advance_tip(case, changes, () if name == "kept-file" else (KEEP,))
         reply = select(case, "selected", decision=DecisionRun())
         assert_note(reply, reason)
         assert reply["after"]["findings"][finding.finding_id] == reply["before"]["findings"][finding.finding_id]
         replies.append(reply)
     return replies
+
+
+def follow_note_line_with_counts(note: dict[str, object]) -> str:
+    refusal = json_object(note["outside_refusal"])
+    if refusal["status"] != "refused":
+        return style_plan._note_line(note)
+    proof = json_object(refusal["proof"])
+    counts = json_object(proof["candidates"])
+    if counts["kind"] != "examined_candidates":
+        return style_plan._note_line(note)
+    mapped_proof = {**proof, "candidates": {"kind": "no_candidates"}}
+    mapped_refusal = {**refusal, "proof": mapped_proof}
+    outcome = json_object(json_object(note["outcome"])["declaration"])
+    if outcome["status"] != "outside_rename_unresolved":
+        return style_plan._note_line({**note, "outside_refusal": mapped_refusal})
+    evidence = style_plan._follow_outside_refusal(mapped_refusal)
+    assert isinstance(evidence, style_ledger.OutsideRenameNotProven)
+    passed = json_integer(counts["passed"])
+    assert passed == json_integer(counts["no_checks"])
+    check_counts = json_object(counts["check_counts"])
+    checks = [f"passed: {passed}"] if passed else []
+    checks.extend(f"{check}: {check_counts[check]}" for check in style_ledger.OutsideFailure if check in check_counts)
+    candidates = f"{json_integer(counts['total'])} ({', '.join(checks)})"
+    reason = f"outside rename not proved: {', '.join(evidence.reasons)}"
+    mapped = style_ledger.mapped_evidence_line(evidence.mapped)
+    line = f"left {note['finding_id']} {note['rule']} {note['path']}:{note['line']}"
+    return f"{line}: {reason}; candidates: {candidates}; {mapped}"
+
+
+def follow_diagnostic_rendering(finding: style_ledger.HeldFinding, tip: str) -> None:
+    item = declarations.Declaration("fn", "probe", declarations.ImplOrTraitItem("Owner"))
+    target = declarations.Declaration("fn", "replacement", declarations.ImplOrTraitItem("Owner"))
+    failure = style_ledger.OutsideFailure
+    candidates = style_ledger.OutsideCandidates((
+        style_ledger.OutsideCandidate(OTHER, target, 1, 0, 2, (failure.BODY_FAILED,)),
+        style_ledger.OutsideCandidate(DESTINATION, target, 1, 2, 2, ()),
+    ))
+    refusal = style_ledger.OutsideRenameNotProven(
+        declarations.MappedDeclaration(OTHER, 1, target), candidates, (failure.CHILD_UNPROVED,))
+    outcomes = (
+        style_ledger.OutsideRenameUnresolved(finding, item, refusal),
+        style_ledger.DeclarationGoneFromFile(finding, item, refusal),
+        style_ledger.StatementNotFollowed(finding, item, OTHER, declarations.StatementRefusal.TEXT_NOT_FOUND),
+        style_ledger.TraitIdentityUncertain(finding, item),
+        style_ledger.DeclaredInAnotherCrate(finding, item, BETA_FILE, refusal),
+        style_ledger.DeclaredInSeveralFiles(finding, item, (OTHER, DESTINATION), refusal),
+    )
+    for outcome in outcomes:
+        answer = {"declaration": outcome_fields(outcome), "site_evidence": {}, "approvals": []}
+        note = follow_note(outcome, tip, answer)
+        decoded = json.loads(json.dumps(note))
+        assert follow_note_line_with_counts(decoded) == style_proposals.follow_line(outcome, tip), note
 
 
 def waiver_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, object]]:
@@ -1405,13 +1482,15 @@ def blocked_decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> lis
     enum = "pub enum Outcome {\n    Old,\n}\n"
     binding = "fn sample() {\n    let old = 1;\n    consume(old);\n}\n"
     for name in names:
-        source = enum if name == "busy-footprint" else binding if name == "rank-exempt-binding" else SOURCE
+        source = {"busy-footprint": enum, "rank-exempt-binding": binding,
+                  "rank-glob-binding": "use super::*;\n" + binding,
+                  "rank-moved-binding": "// The finding line moved down.\n" + binding}.get(name, SOURCE)
         case, rule = decision_case(root, unit, name, members=("alpha", "beta"), source=source)
         case.fixture.write(OTHER, "use crate::Outcome::Old;\n" if name == "busy-footprint" else SOURCE)
         case.fixture.write(BETA_FILE, SOURCE)
         if name == "outside-scope":
             case.use("names", scope=PilotCrates(frozenset({BETA})))
-        if name in ("lower-rank", "rank-exempt-binding"):
+        if name in ("lower-rank", "rank-exempt-binding", "rank-glob-binding", "rank-moved-binding"):
             _ = case.fixture.read_rule("types", "types")
             case.selection = replace(case.selection, family_scopes={"names": AllCrates(), "types": PilotCrates(frozenset({ALPHA}))})
         if name == "pending-structure":
@@ -1420,8 +1499,9 @@ def blocked_decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> lis
         tip = case.start()
         if name == "busy-footprint":
             site = FindingInput(KEEP, 2, "Old,", "rename", "Outcome::Old", "Outcome::New")
-        elif name == "rank-exempt-binding":
-            site = FindingInput(KEEP, 2, "let old = 1;", "rename", "old", "fresh")
+        elif name in ("rank-exempt-binding", "rank-glob-binding", "rank-moved-binding"):
+            # A glob import refuses the whole-file proof. A moved finding line is found by its nearest text.
+            site = FindingInput(KEEP, 3 if name == "rank-glob-binding" else 2, "let old = 1;", "rename", "old", "fresh")
         else:
             site = FindingInput(KEEP, 1, SOURCE.strip())
         _, (finding,) = write_decision(case, rule, tip, (site,))
@@ -1432,10 +1512,10 @@ def blocked_decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> lis
             _ = case.fixture.commit("Change a decision member on the unit branch")
         expected = "structure_wait" if name == "pending-structure" else "selected"
         reply = select(case, expected, decision=DecisionRun())
-        if name != "rank-exempt-binding":
+        if name not in ("rank-exempt-binding", "rank-moved-binding"):
             reason = {"outside-scope": "outside pilot scope", "pending-structure": "structure work",
                       "busy-file": f"{KEEP} busy", "unsynced-file": "not in the synced tip",
-                      "busy-footprint": f"edits {OTHER}, busy", "lower-rank": ""}[name]
+                      "busy-footprint": f"edits {OTHER}, busy", "lower-rank": "", "rank-glob-binding": ""}[name]
             if reason:
                 assert_note(reply, reason)
             else:
@@ -1516,6 +1596,113 @@ def queued_proposal_main_reference_case(root: Path, unit: str) -> list[dict[str,
     return [reply]
 
 
+def refused_queued_rename_cases(root: Path, unit: str) -> list[dict[str, object]]:
+    replies = []
+    probe = source_path(ALPHA, "probe")
+    for wait in ("checkpoint", "sync"):
+        case, rule = decision_case(root, unit, f"refused-rename-before-{wait}", source="mod other;\nmod probe;\n")
+        case.fixture.write(probe, SOURCE)
+        case.fixture.write(OTHER, SOURCE)
+        synced = case.start()
+        site = FindingInput(probe, 1, SOURCE.strip(), "rename", "module",
+                            "Rename probe.rs to frame_log.rs and rename its tests too.")
+        issue, (finding,) = write_decision(case, rule, synced, (site,))
+        base = case.checkpoint("1", probe, rule) if wait == "checkpoint" else synced
+        if wait == "sync":
+            _ = case.main_change(probe)
+        with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+            ledger.ticket_add("2", unit, "proposal", "names", ALPHA, [probe], [rule],
+                              proposal=str(issue), finding_ids=(finding.finding_id,))
+        case.queue("3", OTHER, rule)
+        reply = select(case, "selected", decision=DecisionRun())
+        reason = f"{finding.finding_id}: cannot parse all file renames in {probe}"
+        assert reply["effects"] == [
+            {"kind": "ticket_drop", "ticket": "2", "reason": reason},
+            {"kind": "ticket_assign", "ticket": "3", "branch": f"refs/heads/{BRANCH}"},
+            {"kind": "clear_sync_wait", "unit": unit},
+        ], reply
+        selected = reply["outcome"]["ticket"]
+        assert (selected["id"], selected["base"], selected["files"]) == ("3", base, [OTHER]), reply
+        after = reply["after"]
+        assert after["tickets"]["2"]["state"] == "dropped" and after["tickets"]["3"]["state"] == "assigned", reply
+        assert after["sync_waits"] == [], reply
+        if wait == "checkpoint":
+            assert after["tickets"]["1"] == reply["before"]["tickets"]["1"], reply
+        parked = after["findings"][finding.finding_id]
+        assert (parked["state"], parked["build_ticket"]) == ("filed", ""), reply
+        replies.append(reply)
+    return replies
+
+
+REUSED_FILE_RENAME = "Rename old.rs to fresh.rs and fresh.rs to helper.rs."
+
+
+def queued_rename_reused_path_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-rename-reused-path", source="mod old;\nmod other;\n")
+    old = source_path(ALPHA, "old")
+    case.fixture.write(old, SOURCE)
+    case.fixture.write(OTHER, SOURCE)
+    tip = case.start()
+    site = FindingInput(old, 1, SOURCE.strip(), "rename", "module", REUSED_FILE_RENAME)
+    issue, (finding,) = write_decision(case, rule, tip, (site,))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("1", unit, "proposal", "names", ALPHA, [old], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+    case.queue("2", OTHER, rule)
+
+    reply = select(case, "selected", decision=DecisionRun())
+    reason = f"paths used in more than one file rename: {source_path(ALPHA, 'fresh')}"
+    assert reply["effects"] == [
+        {"kind": "ticket_drop", "ticket": "1", "reason": reason},
+        {"kind": "ticket_assign", "ticket": "2", "branch": f"refs/heads/{BRANCH}"},
+        {"kind": "clear_sync_wait", "unit": unit},
+    ], reply
+    assert reply["outcome"]["ticket"]["id"] == "2", reply
+    assert reply["after"]["tickets"]["1"]["state"] == "dropped", reply
+    assert reply["after"]["findings"][finding.finding_id]["build_ticket"] == "", reply
+    return [reply]
+
+
+def queued_rename_cleanup_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-rename-cleanup", source="mod old;\nmod other;\nmod probe;\n")
+    old = source_path(ALPHA, "old")
+    probe = source_path(ALPHA, "probe")
+    for path in (old, probe, OTHER):
+        case.fixture.write(path, SOURCE)
+    tip = case.start()
+    malformed = FindingInput(probe, 1, SOURCE.strip(), "rename", "module",
+                             "Rename probe.rs to frame_log.rs and rename its tests too.")
+    reused = FindingInput(old, 1, SOURCE.strip(), "rename", "module", REUSED_FILE_RENAME)
+    bad_issue, (bad_finding,) = write_decision(case, rule, tip, (malformed,), name="malformed")
+    reused_issue, (reused_finding,) = write_decision(case, rule, tip, (reused,), name="reused")
+    peer = fixture_unit_location(production_owner(unit), "peer", case.fixture.root / "peer-checkout")
+    save_open_ticket(case.fixture, str(peer.id), "8", rule, ALPHA, probe)
+    case.queue("1", OTHER, rule)
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("2", unit, "proposal", "names", ALPHA, [probe], [rule],
+                          proposal=str(bad_issue), finding_ids=(bad_finding.finding_id,))
+        ledger.ticket_add("3", unit, "proposal", "names", ALPHA, [old], [rule],
+                          proposal=str(reused_issue), finding_ids=(reused_finding.finding_id,))
+
+    reply = select(case, "selected", decision=DecisionRun())
+    bad_reason = f"{bad_finding.finding_id}: cannot parse all file renames in {probe}"
+    reused_reason = f"paths used in more than one file rename: {source_path(ALPHA, 'fresh')}"
+    assert reply["effects"] == [
+        {"kind": "ticket_assign", "ticket": "1", "branch": f"refs/heads/{BRANCH}"},
+        {"kind": "ticket_drop", "ticket": "2", "reason": bad_reason},
+        {"kind": "ticket_drop", "ticket": "3", "reason": reused_reason},
+        {"kind": "clear_sync_wait", "unit": unit},
+    ], reply
+    assert reply["outcome"]["ticket"]["id"] == "1", reply
+    assert not any(note["kind"] == "assignment_wait" for note in reply["notes"]), reply
+    assert reply["after"]["tickets"]["8"] == reply["before"]["tickets"]["8"], reply
+    for identity, finding in (("2", bad_finding), ("3", reused_finding)):
+        assert reply["after"]["tickets"][identity]["state"] == "dropped", reply
+        parked = reply["after"]["findings"][finding.finding_id]
+        assert (parked["state"], parked["build_ticket"]) == ("filed", ""), reply
+    return [reply]
+
+
 def queued_proposal_blocked_need_case(root: Path, unit: str) -> list[dict[str, object]]:
     case = Case(fixture(root, "queued-proposal-blocked-need"), unit)
     keep = source_path(ALPHA, "keep")
@@ -1587,6 +1774,35 @@ def reserved_split_destination_case(root: Path, unit: str) -> list[dict[str, obj
     reply = select(case, "selected", decision=DecisionRun())
     assert_note(reply, f"edits {destination}, busy")
     assert reply["after"]["findings"][finding.finding_id]["state"] == "filed", reply
+    return [reply]
+
+
+def split_destinations_wait_for_structure(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "split-destinations-structure", members=("alpha", "cargo-port"))
+    crate = "crates/cargo-port/src"
+    origin = f"{crate}/project/info.rs"
+    stats = "scan/language_stats/mod.rs"
+    counts = "scan/test_counts.rs"
+    case.fixture.write(origin, "struct LanguageStats;\nstruct TestCounts;\n")
+    for destination in (stats, counts):
+        case.fixture.write(f"{crate}/{destination}", "fn structure_probe() {}\n")
+    structure = case.fixture.regex_rule("structure", "D", "modules", "structure_probe")
+    tip = case.start()
+    case.fixture.judgment(structure, origin, tip)
+    _, findings = write_decision(case, rule, tip, (
+        FindingInput(origin, 1, "struct LanguageStats;", "restructure", "LanguageStats",
+                     f"Move LanguageStats and its direct LangEntry payload to {stats} alongside its API."),
+        FindingInput(origin, 2, "struct TestCounts;", "restructure", "TestCounts",
+                     f"Move TestCounts and its merged impl to {counts} alongside its constructor."),
+    ))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        blocked = style_plan.structure_blocked_files(ledger, tuple(ledger.cells()))
+        assert origin not in blocked and {f"{crate}/{stats}", f"{crate}/{counts}"} <= blocked, blocked
+    reply = select(case, "selected", decision=DecisionRun())
+    assert reply["outcome"]["ticket"]["kind"] == "read", reply
+    for finding, destination in zip(findings, (stats, counts), strict=True):
+        assert_note(reply, f"edits {crate}/{destination}, waiting for structure")
+        assert reply["after"]["findings"][finding.finding_id]["build_ticket"] == "", reply
     return [reply]
 
 
@@ -2402,6 +2618,76 @@ def decision_store_cases(root: Path, unit: str) -> list[dict[str, object]]:
     return cases
 
 
+def linked_decision_archive_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "linked-decision-archive")
+    case.fixture.write(OTHER, SOURCE)
+    tip = case.start()
+    folder = case.fixture.proposals / "archive" / "previous"
+    folder.mkdir(parents=True)
+    owner = production_owner(unit)
+    issue = write_approved_store_issue(case, folder, rule, tip, f"production_id: {owner.id}")
+    file_store_finding(case, issue, rule, tip)
+    assert approved_store_paths(case, root / "production.md") == [issue]
+
+    target = case.fixture.root / "archived-decisions"
+    folder.rename(target)
+    folder.symlink_to(target, target_is_directory=True)
+    extra = target / "unfiled.md"
+    _ = shutil.copyfile(issue, extra)
+    visible = case.fixture.proposals / "z-description.md"
+    _ = visible.write_bytes(b"# Unapproved proposal\r\n")
+    link = case.fixture.proposals / "a-description.md"
+    link.symlink_to(visible.name)
+    scanned = set(record_store.stored_paths((case.fixture.proposals,), strict=True))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        assert scanned == {link, visible}
+        assert scanned.union(ledger.proposal_paths()) == {issue, link, visible}
+    assert approved_store_paths(case, root / "production.md") == []
+    expected = select(case, "selected", decision=DecisionRun())
+    assert expected["outcome"]["ticket"]["kind"] == "read"
+    expected["decisions_read"] = decision_reads(
+        (path, case.fixture.proposals, root / "production.md") for path in (link, visible)
+    )
+    return [expected]
+
+
+def decision_reads(reads: Iterable[tuple[Path, Path | None, Path | None]], *,
+                   source: Literal["scan", "direct"] = "scan") -> list[dict[str, str | None]]:
+    return [{"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest(),
+             "store": str(store) if store is not None else None,
+             "production": str(production) if production is not None else None, "source": source}
+            for path, store, production in sorted(reads, key=lambda read: str(read[0]))]
+
+
+def relative_decision_store_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "relative-decision-store")
+    tip = case.start()
+    checkout = case.fixture.root / "production-checkout"
+    doc = checkout / "docs" / "demo-production.md"
+    doc.parent.mkdir(parents=True)
+    _ = git(checkout, "init", "-q", "--initial-branch=main")
+    _ = doc.write_text("# Demo production\n- **Proposals:** saved-decisions\n", encoding="utf-8")
+    owner = production_owner(unit)
+    folder = checkout / "saved-decisions"
+    register_proposal_folder(case, owner.id, folder)
+    issue = write_approved_store_issue(case, folder, rule, tip, f"production_id: {owner.id}")
+    file_store_finding(case, issue, rule, tip)
+    expected = store_decision(case, folder)
+    (case.fixture.root / "showrunners" / "review-folders" / owner.id / "proposal.json").unlink()
+
+    wrong_folder = case.fixture.root / "saved-decisions"
+    wrong_folder.mkdir()
+    _ = write_approved_store_issue(case, wrong_folder, rule, tip, f"production_id: {owner.id}")
+    _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), doc), expected=owner.doc)
+    assert record_store.issues_folder(doc) == folder
+    assert approved_store_paths(case, doc) == [issue]
+    with patch.dict(os.environ, {"GIT_WORK_TREE": str(case.repo)}):
+        assert record_store.issues_folder(doc) == folder
+    assert Path(expected["outcome"]["ticket"]["proposal"]) == issue
+    expected["decisions_read"] = decision_reads(((issue, folder, doc),))
+    return [expected]
+
+
 def moved_proposer(root: Path, unit: str) -> tuple[staff.StaffId, staff.StaffId]:
     owner = production_owner(unit)
     former_doc = root / "former-production.md"
@@ -2438,11 +2724,79 @@ def legacy_decision_store_cases(root: Path, unit: str) -> list[dict[str, object]
     former, moved = moved_proposer(root, unit)
     doc = root / "production.md"
     case, issue = legacy_decision_fixture(root, unit, "legacy-decision-for-moved-unit", former, moved)
+    current = case.fixture.proposals / "description.md"
+    _ = current.write_bytes(b"# Current store\r\n")
+    archive = issue.parent / "archive" / "previous"
+    archive.mkdir(parents=True)
+    archived = archive / "description.md"
+    _ = archived.write_bytes(b"# Former store\r\n")
     assert approved_store_paths(case, doc) == [issue]
     selected, _ = legacy_decision_fixture(
         root, unit, "legacy-decision-for-foreign-proposer", production_owner(unit).id, former)
     assert approved_store_paths(selected, doc) == []
-    return [store_decision(case, issue.parent), select(selected, "selected")]
+    expected = store_decision(case, issue.parent)
+    expected["decisions_read"] = decision_reads((
+        (current, case.fixture.proposals, doc),
+        (issue, issue.parent, root / "former-production.md"),
+        (archived, issue.parent, root / "former-production.md"),
+    ))
+    return [expected, select(selected, "selected")]
+
+
+def former_decision_store_without_document_case(root: Path, unit: str) -> list[dict[str, object]]:
+    former = fixture_member("showrunner", name="former-style")
+    assert record_store.local_document(former) is None
+    moved = fixture_unit_location(former, "moved-names", root / "moved-checkout")
+    _ = staff.move(moved.id, staff.ReportsTo(production_owner(unit).id))
+    case, issue = legacy_decision_fixture(root, unit, "former-store-without-document", former.id, moved.id)
+    assert approved_store_paths(case, root / "production.md") == [issue]
+    expected = store_decision(case, issue.parent)
+    expected["decisions_read"] = decision_reads(((issue, issue.parent, None),))
+    return [expected]
+
+
+def queued_decision_outside_stores_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-decision-outside-stores", source=DECLARATION)
+    tip = case.start()
+    # Keep the path outside the case so both selectors read the same file.
+    folder = root / "unregistered-decisions"
+    folder.mkdir()
+    issue, (finding,) = write_decision(case, rule, tip, (FindingInput(KEEP, 2, "old: u32,"),),
+                                       anchored=True, judge_clean=True, former=(folder,))
+    case.set_rule_link_origin()
+    assert approved_store_paths(case, root / "production.md") == []
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("7", unit, "proposal", "names", ALPHA, [KEEP], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+    expected = select(case, "selected", decision=DecisionRun())
+    ticket = expected["outcome"]["ticket"]
+    assert (ticket["id"], ticket["kind"], ticket["proposal"]) == ("7", "proposal", str(issue)), ticket
+    expected["decisions_read"] = decision_reads(((issue, None, None),), source="direct")
+    return [expected]
+
+
+def queued_decision_named_dot_md_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-decision-named-dot-md", source=DECLARATION)
+    other_source = DECLARATION.replace("Parent", "Other")
+    case.fixture.write(OTHER, other_source)
+    tip = case.start()
+    sites = (FindingInput(KEEP, 2, "old: u32,"), FindingInput(OTHER, 2, "old: u32,"))
+    issue, findings = write_decision(case, rule, tip, sites, name="", anchored=True, judge_clean=True)
+    finding_ids = {finding.path: finding.finding_id for finding in findings}
+    case.set_rule_link_origin()
+    doc = root / "production.md"
+    assert approved_store_paths(case, doc) == [issue]
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("7", unit, "proposal", "names", ALPHA, [KEEP], [rule],
+                          proposal=str(issue), finding_ids=(finding_ids[KEEP],))
+    case.selection = replace(case.selection, board=case.board(KEEP))
+    expected = select(case, "selected", decision=DecisionRun())
+    ticket = expected["outcome"]["ticket"]
+    assert (ticket["kind"], ticket["proposal"], ticket["finding_ids"]) == (
+        "proposal", str(issue), [finding_ids[OTHER]],
+    ), ticket
+    expected["decisions_read"] = decision_reads(((issue, case.fixture.proposals, doc),))
+    return [expected]
 
 
 def store_decision(case: Case, folder: Path, staff_source: str | dict[str, str] = "local") -> dict[str, object]:
@@ -2813,7 +3167,8 @@ SPLIT_ORACLE_GROUPS = {
     "decision-waive-later-judgment": partial(waiver_cases, names=("judged-again", "not-judged-again")),
     "decision-waive-held-judgment": waiver_updates_newest_held_judgment,
     "decision-scope-and-rank": partial(blocked_decision_cases, names=("outside-scope", "lower-rank")),
-    "decision-rank-exemption": partial(blocked_decision_cases, names=("rank-exempt-binding",)),
+    "decision-rank-exemption": partial(blocked_decision_cases, names=("rank-exempt-binding", "rank-glob-binding",
+                                                                                 "rank-moved-binding")),
     "decision-structure-and-busy": partial(blocked_decision_cases, names=("pending-structure", "busy-file")),
     "decision-unsynced-and-footprint": partial(blocked_decision_cases, names=("unsynced-file", "busy-footprint")),
     "stored-site-holder-pin-and-fingerprint": partial(
@@ -2852,9 +3207,13 @@ def main(root: Path, group: str) -> None:
                  "decision-wait": decision_wait_cases,
                  "queued-structure-decision": queued_structure_decision_case,
                  "queued-proposal-main-reference": queued_proposal_main_reference_case,
+                 "refused-queued-renames": refused_queued_rename_cases,
+                 "queued-rename-reused-path": queued_rename_reused_path_case,
+                 "queued-rename-cleanup": queued_rename_cleanup_case,
                  "queued-proposal-blocked-need": queued_proposal_blocked_need_case,
                  "waiver-releases-rank": waiver_releases_rank_case,
                  "reserved-split-destination": reserved_split_destination_case,
+                 "split-destinations-structure": split_destinations_wait_for_structure,
                  "drop-keeps-followed-finding": drop_keeps_followed_finding_case,
                  "follow-after-queue-drop": follow_after_queue_drop_case,
                  "site-after-queue-drop": site_after_queue_drop_case,
@@ -2873,7 +3232,12 @@ def main(root: Path, group: str) -> None:
                  "missing-branch": missing_branch_case, "retained-listed": retained_listed_case,
                  "crate-reservation": crate_reservation_case, "ticket-counter": ticket_counter_cases,
                  "merged-predecessor": merged_predecessor_case, "decision-stores": decision_store_cases,
+                 "linked-decision-archive": linked_decision_archive_case,
+                 "relative-decision-store": relative_decision_store_case,
                  "legacy-decision-stores": legacy_decision_store_cases,
+                 "former-decision-store-without-document": former_decision_store_without_document_case,
+                 "queued-decision-outside-stores": queued_decision_outside_stores_case,
+                 "queued-decision-named-dot-md": queued_decision_named_dot_md_case,
                  "visitor-staff": visitor_staff_case, "remote-staff": remote_staff_cases,
                  "unsupported-staff-schema": unsupported_staff_schema_case,
                  "merged-predecessor-reference": merged_predecessor_reference_case,

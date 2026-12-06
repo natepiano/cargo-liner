@@ -128,6 +128,8 @@ pub(crate) enum FactCache {
 pub(crate) enum CacheFailure {
     #[error("{0}")]
     Location(#[from] io::Error),
+    #[error(transparent)]
+    FollowSpool(#[from] super::FollowSpoolFailure),
     #[error("{0}")]
     Database(#[from] rusqlite::Error),
     #[error("cannot encode or decode a code identity: {0}")]

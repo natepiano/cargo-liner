@@ -17,6 +17,7 @@ use serde_json::Value;
 mod support;
 
 use support::ParityCheckout;
+use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::git_input;
@@ -54,7 +55,7 @@ struct SitesCase {
     expected: ExpectedSites,
 }
 
-fn oracle_cases(checkout: &Path, root: &Path) -> TestResult<Vec<SitesCase>> {
+fn oracle_cases(checkout: &ParityPython, root: &Path) -> TestResult<Vec<SitesCase>> {
     let repo = root.join("repo");
     std::fs::create_dir(&repo)?;
     git(
@@ -69,8 +70,8 @@ fn oracle_cases(checkout: &Path, root: &Path) -> TestResult<Vec<SitesCase>> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
     let output = output_with_input(
-        FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
+        checkout
+            .command()
             .env("HOME", home)
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))
@@ -164,7 +165,7 @@ impl SitesCase {
 
 #[test]
 fn regex_sites_match_the_python_ledger() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let directory = fixture_tempdir("cargo-style-sites-");

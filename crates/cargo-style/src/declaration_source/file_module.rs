@@ -90,13 +90,13 @@ impl DeclarationSource {
             return Ok(HashMap::new());
         }
 
-        let mut files = HashMap::new();
+        let mut links_by_path = HashMap::new();
         for path in tip.crate_rust_paths(crate_name) {
             let file = self.file(source, SourceLocation { commit, path })?;
-            if matches!(file.plain_links(), PlainLinks::Unproved) {
+            let PlainLinks::Names(names) = file.plain_links() else {
                 return Ok(HashMap::new());
-            }
-            files.insert(path, file);
+            };
+            links_by_path.insert(path, names.clone());
         }
 
         let src = tip_view::join_repo(crate_name, "src");
@@ -107,7 +107,7 @@ impl DeclarationSource {
         ];
         let mut pending: Vec<_> = roots
             .iter()
-            .filter(|root| files.contains_key(root.as_str()))
+            .filter(|root| links_by_path.contains_key(root.as_str()))
             .map(|root| (root.clone(), vec!["crate".to_owned()]))
             .collect();
         let mut modules = HashMap::new();
@@ -124,16 +124,13 @@ impl DeclarationSource {
             } else {
                 path.strip_suffix(".rs").unwrap_or(&path)
             };
-            let PlainLinks::Names(names) = files[path.as_str()].plain_links() else {
-                return Ok(HashMap::new());
-            };
-            for name in names {
+            for name in &links_by_path[path.as_str()] {
                 let children = [
                     tip_view::join_repo(directory, &format!("{name}.rs")),
                     tip_view::join_repo(directory, &format!("{name}/mod.rs")),
                 ];
                 let mut existing = children.into_iter().filter(|child| {
-                    files.contains_key(child.as_str()) && !tip_view::under(child, &bin)
+                    links_by_path.contains_key(child.as_str()) && !tip_view::under(child, &bin)
                 });
                 if let Some(child) = existing.next()
                     && existing.next().is_none()
@@ -150,7 +147,7 @@ impl DeclarationSource {
 
 impl DeclarationFile {
     fn plain_links(&self) -> &PlainLinks {
-        self.links.get_or_init(|| plain_module_links(&self.words))
+        self.links.get_or_init(|| plain_module_links(self.words()))
     }
 }
 

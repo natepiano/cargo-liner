@@ -5,7 +5,10 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Error as JsonError;
 
+use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::NamingSearch;
@@ -14,18 +17,64 @@ use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 use crate::tip_view;
 
-#[derive(Deserialize)]
-struct SavedReservation {
-    paths:      Vec<(String, ReservationRole)>,
-    roots:      Vec<String>,
+#[cfg(test)]
+#[path = "reservations_tests.rs"]
+mod tests;
+
+/// The saved reservation with its paths, moves, names and roots in ledger order.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct TicketReservation {
+    #[serde(default)]
+    base:       ReservationBase,
+    paths:      Vec<ReservedPath>,
+    #[serde(default)]
+    moves:      Vec<ReservedMove>,
     #[serde(default)]
     names:      Vec<String>,
     #[serde(default)]
     attributes: PathAttributes,
+    roots:      Vec<String>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+/// The commit used to plan the reservation, if recorded.
+#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(from = "String")]
+enum ReservationBase {
+    Recorded(String),
+    #[default]
+    Unrecorded,
+}
+
+impl From<String> for ReservationBase {
+    fn from(commit: String) -> Self {
+        if commit.is_empty() {
+            Self::Unrecorded
+        } else {
+            Self::Recorded(commit)
+        }
+    }
+}
+
+impl Serialize for ReservationBase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(match self {
+            Self::Recorded(commit) => commit,
+            Self::Unrecorded => "",
+        })
+    }
+}
+
+/// A path and its role in the reservation.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct ReservedPath(String, ReservationRole);
+
+/// The source and destination of a move in the reservation.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct ReservedMove(String, String);
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(from = "bool")]
+#[serde(into = "bool")]
 enum PathAttributes {
     Scan,
     #[default]
@@ -36,13 +85,11 @@ impl From<bool> for PathAttributes {
     fn from(scan: bool) -> Self { if scan { Self::Scan } else { Self::Skip } }
 }
 
-pub(crate) struct TicketReservation {
-    pub(crate) reserved: OpenTicketReservations,
-    names:               Vec<String>,
-    attributes:          PathAttributes,
+impl From<PathAttributes> for bool {
+    fn from(attributes: PathAttributes) -> Self { matches!(attributes, PathAttributes::Scan) }
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum ReservationRole {
     Source,
@@ -62,8 +109,8 @@ enum ReservationRole {
 
 #[derive(Clone, Default)]
 pub(crate) struct OpenTicketReservations {
-    pub(crate) paths: HashSet<String>,
-    roots:            HashSet<String>,
+    paths: HashSet<String>,
+    roots: HashSet<String>,
 }
 
 impl OpenTicketReservations {
@@ -84,17 +131,13 @@ impl OpenTicketReservations {
                     &"missing saved reservation",
                 )
             })?;
-            reservations.extend(&id, &plan)?;
+            let plan = TicketReservation::decode(&id, &plan)?;
+            reservations
+                .paths
+                .extend(plan.paths.into_iter().map(|ReservedPath(path, _)| path));
+            reservations.roots.extend(plan.roots);
         }
         Ok(reservations)
-    }
-
-    fn extend(&mut self, id: &str, plan: &str) -> Result<(), LedgerReadFailure> {
-        let plan = decode(id, plan)?;
-        self.paths
-            .extend(plan.paths.into_iter().map(|(path, _)| path));
-        self.roots.extend(plan.roots);
-        Ok(())
     }
 
     pub(crate) fn overlaps(&self, paths: &HashSet<String>, roots: &[&str]) -> HashSet<String> {
@@ -122,31 +165,8 @@ impl OpenTicketReservations {
             .collect()
     }
 
-    pub(crate) fn crate_overlaps<'a>(
-        &'a self,
-        other: &'a Self,
-        own_paths: &'a HashSet<String>,
-        other_paths: &'a HashSet<String>,
-    ) -> impl Iterator<Item = String> + 'a {
-        own_paths
-            .iter()
-            .chain(&self.roots)
-            .filter(move |path| other.covers_crate(path))
-            .chain(
-                other_paths
-                    .iter()
-                    .chain(&other.roots)
-                    .filter(move |path| self.covers_crate(path)),
-            )
-            .cloned()
-    }
-
-    fn covers_crate(&self, path: &str) -> bool {
-        self.roots.iter().any(|root| tip_view::under(path, root))
-    }
-
     pub(crate) fn contains(&self, path: &str) -> bool {
-        self.paths.contains(path) || self.covers_crate(path)
+        self.paths.contains(path) || covers_crate(path, &self.roots)
     }
 }
 
@@ -167,15 +187,56 @@ impl TicketReservation {
                 &"missing saved reservation",
             ));
         };
-        let plan = decode(id, &plan)?;
-        Ok(Self {
-            reserved:   OpenTicketReservations {
-                paths: plan.paths.into_iter().map(|(path, _)| path).collect(),
-                roots: plan.roots.into_iter().collect(),
-            },
-            names:      plan.names,
-            attributes: plan.attributes,
-        })
+        Self::decode(id, &plan)
+    }
+
+    fn decode(id: &str, plan: &str) -> Result<Self, LedgerReadFailure> {
+        serde_json::from_str(plan)
+            .map_err(|error| ledger_read::invalid_row("ticket_reservations", id, "plan", &error))
+    }
+
+    /// Encode the same JSON that Python stores in `ticket_reservations.plan`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "The ticket writer will use the encoder.")
+    )]
+    pub(crate) fn encode(&self) -> Result<String, JsonError> { facts::spaced_python_json(self) }
+
+    pub(crate) fn reserved_paths(&self) -> HashSet<String> {
+        self.paths
+            .iter()
+            .map(|ReservedPath(path, _)| path.clone())
+            .collect()
+    }
+
+    pub(crate) fn into_open_reservations(self) -> OpenTicketReservations {
+        OpenTicketReservations {
+            paths: self
+                .paths
+                .into_iter()
+                .map(|ReservedPath(path, _)| path)
+                .collect(),
+            roots: self.roots.into_iter().collect(),
+        }
+    }
+
+    pub(crate) fn crate_overlaps<'a>(
+        &'a self,
+        other: &'a Self,
+        own_paths: &'a HashSet<String>,
+        other_paths: &'a HashSet<String>,
+    ) -> impl Iterator<Item = String> + 'a {
+        own_paths
+            .iter()
+            .chain(&self.roots)
+            .filter(move |path| covers_crate(path, &other.roots))
+            .chain(
+                other_paths
+                    .iter()
+                    .chain(&other.roots)
+                    .filter(move |path| covers_crate(path, &self.roots)),
+            )
+            .cloned()
     }
 
     pub(crate) fn add_references<'a>(
@@ -203,7 +264,6 @@ impl TicketReservation {
     }
 }
 
-fn decode(id: &str, plan: &str) -> Result<SavedReservation, LedgerReadFailure> {
-    serde_json::from_str(plan)
-        .map_err(|error| ledger_read::invalid_row("ticket_reservations", id, "plan", &error))
+fn covers_crate<'a>(path: &str, roots: impl IntoIterator<Item = &'a String>) -> bool {
+    roots.into_iter().any(|root| tip_view::under(path, root))
 }

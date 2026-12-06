@@ -2,25 +2,22 @@
 
 use std::path::Path;
 
-use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::fixture_tempdir;
 use serde_json::Value;
 
 mod support;
 
 use support::ParityCheckout;
+use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::output_with_input;
 use support::parity_checkout;
 
-fn compare(repository: &Path) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
-        return Ok(());
-    };
+fn compare(checkout: &ParityPython, repository: &Path) -> TestResult<()> {
     let output = output_with_input(
-        Command::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
+        checkout
+            .command()
             .args(["-m", "scripts.style.style_reader_parity"])
             .arg(repository)
             .arg(env!("CARGO_BIN_EXE_cargo-style")),
@@ -38,9 +35,9 @@ fn compare(repository: &Path) -> TestResult<()> {
 
 #[test]
 fn refill_trees_and_names_match_python_with_markdown_and_missing_blobs() -> TestResult<()> {
-    if matches!(parity_checkout(), ParityCheckout::Disabled) {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
-    }
+    };
     let directory = fixture_tempdir("cargo-style-parity-");
     let repository = directory.path();
     git(repository, &["init", "-q", "--initial-branch=main"])?;
@@ -75,7 +72,7 @@ fn refill_trees_and_names_match_python_with_markdown_and_missing_blobs() -> Test
     git(repository, &["add", "."])?;
     git(repository, &["update-index", "--chmod=+x", "nested.rs"])?;
     git(repository, &["commit", "-qm", "Create the reader fixture"])?;
-    compare(repository)?;
+    compare(&checkout, repository)?;
     let blob = git(repository, &["rev-parse", "HEAD:missing.rs"])?;
     std::fs::remove_file(
         repository
@@ -83,6 +80,6 @@ fn refill_trees_and_names_match_python_with_markdown_and_missing_blobs() -> Test
             .join(&blob[..2])
             .join(&blob[2..]),
     )?;
-    compare(repository)?;
+    compare(&checkout, repository)?;
     Ok(())
 }

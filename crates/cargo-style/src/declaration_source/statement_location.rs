@@ -50,13 +50,14 @@ impl DeclarationFile {
         let ItemBody::Braced(body) = self.body(item) else {
             return StatementLines::NoProvedBody;
         };
-        let start = self.word_lines[body.open]
+        let start = self
+            .word_line(body.open)
             .max(*item.lines().start())
             .max(item.keyword_line());
-        let Some(&close) = self.word_lines.get(body.close) else {
+        let Some(close) = self.tokens().get(body.close) else {
             return StatementLines::NoProvedBody;
         };
-        let end = close.min(item.lines().end().saturating_add(1));
+        let end = close.line.min(item.lines().end().saturating_add(1));
         StatementLines::Proved(start.saturating_add(1)..end)
     }
 

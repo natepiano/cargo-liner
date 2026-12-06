@@ -29,6 +29,7 @@ use cell_summary::set_ledger_revision;
 use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
 use parity_checkout::ParityCheckout;
+use parity_checkout::ParityPython;
 use parity_checkout::parity_checkout;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -107,7 +108,7 @@ fn coverage_membership_matches_python() -> TestResult<()> {
 fn coverage_refresh_matches_python() -> TestResult<()> { compare_group(CoverageGroup::Refresh) }
 
 fn compare_group(group: CoverageGroup) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-coverage-");
@@ -125,7 +126,7 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
 /// ledger without `ledger_revision` stores no reply.
 #[test]
 fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-coverage-summary-");
@@ -237,7 +238,7 @@ enum ComparisonCache {
 }
 
 fn check_comparison_blob_availability(cache: ComparisonCache) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-identity-availability-");
@@ -328,7 +329,7 @@ fn comparison_history(repo: &Path) -> TestResult<(String, String, String)> {
 
 #[test]
 fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-cell-commits-");
@@ -406,7 +407,7 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
     Ok(())
 }
 
-fn repository_coverage_case(checkout: &Path, root: &Path) -> TestResult<CoverageCase> {
+fn repository_coverage_case(checkout: &ParityPython, root: &Path) -> TestResult<CoverageCase> {
     oracle_cases(checkout, root, CoverageGroup::Judgments)?
         .into_iter()
         .find(|case| case.name == "repository coverage")
@@ -428,7 +429,7 @@ fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
 }
 
 fn oracle_cases(
-    checkout: &Path,
+    checkout: &ParityPython,
     root: &Path,
     group: CoverageGroup,
 ) -> TestResult<Vec<CoverageCase>> {
@@ -444,10 +445,10 @@ fn oracle_cases(
     fs::write(&oracle, ORACLE)?;
     fs::write(&snapshot, group.snapshot())?;
     let name = group.name();
+    let mut python = checkout.command();
     let output = fixture_output_with_deadline(
-        FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
-            .env_clear()
+        checkout
+            .pin_interpreter(python.env_clear())
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", root.join("home"))
             .env(STATE_DIRECTORY, root.join("python-state"))

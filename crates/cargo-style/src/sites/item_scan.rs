@@ -4,6 +4,7 @@ use regex::Regex;
 
 use super::constants::VISIBILITY_PATTERN;
 use super::failure::SitesFailure;
+use crate::source_sites;
 use crate::tokenizer;
 use crate::unicode_tables::SPACE;
 use crate::unicode_tables::WORD;
@@ -283,18 +284,7 @@ fn find_body_close<'a>(
     BodyClose::Unclosed
 }
 
-pub(super) fn class_ranges(ranges: &[(u32, u32)]) -> String {
-    ranges
-        .iter()
-        .map(|(first, last)| {
-            if first == last {
-                format!(r"\x{{{first:x}}}")
-            } else {
-                format!(r"\x{{{first:x}}}-\x{{{last:x}}}")
-            }
-        })
-        .collect()
-}
+pub(super) fn class_ranges(ranges: &[(u32, u32)]) -> String { source_sites::class_ranges(ranges) }
 
 pub(super) fn visibility(space: &str) -> String {
     VISIBILITY_PATTERN.replace(r"\s", &format!("[{space}]"))

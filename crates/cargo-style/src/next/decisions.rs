@@ -1,5 +1,6 @@
 //! Read decisions and their approval records.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
@@ -8,6 +9,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::io::Seek as _;
 use std::io::Write as _;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -15,6 +17,7 @@ use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 
+use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -47,8 +50,31 @@ use crate::stage_times::Stage;
 
 #[derive(Default)]
 pub(super) struct DecisionFiles {
-    files:               BTreeMap<PathBuf, DecisionDocument>,
+    files:               BTreeMap<PathBuf, ReadDecision>,
+    stores:              Vec<StoreRoot>,
     pub(super) approved: Vec<ApprovedDecision>,
+}
+
+struct ReadDecision {
+    document:      Option<DecisionDocument>,
+    sha256:        String,
+    scanned_store: Option<usize>,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+pub(super) struct DecisionRead {
+    path:       String,
+    sha256:     String,
+    store:      Option<String>,
+    production: Option<String>,
+    source:     DecisionReadSource,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DecisionReadSource {
+    Scan,
+    Direct,
 }
 
 pub(super) struct DecisionDocument {
@@ -108,6 +134,12 @@ enum StoreLocation {
     Former,
 }
 
+struct StoreRoot {
+    path:       PathBuf,
+    production: Option<PathBuf>,
+    location:   StoreLocation,
+}
+
 impl<'a> DecisionStore<'a> {
     fn read(
         state: &'a NextState,
@@ -149,17 +181,23 @@ impl<'a> DecisionStore<'a> {
         let mut files = DecisionFiles::default();
         let mut paths = BTreeSet::new();
         for folder in &current {
-            self.read_store(folder, StoreLocation::Current, &mut paths, &mut files);
+            self.read_store(
+                folder,
+                &self.owner,
+                StoreLocation::Current,
+                &mut paths,
+                &mut files,
+            );
         }
         if self.staff.has_unit(&self.owner) {
-            for folder in self
+            for (owner, folders) in self
                 .folders
                 .iter()
                 .filter(|(owner, _)| *owner != &self.owner)
-                .flat_map(|(_, folders)| folders)
-                .filter(|folder| !current.contains(*folder))
             {
-                self.read_store(folder, StoreLocation::Former, &mut paths, &mut files);
+                for folder in folders.difference(&current) {
+                    self.read_store(folder, owner, StoreLocation::Former, &mut paths, &mut files);
+                }
             }
         }
         files.approved.sort_by(|left, right| {
@@ -175,13 +213,24 @@ impl<'a> DecisionStore<'a> {
     fn read_store(
         &self,
         folder: &Path,
+        owner: &str,
         location: StoreLocation,
         paths: &mut BTreeSet<PathBuf>,
         files: &mut DecisionFiles,
     ) {
-        self.read_folder(folder, ArchiveSearch::Direct, location, paths, files);
+        let store = files.stores.len();
+        files.stores.push(StoreRoot {
+            path: folder.to_owned(),
+            production: self
+                .staff
+                .member(owner)
+                .and_then(|row| row.doc.as_ref())
+                .map(|doc| doc.path.clone()),
+            location,
+        });
+        self.read_folder(folder, ArchiveSearch::Direct, store, paths, files);
         for archive in archives(folder) {
-            self.read_folder(&archive, ArchiveSearch::Recursive, location, paths, files);
+            self.read_folder(&archive, ArchiveSearch::Recursive, store, paths, files);
         }
     }
 
@@ -189,7 +238,7 @@ impl<'a> DecisionStore<'a> {
         &self,
         folder: &Path,
         search: ArchiveSearch,
-        location: StoreLocation,
+        store: usize,
         paths: &mut BTreeSet<PathBuf>,
         files: &mut DecisionFiles,
     ) {
@@ -199,20 +248,31 @@ impl<'a> DecisionStore<'a> {
         for entry in entries {
             let path = entry.path;
             if matches!(search, ArchiveSearch::Recursive) && entry.kind == PathKind::Folder {
-                self.read_folder(&path, search, location, paths, files);
+                self.read_folder(&path, search, store, paths, files);
                 continue;
             }
-            if path.extension().is_none_or(|suffix| suffix != "md")
-                || !outside_reads::is_file(&path)
-                || !paths.insert(path.clone())
-            {
-                continue;
-            }
-            if let Some(doc) = files.document(&path)
-                && let Some(decision) = self.approved_decision(doc, &path, location)
-            {
-                files.approved.push(decision);
-            }
+            self.read_decision(&path, store, paths, files);
+        }
+    }
+
+    fn read_decision(
+        &self,
+        path: &Path,
+        store: usize,
+        paths: &mut BTreeSet<PathBuf>,
+        files: &mut DecisionFiles,
+    ) {
+        let location = files.stores[store].location;
+        if path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().ends_with(b".md"))
+            && !paths.contains(path)
+            && outside_reads::is_file(path)
+            && paths.insert(path.to_owned())
+            && let Some(doc) = files.read_document(path, Some(store))
+            && let Some(decision) = self.approved_decision(doc, path, location)
+        {
+            files.approved.push(decision);
         }
     }
 
@@ -293,12 +353,93 @@ impl DecisionFiles {
     }
 
     pub(super) fn document(&mut self, path: &Path) -> Option<&DecisionDocument> {
-        if let Entry::Vacant(entry) = self.files.entry(path.to_owned()) {
-            let text = outside_reads::read_to_string(path).ok()?;
-            let _ = entry.insert(DecisionDocument { text });
-        }
-        self.files.get(path)
+        self.read_document(path, None)
     }
+
+    fn read_document(
+        &mut self,
+        path: &Path,
+        scanned_store: Option<usize>,
+    ) -> Option<&DecisionDocument> {
+        let read = match self.files.entry(path.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let bytes = outside_reads::read(path).ok()?;
+                let sha256 = facts::hexadecimal(&Sha256::digest(&bytes));
+                let document = String::from_utf8(bytes)
+                    .ok()
+                    .map(|text| DecisionDocument { text });
+                entry.insert(ReadDecision {
+                    document,
+                    sha256,
+                    scanned_store,
+                })
+            },
+        };
+        read.document.as_ref()
+    }
+
+    pub(super) fn into_reads(self) -> Result<Vec<DecisionRead>, QueueError> {
+        let mut reads = BTreeMap::new();
+        for (path, file) in self.files {
+            let path = read_path(&path)?;
+            let (store, source) = match file.scanned_store {
+                Some(index) => (self.stores.get(index), DecisionReadSource::Scan),
+                None => (
+                    self.stores
+                        .iter()
+                        .find(|root| holds(&root.path, Path::new(&path))),
+                    DecisionReadSource::Direct,
+                ),
+            };
+            let read = DecisionRead {
+                path: path.clone(),
+                sha256: file.sha256,
+                store: store.map(|root| read_path(&root.path)).transpose()?,
+                production: store
+                    .and_then(|root| root.production.as_deref())
+                    .map(read_path)
+                    .transpose()?,
+                source,
+            };
+            match reads.entry(path) {
+                Entry::Occupied(mut entry) => {
+                    let previous: &DecisionRead = entry.get();
+                    if previous.sha256 != read.sha256
+                        || previous.source == read.source && previous != &read
+                    {
+                        return Err(QueueError::DecisionReadConflict(entry.key().to_owned()));
+                    }
+                    if previous.source == DecisionReadSource::Direct
+                        && read.source == DecisionReadSource::Scan
+                    {
+                        let _ = entry.insert(read);
+                    }
+                },
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert(read);
+                },
+            }
+        }
+        Ok(reads.into_values().collect())
+    }
+}
+
+fn read_path(path: &Path) -> Result<String, QueueError> {
+    let absolute = std::path::absolute(path)?;
+    let mut normalized = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir => {
+                let _ = normalized.pop();
+            },
+            _ => normalized.push(part),
+        }
+    }
+    normalized
+        .into_os_string()
+        .into_string()
+        .map_err(|path| QueueError::DecisionPathEncoding(PathBuf::from(path)))
 }
 
 impl DecisionDocument {
@@ -389,25 +530,41 @@ fn canonical_folder(folder: PathBuf) -> PathBuf {
 }
 
 fn document_folders(doc: &Path, source: &mut FindingSource<'_>) -> BTreeSet<PathBuf> {
-    let mut folders = BTreeSet::new();
+    let mut paths = BTreeSet::new();
     if let Ok(text) = outside_reads::read_to_string(doc)
-        && let Some(folder) = text.lines().find_map(|line| document_folder(doc, line))
+        && let Some(path) = text.lines().find_map(document_path)
     {
-        let _ = folders.insert(folder);
+        let _ = paths.insert(path.to_owned());
     }
     if let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) {
-        folders.extend(history_folders(doc, parent, name, source));
+        paths.extend(document_history_paths(doc, parent, name, source));
     }
-    folders
+    let root = OnceCell::new();
+    paths
+        .into_iter()
+        .filter_map(|value| {
+            let path = if let Some(tail) = value.strip_prefix("~/") {
+                outside_reads::home_dir()?.join(tail)
+            } else {
+                PathBuf::from(value)
+            };
+            let folder = if path.is_absolute() {
+                path
+            } else {
+                root.get_or_init(|| document_root(doc)).as_ref()?.join(path)
+            };
+            Some(canonical_folder(folder))
+        })
+        .collect()
 }
 
-/// Resolve the proposal paths in the document history under the current request.
-fn history_folders(
+/// Read the proposal paths in the document history under the current request.
+fn document_history_paths(
     doc: &Path,
     parent: &Path,
     name: &OsStr,
     source: &mut FindingSource<'_>,
-) -> BTreeSet<PathBuf> {
+) -> BTreeSet<String> {
     let document = doc.to_string_lossy();
     let stable = finding_source::history_is_stable(parent);
     let history = HistorySnapshot::read(parent, stable);
@@ -415,10 +572,7 @@ fn history_folders(
         && let CachedFact::Found(stored) = source.cached_document_history(&document, &pinned.key)
         && let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored)
     {
-        return paths
-            .iter()
-            .filter_map(|path| resolve_document_path(doc, path))
-            .collect();
+        return paths;
     }
     let Ok((output, history)) = history.read_log(parent, name) else {
         outside_reads::unrecordable();
@@ -432,9 +586,10 @@ fn history_folders(
         outside_reads::unrecordable();
         return BTreeSet::new();
     };
-    let paths: BTreeSet<&str> = text
+    let paths: BTreeSet<String> = text
         .lines()
         .filter_map(|line| line.strip_prefix(['+', '-']).and_then(document_path))
+        .map(str::to_owned)
         .collect();
     // This comparison cannot detect an attributes edit that reverts during the log read.
     if let HistorySnapshot::Pinned(pinned) = &history
@@ -447,9 +602,6 @@ fn history_folders(
         outside_reads::unrecordable();
     }
     paths
-        .into_iter()
-        .filter_map(|path| resolve_document_path(doc, path))
-        .collect()
 }
 
 /// The commit IDs and patch inputs of one proposal history read.
@@ -639,10 +791,6 @@ fn history_git(parent: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
-fn document_folder(doc: &Path, line: &str) -> Option<PathBuf> {
-    resolve_document_path(doc, document_path(line)?)
-}
-
 fn document_path(line: &str) -> Option<&str> {
     let value = line.strip_prefix("- **Proposals:**")?.trim();
     let value = value
@@ -656,18 +804,17 @@ fn document_path(line: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
-fn resolve_document_path(doc: &Path, value: &str) -> Option<PathBuf> {
-    let path = if let Some(tail) = value.strip_prefix("~/") {
-        outside_reads::home_dir()?.join(tail)
-    } else {
-        PathBuf::from(value)
-    };
-    let folder = if path.is_absolute() {
-        path
-    } else {
-        doc.ancestors().nth(3)?.join(path)
-    };
-    Some(canonical_folder(folder))
+fn document_root(doc: &Path) -> Option<PathBuf> {
+    let parent = doc.parent()?;
+    if let Ok(parent) = outside_reads::canonicalize(parent)
+        && outside_reads::is_dir(&parent)
+        && let Some(checkout) = parent.ancestors().find(|path| {
+            outside_reads::path_kind(&path.join(".git"), Links::NoFollow) != PathKind::Absent
+        })
+    {
+        return Some(checkout.to_owned());
+    }
+    doc.ancestors().take(4).last().map(Path::to_owned)
 }
 
 const fn machine() -> &'static str {
@@ -675,5 +822,26 @@ const fn machine() -> &'static str {
         "mac"
     } else {
         "natedev"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::read_path;
+    use crate::queue::request::QueueError;
+
+    #[test]
+    fn decision_read_paths_normalize_without_accessing_files() -> Result<(), QueueError> {
+        assert_eq!(
+            read_path(Path::new("/unused/../archive-link//./decision.md"))?,
+            "/archive-link/decision.md"
+        );
+        assert_eq!(
+            read_path(Path::new("unused/../decision.md"))?,
+            read_path(Path::new("decision.md"))?
+        );
+        Ok(())
     }
 }

@@ -23,6 +23,7 @@ use super::state::QueueState;
 use super::state::Reservation;
 use super::tickets::CandidateQueue;
 use crate::coverage::CoverageError;
+use crate::fact_store::FollowSpoolFailure;
 use crate::finding::FindingFailure;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -98,6 +99,12 @@ pub(crate) enum QueueError {
     HostName(#[source] io::Error),
     #[error("cannot find the home directory for the staff record")]
     StaffHome,
+    #[error("decision path is not UTF-8: {0}")]
+    DecisionPathEncoding(PathBuf),
+    #[error("decision path has different reads: {0}")]
+    DecisionReadConflict(String),
+    #[error(transparent)]
+    FollowSpool(#[from] FollowSpoolFailure),
     #[error("cannot encode the queue reply")]
     Encode(#[from] serde_json::Error),
     #[error("cannot write the queue reply")]

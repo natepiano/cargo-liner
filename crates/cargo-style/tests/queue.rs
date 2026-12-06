@@ -30,6 +30,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use support::ParityCheckout;
+use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
@@ -93,7 +94,7 @@ fn queue_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 /// changes.
 #[test]
 fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-queue-summary-");
@@ -195,7 +196,7 @@ fn sorted(mut reply: Value) -> Value {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-queue-");
@@ -207,11 +208,11 @@ fn compare_group(group: &str) -> TestResult<()> {
     Ok(())
 }
 
-fn oracle_cases(checkout: &Path, root: &Path, group: &str) -> TestResult<Vec<QueueCase>> {
+fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult<Vec<QueueCase>> {
     fs::create_dir(root.join("home"))?;
     let output = output_with_input(
-        FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
+        checkout
+            .command()
             .env("HOME", root.join("home"))
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("XDG_CONFIG_HOME", root.join("xdg-config"))

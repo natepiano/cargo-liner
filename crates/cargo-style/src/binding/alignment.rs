@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::applied::AppliedCompanions;
 use super::constants::NAMED_WIDTH_PATTERN;
 use super::declaration::Declaration;
 use super::pairs::PairIndex;
@@ -72,6 +73,7 @@ pub(crate) fn map_current_rename(
     previous: &BindingScan,
     old_scope: &BindingScope,
     policy: &PolicyInput,
+    companions: &AppliedCompanions<'_>,
 ) -> CurrentAdmission {
     let current_scan;
     let scan = if previous.source.text() == current {
@@ -83,7 +85,9 @@ pub(crate) fn map_current_rename(
         current_scan = reading;
         &current_scan
     };
-    let pairs = RenamePairs::from(std::slice::from_ref(rename));
+    let pairs = std::iter::once((rename.old, rename.new))
+        .chain(companions.names())
+        .collect();
     map_approved_renames(scan, rename, previous, old_scope, policy, &pairs)
 }
 

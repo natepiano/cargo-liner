@@ -24,6 +24,29 @@ pub(crate) struct BindingProof {
     checks: BTreeMap<OwnedRename, BindingOutcome>,
 }
 
+pub(crate) enum AppliedCompanions<'a> {
+    NoTicketProof,
+    TicketProof(&'a BindingProof),
+}
+
+impl AppliedCompanions<'_> {
+    pub(crate) fn names(&self) -> impl Iterator<Item = (&str, &str)> {
+        let proof = match self {
+            Self::NoTicketProof => None,
+            Self::TicketProof(proof) => Some(*proof),
+        };
+        proof.into_iter().flat_map(|proof| {
+            proof
+                .checks
+                .iter()
+                .filter_map(|(rename, outcome)| match outcome {
+                    BindingOutcome::Applied => Some(rename.names()),
+                    _ => None,
+                })
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum BindingOutcome {
     Applied,
@@ -44,6 +67,13 @@ enum ComparedSource {
 }
 
 struct EditRefusal;
+
+impl BindingScan {
+    /// Prove a local binding on the nearest finding line that the whole-file name checks admit.
+    pub(crate) fn proves_local_binding(&self, rename: &BindingRename<'_>) -> bool {
+        self.check_file_names(rename).is_ok() && self.locate(rename).is_ok()
+    }
+}
 
 impl From<ComparisonSource> for ComparedSource {
     fn from(source: ComparisonSource) -> Self {

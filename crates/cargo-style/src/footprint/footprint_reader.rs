@@ -7,11 +7,12 @@ use std::collections::hash_map::Entry;
 use std::path::Path;
 
 use fancy_regex::Error;
-use fancy_regex::Regex;
+use regex::Regex;
 use serde::Serialize;
 
 use super::checkout_crates::CheckoutCrates;
 use super::checkout_crates::CrateRoot;
+use super::constants::MODULE_SYNTAX_BYTES;
 use super::constants::UNREAD_PATH_STRING;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -31,8 +32,12 @@ use crate::rename_classifiers;
 use crate::rename_classifiers::FileRename;
 use crate::rename_classifiers::FindingChange;
 use crate::rename_classifiers::RenameClassifiers;
+use crate::retained_reads::RetainedReads;
+use crate::source_sites;
 use crate::tokenizer;
 use crate::tokenizer::Token;
+use crate::unicode_tables::SPACE;
+use crate::unicode_tables::WORD;
 
 /// The extra commit to search after the synced tip, if the caller supplied one.
 pub(crate) enum FootprintBase {
@@ -61,13 +66,11 @@ pub(crate) enum FootprintError {
     #[error("cannot classify the finding edit")]
     ClassifyFinding(#[source] Box<Error>),
     #[error("cannot match a module path")]
-    MatchModulePath(#[source] Box<Error>),
+    MatchModulePath(#[source] regex::Error),
 }
 
 impl FootprintError {
     fn classify_finding(error: Error) -> Self { Self::ClassifyFinding(Box::new(error)) }
-
-    fn match_module_path(error: Error) -> Self { Self::MatchModulePath(Box::new(error)) }
 }
 
 #[derive(Clone, Copy)]
@@ -139,7 +142,7 @@ pub(crate) struct FootprintReader<'a> {
     names:        HashMap<String, Vec<NamedVersion>>,
     qualified:    HashMap<String, Vec<String>>,
     unread_blobs: HashMap<String, UnreadPathString>,
-    syntax:       HashMap<String, ModuleSyntax>,
+    syntax:       RetainedReads<String, ModuleSyntax>,
 }
 
 impl<'a> FootprintReader<'a> {
@@ -157,12 +160,11 @@ impl<'a> FootprintReader<'a> {
             crates: CheckoutCrates::new(checkout),
             commits,
             classifiers: RenameClassifiers::new().map_err(FootprintError::classify_finding)?,
-            unread_path: Regex::new(UNREAD_PATH_STRING)
-                .map_err(FootprintError::match_module_path)?,
+            unread_path: unread_path_pattern().map_err(FootprintError::MatchModulePath)?,
             names: HashMap::new(),
             qualified: HashMap::new(),
             unread_blobs: HashMap::new(),
-            syntax: HashMap::new(),
+            syntax: RetainedReads::new(MODULE_SYNTAX_BYTES),
         })
     }
 
@@ -404,10 +406,7 @@ impl<'a> FootprintReader<'a> {
         Ok(match self.unread_blobs.entry(blob.to_owned()) {
             Entry::Occupied(entry) => *entry.get(),
             Entry::Vacant(entry) => {
-                let present = self
-                    .unread_path
-                    .is_match(source.text(blob)?)
-                    .map_err(FootprintError::match_module_path)?;
+                let present = self.unread_path.is_match(source.text(blob)?);
                 *entry.insert(present.into())
             },
         })
@@ -418,17 +417,23 @@ impl<'a> FootprintReader<'a> {
         source: &mut FindingSource<'_>,
         blob: String,
     ) -> Result<&ModuleSyntax, FootprintError> {
-        Ok(match self.syntax.entry(blob) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let text: Vec<_> = source.text(entry.key())?.chars().collect();
-                let tokens = tokenizer::read_with_comments(&text).tokens;
-                entry.insert(ModuleSyntax {
+        self.syntax.read(blob, |blob| {
+            let text: Vec<_> = source.text(blob)?.chars().collect();
+            let tokens = tokenizer::read_with_comments(&text).tokens;
+            let bytes = text.capacity() * size_of::<char>()
+                + tokens.capacity() * size_of::<Token>()
+                + tokens
+                    .iter()
+                    .map(|token| token.value.capacity())
+                    .sum::<usize>();
+            Ok((
+                ModuleSyntax {
                     text,
                     tokens,
                     declarations: OnceCell::new(),
-                })
-            },
+                },
+                bytes,
+            ))
         })
     }
 }
@@ -436,4 +441,60 @@ impl<'a> FootprintReader<'a> {
 fn outside_candidate(text: &str, moved: &str, library: &CrateLibrary) -> bool {
     text.contains(rename_classifiers::filename(moved))
         || matches!(library, CrateLibrary::Named { name } if text.contains(name))
+}
+
+fn unread_path_pattern() -> Result<Regex, regex::Error> {
+    // The search only needs existence. The pattern can consume the character before "path".
+    Regex::new(
+        &UNREAD_PATH_STRING
+            .replace("{word}", &source_sites::class_ranges(WORD))
+            .replace("{space}", &source_sites::class_ranges(SPACE)),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unread_path_pattern;
+
+    #[test]
+    fn unread_path_match_handles_repeated_comment_markers() -> Result<(), regex::Error> {
+        let pattern = unread_path_pattern()?;
+        let prefix = format!("path = // {}\n", "// ".repeat(256));
+        assert!(!pattern.is_match(&format!(r#"{prefix}"plain""#)));
+        assert!(pattern.is_match(&format!(r##"{prefix}r#"raw"#"##)));
+        assert!(pattern.is_match(r#"path /* comment */ = "with\escape""#));
+        assert!(!pattern.is_match(r##"other_path = r#"raw"#"##));
+        Ok(())
+    }
+
+    #[test]
+    fn unread_path_match_agrees_with_python() -> Result<(), regex::Error> {
+        let pattern = unread_path_pattern()?;
+        // Python 3.13 re.search supplied the expected results.
+        let cases = [
+            ("path\u{1c}= r#\"x\"#", true),
+            ("\u{301}path = r#\"x\"#", true),
+            (r##"²path = r#"x"#"##, false),
+            (r##"πpath = r#"x"#"##, false),
+            (r##"٣path = r#"x"#"##, false),
+            (r##"Ⅷpath = r#"x"#"##, false),
+            ("\u{203f}path = r#\"x\"#", true),
+            ("path=\u{2003}r#\"x\"#", true),
+            ("path\u{200b}= r#\"x\"#", false),
+            ("\u{2ebf0}path = r#\"x\"#", false),
+            (r##"path = r#"x"#"##, true),
+            (r##"_path = r#"x"#"##, false),
+            (r##"1path = r#"x"#"##, false),
+            (r##"pathx = r#"x"#"##, false),
+            (r#"path = "plain""#, false),
+            (r#"path /* comment */ = "with\escape""#, true),
+            ("path // comment\n= /* other\ncomment */ r\"x\"", true),
+            (r##"path /* a */ b */ = r#"x"#"##, true),
+            (r##"path // = r#"x"#"##, true),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(pattern.is_match(source), expected, "{source:?}");
+        }
+        Ok(())
+    }
 }

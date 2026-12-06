@@ -41,8 +41,8 @@ const LEDGER_READ_ATTEMPTS: usize = 3;
 
 /// One read of the sync row, ledger revision, requested findings and the rows a request reads
 /// beside them.
-pub(crate) struct LedgerSnapshot<T, B = ()> {
-    pub(crate) synced_tip:      String,
+pub(crate) struct LedgerSnapshot<T, B = (), S = String> {
+    pub(crate) synced_tip:      S,
     pub(crate) ledger_revision: LedgerRevision,
     pub(crate) findings:        Vec<FindingLookup<T>>,
     pub(crate) beside:          B,
@@ -61,6 +61,46 @@ pub(crate) struct BuiltRow {
 }
 
 type FindingRead<T, B> = (Vec<FindingLookup<T>>, B);
+
+pub(crate) enum RenameProofTarget {
+    SyncedTip,
+    Commit(String),
+}
+
+impl RenameProofTarget {
+    pub(crate) fn commit<'a>(&'a self, synced_tip: &'a str) -> &'a str {
+        match self {
+            Self::SyncedTip => synced_tip,
+            Self::Commit(commit) => commit,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum FindingSync {
+    Recorded(String),
+    NoSync,
+}
+
+impl FindingSync {
+    /// A rename-only request can use its explicit target when the ledger has no sync.
+    pub(crate) fn context<'a>(
+        &'a self,
+        target: &'a RenameProofTarget,
+    ) -> Result<&'a str, LedgerReadFailure> {
+        match (self, target) {
+            (Self::Recorded(tip), _) | (Self::NoSync, RenameProofTarget::Commit(tip)) => Ok(tip),
+            (Self::NoSync, RenameProofTarget::SyncedTip) => {
+                Err(invalid_row("sync", "1", "tip", &"no synced tip"))
+            },
+        }
+    }
+}
+
+impl From<String> for FindingSync {
+    fn from(commit: String) -> Self { Self::Recorded(commit) }
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -260,22 +300,41 @@ impl From<io::Error> for LedgerReadFailure {
     fn from(error: io::Error) -> Self { Self::Database(Box::new(error)) }
 }
 
-impl LedgerSnapshot<HeldRename> {
-    pub(crate) fn read_renames(path: &Path, ids: &[String]) -> Result<Self, LedgerReadFailure> {
-        Self::read_findings_snapshot(path, |connection, tip| {
-            let mut tickets = AppliedTickets::new(connection, tip);
+impl LedgerSnapshot<HeldRename, (), FindingSync> {
+    pub(crate) fn read_renames(
+        path: &Path,
+        ids: &[String],
+        target: &RenameProofTarget,
+    ) -> Result<Self, LedgerReadFailure> {
+        LedgerSnapshot::read_projection(path, |connection| {
+            let synced_tip = match StoredSync::read(connection)? {
+                StoredSync::Present { tip, .. } => FindingSync::Recorded(tip),
+                StoredSync::Absent => FindingSync::NoSync,
+            };
+            let mut tickets =
+                AppliedTickets::new(connection, target.commit(synced_tip.context(target)?));
+            let ledger_revision = LedgerRevision::read(connection)?;
             let findings = read_findings(connection, ids, |row, id| {
                 read_rename(connection, row, id, &mut tickets)
             })?;
-            Ok((findings, ()))
+            Ok(Self {
+                synced_tip,
+                ledger_revision,
+                findings,
+                beside: (),
+            })
         })
     }
 }
 
 impl LedgerSnapshot<HeldSite, Vec<BuiltRow>> {
-    pub(crate) fn read_sites(path: &Path, ids: &[String]) -> Result<Self, LedgerReadFailure> {
+    pub(crate) fn read_sites(
+        path: &Path,
+        ids: &[String],
+        target: &RenameProofTarget,
+    ) -> Result<Self, LedgerReadFailure> {
         Self::read_findings_snapshot(path, |connection, tip| {
-            Self::read_sites_in(connection, tip, ids)
+            Self::read_sites_in(connection, target.commit(tip), ids)
         })
     }
 

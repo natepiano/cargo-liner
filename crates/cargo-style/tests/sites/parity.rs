@@ -14,6 +14,7 @@ use wal::read_wal;
 
 use crate::support;
 use crate::support::ParityCheckout;
+use crate::support::ParityPython;
 use crate::support::TestResult;
 
 #[derive(Deserialize)]
@@ -65,7 +66,11 @@ impl SitesParityCase {
     }
 }
 
-fn oracle_cases(checkout: &Path, root: &Path, oracle: &[u8]) -> TestResult<Vec<SitesParityCase>> {
+fn oracle_cases(
+    checkout: &ParityPython,
+    root: &Path,
+    oracle: &[u8],
+) -> TestResult<Vec<SitesParityCase>> {
     let repo = root.join("repo");
     std::fs::create_dir(&repo)?;
     let _ = support::git(
@@ -81,8 +86,8 @@ fn oracle_cases(checkout: &Path, root: &Path, oracle: &[u8]) -> TestResult<Vec<S
     std::fs::create_dir(&home)?;
     let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sites");
     let output = support::output_with_input(
-        FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
+        checkout
+            .command()
             .env("HOME", home)
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))
@@ -105,7 +110,7 @@ fn oracle_cases(checkout: &Path, root: &Path, oracle: &[u8]) -> TestResult<Vec<S
 }
 
 pub(super) fn run_sites_parity(oracle: &[u8], directory_prefix: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = support::parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = support::parity_checkout()? else {
         return Ok(());
     };
     let directory = fixture_tempdir(directory_prefix);

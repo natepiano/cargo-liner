@@ -7,7 +7,6 @@ mod statement_location;
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::ptr;
 use std::rc::Rc;
 
@@ -22,6 +21,7 @@ use self::normalized_source::NormalizedSource;
 pub(crate) use self::statement_location::StatementLocation;
 pub(crate) use self::statement_location::StatementRefusal;
 use self::statement_location::StatementTokens;
+use crate::constants::PROOF_SOURCE_BYTES;
 use crate::declarations;
 use crate::declarations::DeclarationAt;
 use crate::declarations::DeclarationIndexAt;
@@ -37,15 +37,15 @@ use crate::name_sites;
 use crate::name_sites::BodyFacts;
 use crate::name_sites::NameSiteReading;
 use crate::name_sites::UnreadableBody;
+use crate::retained_reads::RetainedReads;
 use crate::source_lines::SiteLine;
 use crate::source_lines::SourceLines;
 use crate::tip_reads::CapturedReads;
 use crate::tokenizer;
 use crate::tokenizer::Token;
 
-#[derive(Default)]
 pub(crate) struct DeclarationSource {
-    files:   HashMap<String, Rc<DeclarationFile>>,
+    files:   RetainedReads<String, Rc<DeclarationFile>>,
     empty:   OnceCell<Rc<DeclarationFile>>,
     modules: HashMap<(String, String), (FileModules, CapturedReads)>,
 }
@@ -76,14 +76,24 @@ impl DeclarationText {
 
 pub(crate) struct DeclarationFile {
     source:          DeclarationText,
-    words:           Vec<String>,
-    word_lines:      Vec<usize>,
+    words:           OnceCell<Vec<String>>,
+    word_lines:      OnceCell<Vec<usize>>,
     links:           OnceCell<PlainLinks>,
     statements:      OnceCell<StatementTokens>,
     normalized:      NormalizedSource,
     item_indexes:    OnceCell<HashMap<*const DeclaredItem, usize>>,
     bodies:          OnceCell<BodyFacts>,
     readable_bodies: OnceCell<Vec<OnceCell<ReadableBody>>>,
+}
+
+impl Default for DeclarationSource {
+    fn default() -> Self {
+        Self {
+            files:   RetainedReads::new(PROOF_SOURCE_BYTES),
+            empty:   OnceCell::new(),
+            modules: HashMap::new(),
+        }
+    }
 }
 
 impl DeclarationSource {
@@ -102,25 +112,22 @@ impl DeclarationSource {
                     .get_or_init(|| Rc::new(DeclarationFile::read(""))),
             ));
         };
-        let file = match self.files.entry(blob) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let text =
-                    source
-                        .source(entry.key())
-                        .map_err(|source| FindingSourceFailure::AtPath {
-                            path:   location.path.to_owned(),
-                            source: Box::new(source),
-                        })?;
-                let file = match text {
-                    SourceText::Utf8(source) => {
-                        DeclarationFile::from(DeclarationText::Utf8(Rc::clone(source)))
-                    },
-                    SourceText::NotUtf8(text) => DeclarationFile::read(text),
-                };
-                entry.insert(Rc::new(file))
-            },
-        };
+        let file = self.files.read(blob, |blob| {
+            let text = source
+                .source(blob)
+                .map_err(|source| FindingSourceFailure::AtPath {
+                    path:   location.path.to_owned(),
+                    source: Box::new(source),
+                })?;
+            let file = match text {
+                SourceText::Utf8(source) => {
+                    DeclarationFile::from(DeclarationText::Utf8(Rc::clone(source)))
+                },
+                SourceText::NotUtf8(text) => DeclarationFile::read(text),
+            };
+            let size = file.lines().text().len();
+            Ok::<_, FindingSourceFailure>((Rc::new(file), size))
+        })?;
         Ok(Rc::clone(file))
     }
 }
@@ -139,18 +146,25 @@ impl DeclarationFile {
     }
 
     pub(crate) fn at(&self, line: usize) -> DeclarationAt<'_> {
-        self.declared().at(&self.word_lines, line)
+        self.declared().at(self.word_lines(), line)
     }
 
     pub(crate) fn index_at(&self, line: usize) -> DeclarationIndexAt {
-        self.declared().index_at(&self.word_lines, line)
+        self.declared().index_at(self.word_lines(), line)
     }
 
     pub(crate) fn items(&self) -> &[DeclaredItem] { &self.declared().items }
 
-    pub(crate) fn words(&self) -> &[String] { &self.words }
+    pub(crate) fn words(&self) -> &[String] {
+        self.words.get_or_init(|| {
+            self.tokens()
+                .iter()
+                .map(|token| token.value.clone())
+                .collect()
+        })
+    }
 
-    pub(crate) fn word_line(&self, index: usize) -> usize { self.word_lines[index] }
+    pub(crate) fn word_line(&self, index: usize) -> usize { self.tokens()[index].line }
 
     pub(crate) fn lines(&self) -> &SourceLines { self.source.lines() }
 
@@ -164,6 +178,11 @@ impl DeclarationFile {
     }
 
     fn tokens(&self) -> &[Token] { &self.source.syntax().tokens }
+
+    fn word_lines(&self) -> &[usize] {
+        self.word_lines
+            .get_or_init(|| self.tokens().iter().map(|token| token.line).collect())
+    }
 
     fn body_facts(&self) -> &BodyFacts {
         self.bodies.get_or_init(|| {
@@ -226,10 +245,9 @@ impl DeclarationFile {
 
 impl From<DeclarationText> for DeclarationFile {
     fn from(source: DeclarationText) -> Self {
-        let tokens = &source.syntax().tokens;
         Self {
-            words: tokens.iter().map(|token| token.value.clone()).collect(),
-            word_lines: tokens.iter().map(|token| token.line).collect(),
+            words: OnceCell::new(),
+            word_lines: OnceCell::new(),
             source,
             links: OnceCell::new(),
             statements: OnceCell::new(),

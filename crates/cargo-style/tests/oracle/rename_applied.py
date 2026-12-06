@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import subprocess
@@ -23,6 +24,7 @@ LOCAL = "fn f() {\n    let old = input;\n    consume(old);\n}\n"
 EDITED = LOCAL.replace("old", "fresh")
 MISSING_BLOB_SOURCE = "// Unique source for the failed read.\n" + LOCAL
 MISSING_BLOB_PATH = "src/failed-read.rs"
+REVERTED_PATH = "src/reverted.rs"
 
 
 class Revision(Enum):
@@ -32,6 +34,7 @@ class Revision(Enum):
     EMPTY = "before the source files"
     BASE = "original source"
     CHECKPOINT = "previous checkpoint"
+    BEFORE_REVERT = "checkpoint before the rename was reverted"
     TIP = "synced tip"
 
 
@@ -198,7 +201,7 @@ def ticket_rows(cases: Cases) -> None:
                               Ticket(first, (identity,), base=first_base)))
 
 
-def companion_rows(cases: Cases) -> None:
+def companion_rows(cases: Cases) -> tuple[str, str]:
     """Prove the scoped pair with the exact ticket membership."""
     source = "fn f(old: T, other: T) { consume(old); consume(other); }\n"
     edited = "\n" + source.replace("old", "fresh").replace("other", "second")
@@ -219,6 +222,7 @@ def companion_rows(cases: Cases) -> None:
         cases.add(Finding(name, path, LOCAL.splitlines()[1], "no_applied_check", build_ticket=name))
         member = cases.add(Finding(f"{name} companion", member_path, text, "unproved", line=line))
         cases.tickets.append(Ticket(name, (member,)))
+    return first, second
 
 
 def batch_rows(cases: Cases) -> None:
@@ -306,6 +310,25 @@ def file_instruction_rows(cases: Cases) -> None:
                           after=instruction.format(directory=directory), build_ticket="missing-ticket"))
 
 
+def parent_prefix_rows(cases: Cases) -> None:
+    """Use the live wording from finding 387b2100a8fade29."""
+    path = "crates/cargo-port/src/http/auth.rs"
+    destination = "crates/cargo-port/src/http/github_auth.rs"
+    before = "http/auth.rs contains GithubAuth and the construction, queries or helpers that serve that primary type."
+    after = ("Rename auth.rs to github_auth.rs in the same directory (the parent already carries any dropped domain prefix); "
+             "keep the GithubAuth cluster together and update mod declarations, use/pub use paths, tests, and "
+             "documentation references crate-wide. Preserve any separately proposed extraction before selecting final imports.")
+    with_move = after + " Move the tests into helper.rs."
+    assert renames.classify_rename(path, before, after) == renames.FileRenamePlan(renames.FileRename(path, destination))
+    assert isinstance(renames.classify_rename(path, before, with_move), renames.UnparsedFileRenames)
+    source = "pub struct GithubAuth;\n"
+    cases.base[path] = source
+    cases.tip[destination] = source
+    cases.add(Finding("parent prefix", path, source.strip(), "applied_in_code", line=1, before=before, after=after))
+    cases.add(Finding("parent prefix with an extra move", path, source.strip(), "not_applied",
+                      line=1, before=before, after=with_move))
+
+
 def qualified_rows(cases: Cases) -> None:
     """Check which names the target parent declares."""
     for name, parent, source, expect in (
@@ -379,7 +402,10 @@ def commit_empty_stem_tree(repo: Path, parent: str) -> str:
     empty = git(repo, "mktree")
     entries = git(repo, "ls-tree", f"{parent}:src")
     source = git(repo, "mktree", input_text=f"{entries}\n040000 tree {empty}\told\n")
-    root = git(repo, "mktree", input_text=f"040000 tree {source}\tsrc\n")
+    root_entries = git(repo, "ls-tree", parent).splitlines()
+    root_entries = [entry for entry in root_entries if not entry.endswith("\tsrc")]
+    root_entries.append(f"040000 tree {source}\tsrc")
+    root = git(repo, "mktree", input_text="\n".join(root_entries) + "\n")
     tip = git(repo, "commit-tree", root, "-p", parent, "-m", "Record an empty old stem tree")
     git(repo, "update-ref", "HEAD", tip, parent)
     return tip
@@ -393,12 +419,14 @@ def source_revisions(repo: Path, cases: Cases) -> dict[Revision, str]:
     write_files(repo, cases.base)
     base = commit(repo, "Record source before the edits")
     checkpoint = commit(repo, "Record a separate checkpoint")
+    write_files(repo, {REVERTED_PATH: EDITED})
+    before_revert = commit(repo, "Apply the rename")
     for path in cases.base.keys() - cases.tip.keys():
         (repo / path).unlink()
     write_files(repo, cases.tip)
     tip = commit_empty_stem_tree(repo, commit(repo, "Sync the target source"))
     return {Revision.NONE: "", Revision.EMPTY: empty, Revision.BASE: base,
-            Revision.CHECKPOINT: checkpoint, Revision.TIP: tip}
+            Revision.CHECKPOINT: checkpoint, Revision.BEFORE_REVERT: before_revert, Revision.TIP: tip}
 
 
 def seed_ledger(database: Path, revisions: dict[Revision, str], cases: Cases) -> None:
@@ -437,6 +465,21 @@ def result_value(result: renames.AppliedCheck) -> dict[str, object]:
     if isinstance(result, renames.OuterBindingBlocked):
         return {"status": "blocked", **asdict(result)}
     return {"status": "unproved", **asdict(result)}
+
+
+def companion_admissions(ledger: Ledger, tip: str, ids: tuple[str, ...]) -> dict[str, object]:
+    """Project held built admission against the finding's recorded anchor."""
+    answers: dict[str, object] = {}
+    for identity in ids:
+        evidence = ledger._built_check(ledger._held(identity), tip)
+        admission = evidence.admission
+        assert isinstance(evidence.outcome, renames.AppliedInCode), evidence
+        assert isinstance(admission, renames.AdmittedLocalRename), admission
+        fields = asdict(admission)
+        fields["anchor"] = {"commit": admission.anchor.commit, "path": admission.anchor.path,
+                            "line": admission.anchor.line}
+        answers[identity] = {"status": "admitted", **fields}
+    return answers
 
 
 def assert_edit_proof(cases: Cases) -> None:
@@ -515,6 +558,25 @@ def malformed_ticket_requests(root: Path, repo: Path, revisions: dict[Revision, 
     return requests
 
 
+def rename_without_synced_commit(root: Path, database: Path, checkpoint: str, identity: str) -> dict[str, object]:
+    """Keep the checkpoint and record a synced commit absent from the checkout."""
+    repo = root / "repo"
+    missing_tip = "a" * 40
+    absent = subprocess.run(("git", "-C", str(repo), "cat-file", "-e", f"{missing_tip}^{{commit}}"),
+                            capture_output=True, check=False)
+    assert absent.returncode != 0
+    copy = root / "missing_synced_commit.sqlite"
+    with (closing(sqlite3.connect(database)) as original,
+          closing(sqlite3.connect(copy)) as target, target):
+        original.backup(target)
+        target.execute("UPDATE sync SET tip=? WHERE id=1", (missing_tip,))
+    with Ledger(repo, copy, access=LedgerAccess.READ_ONLY) as ledger:
+        evidence = ledger._built_check(ledger._held(identity), checkpoint)
+        assert isinstance(evidence.outcome, renames.AppliedInCode), evidence
+    return {"id": identity, "checkpoint": checkpoint, "synced_tip": missing_tip,
+            "applied": result_value(evidence.outcome)}
+
+
 def main(root: Path) -> None:
     repo, database = root / "repo", root / "ledger.sqlite"
     policy = root / "rename_policy.toml"
@@ -523,13 +585,14 @@ def main(root: Path) -> None:
     cases = Cases()
     binding_rows(cases)
     ticket_rows(cases)
-    companion_rows(cases)
+    companion_ids = companion_rows(cases)
     batch_rows(cases)
     unparsed_rows(cases)
     first, *remaining = cases.findings
     policy_ids = [first, UNKNOWN, *reversed(remaining), first]
     file_rows(cases)
     file_instruction_rows(cases)
+    parent_prefix_rows(cases)
     qualified_rows(cases)
     no_policy_ids = sorted(cases.findings.keys() - set(policy_ids), reverse=True)
     assert_edit_proof(cases)
@@ -540,13 +603,34 @@ def main(root: Path) -> None:
     failed_read = cases.add(Finding("failed base source read", MISSING_BLOB_PATH, LOCAL.splitlines()[1],
                                     "error", anchor=Revision.TIP, build_ticket="bad-source"))
     cases.tickets.append(Ticket("bad-source", (failed_read,)))
+    cases.source(REVERTED_PATH, LOCAL, LOCAL)
+    direct = cases.add(Finding("reverted direct rename", REVERTED_PATH, LOCAL.splitlines()[1],
+                               "not_applied", build_ticket="reverted-direct"))
+    linked = cases.add(Finding("reverted linked rename", REVERTED_PATH, LOCAL.splitlines()[1], "no_applied_check"))
+    cases.tickets.extend((Ticket("reverted-direct", (direct,), checkpoint=Revision.BEFORE_REVERT),
+                          Ticket("reverted-linked", (linked,), checkpoint=Revision.BEFORE_REVERT)))
+    owner_path = "src/owner.rs"
+    owner_source = "struct Owner { old: usize }"
+    cases.source(owner_path, owner_source, owner_source.replace("old", "fresh"))
+    owner = cases.add(Finding("qualified rename at checkpoint", owner_path, owner_source, "applied_in_code",
+                              line=1, before="Owner::old", after="Owner::fresh", build_ticket="owner"))
+    cases.tickets.append(Ticket("owner", (owner,), state="checkpointed"))
     revisions = source_revisions(repo, cases)
     with Ledger(repo, database):
         pass
     seed_ledger(database, revisions, cases)
+    with (closing(sqlite3.connect(database)) as original,
+          closing(sqlite3.connect(root / "before_sync.sqlite")) as before_sync, before_sync):
+        original.backup(before_sync)
+        before_sync.execute("DELETE FROM sync")
     tip = revisions[Revision.TIP]
     with Ledger(repo, database, access=LedgerAccess.READ_ONLY) as ledger:
         readings = answers(ledger, tip, cases, policy_ids)
+        admissions = companion_admissions(ledger, tip, companion_ids)
+        target = revisions[Revision.BEFORE_REVERT]
+        targeted = [result_value(ledger.applied_check(ledger._held(identity), target)) for identity in (direct, linked)]
+        assert [result["status"] for result in targeted] == ["applied_in_code", "applied_in_code"], targeted
+        reverted = answers(ledger, tip, cases, [direct, linked])
     with Ledger(repo, database, access=LedgerAccess.READ_ONLY) as ledger:
         renames.__file__ = str(root / "absent" / "approved_renames.py")
         no_policy = answers(ledger, tip, cases, no_policy_ids)
@@ -556,7 +640,13 @@ def main(root: Path) -> None:
         failures = failure_rows(ledger, repo, revisions, missing_ticket, failed_read)
     requests = [{"ledger": "main", "policy": "supplied", "cases": readings},
                 {"ledger": "main", "policy": "omitted", "cases": no_policy}, *malformed]
-    print(json.dumps({"synced_tip": tip, "requests": requests, "failures": failures}, sort_keys=True))
+    proof_target = {"commit": target, "targeted": targeted, "reverted": reverted,
+                    "target_fingerprint": hashlib.sha256(EDITED.encode()).hexdigest(),
+                    "tip_fingerprint": hashlib.sha256(LOCAL.encode()).hexdigest()}
+    missing_synced_commit = rename_without_synced_commit(root, database, tip, owner)
+    print(json.dumps({"synced_tip": tip, "requests": requests, "failures": failures, "proof_target": proof_target,
+                      "companion_admissions": admissions, "missing_synced_commit": missing_synced_commit},
+                     sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -43,13 +43,15 @@ pub(crate) struct StoredTicket {
     proposals:              Vec<PathBuf>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Deserialize)]
+/// The lifecycle state stored in the ledger.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum TicketState {
     Queued,
     Assigned,
     Checkpointed,
     Merged,
+    Dropped,
 }
 
 impl UnitTickets {

@@ -4,6 +4,7 @@
 mod ledger_revision;
 mod support;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Output;
 
@@ -14,6 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use support::ParityCheckout;
+use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::output_with_input;
@@ -46,6 +48,8 @@ enum RenamePolicy {
 #[serde(rename_all = "snake_case")]
 enum LedgerFixture {
     Main,
+    BeforeSync,
+    MissingSyncedCommit,
     MalformedRules,
     MalformedFindingIds,
 }
@@ -54,6 +58,8 @@ impl LedgerFixture {
     const fn filename(&self) -> &'static str {
         match self {
             Self::Main => "ledger.sqlite",
+            Self::BeforeSync => "before_sync.sqlite",
+            Self::MissingSyncedCommit => "missing_synced_commit.sqlite",
             Self::MalformedRules => "malformed_rules.sqlite",
             Self::MalformedFindingIds => "malformed_finding_ids.sqlite",
         }
@@ -69,14 +75,34 @@ struct AppliedRequest {
 
 #[derive(Deserialize)]
 struct OracleAnswers {
+    synced_tip:            String,
+    requests:              Vec<AppliedRequest>,
+    failures:              Vec<FailureCase>,
+    proof_target:          ProofTargetCase,
+    companion_admissions:  BTreeMap<String, Value>,
+    missing_synced_commit: RenameWithoutSyncedCommit,
+}
+
+#[derive(Deserialize)]
+struct RenameWithoutSyncedCommit {
+    id:         String,
+    checkpoint: String,
     synced_tip: String,
-    requests:   Vec<AppliedRequest>,
-    failures:   Vec<FailureCase>,
+    applied:    Value,
+}
+
+#[derive(Deserialize)]
+struct ProofTargetCase {
+    commit:             String,
+    targeted:           Vec<Value>,
+    reverted:           Vec<AppliedCase>,
+    target_fingerprint: String,
+    tip_fingerprint:    String,
 }
 
 #[test]
 fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let directory = fixture_tempdir("cargo-style-rename-applied-");
@@ -105,15 +131,122 @@ fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
     for failure in &oracle.failures {
         assert_failed_request(root, &first.id, failure)?;
     }
+    assert_proof_target(root, &oracle.proof_target, &oracle.synced_tip)?;
+    assert_proofs_before_sync(root, &oracle.proof_target)?;
+    assert_rename_without_synced_commit(root, &oracle.missing_synced_commit)?;
+    assert_companion_admissions(root, &oracle.companion_admissions, &oracle.synced_tip)
+}
+
+fn assert_rename_without_synced_commit(
+    root: &Path,
+    case: &RenameWithoutSyncedCommit,
+) -> TestResult<()> {
+    let output = finding(
+        root,
+        &LedgerFixture::MissingSyncedCommit,
+        &RenamePolicy::Supplied,
+        &[&case.id],
+        &["--rename-only", "--rename-target", &case.checkpoint],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["observed"]["synced_tip"], case.synced_tip);
+    let finding = &reply["findings"][0];
+    assert_eq!(finding["id"], case.id);
+    assert_eq!(finding["rename_applied"], case.applied);
+    assert_eq!(
+        finding["rename_admission"]["status"],
+        "non_local_reference_companion"
+    );
+    assert!(finding.get("footprint").is_none());
     Ok(())
 }
 
-fn read_oracle(checkout: &Path, root: &Path) -> TestResult<OracleAnswers> {
+fn assert_proofs_before_sync(root: &Path, case: &ProofTargetCase) -> TestResult<()> {
+    let ids = case
+        .reverted
+        .iter()
+        .map(|case| case.id.as_str())
+        .collect::<Vec<_>>();
+    let output = finding(
+        root,
+        &LedgerFixture::BeforeSync,
+        &RenamePolicy::Supplied,
+        &ids,
+        &["--rename-target", &case.commit],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["observed"].get("synced_tip"), Some(&Value::Null));
+    let rows = reply["findings"]
+        .as_array()
+        .ok_or("missing finding replies")?;
+    assert_eq!(rows.len(), ids.len());
+    for (row, expected) in rows.iter().zip(&case.targeted) {
+        assert_eq!(&row["rename_applied"], expected);
+        assert_eq!(
+            row["rename_admission"]["source_fingerprint"],
+            case.target_fingerprint
+        );
+    }
+    let without_target = finding(
+        root,
+        &LedgerFixture::BeforeSync,
+        &RenamePolicy::Supplied,
+        &ids,
+        &[],
+    )?;
+    assert!(!without_target.status.success());
+    let diagnostic = String::from_utf8(without_target.stderr)?;
+    assert!(diagnostic.contains("no synced tip"), "{diagnostic}");
+    Ok(())
+}
+
+fn assert_companion_admissions(
+    root: &Path,
+    expected: &BTreeMap<String, Value>,
+    target: &str,
+) -> TestResult<()> {
+    let ids = expected.keys().map(String::as_str).collect::<Vec<_>>();
+    let output = finding(
+        root,
+        &LedgerFixture::Main,
+        &RenamePolicy::Supplied,
+        &ids,
+        &["--rename-target", target],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    let findings = reply["findings"]
+        .as_array()
+        .ok_or("missing finding replies")?;
+    assert_eq!(findings.len(), 2);
+    for (finding, (id, admission)) in findings.iter().zip(expected) {
+        assert_eq!(finding["id"], id.as_str());
+        assert_eq!(finding["rename_applied"]["status"], "applied_in_code");
+        assert_eq!(&finding["rename_admission"], admission, "{id}");
+    }
+    Ok(())
+}
+
+fn read_oracle(checkout: &ParityPython, root: &Path) -> TestResult<OracleAnswers> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
     let output = output_with_input(
-        FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
+        checkout
+            .command()
             .env("HOME", home)
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))
@@ -138,6 +271,7 @@ fn finding(
     fixture: &LedgerFixture,
     policy: &RenamePolicy,
     ids: &[&str],
+    flags: &[&str],
 ) -> TestResult<Output> {
     let ledger = root.join(fixture.filename());
     let before = std::fs::read(&ledger)?;
@@ -156,7 +290,7 @@ fn finding(
             .arg("--rename-policy")
             .arg(root.join("rename_policy.toml"));
     }
-    let output = output_with_input(command.args(ids), &[])?;
+    let output = output_with_input(command.args(flags).args(ids), &[])?;
     assert_eq!(std::fs::read(ledger)?, before, "the ledger bytes changed");
     Ok(output)
 }
@@ -167,7 +301,7 @@ fn assert_answers(root: &Path, request: &AppliedRequest, tip: &str) -> TestResul
         .iter()
         .map(|case| case.id.as_str())
         .collect::<Vec<_>>();
-    let output = finding(root, &request.ledger, &request.policy, &ids)?;
+    let output = finding(root, &request.ledger, &request.policy, &ids, &[])?;
     assert!(
         output.status.success(),
         "cargo style finding: {}",
@@ -207,6 +341,7 @@ fn assert_failed_request(root: &Path, first: &str, failure: &FailureCase) -> Tes
         &LedgerFixture::Main,
         &RenamePolicy::Supplied,
         &[first, &failure.id],
+        &[],
     )?;
     assert!(!output.status.success(), "{}", failure.name);
     assert_eq!(output.stdout.as_slice(), b"", "{}", failure.name);
@@ -223,6 +358,65 @@ fn assert_failed_request(root: &Path, first: &str, failure: &FailureCase) -> Tes
             "{}: expected {expected:?} in {diagnostic}",
             failure.name
         );
+    }
+    Ok(())
+}
+
+fn assert_proof_target(root: &Path, case: &ProofTargetCase, tip: &str) -> TestResult<()> {
+    let ids = case
+        .reverted
+        .iter()
+        .map(|case| case.id.as_str())
+        .collect::<Vec<_>>();
+    let default = finding(
+        root,
+        &LedgerFixture::Main,
+        &RenamePolicy::Supplied,
+        &ids,
+        &[],
+    )?;
+    let target = finding(
+        root,
+        &LedgerFixture::Main,
+        &RenamePolicy::Supplied,
+        &ids,
+        &["--base", tip, "--rename-target", &case.commit],
+    )?;
+    for output in [&default, &target] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let default: Value = serde_json::from_slice(&default.stdout)?;
+    let target: Value = serde_json::from_slice(&target.stdout)?;
+    assert_eq!(target["observed"], default["observed"]);
+    assert_eq!(target["observed"]["synced_tip"], tip);
+    assert_eq!(target["findings"].as_array().map(Vec::len), Some(ids.len()));
+    for (index, expected) in case.reverted.iter().enumerate() {
+        let current = &default["findings"][index];
+        let historical = &target["findings"][index];
+        assert_eq!(
+            current["rename_applied"], expected.result,
+            "{}",
+            expected.name
+        );
+        assert_eq!(
+            historical["rename_applied"], case.targeted[index],
+            "{}",
+            expected.name
+        );
+        assert_eq!(historical["id"], expected.id);
+        assert_eq!(
+            historical["rename_admission"]["source_fingerprint"],
+            case.target_fingerprint
+        );
+        assert_eq!(
+            current["rename_admission"]["source_fingerprint"],
+            case.tip_fingerprint
+        );
+        assert_eq!(historical["footprint"], current["footprint"]);
     }
     Ok(())
 }
