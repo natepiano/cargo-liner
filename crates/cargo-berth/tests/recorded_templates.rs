@@ -369,7 +369,7 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 57] {
+const fn round_two_histories() -> [LedgerTemplate; 64] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -387,6 +387,13 @@ const fn round_two_histories() -> [LedgerTemplate; 57] {
         integration_templates::LANE_WITH_INHERITED_MERGE_CONFLICT,
         integration_templates::GROUP_WITH_PHASE_EDIT_RENAMED_BY_TRUNK,
         integration_templates::GROUP_WITH_TRUNK_ONLY_RENAME,
+        integration_templates::GROUP_WITH_LANDED_TRUNK_RENAME,
+        integration_templates::GROUP_WITH_PRESTART_RENAME,
+        integration_templates::GROUP_WITH_CRISS_CROSS_TRUNK_RENAME,
+        integration_templates::GROUP_WITH_CRISS_CROSS_PHASE_EDIT_RENAME,
+        integration_templates::INSPECTORS_P17_WITH_UNLANDED_FOREIGN_WORK,
+        integration_templates::GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS,
+        integration_templates::GROUP_WITH_UNOWNED_AND_FOREIGN_CHECKPOINT_WORK,
         integration_templates::SAME_SESSION_MIXED_WORK,
         integration_templates::FOREIGN_CHECKPOINT_ON_TRUNK_ONLY,
         integration_templates::NEXT_PHASE_AFTER_LANDED_CHECKPOINT,

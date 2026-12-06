@@ -4,15 +4,20 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::path::Path;
+use std::path::PathBuf;
 
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
+use crate::coordination_identity;
+use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingGraph;
 use crate::edge::RepositoryReservationEvidence;
 use crate::exit::BerthExit;
 use crate::git;
+use crate::git::CheckpointOwnershipCheck;
+use crate::git::CheckpointRefusal;
 use crate::git::GitError;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
@@ -43,6 +48,9 @@ use crate::ledger::ReservationScopeSet;
 use crate::ledger::ReservationSnapshot;
 use crate::ledger::ScopeKind;
 use crate::ledger::WorktreeContext;
+use crate::output::CheckpointForeignWorkFinding;
+use crate::output::CheckpointOwnershipFinding;
+use crate::output::CheckpointOwnershipPath;
 use crate::output::CommandVerb;
 use crate::output::CoordinationRunMarkerRetirement;
 use crate::output::OutputEnvelope;
@@ -263,12 +271,55 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                 "reservation {reservation_id} is active in another worktree and must be checkpointed from its holder"
             ),
         ),
-        ReleaseError::AmbiguousCheckpoint(reservation_id) => OutputEnvelope::invalid_input(
-            CommandVerb::Release,
-            &format!(
-                "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
-            ),
-        ),
+        error @ ReleaseError::Checkpoint { .. } => {
+            let output = OutputEnvelope::invalid_input(CommandVerb::Release, &error.to_string());
+            if let ReleaseError::Checkpoint {
+                reservation_id,
+                refusal:
+                    CheckpointRefusal::Ownership {
+                        unowned_paths,
+                        foreign_work,
+                    },
+            } = error
+            {
+                let paths = unowned_paths
+                    .into_iter()
+                    .map(|finding| {
+                        let command = checkpoint_recovery_command(
+                            reservation_id,
+                            finding.check,
+                            &finding.path,
+                        )?;
+                        Some(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
+                            path: finding.path,
+                            commit: finding.commit,
+                            check: finding.check,
+                            command,
+                        }))
+                    })
+                    .collect::<Option<Vec<_>>>();
+                let Some(paths) = paths else {
+                    return release_error_output(ReleaseError::Checkpoint {
+                        reservation_id,
+                        refusal: CheckpointRefusal::UnavailableEvidence,
+                    });
+                };
+                return output.with_checkpoint_ownership(
+                    paths
+                        .into_iter()
+                        .chain(foreign_work.into_iter().map(|finding| {
+                            CheckpointOwnershipFinding::Foreign(
+                                CheckpointForeignWorkFinding::ForeignWork {
+                                    commit:         finding.commit,
+                                    reservation_id: finding.reservation_id,
+                                },
+                            )
+                        }))
+                        .collect(),
+                );
+            }
+            output
+        },
         ReleaseError::Transaction(error) => match error {
             LedgerTransactionError::CorrectableInput(error) => {
                 OutputEnvelope::invalid_input(CommandVerb::Release, &error.to_string())
@@ -292,6 +343,26 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
         },
         error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error.to_string()),
     }
+}
+
+fn checkpoint_recovery_command(
+    reservation_id: ReservationId,
+    check: CheckpointOwnershipCheck,
+    path: &ReservationScopePath,
+) -> Option<String> {
+    if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } = check {
+        return Some(format!(
+            "cargo-berth release {reservation_id} --keep-work --why {}",
+            coordination_identity::shell_quote("Preserve the work on its branch")
+        ));
+    }
+    RecoveryCommandLine::scope_command(
+        std::iter::empty(),
+        "check",
+        vec!["--reservation".into(), reservation_id.to_string().into()],
+        [&PathBuf::from(path.as_str())],
+    )
+    .render()
 }
 
 fn execute_release(
@@ -377,9 +448,12 @@ fn execute_release(
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::ForeignActiveReservation) => Err(
             ReleaseError::ForeignActiveReservation(release_request.reservation_id),
         ),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::AmbiguousCheckpoint) => Err(
-            ReleaseError::AmbiguousCheckpoint(release_request.reservation_id),
-        ),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Checkpoint(refusal)) => {
+            Err(ReleaseError::Checkpoint {
+                reservation_id: release_request.reservation_id,
+                refusal,
+            })
+        },
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::RequiresReconcileFirst) => {
             Err(ReleaseError::RequiresReconcileFirst)
         },
@@ -678,14 +752,16 @@ fn checkpoint_operation(
         release_repository_context.repository_trunk,
         release_repository_context.coordination_events,
     )
-    .map_err(|_| ReleaseRejection::AmbiguousCheckpoint)?;
+    .map_err(ReleaseRejection::Checkpoint)?;
     if tip != checkpoint_commits.protected_tip
         && matches!(
             release_repository_context.judging_branch,
             ReservationJudgingBranch::MissingTargetFallback(_)
         )
     {
-        return Err(ReleaseRejection::AmbiguousCheckpoint);
+        return Err(ReleaseRejection::Checkpoint(
+            CheckpointRefusal::UnavailableEvidence,
+        ));
     }
     let reservation_id = reservation.id();
     let protected_tip = ProtectedReservationTip::from(tip);
@@ -1457,7 +1533,7 @@ enum ReleaseRejection {
     UnknownReservation,
     AlreadyReleased,
     ForeignActiveReservation,
-    AmbiguousCheckpoint,
+    Checkpoint(CheckpointRefusal),
     RequiresReconcileFirst,
     Replay(ReservationReplayError),
     Git(GitError),
@@ -1475,7 +1551,10 @@ enum ReleaseError {
     UnknownReservation(ReservationId),
     AlreadyReleased(ReservationId),
     ForeignActiveReservation(ReservationId),
-    AmbiguousCheckpoint(ReservationId),
+    Checkpoint {
+        reservation_id: ReservationId,
+        refusal:        CheckpointRefusal,
+    },
     RequiresReconcileFirst,
     EdgeReplay(EdgeReplayError),
 }
@@ -1504,11 +1583,22 @@ impl Display for ReleaseError {
                 formatter,
                 "reservation {reservation_id} is active in another worktree"
             ),
-            Self::AmbiguousCheckpoint(reservation_id) => {
-                write!(
+            Self::Checkpoint {
+                reservation_id,
+                refusal,
+            } => match refusal {
+                CheckpointRefusal::Ownership { .. } => write!(
                     formatter,
-                    "cannot prove a separate checkpoint for reservation {reservation_id}"
-                )
+                    "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
+                ),
+                CheckpointRefusal::UnavailableEvidence => write!(
+                    formatter,
+                    "Cannot read the evidence needed to prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
+                ),
+                CheckpointRefusal::UnsupportedGit { version } => write!(
+                    formatter,
+                    "Git {version} cannot replay merges for the checkpoint of reservation {reservation_id}. The reservation remains active."
+                ),
             },
             Self::RequiresReconcileFirst => {
                 formatter.write_str("reservation lifecycle requires reconciliation")

@@ -524,6 +524,69 @@ pub(super) const GROUP_WITH_TRUNK_ONLY_RENAME: LedgerTemplate = LedgerTemplate {
     ..CHECKPOINT_WITH_LATER_WORK
 };
 
+pub(super) const GROUP_WITH_LANDED_TRUNK_RENAME: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-landed-trunk-rename",
+        build: build_group_with_landed_trunk_rename,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const GROUP_WITH_PRESTART_RENAME: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-prestart-rename",
+        build: build_group_with_prestart_rename,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const GROUP_WITH_CRISS_CROSS_TRUNK_RENAME: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-criss-cross-trunk-rename",
+        build: |root| build_group_with_criss_cross_rename(root, PhaseEdit::SeparateFile),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const GROUP_WITH_CRISS_CROSS_PHASE_EDIT_RENAME: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-criss-cross-phase-edit-rename",
+        build: |root| build_group_with_criss_cross_rename(root, PhaseEdit::RenamedFile),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const INSPECTORS_P17_WITH_UNLANDED_FOREIGN_WORK: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "inspectors-p17-with-unlanded-foreign-work",
+        build: build_inspectors_p17_with_unlanded_foreign_work,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-multiple-unowned-checkpoint-paths",
+        build: |root| build_checkpoint_ownership_refusal(root, ForeignCheckoutWork::Absent),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+pub(super) const GROUP_WITH_UNOWNED_AND_FOREIGN_CHECKPOINT_WORK: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "group-with-unowned-and-foreign-checkpoint-work",
+        build: |root| build_checkpoint_ownership_refusal(root, ForeignCheckoutWork::Imported),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
 pub(super) const SAME_SESSION_MIXED_WORK: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "same-session-mixed-work",
@@ -592,6 +655,7 @@ pub(super) const MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS: LedgerTemplate = Led
 };
 
 pub(super) const DIRECTOR_RESERVATION_ID: &str = ".git/director-reservation-id";
+pub(super) const FOREIGN_RESERVATION_ID: &str = ".git/foreign-reservation-id";
 pub(super) const SIBLING_PHASE_RESERVATION_ID: &str = ".git/sibling-phase-reservation-id";
 const PHASE_PATH: &str = "phase.rs";
 const PLAN_PATH: &str = "plan.md";
@@ -830,6 +894,214 @@ fn build_group_with_trunk_rename(root: &Path, edit: PhaseEdit) {
     );
     let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn build_group_with_landed_trunk_rename(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    repo.commit_file(repo.root(), "src/a.rs", "base\n", "add file to rename");
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let upstream = repo.main_lane("upstream-trunk");
+    let phase = claim_rename_group(&holder, PHASE_PATH);
+    repo.commit_file(&holder, PHASE_PATH, "phase work\n", "record phase work");
+    repo.commit_file(
+        repo.root(),
+        "src/a.rs",
+        "local edit\n",
+        "edit on local trunk",
+    );
+    record_rename(&repo, &upstream, "src/a.rs", "other/a.rs");
+    repo.git(repo.root(), &["config", "remote.origin.url", "."]);
+    repo.git(
+        repo.root(),
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    repo.git(
+        repo.root(),
+        &["update-ref", "refs/remotes/origin/main", "upstream-trunk"],
+    );
+    repo.git(
+        repo.root(),
+        &["branch", "--set-upstream-to=origin/main", "main"],
+    );
+    merge_for_rename_fixture(&repo, &holder, "main");
+    merge_for_rename_fixture(&repo, &holder, "refs/remotes/origin/main");
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn build_group_with_prestart_rename(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    repo.commit_file(repo.root(), "old/a.rs", "base\n", "add file to rename");
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    record_rename(&repo, &holder, "old/a.rs", "new/a.rs");
+    let phase = claim_rename_group(&holder, PHASE_PATH);
+    repo.commit_file(&holder, PHASE_PATH, "phase work\n", "record phase work");
+    repo.commit_file(
+        repo.root(),
+        "old/a.rs",
+        "trunk edit\n",
+        "edit old path on trunk",
+    );
+    merge_for_rename_fixture(&repo, &holder, "main");
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn build_group_with_criss_cross_rename(root: &Path, edit: PhaseEdit) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    repo.commit_file(repo.root(), "src/a.rs", "base\n", "add file to rename");
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let phase_path = match edit {
+        PhaseEdit::RenamedFile => "src/a.rs",
+        PhaseEdit::SeparateFile => PHASE_PATH,
+    };
+    let phase = claim_rename_group(&holder, phase_path);
+    repo.commit_file(&holder, PLAN_PATH, "plan edit\n", "record plan work");
+    let lane_base = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    repo.commit_file(repo.root(), "src/a.rs", "trunk edit\n", "advance trunk");
+    let trunk_base = repo.git_stdout(repo.root(), &["rev-parse", "HEAD"]);
+    merge_for_rename_fixture(&repo, &holder, &trunk_base);
+    merge_for_rename_fixture(&repo, repo.root(), &lane_base);
+    record_rename(&repo, repo.root(), "src/a.rs", "other/a.rs");
+    repo.commit_file(&holder, phase_path, "phase work\n", "record phase work");
+    merge_for_rename_fixture(&repo, &holder, "main");
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, phase, tip);
+}
+
+fn claim_rename_group(holder: &Path, phase_path: &str) -> String {
+    let phase = claim_for_session(holder, phase_path, "rename-group.phase-1");
+    claim_for_session(holder, PLAN_PATH, "rename-group.phase-2");
+    phase
+}
+
+fn record_rename(repo: &IntegrationRepository, checkout: &Path, source: &str, destination: &str) {
+    let path = checkout.join(destination);
+    fs::create_dir_all(path.parent().expect("the rename destination has a parent"))
+        .expect("the rename destination directory should exist");
+    repo.git(checkout, &["mv", source, destination]);
+    repo.git(
+        checkout,
+        &["commit", "--quiet", "-m", "rename tracked file"],
+    );
+}
+
+fn merge_for_rename_fixture(repo: &IntegrationRepository, checkout: &Path, parent: &str) {
+    repo.git(
+        checkout,
+        &["merge", "--quiet", "--no-ff", "--no-edit", parent],
+    );
+}
+
+fn build_inspectors_p17_with_unlanded_foreign_work(root: &Path) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let earlier = claim_for_session(&holder, "jack_controls.rs", "inspectors.phase-17");
+    repo.commit_file(
+        &holder,
+        "jack_controls.rs",
+        "earlier work\n",
+        "record prior checkpoint",
+    );
+    assert_success(&repo.run(&holder, &["release", &earlier, "--json"]));
+    let landing = claim_for_session(&holder, "landing.rs", "inspectors.phase-landing");
+    repo.commit_file(repo.root(), "trunk.rs", "landed work\n", "advance trunk");
+    merge_for_rename_fixture(&repo, &holder, "main");
+    let director = claim_for_session(&holder, PLAN_PATH, "inspectors");
+    claim_for_session(&holder, "cable_motion.rs", "inspectors.phase-cables");
+    let imported = repo.main_lane("unlanded-cables");
+    let cables = repo.claim(&imported, "file:cable_motion.rs", SECOND_RUN, None);
+    assert_success(&cables);
+    repo.commit_file(
+        &imported,
+        "cable_motion.rs",
+        "unlanded work\n",
+        "record cable work",
+    );
+    merge_for_rename_fixture(&repo, &holder, "unlanded-cables");
+    repo.commit_file(
+        &holder,
+        "landing.rs",
+        "finish landing\n",
+        "finish landing work",
+    );
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    record_checkpoint_fixture(root, &repo, landing, tip);
+    fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), director).expect("director ID should write");
+    fs::write(root.join(FOREIGN_RESERVATION_ID), claim_id(&cables))
+        .expect("foreign reservation ID should write");
+}
+
+#[derive(Clone, Copy)]
+enum ForeignCheckoutWork {
+    Absent,
+    Imported,
+}
+
+fn build_checkpoint_ownership_refusal(root: &Path, foreign: ForeignCheckoutWork) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    repo.commit_file(repo.root(), "conflict.rs", "base\n", "add conflict file");
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    repo.commit_file(
+        &holder,
+        "conflict.rs",
+        "inherited edit\n",
+        "edit before the claim",
+    );
+    let phase = claim_rename_group(&holder, PHASE_PATH);
+    repo.commit_file(
+        &holder,
+        "unclaimed.rs",
+        "unclaimed edit\n",
+        "edit outside the scopes",
+    );
+    repo.git(repo.root(), &["rm", "conflict.rs"]);
+    repo.git(
+        repo.root(),
+        &["commit", "--quiet", "-m", "remove the conflict file"],
+    );
+    repo.git(
+        &holder,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-edit",
+            "-s",
+            "ours",
+            "main",
+        ],
+    );
+    if matches!(foreign, ForeignCheckoutWork::Imported) {
+        let foreign = repo.main_lane("checkpoint-foreign-work");
+        let claim = repo.claim(&foreign, "file:foreign.rs", SECOND_RUN, None);
+        assert_success(&claim);
+        repo.commit_file(
+            &foreign,
+            "foreign.rs",
+            "foreign work\n",
+            "record foreign work",
+        );
+        let merge = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        repo.git(&holder, &["branch", "checkpoint-unowned-conflict", &merge]);
+        merge_for_rename_fixture(&repo, &holder, "checkpoint-foreign-work");
+        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        record_checkpoint_fixture(root, &repo, phase, tip);
+        fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), claim_id(&claim))
+            .expect("foreign claim ID should write");
+    } else {
+        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        record_checkpoint_fixture(root, &repo, phase, tip);
+    }
 }
 
 fn build_same_session_mixed_work(root: &Path) {
