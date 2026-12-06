@@ -893,7 +893,9 @@ pub(super) fn checkpoint_merge_support(root: &Path) -> io::Result<CheckpointMerg
     };
     // Git 2.39 added merge-tree --stdin. Both checkpoint replays use that protocol.
     if (major, minor) < (2, 39) {
-        return Ok(CheckpointMergeSupport::Unsupported { version: version.to_owned() });
+        return Ok(CheckpointMergeSupport::Unsupported {
+            version: version.to_owned(),
+        });
     }
     Ok(CheckpointMergeSupport::Available)
 }
