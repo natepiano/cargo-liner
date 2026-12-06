@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
+use super::cached_status::CachedLintStatus;
+use super::cached_status::CachedLintUpdate;
 use super::run::LintRun;
 #[cfg(test)]
 use super::run::LintRunDuration;
 #[cfg(test)]
 use super::run::LintRunFinishTime;
 use super::status;
-use super::status::CachedLintStatus;
 use super::status::LintStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,7 +103,9 @@ impl LintRuns {
     }
 
     pub const fn set_status(&mut self, status: LintStatus) {
-        if let Some(cached) = CachedLintStatus::without_start_time(&status) {
+        if let CachedLintUpdate::ReplaceHistory(cached) =
+            CachedLintStatus::without_start_time(&status)
+        {
             self.cached_status = cached;
         }
         self.status = status;

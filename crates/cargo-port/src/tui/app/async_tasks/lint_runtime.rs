@@ -10,6 +10,7 @@ use crate::lint::CachedLintAvailability;
 use crate::lint::LintRun;
 use crate::lint::RegisterProjectRequest;
 use crate::lint::StartupLintRequestTime;
+use crate::lint::StartupSourceFreshness;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::RootItem;
@@ -281,7 +282,11 @@ impl App {
                 CachedLintAvailability::SupersededByLiveOrPending => continue,
             };
             let max_source_mtime = self.startup.source_mtimes.get(&request.abs_path).copied();
-            if cached_lint_status.should_lint_on_startup(max_source_mtime, discovery_lint) {
+            let source_freshness = max_source_mtime.map_or(
+                StartupSourceFreshness::Unobserved,
+                StartupSourceFreshness::NewestSourceAt,
+            );
+            if cached_lint_status.should_lint_on_startup(source_freshness, discovery_lint) {
                 pending.push((request.abs_path, max_source_mtime));
             }
         }
