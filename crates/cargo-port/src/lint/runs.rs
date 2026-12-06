@@ -117,15 +117,6 @@ impl LintRuns {
         self.status = LintStatus::NoLog;
         self.cached_status = CachedLintStatus::NoLog;
     }
-
-    /// True iff `run_id` has an entry in the archive-size map. Distinct from
-    /// `archive_bytes(run_id) == 0`, which could mean either "no entry" or
-    /// "entry, zero bytes." Test-only — production code always asks for the
-    /// size, never whether we know it.
-    #[cfg(test)]
-    pub fn has_archive_entry(&self, run_id: &str) -> bool {
-        self.archive_bytes.contains_key(run_id)
-    }
 }
 
 #[cfg(test)]
@@ -150,9 +141,9 @@ mod tests {
         let mut lr = LintRuns::default();
         lr.set_runs(vec![make_run("a"), make_run("b")]);
 
-        assert!(lr.has_archive_entry("a"));
-        assert!(lr.has_archive_entry("b"));
-        assert!(!lr.has_archive_entry("c"));
+        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::KnownBytes(0));
+        assert_eq!(lr.archive_bytes("b"), ArchiveSizeLookup::KnownBytes(0));
+        assert_eq!(lr.archive_bytes("c"), ArchiveSizeLookup::UnknownRun);
     }
 
     #[test]
@@ -181,10 +172,10 @@ mod tests {
     fn clear_runs_empties_archive_entries() {
         let mut lr = LintRuns::default();
         lr.set_runs(vec![make_run("a")]);
-        assert!(lr.has_archive_entry("a"));
+        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::KnownBytes(0));
 
         lr.clear_runs();
-        assert!(!lr.has_archive_entry("a"));
+        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::UnknownRun);
         assert_eq!(lr.runs(), []);
     }
 
@@ -194,8 +185,8 @@ mod tests {
         lr.set_runs(vec![make_run("a")]);
         lr.set_runs(vec![make_run("b")]);
 
-        assert!(!lr.has_archive_entry("a"), "old run's entry should be gone");
-        assert!(lr.has_archive_entry("b"));
+        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::UnknownRun);
+        assert_eq!(lr.archive_bytes("b"), ArchiveSizeLookup::KnownBytes(0));
     }
 
     #[test]

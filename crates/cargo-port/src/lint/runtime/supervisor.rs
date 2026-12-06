@@ -290,7 +290,7 @@ fn dispatch_trigger(workers: &HashMap<AbsolutePath, ProjectWorker>, trigger: Dis
             project_root = %event.project_root.display(),
             trigger = ?event.trigger,
             event_kind = ?event.event_kind,
-            removal = event.is_removal(),
+            removal = matches!(event.event_kind, LintEventKind::Remove),
             "lint_supervisor_trigger_dispatch"
         );
         let _ = worker.trigger_tx.send(trigger);
@@ -299,7 +299,7 @@ fn dispatch_trigger(workers: &HashMap<AbsolutePath, ProjectWorker>, trigger: Dis
             project_root = %event.project_root.display(),
             trigger = ?event.trigger,
             event_kind = ?event.event_kind,
-            removal = event.is_removal(),
+            removal = matches!(event.event_kind, LintEventKind::Remove),
             workers = workers.len(),
             "lint_supervisor_trigger_dropped_no_worker"
         );
@@ -441,10 +441,9 @@ impl LintTiming {
     /// longer of its debounce and the idle time; a `Startup` trigger keeps its
     /// debounce, so a startup catch-up lint is not held back.
     fn debounce_for(self, event: &LintTriggerEvent) -> Duration {
-        let debounce = if event.is_removal() {
-            self.delete_debounce
-        } else {
-            self.debounce
+        let debounce = match event.event_kind {
+            LintEventKind::Remove => self.delete_debounce,
+            LintEventKind::CreateOrModify => self.debounce,
         };
         match event.trigger {
             LintTriggerKind::Startup => debounce,
@@ -853,7 +852,7 @@ impl WorkerContext {
             path = %self.project_root.display(),
             trigger = ?trigger.trigger,
             event_kind = ?trigger.event_kind,
-            removal = trigger.is_removal(),
+            removal = matches!(trigger.event_kind, LintEventKind::Remove),
             "lint_worker_trigger_received"
         );
     }
