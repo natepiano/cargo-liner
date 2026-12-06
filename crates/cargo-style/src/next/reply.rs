@@ -15,6 +15,7 @@ use crate::declaration_reading::DeclarationAnswer;
 use crate::fact_store::FollowSpan;
 use crate::fact_store::FollowSpool;
 use crate::finding_anchor::FindingAnchor;
+use crate::outside_rename::OutsideEvidenceLine;
 use crate::outside_rename::OutsideRefusal;
 use crate::outside_rename::OutsideRename;
 use crate::outside_rename::RenameEvidence;
@@ -228,7 +229,7 @@ impl FollowOutsideRefusal {
         enum RefusalNote<'a> {
             None,
             Refused {
-                proof:   &'a OutsideRefusal,
+                proof:   OutsideEvidenceLine<'a>,
                 summary: String,
             },
         }
@@ -236,7 +237,7 @@ impl FollowOutsideRefusal {
         match self {
             Self::None => RefusalNote::None,
             Self::Refused { proof } => RefusalNote::Refused {
-                proof,
+                proof:   proof.evidence_line(),
                 summary: proof.summary(),
             },
         }
@@ -390,5 +391,57 @@ fn wait_reason(label: &str, reason: &str) -> String {
         label.to_owned()
     } else {
         format!("{label} ({reason})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Error;
+    use serde_json::json;
+    use serde_json::value::Serializer;
+
+    use super::FollowOutsideRefusal;
+
+    #[test]
+    fn follow_note_counts_checks_and_keeps_the_full_memo() -> Result<(), Error> {
+        let candidate = |checks| {
+            json!({
+                "path": "src/lib.rs",
+                "declaration": {"keyword": "fn", "name": "new", "owner": {"kind": "module_item"}},
+                "line": 3,
+                "unchanged": 1,
+                "old_nonblank_count": 2,
+                "checks": checks,
+            })
+        };
+        let stored = json!({
+            "status": "refused",
+            "proof": {
+                "status": "not_proven",
+                "mapped": {"kind": "mapped_no_declaration", "path": "src/lib.rs", "line": 1},
+                "candidates": {
+                    "kind": "examined_candidates",
+                    "items": [
+                        candidate(vec!["body check failed", "body check failed", "owner differs"]),
+                        candidate(vec!["body check failed"]),
+                        candidate(vec![]),
+                    ],
+                },
+                "reasons": ["several passing files"],
+            },
+        });
+        let refusal: FollowOutsideRefusal = serde_json::from_value(stored.clone())?;
+        let note = refusal.serialize_note(Serializer)?;
+        let mut expected_proof = stored["proof"].clone();
+        expected_proof["candidates"] = json!({
+            "kind": "examined_candidates",
+            "total": 3,
+            "passed": 1,
+            "check_counts": {"body check failed": 2, "owner differs": 1},
+            "no_checks": 1,
+        });
+        assert_eq!(note["proof"], expected_proof);
+        assert_eq!(serde_json::to_value(refusal)?, stored);
+        Ok(())
     }
 }

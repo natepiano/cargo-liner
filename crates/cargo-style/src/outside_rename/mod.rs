@@ -93,6 +93,37 @@ impl OutsideRefusal {
         )
     }
 
+    pub(crate) fn evidence_line(&self) -> OutsideEvidenceLine<'_> {
+        let candidates = match &self.candidates {
+            OutsideCandidates::None => OutsideEvidenceCandidates::NoCandidates,
+            OutsideCandidates::Examined { items } => {
+                let passed = items.iter().filter(|item| item.checks.is_empty()).count();
+                let check_counts = OutsideFailure::ALL
+                    .into_iter()
+                    .map(|check| {
+                        let count = items
+                            .iter()
+                            .filter(|item| item.checks.contains(&check))
+                            .count();
+                        (check, count)
+                    })
+                    .filter(|(_, count)| *count != 0)
+                    .collect();
+                OutsideEvidenceCandidates::ExaminedCandidates {
+                    total: 1 + items.rest.len(),
+                    passed,
+                    check_counts,
+                    no_checks: passed,
+                }
+            },
+        };
+        OutsideEvidenceLine {
+            mapped: &self.mapped,
+            candidates,
+            reasons: &self.reasons,
+        }
+    }
+
     /// Whether the crate still declares the old name.
     pub(crate) fn old_name_present(&self) -> bool {
         self.reasons()
@@ -115,6 +146,27 @@ impl OutsideRefusal {
     fn reasons(&self) -> impl Iterator<Item = OutsideFailure> {
         std::iter::once(self.reasons.first).chain(self.reasons.rest.iter().copied())
     }
+}
+
+/// The evidence that Python needs to print the outside-rename line.
+#[derive(Serialize)]
+#[serde(tag = "status", rename = "not_proven")]
+pub(crate) struct OutsideEvidenceLine<'a> {
+    mapped:     &'a MappedSite,
+    candidates: OutsideEvidenceCandidates,
+    reasons:    &'a OutsideReasons,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum OutsideEvidenceCandidates {
+    NoCandidates,
+    ExaminedCandidates {
+        total:        usize,
+        passed:       usize,
+        check_counts: BTreeMap<OutsideFailure, usize>,
+        no_checks:    usize,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
