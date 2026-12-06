@@ -4,6 +4,7 @@ mod constants;
 
 mod artifacts;
 mod cache_size_index;
+mod cached_status;
 mod history;
 mod paths;
 mod pause;
@@ -16,6 +17,8 @@ mod trigger;
 
 use std::path::Path;
 
+pub use cached_status::CachedLintStatus;
+pub use cached_status::StartupSourceFreshness;
 pub use history::CacheUsage;
 pub use history::read_history;
 pub use history::retained_cache_usage;
@@ -50,11 +53,9 @@ pub use runtime::RuntimeHandle;
 pub use runtime::StartupLintRequestTime;
 pub use runtime::project_is_eligible;
 pub use runtime::spawn;
-pub use status::CachedLintStatus;
 pub use status::LintRunPhase;
 pub use status::LintStatus;
 pub use status::LintStatusKind;
-pub(crate) use status::parse_timestamp;
 pub(crate) use trigger::CargoMetadataTriggerKind;
 pub(crate) use trigger::classify_cargo_metadata_basename;
 pub(crate) use trigger::classify_cargo_metadata_event_path;

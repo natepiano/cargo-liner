@@ -8,6 +8,7 @@ use std::io::Write;
 use std::path::Path;
 
 use tui_pane::file_size_or_zero;
+use tui_pane::parse_rfc3339_timestamp;
 use tui_pane::total_bytes_under;
 use walkdir::WalkDir;
 
@@ -15,7 +16,6 @@ use crate::constants::LINTS_HISTORY_JSONL;
 use crate::lint::cache_size_index;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunFinishTime;
-use crate::lint::status;
 use crate::project::AbsolutePath;
 
 /// The byte budget for retained lint artifacts.
@@ -73,10 +73,10 @@ struct PrunableRun {
 
 fn history_line_sort_key(run: &LintRun) -> i64 {
     match &run.finished_at {
-        LintRunFinishTime::Recorded(value) => status::parse_timestamp(value),
+        LintRunFinishTime::Recorded(value) => parse_rfc3339_timestamp(value).ok(),
         LintRunFinishTime::NotRecorded => None,
     }
-    .or_else(|| status::parse_timestamp(&run.started_at))
+    .or_else(|| parse_rfc3339_timestamp(&run.started_at).ok())
     .map_or(i64::MIN, |timestamp| timestamp.timestamp_millis())
 }
 

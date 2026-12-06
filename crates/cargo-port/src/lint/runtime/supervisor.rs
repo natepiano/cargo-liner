@@ -5,6 +5,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use tui_pane::PERF_LOG_TARGET;
+use tui_pane::parse_rfc3339_timestamp;
 
 use super::AbsolutePath;
 use super::Arc;
@@ -1099,7 +1100,7 @@ fn covering_status(
     if matches!(run.status, LintRunStatus::Running) {
         return None;
     }
-    let started_at = status::parse_timestamp(&run.started_at)?;
+    let started_at = parse_rfc3339_timestamp(&run.started_at).ok()?;
     (started_at >= requested_at).then(|| status::parse_run(&run))
 }
 
