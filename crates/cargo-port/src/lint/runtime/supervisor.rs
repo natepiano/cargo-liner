@@ -52,8 +52,8 @@ use super::handle::DispatchedTrigger;
 use super::handle::LintChildOwnership;
 use super::mpsc;
 use super::paths;
-use super::project;
 use super::publish_status;
+use super::request;
 use super::run_commands_for_project;
 use super::run_lock;
 use super::run_lock::LintRunExclusion;
@@ -591,7 +591,7 @@ fn supervisor_loop(
             },
             Ok(SupervisorMsg::RegisterProject { project }) => {
                 let abs_path = project.abs_path.clone();
-                let accepted = should_watch_project(lint, &project);
+                let accepted = request::should_watch_project(lint, &project);
                 tracing::trace!(
                     target: PERF_LOG_TARGET,
                     path = %abs_path.display(),
@@ -742,7 +742,7 @@ pub(super) fn desired_projects(
 ) -> HashMap<AbsolutePath, RegisterProjectRequest> {
     projects
         .iter()
-        .filter(|request| should_watch_project(lint, request))
+        .filter(|request| request::should_watch_project(lint, request))
         .cloned()
         .map(|request| (request.abs_path.clone(), request))
         .collect()
@@ -948,55 +948,6 @@ fn spawn_project_worker(
         child,
         handle,
     }
-}
-
-pub(super) fn should_watch_project(lint: &LintConfig, request: &RegisterProjectRequest) -> bool {
-    if !request.abs_path.join(CARGO_TOML).is_file() {
-        return false;
-    }
-    if !request_matches_prefixes(&lint.include, request, false) {
-        return false;
-    }
-    !request_matches_prefixes(&lint.exclude, request, false)
-}
-
-fn request_matches_prefixes(
-    prefixes: &[String],
-    request: &RegisterProjectRequest,
-    empty_means_match: bool,
-) -> bool {
-    matches_prefixes(
-        prefixes,
-        &request.project_label,
-        &request.abs_path,
-        empty_means_match,
-    ) || request.linked_primary_root.as_ref().is_some_and(|root| {
-        let label = project::home_relative_path(root);
-        matches_prefixes(prefixes, &label, root, false)
-    })
-}
-
-fn matches_prefixes(
-    prefixes: &[String],
-    project_label: &str,
-    abs_path: &Path,
-    empty_means_match: bool,
-) -> bool {
-    if prefixes.is_empty() {
-        return empty_means_match;
-    }
-    let abs = abs_path.to_string_lossy();
-    prefixes.iter().any(|prefix| {
-        project_label.starts_with(prefix)
-            || abs.starts_with(prefix)
-            || project_label
-                .split('/')
-                .any(|part| !part.is_empty() && part.starts_with(prefix))
-            || abs_path
-                .components()
-                .filter_map(|component| component.as_os_str().to_str())
-                .any(|part| !part.is_empty() && part.starts_with(prefix))
-    })
 }
 
 /// The terminal status of a run that started at or after `requested_at`, and
@@ -1632,92 +1583,6 @@ mod tests {
                     && matches!(run.status, LintRunStatus::Passed)),
             "the interrupted lint must run again, not be adopted: {history:?}"
         );
-    }
-
-    #[test]
-    fn include_and_exclude_filters_match_display_or_absolute_paths() {
-        let project_dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            project_dir.path().join("Cargo.toml"),
-            "[package]\nname='demo'\nversion='0.1.0'\n",
-        )
-        .expect("write manifest");
-        let lint = LintConfig {
-            enabled: LintIndicator::Enabled,
-            include: vec!["~/rust/demo".to_string()],
-            exclude: vec![project_dir.path().to_string_lossy().to_string()],
-            commands: Vec::new(),
-            ..LintConfig::default()
-        };
-
-        let req = request("~/rust/demo", project_dir.path());
-        assert!(!should_watch_project(&lint, &req));
-
-        let lint = LintConfig {
-            exclude: Vec::new(),
-            ..lint
-        };
-        assert!(should_watch_project(&lint, &req));
-    }
-
-    #[test]
-    fn include_filters_match_project_name_prefixes() {
-        let project_dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            project_dir.path().join("Cargo.toml"),
-            "[package]\nname='demo'\nversion='0.1.0'\n",
-        )
-        .expect("write manifest");
-
-        let lint = LintConfig {
-            enabled: LintIndicator::Enabled,
-            include: vec!["bevy_lagrange".to_string()],
-            exclude: Vec::new(),
-            commands: Vec::new(),
-            ..LintConfig::default()
-        };
-
-        let direct = request("~/rust/bevy_lagrange", project_dir.path());
-        let worktree = request("~/rust/bevy_lagrange_style_fix", project_dir.path());
-
-        assert!(should_watch_project(&lint, &direct));
-        assert!(should_watch_project(&lint, &worktree));
-    }
-
-    #[test]
-    fn include_filters_match_linked_worktree_primary_root() {
-        let project_dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            project_dir.path().join("Cargo.toml"),
-            "[workspace]\nmembers=[]\n",
-        )
-        .expect("write manifest");
-        let primary_root = AbsolutePath::from(project_dir.path().join("bevy_hana"));
-
-        let lint = LintConfig {
-            enabled: LintIndicator::Enabled,
-            include: vec!["bevy_hana".to_string()],
-            exclude: Vec::new(),
-            commands: Vec::new(),
-            ..LintConfig::default()
-        };
-        let request =
-            RegisterProjectRequest::new("~/rust/test", AbsolutePath::from(project_dir.path()))
-                .with_linked_primary_root(Some(primary_root));
-
-        assert!(should_watch_project(&lint, &request));
-    }
-
-    #[test]
-    fn empty_allow_list_watches_no_projects() {
-        let project_dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(
-            project_dir.path().join("Cargo.toml"),
-            "[package]\nname='demo'\nversion='0.1.0'\n",
-        )
-        .expect("write manifest");
-        let req = request("~/rust/demo", project_dir.path());
-        assert!(!should_watch_project(&LintConfig::default(), &req));
     }
 
     #[test]
