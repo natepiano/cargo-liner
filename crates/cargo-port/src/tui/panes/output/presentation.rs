@@ -105,3 +105,42 @@ impl<'a> OutputPresentation<'a> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use super::OutputCopyAvailability;
+    use super::OutputPaneVisibility;
+    use super::OutputPresentation;
+    use crate::tui::OwnedRunId;
+    use crate::tui::state::OwnedRunOutputStateRef;
+    use crate::tui::state::OwnedRunOutputTitleRef;
+    use crate::tui::state::OwnedRunRunningLabelRef;
+
+    /// `OutputPresentation::derive` keeps the Output pane off the bottom row when
+    /// no producer exists or when the producer has emitted no lines.
+    #[test]
+    fn output_with_no_producer_or_no_lines_is_not_drawn() {
+        let absent = OutputPresentation::derive(
+            OwnedRunOutputStateRef::Absent,
+            OwnedRunRunningLabelRef::Unavailable,
+        );
+        assert_eq!(absent, OutputPresentation::Hidden);
+        assert_eq!(absent.pane_visibility(), OutputPaneVisibility::Hidden);
+
+        let lineless = OutputPresentation::derive(
+            OwnedRunOutputStateRef::Retained {
+                producer: OwnedRunId::from(NonZeroU64::MIN),
+                title:    OwnedRunOutputTitleRef::Unavailable,
+                lines:    &[],
+            },
+            OwnedRunRunningLabelRef::Unavailable,
+        );
+        assert_eq!(lineless, OutputPresentation::Hidden);
+        assert_eq!(
+            lineless.copy_availability(),
+            OutputCopyAvailability::Unavailable
+        );
+    }
+}
