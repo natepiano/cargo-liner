@@ -7,12 +7,9 @@ use chrono::Local;
 use super::AbsolutePath;
 use super::Arc;
 use super::Child;
-#[cfg(test)]
-use super::JoinHandle;
 use super::LintEventKind;
 use super::LintTriggerEvent;
 use super::LintTriggerKind;
-use super::Mutex;
 use super::PauseState;
 use super::RegisterProjectRequest;
 use super::StdSender;
@@ -57,6 +54,29 @@ impl DispatchedTrigger {
             },
         }
     }
+}
+
+pub(super) enum SupervisorMsg {
+    SyncProjects {
+        projects: Vec<RegisterProjectRequest>,
+    },
+    RegisterProject {
+        project: RegisterProjectRequest,
+    },
+    UnregisterProject {
+        abs_path: AbsolutePath,
+    },
+    LintTriggered {
+        trigger: DispatchedTrigger,
+    },
+    Pause,
+    Resume,
+    PauseProject {
+        project_root: AbsolutePath,
+    },
+    ResumeProject {
+        project_root: AbsolutePath,
+    },
 }
 
 #[derive(Clone)]
@@ -153,42 +173,10 @@ impl RuntimeHandle {
     }
 }
 
-pub struct SpawnResult {
-    pub handle:            Option<RuntimeHandle>,
-    pub warning:           Option<String>,
-    #[cfg(test)]
-    pub(crate) supervisor: Option<JoinHandle<()>>,
-}
-
-pub(super) enum SupervisorMsg {
-    SyncProjects {
-        projects: Vec<RegisterProjectRequest>,
-    },
-    RegisterProject {
-        project: RegisterProjectRequest,
-    },
-    UnregisterProject {
-        abs_path: AbsolutePath,
-    },
-    LintTriggered {
-        trigger: DispatchedTrigger,
-    },
-    Pause,
-    Resume,
-    PauseProject {
-        project_root: AbsolutePath,
-    },
-    ResumeProject {
-        project_root: AbsolutePath,
-    },
-}
-
 pub(super) enum LintChildOwnership {
     Idle,
     Running(Child),
 }
-
-pub(super) type ChildSlot = Arc<Mutex<LintChildOwnership>>;
 
 #[cfg(test)]
 #[allow(
@@ -200,11 +188,11 @@ mod tests {
     use std::time::Duration;
 
     use super::RuntimeHandle;
-    use super::SpawnResult;
     use crate::channel::Sender;
     use crate::config::CargoPortConfig;
     use crate::lint::runtime::supervisor;
     use crate::lint::runtime::supervisor::LintTiming;
+    use crate::lint::runtime::supervisor::SpawnResult;
     use crate::lint::runtime::supervisor::WorkerStart;
     use crate::scan::BackgroundMsg;
 

@@ -38,7 +38,7 @@ use command::publish_status;
 use command::run_commands_for_project;
 #[cfg(test)]
 pub(super) use command::write_latest_under;
-use handle::ChildSlot;
+use handle::LintChildOwnership;
 pub use handle::RuntimeHandle;
 pub use handle::StartupLintRequestTime;
 use handle::SupervisorMsg;
@@ -82,6 +82,8 @@ use crate::constants::CARGO_TOML;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::scan::BackgroundMsg;
+
+type ChildSlot = Arc<Mutex<LintChildOwnership>>;
 
 /// Shared pause state read by every lint worker.
 ///
