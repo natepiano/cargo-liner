@@ -2,6 +2,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::client::GithubViewerIdentity;
 use super::client::HttpClient;
 use super::client::HttpOutcome;
 use super::client::ServiceKind;
@@ -135,9 +136,9 @@ impl HttpClient {
         &self,
     ) -> HttpOutcome<Result<String, PullRequestUnavailableReason>> {
         if let Ok(cache) = self.github_viewer_login.lock()
-            && let Some(login) = cache.clone()
+            && let GithubViewerIdentity::Known(login) = &*cache
         {
-            return (Some(Ok(login)), None);
+            return (Some(Ok(login.clone())), None);
         }
         let (body, signal) = self.github_graphql_async("{ viewer { login } }").await;
         let Some(body) = body else {
@@ -163,7 +164,7 @@ impl HttpClient {
             );
         };
         if let Ok(mut cache) = self.github_viewer_login.lock() {
-            *cache = Some(login.clone());
+            *cache = GithubViewerIdentity::Known(login.clone());
         }
         (Some(Ok(login)), signal)
     }

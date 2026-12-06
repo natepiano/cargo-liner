@@ -170,3 +170,236 @@ pub(super) fn now_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use reqwest::StatusCode;
+    use reqwest::header::HeaderMap;
+    use reqwest::header::HeaderName;
+    use reqwest::header::HeaderValue;
+    use serde_json::json;
+
+    use super::RateLimitBucket;
+    use super::RateLimitDisposition;
+    use super::github_rate_limit_disposition;
+    use super::graphql_body_rate_limit_disposition;
+    use super::parse_rate_limit_headers;
+    use super::parse_rate_limit_response;
+
+    /// Build a `HeaderMap` from `(name, value)` pairs.
+    /// Panic on an invalid name or value so a typo fails the test.
+    fn header_map(entries: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in entries {
+            let header_name: HeaderName = (*name).parse().expect("test header name is valid");
+            let value = HeaderValue::from_str(value).expect("test header value is valid");
+            headers.insert(header_name, value);
+        }
+        headers
+    }
+
+    #[test]
+    fn rate_limit_headers_core_bucket_parsed() {
+        let headers = header_map(&[
+            ("x-ratelimit-resource", "core"),
+            ("x-ratelimit-limit", "5000"),
+            ("x-ratelimit-used", "42"),
+            ("x-ratelimit-remaining", "4958"),
+            ("x-ratelimit-reset", "1717000000"),
+        ]);
+        let (bucket, quota) = parse_rate_limit_headers(&headers).unwrap();
+        assert_eq!(bucket, RateLimitBucket::Core);
+        assert_eq!(quota.limit, 5000);
+        assert_eq!(quota.used, 42);
+        assert_eq!(quota.remaining, 4958);
+        assert_eq!(quota.reset_at, Some(1_717_000_000));
+    }
+
+    #[test]
+    fn rate_limit_headers_graphql_bucket_parsed() {
+        let headers = header_map(&[
+            ("x-ratelimit-resource", "graphql"),
+            ("x-ratelimit-limit", "5000"),
+            ("x-ratelimit-used", "12"),
+            ("x-ratelimit-remaining", "4988"),
+            ("x-ratelimit-reset", "1717000000"),
+        ]);
+        let (bucket, _) = parse_rate_limit_headers(&headers).unwrap();
+        assert_eq!(bucket, RateLimitBucket::GraphQl);
+    }
+
+    #[test]
+    fn rate_limit_headers_missing_are_none() {
+        let headers = header_map(&[("x-ratelimit-resource", "core")]);
+        assert!(parse_rate_limit_headers(&headers).is_none());
+    }
+
+    #[test]
+    fn rate_limit_headers_unknown_bucket_is_none() {
+        let headers = header_map(&[
+            ("x-ratelimit-resource", "search"),
+            ("x-ratelimit-limit", "30"),
+            ("x-ratelimit-used", "0"),
+            ("x-ratelimit-remaining", "30"),
+        ]);
+        assert!(parse_rate_limit_headers(&headers).is_none());
+    }
+
+    #[test]
+    fn parse_rate_limit_response_parses_both_buckets() {
+        let body = json!({
+            "resources": {
+                "core":    { "limit": 5000, "used": 42,  "remaining": 4958, "reset": 1_717_000_000 },
+                "graphql": { "limit": 5000, "used": 12,  "remaining": 4988, "reset": 1_717_000_000 },
+            },
+        });
+        let github_rate_limit = parse_rate_limit_response(&body);
+        let core = github_rate_limit.core.unwrap();
+        assert_eq!(core.limit, 5000);
+        assert_eq!(core.used, 42);
+        assert_eq!(core.remaining, 4958);
+        assert_eq!(core.reset_at, Some(1_717_000_000));
+        let gql = github_rate_limit.graphql.unwrap();
+        assert_eq!(gql.limit, 5000);
+        assert_eq!(gql.remaining, 4988);
+    }
+
+    #[test]
+    fn parse_rate_limit_response_missing_bucket_is_none() {
+        let body = json!({
+            "resources": {
+                "core": { "limit": 5000, "used": 0, "remaining": 5000 },
+            },
+        });
+        let github_rate_limit = parse_rate_limit_response(&body);
+        assert!(github_rate_limit.core.is_some());
+        assert!(github_rate_limit.graphql.is_none());
+    }
+
+    #[test]
+    fn github_rate_limit_disposition_on_429() {
+        let headers = HeaderMap::new();
+        assert_eq!(
+            github_rate_limit_disposition(StatusCode::TOO_MANY_REQUESTS, &headers),
+            RateLimitDisposition::ReportRefusal
+        );
+    }
+
+    #[test]
+    fn github_rate_limit_disposition_on_403_with_zero_remaining() {
+        let headers = header_map(&[("x-ratelimit-remaining", "0")]);
+        assert_eq!(
+            github_rate_limit_disposition(StatusCode::FORBIDDEN, &headers),
+            RateLimitDisposition::ReportRefusal
+        );
+    }
+
+    #[test]
+    fn github_rate_limit_disposition_on_403_with_remaining() {
+        let headers = header_map(&[("x-ratelimit-remaining", "500")]);
+        assert_eq!(
+            github_rate_limit_disposition(StatusCode::FORBIDDEN, &headers),
+            RateLimitDisposition::ProcessResponse
+        );
+    }
+
+    #[test]
+    fn github_rate_limit_disposition_on_200() {
+        let headers = header_map(&[("x-ratelimit-remaining", "0")]);
+        assert_eq!(
+            github_rate_limit_disposition(StatusCode::OK, &headers),
+            RateLimitDisposition::ProcessResponse
+        );
+    }
+
+    #[test]
+    fn github_forbidden_requires_a_parsed_zero_remaining() {
+        for (headers, expected) in [
+            (HeaderMap::new(), RateLimitDisposition::ProcessResponse),
+            (
+                header_map(&[("x-ratelimit-remaining", "invalid")]),
+                RateLimitDisposition::ProcessResponse,
+            ),
+            (
+                header_map(&[("x-ratelimit-remaining", "18446744073709551616")]),
+                RateLimitDisposition::ProcessResponse,
+            ),
+            (
+                header_map(&[("x-ratelimit-remaining", "00")]),
+                RateLimitDisposition::ReportRefusal,
+            ),
+        ] {
+            assert_eq!(
+                github_rate_limit_disposition(StatusCode::FORBIDDEN, &headers),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn graphql_rate_limited_body_is_detected() {
+        let body = json!({ "errors": [{ "type": "RATE_LIMITED", "message": "x" }] });
+        assert_eq!(
+            graphql_body_rate_limit_disposition(&body),
+            RateLimitDisposition::ReportRefusal
+        );
+    }
+
+    #[test]
+    fn graphql_body_without_errors_is_not_rate_limited() {
+        let body = json!({ "data": { "repo": null } });
+        assert_eq!(
+            graphql_body_rate_limit_disposition(&body),
+            RateLimitDisposition::ProcessResponse
+        );
+    }
+
+    #[test]
+    fn graphql_body_with_unrelated_errors_is_not_rate_limited() {
+        let body = json!({ "errors": [{ "type": "NOT_FOUND", "message": "x" }] });
+        assert_eq!(
+            graphql_body_rate_limit_disposition(&body),
+            RateLimitDisposition::ProcessResponse
+        );
+    }
+
+    #[test]
+    fn graphql_rate_limit_requires_an_exact_error_type_in_an_array() {
+        for (body, expected) in [
+            (
+                json!({ "errors": [] }),
+                RateLimitDisposition::ProcessResponse,
+            ),
+            (
+                json!({ "errors": { "type": "RATE_LIMITED" } }),
+                RateLimitDisposition::ProcessResponse,
+            ),
+            (
+                json!({ "errors": [{ "type": 42 }] }),
+                RateLimitDisposition::ProcessResponse,
+            ),
+            (
+                json!({ "errors": [{ "type": "rate_limited" }] }),
+                RateLimitDisposition::ProcessResponse,
+            ),
+            (
+                json!({ "errors": [{ "type": "RATE_LIMITED_EXTRA" }] }),
+                RateLimitDisposition::ProcessResponse,
+            ),
+            (
+                json!({ "errors": [{ "type": "NOT_FOUND" }, { "type": "RATE_LIMITED" }] }),
+                RateLimitDisposition::ReportRefusal,
+            ),
+        ] {
+            assert_eq!(graphql_body_rate_limit_disposition(&body), expected);
+        }
+    }
+}
