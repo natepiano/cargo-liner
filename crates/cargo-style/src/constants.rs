@@ -187,8 +187,8 @@ pub(crate) const SELECT_HISTORY: &str = "SELECT folders FROM document_histories 
      WHERE document = ?1 AND program_version = ?2 AND refs = ?3";
 pub(crate) const INSERT_HISTORY: &str = "INSERT OR REPLACE INTO document_histories \
      (document, program_version, refs, folders) VALUES (?1, ?2, ?3, ?4)";
-pub(crate) const SELECT_MEMOS: &str = "SELECT finding_id, memo_key, tip, reads, result FROM follow_memos \
-     WHERE unit = ?1 AND program_version = ?2";
+pub(crate) const SELECT_MEMO: &str = "SELECT memo_key, tip, reads, result FROM follow_memos \
+     WHERE unit = ?1 AND program_version = ?2 AND finding_id = ?3";
 pub(crate) const SELECT_MEMO_IDS: &str = "SELECT finding_id FROM follow_memos WHERE unit = ?1";
 pub(crate) const DELETE_MEMO: &str = "DELETE FROM follow_memos WHERE unit = ?1 AND finding_id = ?2";
 pub(crate) const INSERT_MEMO: &str = "INSERT INTO follow_memos \

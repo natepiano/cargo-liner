@@ -2,14 +2,18 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use serde::Deserialize;
 use serde::Serialize;
 use serde::Serializer;
+use serde::ser::Error as _;
 
 use super::phase_data::PhaseData;
 use super::sync::MainChanges;
 use crate::declaration_reading::DeclarationAnswer;
+use crate::fact_store::FollowSpan;
+use crate::fact_store::FollowSpool;
 use crate::finding_anchor::FindingAnchor;
 use crate::outside_rename::OutsideRefusal;
 use crate::outside_rename::OutsideRename;
@@ -126,7 +130,7 @@ pub(super) enum Effect {
     FollowDeclarations {
         finding_ids: Vec<String>,
         tip:         String,
-        outcomes:    Vec<FollowedFinding>,
+        outcomes:    Vec<FollowOutcome>,
     },
     Waive {
         finding_ids: Vec<String>,
@@ -147,18 +151,49 @@ pub(super) enum Effect {
     Renumber,
 }
 
-#[derive(Clone, Serialize)]
-pub(super) struct FollowedFinding {
-    pub(super) finding_id:      String,
-    pub(super) anchor:          FindingAnchor,
+#[derive(Serialize)]
+pub(super) struct FollowOutcome {
+    pub(super) finding_id: String,
+    pub(super) anchor:     FindingAnchor,
     #[serde(flatten)]
+    pub(super) answer:     DeclarationAnswer,
+}
+
+/// The result of one follow, in the memo's stored form.
+#[derive(Serialize, Deserialize)]
+pub(super) struct FollowResult {
+    pub(super) anchor:          FindingAnchor,
     pub(super) answer:          DeclarationAnswer,
-    #[serde(skip)]
     pub(super) outside_refusal: FollowOutsideRefusal,
 }
 
+/// The refusal proof for one note. Read the proof only when serializing the note.
+pub(super) enum FollowNoteRefusal {
+    None,
+    Staged {
+        spool: Rc<FollowSpool>,
+        span:  FollowSpan,
+    },
+}
+
+impl Serialize for FollowNoteRefusal {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let refusal = match self {
+            Self::None => FollowOutsideRefusal::None,
+            Self::Staged { spool, span } => {
+                serde_json::from_slice::<FollowResult>(
+                    &spool.read(*span).map_err(S::Error::custom)?,
+                )
+                .map_err(S::Error::custom)?
+                .outside_refusal
+            },
+        };
+        refusal.serialize_note(serializer)
+    }
+}
+
 /// The reference evidence that a follow note needs to explain a refused rename.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum FollowOutsideRefusal {
     None,
@@ -248,8 +283,7 @@ pub(super) enum Note {
         line:            usize,
         tip:             String,
         outcome:         Box<DeclarationAnswer>,
-        #[serde(serialize_with = "FollowOutsideRefusal::serialize_note")]
-        outside_refusal: FollowOutsideRefusal,
+        outside_refusal: FollowNoteRefusal,
     },
     DecisionSkip {
         issue:  PathBuf,

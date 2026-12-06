@@ -12,19 +12,14 @@ use std::collections::hash_map::Entry;
 use std::hash::Hash;
 use std::hash::Hasher;
 
-use serde::Deserialize;
-use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
-use super::reply::FollowOutsideRefusal;
-use super::reply::FollowedFinding;
+use super::reply::FollowResult;
 use crate::constants::IGNORE_FILES;
 use crate::declaration_reading::ApprovalSnapshot;
-use crate::declaration_reading::DeclarationAnswer;
 use crate::fact_store::StoredMemo;
 use crate::facts;
-use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SearchFiles;
 use crate::finding_source::TreeFile;
@@ -73,14 +68,11 @@ enum NameCheck {
 /// The follow memos of one run.
 pub(super) struct FollowMemos {
     inputs:  RunInputs,
-    stored:  HashMap<String, StoredMemo>,
     changes: HashMap<String, TipChange>,
-    kept:    Vec<StoredMemo>,
 }
 
 impl FollowMemos {
     pub(super) fn load(
-        source: &mut FindingSource<'_>,
         pins: &RuleSnapshot,
         approvals: &ApprovalSnapshot,
         built: &[BuiltRow],
@@ -88,19 +80,9 @@ impl FollowMemos {
         let inputs = pins.digest().map_or(RunInputs::Unreadable, |pins| {
             RunInputs::Digest(digest(&(pins, approvals, built)))
         });
-        let stored = match inputs {
-            RunInputs::Digest(_) => source
-                .follow_memos()
-                .into_iter()
-                .map(|memo| (memo.finding_id.clone(), memo))
-                .collect(),
-            RunInputs::Unreadable => HashMap::new(),
-        };
         Self {
             inputs,
-            stored,
             changes: HashMap::new(),
-            kept: Vec::new(),
         }
     }
 
@@ -123,11 +105,13 @@ impl FollowMemos {
         let MemoKey::Digest(key) = key else {
             return MemoRecall::Miss;
         };
-        let Some(stored) = self.stored.remove(finding_id) else {
+        let Some(stored) = source.follow_memo(finding_id) else {
             return MemoRecall::Miss;
         };
-        let (true, Ok(reads), Ok(result)) = (
-            stored.key == *key,
+        if stored.key != *key {
+            return MemoRecall::Miss;
+        }
+        let (Ok(reads), Ok(result)) = (
             serde_json::from_str::<ScopedReads>(&stored.reads),
             serde_json::from_slice::<FollowResult>(&stored.result),
         ) else {
@@ -147,50 +131,35 @@ impl FollowMemos {
         {
             return MemoRecall::Miss;
         }
-        self.kept.push(StoredMemo {
+        source.keep_follow_memo(StoredMemo {
             tip: tip.to_owned(),
             ..stored
         });
-        MemoRecall::Hit(Box::new(FollowedFinding {
-            finding_id:      finding_id.to_owned(),
-            anchor:          result.anchor,
-            answer:          result.answer,
-            outside_refusal: result.outside_refusal,
-        }))
+        MemoRecall::Hit(Box::new(result))
     }
 
     /// Keep the result of one follow with the tip reads that made it.
     pub(super) fn keep(
-        &mut self,
+        source: &mut FindingSource<'_>,
+        finding_id: &str,
         key: MemoKey,
         tip: &str,
         reads: TipReads,
-        followed: &FollowedFinding,
+        result: Vec<u8>,
     ) {
         let (MemoKey::Digest(key), TipReads::Scoped(reads)) = (key, reads) else {
             return;
         };
-        let result = FollowResult {
-            anchor:          followed.anchor.clone(),
-            answer:          followed.answer.clone(),
-            outside_refusal: followed.outside_refusal.clone(),
-        };
-        let (Ok(reads), Ok(result)) = (serde_json::to_string(&reads), serde_json::to_vec(&result))
-        else {
+        let Ok(reads) = serde_json::to_string(&reads) else {
             return;
         };
-        self.kept.push(StoredMemo {
-            finding_id: followed.finding_id.clone(),
+        source.keep_follow_memo(StoredMemo {
+            finding_id: finding_id.to_owned(),
             key,
             tip: tip.to_owned(),
             reads,
             result,
         });
-    }
-
-    /// Store every memo this run made or moved to a new tip.
-    pub(super) fn store(self, source: &mut FindingSource<'_>) {
-        source.keep_follow_memos(self.kept);
     }
 
     fn change(&mut self, source: &mut FindingSource<'_>, from: &str, to: &str) -> &mut TipChange {
@@ -201,16 +170,8 @@ impl FollowMemos {
     }
 }
 
-/// The follow result of one finding, as a memo keeps it.
-#[derive(Serialize, Deserialize)]
-struct FollowResult {
-    anchor:          FindingAnchor,
-    answer:          DeclarationAnswer,
-    outside_refusal: FollowOutsideRefusal,
-}
-
 pub(super) enum MemoRecall {
-    Hit(Box<FollowedFinding>),
+    Hit(Box<FollowResult>),
     Miss,
 }
 

@@ -35,9 +35,9 @@ use crate::fact_store::CachedAnswer;
 use crate::fact_store::CachedCells;
 use crate::fact_store::CachedCodeIdentity;
 use crate::fact_store::CachedFact;
-use crate::fact_store::CachedMemos;
 use crate::fact_store::CellRow;
 use crate::fact_store::FactCache;
+use crate::fact_store::PendingMemos;
 use crate::fact_store::StoredMemo;
 use crate::facts;
 use crate::facts::BlobSource;
@@ -130,10 +130,7 @@ pub(crate) enum AnswerRecall {
 
 enum FollowMemoWrites {
     Inactive,
-    Collecting {
-        unit: String,
-        rows: BTreeMap<String, StoredMemo>,
-    },
+    Collecting { unit: String, rows: PendingMemos },
 }
 
 struct MyersPatch {
@@ -707,31 +704,26 @@ impl<'a> FindingSource<'a> {
         if self.can_memo_history() {
             self.follow_memos = FollowMemoWrites::Collecting {
                 unit: unit.to_owned(),
-                rows: BTreeMap::new(),
+                rows: PendingMemos::default(),
             };
         }
     }
 
-    pub(crate) fn follow_memos(&mut self) -> Vec<StoredMemo> {
+    pub(crate) fn follow_memo(&mut self, finding: &str) -> Option<StoredMemo> {
         let FollowMemoWrites::Collecting { unit, .. } = &self.follow_memos else {
-            return Vec::new();
+            return None;
         };
         if !self.can_memo_history() {
-            return Vec::new();
+            return None;
         }
-        match stage_times::during!(Stage::Cache, || self.fact_cache.lookup_memos(unit)) {
-            CachedMemos::Found(memos) => memos,
-            CachedMemos::Unavailable => Vec::new(),
-        }
+        stage_times::during!(Stage::Cache, || self.fact_cache.lookup_memo(unit, finding))
     }
 
-    pub(crate) fn keep_follow_memos(&mut self, memos: Vec<StoredMemo>) {
-        if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
-            rows.extend(
-                memos
-                    .into_iter()
-                    .map(|memo| (memo.finding_id.clone(), memo)),
-            );
+    pub(crate) fn keep_follow_memo(&mut self, memo: StoredMemo) {
+        if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos
+            && rows.keep(memo).is_err()
+        {
+            self.follow_memos = FollowMemoWrites::Inactive;
         }
     }
 
@@ -784,7 +776,7 @@ impl<'a> FindingSource<'a> {
             LedgerSnapshot::read_projection(ledger, |connection| {
                 self.pending_cells.clear();
                 if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
-                    rows.clear();
+                    *rows = PendingMemos::default();
                 }
                 read(self, connection)
             })
