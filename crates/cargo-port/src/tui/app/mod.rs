@@ -18155,6 +18155,7 @@ mod tests {
         use crate::config::LintIndicator;
         use crate::lint;
         use crate::lint::LintRunPhase;
+        use crate::lint::LintTriggerDecision;
         use crate::project::FileStamp;
         use crate::project::ManifestFingerprint;
         use crate::project::PackageRecord;
@@ -18905,12 +18906,13 @@ mod tests {
         }
 
         fn expect_registered_project_lints_after_edit(app: &mut App, project_dir: &Path) {
-            let trigger = lint::classify_event_path(
+            let LintTriggerDecision::Trigger(trigger) = lint::classify_event_path(
                 project_dir,
                 EventKind::Modify(ModifyKind::Data(DataChange::Any)),
                 &project_dir.join("src").join("lib.rs"),
-            )
-            .expect("lint trigger should classify test edit");
+            ) else {
+                panic!("lint trigger should classify test edit");
+            };
             app.lint
                 .runtime()
                 .expect("lint runtime fixture should own runtime")

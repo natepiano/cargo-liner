@@ -1,5 +1,11 @@
 use serde::Deserialize;
 use serde::Serialize;
+use tui_pane::ascii_trimmed_filename_stem;
+
+#[cfg(not(windows))]
+use super::constants::ENV_PROBE_NAME;
+use super::paths;
+use crate::config::LintCommandConfig;
 
 /// Origin of a live lint run as reported by the runtime.
 ///
@@ -145,6 +151,93 @@ pub struct LintCommand {
     pub log_file:    String,
 }
 
+impl LintCommand {
+    fn pending(command: &LintCommandConfig, index: usize) -> Self {
+        let label = CommandLabel::from(command.name.as_str());
+        let log_name = command_log_name(label, index);
+        Self {
+            name:        match label {
+                CommandLabel::Automatic => log_name.clone(),
+                CommandLabel::Explicit(name) => name.to_string(),
+            },
+            command:     command.command.clone(),
+            status:      LintCommandStatus::Pending,
+            duration_ms: LintCommandDuration::NotRecorded,
+            exit_code:   LintCommandExitCode::NotRecorded,
+            log_file:    format!("{log_name}-latest.log"),
+        }
+    }
+
+    pub(super) fn log_name(name: &str, index: usize) -> String {
+        command_log_name(CommandLabel::from(name), index)
+    }
+
+    const fn record_completion(
+        &mut self,
+        status: LintCommandStatus,
+        duration: LintCommandDuration,
+        exit_code: LintCommandExitCode,
+    ) {
+        self.status = status;
+        self.duration_ms = duration;
+        self.exit_code = exit_code;
+    }
+
+    #[cfg(not(windows))]
+    fn failed_probe(
+        command: String,
+        duration: LintCommandDuration,
+        exit_code: LintCommandExitCode,
+    ) -> Self {
+        Self {
+            name: ENV_PROBE_NAME.to_string(),
+            command,
+            status: LintCommandStatus::Failed,
+            duration_ms: duration,
+            exit_code,
+            log_file: format!("{ENV_PROBE_NAME}-latest.log"),
+        }
+    }
+
+    #[cfg(not(windows))]
+    const fn skip(&mut self) {
+        self.status = LintCommandStatus::Skipped;
+        self.duration_ms = LintCommandDuration::NotRecorded;
+        self.exit_code = LintCommandExitCode::NotRecorded;
+    }
+}
+
+/// `CommandLabel` shares explicit or automatic naming between display and log paths.
+#[derive(Clone, Copy)]
+enum CommandLabel<'a> {
+    Explicit(&'a str),
+    Automatic,
+}
+
+impl<'a> From<&'a str> for CommandLabel<'a> {
+    fn from(name: &'a str) -> Self {
+        let name = name.trim();
+        if name.is_empty() {
+            Self::Automatic
+        } else {
+            Self::Explicit(name)
+        }
+    }
+}
+
+fn command_log_name(label: CommandLabel<'_>, index: usize) -> String {
+    let base = match label {
+        CommandLabel::Automatic => format!("command-{}", index + 1),
+        CommandLabel::Explicit(name) => name.to_string(),
+    };
+    let sanitized = ascii_trimmed_filename_stem(&base);
+    if sanitized.is_empty() {
+        format!("command-{}", index + 1)
+    } else {
+        sanitized
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LintRun {
     pub run_id:        String,
@@ -161,6 +254,69 @@ pub struct LintRun {
     /// longer walks every run's directory at startup to size the list.
     #[serde(default)]
     pub archive_bytes: u64,
+}
+
+impl LintRun {
+    /// Create a `Running` record with one `Pending` entry per command.
+    /// `run_id` names the directory at `runs/{run_id}`.
+    /// Sanitize `run_id` because Windows paths cannot contain the colons in an RFC 3339 timestamp.
+    /// `started_at` keeps the original timestamp.
+    pub(super) fn pending(commands: &[LintCommandConfig], started_at: String) -> Self {
+        Self {
+            run_id: paths::sanitize_run_id(&started_at),
+            started_at,
+            finished_at: LintRunFinishTime::NotRecorded,
+            duration_ms: LintRunDuration::NotRecorded,
+            status: LintRunStatus::Running,
+            commands: commands
+                .iter()
+                .enumerate()
+                .map(|(index, command)| LintCommand::pending(command, index))
+                .collect(),
+            archive_bytes: 0,
+        }
+    }
+
+    pub(super) fn record_command_completion(
+        &mut self,
+        index: usize,
+        status: LintCommandStatus,
+        duration: LintCommandDuration,
+        exit_code: LintCommandExitCode,
+    ) {
+        if let Some(command) = self.commands.get_mut(index) {
+            command.record_completion(status, duration, exit_code);
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        status: LintRunStatus,
+        finished_at: LintRunFinishTime,
+        duration: LintRunDuration,
+    ) {
+        self.status = status;
+        self.finished_at = finished_at;
+        self.duration_ms = duration;
+    }
+
+    /// Insert the failed probe before the configured commands. Its log contains the direnv output.
+    /// Mark each configured command as `Skipped` because it did not run or produce a log.
+    #[cfg(not(windows))]
+    pub(super) fn record_env_unavailable(
+        &mut self,
+        probe_display: String,
+        duration: LintCommandDuration,
+        exit_code: LintCommandExitCode,
+    ) {
+        for command in &mut self.commands {
+            command.skip();
+        }
+        self.commands.insert(
+            0,
+            LintCommand::failed_probe(probe_display, duration, exit_code),
+        );
+    }
 }
 
 #[cfg(test)]

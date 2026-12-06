@@ -143,7 +143,7 @@ impl RegisteredRoots {
     pub(super) fn config_source_event_matters(&self, path: &Path) -> bool {
         matches!(
             lint::classify_cargo_metadata_basename(path),
-            Some(lint::CargoMetadataTriggerKind::Config)
+            lint::CargoMetadataRefreshDecision::Refresh(lint::CargoMetadataTriggerKind::Config)
         ) || self.config_sources.iter().any(|(root, scope)| {
             matches!(scope, ConfigWatchScope::GitTree) && path.starts_with(root)
         })

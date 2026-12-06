@@ -1131,6 +1131,7 @@ mod tests {
     use crate::config::CargoPortConfig;
     use crate::config::LintIndicator;
     use crate::lint::LintRun;
+    use crate::lint::LintTriggerDecision;
     use crate::lint::constants::DEFER_EXIT_CODE;
     use crate::lint::history;
     use crate::lint::runtime;
@@ -1245,8 +1246,11 @@ mod tests {
         let project_dir = tempfile::tempdir().expect("tempdir");
         let source_path = project_dir.path().join("src/lib.rs");
         let debounce_for = |event_kind| {
-            let trigger = lint::classify_event_path(project_dir.path(), event_kind, &source_path)
-                .expect("source trigger");
+            let LintTriggerDecision::Trigger(trigger) =
+                lint::classify_event_path(project_dir.path(), event_kind, &source_path)
+            else {
+                panic!("source trigger");
+            };
             production_timing(0).debounce_for(&trigger)
         };
 
