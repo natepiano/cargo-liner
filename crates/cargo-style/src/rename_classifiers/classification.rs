@@ -11,7 +11,7 @@ use super::constants::CASE_INSENSITIVE_RUST_FILE;
 use super::constants::MOVE_DESTINATION;
 use super::constants::PYTHON_SPACE;
 use super::file_rename;
-use super::file_rename::FileMoveApproval;
+use super::file_rename::FileMoveParse;
 use super::file_rename::FileRenamePlan;
 use super::qualified_rename::QualifiedRename;
 use super::qualified_rename::QualifiedRenameApproval;
@@ -38,9 +38,9 @@ impl<'a> RenameIntent<'a> {
             return Self::OtherKind;
         }
         match FileRenamePlan::read(path, edit) {
-            FileMoveApproval::Approved(plan) => return Self::FileMoves(plan),
-            FileMoveApproval::Rejected => return Self::Unparsed,
-            FileMoveApproval::Unapproved => {},
+            FileMoveParse::Parsed(plan) => return Self::FileMoves(plan),
+            FileMoveParse::Invalid => return Self::Unparsed,
+            FileMoveParse::NotFileMove => {},
         }
         let target = item_target(&edit.after);
         if target && !item_target(&edit.before) {
@@ -125,7 +125,9 @@ impl RenameClassifiers {
     ) -> Result<FindingChange<'a>, Error> {
         match edit.kind {
             FindingKind::Rename => {
-                if let FileMoveApproval::Approved(plan) = FileRenamePlan::read(path, edit) {
+                if let FileMoveParse::Parsed(plan) = FileRenamePlan::read(path, edit)
+                    && !plan.has_reused_paths()
+                {
                     return Ok(FindingChange::FileMoves(plan));
                 }
                 if let QualifiedRenameApproval::Approved(rename) = QualifiedRename::read(edit) {

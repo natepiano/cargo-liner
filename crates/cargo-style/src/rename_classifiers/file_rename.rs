@@ -1,5 +1,6 @@
 //! Read a finding's complete file rename instruction.
 
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -34,54 +35,56 @@ pub(crate) struct FileRenamePlan {
 }
 
 impl FileRenamePlan {
-    pub(crate) fn read(path: &str, edit: &FindingEdit) -> FileMoveApproval {
+    pub(crate) fn read(path: &str, edit: &FindingEdit) -> FileMoveParse {
         if !matches!(edit.kind, FindingKind::Rename) {
-            return FileMoveApproval::Unapproved;
+            return FileMoveParse::NotFileMove;
         }
         let Ok(patterns) = INSTRUCTIONS.as_ref() else {
-            return FileMoveApproval::Rejected;
+            return FileMoveParse::Invalid;
         };
-        patterns
-            .read(path, edit)
-            .unwrap_or(FileMoveApproval::Rejected)
+        patterns.read(path, edit).unwrap_or(FileMoveParse::Invalid)
     }
 
     pub(crate) fn moves(&self) -> impl Iterator<Item = &FileRename> {
         std::iter::once(&self.first).chain(&self.companions)
     }
 
-    fn resolve(path: &str, first: NamedMove<'_>, others: &[NamedMove<'_>]) -> FileMoveApproval {
+    pub(crate) fn reused_paths<'a>(plans: impl IntoIterator<Item = &'a Self>) -> BTreeSet<&'a str> {
+        let mut seen = HashSet::new();
+        plans
+            .into_iter()
+            .flat_map(Self::moves)
+            .flat_map(|moved| [moved.old.as_str(), moved.new.as_str()])
+            .filter(|path| !seen.insert(*path))
+            .collect()
+    }
+
+    pub(crate) fn has_reused_paths(&self) -> bool { !Self::reused_paths([self]).is_empty() }
+
+    fn resolve(path: &str, first: NamedMove<'_>, others: &[NamedMove<'_>]) -> FileMoveParse {
         let named = || std::iter::once(first).chain(others.iter().copied());
         let Some((anchor, prefix)) =
             named().find_map(|pair| file_prefix(path, pair.old).map(|prefix| (pair.old, prefix)))
         else {
-            return FileMoveApproval::Rejected;
+            return FileMoveParse::Invalid;
         };
         let folder = parent(path);
         let mut moves = named().map(|pair| pair.resolve(path, anchor, prefix, folder));
         let Some(Ok(first)) = moves.next() else {
-            return FileMoveApproval::Rejected;
+            return FileMoveParse::Invalid;
         };
         let Ok(companions) = moves.collect::<Result<Vec<_>, _>>() else {
-            return FileMoveApproval::Rejected;
+            return FileMoveParse::Invalid;
         };
-        let plan = Self { first, companions };
-        let mut seen = HashSet::new();
-        if !plan
-            .moves()
-            .flat_map(|moved| [&moved.old, &moved.new])
-            .all(|path| seen.insert(path))
-        {
-            return FileMoveApproval::Rejected;
-        }
-        FileMoveApproval::Approved(plan)
+        FileMoveParse::Parsed(Self { first, companions })
     }
 }
 
-pub(crate) enum FileMoveApproval {
-    Approved(FileRenamePlan),
-    Rejected,
-    Unapproved,
+pub(crate) enum FileMoveParse {
+    /// The parser resolved all moves. Their paths can repeat.
+    Parsed(FileRenamePlan),
+    Invalid,
+    NotFileMove,
 }
 
 /// The old and new paths of a move between sibling Rust files.
@@ -166,15 +169,15 @@ impl InstructionPatterns {
             ))?,
             description: regex(&format!("(?i){RENAME_DESCRIPTION}"))?,
             reference:   regex(&format!(
-                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*"
+                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*(?:\s+crate-w[iİı]de)?"
             ))?,
-            end:         regex(END_OF_RENAME)?,
+            end:         regex(&format!("(?i){END_OF_RENAME}"))?,
             file_verb:   regex(&format!("(?i){FILE_INSTRUCTION_VERB}"))?,
             file_side:   regex(&format!(r"\A(?:{RUST_FILE}|\x60{RUST_FILE}\x60)\z"))?,
         })
     }
 
-    fn read(&self, path: &str, edit: &FindingEdit) -> Result<FileMoveApproval, Error> {
+    fn read(&self, path: &str, edit: &FindingEdit) -> Result<FileMoveParse, Error> {
         let instruction = edit.after.trim_matches(tokenizer::python_space);
         let Some(first) = self.first.captures(instruction)? else {
             return Ok(
@@ -184,14 +187,14 @@ impl InstructionPatterns {
                         .file_side
                         .is_match(edit.before.trim_matches(tokenizer::python_space))?
                 {
-                    FileMoveApproval::Rejected
+                    FileMoveParse::Invalid
                 } else {
-                    FileMoveApproval::Unapproved
+                    FileMoveParse::NotFileMove
                 },
             );
         };
         let Some((first, mut rest)) = NamedMove::capture(&first, instruction) else {
-            return Ok(FileMoveApproval::Rejected);
+            return Ok(FileMoveParse::Invalid);
         };
         if let Some(description) = self.description.find(rest)? {
             rest = &rest[description.end()..];
@@ -200,14 +203,14 @@ impl InstructionPatterns {
         while !self.end.is_match(rest)? {
             if let Some(pair) = self.companion.captures(rest)? {
                 let Some((pair, tail)) = NamedMove::capture(&pair, rest) else {
-                    return Ok(FileMoveApproval::Rejected);
+                    return Ok(FileMoveParse::Invalid);
                 };
                 companions.push(pair);
                 rest = tail;
             } else if let Some(update) = self.reference.find(rest)? {
                 rest = &rest[update.end()..];
             } else {
-                return Ok(FileMoveApproval::Rejected);
+                return Ok(FileMoveParse::Invalid);
             }
         }
         Ok(FileRenamePlan::resolve(path, first, &companions))

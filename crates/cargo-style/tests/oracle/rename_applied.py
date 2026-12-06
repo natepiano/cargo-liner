@@ -310,6 +310,25 @@ def file_instruction_rows(cases: Cases) -> None:
                           after=instruction.format(directory=directory), build_ticket="missing-ticket"))
 
 
+def parent_prefix_rows(cases: Cases) -> None:
+    """Use the live wording from finding 387b2100a8fade29."""
+    path = "crates/cargo-port/src/http/auth.rs"
+    destination = "crates/cargo-port/src/http/github_auth.rs"
+    before = "http/auth.rs contains GithubAuth and the construction, queries or helpers that serve that primary type."
+    after = ("Rename auth.rs to github_auth.rs in the same directory (the parent already carries any dropped domain prefix); "
+             "keep the GithubAuth cluster together and update mod declarations, use/pub use paths, tests, and "
+             "documentation references crate-wide. Preserve any separately proposed extraction before selecting final imports.")
+    with_move = after + " Move the tests into helper.rs."
+    assert renames.classify_rename(path, before, after) == renames.FileRenamePlan(renames.FileRename(path, destination))
+    assert isinstance(renames.classify_rename(path, before, with_move), renames.UnparsedFileRenames)
+    source = "pub struct GithubAuth;\n"
+    cases.base[path] = source
+    cases.tip[destination] = source
+    cases.add(Finding("parent prefix", path, source.strip(), "applied_in_code", line=1, before=before, after=after))
+    cases.add(Finding("parent prefix with an extra move", path, source.strip(), "not_applied",
+                      line=1, before=before, after=with_move))
+
+
 def qualified_rows(cases: Cases) -> None:
     """Check which names the target parent declares."""
     for name, parent, source, expect in (
@@ -383,7 +402,10 @@ def commit_empty_stem_tree(repo: Path, parent: str) -> str:
     empty = git(repo, "mktree")
     entries = git(repo, "ls-tree", f"{parent}:src")
     source = git(repo, "mktree", input_text=f"{entries}\n040000 tree {empty}\told\n")
-    root = git(repo, "mktree", input_text=f"040000 tree {source}\tsrc\n")
+    root_entries = git(repo, "ls-tree", parent).splitlines()
+    root_entries = [entry for entry in root_entries if not entry.endswith("\tsrc")]
+    root_entries.append(f"040000 tree {source}\tsrc")
+    root = git(repo, "mktree", input_text="\n".join(root_entries) + "\n")
     tip = git(repo, "commit-tree", root, "-p", parent, "-m", "Record an empty old stem tree")
     git(repo, "update-ref", "HEAD", tip, parent)
     return tip
@@ -570,6 +592,7 @@ def main(root: Path) -> None:
     policy_ids = [first, UNKNOWN, *reversed(remaining), first]
     file_rows(cases)
     file_instruction_rows(cases)
+    parent_prefix_rows(cases)
     qualified_rows(cases)
     no_policy_ids = sorted(cases.findings.keys() - set(policy_ids), reverse=True)
     assert_edit_proof(cases)
