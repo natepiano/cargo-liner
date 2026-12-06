@@ -63,12 +63,19 @@ enum ProgramRecordFormat {
 
 #[derive(Deserialize)]
 struct NextCase {
-    name:         String,
-    unit:         String,
+    name:           String,
+    unit:           String,
     #[serde(default)]
-    staff_source: StaffSource,
+    staff_source:   StaffSource,
+    decisions_read: Option<Vec<DecisionRead>>,
     #[serde(flatten)]
-    expected:     ExpectedResult,
+    expected:       ExpectedResult,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct DecisionRead {
+    path:   String,
+    sha256: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -808,13 +815,27 @@ fn next_checks_legacy_decision_store_ownership() -> TestResult<()> {
 }
 
 #[test]
-fn next_reads_ledger_decisions_through_archive_links() -> TestResult<()> {
+fn next_skips_symlinked_archive_subdirectories() -> TestResult<()> {
     compare_group("linked-decision-archive")
 }
 
 #[test]
 fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> {
     compare_group("relative-decision-store")
+}
+
+#[test]
+fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
+        return Ok(());
+    };
+    let fixture = fixture_tempdir("cargo-style-decision-work-tree-");
+    let root = fixture.path();
+    for case in oracle_cases(&checkout, root, "relative-decision-store")? {
+        let work_tree = root.join(&case.name).join("repo");
+        compare_case_with_work_tree(&checkout, root, case, Some(&work_tree))?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -2067,19 +2088,24 @@ fn oracle_command(checkout: &ParityPython, root: &Path) -> TestResult<FixtureCom
 }
 
 fn compare_case(checkout: &ParityPython, root: &Path, case: NextCase) -> TestResult<()> {
+    compare_case_with_work_tree(checkout, root, case, None)
+}
+
+fn compare_case_with_work_tree(
+    checkout: &ParityPython,
+    root: &Path,
+    case: NextCase,
+    git_work_tree: Option<&Path>,
+) -> TestResult<()> {
     let NextCase {
         name,
         unit,
         staff_source,
+        decisions_read,
         expected,
     } = case;
     let directory = root.join(&name);
-    let mut before = BTreeMap::new();
-    read_entries(&directory, &mut before)?;
-    let output = run_next(root, &directory, &unit, staff_source)?;
-    let mut after = BTreeMap::new();
-    read_entries(&directory, &mut after)?;
-    assert!(after == before, "{name}: next changed its input files");
+    let output = run_read_only_next(root, &directory, &name, &unit, staff_source, git_work_tree)?;
 
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     if let ExpectedResult::Refusal {
@@ -2121,6 +2147,7 @@ fn compare_case(checkout: &ParityPython, root: &Path, case: NextCase) -> TestRes
     );
     assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
     assert_eq!(reply.remove("schema"), Some(json!(1)), "{name}");
+    check_decisions_read(&name, &mut reply, decisions_read)?;
     let observed = reply
         .remove("observed")
         .ok_or_else(|| format!("{name}: missing observed data"))?;
@@ -2166,6 +2193,47 @@ fn compare_case(checkout: &ParityPython, root: &Path, case: NextCase) -> TestRes
         ExpectedResult::Refusal { .. } => return Err("a refusal cannot return a reply".into()),
     }
     Ok(())
+}
+
+fn check_decisions_read(
+    name: &str,
+    reply: &mut Map<String, Value>,
+    expected: Option<Vec<DecisionRead>>,
+) -> TestResult<()> {
+    let reads: Vec<DecisionRead> = serde_json::from_value(
+        reply
+            .remove("decisions_read")
+            .ok_or("missing decisions_read")?,
+    )?;
+    assert!(
+        reads.windows(2).all(|pair| pair[0].path < pair[1].path),
+        "{name}"
+    );
+    if let Some(expected) = expected {
+        assert_eq!(reads, expected, "{name} decisions read");
+    }
+    Ok(())
+}
+
+fn run_read_only_next(
+    root: &Path,
+    directory: &Path,
+    name: &str,
+    unit: &str,
+    staff_source: StaffSource,
+    git_work_tree: Option<&Path>,
+) -> TestResult<Output> {
+    let mut before = BTreeMap::new();
+    read_entries(directory, &mut before)?;
+    let mut command = next_command(root, directory, unit, staff_source)?;
+    if let Some(work_tree) = git_work_tree {
+        command.env("GIT_WORK_TREE", work_tree);
+    }
+    let output = output_with_input(&mut command, &[])?;
+    let mut after = BTreeMap::new();
+    read_entries(directory, &mut after)?;
+    assert!(after == before, "{name}: next changed its input files");
+    Ok(output)
 }
 
 fn run_next(

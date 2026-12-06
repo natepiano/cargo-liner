@@ -48,6 +48,7 @@ use crate::next::constants::BUILT_IN;
 use crate::next::constants::NOTHING_LEFT;
 use crate::next::decisions::ApprovedDecision;
 use crate::next::decisions::DecisionFiles;
+use crate::next::decisions::DecisionRead;
 use crate::next::follow;
 use crate::next::follow::BuiltHistory;
 use crate::next::follow::FollowInputs;
@@ -179,6 +180,10 @@ pub(in crate::next) struct DecisionCandidate {
 }
 
 impl DecisionProjection {
+    pub(in crate::next) fn into_reads(self) -> Result<Vec<DecisionRead>, QueueError> {
+        self.files.into_reads()
+    }
+
     pub(in crate::next) fn new(files: DecisionFiles, rows: DecisionRows) -> Self {
         Self {
             rows,

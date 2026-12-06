@@ -9,6 +9,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::io::Seek as _;
 use std::io::Write as _;
+use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
@@ -16,7 +17,7 @@ use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 
-use rusqlite::Connection;
+use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -34,7 +35,6 @@ use crate::facts;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::git_objects;
-use crate::ledger_read::decisions;
 use crate::outside_reads;
 use crate::outside_reads::Links;
 use crate::outside_reads::PathKind;
@@ -50,8 +50,19 @@ use crate::stage_times::Stage;
 
 #[derive(Default)]
 pub(super) struct DecisionFiles {
-    files:               BTreeMap<PathBuf, DecisionDocument>,
+    files:               BTreeMap<PathBuf, ReadDecision>,
     pub(super) approved: Vec<ApprovedDecision>,
+}
+
+struct ReadDecision {
+    document: Option<DecisionDocument>,
+    sha256:   String,
+}
+
+#[derive(Serialize)]
+pub(super) struct DecisionRead {
+    path:   String,
+    sha256: String,
 }
 
 pub(super) struct DecisionDocument {
@@ -92,12 +103,11 @@ pub(super) struct ApprovedDecision {
 }
 
 struct DecisionStore<'a> {
-    owner:        String,
-    staff:        DecisionStaff,
-    folders:      BTreeMap<String, BTreeSet<PathBuf>>,
-    ledger_paths: BTreeSet<PathBuf>,
-    catalog:      &'a Catalog,
-    families:     &'a [Family],
+    owner:    String,
+    staff:    DecisionStaff,
+    folders:  BTreeMap<String, BTreeSet<PathBuf>>,
+    catalog:  &'a Catalog,
+    families: &'a [Family],
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +128,6 @@ impl<'a> DecisionStore<'a> {
         catalog: &'a Catalog,
         families: &'a [Family],
         source: &mut FindingSource<'_>,
-        connection: &Connection,
     ) -> Result<Self, QueueError> {
         let staff = DecisionStaff::read()?;
         let owner = match staff
@@ -143,7 +152,6 @@ impl<'a> DecisionStore<'a> {
             owner,
             staff,
             folders,
-            ledger_paths: decisions::proposal_paths(connection)?,
             catalog,
             families,
         })
@@ -188,10 +196,6 @@ impl<'a> DecisionStore<'a> {
         self.read_folder(folder, ArchiveSearch::Direct, location, paths, files);
         for archive in archives(folder) {
             self.read_folder(&archive, ArchiveSearch::Recursive, location, paths, files);
-        }
-        // The ledger can name a decision below a link that the archive scan skips.
-        for path in self.ledger_paths.iter().filter(|path| holds(folder, path)) {
-            self.read_decision(path, location, paths, files);
         }
     }
 
@@ -300,11 +304,10 @@ impl DecisionFiles {
         state: &NextState,
         catalog: &Catalog,
         source: &mut FindingSource<'_>,
-        connection: &Connection,
     ) -> Result<Self, QueueError> {
         match &state.proposals_folder {
             ProposalsFolder::Configured(folder) if !folder.as_os_str().is_empty() => Ok(
-                DecisionStore::read(state, catalog, &state.queue.families, source, connection)?
+                DecisionStore::read(state, catalog, &state.queue.families, source)?
                     .decisions(folder),
             ),
             _ => Ok(Self::default()),
@@ -312,12 +315,56 @@ impl DecisionFiles {
     }
 
     pub(super) fn document(&mut self, path: &Path) -> Option<&DecisionDocument> {
-        if let Entry::Vacant(entry) = self.files.entry(path.to_owned()) {
-            let text = outside_reads::read_to_string(path).ok()?;
-            let _ = entry.insert(DecisionDocument { text });
-        }
-        self.files.get(path)
+        let read = match self.files.entry(path.to_owned()) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let bytes = outside_reads::read(path).ok()?;
+                let sha256 = facts::hexadecimal(&Sha256::digest(&bytes));
+                let document = String::from_utf8(bytes)
+                    .ok()
+                    .map(|text| DecisionDocument { text });
+                entry.insert(ReadDecision { document, sha256 })
+            },
+        };
+        read.document.as_ref()
     }
+
+    pub(super) fn into_reads(self) -> Result<Vec<DecisionRead>, QueueError> {
+        let mut reads = BTreeMap::new();
+        for (path, file) in self.files {
+            let path = read_path(&path)?;
+            match reads.entry(path) {
+                Entry::Occupied(entry) if entry.get() != &file.sha256 => {
+                    return Err(QueueError::DecisionReadConflict(entry.key().to_owned()));
+                },
+                Entry::Vacant(entry) => {
+                    let _ = entry.insert(file.sha256);
+                },
+                Entry::Occupied(_) => {},
+            }
+        }
+        Ok(reads
+            .into_iter()
+            .map(|(path, sha256)| DecisionRead { path, sha256 })
+            .collect())
+    }
+}
+
+fn read_path(path: &Path) -> Result<String, QueueError> {
+    let absolute = std::path::absolute(path)?;
+    let mut normalized = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::ParentDir => {
+                let _ = normalized.pop();
+            },
+            _ => normalized.push(part),
+        }
+    }
+    normalized
+        .into_os_string()
+        .into_string()
+        .map_err(|path| QueueError::DecisionPathEncoding(PathBuf::from(path)))
 }
 
 impl DecisionDocument {
@@ -690,8 +737,7 @@ fn document_root(doc: &Path) -> Option<PathBuf> {
             outside_reads::path_kind(&path.join(".git"), Links::NoFollow) != PathKind::Absent
         })
     {
-        let root = history_git(checkout, &["rev-parse", "--show-toplevel"])?;
-        return Some(PathBuf::from(git_output_path(&root)?));
+        return Some(checkout.to_owned());
     }
     doc.ancestors().take(4).last().map(Path::to_owned)
 }
@@ -701,5 +747,26 @@ const fn machine() -> &'static str {
         "mac"
     } else {
         "natedev"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::read_path;
+    use crate::queue::request::QueueError;
+
+    #[test]
+    fn decision_read_paths_normalize_without_accessing_files() -> Result<(), QueueError> {
+        assert_eq!(
+            read_path(Path::new("/unused/../archive-link//./decision.md"))?,
+            "/archive-link/decision.md"
+        );
+        assert_eq!(
+            read_path(Path::new("unused/../decision.md"))?,
+            read_path(Path::new("decision.md"))?
+        );
+        Ok(())
     }
 }

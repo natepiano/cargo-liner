@@ -99,6 +99,10 @@ pub(crate) enum QueueError {
     HostName(#[source] io::Error),
     #[error("cannot find the home directory for the staff record")]
     StaffHome,
+    #[error("decision path is not UTF-8: {0}")]
+    DecisionPathEncoding(PathBuf),
+    #[error("decision path has different reads: {0}")]
+    DecisionReadConflict(String),
     #[error(transparent)]
     FollowSpool(#[from] FollowSpoolFailure),
     #[error("cannot encode the queue reply")]

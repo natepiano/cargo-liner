@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field, replace
 from errno import ENOENT
 from enum import Enum
 from functools import partial
+from hashlib import sha256
 from io import StringIO
 import json
 import os
@@ -307,7 +308,7 @@ class DecisionRun:
         self.stores = tuple(reference / folder.relative_to(root)
                             for folder in (case.fixture.proposals, *self.former))
         for source, copy in zip((case.fixture.proposals, *self.former), self.stores, strict=True):
-            _ = shutil.copytree(source, copy)
+            _ = shutil.copytree(source, copy, symlinks=True)
         with doc.open("a", encoding="utf-8") as file:
             _ = file.write(f"- **Proposals:** {self.stores[0]}\n")
         registry = root / "showrunners"
@@ -2614,6 +2615,7 @@ def decision_store_cases(root: Path, unit: str) -> list[dict[str, object]]:
 
 def linked_decision_archive_case(root: Path, unit: str) -> list[dict[str, object]]:
     case, rule = decision_case(root, unit, "linked-decision-archive")
+    case.fixture.write(OTHER, SOURCE)
     tip = case.start()
     folder = case.fixture.proposals / "archive" / "previous"
     folder.mkdir(parents=True)
@@ -2621,19 +2623,30 @@ def linked_decision_archive_case(root: Path, unit: str) -> list[dict[str, object
     issue = write_approved_store_issue(case, folder, rule, tip, f"production_id: {owner.id}")
     file_store_finding(case, issue, rule, tip)
     assert approved_store_paths(case, root / "production.md") == [issue]
-    expected = select(case, "selected", decision=DecisionRun())
-    assert Path(expected["outcome"]["ticket"]["proposal"]) == issue
 
     target = case.fixture.root / "archived-decisions"
     folder.rename(target)
     folder.symlink_to(target, target_is_directory=True)
     extra = target / "unfiled.md"
     _ = shutil.copyfile(issue, extra)
+    visible = case.fixture.proposals / "z-description.md"
+    _ = visible.write_bytes(b"# Unapproved proposal\r\n")
+    link = case.fixture.proposals / "a-description.md"
+    link.symlink_to(visible.name)
     scanned = set(record_store.stored_paths((case.fixture.proposals,), strict=True))
     with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
-        assert scanned == set()
-        assert scanned.union(ledger.proposal_paths()) == {issue}
+        assert scanned == {link, visible}
+        assert scanned.union(ledger.proposal_paths()) == {issue, link, visible}
+    assert approved_store_paths(case, root / "production.md") == []
+    expected = select(case, "selected", decision=DecisionRun())
+    assert expected["outcome"]["ticket"]["kind"] == "read"
+    expected["decisions_read"] = decision_reads((link, visible))
     return [expected]
+
+
+def decision_reads(paths: Iterable[Path]) -> list[dict[str, str]]:
+    return [{"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest()}
+            for path in sorted(paths, key=str)]
 
 
 def relative_decision_store_case(root: Path, unit: str) -> list[dict[str, object]]:
@@ -2658,7 +2671,10 @@ def relative_decision_store_case(root: Path, unit: str) -> list[dict[str, object
     _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), doc), expected=owner.doc)
     assert record_store.issues_folder(doc) == folder
     assert approved_store_paths(case, doc) == [issue]
+    with patch.dict(os.environ, {"GIT_WORK_TREE": str(case.repo)}):
+        assert record_store.issues_folder(doc) == folder
     assert Path(expected["outcome"]["ticket"]["proposal"]) == issue
+    expected["decisions_read"] = decision_reads((issue,))
     return [expected]
 
 

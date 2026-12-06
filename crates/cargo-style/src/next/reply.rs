@@ -9,6 +9,7 @@ use serde::Serialize;
 use serde::Serializer;
 use serde::ser::Error as _;
 
+use super::decisions::DecisionRead;
 use super::phase_data::PhaseData;
 use super::sync::MainChanges;
 use crate::declaration_reading::DeclarationAnswer;
@@ -25,13 +26,14 @@ use crate::rule_snapshot::Family;
 
 #[derive(Serialize)]
 pub(super) struct Reply<'a> {
-    pub(super) schema:   u32,
-    pub(super) observed: Observation<'a>,
-    pub(super) changed:  &'a MainChanges,
+    pub(super) schema:         u32,
+    pub(super) observed:       Observation<'a>,
+    pub(super) decisions_read: Vec<DecisionRead>,
+    pub(super) changed:        &'a MainChanges,
     #[serde(flatten)]
-    pub(super) outcome:  NextOutcome,
-    pub(super) effects:  Vec<Effect>,
-    pub(super) notes:    Vec<Note>,
+    pub(super) outcome:        NextOutcome,
+    pub(super) effects:        Vec<Effect>,
+    pub(super) notes:          Vec<Note>,
 }
 
 #[derive(Serialize)]

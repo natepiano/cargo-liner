@@ -69,15 +69,6 @@ pub(crate) enum Withdrawal {
     JudgedAgain(i64),
 }
 
-pub(crate) fn proposal_paths(
-    connection: &Connection,
-) -> Result<BTreeSet<PathBuf>, LedgerReadFailure> {
-    let mut statement =
-        connection.prepare("SELECT DISTINCT proposal FROM held_findings WHERE proposal<>''")?;
-    let rows = statement.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
 impl DecisionRows {
     pub(crate) fn positions(&self) -> HashMap<&str, usize> {
         self.findings
