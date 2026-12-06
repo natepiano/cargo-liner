@@ -810,7 +810,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 (&paths, roots.as_slice())
             };
             let mut overlap = TicketReservation::read(self.connection, &holder)?
-                .reserved
+                .into_open_reservations()
                 .overlaps(paths, roots)
                 .into_iter()
                 .collect::<Vec<_>>();

@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::io;
 use std::rc::Rc;
 
 use gix::ObjectId;
@@ -10,6 +11,7 @@ use gix::ObjectId;
 use libc::LC_CTYPE;
 use serde::Serialize;
 use serde_json::Error;
+use serde_json::ser::Formatter;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -315,13 +317,53 @@ pub(crate) fn rust_code(
 
 /// Hash compact JSON with the same ASCII escapes as Python.
 pub(crate) fn python_json_digest(value: &impl Serialize) -> Result<String, Error> {
-    python_serialized_json_digest(&serde_json::to_string(value)?)
+    Ok(source_digest(&python_ascii_json(&serde_json::to_string(
+        value,
+    )?)?))
 }
 
-pub(crate) fn python_serialized_json_digest(serialized: &str) -> Result<String, Error> {
-    Ok(source_digest(&python_ascii_json(serialized)?))
+/// Encode JSON with Python's default separators and ASCII escapes.
+pub(crate) fn spaced_python_json(value: &impl Serialize) -> Result<String, Error> {
+    let mut json = Vec::new();
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut json,
+        PythonSeparators,
+    ))?;
+    let serialized = String::from_utf8(json)
+        .map_err(io::Error::other)
+        .map_err(Error::io)?;
+    python_ascii_json(&serialized)
 }
 
+struct PythonSeparators;
+
+impl Formatter for PythonSeparators {
+    fn begin_array_value<W: io::Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        if first {
+            Ok(())
+        } else {
+            writer.write_all(b", ")
+        }
+    }
+
+    fn begin_object_key<W: io::Write + ?Sized>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.begin_array_value(writer, first)
+    }
+
+    fn begin_object_value<W: io::Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
+        writer.write_all(b": ")
+    }
+}
+
+/// Apply Python's ASCII escapes to serialized JSON.
 pub(crate) fn python_ascii_json(serialized: &str) -> Result<String, Error> {
     let mut ascii = String::with_capacity(serialized.len());
     for character in serialized.chars() {

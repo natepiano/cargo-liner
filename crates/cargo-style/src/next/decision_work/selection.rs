@@ -381,9 +381,7 @@ impl DecisionSelection<'_, '_> {
                     let paths = if ticket.state == TicketState::Queued {
                         ticket.assignment_paths(self.connection)?
                     } else {
-                        TicketReservation::read(self.connection, &id)?
-                            .reserved
-                            .paths
+                        TicketReservation::read(self.connection, &id)?.reserved_paths()
                     };
                     structure.extend(paths);
                 }

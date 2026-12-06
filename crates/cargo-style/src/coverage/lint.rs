@@ -1,15 +1,11 @@
 //! Read the saved workspace lint that matches the committed configuration.
 
 use std::collections::BTreeMap;
-use std::io;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use serde::Deserialize;
-use serde::Serialize;
-use serde_json::Serializer;
-use serde_json::ser::Formatter;
 use sha2::Digest as _;
 use sha2::Sha256;
 use toml::Table;
@@ -137,10 +133,7 @@ pub(super) fn config_digest(
             };
             let mut configuration = serde_json::json!({ "lints": lints, "mend": mend });
             configuration.sort_all_objects();
-            let mut json = Vec::new();
-            configuration.serialize(&mut Serializer::with_formatter(&mut json, PythonJson))?;
-            let json = String::from_utf8(json).map_err(CoverageError::LintEncoding)?;
-            inputs.push((path.as_str(), facts::python_ascii_json(&json)?));
+            inputs.push((path.as_str(), facts::spaced_python_json(&configuration)?));
         }
     }
     if tool == LintTool::Mend
@@ -161,33 +154,4 @@ pub(super) fn mend_global_config() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| outside_reads::home_dir().map(|home| home.join(".config")))
         .map(|root| root.join(MEND_GLOBAL_CONFIG))
-}
-
-/// Match the spaces in the Python JSON inside each manifest row.
-struct PythonJson;
-
-impl Formatter for PythonJson {
-    fn begin_array_value<W: io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W: io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        self.begin_array_value(writer, first)
-    }
-
-    fn begin_object_value<W: io::Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
-    }
 }

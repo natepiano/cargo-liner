@@ -133,7 +133,7 @@ impl WaitingCheckpoint {
         }
         let files = if ticket.kind == TicketKind::Proposal {
             let reservation = TicketReservation::read(connection, &ticket.id)?;
-            let mut paths = reservation.reserved.paths.clone();
+            let mut paths = reservation.reserved_paths();
             let mut commits = BTreeSet::from([commit.as_str(), ticket.base.as_str()]);
             if let CommitResolution::Resolved(tip) = synced {
                 let _ = commits.insert(tip);
@@ -322,8 +322,8 @@ fn check_pair(
     }
     crates.sort_unstable_by_key(|path| Reverse(path.len()));
     let mut overlap = overlap(&waiting.paths, &selected.paths, &crates)?;
-    overlap.extend(waiting.reservation.reserved.crate_overlaps(
-        &selected.reservation.reserved,
+    overlap.extend(waiting.reservation.crate_overlaps(
+        &selected.reservation,
         &waiting.paths,
         &selected.paths,
     ));
@@ -361,7 +361,7 @@ fn pipeline_footprint(
         ticket.checkpoint.clone()
     };
     let reservation = TicketReservation::read(connection, &ticket.id)?;
-    let paths = reservation.reserved.paths.clone();
+    let paths = reservation.reserved_paths();
     Ok(PipelineFootprint {
         reservation,
         paths,
