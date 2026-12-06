@@ -7,6 +7,7 @@ use super::cargo::RustInfo;
 use super::cargo::RustProject;
 use super::cargo::VendoredPackage;
 use super::git;
+use super::git::CheckoutGitDirectory;
 use super::git::CheckoutInfo;
 use super::git::WorktreeGroup;
 use super::info::Visibility;
@@ -76,7 +77,14 @@ impl RootItem {
         }
     }
 
-    pub(crate) fn git_directory(&self) -> Option<AbsolutePath> { git::resolve_git_dir(self.path()) }
+    pub(crate) fn git_directory(&self) -> Option<AbsolutePath> {
+        match git::resolve_git_dir(self.path()) {
+            CheckoutGitDirectory::Resolved(path) => Some(path),
+            CheckoutGitDirectory::MissingEntry
+            | CheckoutGitDirectory::UnreadablePointer
+            | CheckoutGitDirectory::InvalidPointer => None,
+        }
+    }
 
     /// Project-list order for top-level roots: alphabetical by the label the
     /// list shows (the directory leaf, case-insensitive), then by absolute

@@ -13,9 +13,6 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
 
-use reqwest::header::HeaderMap;
-use reqwest::header::HeaderName;
-use reqwest::header::HeaderValue;
 use tokio::runtime::Runtime;
 
 pub(crate) fn normalize_line_endings(text: &str) -> String {
@@ -29,18 +26,6 @@ pub(crate) fn normalize_line_endings(text: &str) -> String {
 pub(crate) fn test_runtime() -> &'static Runtime {
     static TEST_RT: OnceLock<Runtime> = OnceLock::new();
     TEST_RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test runtime starts"))
-}
-
-/// Build a `HeaderMap` from `(name, value)` pairs. Panics on invalid
-/// header names or values — tests should fail loudly on a typo.
-pub(crate) fn header_map(entries: &[(&str, &str)]) -> HeaderMap {
-    let mut headers = HeaderMap::new();
-    for (name, value) in entries {
-        let header_name: HeaderName = (*name).parse().expect("test header name is valid");
-        let value = HeaderValue::from_str(value).expect("test header value is valid");
-        headers.insert(header_name, value);
-    }
-    headers
 }
 
 /// Initialize a repository with one commit, including any existing fixture files.

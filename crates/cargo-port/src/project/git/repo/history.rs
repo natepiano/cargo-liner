@@ -14,11 +14,13 @@ use crate::project::git::constants::GIT_REV_PARSE_COMMAND;
 use crate::project::git::constants::GIT_REVERSE_ARG;
 use crate::project::git::constants::GIT_VERIFY_ARG;
 use crate::project::git::discovery;
+use crate::project::git::discovery::CommonGitDirectory;
+use crate::project::git::discovery::GitRepositoryRoot;
 use crate::project::git::support;
 use crate::project::git::support::GitAnswer;
 
 pub(crate) fn get_first_commit(project_dir: &Path) -> CommitDate {
-    let Some(repo_root) = discovery::git_repo_root(project_dir) else {
+    let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(project_dir) else {
         return CommitDate::Unreadable;
     };
     support::git_output_logged(
@@ -62,7 +64,10 @@ pub(crate) fn get_first_commit(project_dir: &Path) -> CommitDate {
 /// 8601. `FETCH_HEAD` is rewritten on every `git fetch` regardless of whether
 /// refs changed, so its mtime is the most reliable "last fetched" signal.
 pub(super) fn get_last_fetched(repo_root: &Path) -> Option<String> {
-    let common_dir = discovery::resolve_common_git_dir(repo_root)?;
+    let CommonGitDirectory::Resolved(common_dir) = discovery::resolve_common_git_dir(repo_root)
+    else {
+        return None;
+    };
     let fetch_head = common_dir.join("FETCH_HEAD");
     let modified = std::fs::metadata(&fetch_head).ok()?.modified().ok()?;
     system_time_to_iso8601_utc(modified)

@@ -337,7 +337,9 @@ pub(super) fn spawn_ci_fetch(app: &App, fetch: &PendingCiFetch) -> bool {
                 (result, signal)
             },
         };
-        scan::emit_service_signal(&background_tx, network);
+        if let Some(signal) = network {
+            scan::emit_service_signal(&background_tx, signal);
+        }
         let _ = ci_fetch_sender.send(CiFetchMsg::Complete {
             path: project_path,
             result,
@@ -366,7 +368,9 @@ pub(super) fn spawn_priority_fetch(app: &App, _: &str, abs_path: &str, name: Opt
         if let Some(name) = project_name.as_ref() {
             let _ = sender.send(BackgroundMsg::CratesIoFetchQueued { name: name.clone() });
             let (info, signal) = client.fetch_crates_io_info(name);
-            scan::emit_service_signal(&sender, signal);
+            if let Some(signal) = signal {
+                scan::emit_service_signal(&sender, signal);
+            }
             if let Some(info) = info {
                 let _ = sender.send(BackgroundMsg::CratesIoVersion {
                     path,

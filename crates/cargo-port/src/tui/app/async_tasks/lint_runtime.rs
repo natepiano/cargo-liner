@@ -9,6 +9,7 @@ use crate::lint;
 use crate::lint::CachedLintAvailability;
 use crate::lint::LintRun;
 use crate::lint::RegisterProjectRequest;
+use crate::lint::StartupLintRequestTime;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::RootItem;
@@ -291,7 +292,11 @@ impl App {
         }
 
         for (path, max_source_mtime) in pending.iter().cloned() {
-            runtime.request_startup_lint(path, max_source_mtime);
+            let request_time = max_source_mtime.map_or(
+                StartupLintRequestTime::AtRequest,
+                StartupLintRequestTime::SourceChangedAt,
+            );
+            runtime.request_startup_lint(path, request_time);
         }
         tracing::trace!(
             target: PERF_LOG_TARGET,

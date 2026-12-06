@@ -17,6 +17,7 @@ use crate::project::git::branches::ResolvedBranch;
 use crate::project::git::checkout::CommitDate;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
 use crate::project::git::discovery;
+use crate::project::git::discovery::GitRepositoryRoot;
 use crate::project::git::probes;
 use crate::project::git::support::GitReadError;
 
@@ -89,7 +90,9 @@ impl RepoInfo {
     /// worktree. Excludes `first_commit`, which is handled by
     /// `schedule_git_first_commit_refreshes` batched by repo root.
     pub(crate) fn get(probe_path: &Path) -> Option<Self> {
-        let repo_root = discovery::git_repo_root(probe_path)?;
+        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+            return None;
+        };
         let active_config = config::active_config();
 
         // `branches::resolve_head_state`, `branches::get_upstream_branch` and the

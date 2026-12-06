@@ -28,6 +28,7 @@ use crate::project::Workspace;
 use crate::project::WorkspaceMetadata;
 use crate::scan;
 use crate::scan::BackgroundMsg;
+use crate::scan::RepositoryDescription;
 use crate::tui::panes::PaneId;
 use crate::tui::test_support;
 
@@ -241,7 +242,7 @@ fn cargo_description_before_remotes_never_draws_a_false_empty_row() -> anyhow::R
         app.handle_bg_msg(BackgroundMsg::RepoMeta {
             path,
             stars: 0,
-            description: None,
+            description: RepositoryDescription::NotProvided,
         });
         app.ensure_detail_cached();
         assert_empty_description(&description_frame(&mut app, window, width)?, window)?;
@@ -282,7 +283,7 @@ fn empty_github_description_does_not_resolve_pending_cargo_text() -> anyhow::Res
         app.handle_bg_msg(BackgroundMsg::RepoMeta {
             path:        path.clone(),
             stars:       0,
-            description: None,
+            description: RepositoryDescription::NotProvided,
         });
         app.ensure_detail_cached();
         let after = description_frame(&mut app, window, width)?;
@@ -349,7 +350,9 @@ fn non_rust_description_waits_for_the_github_reply() -> anyhow::Result<()> {
             app.handle_bg_msg(BackgroundMsg::RepoMeta {
                 path,
                 stars: 0,
-                description: description.map(str::to_string),
+                description: description.map_or(RepositoryDescription::NotProvided, |text| {
+                    RepositoryDescription::Text(text.to_string())
+                }),
             });
             app.ensure_detail_cached();
             let known = description_frame(&mut app, window, width)?;
@@ -405,7 +408,7 @@ fn pending_and_failed_github_descriptions_keep_package_rows_and_pages() -> anyho
         app.handle_bg_msg(BackgroundMsg::RepoMeta {
             path:        path.clone(),
             stars:       0,
-            description: Some("Repo words".to_string()),
+            description: RepositoryDescription::Text("Repo words".to_string()),
         });
         app.ensure_detail_cached();
         let repository = test_support::draw_pane_in_window(&mut app, PaneId::Git, window, width)?;
@@ -422,7 +425,7 @@ fn pending_and_failed_github_descriptions_keep_package_rows_and_pages() -> anyho
         app.handle_bg_msg(BackgroundMsg::RepoMeta {
             path,
             stars: 0,
-            description: None,
+            description: RepositoryDescription::NotProvided,
         });
         app.ensure_detail_cached();
         let known = test_support::draw_pane_in_window(&mut app, PaneId::Package, window, width)?;

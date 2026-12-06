@@ -15,6 +15,7 @@ use crate::project::ResolvedBranch;
 use crate::project::TrackedRef;
 use crate::project::WorkflowPresence;
 use crate::scan::BackgroundMsg;
+use crate::scan::RepositoryDescription;
 use crate::tui::panes::GithubStars;
 use crate::tui::panes::PaneId;
 use crate::tui::test_support;
@@ -140,7 +141,7 @@ fn github_stars_recover_from_one_shared_outage_message() -> anyhow::Result<()> {
         BackgroundMsg::RepoMeta {
             path:        path.clone(),
             stars:       0,
-            description: None,
+            description: RepositoryDescription::NotProvided,
         },
     )?;
     for (message, expected) in [
@@ -160,7 +161,7 @@ fn github_stars_recover_from_one_shared_outage_message() -> anyhow::Result<()> {
             BackgroundMsg::RepoMeta {
                 path,
                 stars: 42,
-                description: None,
+                description: RepositoryDescription::NotProvided,
             },
             "42",
         ),

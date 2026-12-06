@@ -25,6 +25,7 @@ use crate::channel::SendError;
 use crate::channel::Sender;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::GitRepositoryRoot;
 use crate::project::RootItem;
 use crate::scan::BackgroundMsg;
 use crate::watcher::WatchRequest;
@@ -122,7 +123,10 @@ impl Background {
     pub(super) fn register_item_background_services(&self, item: &RootItem) {
         let started = std::time::Instant::now();
         let abs_path = AbsolutePath::from(item.path().to_path_buf());
-        let repo_root = project::git_repo_root(&abs_path);
+        let repo_root = match project::git_repo_root(&abs_path) {
+            GitRepositoryRoot::Detected(root) => Some(root),
+            GitRepositoryRoot::NotDetected => None,
+        };
         let has_repo_root = repo_root.is_some();
         let _ = self.send_watcher(WatcherMsg::Register(WatchRequest {
             project_label: abs_path.to_string_lossy().to_string(),

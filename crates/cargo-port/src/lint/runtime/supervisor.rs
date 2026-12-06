@@ -1,6 +1,7 @@
 #[cfg(test)]
 use std::sync::Condvar;
 use std::time::Duration;
+#[cfg(test)]
 use std::time::SystemTime;
 
 use tui_pane::PERF_LOG_TARGET;
@@ -46,11 +47,13 @@ use super::RunCommandsConfig;
 use super::RuntimeHandle;
 use super::STOP_POLL;
 use super::Sender;
+use super::StartupLintRequestTime;
 use super::StdReceiver;
 use super::StdSender;
 use super::SupervisorMsg;
 use super::artifacts;
 use super::cache_paths;
+use super::handle::LintChildOwnership;
 use super::handle::SpawnResult;
 use super::mpsc;
 use super::paths;
@@ -530,13 +533,16 @@ impl DispatchedTrigger {
 
     /// Stamp a trigger with a known change time, such as a source mtime, or
     /// with the send time when the change time is unknown.
-    pub(super) fn changed_at(event: LintTriggerEvent, changed_at: Option<SystemTime>) -> Self {
-        let Some(changed_at) = changed_at else {
-            return Self::now(event);
-        };
-        Self {
-            event,
-            requested_at: DateTime::<Local>::from(changed_at).fixed_offset(),
+    pub(super) fn changed_at(
+        event: LintTriggerEvent,
+        request_time: StartupLintRequestTime,
+    ) -> Self {
+        match request_time {
+            StartupLintRequestTime::AtRequest => Self::now(event),
+            StartupLintRequestTime::SourceChangedAt(time) => Self {
+                event,
+                requested_at: DateTime::<Local>::from(time).fixed_offset(),
+            },
         }
     }
 }
@@ -634,7 +640,8 @@ pub(super) fn reconcile_workers(
 pub(super) fn stop_worker(worker: ProjectWorker) {
     worker.stop.store(true, Ordering::Relaxed);
     if let Ok(mut slot) = worker.child.lock()
-        && let Some(mut child) = slot.take()
+        && let LintChildOwnership::Running(mut child) =
+            std::mem::replace(&mut *slot, LintChildOwnership::Idle)
     {
         kill_child_tree(&mut child);
     }
@@ -646,7 +653,8 @@ pub(super) fn stop_worker(worker: ProjectWorker) {
 /// the pause path: the worker stays alive and idle, gated by `PauseState`.
 fn kill_worker_child(child: &ChildSlot) {
     if let Ok(mut slot) = child.lock()
-        && let Some(mut running_child) = slot.take()
+        && let LintChildOwnership::Running(mut running_child) =
+            std::mem::replace(&mut *slot, LintChildOwnership::Idle)
     {
         kill_child_tree(&mut running_child);
     }
@@ -996,7 +1004,7 @@ fn spawn_project_worker(
     background_tx: Sender<BackgroundMsg>,
 ) -> ProjectWorker {
     let stop = Arc::new(AtomicBool::new(false));
-    let child: ChildSlot = Arc::new(Mutex::new(None));
+    let child: ChildSlot = Arc::new(Mutex::new(LintChildOwnership::Idle));
     let (trigger_tx, trigger_rx) = mpsc::channel::<DispatchedTrigger>();
     let context = WorkerContext {
         project_root,
@@ -1580,7 +1588,7 @@ mod tests {
             |runtime, project_root| {
                 runtime.request_startup_lint(
                     AbsolutePath::from(project_root),
-                    Some(source_changed_at),
+                    StartupLintRequestTime::SourceChangedAt(source_changed_at),
                 );
             },
         );
@@ -1639,7 +1647,7 @@ mod tests {
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &background_tx,
-            &Arc::new(Mutex::new(None)),
+            &Arc::new(Mutex::new(LintChildOwnership::Idle)),
             LintRunOrigin::Normal,
         )
         .expect("run commands");
@@ -1716,7 +1724,7 @@ mod tests {
         let (runtime, background_rx) = spawn_registered(&cargo_port_config, project_dir.path());
         runtime.request_startup_lint(
             AbsolutePath::from(project_dir.path()),
-            Some(SystemTime::now() - Duration::from_secs(10)),
+            StartupLintRequestTime::SourceChangedAt(SystemTime::now() - Duration::from_secs(10)),
         );
 
         assert!(
@@ -2293,7 +2301,7 @@ mod tests {
             ProjectWorker {
                 stop,
                 trigger_tx,
-                child: Arc::new(Mutex::new(None)),
+                child: Arc::new(Mutex::new(LintChildOwnership::Idle)),
                 handle,
             },
             exited,

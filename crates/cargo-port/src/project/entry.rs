@@ -2,6 +2,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 
 use super::git;
+use super::git::GitRepositoryRoot;
 use super::nodes::GitRepo;
 use super::root_item::RootItem;
 
@@ -95,7 +96,8 @@ impl DerefMut for ProjectEntry {
 }
 
 fn git_repo_for(item: &RootItem) -> EntryRepository {
-    git::git_repo_root(item.path()).map_or(EntryRepository::Unassociated, |_| {
-        EntryRepository::Associated(Box::default())
-    })
+    match git::git_repo_root(item.path()) {
+        GitRepositoryRoot::NotDetected => EntryRepository::Unassociated,
+        GitRepositoryRoot::Detected(_) => EntryRepository::Associated(Box::default()),
+    }
 }
