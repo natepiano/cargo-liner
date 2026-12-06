@@ -77,7 +77,8 @@ struct DecisionRead {
     path:       String,
     sha256:     String,
     store:      String,
-    production: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    production: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -814,6 +815,11 @@ fn check_document_history_without_temp(
 #[test]
 fn next_checks_legacy_decision_store_ownership() -> TestResult<()> {
     compare_group("legacy-decision-stores")
+}
+
+#[test]
+fn next_reads_former_decision_store_without_production_document() -> TestResult<()> {
+    compare_group("former-decision-store-without-document")
 }
 
 #[test]

@@ -34,7 +34,9 @@ from scripts.copies.copies_test_support import copies_environment
 from scripts.lib import berth_board
 from scripts.production import proposal_issue, record_store, staff, unit_config
 from scripts.production.issues import Issue
-from scripts.production.staff_test_support import fixture_unit_location, isolated_staff_file, recorded_showrunner
+from scripts.production.staff_test_support import (
+    fixture_member, fixture_unit_location, isolated_staff_file, recorded_showrunner,
+)
 from scripts.style import declarations, mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
 from scripts.style.add_style import NoStyleProduction
 from scripts.style.approved_renames import OuterBindingBlocked, OuterBindingUnproved
@@ -2646,9 +2648,9 @@ def linked_decision_archive_case(root: Path, unit: str) -> list[dict[str, object
     return [expected]
 
 
-def decision_reads(reads: Iterable[tuple[Path, Path, Path]]) -> list[dict[str, str]]:
+def decision_reads(reads: Iterable[tuple[Path, Path, Path | None]]) -> list[dict[str, str | None]]:
     return [{"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest(),
-             "store": str(store), "production": str(production)}
+             "store": str(store), "production": str(production) if production is not None else None}
             for path, store, production in sorted(reads, key=lambda read: str(read[0]))]
 
 
@@ -2734,6 +2736,18 @@ def legacy_decision_store_cases(root: Path, unit: str) -> list[dict[str, object]
         (archived, issue.parent, root / "former-production.md"),
     ))
     return [expected, select(selected, "selected")]
+
+
+def former_decision_store_without_document_case(root: Path, unit: str) -> list[dict[str, object]]:
+    former = fixture_member("showrunner", name="former-style")
+    assert record_store.local_document(former) is None
+    moved = fixture_unit_location(former, "moved-names", root / "moved-checkout")
+    _ = staff.move(moved.id, staff.ReportsTo(production_owner(unit).id))
+    case, issue = legacy_decision_fixture(root, unit, "former-store-without-document", former.id, moved.id)
+    assert approved_store_paths(case, root / "production.md") == [issue]
+    expected = store_decision(case, issue.parent)
+    expected["decisions_read"] = decision_reads(((issue, issue.parent, None),))
+    return [expected]
 
 
 def store_decision(case: Case, folder: Path, staff_source: str | dict[str, str] = "local") -> dict[str, object]:
@@ -3171,6 +3185,7 @@ def main(root: Path, group: str) -> None:
                  "linked-decision-archive": linked_decision_archive_case,
                  "relative-decision-store": relative_decision_store_case,
                  "legacy-decision-stores": legacy_decision_store_cases,
+                 "former-decision-store-without-document": former_decision_store_without_document_case,
                  "visitor-staff": visitor_staff_case, "remote-staff": remote_staff_cases,
                  "unsupported-staff-schema": unsupported_staff_schema_case,
                  "merged-predecessor-reference": merged_predecessor_reference_case,

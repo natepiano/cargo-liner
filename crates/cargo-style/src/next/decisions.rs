@@ -66,7 +66,7 @@ pub(super) struct DecisionRead {
     path:       String,
     sha256:     String,
     store:      String,
-    production: String,
+    production: Option<String>,
 }
 
 pub(super) struct DecisionDocument {
@@ -376,14 +376,12 @@ impl DecisionFiles {
                     .iter()
                     .find(|root| holds(&root.path, Path::new(&path))),
             };
-            let (store, production) = store
-                .and_then(|root| root.production.as_ref().map(|doc| (&root.path, doc)))
-                .ok_or_else(|| QueueError::DecisionReadOwner(path.clone()))?;
+            let store = store.ok_or_else(|| QueueError::DecisionReadOwner(path.clone()))?;
             let read = DecisionRead {
                 path:       path.clone(),
                 sha256:     file.sha256,
-                store:      read_path(store)?,
-                production: read_path(production)?,
+                store:      read_path(&store.path)?,
+                production: store.production.as_deref().map(read_path).transpose()?,
             };
             match reads.entry(path) {
                 Entry::Occupied(entry) if entry.get() != &read => {
