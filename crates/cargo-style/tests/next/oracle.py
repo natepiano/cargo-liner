@@ -1482,13 +1482,14 @@ def blocked_decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> lis
     enum = "pub enum Outcome {\n    Old,\n}\n"
     binding = "fn sample() {\n    let old = 1;\n    consume(old);\n}\n"
     for name in names:
-        source = enum if name == "busy-footprint" else binding if name == "rank-exempt-binding" else SOURCE
+        source = {"busy-footprint": enum, "rank-exempt-binding": binding,
+                  "rank-glob-binding": "use super::*;\n" + binding}.get(name, SOURCE)
         case, rule = decision_case(root, unit, name, members=("alpha", "beta"), source=source)
         case.fixture.write(OTHER, "use crate::Outcome::Old;\n" if name == "busy-footprint" else SOURCE)
         case.fixture.write(BETA_FILE, SOURCE)
         if name == "outside-scope":
             case.use("names", scope=PilotCrates(frozenset({BETA})))
-        if name in ("lower-rank", "rank-exempt-binding"):
+        if name in ("lower-rank", "rank-exempt-binding", "rank-glob-binding"):
             _ = case.fixture.read_rule("types", "types")
             case.selection = replace(case.selection, family_scopes={"names": AllCrates(), "types": PilotCrates(frozenset({ALPHA}))})
         if name == "pending-structure":
@@ -1497,8 +1498,9 @@ def blocked_decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> lis
         tip = case.start()
         if name == "busy-footprint":
             site = FindingInput(KEEP, 2, "Old,", "rename", "Outcome::Old", "Outcome::New")
-        elif name == "rank-exempt-binding":
-            site = FindingInput(KEEP, 2, "let old = 1;", "rename", "old", "fresh")
+        elif name in ("rank-exempt-binding", "rank-glob-binding"):
+            # A glob import refuses the whole-file proof, so the rank exemption does not apply.
+            site = FindingInput(KEEP, 2 if name == "rank-exempt-binding" else 3, "let old = 1;", "rename", "old", "fresh")
         else:
             site = FindingInput(KEEP, 1, SOURCE.strip())
         _, (finding,) = write_decision(case, rule, tip, (site,))
@@ -1512,7 +1514,7 @@ def blocked_decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> lis
         if name != "rank-exempt-binding":
             reason = {"outside-scope": "outside pilot scope", "pending-structure": "structure work",
                       "busy-file": f"{KEEP} busy", "unsynced-file": "not in the synced tip",
-                      "busy-footprint": f"edits {OTHER}, busy", "lower-rank": ""}[name]
+                      "busy-footprint": f"edits {OTHER}, busy", "lower-rank": "", "rank-glob-binding": ""}[name]
             if reason:
                 assert_note(reply, reason)
             else:
@@ -3164,7 +3166,7 @@ SPLIT_ORACLE_GROUPS = {
     "decision-waive-later-judgment": partial(waiver_cases, names=("judged-again", "not-judged-again")),
     "decision-waive-held-judgment": waiver_updates_newest_held_judgment,
     "decision-scope-and-rank": partial(blocked_decision_cases, names=("outside-scope", "lower-rank")),
-    "decision-rank-exemption": partial(blocked_decision_cases, names=("rank-exempt-binding",)),
+    "decision-rank-exemption": partial(blocked_decision_cases, names=("rank-exempt-binding", "rank-glob-binding")),
     "decision-structure-and-busy": partial(blocked_decision_cases, names=("pending-structure", "busy-file")),
     "decision-unsynced-and-footprint": partial(blocked_decision_cases, names=("unsynced-file", "busy-footprint")),
     "stored-site-holder-pin-and-fingerprint": partial(

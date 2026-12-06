@@ -229,9 +229,8 @@ pub(super) fn rank_exempts(
             ) else {
                 return Ok(false);
             };
-            Ok(BindingScan::read(text.to_owned()).is_ok_and(|scan| {
-                matches!(scan.declare(&rename), Ok(binding::Declaration::Local(_)))
-            }))
+            Ok(BindingScan::read(text.to_owned())
+                .is_ok_and(|scan| scan.proves_local_binding(&rename)))
         },
         Family::Values if rule_stem(&row.rule) == NO_MAGIC_VALUES_RULE_STEM => {
             let lines: Vec<_> = source_lines::split_lines(text).map(str::trim).collect();
