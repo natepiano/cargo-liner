@@ -13,6 +13,7 @@ use crate::channel::Sender;
 use crate::http::GitHubRateLimit;
 use crate::http::HttpClient;
 use crate::http::ServiceKind;
+use crate::http::ServiceRecovery;
 use crate::http::ServiceSignal;
 use crate::tui::app::App;
 
@@ -260,7 +261,7 @@ impl GithubQuotaRefresh {
         &self.receiver
     }
 
-    pub(in crate::tui) fn probe_recovery(&self, client: &HttpClient) -> bool {
+    pub(in crate::tui) fn probe_recovery(&self, client: &HttpClient) -> ServiceRecovery {
         let completion = match self.request(
             QuotaFetchReason::Recovery,
             client.rate_limit(),
@@ -282,10 +283,12 @@ impl GithubQuotaRefresh {
                 }
                 match state.progress {
                     QuotaFetchProgress::Complete(completion) => completion,
-                    QuotaFetchProgress::Idle | QuotaFetchProgress::Fetching => return false,
+                    QuotaFetchProgress::Idle | QuotaFetchProgress::Fetching => {
+                        return ServiceRecovery::RetryRequired;
+                    },
                 }
             },
-            QuotaFetchAdmission::ResetAlreadyRequested => return false,
+            QuotaFetchAdmission::ResetAlreadyRequested => return ServiceRecovery::RetryRequired,
         };
         let quota = match completion {
             QuotaFetchCompletion::Received(quota) => Ok(quota),

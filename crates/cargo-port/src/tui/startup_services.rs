@@ -25,6 +25,7 @@ use crate::config::CargoPortConfig;
 use crate::config::NonRustInclusion;
 use crate::http::HttpClient;
 use crate::http::ServiceKind;
+use crate::http::ServiceRecovery;
 use crate::lint;
 use crate::lint::RuntimeHandle;
 use crate::project::AbsolutePath;
@@ -358,13 +359,19 @@ impl StartupServices {
         let http_config = config::active_config().http;
         thread::spawn(move || {
             thread::sleep(http_config.unavailable_grace());
-            if probe_service_with_quota(&client, service, &quota_refresh) {
+            if matches!(
+                probe_service_with_quota(&client, service, &quota_refresh),
+                ServiceRecovery::Recovered
+            ) {
                 scan::emit_service_recovered(&sender, service);
                 return;
             }
             let _ = sender.send(BackgroundMsg::ServiceUnreachableConfirmed { service });
             loop {
-                if probe_service_with_quota(&client, service, &quota_refresh) {
+                if matches!(
+                    probe_service_with_quota(&client, service, &quota_refresh),
+                    ServiceRecovery::Recovered
+                ) {
                     scan::emit_service_recovered(&sender, service);
                     break;
                 }
@@ -789,7 +796,7 @@ fn probe_service_with_quota(
     client: &HttpClient,
     service: ServiceKind,
     quota_refresh: &GithubQuotaRefresh,
-) -> bool {
+) -> ServiceRecovery {
     match service {
         ServiceKind::GitHub => quota_refresh.probe_recovery(client),
         ServiceKind::CratesIo => client.probe_service(service),

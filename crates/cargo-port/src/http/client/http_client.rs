@@ -53,6 +53,16 @@ enum GithubQuotaMode {
     Synthetic { reset_at: u64 },
 }
 
+pub(crate) enum GithubAuthentication {
+    Authenticated,
+    Unauthenticated,
+}
+
+pub(crate) enum ServiceRecovery {
+    Recovered,
+    RetryRequired,
+}
+
 pub(in crate::http) enum GithubViewerIdentity {
     Unresolved,
     Known(String),
@@ -113,12 +123,16 @@ impl HttpClient {
         })
     }
 
-    /// Whether a GitHub auth token was obtained at construction. When
-    /// false, every authenticated REST / GraphQL call short-circuits to
-    /// a no-op (see `github_get_async` / `github_graphql_async`), so CI
-    /// runs and rate-limit buckets never load.
-    pub(crate) const fn has_github_token(&self) -> bool {
-        matches!(self.github_auth, GithubAuth::Authenticated(_))
+    /// Report whether `HttpClient` received a GitHub token at construction.
+    /// Without a token, `github_get_async` and `github_graphql_async` skip authenticated requests.
+    /// Without authenticated requests, CI runs and quota buckets cannot load.
+    pub(crate) const fn github_authentication(&self) -> GithubAuthentication {
+        match self.github_auth {
+            GithubAuth::Authenticated(_) => GithubAuthentication::Authenticated,
+            GithubAuth::Unauthenticated | GithubAuth::NotInstalled => {
+                GithubAuthentication::Unauthenticated
+            },
+        }
     }
 
     /// The GitHub auth gap to surface at startup, or `None` when a token
@@ -150,10 +164,6 @@ impl HttpClient {
             .github_quota_mode
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn github_rate_limit_forced(&self) -> bool {
-        matches!(self.github_quota_mode(), GithubQuotaMode::Synthetic { .. })
     }
 
     const fn synthetic_core_quota(reset_at: u64) -> RateLimitQuota {
@@ -208,10 +218,13 @@ impl HttpClient {
     // `HttpClient::github_get_async` and the following methods perform asynchronous requests.
 
     async fn github_get_async(&self, path: &str) -> HttpOutcome<Vec<u8>> {
-        if self.github_rate_limit_forced() {
-            return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
-        }
-        let Some(token) = self.github_auth.token() else {
+        let token = match self.github_quota_mode() {
+            GithubQuotaMode::Real => self.github_auth.token(),
+            GithubQuotaMode::Synthetic { .. } => {
+                return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
+            },
+        };
+        let Some(token) = token else {
             return (None, None);
         };
         let url = format!("{GITHUB_API_BASE}/{path}");
@@ -259,10 +272,13 @@ impl HttpClient {
     }
 
     pub(in crate::http) async fn github_graphql_async(&self, query: &str) -> HttpOutcome<Vec<u8>> {
-        if self.github_rate_limit_forced() {
-            return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
-        }
-        let Some(token) = self.github_auth.token() else {
+        let token = match self.github_quota_mode() {
+            GithubQuotaMode::Real => self.github_auth.token(),
+            GithubQuotaMode::Synthetic { .. } => {
+                return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
+            },
+        };
+        let Some(token) = token else {
             return (None, None);
         };
         let payload = serde_json::json!({ "query": query });
@@ -371,31 +387,23 @@ impl HttpClient {
         )
     }
 
-    /// Recovery probe used while retrying after an `Unreachable` signal.
+    /// `probe_service_async` checks recovery after `ServiceSignal::Unreachable`.
     ///
-    /// For GitHub, a plain `HEAD https://api.github.com` is not enough —
-    /// it returns 200 even when fully rate-limited (no auth, no quota
-    /// debit). That made "recovery" fire within ~100ms of every
-    /// Unreachable signal, dismissing the toast only to have it
-    /// immediately re-created by the next 429. Use `/rate_limit` (which
-    /// is exempt from the quota) and treat the service as recovered
-    /// only when both core and graphql have at least 1 request
-    /// remaining. While the debug force flag is on, GitHub never
-    /// recovers — the probe always returns `false`.
-    pub(crate) async fn probe_service_async(&self, service: ServiceKind) -> bool {
+    /// An unauthenticated GitHub `HEAD` request uses no quota and can return 200 after quota
+    /// exhaustion. This response previously dismissed the toast within about 100 ms of
+    /// `ServiceSignal::Unreachable`. The next 429 response immediately restored the toast.
+    /// `probe_github_rate_limit_async` starts with `/rate_limit`, which uses no quota.
+    /// A quota reply permits recovery only when both core and GraphQL have a request remaining.
+    /// If the quota request fails, `github_recovery_after_quota_async` uses a `HEAD` request.
+    /// `GithubQuotaMode::Synthetic` always requires a retry.
+    async fn probe_service_async(&self, service: ServiceKind) -> ServiceRecovery {
         match service {
             ServiceKind::GitHub => self.probe_github_rate_limit_async().await,
-            ServiceKind::CratesIo => self
-                .client
-                .head(service.probe_url())
-                .timeout(self.retry_timeout)
-                .send()
-                .await
-                .is_ok(),
+            ServiceKind::CratesIo => self.probe_head_async(service).await,
         }
     }
 
-    async fn probe_github_rate_limit_async(&self) -> bool {
+    async fn probe_github_rate_limit_async(&self) -> ServiceRecovery {
         let (github_rate_limit, _signal) = self.fetch_rate_limit_async().await;
         self.github_recovery_after_quota_async(
             github_rate_limit.ok_or(ServiceSignal::Unreachable(ServiceKind::GitHub)),
@@ -406,25 +414,36 @@ impl HttpClient {
     async fn github_recovery_after_quota_async(
         &self,
         github_rate_limit: GithubQuotaProbeResult,
-    ) -> bool {
-        if self.github_rate_limit_forced() {
-            // `fetch_rate_limit_async` keeps the quota display current, but
-            // `github_rate_limit_forced()` prevents reporting recovery so
-            // the error toast persists for testing.
-            return false;
-        }
-        match github_rate_limit {
-            Ok(s) => {
-                s.core.is_some_and(|q| q.remaining > 0)
-                    && s.graphql.is_some_and(|q| q.remaining > 0)
+    ) -> ServiceRecovery {
+        match self.github_quota_mode() {
+            GithubQuotaMode::Real => match github_rate_limit {
+                Ok(quota)
+                    if quota.core.is_some_and(|core| core.remaining > 0)
+                        && quota.graphql.is_some_and(|graphql| graphql.remaining > 0) =>
+                {
+                    ServiceRecovery::Recovered
+                },
+                Ok(_) => ServiceRecovery::RetryRequired,
+                Err(_) => self.probe_head_async(ServiceKind::GitHub).await,
             },
-            Err(_) => self
-                .client
-                .head(ServiceKind::GitHub.probe_url())
-                .timeout(self.retry_timeout)
-                .send()
-                .await
-                .is_ok(),
+            GithubQuotaMode::Synthetic { .. } => {
+                // `fetch_rate_limit_async` keeps the quota display current.
+                // `ServiceRecovery::RetryRequired` keeps the error toast visible during tests.
+                ServiceRecovery::RetryRequired
+            },
+        }
+    }
+
+    async fn probe_head_async(&self, service: ServiceKind) -> ServiceRecovery {
+        match self
+            .client
+            .head(service.probe_url())
+            .timeout(self.retry_timeout)
+            .send()
+            .await
+        {
+            Ok(_) => ServiceRecovery::Recovered,
+            Err(_) => ServiceRecovery::RetryRequired,
         }
     }
 
@@ -514,12 +533,15 @@ impl HttpClient {
 
 impl HttpClient {
     /// Check recovery without repeating the quota request.
-    pub(crate) fn github_recovery_after_quota(&self, quota: GithubQuotaProbeResult) -> bool {
+    pub(crate) fn github_recovery_after_quota(
+        &self,
+        quota: GithubQuotaProbeResult,
+    ) -> ServiceRecovery {
         self.handle
             .block_on(self.github_recovery_after_quota_async(quota))
     }
 
-    pub(crate) fn probe_service(&self, service: ServiceKind) -> bool {
+    pub(crate) fn probe_service(&self, service: ServiceKind) -> ServiceRecovery {
         self.handle.block_on(self.probe_service_async(service))
     }
 
@@ -619,7 +641,6 @@ mod tests {
             client.github_quota_mode(),
             GithubQuotaMode::Synthetic { reset_at: mode_reset } if mode_reset == reset_at
         ));
-        assert!(client.github_rate_limit_forced());
 
         // `github_rate_limit.graphql` retains `real_graphql` so quota
         // refresh remains observable while forced rate limiting is on.
@@ -649,7 +670,10 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner) = GithubQuotaMode::Synthetic {
                 reset_at: elapsed_reset,
             };
-            assert!(clone.github_rate_limit_forced());
+            assert!(matches!(
+                clone.github_quota_mode(),
+                GithubQuotaMode::Synthetic { .. }
+            ));
 
             // `refreshed_core` must survive the `GithubQuotaMode::Synthetic` overlay.
             let refreshed_core = RateLimitQuota {
@@ -667,8 +691,6 @@ mod tests {
             clone.set_force_github_rate_limit(GitHubRateLimitMode::Normal);
             assert!(matches!(client.github_quota_mode(), GithubQuotaMode::Real));
             assert!(matches!(clone.github_quota_mode(), GithubQuotaMode::Real));
-            assert!(!client.github_rate_limit_forced());
-            assert!(!clone.github_rate_limit_forced());
             assert_eq!(client.rate_limit().core, Some(refreshed_core));
 
             let before = rate_limit::now_epoch_secs();
@@ -681,7 +703,6 @@ mod tests {
                         && reset_at <= after + SYNTHETIC_RATE_LIMIT_SECS
                         && reset_at > elapsed_reset
             ));
-            assert!(clone.github_rate_limit_forced());
             assert_eq!(client.rate_limit(), clone.rate_limit());
         }
     }
