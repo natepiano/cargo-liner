@@ -22,6 +22,7 @@ use crate::config::WatcherConfig;
 use crate::constants::GIT_DIR;
 use crate::lint;
 use crate::lint::CargoMetadataRefreshDecision;
+use crate::lint::LintEventKind;
 use crate::lint::LintTriggerDecision;
 use crate::lint::RuntimeHandle;
 use crate::project::AbsolutePath;
@@ -615,7 +616,7 @@ fn dispatch_project_lint(
         event_path = %path.display(),
         trigger = ?trigger.trigger,
         event_kind = ?trigger.event_kind,
-        removal = trigger.is_removal(),
+        removal = matches!(trigger.event_kind, LintEventKind::Remove),
         "watcher_lint_trigger"
     );
     runtime.lint_trigger(trigger);

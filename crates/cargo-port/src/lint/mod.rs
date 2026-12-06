@@ -59,6 +59,7 @@ pub use status::LintStatus;
 pub use status::LintStatusKind;
 pub(crate) use trigger::CargoMetadataRefreshDecision;
 pub(crate) use trigger::CargoMetadataTriggerKind;
+pub(crate) use trigger::LintEventKind;
 pub(crate) use trigger::LintTriggerDecision;
 pub(crate) use trigger::classify_cargo_metadata_basename;
 pub(crate) use trigger::classify_cargo_metadata_event_path;

@@ -42,10 +42,6 @@ pub(crate) enum LintTriggerDecision {
     Trigger(LintTriggerEvent),
 }
 
-impl LintTriggerEvent {
-    pub const fn is_removal(&self) -> bool { matches!(self.event_kind, LintEventKind::Remove) }
-}
-
 /// Kind of trigger for a `cargo metadata` refresh. Driven by the same
 /// watcher events that drive lint runs; callers dispatch a refresh on any
 /// match. See `docs/cargo_metadata.md` → **In-flight race handling** for
