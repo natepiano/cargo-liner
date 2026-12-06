@@ -613,6 +613,11 @@ fn refused_queued_renames_do_not_block_on_checkpoint_or_sync() -> TestResult<()>
 }
 
 #[test]
+fn next_refuses_invalid_rename_plans_during_selection_and_cleanup() -> TestResult<()> {
+    compare_groups(["queued-rename-reused-path", "queued-rename-cleanup"])
+}
+
+#[test]
 fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
     compare_group("waiver-releases-rank")
 }

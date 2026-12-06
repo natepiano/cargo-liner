@@ -67,6 +67,7 @@ use crate::queue::reply::TicketKind;
 use crate::queue::request::QueueError;
 use crate::queue::selection::SelectionWork;
 use crate::relocation_ledger::LinkedBuild;
+use crate::rename_classifiers::FileRenamePlan;
 use crate::rename_classifiers::RenameIntent;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
@@ -122,6 +123,12 @@ pub(in crate::next) struct DecisionLoop {
     pub(in crate::next) candidates: Vec<DecisionCandidate>,
     pub(in crate::next) wait:       DecisionWait,
     pub(in crate::next) renumber:   RenumberAfterClose,
+}
+
+pub(in crate::next) enum QueuedRenamePlan {
+    Valid,
+    Refused { reason: String },
+    ReadFailure(QueueError),
 }
 
 #[derive(Default)]
@@ -683,54 +690,52 @@ impl DecisionSelection<'_, '_> {
         Ok(self.decisions.rows.named(&ticket.finding_ids)?)
     }
 
-    pub(in crate::next) fn queued_rename_refusal(
-        &self,
-        ids: &BTreeSet<String>,
-    ) -> Result<Option<String>, QueueError> {
-        let mut uses = BTreeMap::new();
+    pub(in crate::next) fn queued_rename_plan(&self, ids: &BTreeSet<String>) -> QueuedRenamePlan {
+        let mut plans = Vec::new();
         for id in ids {
             let read;
             let site = if let Some(site) = self.decisions.held.get(id) {
                 site
             } else {
-                read = LedgerSnapshot::read_site_rows_in(
+                read = match LedgerSnapshot::read_site_rows_in(
                     self.connection,
                     self.synced,
                     std::slice::from_ref(id),
-                )?;
+                ) {
+                    Ok(read) => read,
+                    Err(error) => return QueuedRenamePlan::ReadFailure(error.into()),
+                };
                 let [FindingLookup::Held(site)] = read.as_slice() else {
-                    return Err(QueueError::MissingDecisionFinding(id.clone()));
+                    return QueuedRenamePlan::ReadFailure(QueueError::MissingDecisionFinding(
+                        id.clone(),
+                    ));
                 };
                 site
             };
             let path = &site.finding.anchor.path;
             match RenameIntent::read(path, &site.finding.edit) {
-                RenameIntent::FileMoves(plan) => {
-                    for path in std::iter::once(plan.first)
-                        .chain(plan.companions)
-                        .flat_map(|moved| [moved.old, moved.new])
-                    {
-                        *uses.entry(path).or_insert(0_usize) += 1;
-                    }
-                },
+                RenameIntent::FileMoves(plan) => plans.push(plan),
                 RenameIntent::Unparsed => {
-                    return Ok(Some(format!(
-                        "{id}: cannot parse all file renames in {path}"
-                    )));
+                    return QueuedRenamePlan::Refused {
+                        reason: format!("{id}: cannot parse all file renames in {path}"),
+                    };
                 },
                 RenameIntent::Qualified(_) | RenameIntent::Binding | RenameIntent::OtherKind => {},
             }
         }
-        let reused = uses
+        let reused = FileRenamePlan::reused_paths(&plans)
             .into_iter()
-            .filter_map(|(path, count)| (count > 1).then_some(path))
             .collect::<Vec<_>>();
-        Ok((!reused.is_empty()).then(|| {
-            format!(
-                "paths used in more than one file rename: {}",
-                reused.join(", ")
-            )
-        }))
+        if reused.is_empty() {
+            QueuedRenamePlan::Valid
+        } else {
+            QueuedRenamePlan::Refused {
+                reason: format!(
+                    "paths used in more than one file rename: {}",
+                    reused.join(", ")
+                ),
+            }
+        }
     }
 
     pub(in crate::next) fn queued_rank_reason(

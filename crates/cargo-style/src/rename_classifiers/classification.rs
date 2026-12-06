@@ -125,7 +125,9 @@ impl RenameClassifiers {
     ) -> Result<FindingChange<'a>, Error> {
         match edit.kind {
             FindingKind::Rename => {
-                if let FileMoveApproval::Approved(plan) = FileRenamePlan::read(path, edit) {
+                if let FileMoveApproval::Approved(plan) = FileRenamePlan::read(path, edit)
+                    && !plan.has_reused_paths()
+                {
                     return Ok(FindingChange::FileMoves(plan));
                 }
                 if let QualifiedRenameApproval::Approved(rename) = QualifiedRename::read(edit) {

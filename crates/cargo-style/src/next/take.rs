@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
@@ -15,6 +16,7 @@ use super::decision_work::DecisionProjection;
 use super::decision_work::DecisionSelection;
 use super::decision_work::DecisionWork;
 use super::decision_work::QueuedEditPaths;
+use super::decision_work::QueuedRenamePlan;
 use super::decision_work::RenumberAfterClose;
 use super::phase_data::PhaseRequest;
 use super::reply::Effect;
@@ -511,8 +513,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 if files.iter().any(|path| work.structure.contains(path)) {
                     continue;
                 }
-                if let Some(reason) = self.decision_selection().queued_rename_refusal(&ids)? {
-                    self.drop_ticket(ticket, reason);
+                if self.refuse_queued_rename_plan(ticket, &ids)? {
                     continue;
                 }
                 edits
@@ -624,14 +625,22 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 .iter()
                 .filter(|extra| extra.id != ticket.id && extra.family == ticket.family)
             {
-                if matches!(
-                    (ticket.kind, extra.kind),
-                    (TicketKind::Structure, TicketKind::Proposal)
-                        | (TicketKind::Proposal, TicketKind::Structure)
-                ) {
+                if self.dropped.contains(&extra.id)
+                    || matches!(
+                        (ticket.kind, extra.kind),
+                        (TicketKind::Structure, TicketKind::Proposal)
+                            | (TicketKind::Proposal, TicketKind::Structure)
+                    )
+                {
                     continue;
                 }
-                if !self.dropped.contains(&extra.id) && !self.wait_for_destination(extra)? {
+                if extra.kind == TicketKind::Proposal {
+                    let ids = self.decision_selection().queued_names(extra)?;
+                    if self.refuse_queued_rename_plan(extra, &ids)? {
+                        continue;
+                    }
+                }
+                if !self.wait_for_destination(extra)? {
                     self.drop_ticket(extra, "files busy".to_owned());
                 }
             }
@@ -758,6 +767,21 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 count:    self.unclassified,
                 families: Vec::new(),
             })
+        }
+    }
+
+    fn refuse_queued_rename_plan(
+        &mut self,
+        ticket: &StoredTicket,
+        ids: &BTreeSet<String>,
+    ) -> Result<bool, QueueError> {
+        match self.decision_selection().queued_rename_plan(ids) {
+            QueuedRenamePlan::Valid => Ok(false),
+            QueuedRenamePlan::Refused { reason } => {
+                self.drop_ticket(ticket, reason);
+                Ok(true)
+            },
+            QueuedRenamePlan::ReadFailure(error) => Err(error),
         }
     }
 

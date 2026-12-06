@@ -1588,6 +1588,75 @@ def refused_queued_rename_cases(root: Path, unit: str) -> list[dict[str, object]
     return replies
 
 
+REUSED_FILE_RENAME = "Rename old.rs to fresh.rs and fresh.rs to helper.rs."
+
+
+def queued_rename_reused_path_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-rename-reused-path", source="mod old;\nmod other;\n")
+    old = source_path(ALPHA, "old")
+    case.fixture.write(old, SOURCE)
+    case.fixture.write(OTHER, SOURCE)
+    tip = case.start()
+    site = FindingInput(old, 1, SOURCE.strip(), "rename", "module", REUSED_FILE_RENAME)
+    issue, (finding,) = write_decision(case, rule, tip, (site,))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("1", unit, "proposal", "names", ALPHA, [old], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+    case.queue("2", OTHER, rule)
+
+    reply = select(case, "selected", decision=DecisionRun())
+    reason = f"paths used in more than one file rename: {source_path(ALPHA, 'fresh')}"
+    assert reply["effects"] == [
+        {"kind": "ticket_drop", "ticket": "1", "reason": reason},
+        {"kind": "ticket_assign", "ticket": "2", "branch": f"refs/heads/{BRANCH}"},
+        {"kind": "clear_sync_wait", "unit": unit},
+    ], reply
+    assert reply["outcome"]["ticket"]["id"] == "2", reply
+    assert reply["after"]["tickets"]["1"]["state"] == "dropped", reply
+    assert reply["after"]["findings"][finding.finding_id]["build_ticket"] == "", reply
+    return [reply]
+
+
+def queued_rename_cleanup_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-rename-cleanup", source="mod old;\nmod other;\nmod probe;\n")
+    old = source_path(ALPHA, "old")
+    probe = source_path(ALPHA, "probe")
+    for path in (old, probe, OTHER):
+        case.fixture.write(path, SOURCE)
+    tip = case.start()
+    malformed = FindingInput(probe, 1, SOURCE.strip(), "rename", "module",
+                             "Rename probe.rs to frame_log.rs and rename its tests too.")
+    reused = FindingInput(old, 1, SOURCE.strip(), "rename", "module", REUSED_FILE_RENAME)
+    bad_issue, (bad_finding,) = write_decision(case, rule, tip, (malformed,), name="malformed")
+    reused_issue, (reused_finding,) = write_decision(case, rule, tip, (reused,), name="reused")
+    peer = fixture_unit_location(production_owner(unit), "peer", case.fixture.root / "peer-checkout")
+    save_open_ticket(case.fixture, str(peer.id), "8", rule, ALPHA, probe)
+    case.queue("1", OTHER, rule)
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("2", unit, "proposal", "names", ALPHA, [probe], [rule],
+                          proposal=str(bad_issue), finding_ids=(bad_finding.finding_id,))
+        ledger.ticket_add("3", unit, "proposal", "names", ALPHA, [old], [rule],
+                          proposal=str(reused_issue), finding_ids=(reused_finding.finding_id,))
+
+    reply = select(case, "selected", decision=DecisionRun())
+    bad_reason = f"{bad_finding.finding_id}: cannot parse all file renames in {probe}"
+    reused_reason = f"paths used in more than one file rename: {source_path(ALPHA, 'fresh')}"
+    assert reply["effects"] == [
+        {"kind": "ticket_assign", "ticket": "1", "branch": f"refs/heads/{BRANCH}"},
+        {"kind": "ticket_drop", "ticket": "2", "reason": bad_reason},
+        {"kind": "ticket_drop", "ticket": "3", "reason": reused_reason},
+        {"kind": "clear_sync_wait", "unit": unit},
+    ], reply
+    assert reply["outcome"]["ticket"]["id"] == "1", reply
+    assert not any(note["kind"] == "assignment_wait" for note in reply["notes"]), reply
+    assert reply["after"]["tickets"]["8"] == reply["before"]["tickets"]["8"], reply
+    for identity, finding in (("2", bad_finding), ("3", reused_finding)):
+        assert reply["after"]["tickets"][identity]["state"] == "dropped", reply
+        parked = reply["after"]["findings"][finding.finding_id]
+        assert (parked["state"], parked["build_ticket"]) == ("filed", ""), reply
+    return [reply]
+
+
 def queued_proposal_blocked_need_case(root: Path, unit: str) -> list[dict[str, object]]:
     case = Case(fixture(root, "queued-proposal-blocked-need"), unit)
     keep = source_path(ALPHA, "keep")
@@ -2954,6 +3023,8 @@ def main(root: Path, group: str) -> None:
                  "queued-structure-decision": queued_structure_decision_case,
                  "queued-proposal-main-reference": queued_proposal_main_reference_case,
                  "refused-queued-renames": refused_queued_rename_cases,
+                 "queued-rename-reused-path": queued_rename_reused_path_case,
+                 "queued-rename-cleanup": queued_rename_cleanup_case,
                  "queued-proposal-blocked-need": queued_proposal_blocked_need_case,
                  "waiver-releases-rank": waiver_releases_rank_case,
                  "reserved-split-destination": reserved_split_destination_case,

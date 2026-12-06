@@ -129,12 +129,14 @@ pub(crate) fn applied_at(
     source: &mut FindingSource<'_>,
 ) -> Result<RenameApplied, AppliedError> {
     match RenameIntent::read(path, edit) {
-        RenameIntent::FileMoves(plan) => file::check(&plan, source, target),
+        RenameIntent::FileMoves(plan) if !plan.has_reused_paths() => {
+            file::check(&plan, source, target)
+        },
         RenameIntent::Qualified(rename) => {
             let file = read_source(source, target, path)?;
             Ok(qualified::check(&rename, path, &file))
         },
-        RenameIntent::Unparsed => Ok(RenameApplied::NotApplied {
+        RenameIntent::FileMoves(_) | RenameIntent::Unparsed => Ok(RenameApplied::NotApplied {
             path: path.to_owned(),
         }),
         RenameIntent::Binding | RenameIntent::OtherKind => Ok(RenameApplied::NoAppliedCheck {

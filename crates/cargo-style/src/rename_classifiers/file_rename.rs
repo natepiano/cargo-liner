@@ -1,5 +1,6 @@
 //! Read a finding's complete file rename instruction.
 
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -50,6 +51,18 @@ impl FileRenamePlan {
         std::iter::once(&self.first).chain(&self.companions)
     }
 
+    pub(crate) fn reused_paths<'a>(plans: impl IntoIterator<Item = &'a Self>) -> BTreeSet<&'a str> {
+        let mut seen = HashSet::new();
+        plans
+            .into_iter()
+            .flat_map(Self::moves)
+            .flat_map(|moved| [moved.old.as_str(), moved.new.as_str()])
+            .filter(|path| !seen.insert(*path))
+            .collect()
+    }
+
+    pub(crate) fn has_reused_paths(&self) -> bool { !Self::reused_paths([self]).is_empty() }
+
     fn resolve(path: &str, first: NamedMove<'_>, others: &[NamedMove<'_>]) -> FileMoveApproval {
         let named = || std::iter::once(first).chain(others.iter().copied());
         let Some((anchor, prefix)) =
@@ -65,16 +78,7 @@ impl FileRenamePlan {
         let Ok(companions) = moves.collect::<Result<Vec<_>, _>>() else {
             return FileMoveApproval::Rejected;
         };
-        let plan = Self { first, companions };
-        let mut seen = HashSet::new();
-        if !plan
-            .moves()
-            .flat_map(|moved| [&moved.old, &moved.new])
-            .all(|path| seen.insert(path))
-        {
-            return FileMoveApproval::Rejected;
-        }
-        FileMoveApproval::Approved(plan)
+        FileMoveApproval::Approved(Self { first, companions })
     }
 }
 
