@@ -1067,8 +1067,8 @@ accepts any reservation of the incident's run in its worktree.
 
 ## Release outcomes
 
-A `release` response carries `payload.kind = "release"`. Every
-`payload.data` carries `reservation_id`, and `payload.data.status` is one of:
+A successful `release` response carries `payload.kind = "release"`.
+`payload.data` carries `reservation_id` and one of these status values.
 
 - `checkpointed`: an active reservation recorded its checkpoint. It carries
   `protected_tip`, `trunk_oid`, `marker`, `session_mapping_publication`, and
@@ -1110,6 +1110,23 @@ An integrated release appends
 `evidence_revalidated` and then `release` in one locked transaction, so one
 call after the merge answers `released`. Messages and the judgment behind
 each outcome are in [parallel-phases.md](parallel-phases.md).
+
+If the first checkpoint proof fails, release returns `invalid_input` with exit
+code `5` and `payload.kind = "no_facts"`. The reservation stays active. The
+message distinguishes unsupported Git, unavailable evidence, and ownership.
+
+An ownership refusal includes `payload.checkpoint_ownership`. The array can
+contain both types of entry.
+
+- A path entry has `path`, `commit`, `check`, and `command`. The check is
+  `ordinary_commit`, `merge_conflict`, `merge_resolution`, `merge_attribution`,
+  `merge_first_parent`, `later_claim_suffix`, or `protected_by_other_work`.
+  For `protected_by_other_work`, `reservation_id` names the protecting
+  reservation and the command releases it with `--keep-work`. Other path
+  entries give a command to request scope. Several entries can name the same
+  path.
+- A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the
+  blocking reservation, and `commit` for the shared unlanded commit.
 
 ## The journal record
 
@@ -1205,6 +1222,7 @@ The operation union is:
 | `unrecorded_targets_pinned` | `target` |
 | `renew` | `reservation_id` |
 | `release` | `reservation_id`, `disposition`, optional `source` |
+| `integrate_absent_holder` | `reservation_id`, `evidence` |
 | `replace_release_disposition` | `reservation_id`, `superseded`, `replacement` |
 | `evidence_revalidated` | `reservation_id`, `status`, `edit_blocking_status` |
 | `scoped_patch_equivalence_checked` | `reservation_id`, `subject`, `target`, `verdict`, optional `witness`, optional `evaluator_version` |
@@ -1322,6 +1340,10 @@ These operation fields use the following tagged values:
   A resnapshot can update only an active claim snapshot or an outstanding
   protected tip and baseline. A resnapshot of a released reservation makes the journal
   unreadable.
+- The `integrate_absent_holder` operation records a release without a checkpoint.
+  Its `evidence` carries `work_head`, `target`, and `reason`. The reason is
+  `holder_head_integrated` for a verified live holder or
+  `holder_absent_and_head_integrated` for a verified absent holder.
 - A release disposition is `{ "kind": "integrated" }`; has `kind` equal to
   `rewritten_integration`, `kept_on_branch`, `abandoned`, or `retired_orphan`
   plus a scalar `evidence` field containing the commit or reason; or is

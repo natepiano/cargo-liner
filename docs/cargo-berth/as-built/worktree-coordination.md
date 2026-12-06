@@ -300,14 +300,31 @@ Named permissive overlap answers widen only the selected reservation with paths 
 Four dispositions rest on a decision or an observation rather than on a checkpoint's protected tip, so `release_without_checkpoint` admits `KeptOnBranch`, `Abandoned`, `RetiredOrphan`, and `UnchangedScopes` from `Active` as well as from `Outstanding`. `KeptOnBranch` (`release --keep-work --why`) records that unintegrated work stays on its branch for later work; `UnchangedScopes` records the target commit at which reconciliation found no change in the reservation's scopes. All four cancel the reservation's ordering edges rather than fulfil them, and none claims integration. `RetiredOrphan` has a second source besides the `resolve --retire-orphan` verb: `reconcile::append_orphan_retirements` writes it for an `Active` holder that `WorktreeRegistry::classify` answers `Orphaned` for, and whose merge extent carries a completed observation of emptiness — `MergeExtent::proved_empty_key` — taken under a key whose head was trunk with no tracked and no untracked path. Without it such a reservation has no ending available at all: `Reservation::is_terminal` requires `!is_active()`, `ReservationLifecycle` leaves `Active` only at a checkpoint or a disposition, and a deleted worktree can never observe again, so the row stays an `active_constraint` with `edit_blocking_status: blocking` until a user runs `resolve`. The guard is a strict conjunction and every other liveness retains the reservation, including the prunable `OrphanCandidate` and the locked `Unavailable`: a retained dead row costs a reader one puzzled look, while retiring a live holder stops protecting its work in every session at once. An `Outstanding` orphan is retained too — it checkpointed a commit, and `alert::for_orphaned_outstanding` reports it with a `RecoverabilityVerdict` so the work can be recovered.
 
 Explicit `resolve --integrated-as` can release an active reservation without a
-checkpoint. The named commit must contain the live holder's resolved head and
-any existing claim branch tip. The holder's checkout must have no staged,
-unstaged, or untracked changes in the reservation's scopes. The commit must
-also be reachable from the reservation's target and from the repository
-trunk. The journal records `integrate_absent_holder` with the live head and the
-reason `holder_head_integrated`. For a verified absent holder, the journal
-records the last clean work head with the reason
-`holder_absent_and_head_integrated`.
+checkpoint. The named commit must be reachable from the reservation's target
+proof commit and the repository trunk. It must contain the clean work head and
+any existing claim branch tip.
+
+`HolderIntegration::observe_work_head` in `reservation/absent_holder.rs` creates
+a `CleanHolderHead` from a verified observation. For a live holder, it reads
+status at the current worktree path and reads HEAD from Git again after status.
+It uses `HolderScopeChanges::for_scopes` to compare Git path bytes. A non-UTF-8
+path outside every scope does not prevent recovery. A rename across a scope
+boundary counts as a change. For a verified absent holder, it uses the last
+recorded clean work head.
+
+`validate_absent_holder_integration` in `recovery.rs` repeats the observation on
+each attempt, including the attempt under the ledger lock. A changed HEAD, a
+scoped change, or a locked or unverifiable registration requires a checkpoint.
+A Git read failure returns `RecoveryRejection::Git`.
+
+Reconciliation can record a new clean HEAD before recovery validates it.
+The test for a newer live HEAD uses a sibling claim to keep the reservation
+active through reconciliation.
+
+The journal records `integrate_absent_holder` with `HolderIntegration` evidence.
+It records `holder_head_integrated` for a live holder and
+`holder_absent_and_head_integrated` for a verified absent holder. Replay checks
+the absent holder's work head against its recorded observation.
 
 `edit_blocking_status` is computed, never stored. `Reservation::edit_blocking_status()` is a `const` projection of lifecycle — `Active` blocks, `Outstanding` defers to its integration evidence, `Released` is `Clear` unconditionally — and the blocking filter runs before either identity predicate, so a clear holder is dropped before foreignness is consulted. The journalled `edit_blocking_status` field is recorded for audit and is not authoritative on replay: a journalled `Released` + `Blocking` contradiction replays to an effective `Clear`.
 
@@ -625,7 +642,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 | `CURRENT_PROJECTION_SCHEMA_VERSION` | 3, independent of the journal's 2 |
 | `REPLAY_CHECKPOINT_INTERVAL_BYTES` | 256 KiB folded past the replay's start before the checkpoint is rewritten |
 | `REPLAY_CHECKPOINT_INTERVAL_RECORDS` | 256 records folded past the replay's start before the checkpoint is rewritten |
-| `FOLD_FORMAT_VERSION` | 3 |
+| `FOLD_FORMAT_VERSION` | 10 |
 | `JOURNAL_COMPACTION_THRESHOLD_BYTES` | 16 MiB of superseded merge extent observations before a transaction compacts the journal, and 16 MiB appended past a failed automatic attempt before the next |
 | `MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES` | 256 JSON-content bytes |
 
