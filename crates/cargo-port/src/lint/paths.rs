@@ -4,14 +4,24 @@ use std::path::Path;
 use sha2::Digest as _;
 
 use crate::cache_paths;
-#[cfg(test)]
+use crate::config::CargoPortConfig;
 use crate::constants::LINTS_CACHE_DIR;
 use crate::constants::LINTS_HISTORY_JSONL;
 use crate::constants::LINTS_LATEST_JSON;
 use crate::project::AbsolutePath;
 
 /// Canonical cache directory for all per-project lint status files.
-pub fn cache_root() -> AbsolutePath { cache_paths::lint_runs_root() }
+pub fn cache_root() -> AbsolutePath { lint_runs_root() }
+
+/// Cache root for lint runs keyed by project.
+fn lint_runs_root() -> AbsolutePath { cache_paths::app_cache_root().join(LINTS_CACHE_DIR).into() }
+
+/// Cache root for project lint runs under the supplied `CargoPortConfig`.
+pub(crate) fn lint_runs_root_for(cargo_port_config: &CargoPortConfig) -> AbsolutePath {
+    cache_paths::configured_app_cache_root_for(cargo_port_config)
+        .join(LINTS_CACHE_DIR)
+        .into()
+}
 
 #[cfg(test)]
 pub(super) fn assert_not_default_user_cache_root(cache_root: &Path) {
