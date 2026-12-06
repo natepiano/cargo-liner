@@ -86,10 +86,6 @@ impl DiskTreeTotals {
         change: ContributionChange,
     ) {
         let mut contribution = DirSizes::default();
-        let modified = match modified {
-            DiskModificationTime::Available(time) => Some(time),
-            DiskModificationTime::Unavailable => None,
-        };
         contribution.add_file(bytes, path, modified);
         let mut current = path.parent();
         while let Some(directory) = current {
