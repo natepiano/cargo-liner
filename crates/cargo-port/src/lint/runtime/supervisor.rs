@@ -400,7 +400,7 @@ pub(crate) fn read_status_from_disk(cache_root: &Path, project_root: &Path) -> C
             .rev()
             .find(|r| !matches!(r.status, LintRunStatus::Running))
     });
-    run.and_then(|run| CachedLintStatus::from_run(&run))
+    run.and_then(|run| CachedLintStatus::try_from(&run).ok())
         .unwrap_or_default()
 }
 
