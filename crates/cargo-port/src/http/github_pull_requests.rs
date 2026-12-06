@@ -2,6 +2,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::GithubAuthentication;
 use super::client::GithubViewerIdentity;
 use super::client::HttpClient;
 use super::client::HttpOutcome;
@@ -173,7 +174,10 @@ impl HttpClient {
         &self,
         owner_repo: OwnerRepo,
     ) -> HttpOutcome<PullRequestFetch> {
-        if !self.has_github_token() {
+        if matches!(
+            self.github_authentication(),
+            GithubAuthentication::Unauthenticated
+        ) {
             return (
                 Some(PullRequestFetch::Unavailable(
                     PullRequestUnavailableReason::Unauthenticated,
@@ -241,7 +245,10 @@ impl HttpClient {
         owner_repo: OwnerRepo,
         number: u32,
     ) -> HttpOutcome<PullRequestGoneReason> {
-        if !self.has_github_token() {
+        if matches!(
+            self.github_authentication(),
+            GithubAuthentication::Unauthenticated
+        ) {
             return (Some(PullRequestGoneReason::Unknown), None);
         }
         let query = pull_request_status_query(owner_repo.owner(), owner_repo.repo(), number);

@@ -433,6 +433,7 @@ pub(super) fn draw_disk_loading_transition_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::GithubAuthentication;
 
     fn test_project() -> RootItem {
         RootItem::Rust(RustProject::Package(Package {
@@ -446,7 +447,10 @@ mod tests {
     fn test_http_client_skips_host_github_auth() {
         let client = test_http_client();
 
-        assert!(!client.has_github_token());
+        assert!(matches!(
+            client.github_authentication(),
+            GithubAuthentication::Unauthenticated
+        ));
     }
 
     #[test]
