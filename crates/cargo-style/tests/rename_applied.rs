@@ -49,6 +49,7 @@ enum RenamePolicy {
 enum LedgerFixture {
     Main,
     BeforeSync,
+    MissingSyncedCommit,
     MalformedRules,
     MalformedFindingIds,
 }
@@ -58,6 +59,7 @@ impl LedgerFixture {
         match self {
             Self::Main => "ledger.sqlite",
             Self::BeforeSync => "before_sync.sqlite",
+            Self::MissingSyncedCommit => "missing_synced_commit.sqlite",
             Self::MalformedRules => "malformed_rules.sqlite",
             Self::MalformedFindingIds => "malformed_finding_ids.sqlite",
         }
@@ -73,11 +75,20 @@ struct AppliedRequest {
 
 #[derive(Deserialize)]
 struct OracleAnswers {
-    synced_tip:           String,
-    requests:             Vec<AppliedRequest>,
-    failures:             Vec<FailureCase>,
-    proof_target:         ProofTargetCase,
-    companion_admissions: BTreeMap<String, Value>,
+    synced_tip:            String,
+    requests:              Vec<AppliedRequest>,
+    failures:              Vec<FailureCase>,
+    proof_target:          ProofTargetCase,
+    companion_admissions:  BTreeMap<String, Value>,
+    missing_synced_commit: RenameWithoutSyncedCommit,
+}
+
+#[derive(Deserialize)]
+struct RenameWithoutSyncedCommit {
+    id:         String,
+    checkpoint: String,
+    synced_tip: String,
+    applied:    Value,
 }
 
 #[derive(Deserialize)]
@@ -122,7 +133,37 @@ fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
     }
     assert_proof_target(root, &oracle.proof_target, &oracle.synced_tip)?;
     assert_proofs_before_sync(root, &oracle.proof_target)?;
+    assert_rename_without_synced_commit(root, &oracle.missing_synced_commit)?;
     assert_companion_admissions(root, &oracle.companion_admissions, &oracle.synced_tip)
+}
+
+fn assert_rename_without_synced_commit(
+    root: &Path,
+    case: &RenameWithoutSyncedCommit,
+) -> TestResult<()> {
+    let output = finding(
+        root,
+        &LedgerFixture::MissingSyncedCommit,
+        &RenamePolicy::Supplied,
+        &[&case.id],
+        &["--rename-only", "--rename-target", &case.checkpoint],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["observed"]["synced_tip"], case.synced_tip);
+    let finding = &reply["findings"][0];
+    assert_eq!(finding["id"], case.id);
+    assert_eq!(finding["rename_applied"], case.applied);
+    assert_eq!(
+        finding["rename_admission"]["status"],
+        "non_local_reference_companion"
+    );
+    assert!(finding.get("footprint").is_none());
+    Ok(())
 }
 
 fn assert_proofs_before_sync(root: &Path, case: &ProofTargetCase) -> TestResult<()> {

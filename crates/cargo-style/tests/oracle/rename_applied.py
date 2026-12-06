@@ -536,6 +536,25 @@ def malformed_ticket_requests(root: Path, repo: Path, revisions: dict[Revision, 
     return requests
 
 
+def rename_without_synced_commit(root: Path, database: Path, checkpoint: str, identity: str) -> dict[str, object]:
+    """Keep the checkpoint and record a synced commit absent from the checkout."""
+    repo = root / "repo"
+    missing_tip = "a" * 40
+    absent = subprocess.run(("git", "-C", str(repo), "cat-file", "-e", f"{missing_tip}^{{commit}}"),
+                            capture_output=True, check=False)
+    assert absent.returncode != 0
+    copy = root / "missing_synced_commit.sqlite"
+    with (closing(sqlite3.connect(database)) as original,
+          closing(sqlite3.connect(copy)) as target, target):
+        original.backup(target)
+        target.execute("UPDATE sync SET tip=? WHERE id=1", (missing_tip,))
+    with Ledger(repo, copy, access=LedgerAccess.READ_ONLY) as ledger:
+        evidence = ledger._built_check(ledger._held(identity), checkpoint)
+        assert isinstance(evidence.outcome, renames.AppliedInCode), evidence
+    return {"id": identity, "checkpoint": checkpoint, "synced_tip": missing_tip,
+            "applied": result_value(evidence.outcome)}
+
+
 def main(root: Path) -> None:
     repo, database = root / "repo", root / "ledger.sqlite"
     policy = root / "rename_policy.toml"
@@ -567,6 +586,12 @@ def main(root: Path) -> None:
     linked = cases.add(Finding("reverted linked rename", REVERTED_PATH, LOCAL.splitlines()[1], "no_applied_check"))
     cases.tickets.extend((Ticket("reverted-direct", (direct,), checkpoint=Revision.BEFORE_REVERT),
                           Ticket("reverted-linked", (linked,), checkpoint=Revision.BEFORE_REVERT)))
+    owner_path = "src/owner.rs"
+    owner_source = "struct Owner { old: usize }"
+    cases.source(owner_path, owner_source, owner_source.replace("old", "fresh"))
+    owner = cases.add(Finding("qualified rename at checkpoint", owner_path, owner_source, "applied_in_code",
+                              line=1, before="Owner::old", after="Owner::fresh", build_ticket="owner"))
+    cases.tickets.append(Ticket("owner", (owner,), state="checkpointed"))
     revisions = source_revisions(repo, cases)
     with Ledger(repo, database):
         pass
@@ -595,8 +620,10 @@ def main(root: Path) -> None:
     proof_target = {"commit": target, "targeted": targeted, "reverted": reverted,
                     "target_fingerprint": hashlib.sha256(EDITED.encode()).hexdigest(),
                     "tip_fingerprint": hashlib.sha256(LOCAL.encode()).hexdigest()}
+    missing_synced_commit = rename_without_synced_commit(root, database, tip, owner)
     print(json.dumps({"synced_tip": tip, "requests": requests, "failures": failures, "proof_target": proof_target,
-                      "companion_admissions": admissions}, sort_keys=True))
+                      "companion_admissions": admissions, "missing_synced_commit": missing_synced_commit},
+                     sort_keys=True))
 
 
 if __name__ == "__main__":

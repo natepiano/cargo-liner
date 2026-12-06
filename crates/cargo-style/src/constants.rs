@@ -18,6 +18,8 @@ pub(crate) const COVERAGE_SUBCOMMAND: &str = "coverage";
 pub(crate) const FINDING_APPROVALS_FLAG: &str = "--approvals";
 /// The flag that selects a base commit for finding footprint searches.
 pub(crate) const FINDING_BASE_FLAG: &str = "--base";
+/// Request rename admission and applied proofs without a footprint.
+pub(crate) const FINDING_RENAME_ONLY_FLAG: &str = "--rename-only";
 pub(crate) const FINDING_RENAME_POLICY_FLAG: &str = "--rename-policy";
 /// Select the target commit for rename admission and rename applied proofs.
 pub(crate) const FINDING_RENAME_TARGET_FLAG: &str = "--rename-target";
