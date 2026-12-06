@@ -65,6 +65,8 @@ use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
+use crate::project::ProjectTestCountScan;
+use crate::project::PullRequestInfoAccess;
 use crate::project::RepoInfo;
 use crate::project::RootItem;
 use crate::project::RustInfo;
@@ -1049,9 +1051,13 @@ impl ProjectList {
     ) -> Option<&ProjectPrInfo> {
         self.roots.values().find_map(|entry| {
             let url = self.fetch_url_for(entry.root_item.path())?;
-            (ci::parse_owner_repo(&url).as_ref() == Some(owner_repo))
-                .then(|| entry.git_repo.as_ref()?.pr_data.info())
-                .flatten()
+            if ci::parse_owner_repo(&url).as_ref() != Some(owner_repo) {
+                return None;
+            }
+            match entry.git_repo.as_ref()?.pr_data.info() {
+                PullRequestInfoAccess::Available(info) => Some(info),
+                PullRequestInfoAccess::NoCachedResult => None,
+            }
         })
     }
 
@@ -2839,7 +2845,7 @@ impl ProjectList {
         for (path, counts) in entries {
             match self.at_path_mut(path.as_path()) {
                 ProjectPathLookup::Found(project) => {
-                    project.test_counts = Some(counts);
+                    project.test_counts = ProjectTestCountScan::Counted(counts);
                 },
                 ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => {},
             }

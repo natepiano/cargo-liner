@@ -36,6 +36,7 @@ use super::Local;
 use super::Mutex;
 use super::Ordering;
 use super::Path;
+use super::PauseState;
 use super::Read;
 use super::Sender;
 use super::Stdio;
@@ -47,12 +48,11 @@ use super::io;
 use super::io::ErrorKind;
 use super::paths;
 use super::project_still_runnable;
-use super::read_status_from_disk;
 use super::status;
-use super::supervisor::PauseState;
 use super::thread;
 #[cfg(all(test, not(windows)))]
 use crate::constants::ENVRC;
+use crate::lint;
 use crate::lint::LintCommandDuration;
 use crate::lint::LintCommandExitCode;
 use crate::lint::LintRunDuration;
@@ -278,7 +278,7 @@ impl Drop for RunFinalizeGuard<'_> {
     fn drop(&mut self) {
         match clear_latest_if_running_under(self.cache_root, self.project_root) {
             Ok(LatestRunCleanup::Cleared) => self.publish(
-                read_status_from_disk(self.cache_root, self.project_root).into_lint_status(),
+                lint::read_status_from_disk(self.cache_root, self.project_root).into_lint_status(),
             ),
             Ok(LatestRunCleanup::Retained) | Err(_) => {},
         }
@@ -1328,7 +1328,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            read_status_from_disk(cache_dir.path(), project_dir.path()),
+            lint::read_status_from_disk(cache_dir.path(), project_dir.path()),
             CachedLintStatus::NoLog
         ));
     }

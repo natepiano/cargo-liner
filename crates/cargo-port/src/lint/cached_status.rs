@@ -1,14 +1,21 @@
+use std::path::Path;
 use std::time::SystemTime;
 
 use chrono::DateTime;
 use chrono::FixedOffset;
 use tui_pane::parse_rfc3339_timestamp;
 
+use super::artifacts;
+use super::artifacts::LatestLintRecord;
+use super::paths;
 use super::run::LintRun;
 use super::run::LintRunFinishTime;
 use super::run::LintRunStatus;
+use super::runtime;
 use super::status::LintStatus;
 use crate::config::DiscoveryLint;
+use crate::constants::LINTS_HISTORY_JSONL;
+use crate::constants::LINTS_LATEST_JSON;
 
 /// Outcome of a terminal lint run, independent of its timestamps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,6 +216,36 @@ fn compare_source_freshness(
     }
 }
 
+/// Read a project's most recent terminal lint status from disk. Tries
+/// `latest.json` first, then falls back to the newest non-`Running` line
+/// from `history.jsonl`. A `Running` `latest.json` never counts as a terminal
+/// status, so the history fallback fires. When no process holds the project's
+/// run lock the marker belongs to a dead app and is cleared from disk, which
+/// lets cargo-port's own status read and displayed lint status discard a run
+/// that will never finish. A held lock means another cargo-port instance is
+/// running that lint now, so its marker stays.
+pub(crate) fn read_status_from_disk(cache_root: &Path, project_root: &Path) -> CachedLintStatus {
+    let project_dir = paths::project_dir_under(cache_root, project_root);
+    let terminal_latest = match artifacts::read_latest_file(&project_dir.join(LINTS_LATEST_JSON)) {
+        LatestLintRecord::Readable(run) if matches!(run.status, LintRunStatus::Running) => {
+            if !runtime::run_lock_is_held(cache_root, project_root) {
+                let _ = artifacts::clear_latest_under(cache_root, project_root);
+            }
+            None
+        },
+        LatestLintRecord::Readable(run) => Some(run),
+        LatestLintRecord::Unavailable => None,
+    };
+    let run = terminal_latest.or_else(|| {
+        artifacts::read_history_file(&project_dir.join(LINTS_HISTORY_JSONL))
+            .into_iter()
+            .rev()
+            .find(|r| !matches!(r.status, LintRunStatus::Running))
+    });
+    run.and_then(|run| CachedLintStatus::try_from(&run).ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -216,9 +253,13 @@ fn compare_source_freshness(
     reason = "Tests must panic when a value is incorrect."
 )]
 mod tests {
+    use std::fs::File;
     use std::time::Duration;
 
     use super::*;
+    use crate::constants::LINTS_RUN_LOCK;
+    use crate::lint::history;
+    use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::run::LintRunDuration;
     use crate::lint::status::parse_run;
 
@@ -232,6 +273,61 @@ mod tests {
             commands: Vec::new(),
             archive_bytes: 0,
         }
+    }
+
+    #[test]
+    fn hydration_keeps_the_running_marker_of_a_held_run() {
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let project_dir = tempfile::tempdir().expect("tempdir");
+        let lock_path =
+            paths::project_dir_under(cache_dir.path(), project_dir.path()).join(LINTS_RUN_LOCK);
+        let lock_dir = lock_path.parent().expect("project cache path");
+        std::fs::create_dir_all(lock_dir).expect("create project cache");
+        let foreign_lock = File::create(lock_path).expect("create lock file");
+        foreign_lock.try_lock().expect("hold the run lock");
+        runtime::write_latest_under(
+            cache_dir.path(),
+            project_dir.path(),
+            &run(LintRunStatus::Running),
+        )
+        .expect("write latest");
+
+        let _ = read_status_from_disk(cache_dir.path(), project_dir.path());
+
+        assert!(
+            paths::latest_path_under(cache_dir.path(), project_dir.path()).exists(),
+            "another instance's in-flight marker must survive hydration"
+        );
+    }
+
+    #[test]
+    fn hydration_clears_stranded_running_and_falls_back_to_history() {
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let project_dir = tempfile::tempdir().expect("tempdir");
+        history::append_history_under(
+            cache_dir.path(),
+            project_dir.path(),
+            &run(LintRunStatus::Failed),
+            CacheRetentionPolicy::Unlimited,
+        )
+        .expect("append history");
+        runtime::write_latest_under(
+            cache_dir.path(),
+            project_dir.path(),
+            &run(LintRunStatus::Running),
+        )
+        .expect("write latest");
+
+        let status = read_status_from_disk(cache_dir.path(), project_dir.path());
+
+        assert!(
+            matches!(status.into_lint_status(), LintStatus::Failed(_)),
+            "history fallback"
+        );
+        assert!(
+            !paths::latest_path_under(cache_dir.path(), project_dir.path()).exists(),
+            "a dead app's running marker should be cleared from disk on hydration"
+        );
     }
 
     #[test]

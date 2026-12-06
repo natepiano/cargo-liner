@@ -110,50 +110,6 @@ impl From<&Path> for AbsolutePath {
     fn from(path: &Path) -> Self { Self::from(path.to_path_buf()) }
 }
 
-/// Rewrite the verbatim `\\?\C:\…` form that [`std::fs::canonicalize`] returns
-/// on Windows back into the conventional `C:\…` form.
-///
-/// [`Prefix::VerbatimDisk`] never compares equal to [`Prefix::Disk`], so a
-/// verbatim path fails every prefix test against the conventional paths the
-/// rest of the program meets: the `C:\` mount points `Disks::mount_point`
-/// reports (`scan::project_storage` returns
-/// [`Unknown`](crate::scan::ProjectStorage::Unknown), and the project pane
-/// drops its Available row), the `dirs::home_dir` prefix
-/// [`home_relative_path`] strips, and the manifest paths `cargo metadata`
-/// prints. Storing the conventional form makes those comparisons work.
-///
-/// `std`'s filesystem calls re-apply the prefix internally for paths past
-/// `MAX_PATH`, so dropping it does not shorten the paths we can open.
-/// Identity on the other verbatim forms (`\\?\UNC\…`, `\\?\pipe\…`), which
-/// have no conventional spelling to rewrite to.
-#[cfg(windows)]
-fn strip_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
-    let mut components = path.components();
-    let Some(Component::Prefix(prefix)) = components.next() else {
-        return path;
-    };
-    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
-        return path;
-    };
-    let mut conventional = PathBuf::from(format!("{}:\\", char::from(drive)));
-    conventional.extend(components.filter(|component| !matches!(component, Component::RootDir)));
-    conventional
-}
-
-/// Rewrite a Unix-style absolute test path so it is absolute on the host
-/// platform. Fixtures spell paths as `/tmp/...`, but on Windows a leading slash
-/// carries no drive letter, so [`Path::is_absolute`] is `false` and the
-/// assertion in `From<PathBuf>` would fire. Prefixing a drive keeps a single
-/// fixture string valid on every platform. Identity on Unix.
-#[cfg(test)]
-pub(crate) fn normalize_test_path(path: &Path) -> PathBuf {
-    #[cfg(windows)]
-    if let Ok(rest) = path.strip_prefix("/") {
-        return Path::new("C:/").join(rest);
-    }
-    path.to_path_buf()
-}
-
 /// A display path for the UI (e.g. `~/rust/bevy`). Never used as a `HashMap` key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DisplayPath(String);
@@ -212,6 +168,50 @@ impl Display for PackageName {
 
 impl AsRef<str> for PackageName {
     fn as_ref(&self) -> &str { self.as_str() }
+}
+
+/// Rewrite the verbatim `\\?\C:\…` form that [`std::fs::canonicalize`] returns
+/// on Windows back into the conventional `C:\…` form.
+///
+/// [`Prefix::VerbatimDisk`] never compares equal to [`Prefix::Disk`], so a
+/// verbatim path fails every prefix test against the conventional paths the
+/// rest of the program meets: the `C:\` mount points `Disks::mount_point`
+/// reports (`scan::project_storage` returns
+/// [`Unknown`](crate::scan::ProjectStorage::Unknown), and the project pane
+/// drops its Available row), the `dirs::home_dir` prefix
+/// [`home_relative_path`] strips, and the manifest paths `cargo metadata`
+/// prints. Storing the conventional form makes those comparisons work.
+///
+/// `std`'s filesystem calls re-apply the prefix internally for paths past
+/// `MAX_PATH`, so dropping it does not shorten the paths we can open.
+/// Identity on the other verbatim forms (`\\?\UNC\…`, `\\?\pipe\…`), which
+/// have no conventional spelling to rewrite to.
+#[cfg(windows)]
+fn strip_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return path;
+    };
+    let Prefix::VerbatimDisk(drive) = prefix.kind() else {
+        return path;
+    };
+    let mut conventional = PathBuf::from(format!("{}:\\", char::from(drive)));
+    conventional.extend(components.filter(|component| !matches!(component, Component::RootDir)));
+    conventional
+}
+
+/// Rewrite a Unix-style absolute test path so it is absolute on the host
+/// platform. Fixtures spell paths as `/tmp/...`, but on Windows a leading slash
+/// carries no drive letter, so [`Path::is_absolute`] is `false` and the
+/// assertion in `From<PathBuf>` would fire. Prefixing a drive keeps a single
+/// fixture string valid on every platform. Identity on Unix.
+#[cfg(test)]
+pub(crate) fn normalize_test_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(rest) = path.strip_prefix("/") {
+        return Path::new("C:/").join(rest);
+    }
+    path.to_path_buf()
 }
 
 /// Returns a `~/`-prefixed path if under the home directory, otherwise the absolute path.

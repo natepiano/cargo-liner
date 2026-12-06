@@ -34,6 +34,8 @@ use crate::project::ProjectPrInfo;
 use crate::project::ProjectPrUnavailable;
 use crate::project::PullRequestGoneReason;
 use crate::project::PullRequestInfo;
+use crate::project::PullRequestInfoAccess;
+use crate::project::PullRequestObservationTime;
 use crate::project::PullRequestState;
 use crate::project::PullRequestUnavailableReason;
 use crate::project::RepoInfo;
@@ -120,7 +122,10 @@ impl App {
                 let _ = sender.send(BackgroundMsg::RepoFetchQueued {
                     repo: owner_repo.clone(),
                 });
-                let stale = data.pr_data.info().cloned();
+                let stale = match data.pr_data.info() {
+                    PullRequestInfoAccess::Available(info) => Some(info.clone()),
+                    PullRequestInfoAccess::NoCachedResult => None,
+                };
                 let _ = sender.send(BackgroundMsg::PullRequests {
                     repo: owner_repo.clone(),
                     data: ProjectPrData::Loading(stale.clone()),
@@ -138,13 +143,13 @@ impl App {
                         ProjectPrData::Unavailable(ProjectPrUnavailable {
                             reason,
                             stale,
-                            fetched_at: None,
+                            fetched_at: PullRequestObservationTime::Unrecorded,
                         })
                     },
                     None => ProjectPrData::Unavailable(ProjectPrUnavailable {
                         reason: PullRequestUnavailableReason::Network,
                         stale,
-                        fetched_at: None,
+                        fetched_at: PullRequestObservationTime::Unrecorded,
                     }),
                 };
                 scan::store_cached_repo_data(&repo_cache, &owner_repo, data.clone());
@@ -837,9 +842,10 @@ fn store_polled_pull_request_data(repo_cache: &RepoCache, repo: &OwnerRepo, data
     scan::store_cached_repo_data(repo_cache, repo, cached_repo_data);
 }
 fn pull_request_still_checking(data: &ProjectPrData, number: u32) -> bool {
-    data.info().is_some_and(|project_pr_info| {
-        project_pr_info.open.iter().any(|pull_request| {
-            pull_request.number == number && pull_request.state == PullRequestState::ChecksFailing
-        })
+    let PullRequestInfoAccess::Available(project_pr_info) = data.info() else {
+        return false;
+    };
+    project_pr_info.open.iter().any(|pull_request| {
+        pull_request.number == number && pull_request.state == PullRequestState::ChecksFailing
     })
 }

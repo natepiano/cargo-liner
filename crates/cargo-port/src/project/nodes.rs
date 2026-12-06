@@ -3,6 +3,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use super::GitHubInfo;
 use super::constants::NOT_GIT;
 use super::git;
 use super::git::CheckoutInfo;
@@ -20,11 +21,10 @@ use super::git::LocalGitState;
 use super::git::RepoInfo;
 use super::git::WorktreeStatus;
 use super::info::DiskMeasurement;
-use super::info::GitHubInfo;
 use super::info::LanguageStats;
 use super::info::ProjectCiData;
 use super::info::ProjectPrData;
-use super::info::TestCounts;
+use super::info::ProjectTestCountScan;
 use super::info::Visibility;
 use super::info::WorktreeHealth;
 use super::paths;
@@ -103,7 +103,7 @@ pub(crate) struct ProjectInfo {
     pub disk:            DiskMeasurement,
     pub local_git_state: LocalGitState,
     pub language_stats:  Option<LanguageStats>,
-    pub test_counts:     Option<TestCounts>,
+    pub test_counts:     ProjectTestCountScan,
     pub visibility:      Visibility,
     pub worktree_health: WorktreeHealth,
     pub submodules:      Vec<Submodule>,
