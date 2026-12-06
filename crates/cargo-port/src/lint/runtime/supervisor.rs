@@ -50,7 +50,6 @@ use super::SupervisorMsg;
 use super::artifacts;
 use super::handle::DispatchedTrigger;
 use super::handle::LintChildOwnership;
-use super::handle::SpawnResult;
 use super::mpsc;
 use super::paths;
 use super::project;
@@ -478,6 +477,13 @@ impl WorkerContext {
             LintRunSchedule::Unscheduled
         }
     }
+}
+
+pub struct SpawnResult {
+    pub handle:            Option<RuntimeHandle>,
+    pub warning:           Option<String>,
+    #[cfg(test)]
+    pub(crate) supervisor: Option<JoinHandle<()>>,
 }
 
 pub fn spawn(
