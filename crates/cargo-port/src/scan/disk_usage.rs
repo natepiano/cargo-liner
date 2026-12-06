@@ -12,6 +12,7 @@ use walkdir::WalkDir;
 use super::BackgroundMsg;
 use super::background_workers;
 use super::cargo_metadata::StreamingScanContext;
+use super::disk_measurements::DiskModificationTime;
 use crate::config::ScanConfig;
 use crate::constants::CARGO_LOCK;
 use crate::constants::CARGO_TOML;
@@ -210,14 +211,19 @@ pub(crate) struct DirSizes {
 }
 
 impl DirSizes {
-    pub(super) fn add_file(&mut self, bytes: u64, file_path: &Path, modified: Option<SystemTime>) {
+    pub(super) fn add_file(
+        &mut self,
+        bytes: u64,
+        file_path: &Path,
+        modified: DiskModificationTime,
+    ) {
         self.total += bytes;
         if file_lives_under_target(file_path) {
             self.in_project_target += bytes;
         } else {
             self.in_project_non_target += bytes;
         }
-        if let Some(modified) = modified
+        if let DiskModificationTime::Available(modified) = modified
             && is_lint_source(file_path)
             && !file_in_excluded_dir(file_path)
         {
@@ -274,7 +280,7 @@ impl<'tree> DiskSizeAggregation<'tree> {
         }
     }
 
-    pub(super) fn add_file(&mut self, bytes: u64, path: &Path, modified: Option<SystemTime>) {
+    pub(super) fn add_file(&mut self, bytes: u64, path: &Path, modified: DiskModificationTime) {
         let mut current = path.parent();
         while let Some(directory) = current {
             if let Some(sizes) = self.totals.get_mut(directory) {
@@ -314,7 +320,7 @@ fn measure_dir_sizes_for_tree(tree: &DiskUsageTree) -> Vec<(AbsolutePath, DirSiz
         totals.add_file(
             hard_links.unseen_bytes(&metadata),
             entry.path(),
-            metadata.modified().ok(),
+            DiskModificationTime::from(&metadata),
         );
     }
     totals.finish()

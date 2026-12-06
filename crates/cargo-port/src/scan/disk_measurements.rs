@@ -211,9 +211,17 @@ struct DiskFileIdentity {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DiskModificationTime {
+pub(super) enum DiskModificationTime {
     Available(SystemTime),
     Unavailable,
+}
+
+impl From<&Metadata> for DiskModificationTime {
+    fn from(metadata: &Metadata) -> Self {
+        metadata
+            .modified()
+            .map_or(Self::Unavailable, Self::Available)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -501,10 +509,7 @@ impl From<&Metadata> for DiskFile {
     fn from(metadata: &Metadata) -> Self {
         Self {
             bytes:                 metadata.len(),
-            modified:              metadata.modified().map_or(
-                DiskModificationTime::Unavailable,
-                DiskModificationTime::Available,
-            ),
+            modified:              DiskModificationTime::from(metadata),
             #[cfg(unix)]
             identity:              DiskFileIdentity {
                 device: metadata.dev(),
