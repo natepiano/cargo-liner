@@ -47,6 +47,8 @@ use super::constants::GIT_STATUS_UNTRACKED_ALL_ARG;
 use super::constants::GIT_UNTRACKED_STATUS_CODE;
 use super::constants::GIT_VERIFY_ARG;
 use super::discovery;
+use super::discovery::CheckoutGitDirectory;
+use super::discovery::GitRepositoryRoot;
 use super::probes;
 use super::repo::RemoteInfo;
 use super::repo::RepoInfo;
@@ -236,7 +238,9 @@ impl CheckoutInfo {
     /// which is identical across siblings so probing it once at the
     /// `RepoInfo::get` call avoids redundant work.
     pub(crate) fn get(probe_path: &Path, local_main_branch: &ResolvedBranch) -> Option<Self> {
-        let repo_root = discovery::git_repo_root(probe_path)?;
+        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+            return None;
+        };
         let head = branches::resolve_head_state(&repo_root);
         let (status, refs) = std::thread::scope(|scope| {
             let status = scope.spawn(|| get_git_status(probe_path, &repo_root, &head));
@@ -312,7 +316,9 @@ pub(crate) struct CheckoutRefs {
 impl CheckoutRefs {
     /// Probe the fields of `CheckoutInfo` other than `status` for `probe_path`.
     pub(crate) fn get(probe_path: &Path, local_main_branch: &ResolvedBranch) -> Option<Self> {
-        let repo_root = discovery::git_repo_root(probe_path)?;
+        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+            return None;
+        };
         let head = branches::resolve_head_state(&repo_root);
         Some(Self::probe(&repo_root, head, local_main_branch))
     }
@@ -454,7 +460,9 @@ impl<'a> From<&'a str> for BisectVariable<'a> {
 /// non-bisecting path free of any subprocess spawn — git writes the file
 /// on `git bisect start` and removes it on `git bisect reset`.
 fn bisect_progress(repo_root: &Path) -> Option<BisectProgress> {
-    let git_dir = discovery::resolve_git_dir(repo_root)?;
+    let CheckoutGitDirectory::Resolved(git_dir) = discovery::resolve_git_dir(repo_root) else {
+        return None;
+    };
     if !git_dir.as_path().join(GIT_BISECT_START_FILE).exists() {
         return None;
     }

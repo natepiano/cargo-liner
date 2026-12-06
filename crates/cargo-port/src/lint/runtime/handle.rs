@@ -14,6 +14,12 @@ use super::StdSender;
 use super::supervisor::DispatchedTrigger;
 use super::supervisor::PauseState;
 
+#[derive(Clone, Copy)]
+pub enum StartupLintRequestTime {
+    AtRequest,
+    SourceChangedAt(SystemTime),
+}
+
 #[derive(Clone)]
 pub struct RuntimeHandle {
     pub(super) supervisor_sender: StdSender<SupervisorMsg>,
@@ -89,14 +95,13 @@ impl RuntimeHandle {
     /// immediate discovery). Routed through the same `LintTriggered` path as
     /// watcher events so the worker debounces and coalesces it normally.
     ///
-    /// `source_changed_at` is the newest source mtime the check found. Another
-    /// cargo-port instance's in-flight run that started after it already lints
-    /// the change, so a worker waiting on that run adopts its result instead of
-    /// linting again. `None` requests the lint as of now.
+    /// `SourceChangedAt` carries the newest source mtime from the check.
+    /// The worker can adopt a foreign run that started after that change.
+    /// `AtRequest` uses the time when the handle sends the request.
     pub fn request_startup_lint(
         &self,
         project_root: AbsolutePath,
-        source_changed_at: Option<SystemTime>,
+        request_time: StartupLintRequestTime,
     ) {
         let event = LintTriggerEvent {
             project_root,
@@ -104,7 +109,7 @@ impl RuntimeHandle {
             event_kind: LintEventKind::CreateOrModify,
         };
         let _ = self.supervisor_sender.send(SupervisorMsg::LintTriggered {
-            trigger: DispatchedTrigger::changed_at(event, source_changed_at),
+            trigger: DispatchedTrigger::changed_at(event, request_time),
         });
     }
 }
@@ -139,4 +144,9 @@ pub(super) enum SupervisorMsg {
     },
 }
 
-pub(super) type ChildSlot = Arc<Mutex<Option<Child>>>;
+pub(super) enum LintChildOwnership {
+    Idle,
+    Running(Child),
+}
+
+pub(super) type ChildSlot = Arc<Mutex<LintChildOwnership>>;

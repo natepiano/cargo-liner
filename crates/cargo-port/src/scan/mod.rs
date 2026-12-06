@@ -15,6 +15,8 @@ mod pending_work;
 mod test_counts;
 mod tree;
 pub(crate) use background::BackgroundMsg;
+pub(crate) use background::DetailRelevance;
+pub(crate) use background::RepositoryDescription;
 pub(crate) use background::cache_dir;
 pub(crate) use background::emit_git_info;
 pub(crate) use background::emit_service_recovered;

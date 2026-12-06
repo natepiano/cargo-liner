@@ -10,11 +10,13 @@ use tui_pane::TrackedItemActivity;
 use tui_pane::TrackedItemTiming;
 
 use super::constants::PR_CHECK_POLL_SECS;
+use crate::channel::Sender;
 use crate::ci;
 use crate::ci::OwnerRepo;
 use crate::http::HttpClient;
 use crate::http::PullRequestFetch;
 use crate::http::RepoMetadataAvailability;
+use crate::http::RepoMetadataDescription;
 use crate::http::ServiceSignal;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
@@ -44,6 +46,7 @@ use crate::scan::CiFetchResult;
 use crate::scan::RepoCache;
 use crate::scan::RepoCacheLookup;
 use crate::scan::RepoMetaInfo;
+use crate::scan::RepositoryDescription;
 use crate::tui::app::App;
 use crate::tui::app::tree_mutation::LeafReplacementOutcome;
 use crate::tui::panes::DetailCacheState;
@@ -94,7 +97,9 @@ impl App {
                         owner_repo.repo(),
                         ci_run_count,
                     );
-                    scan::emit_service_signal(&sender, signal);
+                    if let Some(signal) = signal {
+                        scan::emit_service_signal(&sender, signal);
+                    }
                     let (runs, github_total) = match ci_fetch_result {
                         CiFetchResult::Loaded { runs, github_total } => {
                             (runs, GithubRunCount::Known(github_total))
@@ -122,7 +127,9 @@ impl App {
                 });
                 let (pull_request_fetch, signal) =
                     client.fetch_open_pull_requests(owner_repo.clone());
-                scan::emit_service_signal(&sender, signal);
+                if let Some(signal) = signal {
+                    scan::emit_service_signal(&sender, signal);
+                }
                 data.pr_data = match pull_request_fetch {
                     Some(PullRequestFetch::Loaded(project_pr_info)) => {
                         ProjectPrData::Loaded(project_pr_info)
@@ -151,14 +158,7 @@ impl App {
                 repo: owner_repo.clone(),
                 data: data.pr_data,
             });
-            if let RepoMetadataAvailability::Loaded(RepoMetaInfo { stars, description }) = data.meta
-            {
-                let _ = sender.send(BackgroundMsg::RepoMeta {
-                    path,
-                    stars,
-                    description: description.into(),
-                });
-            }
+            emit_repo_metadata(&sender, path, data.meta);
             // Send `BackgroundMsg::RepoFetchComplete` from the always-run tail so
             // `net.github.repo_fetch_in_flight_mut` clears on cache hits too. The startup toast
             // handling in `handle_repo_fetch_complete` is a no-op for repositories never queued.
@@ -509,7 +509,9 @@ impl App {
                 thread::sleep(Duration::from_secs(PR_CHECK_POLL_SECS));
                 let (data, signal) =
                     fetch_pull_requests_for_check_poll(&client, &repo_cache, &repo);
-                scan::emit_service_signal(&sender, signal);
+                if let Some(signal) = signal {
+                    scan::emit_service_signal(&sender, signal);
+                }
                 let Some(data) = data else {
                     continue;
                 };
@@ -548,7 +550,9 @@ impl App {
             for pull_request in pull_requests {
                 let (reason, signal) =
                     client.fetch_pull_request_gone_reason(repo.clone(), pull_request.number);
-                scan::emit_service_signal(&sender, signal);
+                if let Some(signal) = signal {
+                    scan::emit_service_signal(&sender, signal);
+                }
                 let _ = sender.send(BackgroundMsg::PullRequestDisappeared {
                     repo: repo.clone(),
                     pull_request,
@@ -704,6 +708,24 @@ impl App {
             .iter()
             .find(|entry| entry.root_item.at_path(path).is_some())
             .and_then(|entry| entry.root_item.git_directory())
+    }
+}
+
+fn emit_repo_metadata(
+    sender: &Sender<BackgroundMsg>,
+    path: AbsolutePath,
+    metadata: RepoMetadataAvailability,
+) {
+    if let RepoMetadataAvailability::Loaded(RepoMetaInfo { stars, description }) = metadata {
+        let description = match description {
+            RepoMetadataDescription::NotProvided => RepositoryDescription::NotProvided,
+            RepoMetadataDescription::Text(text) => RepositoryDescription::Text(text),
+        };
+        let _ = sender.send(BackgroundMsg::RepoMeta {
+            path,
+            stars,
+            description,
+        });
     }
 }
 

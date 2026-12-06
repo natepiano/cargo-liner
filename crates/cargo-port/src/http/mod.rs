@@ -17,7 +17,6 @@ pub(crate) use client::ServiceKind;
 pub(crate) use client::ServiceSignal;
 pub(crate) use github_actions::RepoMetaInfo;
 pub(crate) use github_actions::RepoMetadataAvailability;
-#[cfg(test)]
 pub(crate) use github_actions::RepoMetadataDescription;
 pub(crate) use github_actions::WorkflowRunWindow;
 pub(crate) use github_auth::GithubAuthGap;

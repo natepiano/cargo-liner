@@ -44,6 +44,7 @@ pub use runs::CachedLintAvailability;
 pub use runs::LintRuns;
 pub use runtime::RegisterProjectRequest;
 pub use runtime::RuntimeHandle;
+pub use runtime::StartupLintRequestTime;
 pub use runtime::project_is_eligible;
 pub use runtime::spawn;
 pub use status::CachedLintStatus;

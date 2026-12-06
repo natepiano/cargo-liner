@@ -497,15 +497,29 @@ mod tests {
 
     use reqwest::StatusCode;
     use reqwest::header::HeaderMap;
+    use reqwest::header::HeaderName;
+    use reqwest::header::HeaderValue;
     use serde_json::json;
     use tokio::runtime::Handle;
 
     use super::*;
     use crate::test_support;
 
+    /// Build a `HeaderMap` from `(name, value)` pairs.
+    /// Panic on an invalid name or value so a typo fails the test.
+    fn header_map(entries: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in entries {
+            let header_name: HeaderName = (*name).parse().expect("test header name is valid");
+            let value = HeaderValue::from_str(value).expect("test header value is valid");
+            headers.insert(header_name, value);
+        }
+        headers
+    }
+
     #[test]
     fn rate_limit_headers_core_bucket_parsed() {
-        let headers = test_support::header_map(&[
+        let headers = header_map(&[
             ("x-ratelimit-resource", "core"),
             ("x-ratelimit-limit", "5000"),
             ("x-ratelimit-used", "42"),
@@ -522,7 +536,7 @@ mod tests {
 
     #[test]
     fn rate_limit_headers_graphql_bucket_parsed() {
-        let headers = test_support::header_map(&[
+        let headers = header_map(&[
             ("x-ratelimit-resource", "graphql"),
             ("x-ratelimit-limit", "5000"),
             ("x-ratelimit-used", "12"),
@@ -535,13 +549,13 @@ mod tests {
 
     #[test]
     fn rate_limit_headers_missing_are_none() {
-        let headers = test_support::header_map(&[("x-ratelimit-resource", "core")]);
+        let headers = header_map(&[("x-ratelimit-resource", "core")]);
         assert!(rate_limit::parse_rate_limit_headers(&headers).is_none());
     }
 
     #[test]
     fn rate_limit_headers_unknown_bucket_is_none() {
-        let headers = test_support::header_map(&[
+        let headers = header_map(&[
             ("x-ratelimit-resource", "search"),
             ("x-ratelimit-limit", "30"),
             ("x-ratelimit-used", "0"),
@@ -592,7 +606,7 @@ mod tests {
 
     #[test]
     fn github_rate_limit_disposition_on_403_with_zero_remaining() {
-        let headers = test_support::header_map(&[("x-ratelimit-remaining", "0")]);
+        let headers = header_map(&[("x-ratelimit-remaining", "0")]);
         assert_eq!(
             rate_limit::github_rate_limit_disposition(StatusCode::FORBIDDEN, &headers),
             RateLimitDisposition::ReportRefusal
@@ -601,7 +615,7 @@ mod tests {
 
     #[test]
     fn github_rate_limit_disposition_on_403_with_remaining() {
-        let headers = test_support::header_map(&[("x-ratelimit-remaining", "500")]);
+        let headers = header_map(&[("x-ratelimit-remaining", "500")]);
         assert_eq!(
             rate_limit::github_rate_limit_disposition(StatusCode::FORBIDDEN, &headers),
             RateLimitDisposition::ProcessResponse
@@ -610,7 +624,7 @@ mod tests {
 
     #[test]
     fn github_rate_limit_disposition_on_200() {
-        let headers = test_support::header_map(&[("x-ratelimit-remaining", "0")]);
+        let headers = header_map(&[("x-ratelimit-remaining", "0")]);
         assert_eq!(
             rate_limit::github_rate_limit_disposition(StatusCode::OK, &headers),
             RateLimitDisposition::ProcessResponse
@@ -622,15 +636,15 @@ mod tests {
         for (headers, expected) in [
             (HeaderMap::new(), RateLimitDisposition::ProcessResponse),
             (
-                test_support::header_map(&[("x-ratelimit-remaining", "invalid")]),
+                header_map(&[("x-ratelimit-remaining", "invalid")]),
                 RateLimitDisposition::ProcessResponse,
             ),
             (
-                test_support::header_map(&[("x-ratelimit-remaining", "18446744073709551616")]),
+                header_map(&[("x-ratelimit-remaining", "18446744073709551616")]),
                 RateLimitDisposition::ProcessResponse,
             ),
             (
-                test_support::header_map(&[("x-ratelimit-remaining", "00")]),
+                header_map(&[("x-ratelimit-remaining", "00")]),
                 RateLimitDisposition::ReportRefusal,
             ),
         ] {

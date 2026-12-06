@@ -238,7 +238,9 @@ fn fetch_project_details(req: ProjectDetailRequest<'_>, enrichment_jobs: Vec<imp
             name: name.to_string(),
         });
         let (info, signal) = client.fetch_crates_io_info(name);
-        emit_service_signal(sender, signal);
+        if let Some(signal) = signal {
+            emit_service_signal(sender, signal);
+        }
         if let Some(info) = info {
             let _ = sender.send(BackgroundMsg::CratesIoVersion {
                 path:    abs.clone(),

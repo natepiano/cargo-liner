@@ -10,6 +10,7 @@ use super::list;
 use crate::project::AbsolutePath;
 use crate::project::MemberGroup;
 use crate::project::Package;
+use crate::project::PrimaryWorktreeIdentity;
 use crate::project::ProjectEntry;
 use crate::project::ProjectFields;
 use crate::project::RootItem;
@@ -233,13 +234,13 @@ pub(super) fn try_attach_worktree(
     }
 }
 
-fn item_worktree_identity(item: &RootItem) -> Option<&AbsolutePath> {
+fn item_worktree_identity(item: &RootItem) -> PrimaryWorktreeIdentity<'_> {
     match item {
         RootItem::Rust(p) => p.worktree_status().primary_root(),
         RootItem::Worktrees(worktree_group) => {
             worktree_group.primary.worktree_status().primary_root()
         },
-        RootItem::NonRust(_) => None,
+        RootItem::NonRust(_) => PrimaryWorktreeIdentity::NotDetected,
     }
 }
 
@@ -265,7 +266,9 @@ pub(super) fn find_matching_worktree_container(
             if index == linked_index {
                 return None;
             }
-            (item_worktree_identity(&project_entry.root_item) == Some(identity)).then_some(index)
+            (item_worktree_identity(&project_entry.root_item)
+                == PrimaryWorktreeIdentity::At(identity))
+            .then_some(index)
         })
 }
 

@@ -42,6 +42,7 @@ use super::Sender;
 use super::Stdio;
 use super::artifacts;
 use super::cache_size_index;
+use super::handle::LintChildOwnership;
 use super::history;
 use super::io;
 use super::io::ErrorKind;
@@ -833,7 +834,7 @@ fn run_command(
             let stdout = child.stdout.take();
             let stderr = child.stderr.take();
             if let Ok(mut slot) = child_slot.lock() {
-                *slot = Some(child);
+                *slot = LintChildOwnership::Running(child);
             }
             let stdout_reporter = context.reporter.clone();
             let stdout_join =
@@ -848,9 +849,13 @@ fn run_command(
             // `FILE_LOCK_WAIT_MARKER` state so `LintRunPhase::Blocked` cannot
             // outlive the command.
             context.reporter.clear();
-            let taken = child_slot.lock().ok().and_then(|mut slot| slot.take());
+            let taken = child_slot
+                .lock()
+                .map_or(LintChildOwnership::Idle, |mut slot| {
+                    std::mem::replace(&mut *slot, LintChildOwnership::Idle)
+                });
             match taken {
-                Some(mut child) => match child.wait() {
+                LintChildOwnership::Running(mut child) => match child.wait() {
                     Ok(status) => (
                         CommandOutcome::from(status),
                         status.code().map_or(
@@ -869,7 +874,7 @@ fn run_command(
                         .into_bytes(),
                     ),
                 },
-                None => (
+                LintChildOwnership::Idle => (
                     CommandOutcome::Failed,
                     CommandTermination::ChildUnavailable,
                     bytes,
@@ -962,7 +967,7 @@ mod tests {
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &tx,
-            &Arc::new(Mutex::new(None)),
+            &Arc::new(Mutex::new(LintChildOwnership::Idle)),
             LintRunOrigin::Normal,
         )
         .expect("run commands");
@@ -1023,7 +1028,7 @@ mod tests {
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &tx,
-            &Arc::new(Mutex::new(None)),
+            &Arc::new(Mutex::new(LintChildOwnership::Idle)),
             LintRunOrigin::Normal,
         )
         .expect("run commands");
@@ -1233,7 +1238,7 @@ mod tests {
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &background_tx,
-            &Arc::new(Mutex::new(None)),
+            &Arc::new(Mutex::new(LintChildOwnership::Idle)),
             LintRunOrigin::Normal,
         )
         .expect("run commands");
@@ -1286,7 +1291,7 @@ mod tests {
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &tx,
-            &Arc::new(Mutex::new(None)),
+            &Arc::new(Mutex::new(LintChildOwnership::Idle)),
             LintRunOrigin::Normal,
         )
         .expect("run commands");
@@ -1356,7 +1361,7 @@ mod tests {
             },
             &Arc::new(Mutex::new(HashMap::new())),
             &tx,
-            &Arc::new(Mutex::new(None)),
+            &Arc::new(Mutex::new(LintChildOwnership::Idle)),
             LintRunOrigin::Normal,
         )
         .expect("run commands");

@@ -13,6 +13,7 @@ use crate::config::CratesIoReleaseGroupConfig;
 use crate::config::WorkspaceMemberInclusion;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::GitRepositoryRoot;
 use crate::project::Package;
 use crate::project::ProjectFields;
 use crate::project::RootItem;
@@ -155,7 +156,9 @@ impl App {
                 for (name, paths) in bucket {
                     let _ = sender.send(BackgroundMsg::CratesIoFetchQueued { name: name.clone() });
                     let (info, signal) = client.fetch_crates_io_info(&name);
-                    scan::emit_service_signal(&sender, signal);
+                    if let Some(signal) = signal {
+                        scan::emit_service_signal(&sender, signal);
+                    }
                     if let Some(info) = info {
                         for path in paths {
                             let _ = sender.send(BackgroundMsg::CratesIoVersion {
@@ -181,7 +184,7 @@ impl App {
         let mut projects_by_repo: HashMap<AbsolutePath, Vec<AbsolutePath>> = HashMap::new();
         self.project_list.for_each_leaf_path(|path, _| {
             let abs_path = AbsolutePath::from(path);
-            let Some(repo_root) = project::git_repo_root(&abs_path) else {
+            let GitRepositoryRoot::Detected(repo_root) = project::git_repo_root(&abs_path) else {
                 return;
             };
             projects_by_repo

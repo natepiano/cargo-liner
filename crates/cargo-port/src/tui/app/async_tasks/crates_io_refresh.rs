@@ -74,7 +74,9 @@ impl App {
         let client = self.net.http_client();
         rayon::spawn(move || {
             let (info, signal) = client.fetch_crates_io_info(&crates_io_refresh_target.name);
-            scan::emit_service_signal(&sender, signal);
+            if let Some(signal) = signal {
+                scan::emit_service_signal(&sender, signal);
+            }
             let Some(info) = info else {
                 return;
             };

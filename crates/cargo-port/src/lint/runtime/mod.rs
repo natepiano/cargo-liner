@@ -38,6 +38,7 @@ use command::run_commands_for_project;
 pub(super) use command::write_latest_under;
 use handle::ChildSlot;
 pub use handle::RuntimeHandle;
+pub use handle::StartupLintRequestTime;
 use handle::SupervisorMsg;
 pub use request::RegisterProjectRequest;
 pub use request::project_is_eligible;

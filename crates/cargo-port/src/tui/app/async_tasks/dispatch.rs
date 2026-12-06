@@ -12,6 +12,8 @@ use crate::project::RootItem;
 use crate::project::Submodule;
 use crate::project::Visibility;
 use crate::scan::BackgroundMsg;
+use crate::scan::DetailRelevance;
+use crate::scan::RepositoryDescription;
 use crate::tui::app::App;
 use crate::tui::app::ProjectListPresentation;
 use crate::tui::app::RowPresentationState;
@@ -24,23 +26,13 @@ use crate::tui::project_list_state::ProjectList;
 use crate::tui::sccache;
 
 impl App {
-    /// Bump `data_generation` only when a background message can change
-    /// what the currently-selected detail set would render.
-    ///
-    /// Two-stage filter:
-    /// 1. **Type-level (compile-time enforced):** `BackgroundMsg::detail_relevance` is exhaustive
-    ///    on every variant. Variants whose data flows into the detail set return `Some(path)`;
-    ///    variants for service signals, fetch lifecycle, or batched paths return `None`. Adding a
-    ///    new variant without classifying it is a build error.
-    /// 2. **Runtime (data-dependent):** even a detail-relevant message may target a project that
-    ///    isn't selected. `detail_path_is_affected` compares the message's path against the current
-    ///    selection.
-    ///
-    /// Removing this filter (or widening it via `path()`) reintroduces
-    /// the regression where every watcher tick invalidates the
-    /// detail-pane cache and reduces it to a no-op during scroll.
+    /// Use `BackgroundMsg::detail_relevance` to find messages that affect detail per path.
+    /// Batch handlers invalidate detail separately.
+    /// `detail_path_is_affected` compares the message path with the current selection.
+    /// Using `path()` here would let unrelated watcher messages invalidate the detail cache.
+    /// The filter keeps the cache effective during scroll.
     pub(super) fn update_generations_for_msg(&mut self, msg: &BackgroundMsg) {
-        if let Some(path) = msg.detail_relevance()
+        if let DetailRelevance::AffectsPath(path) = msg.detail_relevance()
             && self.detail_path_is_affected(path)
         {
             self.scan.bump_generation();
@@ -283,9 +275,14 @@ impl App {
                 path,
                 stars,
                 description,
-            } => self
-                .project_list
-                .handle_repo_meta(path.as_path(), stars, description),
+            } => {
+                let description = match description {
+                    RepositoryDescription::NotProvided => None,
+                    RepositoryDescription::Text(text) => Some(text),
+                };
+                self.project_list
+                    .handle_repo_meta(path.as_path(), stars, description);
+            },
             BackgroundMsg::ScanResult {
                 projects,
                 disk_entries,

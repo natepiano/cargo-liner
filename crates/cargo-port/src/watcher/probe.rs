@@ -14,6 +14,7 @@ use crate::constants::GIT_DIR;
 use crate::http::HttpClient;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::GitRepositoryRoot;
 use crate::project::RootItem;
 use crate::project::RootItem::NonRust;
 use crate::scan;
@@ -81,7 +82,10 @@ fn project_probe_outcome(item: &RootItem) -> FolderProbeOutcome {
     FolderProbeOutcome::Project(WatchRequest {
         project_label: item.path().to_string(),
         abs_path:      item.path().clone(),
-        repo_root:     project::git_repo_root(item.path()),
+        repo_root:     match project::git_repo_root(item.path()) {
+            GitRepositoryRoot::Detected(root) => Some(root),
+            GitRepositoryRoot::NotDetected => None,
+        },
     })
 }
 

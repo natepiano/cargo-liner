@@ -35,6 +35,16 @@ use crate::project::WorkspaceMetadata;
 use crate::sccache::SccacheSummary;
 use crate::sccache::StatsResult as SccacheStatsResult;
 
+pub(crate) enum DetailRelevance<'a> {
+    AffectsPath(&'a Path),
+    NoPerPathInvalidation,
+}
+
+pub(crate) enum RepositoryDescription {
+    NotProvided,
+    Text(String),
+}
+
 /// Messages sent from background threads to the main event loop.
 #[derive(strum::IntoStaticStr)]
 pub(crate) enum BackgroundMsg {
@@ -129,7 +139,7 @@ pub(crate) enum BackgroundMsg {
     RepoMeta {
         path:        AbsolutePath,
         stars:       u64,
-        description: Option<String>,
+        description: RepositoryDescription,
     },
     /// Open pull requests authored by the current GitHub user for a repo.
     PullRequests {
@@ -257,20 +267,12 @@ pub(crate) enum BackgroundMsg {
 }
 
 impl BackgroundMsg {
-    /// If this message can change what the detail pane would render for a
-    /// project at some path, return that path. Otherwise return `None`.
-    ///
-    /// This is exhaustive on every variant *by design* — adding a new
-    /// `BackgroundMsg` without classifying it here is a compile error.
-    /// That's the type-level guarantee: invalidation policy can't drift
-    /// out of sync with the message catalog.
-    ///
-    /// "Affects detail" means the message could change a field in
-    /// `PaneDataStore`'s built detail set (`package`, `git`, `targets`,
-    /// `ci`, `lints`). Service-level signals, fetch lifecycle, and batch
-    /// notifications that are processed via dedicated paths return
-    /// `None` — they invalidate via their own routes (or don't need to).
-    pub(crate) fn detail_relevance(&self) -> Option<&Path> {
+    /// Classify each `BackgroundMsg` for detail invalidation.
+    /// The exhaustive match requires a classification for each new variant.
+    /// `AffectsPath` identifies data that can change package, Git, target, CI or lint detail.
+    /// `NoPerPathInvalidation` covers separate invalidation routes and messages that leave detail
+    /// unchanged.
+    pub(crate) fn detail_relevance(&self) -> DetailRelevance<'_> {
         match self {
             // These `BackgroundMsg` variants return `path` for fields rendered
             // in the detail set.
@@ -284,18 +286,18 @@ impl BackgroundMsg {
             | Self::CratesIoVersion { path, .. }      // package.crates_io
             | Self::RepoMeta { path, .. }              // git.stars / git.description
             | Self::Submodules { path, .. }            // submodules detail
-            | Self::LintStartupStatus { path, .. } => Some(path.as_path()),
+            | Self::LintStartupStatus { path, .. } => DetailRelevance::AffectsPath(path.as_path()),
 
             // `ProjectDiscovered` and `ProjectRefreshed` return `RootItem::path`,
             // since changes can affect ahead/behind caches and package fields.
             Self::ProjectDiscovered { item }
-            | Self::ProjectRefreshed { item } => Some(item.path()),
+            | Self::ProjectRefreshed { item } => DetailRelevance::AffectsPath(item.path()),
 
             // `BackgroundMsg::CargoMetadata` and `BackgroundMsg::OutOfTreeTargetSize`
             // feed package and targets fields for every workspace member. They provide
             // `workspace_root`, so `detail_path_is_affected` widens the match to those members.
             Self::CargoMetadata { workspace_root, .. }
-            | Self::OutOfTreeTargetSize { workspace_root, .. } => Some(workspace_root.as_path()),
+            | Self::OutOfTreeTargetSize { workspace_root, .. } => DetailRelevance::AffectsPath(workspace_root.as_path()),
 
             // Wholesale tree replacement bumps `data_generation` via the
             // dedicated `apply_tree_build` / scan-result paths. No
@@ -356,7 +358,7 @@ impl BackgroundMsg {
             | Self::ServiceRateLimited { .. }
             // `AppearanceChanged` swaps the active theme without sending
             // per-project detail data.
-            | Self::AppearanceChanged(_) => None,
+            | Self::AppearanceChanged(_) => DetailRelevance::NoPerPathInvalidation,
         }
     }
 }
@@ -383,12 +385,11 @@ pub(super) const fn combine_service_signal(
     }
 }
 
-pub(crate) fn emit_service_signal(sender: &Sender<BackgroundMsg>, signal: Option<ServiceSignal>) {
+pub(crate) fn emit_service_signal(sender: &Sender<BackgroundMsg>, signal: ServiceSignal) {
     let msg = match signal {
-        Some(ServiceSignal::Reachable(service)) => BackgroundMsg::ServiceReachable { service },
-        Some(ServiceSignal::Unreachable(service)) => BackgroundMsg::ServiceUnreachable { service },
-        Some(ServiceSignal::RateLimited(service)) => BackgroundMsg::ServiceRateLimited { service },
-        None => return,
+        ServiceSignal::Reachable(service) => BackgroundMsg::ServiceReachable { service },
+        ServiceSignal::Unreachable(service) => BackgroundMsg::ServiceUnreachable { service },
+        ServiceSignal::RateLimited(service) => BackgroundMsg::ServiceRateLimited { service },
     };
     let _ = sender.send(msg);
 }

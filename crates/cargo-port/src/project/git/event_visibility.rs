@@ -21,6 +21,7 @@ use super::constants::GIT_PATH_ARG;
 use super::constants::GIT_SHOW_ORIGIN_ARG;
 use super::constants::GIT_TYPE_BOOL_ARG;
 use super::discovery;
+use super::discovery::CommonGitDirectory;
 use super::support;
 use super::support::GitAnswer;
 use crate::project::AbsolutePath;
@@ -183,8 +184,11 @@ impl CheckoutEventVisibility {
                     .collect(),
             )
         });
-        let common_git_dir =
-            discovery::resolve_common_git_dir(root).unwrap_or_else(|| git_dir.clone());
+        let common_git_dir = match discovery::resolve_common_git_dir(root) {
+            CommonGitDirectory::Resolved(path) => path,
+            CommonGitDirectory::CheckoutDirectoryUnavailable
+            | CommonGitDirectory::UnreadableCommonPointer => git_dir.clone(),
+        };
         let global_file = match support::git_answer_logged(
             root,
             "watcher_global_ignore",

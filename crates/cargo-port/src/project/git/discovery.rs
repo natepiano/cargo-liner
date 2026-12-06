@@ -14,10 +14,9 @@ pub(crate) enum GitRepoPresence {
 impl GitRepoPresence {
     /// Find whether `project_dir` or one of its ancestors holds a `.git` entry.
     pub(crate) fn of(project_dir: &Path) -> Self {
-        if git_repo_root(project_dir).is_some() {
-            Self::InRepo
-        } else {
-            Self::OutsideRepo
+        match git_repo_root(project_dir) {
+            GitRepositoryRoot::Detected(_) => Self::InRepo,
+            GitRepositoryRoot::NotDetected => Self::OutsideRepo,
         }
     }
 
@@ -44,29 +43,42 @@ pub(crate) enum WorktreeStatus {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrimaryWorktreeIdentity<'a> {
+    /// The worktree classification did not identify a primary root.
+    NotDetected,
+    At(&'a AbsolutePath),
+}
+
 impl WorktreeStatus {
     pub(crate) const fn is_linked_worktree(&self) -> bool { matches!(self, Self::Linked { .. }) }
 
-    /// Canonical path of the primary repo root (where `.git/` is a
-    /// directory). For `NotGit` returns `None`; for both `Primary` and
-    /// `Linked` returns the primary repo's root.
-    pub(crate) const fn primary_root(&self) -> Option<&AbsolutePath> {
+    /// Return the canonical primary root for a `Primary` or `Linked` worktree.
+    pub(crate) const fn primary_root(&self) -> PrimaryWorktreeIdentity<'_> {
         match self {
-            Self::NotGit => None,
-            Self::Primary { root } => Some(root),
-            Self::Linked { primary } => Some(primary),
+            Self::NotGit => PrimaryWorktreeIdentity::NotDetected,
+            Self::Primary { root } => PrimaryWorktreeIdentity::At(root),
+            Self::Linked { primary } => PrimaryWorktreeIdentity::At(primary),
         }
     }
 }
 
-pub(crate) fn git_repo_root(project_dir: &Path) -> Option<AbsolutePath> {
+pub(crate) enum GitRepositoryRoot {
+    /// The ancestor search did not detect a `.git` entry.
+    NotDetected,
+    Detected(AbsolutePath),
+}
+
+pub(crate) fn git_repo_root(project_dir: &Path) -> GitRepositoryRoot {
     project_dir
         .ancestors()
         .find(|dir| {
             let git_path = dir.join(GIT_DIR);
             git_path.is_dir() || git_path.is_file()
         })
-        .map(AbsolutePath::from)
+        .map_or(GitRepositoryRoot::NotDetected, |root| {
+            GitRepositoryRoot::Detected(AbsolutePath::from(root))
+        })
 }
 
 /// `GitEntry` classifies a `.git` path without interpreting a gitfile's contents.
@@ -91,39 +103,56 @@ impl From<&Path> for GitEntry {
     }
 }
 
-/// Resolve the on-disk git directory for a repo root.
-///
-/// For normal repos, returns `repo_root/.git`.
-/// For worktrees, `.git` is a file containing `gitdir: <path>` — this
-/// function reads that file and returns the resolved path.
-pub(crate) fn resolve_git_dir(repo_root: &Path) -> Option<AbsolutePath> {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CheckoutGitDirectory {
+    MissingEntry,
+    UnreadablePointer,
+    InvalidPointer,
+    Resolved(AbsolutePath),
+}
+
+/// Resolve the checkout's Git directory.
+/// A normal checkout uses `repo_root/.git`.
+/// A linked worktree uses the path in its `.git` file.
+pub(crate) fn resolve_git_dir(repo_root: &Path) -> CheckoutGitDirectory {
     let git_path = repo_root.join(GIT_DIR);
     match GitEntry::from(git_path.as_path()) {
-        GitEntry::Directory => Some(git_path.into()),
+        GitEntry::Directory => CheckoutGitDirectory::Resolved(git_path.into()),
         GitEntry::GitFile => {
-            let contents = std::fs::read_to_string(&git_path).ok()?;
-            let target = contents.strip_prefix("gitdir: ")?.trim();
-            Some(AbsolutePath::resolve(target, repo_root))
+            let Ok(contents) = std::fs::read_to_string(&git_path) else {
+                return CheckoutGitDirectory::UnreadablePointer;
+            };
+            let Some(target) = contents.strip_prefix("gitdir: ") else {
+                return CheckoutGitDirectory::InvalidPointer;
+            };
+            CheckoutGitDirectory::Resolved(AbsolutePath::resolve(target.trim(), repo_root))
         },
-        GitEntry::Missing => None,
+        GitEntry::Missing => CheckoutGitDirectory::MissingEntry,
     }
 }
 
-/// Resolve the common git directory for a repo root.
-///
-/// For normal repos this is the same path as [`resolve_git_dir`]. For linked
-/// worktrees, the resolved git dir may contain a `commondir` file pointing back
-/// to the shared `<primary>/.git` directory where branch refs are updated.
-pub(crate) fn resolve_common_git_dir(repo_root: &Path) -> Option<AbsolutePath> {
-    let git_dir = resolve_git_dir(repo_root)?;
+pub(crate) enum CommonGitDirectory {
+    CheckoutDirectoryUnavailable,
+    UnreadableCommonPointer,
+    Resolved(AbsolutePath),
+}
+
+/// Resolve the common Git directory for a checkout.
+/// A checkout without a `commondir` file uses its own Git directory.
+/// A linked worktree can use `commondir` to point to the primary checkout's shared branch refs.
+pub(crate) fn resolve_common_git_dir(repo_root: &Path) -> CommonGitDirectory {
+    let CheckoutGitDirectory::Resolved(git_dir) = resolve_git_dir(repo_root) else {
+        return CommonGitDirectory::CheckoutDirectoryUnavailable;
+    };
     let commondir_path = git_dir.join("commondir");
     if !commondir_path.is_file() {
-        return Some(git_dir);
+        return CommonGitDirectory::Resolved(git_dir);
     }
 
-    let contents = std::fs::read_to_string(&commondir_path).ok()?;
-    let target = contents.trim();
-    Some(AbsolutePath::resolve(target, &git_dir))
+    let Ok(contents) = std::fs::read_to_string(&commondir_path) else {
+        return CommonGitDirectory::UnreadableCommonPointer;
+    };
+    CommonGitDirectory::Resolved(AbsolutePath::resolve(contents.trim(), &git_dir))
 }
 
 /// Resolve the primary worktree root for a linked worktree.
@@ -132,7 +161,9 @@ pub(crate) fn resolve_common_git_dir(repo_root: &Path) -> Option<AbsolutePath> {
 /// parent of the common `.git` directory. A primary checkout, a submodule and a
 /// bare common directory return `None`.
 pub(super) fn linked_primary_root(repo_root: &Path) -> Option<AbsolutePath> {
-    let git_dir = resolve_git_dir(repo_root)?;
+    let CheckoutGitDirectory::Resolved(git_dir) = resolve_git_dir(repo_root) else {
+        return None;
+    };
     let contents = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
     let common_git_dir = AbsolutePath::resolve(contents.trim(), &git_dir);
     if common_git_dir.as_path().file_name() != Some(std::ffi::OsStr::new(GIT_DIR)) {
@@ -228,7 +259,10 @@ mod tests {
         std::fs::create_dir_all(repo_root.join(".git")).expect("create git directory fixture");
         std::fs::create_dir_all(&nested).expect("create nested project directory");
 
-        assert_eq!(git_repo_root(&nested).as_deref(), Some(repo_root.as_path()));
+        assert!(matches!(
+            git_repo_root(&nested),
+            GitRepositoryRoot::Detected(root) if root.as_path() == repo_root.as_path()
+        ));
     }
 
     #[test]
@@ -240,7 +274,10 @@ mod tests {
         std::fs::write(repo_root.join(".git"), "gitdir: /tmp/fake\n")
             .expect("write worktree gitfile fixture");
 
-        assert_eq!(git_repo_root(&nested).as_deref(), Some(repo_root.as_path()));
+        assert!(matches!(
+            git_repo_root(&nested),
+            GitRepositoryRoot::Detected(root) if root.as_path() == repo_root.as_path()
+        ));
     }
 
     #[test]
@@ -250,8 +287,8 @@ mod tests {
         std::fs::create_dir_all(repo.join(".git")).expect("create normal repo git directory");
 
         assert_eq!(
-            resolve_git_dir(&repo).as_deref(),
-            Some(repo.join(".git").as_path())
+            resolve_git_dir(&repo),
+            CheckoutGitDirectory::Resolved(repo.join(".git").into())
         );
     }
 
@@ -271,13 +308,19 @@ mod tests {
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", main_git.display()))
             .expect("write worktree gitdir file fixture");
 
-        let resolved = resolve_git_dir(&wt).expect("should resolve");
-        assert_eq!(resolved.canonicalize().ok(), main_git.canonicalize().ok());
+        assert!(matches!(
+            resolve_git_dir(&wt),
+            CheckoutGitDirectory::Resolved(path)
+                if path.canonicalize().ok() == main_git.canonicalize().ok()
+        ));
     }
 
     #[test]
-    fn resolve_git_dir_returns_none_without_git() {
+    fn resolve_git_dir_reports_missing_entry_without_git() {
         let tmp = tempfile::tempdir().expect("create non-git test tempdir");
-        assert_eq!(resolve_git_dir(tmp.path()), None);
+        assert_eq!(
+            resolve_git_dir(tmp.path()),
+            CheckoutGitDirectory::MissingEntry
+        );
     }
 }
