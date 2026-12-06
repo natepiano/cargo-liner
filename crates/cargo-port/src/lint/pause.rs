@@ -14,6 +14,23 @@ use crate::config::CargoPortConfig;
 use crate::constants::LINTS_PAUSED_MARKER;
 use crate::project::AbsolutePath;
 
+/// Lint pause state stored by the presence of a marker file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PersistedLintPause {
+    Paused,
+    Resumed,
+}
+
+impl PersistedLintPause {
+    fn read_marker(marker: &Path) -> Self {
+        if marker.is_file() {
+            Self::Paused
+        } else {
+            Self::Resumed
+        }
+    }
+}
+
 /// Path to the persisted lint-pause marker under the supplied `CargoPortConfig`.
 fn lint_pause_marker_for(cargo_port_config: &CargoPortConfig) -> AbsolutePath {
     paths::lint_runs_root_for(cargo_port_config)
@@ -37,10 +54,9 @@ pub(crate) fn record_resumed(cargo_port_config: &CargoPortConfig) {
     let _ = std::fs::remove_file(lint_pause_marker_for(cargo_port_config).as_path());
 }
 
-/// Whether the persisted pause marker is set. Read once at startup to decide
-/// whether to resume the session paused.
-pub(crate) fn is_set(cargo_port_config: &CargoPortConfig) -> bool {
-    lint_pause_marker_for(cargo_port_config).as_path().is_file()
+/// Read the global pause marker once at startup to restore the lint pause state.
+pub(crate) fn persisted_pause(cargo_port_config: &CargoPortConfig) -> PersistedLintPause {
+    PersistedLintPause::read_marker(lint_pause_marker_for(cargo_port_config).as_path())
 }
 
 /// Write a project-scoped pause marker. Best-effort, like the global marker.
@@ -60,12 +76,13 @@ pub(crate) fn record_project_resumed(cargo_port_config: &CargoPortConfig, projec
     let _ = std::fs::remove_file(marker.as_path());
 }
 
-/// Whether a project's persisted pause marker is set under an explicit cache
-/// root. The lint supervisor uses this when it creates or replaces workers.
-pub(crate) fn is_project_set_under(cache_root: &Path, project_root: &Path) -> bool {
-    project_pause_marker_under(cache_root, project_root)
-        .as_path()
-        .is_file()
+/// Read the project pause marker under `cache_root`.
+/// The lint supervisor uses this state when it creates or replaces workers.
+pub(crate) fn persisted_project_pause_under(
+    cache_root: &Path,
+    project_root: &Path,
+) -> PersistedLintPause {
+    PersistedLintPause::read_marker(project_pause_marker_under(cache_root, project_root).as_path())
 }
 
 fn project_pause_marker_under(cache_root: &Path, project_root: &Path) -> AbsolutePath {
@@ -95,21 +112,24 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let cargo_port_config = config_with_cache_root(cache_dir.path());
 
-        assert!(
-            !is_set(&cargo_port_config),
-            "no marker before recording pause"
+        assert_eq!(
+            persisted_pause(&cargo_port_config),
+            PersistedLintPause::Resumed,
+            "The marker starts absent."
         );
 
         record_paused(&cargo_port_config);
-        assert!(
-            is_set(&cargo_port_config),
-            "marker present after recording pause"
+        assert_eq!(
+            persisted_pause(&cargo_port_config),
+            PersistedLintPause::Paused,
+            "The marker records the pause."
         );
 
         record_resumed(&cargo_port_config);
-        assert!(
-            !is_set(&cargo_port_config),
-            "marker gone after recording resume"
+        assert_eq!(
+            persisted_pause(&cargo_port_config),
+            PersistedLintPause::Resumed,
+            "Resume clears the marker."
         );
     }
 
@@ -119,7 +139,10 @@ mod tests {
         let cargo_port_config = config_with_cache_root(cache_dir.path());
 
         record_resumed(&cargo_port_config);
-        assert!(!is_set(&cargo_port_config));
+        assert_eq!(
+            persisted_pause(&cargo_port_config),
+            PersistedLintPause::Resumed
+        );
     }
 
     #[test]
@@ -131,19 +154,19 @@ mod tests {
 
         record_project_paused(&cargo_port_config, project_dir.path());
         let cache_root = paths::lint_runs_root_for(&cargo_port_config);
-        assert!(is_project_set_under(
-            cache_root.as_path(),
-            project_dir.path()
-        ));
-        assert!(!is_project_set_under(
-            cache_root.as_path(),
-            other_project_dir.path()
-        ));
+        assert_eq!(
+            persisted_project_pause_under(cache_root.as_path(), project_dir.path()),
+            PersistedLintPause::Paused
+        );
+        assert_eq!(
+            persisted_project_pause_under(cache_root.as_path(), other_project_dir.path()),
+            PersistedLintPause::Resumed
+        );
 
         record_project_resumed(&cargo_port_config, project_dir.path());
-        assert!(!is_project_set_under(
-            cache_root.as_path(),
-            project_dir.path()
-        ));
+        assert_eq!(
+            persisted_project_pause_under(cache_root.as_path(), project_dir.path()),
+            PersistedLintPause::Resumed
+        );
     }
 }

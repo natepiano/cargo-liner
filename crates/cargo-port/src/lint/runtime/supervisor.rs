@@ -69,6 +69,7 @@ use crate::lint;
 use crate::lint::LintRunDuration;
 #[cfg(test)]
 use crate::lint::LintRunFinishTime;
+use crate::lint::PersistedLintPause;
 use crate::lint::history::CacheRetentionPolicy;
 #[cfg(unix)]
 use crate::support;
@@ -315,7 +316,10 @@ fn sync_persisted_project_pauses<'a>(
     let project_roots: HashSet<AbsolutePath> = project_roots.cloned().collect();
     let persisted_pauses: HashSet<AbsolutePath> = project_roots
         .iter()
-        .filter(|project_root| lint::is_project_set_under(cache_root, project_root.as_path()))
+        .filter(|project_root| {
+            lint::persisted_project_pause_under(cache_root, project_root.as_path())
+                == PersistedLintPause::Paused
+        })
         .cloned()
         .collect();
     let Ok(mut paused_projects) = pause_state.paused_projects.lock() else {
@@ -331,10 +335,9 @@ fn sync_persisted_project_pause(
     cache_root: &Path,
     project_root: &AbsolutePath,
 ) {
-    if lint::is_project_set_under(cache_root, project_root.as_path()) {
-        pause_state.pause_project(project_root);
-    } else {
-        pause_state.resume_project(project_root);
+    match lint::persisted_project_pause_under(cache_root, project_root.as_path()) {
+        PersistedLintPause::Paused => pause_state.pause_project(project_root),
+        PersistedLintPause::Resumed => pause_state.resume_project(project_root),
     }
 }
 

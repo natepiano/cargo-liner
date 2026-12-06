@@ -24,8 +24,9 @@ pub use paths::latest_path_under;
 #[cfg(test)]
 pub(crate) use paths::lint_runs_root_for;
 pub use paths::project_dir;
-pub(crate) use pause::is_project_set_under;
-pub(crate) use pause::is_set;
+pub(crate) use pause::PersistedLintPause;
+pub(crate) use pause::persisted_pause;
+pub(crate) use pause::persisted_project_pause_under;
 pub(crate) use pause::record_paused;
 pub(crate) use pause::record_project_paused;
 pub(crate) use pause::record_project_resumed;
