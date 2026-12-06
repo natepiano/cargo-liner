@@ -5,65 +5,46 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use reqwest::Client;
-use reqwest::Error;
 use tokio::runtime::Handle;
 
-use super::constants::ACCEPT_HEADER;
-use super::constants::AUTHORIZATION_HEADER;
-use super::constants::CONTENT_TYPE_HEADER;
-use super::constants::GITHUB_CORE_RATE_LIMIT_CAP;
-use super::constants::GITHUB_JSON_MEDIA_TYPE;
-use super::constants::JSON_MEDIA_TYPE;
-use super::constants::SYNTHETIC_RATE_LIMIT_SECS;
-use super::github_auth::GithubAuth;
-use super::github_auth::GithubAuthGap;
-use super::rate_limit;
-use super::rate_limit::GitHubRateLimit;
-use super::rate_limit::RateLimitBucket;
-use super::rate_limit::RateLimitDisposition;
-use super::rate_limit::RateLimitQuota;
+use super::connection;
+use super::connection::ProxyPolicy;
+use super::service_signal::HttpOutcome;
+use super::service_signal::ServiceKind;
+use super::service_signal::ServiceSignal;
+use crate::ci::GhRun;
 use crate::config;
 use crate::config::GitHubRateLimitMode;
-use crate::config::HttpConfig;
-use crate::constants::APP_NAME;
 use crate::constants::CRATES_IO_API_BASE;
+use crate::constants::CRATES_IO_USER_AGENT;
 use crate::constants::GITHUB_API_BASE;
 use crate::constants::GITHUB_GRAPHQL_URL;
+use crate::http::constants::ACCEPT_HEADER;
+use crate::http::constants::AUTHORIZATION_HEADER;
+use crate::http::constants::CONTENT_TYPE_HEADER;
+use crate::http::constants::CRATES_IO_CRATE_KEY;
+use crate::http::constants::GITHUB_CORE_RATE_LIMIT_CAP;
+use crate::http::constants::GITHUB_JSON_MEDIA_TYPE;
+use crate::http::constants::JSON_MEDIA_TYPE;
+use crate::http::constants::SYNTHETIC_RATE_LIMIT_SECS;
+use crate::http::constants::USER_AGENT_HEADER;
+use crate::http::crates_io;
+use crate::http::github_auth::GithubAuth;
+use crate::http::github_auth::GithubAuthGap;
+use crate::http::github_jobs;
+use crate::http::github_jobs::GitHubJobsAndMeta;
+use crate::http::rate_limit;
+use crate::http::rate_limit::GitHubRateLimit;
+use crate::http::rate_limit::RateLimitBucket;
+use crate::http::rate_limit::RateLimitDisposition;
+use crate::http::rate_limit::RateLimitQuota;
+use crate::http::workflow_runs;
+use crate::http::workflow_runs::GhRunsList;
+use crate::http::workflow_runs::WorkflowRunWindow;
+use crate::project::CratesIoRelease;
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub(crate) enum ServiceKind {
-    GitHub,
-    CratesIo,
-}
-
-impl ServiceKind {
-    const fn probe_url(self) -> &'static str {
-        match self {
-            Self::GitHub => GITHUB_API_BASE,
-            Self::CratesIo => CRATES_IO_API_BASE,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ServiceSignal {
-    Reachable(ServiceKind),
-    /// The service is unreachable over the network (DNS failure,
-    /// connection refused, timeout, 5xx). Distinct from `RateLimited`
-    /// because the recovery path and user-facing message differ.
-    Unreachable(ServiceKind),
-    /// The service is reachable but refusing our requests with a
-    /// rate-limit status (GitHub 429, 403 + `X-RateLimit-Remaining: 0`,
-    /// or GraphQL body `errors[].type == "RATE_LIMITED"`). The display
-    /// buckets can still refresh via the quota-exempt `/rate_limit`
-    /// endpoint.
-    RateLimited(ServiceKind),
-}
-pub(crate) type HttpOutcome<T> = (Option<T>, Option<ServiceSignal>);
 /// A quota reply or the service failure that requires a fallback probe.
 type GithubQuotaProbeResult = Result<GitHubRateLimit, ServiceSignal>;
-
-// `HttpClient` owns the shared HTTP connection and quota state.
 
 /// Whether GitHub requests use live quotas or a simulated exhausted quota.
 #[derive(Clone, Copy)]
@@ -72,25 +53,30 @@ enum GithubQuotaMode {
     Synthetic { reset_at: u64 },
 }
 
+pub(in crate::http) enum GithubViewerIdentity {
+    Unresolved,
+    Known(String),
+}
+
 /// Shared HTTP client backed by `reqwest::Client` for connection
 /// pooling and async I/O. `Clone` is cheap — the underlying client uses
 /// `Arc`. A `tokio::runtime::Handle` is stored so sync callers can
 /// dispatch async work via `block_on`.
 #[derive(Clone)]
 pub(crate) struct HttpClient {
-    pub(super) client:              Client,
-    pub(super) github_auth:         GithubAuth,
-    pub(super) github_viewer_login: Arc<Mutex<Option<String>>>,
-    pub(super) rate_limit:          Arc<Mutex<GitHubRateLimit>>,
+    client:                                  Client,
+    github_auth:                             GithubAuth,
+    pub(in crate::http) github_viewer_login: Arc<Mutex<GithubViewerIdentity>>,
+    rate_limit:                              Arc<Mutex<GitHubRateLimit>>,
     /// In `GithubQuotaMode::Synthetic`, every GitHub REST + GraphQL call (and
     /// the recovery probe) short-circuits to a synthetic rate-limited outcome
     /// so the rate-limit UI and toast flow can be exercised deterministically.
     /// `/rate_limit` itself stays real — the display must keep ticking.
     /// `GithubQuotaMode::Synthetic::reset_at` holds the epoch-seconds reset,
     /// rebased when enabled so the countdown starts at `00:59:59`.
-    github_quota_mode:              Arc<Mutex<GithubQuotaMode>>,
-    pub(crate) handle:              Handle,
-    retry_timeout:                  Duration,
+    github_quota_mode:                       Arc<Mutex<GithubQuotaMode>>,
+    pub(crate) handle:                       Handle,
+    retry_timeout:                           Duration,
 }
 
 impl HttpClient {
@@ -99,12 +85,12 @@ impl HttpClient {
     /// authenticated, GitHub API methods degrade gracefully.
     pub(crate) fn new(handle: Handle) -> Option<Self> {
         let http_config = config::active_config().http;
-        let client = build_client(ProxyPolicy::System, &http_config).ok()?;
+        let client = connection::build_client(ProxyPolicy::System, &http_config).ok()?;
         let github_auth = GithubAuth::classify(Command::new("gh").args(["auth", "token"]).output());
         Some(Self {
             client,
             github_auth,
-            github_viewer_login: Arc::new(Mutex::new(None)),
+            github_viewer_login: Arc::new(Mutex::new(GithubViewerIdentity::Unresolved)),
             rate_limit: Arc::new(Mutex::new(GitHubRateLimit::default())),
             github_quota_mode: Arc::new(Mutex::new(GithubQuotaMode::Real)),
             handle,
@@ -115,11 +101,11 @@ impl HttpClient {
     #[cfg(test)]
     pub(crate) fn new_without_github_auth_for_test(handle: Handle) -> Option<Self> {
         let http_config = config::active_config().http;
-        let client = build_client(ProxyPolicy::Disabled, &http_config).ok()?;
+        let client = connection::build_client(ProxyPolicy::Disabled, &http_config).ok()?;
         Some(Self {
             client,
             github_auth: GithubAuth::Unauthenticated,
-            github_viewer_login: Arc::new(Mutex::new(None)),
+            github_viewer_login: Arc::new(Mutex::new(GithubViewerIdentity::Unresolved)),
             rate_limit: Arc::new(Mutex::new(GitHubRateLimit::default())),
             github_quota_mode: Arc::new(Mutex::new(GithubQuotaMode::Real)),
             handle,
@@ -166,7 +152,7 @@ impl HttpClient {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn github_rate_limit_forced(&self) -> bool {
+    fn github_rate_limit_forced(&self) -> bool {
         matches!(self.github_quota_mode(), GithubQuotaMode::Synthetic { .. })
     }
 
@@ -197,7 +183,7 @@ impl HttpClient {
         }
     }
 
-    pub(super) fn update_rate_limit_bucket(&self, bucket: RateLimitBucket, quota: RateLimitQuota) {
+    fn update_rate_limit_bucket(&self, bucket: RateLimitBucket, quota: RateLimitQuota) {
         let Ok(mut state) = self.rate_limit.lock() else {
             return;
         };
@@ -207,7 +193,7 @@ impl HttpClient {
         }
     }
 
-    pub(super) fn set_rate_limit(&self, github_rate_limit: GitHubRateLimit) {
+    fn set_rate_limit(&self, github_rate_limit: GitHubRateLimit) {
         if let Ok(mut state) = self.rate_limit.lock() {
             state.core = github_rate_limit.core.or(state.core);
             state.graphql = github_rate_limit.graphql.or(state.graphql);
@@ -221,7 +207,7 @@ impl HttpClient {
 
     // `HttpClient::github_get_async` and the following methods perform asynchronous requests.
 
-    pub(super) async fn github_get_async(&self, path: &str) -> HttpOutcome<Vec<u8>> {
+    async fn github_get_async(&self, path: &str) -> HttpOutcome<Vec<u8>> {
         if self.github_rate_limit_forced() {
             return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
         }
@@ -272,7 +258,7 @@ impl HttpClient {
         }
     }
 
-    pub(super) async fn github_graphql_async(&self, query: &str) -> HttpOutcome<Vec<u8>> {
+    pub(in crate::http) async fn github_graphql_async(&self, query: &str) -> HttpOutcome<Vec<u8>> {
         if self.github_rate_limit_forced() {
             return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
         }
@@ -441,6 +427,89 @@ impl HttpClient {
                 .is_ok(),
         }
     }
+
+    pub(crate) async fn fetch_crates_io_info_async(
+        &self,
+        crate_name: &str,
+    ) -> HttpOutcome<CratesIoRelease> {
+        let url = format!("{CRATES_IO_API_BASE}/crates/{crate_name}");
+        let response = match self
+            .client
+            .get(&url)
+            .header(USER_AGENT_HEADER, CRATES_IO_USER_AGENT)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return (
+                    None,
+                    rate_limit::classify_network_error(ServiceKind::CratesIo, &error),
+                );
+            },
+        };
+        // Return `ServiceSignal::RateLimited(ServiceKind::CratesIo)` for 429
+        // so service recovery can pause, probe and refetch missing versions.
+        // Otherwise `crates_io_info_from_crate` could return no version while
+        // this request reports `ServiceSignal::Reachable`.
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return (
+                None,
+                Some(ServiceSignal::RateLimited(ServiceKind::CratesIo)),
+            );
+        }
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) => {
+                return (
+                    None,
+                    rate_limit::classify_network_error(ServiceKind::CratesIo, &error)
+                        .or(Some(ServiceSignal::Reachable(ServiceKind::CratesIo))),
+                );
+            },
+        };
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+            return (None, Some(ServiceSignal::Reachable(ServiceKind::CratesIo)));
+        };
+        let Some(krate) = json.get(CRATES_IO_CRATE_KEY) else {
+            return (None, Some(ServiceSignal::Reachable(ServiceKind::CratesIo)));
+        };
+        (
+            crates_io::crates_io_info_from_crate(krate),
+            Some(ServiceSignal::Reachable(ServiceKind::CratesIo)),
+        )
+    }
+
+    pub(crate) async fn list_runs_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: Option<&str>,
+        count: u32,
+        run_window: WorkflowRunWindow<'_>,
+    ) -> HttpOutcome<GhRunsList> {
+        let path = workflow_runs::workflow_runs_path(owner, repo, branch, count, run_window);
+        let (body, signal) = self.github_get_async(&path).await;
+        (
+            body.as_deref().and_then(workflow_runs::parse_workflow_runs),
+            signal,
+        )
+    }
+
+    /// Fetch job details and repository metadata in one GraphQL request.
+    pub(crate) async fn batch_fetch_jobs_and_meta_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        runs: &[&GhRun],
+    ) -> HttpOutcome<GitHubJobsAndMeta> {
+        let query = github_jobs::jobs_and_meta_query(owner, repo, runs);
+        let (body, signal) = self.github_graphql_async(&query).await;
+        (
+            body.as_deref().and_then(github_jobs::parse_jobs_and_meta),
+            signal,
+        )
+    }
 }
 
 impl HttpClient {
@@ -458,35 +527,41 @@ impl HttpClient {
     pub(crate) fn fetch_rate_limit(&self) -> HttpOutcome<GitHubRateLimit> {
         self.handle.block_on(self.fetch_rate_limit_async())
     }
-}
 
-/// Whether this client discovers system proxies or connects directly.
-#[derive(Clone, Copy)]
-enum ProxyPolicy {
-    System,
-    #[cfg(test)]
-    Disabled,
-}
+    /// Fetch crates.io info (sync wrapper).
+    pub(crate) fn fetch_crates_io_info(&self, crate_name: &str) -> HttpOutcome<CratesIoRelease> {
+        self.handle
+            .block_on(self.fetch_crates_io_info_async(crate_name))
+    }
 
-fn build_client(proxy_policy: ProxyPolicy, http_config: &HttpConfig) -> Result<Client, Error> {
-    let builder = Client::builder()
-        .timeout(http_config.timeout())
-        .user_agent(APP_NAME);
-    let builder = match proxy_policy {
-        ProxyPolicy::System => builder,
-        #[cfg(test)]
-        ProxyPolicy::Disabled => builder.no_proxy(),
-    };
-    builder.build()
+    /// List recent completed workflow runs (sync wrapper).
+    pub(crate) fn list_runs(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: Option<&str>,
+        count: u32,
+        run_window: WorkflowRunWindow<'_>,
+    ) -> HttpOutcome<GhRunsList> {
+        self.handle
+            .block_on(self.list_runs_async(owner, repo, branch, count, run_window))
+    }
+
+    /// Batch-fetch job details + repo metadata (sync wrapper).
+    pub(crate) fn batch_fetch_jobs_and_meta(
+        &self,
+        owner: &str,
+        repo: &str,
+        runs: &[&GhRun],
+    ) -> HttpOutcome<GitHubJobsAndMeta> {
+        self.handle
+            .block_on(self.batch_fetch_jobs_and_meta_async(owner, repo, runs))
+    }
 }
 
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
-    reason = "tests should panic on unexpected values"
-)]
-#[allow(
-    clippy::unwrap_used,
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
@@ -495,237 +570,20 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    use reqwest::StatusCode;
-    use reqwest::header::HeaderMap;
-    use reqwest::header::HeaderName;
-    use reqwest::header::HeaderValue;
     use serde_json::json;
-    use tokio::runtime::Handle;
 
     use super::*;
     use crate::test_support;
 
-    /// Build a `HeaderMap` from `(name, value)` pairs.
-    /// Panic on an invalid name or value so a typo fails the test.
-    fn header_map(entries: &[(&str, &str)]) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        for (name, value) in entries {
-            let header_name: HeaderName = (*name).parse().expect("test header name is valid");
-            let value = HeaderValue::from_str(value).expect("test header value is valid");
-            headers.insert(header_name, value);
-        }
-        headers
-    }
-
-    #[test]
-    fn rate_limit_headers_core_bucket_parsed() {
-        let headers = header_map(&[
-            ("x-ratelimit-resource", "core"),
-            ("x-ratelimit-limit", "5000"),
-            ("x-ratelimit-used", "42"),
-            ("x-ratelimit-remaining", "4958"),
-            ("x-ratelimit-reset", "1717000000"),
-        ]);
-        let (bucket, quota) = rate_limit::parse_rate_limit_headers(&headers).unwrap();
-        assert_eq!(bucket, RateLimitBucket::Core);
-        assert_eq!(quota.limit, 5000);
-        assert_eq!(quota.used, 42);
-        assert_eq!(quota.remaining, 4958);
-        assert_eq!(quota.reset_at, Some(1_717_000_000));
-    }
-
-    #[test]
-    fn rate_limit_headers_graphql_bucket_parsed() {
-        let headers = header_map(&[
-            ("x-ratelimit-resource", "graphql"),
-            ("x-ratelimit-limit", "5000"),
-            ("x-ratelimit-used", "12"),
-            ("x-ratelimit-remaining", "4988"),
-            ("x-ratelimit-reset", "1717000000"),
-        ]);
-        let (bucket, _) = rate_limit::parse_rate_limit_headers(&headers).unwrap();
-        assert_eq!(bucket, RateLimitBucket::GraphQl);
-    }
-
-    #[test]
-    fn rate_limit_headers_missing_are_none() {
-        let headers = header_map(&[("x-ratelimit-resource", "core")]);
-        assert!(rate_limit::parse_rate_limit_headers(&headers).is_none());
-    }
-
-    #[test]
-    fn rate_limit_headers_unknown_bucket_is_none() {
-        let headers = header_map(&[
-            ("x-ratelimit-resource", "search"),
-            ("x-ratelimit-limit", "30"),
-            ("x-ratelimit-used", "0"),
-            ("x-ratelimit-remaining", "30"),
-        ]);
-        assert!(rate_limit::parse_rate_limit_headers(&headers).is_none());
-    }
-
-    #[test]
-    fn parse_rate_limit_response_parses_both_buckets() {
-        let body = json!({
-            "resources": {
-                "core":    { "limit": 5000, "used": 42,  "remaining": 4958, "reset": 1_717_000_000 },
-                "graphql": { "limit": 5000, "used": 12,  "remaining": 4988, "reset": 1_717_000_000 },
-            },
-        });
-        let github_rate_limit = rate_limit::parse_rate_limit_response(&body);
-        let core = github_rate_limit.core.unwrap();
-        assert_eq!(core.limit, 5000);
-        assert_eq!(core.used, 42);
-        assert_eq!(core.remaining, 4958);
-        assert_eq!(core.reset_at, Some(1_717_000_000));
-        let gql = github_rate_limit.graphql.unwrap();
-        assert_eq!(gql.limit, 5000);
-        assert_eq!(gql.remaining, 4988);
-    }
-
-    #[test]
-    fn parse_rate_limit_response_missing_bucket_is_none() {
-        let body = json!({
-            "resources": {
-                "core": { "limit": 5000, "used": 0, "remaining": 5000 },
-            },
-        });
-        let github_rate_limit = rate_limit::parse_rate_limit_response(&body);
-        assert!(github_rate_limit.core.is_some());
-        assert!(github_rate_limit.graphql.is_none());
-    }
-
-    #[test]
-    fn github_rate_limit_disposition_on_429() {
-        let headers = HeaderMap::new();
-        assert_eq!(
-            rate_limit::github_rate_limit_disposition(StatusCode::TOO_MANY_REQUESTS, &headers),
-            RateLimitDisposition::ReportRefusal
-        );
-    }
-
-    #[test]
-    fn github_rate_limit_disposition_on_403_with_zero_remaining() {
-        let headers = header_map(&[("x-ratelimit-remaining", "0")]);
-        assert_eq!(
-            rate_limit::github_rate_limit_disposition(StatusCode::FORBIDDEN, &headers),
-            RateLimitDisposition::ReportRefusal
-        );
-    }
-
-    #[test]
-    fn github_rate_limit_disposition_on_403_with_remaining() {
-        let headers = header_map(&[("x-ratelimit-remaining", "500")]);
-        assert_eq!(
-            rate_limit::github_rate_limit_disposition(StatusCode::FORBIDDEN, &headers),
-            RateLimitDisposition::ProcessResponse
-        );
-    }
-
-    #[test]
-    fn github_rate_limit_disposition_on_200() {
-        let headers = header_map(&[("x-ratelimit-remaining", "0")]);
-        assert_eq!(
-            rate_limit::github_rate_limit_disposition(StatusCode::OK, &headers),
-            RateLimitDisposition::ProcessResponse
-        );
-    }
-
-    #[test]
-    fn github_forbidden_requires_a_parsed_zero_remaining() {
-        for (headers, expected) in [
-            (HeaderMap::new(), RateLimitDisposition::ProcessResponse),
-            (
-                header_map(&[("x-ratelimit-remaining", "invalid")]),
-                RateLimitDisposition::ProcessResponse,
-            ),
-            (
-                header_map(&[("x-ratelimit-remaining", "18446744073709551616")]),
-                RateLimitDisposition::ProcessResponse,
-            ),
-            (
-                header_map(&[("x-ratelimit-remaining", "00")]),
-                RateLimitDisposition::ReportRefusal,
-            ),
-        ] {
-            assert_eq!(
-                rate_limit::github_rate_limit_disposition(StatusCode::FORBIDDEN, &headers),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn graphql_rate_limited_body_is_detected() {
-        let body = json!({ "errors": [{ "type": "RATE_LIMITED", "message": "x" }] });
-        assert_eq!(
-            rate_limit::graphql_body_rate_limit_disposition(&body),
-            RateLimitDisposition::ReportRefusal
-        );
-    }
-
-    #[test]
-    fn graphql_body_without_errors_is_not_rate_limited() {
-        let body = json!({ "data": { "repo": null } });
-        assert_eq!(
-            rate_limit::graphql_body_rate_limit_disposition(&body),
-            RateLimitDisposition::ProcessResponse
-        );
-    }
-
-    #[test]
-    fn graphql_body_with_unrelated_errors_is_not_rate_limited() {
-        let body = json!({ "errors": [{ "type": "NOT_FOUND", "message": "x" }] });
-        assert_eq!(
-            rate_limit::graphql_body_rate_limit_disposition(&body),
-            RateLimitDisposition::ProcessResponse
-        );
-    }
-
-    #[test]
-    fn graphql_rate_limit_requires_an_exact_error_type_in_an_array() {
-        for (body, expected) in [
-            (
-                json!({ "errors": [] }),
-                RateLimitDisposition::ProcessResponse,
-            ),
-            (
-                json!({ "errors": { "type": "RATE_LIMITED" } }),
-                RateLimitDisposition::ProcessResponse,
-            ),
-            (
-                json!({ "errors": [{ "type": 42 }] }),
-                RateLimitDisposition::ProcessResponse,
-            ),
-            (
-                json!({ "errors": [{ "type": "rate_limited" }] }),
-                RateLimitDisposition::ProcessResponse,
-            ),
-            (
-                json!({ "errors": [{ "type": "RATE_LIMITED_EXTRA" }] }),
-                RateLimitDisposition::ProcessResponse,
-            ),
-            (
-                json!({ "errors": [{ "type": "NOT_FOUND" }, { "type": "RATE_LIMITED" }] }),
-                RateLimitDisposition::ReportRefusal,
-            ),
-        ] {
-            assert_eq!(
-                rate_limit::graphql_body_rate_limit_disposition(&body),
-                expected
-            );
-        }
-    }
-
     fn test_client(handle: &Handle) -> HttpClient {
         HttpClient {
-            client:              build_client(
+            client:              connection::build_client(
                 ProxyPolicy::Disabled,
                 &crate::config::HttpConfig::default(),
             )
             .expect("build http client"),
             github_auth:         GithubAuth::Unauthenticated,
-            github_viewer_login: Arc::new(Mutex::new(None)),
+            github_viewer_login: Arc::new(Mutex::new(GithubViewerIdentity::Unresolved)),
             rate_limit:          Arc::new(Mutex::new(GitHubRateLimit::default())),
             github_quota_mode:   Arc::new(Mutex::new(GithubQuotaMode::Real)),
             handle:              handle.clone(),
@@ -974,76 +832,6 @@ mod tests {
                     ..initial.graphql.expect("observed GraphQL quota")
                 }),
             }
-        );
-    }
-
-    #[test]
-    fn disabled_proxy_policy_ignores_proxy_environment() {
-        const CHILD_MARKER: &str = "CARGO_PORT_PROXY_POLICY_CHILD";
-        if std::env::var_os(CHILD_MARKER).is_some() {
-            client_sends_app_user_agent_header();
-            return;
-        }
-        // Only the `child: Command` receives these proxy settings; parallel tests keep their
-        // environment.
-        let mut child = Command::new(std::env::current_exe().expect("test executable"));
-        child
-            .args([
-                "--exact",
-                "http::client::tests::disabled_proxy_policy_ignores_proxy_environment",
-                "--nocapture",
-            ])
-            .env(CHILD_MARKER, "1");
-        for key in [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-        ] {
-            child.env(key, "http://127.0.0.1:9");
-        }
-        for key in ["NO_PROXY", "no_proxy"] {
-            child.env(key, "");
-        }
-        let output = child.output().expect("run isolated proxy fixture");
-        assert!(
-            output.status.success(),
-            "direct request failed: {}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-
-    #[test]
-    fn client_sends_app_user_agent_header() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-        let addr = listener.local_addr().expect("read listener address");
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept request");
-            let mut buffer = [0_u8; 4096];
-            let size = stream.read(&mut buffer).expect("read request bytes");
-            let request = String::from_utf8_lossy(&buffer[..size]).into_owned();
-            let response = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
-            stream.write_all(response).expect("write response");
-            request
-        });
-
-        let runtime = test_support::test_runtime();
-        let client = build_client(ProxyPolicy::Disabled, &crate::config::HttpConfig::default())
-            .expect("build http client");
-        let url = format!("http://{addr}/");
-        let response = runtime
-            .block_on(async { client.get(url).send().await })
-            .expect("send request");
-        assert!(response.status().is_success());
-
-        let request = server.join().expect("join server thread");
-        assert!(
-            request.contains(&format!("user-agent: {APP_NAME}\r\n"))
-                || request.contains(&format!("User-Agent: {APP_NAME}\r\n")),
-            "expected request to include User-Agent header, got:\n{request}"
         );
     }
 }
