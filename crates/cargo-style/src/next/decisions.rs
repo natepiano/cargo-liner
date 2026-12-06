@@ -51,18 +51,22 @@ use crate::stage_times::Stage;
 #[derive(Default)]
 pub(super) struct DecisionFiles {
     files:               BTreeMap<PathBuf, ReadDecision>,
+    stores:              Vec<StoreRoot>,
     pub(super) approved: Vec<ApprovedDecision>,
 }
 
 struct ReadDecision {
     document: Option<DecisionDocument>,
     sha256:   String,
+    store:    Option<usize>,
 }
 
-#[derive(Serialize)]
+#[derive(PartialEq, Eq, Serialize)]
 pub(super) struct DecisionRead {
-    path:   String,
-    sha256: String,
+    path:       String,
+    sha256:     String,
+    store:      String,
+    production: String,
 }
 
 pub(super) struct DecisionDocument {
@@ -122,6 +126,12 @@ enum StoreLocation {
     Former,
 }
 
+struct StoreRoot {
+    path:       PathBuf,
+    production: Option<PathBuf>,
+    location:   StoreLocation,
+}
+
 impl<'a> DecisionStore<'a> {
     fn read(
         state: &'a NextState,
@@ -163,17 +173,23 @@ impl<'a> DecisionStore<'a> {
         let mut files = DecisionFiles::default();
         let mut paths = BTreeSet::new();
         for folder in &current {
-            self.read_store(folder, StoreLocation::Current, &mut paths, &mut files);
+            self.read_store(
+                folder,
+                &self.owner,
+                StoreLocation::Current,
+                &mut paths,
+                &mut files,
+            );
         }
         if self.staff.has_unit(&self.owner) {
-            for folder in self
+            for (owner, folders) in self
                 .folders
                 .iter()
                 .filter(|(owner, _)| *owner != &self.owner)
-                .flat_map(|(_, folders)| folders)
-                .filter(|folder| !current.contains(*folder))
             {
-                self.read_store(folder, StoreLocation::Former, &mut paths, &mut files);
+                for folder in folders.difference(&current) {
+                    self.read_store(folder, owner, StoreLocation::Former, &mut paths, &mut files);
+                }
             }
         }
         files.approved.sort_by(|left, right| {
@@ -189,13 +205,24 @@ impl<'a> DecisionStore<'a> {
     fn read_store(
         &self,
         folder: &Path,
+        owner: &str,
         location: StoreLocation,
         paths: &mut BTreeSet<PathBuf>,
         files: &mut DecisionFiles,
     ) {
-        self.read_folder(folder, ArchiveSearch::Direct, location, paths, files);
+        let store = files.stores.len();
+        files.stores.push(StoreRoot {
+            path: folder.to_owned(),
+            production: self
+                .staff
+                .member(owner)
+                .and_then(|row| row.doc.as_ref())
+                .map(|doc| doc.path.clone()),
+            location,
+        });
+        self.read_folder(folder, ArchiveSearch::Direct, store, paths, files);
         for archive in archives(folder) {
-            self.read_folder(&archive, ArchiveSearch::Recursive, location, paths, files);
+            self.read_folder(&archive, ArchiveSearch::Recursive, store, paths, files);
         }
     }
 
@@ -203,7 +230,7 @@ impl<'a> DecisionStore<'a> {
         &self,
         folder: &Path,
         search: ArchiveSearch,
-        location: StoreLocation,
+        store: usize,
         paths: &mut BTreeSet<PathBuf>,
         files: &mut DecisionFiles,
     ) {
@@ -213,25 +240,26 @@ impl<'a> DecisionStore<'a> {
         for entry in entries {
             let path = entry.path;
             if matches!(search, ArchiveSearch::Recursive) && entry.kind == PathKind::Folder {
-                self.read_folder(&path, search, location, paths, files);
+                self.read_folder(&path, search, store, paths, files);
                 continue;
             }
-            self.read_decision(&path, location, paths, files);
+            self.read_decision(&path, store, paths, files);
         }
     }
 
     fn read_decision(
         &self,
         path: &Path,
-        location: StoreLocation,
+        store: usize,
         paths: &mut BTreeSet<PathBuf>,
         files: &mut DecisionFiles,
     ) {
+        let location = files.stores[store].location;
         if path.extension().is_some_and(|suffix| suffix == "md")
             && !paths.contains(path)
             && outside_reads::is_file(path)
             && paths.insert(path.to_owned())
-            && let Some(doc) = files.document(path)
+            && let Some(doc) = files.read_document(path, Some(store))
             && let Some(decision) = self.approved_decision(doc, path, location)
         {
             files.approved.push(decision);
@@ -315,6 +343,10 @@ impl DecisionFiles {
     }
 
     pub(super) fn document(&mut self, path: &Path) -> Option<&DecisionDocument> {
+        self.read_document(path, None)
+    }
+
+    fn read_document(&mut self, path: &Path, store: Option<usize>) -> Option<&DecisionDocument> {
         let read = match self.files.entry(path.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -323,7 +355,11 @@ impl DecisionFiles {
                 let document = String::from_utf8(bytes)
                     .ok()
                     .map(|text| DecisionDocument { text });
-                entry.insert(ReadDecision { document, sha256 })
+                entry.insert(ReadDecision {
+                    document,
+                    sha256,
+                    store,
+                })
             },
         };
         read.document.as_ref()
@@ -333,20 +369,33 @@ impl DecisionFiles {
         let mut reads = BTreeMap::new();
         for (path, file) in self.files {
             let path = read_path(&path)?;
+            let store = match file.store {
+                Some(index) => self.stores.get(index),
+                None => self
+                    .stores
+                    .iter()
+                    .find(|root| holds(&root.path, Path::new(&path))),
+            };
+            let (store, production) = store
+                .and_then(|root| root.production.as_ref().map(|doc| (&root.path, doc)))
+                .ok_or_else(|| QueueError::DecisionReadOwner(path.clone()))?;
+            let read = DecisionRead {
+                path:       path.clone(),
+                sha256:     file.sha256,
+                store:      read_path(store)?,
+                production: read_path(production)?,
+            };
             match reads.entry(path) {
-                Entry::Occupied(entry) if entry.get() != &file.sha256 => {
+                Entry::Occupied(entry) if entry.get() != &read => {
                     return Err(QueueError::DecisionReadConflict(entry.key().to_owned()));
                 },
                 Entry::Vacant(entry) => {
-                    let _ = entry.insert(file.sha256);
+                    let _ = entry.insert(read);
                 },
                 Entry::Occupied(_) => {},
             }
         }
-        Ok(reads
-            .into_iter()
-            .map(|(path, sha256)| DecisionRead { path, sha256 })
-            .collect())
+        Ok(reads.into_values().collect())
     }
 }
 

@@ -74,8 +74,10 @@ struct NextCase {
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 struct DecisionRead {
-    path:   String,
-    sha256: String,
+    path:       String,
+    sha256:     String,
+    store:      String,
+    production: String,
 }
 
 #[derive(Default, Deserialize)]

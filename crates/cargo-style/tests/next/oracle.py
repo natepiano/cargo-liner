@@ -2640,13 +2640,16 @@ def linked_decision_archive_case(root: Path, unit: str) -> list[dict[str, object
     assert approved_store_paths(case, root / "production.md") == []
     expected = select(case, "selected", decision=DecisionRun())
     assert expected["outcome"]["ticket"]["kind"] == "read"
-    expected["decisions_read"] = decision_reads((link, visible))
+    expected["decisions_read"] = decision_reads(
+        (path, case.fixture.proposals, root / "production.md") for path in (link, visible)
+    )
     return [expected]
 
 
-def decision_reads(paths: Iterable[Path]) -> list[dict[str, str]]:
-    return [{"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest()}
-            for path in sorted(paths, key=str)]
+def decision_reads(reads: Iterable[tuple[Path, Path, Path]]) -> list[dict[str, str]]:
+    return [{"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest(),
+             "store": str(store), "production": str(production)}
+            for path, store, production in sorted(reads, key=lambda read: str(read[0]))]
 
 
 def relative_decision_store_case(root: Path, unit: str) -> list[dict[str, object]]:
@@ -2674,7 +2677,7 @@ def relative_decision_store_case(root: Path, unit: str) -> list[dict[str, object
     with patch.dict(os.environ, {"GIT_WORK_TREE": str(case.repo)}):
         assert record_store.issues_folder(doc) == folder
     assert Path(expected["outcome"]["ticket"]["proposal"]) == issue
-    expected["decisions_read"] = decision_reads((issue,))
+    expected["decisions_read"] = decision_reads(((issue, folder, doc),))
     return [expected]
 
 
@@ -2714,11 +2717,23 @@ def legacy_decision_store_cases(root: Path, unit: str) -> list[dict[str, object]
     former, moved = moved_proposer(root, unit)
     doc = root / "production.md"
     case, issue = legacy_decision_fixture(root, unit, "legacy-decision-for-moved-unit", former, moved)
+    current = case.fixture.proposals / "description.md"
+    _ = current.write_bytes(b"# Current store\r\n")
+    archive = issue.parent / "archive" / "previous"
+    archive.mkdir(parents=True)
+    archived = archive / "description.md"
+    _ = archived.write_bytes(b"# Former store\r\n")
     assert approved_store_paths(case, doc) == [issue]
     selected, _ = legacy_decision_fixture(
         root, unit, "legacy-decision-for-foreign-proposer", production_owner(unit).id, former)
     assert approved_store_paths(selected, doc) == []
-    return [store_decision(case, issue.parent), select(selected, "selected")]
+    expected = store_decision(case, issue.parent)
+    expected["decisions_read"] = decision_reads((
+        (current, case.fixture.proposals, doc),
+        (issue, issue.parent, root / "former-production.md"),
+        (archived, issue.parent, root / "former-production.md"),
+    ))
+    return [expected, select(selected, "selected")]
 
 
 def store_decision(case: Case, folder: Path, staff_source: str | dict[str, str] = "local") -> dict[str, object]:
