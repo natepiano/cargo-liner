@@ -84,63 +84,27 @@
 
 ### Phase 4 — Release proof accepts clean landed imports and the hana releases that still refuse  · status: done
 
-**Depends on:** Phase 1
+#### As-built
 
-#### Work Order
-
-**Goal:** `cargo-berth release` checkpoints a clean import of landed trunk work (F025), and hana inspectors P17 releases or its refusal is proved correct. Release never checkpoints a claimed edit on an unclaimed path (F023 stays refused).
-
-**Spec:**
-
-1. **Reproduce hana inspectors P17 first.** On the Phase 1 build, fusion P1, errors P11, P20 and tint, and research Margins release; only P17 still refuses (hana, 17:39 EST). For P17, record the baseline binary (Phase 1, main `5ea83374c`), the exact command, the refs, the checkout identity and the journal prefix. Replay it in an isolated fixture. Classify it as correctly refused or defective before any source change. If defective, fix it by the Phase 1 rules and give its function, file, line and refusing value.
-   - inspectors P17: `01a1e7d2` and `01a1f5ac` (active), `01a1dd1d` (outstanding), in `/home/natepiano/worktrees/hana/inspectors/p17`. HEAD moved from `c18e8a96c2` to `41f662b317`; release exits 5 on the Phase 1 binary. Records and board JSON: `/session/hana/claude-1000/-home-natepiano-worktrees-hana-hana-worktree/439f9cfc-4aef-41ce-931a-c7abac39327e/scratchpad/berth_refusals/`.
-2. **F025 (blocker, from the Phase 1 closure review): attribute each merge change to a parent.** `unlanded_commit_paths_fit` (`crates/cargo-berth/src/git/paths.rs:69`) requires both merge replays to pass. History: from one base, local `main` edits unowned `src/a.rs`; `origin/main` renames it to `other/a.rs`; the phase edits only `phase.rs` and merges both. The no-renames replay reports an unowned modify/delete conflict, so release refuses. Expected: release exits 0, `checkpointed`, with the exact tip in the journal. Rules:
-   - Define attribution for each parent of each merge. Carry it through successive merges, renames, and the excluded histories of the start `S` and the landed tips `L`.
-   - A diff against the second parent includes inherited first-parent content (this can bring back F021). A global set of edited paths misses the F023 destination and loses which branch supplied an edit. Use neither as the rule.
-   - Keep the normal replay. It catches unowned conflicts, for example both parents renaming one file to different paths. Keep conflict ownership separate from content attribution: F022 is inherited content outside the range.
-   - Merge messages are conflict evidence only. A missing rename message does not prove that no path moved.
-   - Let each replay compute its own virtual base for criss-cross history.
-   - Keep the `RequireOwnership` entry conditions in `prove_checkout_scopes` (`phase_boundary/checkpoint.rs:208`), with the separate rules for lone claims and foreign pending work.
-3. **F026 (minor): Git 2.42 gate.** `crates/cargo-berth/src/git/reachability.rs:779` passes `-Xno-renames` to `git merge-tree`. Git 2.42 rejects it, so a clean trunk merge fails the proof. On Git 2.42, release either checkpoints safely or refuses with a message that names the detected Git version; a refusal records no checkpoint and no release. Keep `BranchMergeSession` (`git/reachability.rs:698`) on its current invocation for its other callers. Keep the F023 refusal on supported Git. Run the check with a Git 2.42 binary (for example from a pinned nixpkgs revision), not the system Git (2.54). Put it first on `PATH` for the test.
-4. **Typed proof result.** Today `unlanded_commit_paths_fit` returns `false` for both an ownership refusal and a Git failure, and `release.rs:681` maps every proof failure to `AmbiguousCheckpoint`. Return a typed result with three refusals: unsupported Git, unavailable evidence, and ownership refusal. Use named states for new parent evidence. If the `prove_checkout_scopes` interface changes, replace its bare `Option<&Reservation>` with a named type.
-5. **Fixture rows.** Expected outcomes:
-
-   | Row | Outcome |
-   |---|---|
-   | F019: clean trunk merge | accept: exit 0, `checkpointed` |
-   | F021: side merge before the claim | accept: exit 0, `checkpointed` |
-   | F022: discarded inherited work | refuse: exit 5, `no_facts`, claim stays active |
-   | F023: phase edit moves outside ownership | refuse: exit 5, `no_facts`, claim stays active |
-   | F025: clean import of landed local and upstream trunk work | accept: exit 0, `checkpointed`, exact tip in the journal |
-   | Trunk-only rename, no phase edit | accept |
-   | Group member release | accept: exit 0, `checkpointed`, exact tip in the journal |
-   | Criss-cross merge with a rename | accept when the phase wrote only owned paths; refuse when a claimed edit lands on an unowned path |
-   | Pre-start phase rename: before `S` the phase renames unowned `old/a.rs` to `new/a.rs`; after `S` trunk edits `old/a.rs` and the phase merges it | accept: the range wrote no content at `new/a.rs` |
-
-   Each refusal row selects `RequireOwnership` through a group member or a qualifying later claim. The proof evidence needs no new command and no new journal field.
-6. **Already fixed by Phase 1, kept as regression rows.** F005 (local trunk counts when its upstream lags, `phase_boundary/checkpoint.rs:83`; row `lifecycle.rs:4948`). F006 (the final `.phase-` suffix parse, `session/mod.rs:62`; row `lifecycle.rs:5180`). No source task.
-7. **One refusal names every unfitting path.** Source: showrunner ruling, 2026-12-02 17:59 EST (P17 needed three widen rounds). A release ownership refusal lists every unfitting path in the range at once: each claimed-edit path, merge-conflict path and rename destination that no group claim owns, with its commit, its check, and the claim or widen command that fixes it. Keep it in the existing refusal JSON payload; add no verb. The other refusal kinds (unsupported Git, unavailable evidence) keep their own message.
+- `unlanded_commit_paths_fit` returns `Result<(), CheckpointRefusal>`. It checks commits outside the phase start and landed tips, including edits that later commits revert.
+- Merge proof compares a replay of the real parents with a replay of each parent's inherited tree. Each replay computes its own virtual base. Inherited trees carry landed imports and pre-start renames through later merges. A rename that moves a phase edit outside the group scopes still blocks release.
+- `PhaseGroup` uses each reservation's latest claim or explicit session selection in the worktree. Reservations with the same base session share scopes, including the director's selected reservation.
+- `CheckpointRefusal` distinguishes `UnsupportedGit`, `UnavailableEvidence`, and `Ownership`. The `checkpoint_ownership` array lists all path findings with their commit, check, and recovery command.
+- A `protected_by_other_work` finding gives the protecting reservation's `release --keep-work` command. A `foreign_work` finding names the reservation and shared unlanded commit. The hana inspectors P17 fixture reports that refusal.
 
 **Files:**
-- `crates/cargo-berth/src/git/paths.rs` — per-parent attribution in the commit path proof.
-- `crates/cargo-berth/src/git/reachability.rs` — the merge replays and the Git version gate.
-- `crates/cargo-berth/src/reservation/phase_boundary/` — the typed proof result and the entry conditions.
-- `crates/cargo-berth/src/verb/release.rs` — map each proof refusal to its message.
-- `crates/cargo-berth/tests/support/integration_templates.rs` — fixture histories.
-- `crates/cargo-berth/tests/recorded_templates.rs` — the template hub.
-- `crates/cargo-berth/tests/lifecycle.rs` — the binary rows.
-- `docs/cargo-berth/as-built/phase-reservations.md` — the attribution rule and its limits.
 
-**Workers:** 1 writer + 1 tester.
-- `impl` — the diagnosis, the release source, the as-built doc, `integration_templates.rs`, and the `recorded_templates.rs` hub (hub owner).
-- `test` — `lifecycle.rs`, the baseline and repaired binary checks, the Git 2.42 check, and the timing checks.
+- `crates/cargo-berth/src/git/paths.rs` — Commit path proof and inherited trees.
+- `crates/cargo-berth/src/git/reachability.rs` — Merge replay and Git version check.
+- `crates/cargo-berth/src/reservation/phase_boundary/` — Checkpoint ranges, group scopes, and comparison with other claims.
+- `crates/cargo-berth/src/verb/release.rs` and `crates/cargo-berth/src/output.rs` — Recovery commands and typed refusal output.
+- `crates/cargo-berth/tests/lifecycle.rs` — Release tests for merge attribution, group scopes, and refusal evidence.
+- `crates/cargo-berth/tests/recorded_templates.rs` and `crates/cargo-berth/tests/support/integration_templates.rs` — Recorded release histories.
+- `docs/cargo-berth/as-built/phase-reservations.md` and `docs/cargo-berth/generated/output-contract.json` — Proof rules and JSON schema.
 
-**Acceptance gate:**
-- `bash ~/.claude/scripts/direct/verify.sh test cargo-berth` and `bash ~/.claude/scripts/direct/verify.sh lint cargo-berth` pass.
-- Each new or changed test runs in under 1 s when timed alone at normal load. A combined run does not prove this.
-- Every row in Spec item 5 has its stated outcome.
-- The Git 2.42 check gives a safe checkpoint or the named-version refusal.
-- The phase report gives the P17 class on the Phase 1 build and its outcome on the Phase 4 build.
+**Gotchas:** The proof needs Git 2.39 for `merge-tree --stdin`. Older Git versions produce a refusal that names the version. The managed fixture hook can time out on Git 2.42.
+
+**Ruled out:** A replay with rename detection disabled, a diff against the second parent, and one set of edited paths for the full range.
 
 ### Phase 2 — resolve --integrated-as accepts an active reservation whose work the target holds  · status: done
 
