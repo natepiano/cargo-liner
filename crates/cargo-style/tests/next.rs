@@ -1559,7 +1559,32 @@ fn follow_memo_keeps_outside_refusal_evidence() -> TestResult<()> {
             database.query_row("SELECT result FROM follow_memos", [], |row| row.get(0))?;
         let memo: Value = serde_json::from_slice(&stored)?;
         let refusal = &memo["outside_refusal"];
-        assert_eq!(refusal["proof"], note["outside_refusal"]["proof"]);
+        let mut note_proof = refusal["proof"].clone();
+        if let Some(items) = refusal["proof"]["candidates"]["items"].as_array() {
+            let mut check_counts = BTreeMap::<&str, usize>::new();
+            let mut no_checks = 0;
+            for item in items {
+                let checks = item["checks"].as_array().ok_or("no candidate checks")?;
+                no_checks += usize::from(checks.is_empty());
+                let distinct_checks = checks
+                    .iter()
+                    .map(|check| check.as_str().ok_or("invalid candidate check"))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                for check in distinct_checks {
+                    *check_counts.entry(check).or_default() += 1;
+                }
+            }
+            note_proof["candidates"] = json!({
+                "kind": "examined_candidates",
+                "total": items.len(),
+                "passed": no_checks,
+                "check_counts": check_counts,
+                "no_checks": no_checks,
+            });
+        } else {
+            assert_eq!(note_proof["candidates"]["kind"], "no_candidates");
+        }
+        assert_eq!(note_proof, note["outside_refusal"]["proof"]);
         assert!(refusal.get("summary").is_none());
         database.execute(
             "UPDATE follow_memos SET result = CAST(

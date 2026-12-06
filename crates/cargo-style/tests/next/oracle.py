@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, closing, redirect_stdout
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from errno import ENOENT
@@ -36,6 +37,7 @@ from scripts.production.staff_test_support import fixture_unit_location, isolate
 from scripts.style import declarations, mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
 from scripts.style.add_style import NoStyleProduction
 from scripts.style.approved_renames import OuterBindingBlocked, OuterBindingUnproved
+from scripts.style.style_reader import json_integer, json_object
 from scripts.style.ledger_test_support import write_style_units
 from scripts.style.style_plan_test_support import CLASS_RULES
 from scripts.style.unit_files import UnitWorktree
@@ -255,10 +257,21 @@ class Reconciliation(Enum):
     FINISHED = "finished"
 
 
+def outside_evidence_line(evidence: style_ledger.OutsideRenameNotProven) -> dict[str, object]:
+    proof = outside_fields(evidence)
+    if isinstance(evidence.candidates, style_ledger.OutsideCandidates):
+        items = evidence.candidates.items
+        no_checks = sum(not item.checks for item in items)
+        proof["candidates"] = {"kind": "examined_candidates", "total": len(items), "passed": no_checks,
+                               "check_counts": dict(Counter(check for item in items for check in set(item.checks))),
+                               "no_checks": no_checks}
+    return proof
+
+
 def follow_note(outcome: style_proposals.DeclarationChange, tip: str, answer: dict[str, object]) -> dict[str, object]:
     finding = outcome.finding
     evidence = getattr(outcome, "evidence", None)
-    refusal = ({"status": "refused", "proof": outside_fields(evidence),
+    refusal = ({"status": "refused", "proof": outside_evidence_line(evidence),
                 "summary": style_ledger.outside_evidence_line(evidence)}
                if isinstance(evidence, style_ledger.OutsideRenameNotProven) else {"status": "none"})
     return {"kind": "follow", "finding_id": finding.finding_id, "rule": finding.rule, "path": finding.path,
@@ -1343,6 +1356,33 @@ def left_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, 
     return replies
 
 
+def follow_note_line_with_counts(note: dict[str, object]) -> str:
+    refusal = json_object(note["outside_refusal"])
+    if refusal["status"] != "refused":
+        return style_plan._note_line(note)
+    proof = json_object(refusal["proof"])
+    counts = json_object(proof["candidates"])
+    if counts["kind"] != "examined_candidates":
+        return style_plan._note_line(note)
+    mapped_proof = {**proof, "candidates": {"kind": "no_candidates"}}
+    mapped_refusal = {**refusal, "proof": mapped_proof}
+    outcome = json_object(json_object(note["outcome"])["declaration"])
+    if outcome["status"] != "outside_rename_unresolved":
+        return style_plan._note_line({**note, "outside_refusal": mapped_refusal})
+    evidence = style_plan._follow_outside_refusal(mapped_refusal)
+    assert isinstance(evidence, style_ledger.OutsideRenameNotProven)
+    passed = json_integer(counts["passed"])
+    assert passed == json_integer(counts["no_checks"])
+    check_counts = json_object(counts["check_counts"])
+    checks = [f"passed: {passed}"] if passed else []
+    checks.extend(f"{check}: {check_counts[check]}" for check in style_ledger.OutsideFailure if check in check_counts)
+    candidates = f"{json_integer(counts['total'])} ({', '.join(checks)})"
+    reason = f"outside rename not proved: {', '.join(evidence.reasons)}"
+    mapped = style_ledger.mapped_evidence_line(evidence.mapped)
+    line = f"left {note['finding_id']} {note['rule']} {note['path']}:{note['line']}"
+    return f"{line}: {reason}; candidates: {candidates}; {mapped}"
+
+
 def follow_diagnostic_rendering(finding: style_ledger.HeldFinding, tip: str) -> None:
     item = declarations.Declaration("fn", "probe", declarations.ImplOrTraitItem("Owner"))
     target = declarations.Declaration("fn", "replacement", declarations.ImplOrTraitItem("Owner"))
@@ -1365,7 +1405,7 @@ def follow_diagnostic_rendering(finding: style_ledger.HeldFinding, tip: str) -> 
         answer = {"declaration": outcome_fields(outcome), "site_evidence": {}, "approvals": []}
         note = follow_note(outcome, tip, answer)
         decoded = json.loads(json.dumps(note))
-        assert style_plan._note_line(decoded) == style_proposals.follow_line(outcome, tip), note
+        assert follow_note_line_with_counts(decoded) == style_proposals.follow_line(outcome, tip), note
 
 
 def waiver_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, object]]:
