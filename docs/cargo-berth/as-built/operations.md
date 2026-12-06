@@ -86,9 +86,8 @@ Reconciliation judges each reservation at its recorded target. If an unreleased 
 A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof. No command fetches.
 
 `resolve <id> --integrated-as <commit>` requires the named commit to be reachable
-from the reservation's target proof commit. It can release an active
-reservation without a checkpoint if the named commit contains the live
-holder's head and the reservation's scopes are clean.
+from the reservation's target proof commit. See [Recovery](#recovery) for the
+additional checks on an active reservation without a checkpoint.
 
 Drift compares committed incursion origins with the acting session
 reservation's target. If the session has no mapped reservation, drift uses
@@ -313,12 +312,15 @@ cannot prove:
 
 - `--recovered` rebinds a reservation to the worktree running the command.
 - `--integrated-as <target-oid>` records a verified integration commit reachable
-  from the reservation's target. For an active reservation, the commit must be
-  on the repository trunk and contain any existing claim branch tip. A live
-  holder must have a resolved head that the commit contains. The holder must
-  have no staged, unstaged, or untracked changes in the reservation's scopes.
-  For an absent holder, the commit must contain the last recorded clean work
-  head.
+  from the reservation's target proof commit. For an active reservation without
+  a checkpoint, the commit must also be on the repository trunk and contain any
+  existing claim branch tip. For a live holder, the commit must contain the
+  holder's current HEAD. The holder's scopes must be clear of staged, unstaged,
+  and untracked changes. This check uses the current path of a verified worktree
+  that moved. A rename across a scope boundary counts as a change. A changed HEAD
+  during the check, a locked worktree, or an unverifiable registration requires
+  a checkpoint. For a verified absent holder, the commit must contain the last
+  recorded clean work head.
 - `--abandon --why <text>` records deliberate abandonment, the same
   disposition as `release --abandon`.
 - `--retire-orphan --why <text>` is the only confirmed orphan-retirement route,
