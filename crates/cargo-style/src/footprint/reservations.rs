@@ -165,12 +165,8 @@ impl OpenTicketReservations {
             .collect()
     }
 
-    fn covers_crate(&self, path: &str) -> bool {
-        self.roots.iter().any(|root| tip_view::under(path, root))
-    }
-
     pub(crate) fn contains(&self, path: &str) -> bool {
-        self.paths.contains(path) || self.covers_crate(path)
+        self.paths.contains(path) || covers_crate(path, &self.roots)
     }
 }
 
@@ -233,18 +229,14 @@ impl TicketReservation {
         own_paths
             .iter()
             .chain(&self.roots)
-            .filter(move |path| other.covers_crate(path))
+            .filter(move |path| covers_crate(path, &other.roots))
             .chain(
                 other_paths
                     .iter()
                     .chain(&other.roots)
-                    .filter(move |path| self.covers_crate(path)),
+                    .filter(move |path| covers_crate(path, &self.roots)),
             )
             .cloned()
-    }
-
-    fn covers_crate(&self, path: &str) -> bool {
-        self.roots.iter().any(|root| tip_view::under(path, root))
     }
 
     pub(crate) fn add_references<'a>(
@@ -270,4 +262,8 @@ impl TicketReservation {
         }
         Ok(())
     }
+}
+
+fn covers_crate<'a>(path: &str, roots: impl IntoIterator<Item = &'a String>) -> bool {
+    roots.into_iter().any(|root| tip_view::under(path, root))
 }
