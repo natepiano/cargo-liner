@@ -514,7 +514,7 @@ impl AnswerKey {
             return Self::Unkeyed;
         };
         let mut digest = Sha256::new();
-        digest.update(b"next reply with decision store owners\0");
+        digest.update(b"next reply with decision read sources\0");
         for part in [
             request.repo.as_os_str(),
             request.ledger.as_os_str(),

@@ -22,7 +22,7 @@ import sqlite3
 import subprocess
 import sys
 from types import FrameType, MappingProxyType
-from typing import Concatenate, TypedDict, cast
+from typing import Concatenate, Literal, TypedDict, cast
 from unittest.mock import patch
 
 from declaration import evidence_fields, outcome_fields
@@ -2648,10 +2648,11 @@ def linked_decision_archive_case(root: Path, unit: str) -> list[dict[str, object
     return [expected]
 
 
-def decision_reads(reads: Iterable[tuple[Path, Path | None, Path | None]]) -> list[dict[str, str | None]]:
+def decision_reads(reads: Iterable[tuple[Path, Path | None, Path | None]], *,
+                   source: Literal["scan", "direct"] = "scan") -> list[dict[str, str | None]]:
     return [{"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest(),
              "store": str(store) if store is not None else None,
-             "production": str(production) if production is not None else None}
+             "production": str(production) if production is not None else None, "source": source}
             for path, store, production in sorted(reads, key=lambda read: str(read[0]))]
 
 
@@ -2767,7 +2768,31 @@ def queued_decision_outside_stores_case(root: Path, unit: str) -> list[dict[str,
     expected = select(case, "selected", decision=DecisionRun())
     ticket = expected["outcome"]["ticket"]
     assert (ticket["id"], ticket["kind"], ticket["proposal"]) == ("7", "proposal", str(issue)), ticket
-    expected["decisions_read"] = decision_reads(((issue, None, None),))
+    expected["decisions_read"] = decision_reads(((issue, None, None),), source="direct")
+    return [expected]
+
+
+def queued_decision_named_dot_md_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-decision-named-dot-md", source=DECLARATION)
+    other_source = DECLARATION.replace("Parent", "Other")
+    case.fixture.write(OTHER, other_source)
+    tip = case.start()
+    sites = (FindingInput(KEEP, 2, "old: u32,"), FindingInput(OTHER, 2, "old: u32,"))
+    issue, findings = write_decision(case, rule, tip, sites, name="", anchored=True, judge_clean=True)
+    finding_ids = {finding.path: finding.finding_id for finding in findings}
+    case.set_rule_link_origin()
+    doc = root / "production.md"
+    assert approved_store_paths(case, doc) == [issue]
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("7", unit, "proposal", "names", ALPHA, [KEEP], [rule],
+                          proposal=str(issue), finding_ids=(finding_ids[KEEP],))
+    case.selection = replace(case.selection, board=case.board(KEEP))
+    expected = select(case, "selected", decision=DecisionRun())
+    ticket = expected["outcome"]["ticket"]
+    assert (ticket["kind"], ticket["proposal"], ticket["finding_ids"]) == (
+        "proposal", str(issue), [finding_ids[OTHER]],
+    ), ticket
+    expected["decisions_read"] = decision_reads(((issue, case.fixture.proposals, doc),))
     return [expected]
 
 
@@ -3208,6 +3233,7 @@ def main(root: Path, group: str) -> None:
                  "legacy-decision-stores": legacy_decision_store_cases,
                  "former-decision-store-without-document": former_decision_store_without_document_case,
                  "queued-decision-outside-stores": queued_decision_outside_stores_case,
+                 "queued-decision-named-dot-md": queued_decision_named_dot_md_case,
                  "visitor-staff": visitor_staff_case, "remote-staff": remote_staff_cases,
                  "unsupported-staff-schema": unsupported_staff_schema_case,
                  "merged-predecessor-reference": merged_predecessor_reference_case,

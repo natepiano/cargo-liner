@@ -56,9 +56,9 @@ pub(super) struct DecisionFiles {
 }
 
 struct ReadDecision {
-    document: Option<DecisionDocument>,
-    sha256:   String,
-    store:    Option<usize>,
+    document:      Option<DecisionDocument>,
+    sha256:        String,
+    scanned_store: Option<usize>,
 }
 
 #[derive(PartialEq, Eq, Serialize)]
@@ -67,6 +67,14 @@ pub(super) struct DecisionRead {
     sha256:     String,
     store:      Option<String>,
     production: Option<String>,
+    source:     DecisionReadSource,
+}
+
+#[derive(PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DecisionReadSource {
+    Scan,
+    Direct,
 }
 
 pub(super) struct DecisionDocument {
@@ -255,7 +263,9 @@ impl<'a> DecisionStore<'a> {
         files: &mut DecisionFiles,
     ) {
         let location = files.stores[store].location;
-        if path.extension().is_some_and(|suffix| suffix == "md")
+        if path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().ends_with(b".md"))
             && !paths.contains(path)
             && outside_reads::is_file(path)
             && paths.insert(path.to_owned())
@@ -346,7 +356,11 @@ impl DecisionFiles {
         self.read_document(path, None)
     }
 
-    fn read_document(&mut self, path: &Path, store: Option<usize>) -> Option<&DecisionDocument> {
+    fn read_document(
+        &mut self,
+        path: &Path,
+        scanned_store: Option<usize>,
+    ) -> Option<&DecisionDocument> {
         let read = match self.files.entry(path.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -358,7 +372,7 @@ impl DecisionFiles {
                 entry.insert(ReadDecision {
                     document,
                     sha256,
-                    store,
+                    scanned_store,
                 })
             },
         };
@@ -369,30 +383,42 @@ impl DecisionFiles {
         let mut reads = BTreeMap::new();
         for (path, file) in self.files {
             let path = read_path(&path)?;
-            let store = match file.store {
-                Some(index) => self.stores.get(index),
-                None => self
-                    .stores
-                    .iter()
-                    .find(|root| holds(&root.path, Path::new(&path))),
+            let (store, source) = match file.scanned_store {
+                Some(index) => (self.stores.get(index), DecisionReadSource::Scan),
+                None => (
+                    self.stores
+                        .iter()
+                        .find(|root| holds(&root.path, Path::new(&path))),
+                    DecisionReadSource::Direct,
+                ),
             };
             let read = DecisionRead {
-                path:       path.clone(),
-                sha256:     file.sha256,
-                store:      store.map(|root| read_path(&root.path)).transpose()?,
+                path: path.clone(),
+                sha256: file.sha256,
+                store: store.map(|root| read_path(&root.path)).transpose()?,
                 production: store
                     .and_then(|root| root.production.as_deref())
                     .map(read_path)
                     .transpose()?,
+                source,
             };
             match reads.entry(path) {
-                Entry::Occupied(entry) if entry.get() != &read => {
-                    return Err(QueueError::DecisionReadConflict(entry.key().to_owned()));
+                Entry::Occupied(mut entry) => {
+                    let previous: &DecisionRead = entry.get();
+                    if previous.sha256 != read.sha256
+                        || previous.source == read.source && previous != &read
+                    {
+                        return Err(QueueError::DecisionReadConflict(entry.key().to_owned()));
+                    }
+                    if previous.source == DecisionReadSource::Direct
+                        && read.source == DecisionReadSource::Scan
+                    {
+                        let _ = entry.insert(read);
+                    }
                 },
                 Entry::Vacant(entry) => {
                     let _ = entry.insert(read);
                 },
-                Entry::Occupied(_) => {},
             }
         }
         Ok(reads.into_values().collect())

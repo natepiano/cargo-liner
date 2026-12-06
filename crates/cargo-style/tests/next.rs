@@ -80,6 +80,14 @@ struct DecisionRead {
     store:      Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     production: Option<String>,
+    source:     DecisionReadSource,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DecisionReadSource {
+    Scan,
+    Direct,
 }
 
 #[derive(Default, Deserialize)]
@@ -826,6 +834,11 @@ fn next_reads_former_decision_store_without_production_document() -> TestResult<
 #[test]
 fn next_reads_queued_decision_outside_the_stores() -> TestResult<()> {
     compare_group("queued-decision-outside-stores")
+}
+
+#[test]
+fn next_scans_queued_decision_named_dot_md() -> TestResult<()> {
+    compare_group("queued-decision-named-dot-md")
 }
 
 #[test]
