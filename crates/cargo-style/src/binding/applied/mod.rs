@@ -8,7 +8,6 @@ mod visibility;
 use std::collections::BTreeMap;
 
 use self::edits::EditProof;
-use super::declaration::Declaration;
 use super::pairs::RenamePairs;
 use super::presence::Presence;
 use super::presence::PresenceRefusal;
@@ -70,10 +69,9 @@ enum ComparedSource {
 struct EditRefusal;
 
 impl BindingScan {
-    /// Prove a local binding that the whole-file name checks admit, as the applied proof does.
+    /// Prove a local binding on the nearest finding line that the whole-file name checks admit.
     pub(crate) fn proves_local_binding(&self, rename: &BindingRename<'_>) -> bool {
-        self.check_file_names(rename).is_ok()
-            && matches!(self.declare(rename), Ok(Declaration::Local(_)))
+        self.check_file_names(rename).is_ok() && self.locate(rename).is_ok()
     }
 }
 
