@@ -3,12 +3,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::PoisonError;
 use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use reqwest::Client;
 use tokio::runtime::Handle;
 
 use super::connection;
 use super::connection::ProxyPolicy;
+use super::service_signal;
 use super::service_signal::HttpOutcome;
 use super::service_signal::ServiceKind;
 use super::service_signal::ServiceSignal;
@@ -147,8 +150,7 @@ impl HttpClient {
     pub(crate) fn set_force_github_rate_limit(&self, policy: GitHubRateLimitMode) {
         let mode = match policy {
             GitHubRateLimitMode::Forced => {
-                let reset_at =
-                    rate_limit::now_epoch_secs().saturating_add(SYNTHETIC_RATE_LIMIT_SECS);
+                let reset_at = now_epoch_secs().saturating_add(SYNTHETIC_RATE_LIMIT_SECS);
                 GithubQuotaMode::Synthetic { reset_at }
             },
             GitHubRateLimitMode::Normal => GithubQuotaMode::Real,
@@ -240,7 +242,7 @@ impl HttpClient {
             Err(error) => {
                 return (
                     None,
-                    rate_limit::classify_network_error(ServiceKind::GitHub, &error),
+                    service_signal::classify_network_error(ServiceKind::GitHub, &error),
                 );
             },
         };
@@ -255,7 +257,7 @@ impl HttpClient {
             Err(error) => {
                 return (
                     None,
-                    rate_limit::classify_network_error(ServiceKind::GitHub, &error)
+                    service_signal::classify_network_error(ServiceKind::GitHub, &error)
                         .or(Some(ServiceSignal::Reachable(ServiceKind::GitHub))),
                 );
             },
@@ -295,7 +297,7 @@ impl HttpClient {
             Err(error) => {
                 return (
                     None,
-                    rate_limit::classify_network_error(ServiceKind::GitHub, &error),
+                    service_signal::classify_network_error(ServiceKind::GitHub, &error),
                 );
             },
         };
@@ -309,7 +311,7 @@ impl HttpClient {
             Err(error) => {
                 return (
                     None,
-                    rate_limit::classify_network_error(ServiceKind::GitHub, &error)
+                    service_signal::classify_network_error(ServiceKind::GitHub, &error)
                         .or(Some(ServiceSignal::Reachable(ServiceKind::GitHub))),
                 );
             },
@@ -362,7 +364,7 @@ impl HttpClient {
             Err(error) => {
                 return (
                     None,
-                    rate_limit::classify_network_error(ServiceKind::GitHub, &error),
+                    service_signal::classify_network_error(ServiceKind::GitHub, &error),
                 );
             },
         };
@@ -371,7 +373,7 @@ impl HttpClient {
             Err(error) => {
                 return (
                     None,
-                    rate_limit::classify_network_error(ServiceKind::GitHub, &error)
+                    service_signal::classify_network_error(ServiceKind::GitHub, &error)
                         .or(Some(ServiceSignal::Reachable(ServiceKind::GitHub))),
                 );
             },
@@ -463,7 +465,7 @@ impl HttpClient {
             Err(error) => {
                 return (
                     None,
-                    rate_limit::classify_network_error(ServiceKind::CratesIo, &error),
+                    service_signal::classify_network_error(ServiceKind::CratesIo, &error),
                 );
             },
         };
@@ -482,7 +484,7 @@ impl HttpClient {
             Err(error) => {
                 return (
                     None,
-                    rate_limit::classify_network_error(ServiceKind::CratesIo, &error)
+                    service_signal::classify_network_error(ServiceKind::CratesIo, &error)
                         .or(Some(ServiceSignal::Reachable(ServiceKind::CratesIo))),
                 );
             },
@@ -581,6 +583,12 @@ impl HttpClient {
     }
 }
 
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -625,9 +633,9 @@ mod tests {
         };
         client.update_rate_limit_bucket(RateLimitBucket::GraphQl, real_graphql);
 
-        let before = rate_limit::now_epoch_secs();
+        let before = now_epoch_secs();
         client.set_force_github_rate_limit(GitHubRateLimitMode::Forced);
-        let after = rate_limit::now_epoch_secs();
+        let after = now_epoch_secs();
 
         let github_rate_limit = client.rate_limit();
         let core = github_rate_limit.core.expect("synthetic core bucket");
@@ -693,9 +701,9 @@ mod tests {
             assert!(matches!(clone.github_quota_mode(), GithubQuotaMode::Real));
             assert_eq!(client.rate_limit().core, Some(refreshed_core));
 
-            let before = rate_limit::now_epoch_secs();
+            let before = now_epoch_secs();
             client.set_force_github_rate_limit(GitHubRateLimitMode::Forced);
-            let after = rate_limit::now_epoch_secs();
+            let after = now_epoch_secs();
             assert!(matches!(
                 clone.github_quota_mode(),
                 GithubQuotaMode::Synthetic { reset_at }

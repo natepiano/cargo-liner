@@ -1,3 +1,5 @@
+use reqwest::Error;
+
 use crate::constants::CRATES_IO_API_BASE;
 use crate::constants::GITHUB_API_BASE;
 
@@ -32,3 +34,14 @@ pub(crate) enum ServiceSignal {
 }
 
 pub(crate) type HttpOutcome<T> = (Option<T>, Option<ServiceSignal>);
+
+pub(super) fn classify_network_error(
+    service_kind: ServiceKind,
+    error: &Error,
+) -> Option<ServiceSignal> {
+    if error.is_connect() || error.is_timeout() {
+        Some(ServiceSignal::Unreachable(service_kind))
+    } else {
+        None
+    }
+}
