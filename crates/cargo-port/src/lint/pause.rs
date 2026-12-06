@@ -10,15 +10,21 @@
 use std::path::Path;
 
 use super::paths;
-use crate::cache_paths;
 use crate::config::CargoPortConfig;
 use crate::constants::LINTS_PAUSED_MARKER;
 use crate::project::AbsolutePath;
 
+/// Path to the persisted lint-pause marker under the supplied `CargoPortConfig`.
+fn lint_pause_marker_for(cargo_port_config: &CargoPortConfig) -> AbsolutePath {
+    paths::lint_runs_root_for(cargo_port_config)
+        .join(LINTS_PAUSED_MARKER)
+        .into()
+}
+
 /// Write the pause marker. Best-effort: a failure to persist leaves the
 /// in-memory pause in effect for this session and is not surfaced.
 pub(crate) fn record_paused(cargo_port_config: &CargoPortConfig) {
-    let marker = cache_paths::lint_pause_marker_for(cargo_port_config);
+    let marker = lint_pause_marker_for(cargo_port_config);
     if let Some(parent) = marker.as_path().parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -28,20 +34,18 @@ pub(crate) fn record_paused(cargo_port_config: &CargoPortConfig) {
 /// Remove the pause marker. A missing marker is already the resumed state, so
 /// a `NotFound` error is success.
 pub(crate) fn record_resumed(cargo_port_config: &CargoPortConfig) {
-    let _ = std::fs::remove_file(cache_paths::lint_pause_marker_for(cargo_port_config).as_path());
+    let _ = std::fs::remove_file(lint_pause_marker_for(cargo_port_config).as_path());
 }
 
 /// Whether the persisted pause marker is set. Read once at startup to decide
 /// whether to resume the session paused.
 pub(crate) fn is_set(cargo_port_config: &CargoPortConfig) -> bool {
-    cache_paths::lint_pause_marker_for(cargo_port_config)
-        .as_path()
-        .is_file()
+    lint_pause_marker_for(cargo_port_config).as_path().is_file()
 }
 
 /// Write a project-scoped pause marker. Best-effort, like the global marker.
 pub(crate) fn record_project_paused(cargo_port_config: &CargoPortConfig, project_root: &Path) {
-    let cache_root = cache_paths::lint_runs_root_for(cargo_port_config);
+    let cache_root = paths::lint_runs_root_for(cargo_port_config);
     let marker = project_pause_marker_under(cache_root.as_path(), project_root);
     if let Some(parent) = marker.as_path().parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -51,7 +55,7 @@ pub(crate) fn record_project_paused(cargo_port_config: &CargoPortConfig, project
 
 /// Remove a project-scoped pause marker. Missing means resumed.
 pub(crate) fn record_project_resumed(cargo_port_config: &CargoPortConfig, project_root: &Path) {
-    let cache_root = cache_paths::lint_runs_root_for(cargo_port_config);
+    let cache_root = paths::lint_runs_root_for(cargo_port_config);
     let marker = project_pause_marker_under(cache_root.as_path(), project_root);
     let _ = std::fs::remove_file(marker.as_path());
 }
@@ -126,7 +130,7 @@ mod tests {
         let cargo_port_config = config_with_cache_root(cache_dir.path());
 
         record_project_paused(&cargo_port_config, project_dir.path());
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         assert!(is_project_set_under(
             cache_root.as_path(),
             project_dir.path()

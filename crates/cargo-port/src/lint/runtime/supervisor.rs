@@ -52,7 +52,6 @@ use super::StdReceiver;
 use super::StdSender;
 use super::SupervisorMsg;
 use super::artifacts;
-use super::cache_paths;
 use super::handle::LintChildOwnership;
 use super::handle::SpawnResult;
 use super::mpsc;
@@ -145,7 +144,7 @@ fn spawn_with_timing(
         };
     }
 
-    let cache_root = cache_paths::lint_runs_root_for(cargo_port_config);
+    let cache_root = paths::lint_runs_root_for(cargo_port_config);
     let cache_retention = cargo_port_config
         .lint
         .cache_size_bytes()
@@ -1477,7 +1476,7 @@ mod tests {
         foreign_started_at: DateTime<FixedOffset>,
         trigger: impl FnOnce(&RuntimeHandle, &Path),
     ) -> (HeldRunLock, RuntimeHandle, Receiver<BackgroundMsg>) {
-        let cache_root = cache_paths::lint_runs_root_for(cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(cargo_port_config);
         let RunLockAttempt::Acquired(foreign_lock) =
             run_lock::try_acquire(cache_root.as_path(), project_root).expect("lock io")
         else {
@@ -1505,7 +1504,7 @@ mod tests {
     #[test]
     fn waiting_worker_adopts_a_foreign_run_that_started_after_its_trigger() {
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let (foreign_lock, _runtime, background_rx) = trigger_behind_foreign_run(
             &cargo_port_config,
             project_dir.path(),
@@ -1538,7 +1537,7 @@ mod tests {
     #[test]
     fn waiting_worker_runs_when_the_foreign_run_predates_its_trigger() {
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let foreign_started_at = Local::now().fixed_offset() - chrono::Duration::seconds(5);
         let (foreign_lock, _runtime, background_rx) = trigger_behind_foreign_run(
             &cargo_port_config,
@@ -1578,7 +1577,7 @@ mod tests {
         // call models this instance restarting and its staleness check
         // requesting the same lint.
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let source_changed_at = SystemTime::now() - Duration::from_secs(10);
         let foreign_started_at = Local::now().fixed_offset() - chrono::Duration::seconds(5);
         let (foreign_lock, _runtime, background_rx) = trigger_behind_foreign_run(
@@ -1619,7 +1618,7 @@ mod tests {
     #[test]
     fn another_instance_does_not_adopt_a_deferral() {
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let prior_started_at = Local::now().fixed_offset() - chrono::Duration::seconds(5);
         runtime::write_latest_under(
             cache_root.as_path(),
@@ -1674,7 +1673,7 @@ mod tests {
                  {{ touch \"$LINT_OUTPUT_DIR/deferred\"; exit {DEFER_EXIT_CODE}; }}"
             ),
         }];
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let (runtime, background_rx) = spawn_registered(&cargo_port_config, project_dir.path());
         source_trigger(&runtime, project_dir.path());
 
@@ -1710,7 +1709,7 @@ mod tests {
         // `write_latest_under` leaves a `LintRunStatus::Running` record without
         // a held `HeldRunLock` to model a previous process exiting mid-run.
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         runtime::write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
@@ -2054,7 +2053,7 @@ mod tests {
             name:    "echo".to_string(),
             command: "echo lint ok".to_string(),
         }];
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let finished_at = Local::now().to_rfc3339();
         let cached_run = LintRun {
             run_id:        paths::sanitize_run_id(&finished_at),

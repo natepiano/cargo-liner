@@ -21,6 +21,8 @@ pub use history::read_history;
 pub use history::retained_cache_usage;
 #[cfg(test)]
 pub use paths::latest_path_under;
+#[cfg(test)]
+pub(crate) use paths::lint_runs_root_for;
 pub use paths::project_dir;
 pub(crate) use pause::is_project_set_under;
 pub(crate) use pause::is_set;

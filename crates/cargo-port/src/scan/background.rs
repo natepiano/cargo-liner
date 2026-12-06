@@ -10,6 +10,7 @@ use crate::cache_paths;
 use crate::channel::Sender;
 use crate::ci::CiRun;
 use crate::ci::OwnerRepo;
+use crate::constants::CI_CACHE_DIR;
 use crate::http::ServiceKind;
 use crate::http::ServiceSignal;
 use crate::lint::CacheUsage;
@@ -420,4 +421,7 @@ pub(crate) fn emit_git_info(sender: &Sender<BackgroundMsg>, path: &AbsolutePath)
 }
 
 /// Base cache directory for CI metadata.
-pub(crate) fn cache_dir() -> AbsolutePath { cache_paths::ci_cache_root() }
+pub(crate) fn cache_dir() -> AbsolutePath { ci_cache_root() }
+
+/// Cache root for CI data keyed by repository.
+fn ci_cache_root() -> AbsolutePath { cache_paths::app_cache_root().join(CI_CACHE_DIR).into() }

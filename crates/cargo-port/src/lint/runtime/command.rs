@@ -930,7 +930,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::cache_paths;
     use crate::channel;
     use crate::channel::Receiver;
     use crate::config::CargoPortConfig;
@@ -948,7 +947,7 @@ mod tests {
 
         let mut cargo_port_config = CargoPortConfig::default();
         cargo_port_config.cache.root = cache_dir.path().to_string_lossy().to_string();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let commands = vec![LintCommandConfig {
             name:    "echo".to_string(),
             command: "echo lint ok".to_string(),
@@ -998,7 +997,7 @@ mod tests {
         .expect("write manifest");
         let mut cargo_port_config = CargoPortConfig::default();
         cargo_port_config.cache.root = cache_dir.path().to_string_lossy().to_string();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         (cache_dir, project_dir, cache_root)
     }
 
@@ -1218,7 +1217,7 @@ mod tests {
 
         let mut cargo_port_config = CargoPortConfig::default();
         cargo_port_config.cache.root = cache_dir.path().to_string_lossy().to_string();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let commands = vec![LintCommandConfig {
             name:    "echo".to_string(),
             command: "echo Blocking waiting for file lock on build directory && echo Checking demo"
@@ -1272,7 +1271,7 @@ mod tests {
 
         let mut cargo_port_config = CargoPortConfig::default();
         cargo_port_config.cache.root = cache_dir.path().to_string_lossy().to_string();
-        let cache_root = cache_paths::lint_runs_root_for(&cargo_port_config);
+        let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let commands = vec![LintCommandConfig {
             name:    "clippy".to_string(),
             command: "touch ran.txt".to_string(),

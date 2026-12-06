@@ -69,7 +69,6 @@ use super::status::LintStatus;
 use super::trigger::LintEventKind;
 use super::trigger::LintTriggerEvent;
 use super::trigger::LintTriggerKind;
-use crate::cache_paths;
 use crate::channel::Sender;
 use crate::config::CargoPortConfig;
 use crate::config::DiscoveryLint;
