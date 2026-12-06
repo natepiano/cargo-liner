@@ -1,5 +1,6 @@
 //! Read decisions and their approval records.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
@@ -15,6 +16,7 @@ use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 
+use rusqlite::Connection;
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -32,6 +34,7 @@ use crate::facts;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::git_objects;
+use crate::ledger_read::decisions;
 use crate::outside_reads;
 use crate::outside_reads::Links;
 use crate::outside_reads::PathKind;
@@ -89,11 +92,12 @@ pub(super) struct ApprovedDecision {
 }
 
 struct DecisionStore<'a> {
-    owner:    String,
-    staff:    DecisionStaff,
-    folders:  BTreeMap<String, BTreeSet<PathBuf>>,
-    catalog:  &'a Catalog,
-    families: &'a [Family],
+    owner:        String,
+    staff:        DecisionStaff,
+    folders:      BTreeMap<String, BTreeSet<PathBuf>>,
+    ledger_paths: BTreeSet<PathBuf>,
+    catalog:      &'a Catalog,
+    families:     &'a [Family],
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +118,7 @@ impl<'a> DecisionStore<'a> {
         catalog: &'a Catalog,
         families: &'a [Family],
         source: &mut FindingSource<'_>,
+        connection: &Connection,
     ) -> Result<Self, QueueError> {
         let staff = DecisionStaff::read()?;
         let owner = match staff
@@ -138,6 +143,7 @@ impl<'a> DecisionStore<'a> {
             owner,
             staff,
             folders,
+            ledger_paths: decisions::proposal_paths(connection)?,
             catalog,
             families,
         })
@@ -183,6 +189,10 @@ impl<'a> DecisionStore<'a> {
         for archive in archives(folder) {
             self.read_folder(&archive, ArchiveSearch::Recursive, location, paths, files);
         }
+        // The ledger can name a decision below a link that the archive scan skips.
+        for path in self.ledger_paths.iter().filter(|path| holds(folder, path)) {
+            self.read_decision(path, location, paths, files);
+        }
     }
 
     fn read_folder(
@@ -202,17 +212,25 @@ impl<'a> DecisionStore<'a> {
                 self.read_folder(&path, search, location, paths, files);
                 continue;
             }
-            if path.extension().is_none_or(|suffix| suffix != "md")
-                || !outside_reads::is_file(&path)
-                || !paths.insert(path.clone())
-            {
-                continue;
-            }
-            if let Some(doc) = files.document(&path)
-                && let Some(decision) = self.approved_decision(doc, &path, location)
-            {
-                files.approved.push(decision);
-            }
+            self.read_decision(&path, location, paths, files);
+        }
+    }
+
+    fn read_decision(
+        &self,
+        path: &Path,
+        location: StoreLocation,
+        paths: &mut BTreeSet<PathBuf>,
+        files: &mut DecisionFiles,
+    ) {
+        if path.extension().is_some_and(|suffix| suffix == "md")
+            && !paths.contains(path)
+            && outside_reads::is_file(path)
+            && paths.insert(path.to_owned())
+            && let Some(doc) = files.document(path)
+            && let Some(decision) = self.approved_decision(doc, path, location)
+        {
+            files.approved.push(decision);
         }
     }
 
@@ -282,10 +300,11 @@ impl DecisionFiles {
         state: &NextState,
         catalog: &Catalog,
         source: &mut FindingSource<'_>,
+        connection: &Connection,
     ) -> Result<Self, QueueError> {
         match &state.proposals_folder {
             ProposalsFolder::Configured(folder) if !folder.as_os_str().is_empty() => Ok(
-                DecisionStore::read(state, catalog, &state.queue.families, source)?
+                DecisionStore::read(state, catalog, &state.queue.families, source, connection)?
                     .decisions(folder),
             ),
             _ => Ok(Self::default()),
@@ -389,25 +408,41 @@ fn canonical_folder(folder: PathBuf) -> PathBuf {
 }
 
 fn document_folders(doc: &Path, source: &mut FindingSource<'_>) -> BTreeSet<PathBuf> {
-    let mut folders = BTreeSet::new();
+    let mut paths = BTreeSet::new();
     if let Ok(text) = outside_reads::read_to_string(doc)
-        && let Some(folder) = text.lines().find_map(|line| document_folder(doc, line))
+        && let Some(path) = text.lines().find_map(document_path)
     {
-        let _ = folders.insert(folder);
+        let _ = paths.insert(path.to_owned());
     }
     if let (Some(parent), Some(name)) = (doc.parent(), doc.file_name()) {
-        folders.extend(history_folders(doc, parent, name, source));
+        paths.extend(document_history_paths(doc, parent, name, source));
     }
-    folders
+    let root = OnceCell::new();
+    paths
+        .into_iter()
+        .filter_map(|value| {
+            let path = if let Some(tail) = value.strip_prefix("~/") {
+                outside_reads::home_dir()?.join(tail)
+            } else {
+                PathBuf::from(value)
+            };
+            let folder = if path.is_absolute() {
+                path
+            } else {
+                root.get_or_init(|| document_root(doc)).as_ref()?.join(path)
+            };
+            Some(canonical_folder(folder))
+        })
+        .collect()
 }
 
-/// Resolve the proposal paths in the document history under the current request.
-fn history_folders(
+/// Read the proposal paths in the document history under the current request.
+fn document_history_paths(
     doc: &Path,
     parent: &Path,
     name: &OsStr,
     source: &mut FindingSource<'_>,
-) -> BTreeSet<PathBuf> {
+) -> BTreeSet<String> {
     let document = doc.to_string_lossy();
     let stable = finding_source::history_is_stable(parent);
     let history = HistorySnapshot::read(parent, stable);
@@ -415,10 +450,7 @@ fn history_folders(
         && let CachedFact::Found(stored) = source.cached_document_history(&document, &pinned.key)
         && let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored)
     {
-        return paths
-            .iter()
-            .filter_map(|path| resolve_document_path(doc, path))
-            .collect();
+        return paths;
     }
     let Ok((output, history)) = history.read_log(parent, name) else {
         outside_reads::unrecordable();
@@ -432,9 +464,10 @@ fn history_folders(
         outside_reads::unrecordable();
         return BTreeSet::new();
     };
-    let paths: BTreeSet<&str> = text
+    let paths: BTreeSet<String> = text
         .lines()
         .filter_map(|line| line.strip_prefix(['+', '-']).and_then(document_path))
+        .map(str::to_owned)
         .collect();
     // This comparison cannot detect an attributes edit that reverts during the log read.
     if let HistorySnapshot::Pinned(pinned) = &history
@@ -447,9 +480,6 @@ fn history_folders(
         outside_reads::unrecordable();
     }
     paths
-        .into_iter()
-        .filter_map(|path| resolve_document_path(doc, path))
-        .collect()
 }
 
 /// The commit IDs and patch inputs of one proposal history read.
@@ -639,10 +669,6 @@ fn history_git(parent: &Path, arguments: &[&str]) -> Option<Vec<u8>> {
     output.status.success().then_some(output.stdout)
 }
 
-fn document_folder(doc: &Path, line: &str) -> Option<PathBuf> {
-    resolve_document_path(doc, document_path(line)?)
-}
-
 fn document_path(line: &str) -> Option<&str> {
     let value = line.strip_prefix("- **Proposals:**")?.trim();
     let value = value
@@ -656,18 +682,18 @@ fn document_path(line: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
 
-fn resolve_document_path(doc: &Path, value: &str) -> Option<PathBuf> {
-    let path = if let Some(tail) = value.strip_prefix("~/") {
-        outside_reads::home_dir()?.join(tail)
-    } else {
-        PathBuf::from(value)
-    };
-    let folder = if path.is_absolute() {
-        path
-    } else {
-        doc.ancestors().nth(3)?.join(path)
-    };
-    Some(canonical_folder(folder))
+fn document_root(doc: &Path) -> Option<PathBuf> {
+    let parent = doc.parent()?;
+    if let Ok(parent) = outside_reads::canonicalize(parent)
+        && outside_reads::is_dir(&parent)
+        && let Some(checkout) = parent.ancestors().find(|path| {
+            outside_reads::path_kind(&path.join(".git"), Links::NoFollow) != PathKind::Absent
+        })
+    {
+        let root = history_git(checkout, &["rev-parse", "--show-toplevel"])?;
+        return Some(PathBuf::from(git_output_path(&root)?));
+    }
+    doc.ancestors().take(4).last().map(Path::to_owned)
 }
 
 const fn machine() -> &'static str {

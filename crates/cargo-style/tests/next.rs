@@ -289,6 +289,7 @@ enum DecisionReplayEffect<'a> {
 enum Entry {
     Directory,
     File(Vec<u8>),
+    Symlink(PathBuf),
 }
 
 #[test]
@@ -804,6 +805,16 @@ fn check_document_history_without_temp(
 #[test]
 fn next_checks_legacy_decision_store_ownership() -> TestResult<()> {
     compare_group("legacy-decision-stores")
+}
+
+#[test]
+fn next_reads_ledger_decisions_through_archive_links() -> TestResult<()> {
+    compare_group("linked-decision-archive")
+}
+
+#[test]
+fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> {
+    compare_group("relative-decision-store")
 }
 
 #[test]
@@ -2488,9 +2499,12 @@ fn read_entries(directory: &Path, entries: &mut BTreeMap<PathBuf, Entry>) -> Tes
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
-        let value = if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        let value = if kind.is_dir() {
             read_entries(&path, entries)?;
             Entry::Directory
+        } else if kind.is_symlink() && path.is_dir() {
+            Entry::Symlink(fs::read_link(&path)?)
         } else {
             Entry::File(fs::read(&path)?)
         };

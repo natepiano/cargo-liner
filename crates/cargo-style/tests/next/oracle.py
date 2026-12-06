@@ -31,7 +31,7 @@ from outside_rename import outside_fields
 from scripts.agents import remote
 from scripts.copies.copies_test_support import copies_environment
 from scripts.lib import berth_board
-from scripts.production import proposal_issue, staff, unit_config
+from scripts.production import proposal_issue, record_store, staff, unit_config
 from scripts.production.issues import Issue
 from scripts.production.staff_test_support import fixture_unit_location, isolated_staff_file, recorded_showrunner
 from scripts.style import declarations, mechanical_classes, rules, style_config, style_ledger, style_plan, style_proposals
@@ -2612,6 +2612,56 @@ def decision_store_cases(root: Path, unit: str) -> list[dict[str, object]]:
     return cases
 
 
+def linked_decision_archive_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "linked-decision-archive")
+    tip = case.start()
+    folder = case.fixture.proposals / "archive" / "previous"
+    folder.mkdir(parents=True)
+    owner = production_owner(unit)
+    issue = write_approved_store_issue(case, folder, rule, tip, f"production_id: {owner.id}")
+    file_store_finding(case, issue, rule, tip)
+    assert approved_store_paths(case, root / "production.md") == [issue]
+    expected = select(case, "selected", decision=DecisionRun())
+    assert Path(expected["outcome"]["ticket"]["proposal"]) == issue
+
+    target = case.fixture.root / "archived-decisions"
+    folder.rename(target)
+    folder.symlink_to(target, target_is_directory=True)
+    extra = target / "unfiled.md"
+    _ = shutil.copyfile(issue, extra)
+    scanned = set(record_store.stored_paths((case.fixture.proposals,), strict=True))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        assert scanned == set()
+        assert scanned.union(ledger.proposal_paths()) == {issue}
+    return [expected]
+
+
+def relative_decision_store_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "relative-decision-store")
+    tip = case.start()
+    checkout = case.fixture.root / "production-checkout"
+    doc = checkout / "docs" / "demo-production.md"
+    doc.parent.mkdir(parents=True)
+    _ = git(checkout, "init", "-q", "--initial-branch=main")
+    _ = doc.write_text("# Demo production\n- **Proposals:** saved-decisions\n", encoding="utf-8")
+    owner = production_owner(unit)
+    folder = checkout / "saved-decisions"
+    register_proposal_folder(case, owner.id, folder)
+    issue = write_approved_store_issue(case, folder, rule, tip, f"production_id: {owner.id}")
+    file_store_finding(case, issue, rule, tip)
+    expected = store_decision(case, folder)
+    (case.fixture.root / "showrunners" / "review-folders" / owner.id / "proposal.json").unlink()
+
+    wrong_folder = case.fixture.root / "saved-decisions"
+    wrong_folder.mkdir()
+    _ = write_approved_store_issue(case, wrong_folder, rule, tip, f"production_id: {owner.id}")
+    _ = staff.set_doc(owner.id, staff.LiveDoc(remote.local_machine(), doc), expected=owner.doc)
+    assert record_store.issues_folder(doc) == folder
+    assert approved_store_paths(case, doc) == [issue]
+    assert Path(expected["outcome"]["ticket"]["proposal"]) == issue
+    return [expected]
+
+
 def moved_proposer(root: Path, unit: str) -> tuple[staff.StaffId, staff.StaffId]:
     owner = production_owner(unit)
     former_doc = root / "former-production.md"
@@ -3087,6 +3137,8 @@ def main(root: Path, group: str) -> None:
                  "missing-branch": missing_branch_case, "retained-listed": retained_listed_case,
                  "crate-reservation": crate_reservation_case, "ticket-counter": ticket_counter_cases,
                  "merged-predecessor": merged_predecessor_case, "decision-stores": decision_store_cases,
+                 "linked-decision-archive": linked_decision_archive_case,
+                 "relative-decision-store": relative_decision_store_case,
                  "legacy-decision-stores": legacy_decision_store_cases,
                  "visitor-staff": visitor_staff_case, "remote-staff": remote_staff_cases,
                  "unsupported-staff-schema": unsupported_staff_schema_case,

@@ -391,7 +391,7 @@ impl<'a> Refill<'a> {
         &self,
         source: &mut FindingSource<'_>,
     ) -> Result<DecisionProjection, QueueError> {
-        let files = DecisionFiles::read(self.state, self.catalog, source)?;
+        let files = DecisionFiles::read(self.state, self.catalog, source, self.connection)?;
         let needs_rows = !files.approved.is_empty()
             || self.tickets.queued.iter().any(|ticket| {
                 self.state.queue.families.contains(&ticket.family) && !ticket.finding_ids.is_empty()
