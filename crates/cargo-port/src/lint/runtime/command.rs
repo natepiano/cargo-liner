@@ -277,13 +277,11 @@ impl RunFinalizeGuard<'_> {
 
 impl Drop for RunFinalizeGuard<'_> {
     fn drop(&mut self) {
-        let Ok(cleared) = clear_latest_if_running_under(self.cache_root, self.project_root) else {
-            return;
-        };
-        if cleared {
-            self.publish(
+        match clear_latest_if_running_under(self.cache_root, self.project_root) {
+            Ok(LatestRunCleanup::Cleared) => self.publish(
                 read_status_from_disk(self.cache_root, self.project_root).into_lint_status(),
-            );
+            ),
+            Ok(LatestRunCleanup::Retained) | Err(_) => {},
         }
     }
 }
@@ -315,20 +313,28 @@ struct CommandContext<'a> {
     reporter:      &'a PhaseReporter,
 }
 
-/// Remove `latest.json` only if it is still marked `Running`. Used to
-/// finalize a run that never reached a terminal write (the worker was joined
-/// mid-command on shutdown, an early return, or a panic). A completed run's
-/// record stays on disk. Returns whether a `Running` marker was cleared.
-fn clear_latest_if_running_under(cache_root: &Path, project_root: &Path) -> io::Result<bool> {
+enum LatestRunCleanup {
+    Cleared,
+    Retained,
+}
+
+/// `RunFinalizeGuard::drop` calls this function to finalize interrupted runs.
+/// Shutdown, an early return, or a panic can leave a run without a terminal record.
+/// Remove `latest.json` only when `LintRunStatus` is `Running`.
+/// Preserve `latest.json` for completed runs.
+fn clear_latest_if_running_under(
+    cache_root: &Path,
+    project_root: &Path,
+) -> io::Result<LatestRunCleanup> {
     let path = paths::latest_path_under(cache_root, project_root);
     let LatestLintRecord::Readable(run) = artifacts::read_latest_file(&path) else {
-        return Ok(false);
+        return Ok(LatestRunCleanup::Retained);
     };
     if matches!(run.status, LintRunStatus::Running) {
         artifacts::clear_latest_under(cache_root, project_root)?;
-        return Ok(true);
+        return Ok(LatestRunCleanup::Cleared);
     }
-    Ok(false)
+    Ok(LatestRunCleanup::Retained)
 }
 
 /// `CommandLabel` shares explicit or automatic naming between display and log paths.
@@ -1455,10 +1461,10 @@ mod tests {
         };
         write_latest_under(cache_dir.path(), project_dir.path(), &running).expect("write latest");
 
-        let cleared =
+        let cleanup =
             clear_latest_if_running_under(cache_dir.path(), project_dir.path()).expect("clear");
 
-        assert!(cleared);
+        assert!(matches!(cleanup, LatestRunCleanup::Cleared));
         assert!(!paths::latest_path_under(cache_dir.path(), project_dir.path()).exists());
     }
 }
