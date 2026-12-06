@@ -79,7 +79,7 @@ impl LintRuns {
         self.status = runs.first().map_or(LintStatus::NoLog, status::parse_run);
         self.cached_status = runs
             .first()
-            .and_then(CachedLintStatus::from_run)
+            .and_then(|run| CachedLintStatus::try_from(run).ok())
             .unwrap_or_default();
         self.archive_bytes = runs
             .iter()
@@ -217,7 +217,7 @@ mod tests {
             CachedLintAvailability::Available(&CachedLintStatus::NoLog)
         );
         let terminal = make_run("terminal");
-        let expected = CachedLintStatus::from_run(&terminal);
+        let expected = CachedLintStatus::try_from(&terminal).ok();
         lr.set_runs(vec![terminal]);
         assert_eq!(
             lr.cached_status(),

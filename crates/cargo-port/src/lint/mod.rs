@@ -18,6 +18,7 @@ mod trigger;
 use std::path::Path;
 
 pub use cached_status::CachedLintStatus;
+pub use cached_status::StartupLintDecision;
 pub use cached_status::StartupSourceFreshness;
 pub use history::CacheUsage;
 pub use history::read_history;

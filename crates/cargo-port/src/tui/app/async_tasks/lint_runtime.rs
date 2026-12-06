@@ -9,6 +9,7 @@ use crate::lint;
 use crate::lint::CachedLintAvailability;
 use crate::lint::LintRun;
 use crate::lint::RegisterProjectRequest;
+use crate::lint::StartupLintDecision;
 use crate::lint::StartupLintRequestTime;
 use crate::lint::StartupSourceFreshness;
 use crate::project;
@@ -286,9 +287,12 @@ impl App {
                 StartupSourceFreshness::Unobserved,
                 StartupSourceFreshness::NewestSourceAt,
             );
-            if cached_lint_status.should_lint_on_startup(source_freshness, discovery_lint) {
-                pending.push((request.abs_path, max_source_mtime));
-            }
+            let pending_request =
+                match cached_lint_status.startup_lint_decision(source_freshness, discovery_lint) {
+                    StartupLintDecision::Required => (request.abs_path, max_source_mtime),
+                    StartupLintDecision::Skipped => continue,
+                };
+            pending.push(pending_request);
         }
 
         self.startup.source_mtimes.clear();
