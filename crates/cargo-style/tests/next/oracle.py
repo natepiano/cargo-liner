@@ -2648,9 +2648,10 @@ def linked_decision_archive_case(root: Path, unit: str) -> list[dict[str, object
     return [expected]
 
 
-def decision_reads(reads: Iterable[tuple[Path, Path, Path | None]]) -> list[dict[str, str | None]]:
+def decision_reads(reads: Iterable[tuple[Path, Path | None, Path | None]]) -> list[dict[str, str | None]]:
     return [{"path": str(path), "sha256": sha256(path.read_bytes()).hexdigest(),
-             "store": str(store), "production": str(production) if production is not None else None}
+             "store": str(store) if store is not None else None,
+             "production": str(production) if production is not None else None}
             for path, store, production in sorted(reads, key=lambda read: str(read[0]))]
 
 
@@ -2747,6 +2748,26 @@ def former_decision_store_without_document_case(root: Path, unit: str) -> list[d
     assert approved_store_paths(case, root / "production.md") == [issue]
     expected = store_decision(case, issue.parent)
     expected["decisions_read"] = decision_reads(((issue, issue.parent, None),))
+    return [expected]
+
+
+def queued_decision_outside_stores_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-decision-outside-stores", source=DECLARATION)
+    tip = case.start()
+    # Keep the path outside the case so both selectors read the same file.
+    folder = root / "unregistered-decisions"
+    folder.mkdir()
+    issue, (finding,) = write_decision(case, rule, tip, (FindingInput(KEEP, 2, "old: u32,"),),
+                                       anchored=True, judge_clean=True, former=(folder,))
+    case.set_rule_link_origin()
+    assert approved_store_paths(case, root / "production.md") == []
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("7", unit, "proposal", "names", ALPHA, [KEEP], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+    expected = select(case, "selected", decision=DecisionRun())
+    ticket = expected["outcome"]["ticket"]
+    assert (ticket["id"], ticket["kind"], ticket["proposal"]) == ("7", "proposal", str(issue)), ticket
+    expected["decisions_read"] = decision_reads(((issue, None, None),))
     return [expected]
 
 
@@ -3186,6 +3207,7 @@ def main(root: Path, group: str) -> None:
                  "relative-decision-store": relative_decision_store_case,
                  "legacy-decision-stores": legacy_decision_store_cases,
                  "former-decision-store-without-document": former_decision_store_without_document_case,
+                 "queued-decision-outside-stores": queued_decision_outside_stores_case,
                  "visitor-staff": visitor_staff_case, "remote-staff": remote_staff_cases,
                  "unsupported-staff-schema": unsupported_staff_schema_case,
                  "merged-predecessor-reference": merged_predecessor_reference_case,

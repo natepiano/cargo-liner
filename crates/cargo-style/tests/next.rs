@@ -76,7 +76,8 @@ struct NextCase {
 struct DecisionRead {
     path:       String,
     sha256:     String,
-    store:      String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    store:      Option<String>,
     #[serde(deserialize_with = "Deserialize::deserialize")]
     production: Option<String>,
 }
@@ -820,6 +821,11 @@ fn next_checks_legacy_decision_store_ownership() -> TestResult<()> {
 #[test]
 fn next_reads_former_decision_store_without_production_document() -> TestResult<()> {
     compare_group("former-decision-store-without-document")
+}
+
+#[test]
+fn next_reads_queued_decision_outside_the_stores() -> TestResult<()> {
+    compare_group("queued-decision-outside-stores")
 }
 
 #[test]

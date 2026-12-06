@@ -103,8 +103,6 @@ pub(crate) enum QueueError {
     DecisionPathEncoding(PathBuf),
     #[error("decision path has different reads: {0}")]
     DecisionReadConflict(String),
-    #[error("decision path has no production store owner: {0}")]
-    DecisionReadOwner(String),
     #[error(transparent)]
     FollowSpool(#[from] FollowSpoolFailure),
     #[error("cannot encode the queue reply")]
