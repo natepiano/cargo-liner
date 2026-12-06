@@ -219,7 +219,7 @@ impl FollowOutsideRefusal {
     pub(super) fn summary(&self) -> Option<String> {
         match self {
             Self::None => None,
-            Self::Refused { proof } => Some(proof.summary()),
+            Self::Refused { proof } => Some(proof.evidence_line().summary()),
         }
     }
 
@@ -236,9 +236,10 @@ impl FollowOutsideRefusal {
 
         match self {
             Self::None => RefusalNote::None,
-            Self::Refused { proof } => RefusalNote::Refused {
-                proof:   proof.evidence_line(),
-                summary: proof.summary(),
+            Self::Refused { proof } => {
+                let proof = proof.evidence_line();
+                let summary = proof.summary();
+                RefusalNote::Refused { proof, summary }
             },
         }
         .serialize(serializer)
@@ -397,13 +398,13 @@ fn wait_reason(label: &str, reason: &str) -> String {
 #[cfg(test)]
 mod tests {
     use serde_json::Error;
+    use serde_json::Value;
     use serde_json::json;
     use serde_json::value::Serializer;
 
     use super::FollowOutsideRefusal;
 
-    #[test]
-    fn follow_note_counts_checks_and_keeps_the_full_memo() -> Result<(), Error> {
+    fn refusal_with_duplicate_checks() -> Value {
         let candidate = |checks| {
             json!({
                 "path": "src/lib.rs",
@@ -414,7 +415,7 @@ mod tests {
                 "checks": checks,
             })
         };
-        let stored = json!({
+        json!({
             "status": "refused",
             "proof": {
                 "status": "not_proven",
@@ -429,7 +430,12 @@ mod tests {
                 },
                 "reasons": ["several passing files"],
             },
-        });
+        })
+    }
+
+    #[test]
+    fn follow_note_counts_checks_and_keeps_the_full_memo() -> Result<(), Error> {
+        let stored = refusal_with_duplicate_checks();
         let refusal: FollowOutsideRefusal = serde_json::from_value(stored.clone())?;
         let note = refusal.serialize_note(Serializer)?;
         let mut expected_proof = stored["proof"].clone();
@@ -442,6 +448,24 @@ mod tests {
         });
         assert_eq!(note["proof"], expected_proof);
         assert_eq!(serde_json::to_value(refusal)?, stored);
+        Ok(())
+    }
+
+    #[test]
+    fn follow_note_summary_counts_each_check_once_per_candidate() -> Result<(), Error> {
+        let refusal: FollowOutsideRefusal =
+            serde_json::from_value(refusal_with_duplicate_checks())?;
+        let note = refusal.serialize_note(Serializer)?;
+        assert_eq!(
+            note["proof"]["candidates"]["check_counts"]["body check failed"],
+            2
+        );
+        assert_eq!(
+            note["summary"],
+            "outside rename not proved: several passing files; candidates: 3 (passed: 1, \
+             body check failed: 2, owner differs: 1); mapped site src/lib.rs:1 declares no declaration"
+        );
+        assert_eq!(refusal.summary().as_deref(), note["summary"].as_str());
         Ok(())
     }
 }

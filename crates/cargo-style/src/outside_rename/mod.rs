@@ -80,53 +80,18 @@ impl ProvenRename {
 }
 
 impl OutsideRefusal {
-    pub(crate) fn summary(&self) -> String {
-        let reasons = self
-            .reasons()
-            .map(OutsideFailure::label)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let candidates = self.candidates.description();
-        format!(
-            "outside rename not proved: {reasons}; candidates: {candidates}; {}",
-            self.mapped.description()
-        )
-    }
-
     pub(crate) fn evidence_line(&self) -> OutsideEvidenceLine<'_> {
-        let candidates = match &self.candidates {
-            OutsideCandidates::None => OutsideEvidenceCandidates::NoCandidates,
-            OutsideCandidates::Examined { items } => {
-                let passed = items.iter().filter(|item| item.checks.is_empty()).count();
-                let check_counts = OutsideFailure::ALL
-                    .into_iter()
-                    .map(|check| {
-                        let count = items
-                            .iter()
-                            .filter(|item| item.checks.contains(&check))
-                            .count();
-                        (check, count)
-                    })
-                    .filter(|(_, count)| *count != 0)
-                    .collect();
-                OutsideEvidenceCandidates::ExaminedCandidates {
-                    total: 1 + items.rest.len(),
-                    passed,
-                    check_counts,
-                    no_checks: passed,
-                }
-            },
-        };
         OutsideEvidenceLine {
-            mapped: &self.mapped,
-            candidates,
-            reasons: &self.reasons,
+            mapped:     &self.mapped,
+            candidates: self.candidates.counts(),
+            reasons:    &self.reasons,
         }
     }
 
     /// Whether the crate still declares the old name.
     pub(crate) fn old_name_present(&self) -> bool {
-        self.reasons()
+        self.reasons
+            .iter()
             .any(|reason| reason == OutsideFailure::OldNamePresent)
     }
 
@@ -142,10 +107,6 @@ impl OutsideRefusal {
             .filter(|candidate| !candidate.checks.contains(&OutsideFailure::NotGained))
             .map(|candidate| &candidate.declaration)
     }
-
-    fn reasons(&self) -> impl Iterator<Item = OutsideFailure> {
-        std::iter::once(self.reasons.first).chain(self.reasons.rest.iter().copied())
-    }
 }
 
 /// The evidence that Python needs to print the outside-rename line.
@@ -155,6 +116,22 @@ pub(crate) struct OutsideEvidenceLine<'a> {
     mapped:     &'a MappedSite,
     candidates: OutsideEvidenceCandidates,
     reasons:    &'a OutsideReasons,
+}
+
+impl OutsideEvidenceLine<'_> {
+    pub(crate) fn summary(&self) -> String {
+        let reasons = self
+            .reasons
+            .iter()
+            .map(OutsideFailure::label)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let candidates = self.candidates.description();
+        format!(
+            "outside rename not proved: {reasons}; candidates: {candidates}; {}",
+            self.mapped.description()
+        )
+    }
 }
 
 #[derive(Serialize)]
@@ -216,28 +193,48 @@ enum OutsideCandidates {
 }
 
 impl OutsideCandidates {
-    fn description(&self) -> String {
+    fn counts(&self) -> OutsideEvidenceCandidates {
         let Self::Examined { items } = self else {
-            return "none".to_owned();
+            return OutsideEvidenceCandidates::NoCandidates;
         };
-        let mut total = 0;
         let mut passed = 0;
-        let mut counts = BTreeMap::new();
+        let mut check_counts = BTreeMap::new();
         for candidate in items.iter() {
-            total += 1;
             if candidate.checks.is_empty() {
                 passed += 1;
             }
-            for check in candidate.checks.iter().copied() {
-                *counts.entry(check).or_insert(0) += 1;
+            for (index, &check) in candidate.checks.iter().enumerate() {
+                if !candidate.checks[..index].contains(&check) {
+                    *check_counts.entry(check).or_insert(0) += 1;
+                }
             }
         }
-        let checks = (passed > 0)
+        OutsideEvidenceCandidates::ExaminedCandidates {
+            total: 1 + items.rest.len(),
+            passed,
+            check_counts,
+            no_checks: passed,
+        }
+    }
+}
+
+impl OutsideEvidenceCandidates {
+    fn description(&self) -> String {
+        let Self::ExaminedCandidates {
+            total,
+            passed,
+            check_counts,
+            ..
+        } = self
+        else {
+            return "none".to_owned();
+        };
+        let checks = (*passed > 0)
             .then(|| format!("passed: {passed}"))
             .into_iter()
             .chain(
-                counts
-                    .into_iter()
+                check_counts
+                    .iter()
                     .map(|(check, count)| format!("{}: {count}", check.label())),
             )
             .collect::<Vec<_>>()
@@ -276,6 +273,12 @@ impl<'de> Deserialize<'de> for ExaminedCandidates {
 struct OutsideReasons {
     first: OutsideFailure,
     rest:  Vec<OutsideFailure>,
+}
+
+impl OutsideReasons {
+    fn iter(&self) -> impl Iterator<Item = OutsideFailure> {
+        std::iter::once(self.first).chain(self.rest.iter().copied())
+    }
 }
 
 impl From<OutsideFailure> for OutsideReasons {

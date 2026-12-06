@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io;
+use std::io::Error as IoError;
 use std::io::Read as _;
 use std::io::Seek as _;
 use std::io::SeekFrom;
@@ -36,28 +36,43 @@ pub(crate) struct FollowSpan {
 /// Keep follow payloads on disk until the reply or memo store needs each one.
 pub(crate) struct FollowSpool(File);
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum FollowSpoolFailure {
+    #[error("cannot open the follow spool")]
+    Open(#[source] IoError),
+    #[error("cannot append to the follow spool")]
+    Append(#[source] IoError),
+    #[error("cannot read from the follow spool")]
+    Read(#[source] IoError),
+}
+
 impl FollowSpool {
-    pub(crate) fn open() -> io::Result<Self> {
+    pub(crate) fn open() -> Result<Self, FollowSpoolFailure> {
         tempfile::tempfile()
             .or_else(|_| tempfile::tempfile_in("/tmp"))
             .map(Self)
+            .map_err(FollowSpoolFailure::Open)
     }
 
-    pub(crate) fn append(&self, data: &[u8]) -> io::Result<FollowSpan> {
+    pub(crate) fn append(&self, data: &[u8]) -> Result<FollowSpan, FollowSpoolFailure> {
         let mut file = &self.0;
-        let offset = file.seek(SeekFrom::End(0))?;
-        file.write_all(data)?;
+        let offset = file
+            .seek(SeekFrom::End(0))
+            .map_err(FollowSpoolFailure::Append)?;
+        file.write_all(data).map_err(FollowSpoolFailure::Append)?;
         Ok(FollowSpan {
             offset,
             size: data.len(),
         })
     }
 
-    pub(crate) fn read(&self, span: FollowSpan) -> io::Result<Vec<u8>> {
+    pub(crate) fn read(&self, span: FollowSpan) -> Result<Vec<u8>, FollowSpoolFailure> {
         let mut file = &self.0;
-        file.seek(SeekFrom::Start(span.offset))?;
+        file.seek(SeekFrom::Start(span.offset))
+            .map_err(FollowSpoolFailure::Read)?;
         let mut data = vec![0; span.size];
-        file.read_exact(&mut data)?;
+        file.read_exact(&mut data)
+            .map_err(FollowSpoolFailure::Read)?;
         Ok(data)
     }
 }
@@ -87,7 +102,7 @@ struct PendingMemo {
 }
 
 impl PendingMemos {
-    pub(crate) fn keep(&mut self, memo: StoredMemo) -> io::Result<()> {
+    pub(crate) fn keep(&mut self, memo: StoredMemo) -> Result<(), FollowSpoolFailure> {
         if self.spool.is_none() {
             self.spool = Some(FollowSpool::open()?);
         }
@@ -175,7 +190,7 @@ impl FactStore {
                         ProgramVersion::CURRENT.0,
                         row.key,
                         row.tip,
-                        std::str::from_utf8(&reads).map_err(io::Error::other)?,
+                        std::str::from_utf8(&reads).map_err(IoError::other)?,
                         spool.read(row.result)?
                     ])?;
                 }
@@ -211,4 +226,30 @@ pub(super) fn prepare_memos(database: &mut Connection) -> Result<(), CacheFailur
         transaction.commit()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::io;
+
+    use super::FollowSpool;
+    use super::FollowSpoolFailure;
+    use crate::queue::request::QueueError;
+
+    #[test]
+    fn failed_spool_append_names_the_operation() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let spool = FollowSpool(File::open(file.path())?);
+        let result = spool.append(b"follow result").map_err(QueueError::from);
+        assert!(matches!(
+            result,
+            Err(QueueError::FollowSpool(FollowSpoolFailure::Append(_)))
+        ));
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some("cannot append to the follow spool")
+        );
+        Ok(())
+    }
 }
