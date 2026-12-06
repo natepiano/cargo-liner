@@ -261,6 +261,7 @@ use crate::lint::LintRunOrigin;
 use crate::lint::LintRuns;
 use crate::lint::LintStatus;
 use crate::lint::LintStatusKind;
+use crate::lint::PersistedLintPause;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::DiskMeasurement;
@@ -1144,7 +1145,9 @@ impl App {
     /// triggers those produce are held and shown as `Stale` rather than briefly
     /// starting and then being killed.
     pub(super) fn restore_persisted_lint_pause(&mut self) {
-        if self.lint.is_paused() || !lint::is_set(self.config.current()) {
+        if self.lint.is_paused()
+            || lint::persisted_pause(self.config.current()) == PersistedLintPause::Resumed
+        {
             return;
         }
         let Some(runtime) = self.lint.runtime() else {
