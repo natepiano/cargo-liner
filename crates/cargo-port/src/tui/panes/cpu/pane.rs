@@ -118,6 +118,7 @@ impl CpuRowSelection<'_> {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
 enum CoreClusterLabel {
     Unmapped,
     Mapped(CoreCluster),
