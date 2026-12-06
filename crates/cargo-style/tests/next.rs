@@ -608,6 +608,11 @@ fn next_waits_for_a_queued_proposal_reference_added_on_main() -> TestResult<()> 
 }
 
 #[test]
+fn refused_queued_renames_do_not_block_on_checkpoint_or_sync() -> TestResult<()> {
+    compare_group("refused-queued-renames")
+}
+
+#[test]
 fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
     compare_group("waiver-releases-rank")
 }

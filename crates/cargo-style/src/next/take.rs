@@ -511,6 +511,10 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 if files.iter().any(|path| work.structure.contains(path)) {
                     continue;
                 }
+                if let Some(reason) = self.decision_selection().queued_rename_refusal(&ids)? {
+                    self.drop_ticket(ticket, reason);
+                    continue;
+                }
                 edits
             } else {
                 QueuedEditPaths::default()

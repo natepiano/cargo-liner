@@ -142,8 +142,8 @@ class Effects:
     def notes(self, repo: Path, output: str, decision: DecisionRun | None) -> list[dict[str, object]]:
         notes = []
         for line in output.splitlines():
-            if line.startswith("dropped "):
-                ticket, reason = line.removeprefix("dropped ").split(": ", 1)
+            if line.startswith("dropped ") or re.match(r"skipped \d+: ", line):
+                ticket, reason = line.split(" ", 1)[1].split(": ", 1)
                 effect = next(value for value in self.values if value["kind"] == "ticket_drop"
                               and value["ticket"] == ticket)
                 effect["reason"] = reason
@@ -328,7 +328,6 @@ class DecisionRun:
         original_read = style_ledger.Ledger.declaration_reading
         original_follow = style_ledger.Ledger.follow_declarations
         original_decline = style_ledger.Ledger.decline_findings
-        original_drop = style_ledger.Ledger.ticket_drop
         original_refresh = style_proposals.DecisionWriter.refresh
         planned: dict[str, dict[str, object]] = {}
 
@@ -383,10 +382,6 @@ class DecisionRun:
             effects.values.append({"kind": "waive", "finding_ids": identities, "reason": reason})
             return result
 
-        def drop(ledger: style_ledger.Ledger, identity: str) -> None:
-            with patch.object(style_ledger, "_now", return_value=finding_effect_stamp(len(effects.values))):
-                original_drop(ledger, identity)
-
         def command(*args: str) -> None:
             self.commands.append(list(args))
             match args:
@@ -398,6 +393,7 @@ class DecisionRun:
                     raise AssertionError(args)
 
         add = stamped(style_ledger.Ledger.ticket_add, effects)
+        drop = stamped(style_ledger.Ledger.ticket_drop, effects)
 
         def refresh(writer: style_proposals.DecisionWriter, issue: Issue) -> None:
             original_refresh(writer, issue)
@@ -1552,6 +1548,44 @@ def queued_proposal_main_reference_case(root: Path, unit: str) -> list[dict[str,
     assert reply["after"]["tickets"]["7"]["state"] == "queued", reply
     assert_effects(reply, "wait_for_sync")
     return [reply]
+
+
+def refused_queued_rename_cases(root: Path, unit: str) -> list[dict[str, object]]:
+    replies = []
+    probe = source_path(ALPHA, "probe")
+    for wait in ("checkpoint", "sync"):
+        case, rule = decision_case(root, unit, f"refused-rename-before-{wait}", source="mod other;\nmod probe;\n")
+        case.fixture.write(probe, SOURCE)
+        case.fixture.write(OTHER, SOURCE)
+        synced = case.start()
+        site = FindingInput(probe, 1, SOURCE.strip(), "rename", "module",
+                            "Rename probe.rs to frame_log.rs and rename its tests too.")
+        issue, (finding,) = write_decision(case, rule, synced, (site,))
+        base = case.checkpoint("1", probe, rule) if wait == "checkpoint" else synced
+        if wait == "sync":
+            _ = case.main_change(probe)
+        with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+            ledger.ticket_add("2", unit, "proposal", "names", ALPHA, [probe], [rule],
+                              proposal=str(issue), finding_ids=(finding.finding_id,))
+        case.queue("3", OTHER, rule)
+        reply = select(case, "selected", decision=DecisionRun())
+        reason = f"{finding.finding_id}: cannot parse all file renames in {probe}"
+        assert reply["effects"] == [
+            {"kind": "ticket_drop", "ticket": "2", "reason": reason},
+            {"kind": "ticket_assign", "ticket": "3", "branch": f"refs/heads/{BRANCH}"},
+            {"kind": "clear_sync_wait", "unit": unit},
+        ], reply
+        selected = reply["outcome"]["ticket"]
+        assert (selected["id"], selected["base"], selected["files"]) == ("3", base, [OTHER]), reply
+        after = reply["after"]
+        assert after["tickets"]["2"]["state"] == "dropped" and after["tickets"]["3"]["state"] == "assigned", reply
+        assert after["sync_waits"] == [], reply
+        if wait == "checkpoint":
+            assert after["tickets"]["1"] == reply["before"]["tickets"]["1"], reply
+        parked = after["findings"][finding.finding_id]
+        assert (parked["state"], parked["build_ticket"]) == ("filed", ""), reply
+        replies.append(reply)
+    return replies
 
 
 def queued_proposal_blocked_need_case(root: Path, unit: str) -> list[dict[str, object]]:
@@ -2919,6 +2953,7 @@ def main(root: Path, group: str) -> None:
                  "decision-wait": decision_wait_cases,
                  "queued-structure-decision": queued_structure_decision_case,
                  "queued-proposal-main-reference": queued_proposal_main_reference_case,
+                 "refused-queued-renames": refused_queued_rename_cases,
                  "queued-proposal-blocked-need": queued_proposal_blocked_need_case,
                  "waiver-releases-rank": waiver_releases_rank_case,
                  "reserved-split-destination": reserved_split_destination_case,
