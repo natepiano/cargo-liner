@@ -1,5 +1,9 @@
 use std::time::SystemTime;
 
+use chrono::DateTime;
+use chrono::FixedOffset;
+use chrono::Local;
+
 use super::AbsolutePath;
 use super::Arc;
 use super::Child;
@@ -9,15 +13,50 @@ use super::LintEventKind;
 use super::LintTriggerEvent;
 use super::LintTriggerKind;
 use super::Mutex;
+use super::PauseState;
 use super::RegisterProjectRequest;
 use super::StdSender;
-use super::supervisor::DispatchedTrigger;
-use super::supervisor::PauseState;
 
 #[derive(Clone, Copy)]
 pub enum StartupLintRequestTime {
     AtRequest,
     SourceChangedAt(SystemTime),
+}
+
+/// A trigger stamped with the wall-clock time of the change it asks to lint.
+/// Any run — this instance's or another cargo-port instance's — that started
+/// at or after `requested_at` has already linted that change.
+pub(super) struct DispatchedTrigger {
+    pub(super) event:        LintTriggerEvent,
+    pub(super) requested_at: DateTime<FixedOffset>,
+}
+
+impl DispatchedTrigger {
+    /// Stamp a trigger when it is sent. A watcher event is sent after the
+    /// change it reports, so the send time never predates the change. The
+    /// stamp is taken before the worker dequeues the trigger: a worker busy
+    /// with a run leaves triggers queued behind it.
+    pub(super) fn now(event: LintTriggerEvent) -> Self {
+        Self {
+            event,
+            requested_at: Local::now().fixed_offset(),
+        }
+    }
+
+    /// Stamp a trigger with a known change time, such as a source mtime, or
+    /// with the send time when the change time is unknown.
+    pub(super) fn changed_at(
+        event: LintTriggerEvent,
+        request_time: StartupLintRequestTime,
+    ) -> Self {
+        match request_time {
+            StartupLintRequestTime::AtRequest => Self::now(event),
+            StartupLintRequestTime::SourceChangedAt(time) => Self {
+                event,
+                requested_at: DateTime::<Local>::from(time).fixed_offset(),
+            },
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -150,3 +189,54 @@ pub(super) enum LintChildOwnership {
 }
 
 pub(super) type ChildSlot = Arc<Mutex<LintChildOwnership>>;
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "Tests must panic when the worker start signal fails."
+)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::RuntimeHandle;
+    use super::SpawnResult;
+    use crate::channel::Sender;
+    use crate::config::CargoPortConfig;
+    use crate::lint::runtime::supervisor;
+    use crate::lint::runtime::supervisor::LintTiming;
+    use crate::lint::runtime::supervisor::WorkerStart;
+    use crate::scan::BackgroundMsg;
+
+    impl RuntimeHandle {
+        /// Spawn a runtime whose workers debounce and poll on `LintTiming::for_test`.
+        pub(crate) fn spawn_for_test(
+            cargo_port_config: &CargoPortConfig,
+            background_tx: Sender<BackgroundMsg>,
+        ) -> SpawnResult {
+            supervisor::spawn_with_timing(cargo_port_config, background_tx, LintTiming::for_test())
+        }
+
+        /// Wait for worker initialization and inspect its actual initial schedule.
+        pub(crate) fn assert_idle_worker_for_test(&self, project_root: &Path) {
+            let (starts, _) = self
+                .pause_state
+                .worker_started
+                .wait_timeout_while(
+                    self.pause_state
+                        .worker_starts
+                        .lock()
+                        .expect("worker starts lock"),
+                    Duration::from_secs(5),
+                    |starts| !starts.contains_key(project_root),
+                )
+                .expect("worker startup signal");
+            assert!(
+                matches!(starts.get(project_root), Some(WorkerStart::Idle)),
+                "worker should initialize without a scheduled lint: {}",
+                project_root.display()
+            );
+            drop(starts);
+        }
+    }
+}

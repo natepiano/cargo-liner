@@ -12,9 +12,6 @@ use super::HashSet;
 use super::HeadState;
 use super::Path;
 use super::ProjectPrData;
-use super::ProjectPrInfo;
-use super::PullRequestCompleteness;
-use super::PullRequestInfo;
 use super::PullRequestUnavailableReason;
 use super::PushDisabledReason;
 use super::PushState;
@@ -35,6 +32,11 @@ use crate::project::FirstCommit;
 use crate::project::GitHubInfo;
 use crate::project::HeadBranch;
 use crate::project::PinnedCommit;
+use crate::project::ProjectPrInfo;
+use crate::project::PullRequestCompleteness;
+use crate::project::PullRequestInfo;
+use crate::project::PullRequestInfoAccess;
+use crate::project::PullRequestObservationTime;
 use crate::project::RemoteList;
 use crate::project::RepositoryProbe;
 use crate::project::ResolvedBranch;
@@ -272,7 +274,7 @@ impl GitCheckout {
 pub struct PullRequestSection {
     pub state:              PullRequestSectionState,
     pub rows:               Vec<PullRequestRow>,
-    pub fetched_at:         Option<String>,
+    pub fetched_at:         PullRequestObservationTime,
     pub unavailable_reason: Option<PullRequestUnavailableReason>,
     pub completeness:       Option<PullRequestCompleteness>,
 }
@@ -656,7 +658,10 @@ fn project_pull_request_section(app: &App, path: &Path) -> PullRequestSection {
                 .is_some()
         }),
     };
-    if !can_fetch && repository.is_none_or(|repo| repo.pr_data.info().is_none()) {
+    if !can_fetch
+        && repository
+            .is_none_or(|repo| matches!(repo.pr_data.info(), PullRequestInfoAccess::NoCachedResult))
+    {
         return PullRequestSection::default();
     }
     let check_polls = app
@@ -730,7 +735,7 @@ fn section_from_pr_info(
             state
         },
         rows,
-        fetched_at: Some(info.fetched_at.clone()),
+        fetched_at: PullRequestObservationTime::RecordedAt(info.fetched_at.clone()),
         unavailable_reason: None,
         completeness: Some(info.completeness),
     }
@@ -953,7 +958,7 @@ mod git_field_tests {
         let unavailable = ProjectPrUnavailable {
             reason:     PullRequestUnavailableReason::Network,
             stale:      None,
-            fetched_at: None,
+            fetched_at: PullRequestObservationTime::Unrecorded,
         };
         [
             (

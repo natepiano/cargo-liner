@@ -20,6 +20,7 @@ use std::path::Path;
 pub use cached_status::CachedLintStatus;
 pub use cached_status::StartupLintDecision;
 pub use cached_status::StartupSourceFreshness;
+pub(crate) use cached_status::read_status_from_disk;
 pub use history::CacheUsage;
 pub use history::read_history;
 pub use history::retained_cache_usage;

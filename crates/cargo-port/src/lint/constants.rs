@@ -15,6 +15,17 @@ pub(super) const DELETE_LINT_DEBOUNCE: Duration = Duration::from_millis(1500);
 pub(super) const LINT_DEBOUNCE: Duration = Duration::from_millis(750);
 pub(super) const STOP_POLL: Duration = Duration::from_millis(250);
 
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_DEBOUNCE: Duration = Duration::from_millis(20);
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_DELETE_DEBOUNCE: Duration = Duration::from_millis(40);
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_IDLE: Duration = Duration::ZERO;
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_DEFER_RETRY: Duration = Duration::from_millis(30);
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_STOP_POLL: Duration = Duration::from_millis(10);
+
 // `runtime::command` uses `DEFER_EXIT_CODE` for deferral and
 // `FILE_LOCK_WAIT_MARKER` to classify output.
 /// Exit status (`EX_TEMPFAIL`) a lint command returns to say "not now": the

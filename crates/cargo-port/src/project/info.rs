@@ -27,9 +27,7 @@ pub(crate) enum WorktreeHealth {
 }
 
 /// GitHub repository metadata fetched from the GitHub API.
-///
-/// `None` on `ProjectInfo` means the fetch hasn't completed yet.
-/// `Some(...)` means the API responded — stars of 0 is a valid value.
+/// `GitHubMetadata::Loaded` can contain zero stars or no description.
 #[derive(Clone, Debug)]
 pub(crate) struct GitHubInfo {
     pub stars:       u64,
@@ -111,72 +109,37 @@ impl ProjectCiData {
     }
 }
 
-/// Persisted pull-request metadata for a single GitHub repository.
-#[derive(Clone, Default)]
-pub(crate) enum ProjectPrData {
-    #[default]
-    Unfetched,
-    Loading(Option<ProjectPrInfo>),
-    Loaded(ProjectPrInfo),
-    Unavailable(ProjectPrUnavailable),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PullRequestUnavailableReason {
+    Unauthenticated,
+    RateLimited,
+    Network,
+    Forbidden,
+    RepositoryMissing,
+    GraphQlError,
+    IncompletePagination,
 }
 
-impl ProjectPrData {
-    pub(crate) const fn info(&self) -> Option<&ProjectPrInfo> {
+impl PullRequestUnavailableReason {
+    pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Loaded(info) => Some(info),
-            Self::Loading(stale) => stale.as_ref(),
-            Self::Unavailable(unavailable) => unavailable.stale.as_ref(),
-            Self::Unfetched => None,
+            Self::Unauthenticated => "unauthenticated",
+            Self::RateLimited => "rate limited",
+            Self::Network => "network unavailable",
+            Self::Forbidden => "forbidden",
+            Self::RepositoryMissing => "repository missing",
+            Self::GraphQlError => "github query failed",
+            Self::IncompletePagination => "incomplete results",
         }
     }
-
-    pub(crate) const fn needs_fetch(&self) -> bool {
-        matches!(self, Self::Unfetched | Self::Unavailable(_))
-    }
 }
 
-#[derive(Clone)]
-pub(crate) struct ProjectPrInfo {
-    pub open:           Vec<PullRequestInfo>,
-    pub default_branch: String,
-    pub fetched_at:     String,
-    pub completeness:   PullRequestCompleteness,
-    pub viewer_login:   String,
-    pub owner_repo:     OwnerRepo,
-}
-
-#[derive(Clone)]
-pub(crate) struct ProjectPrUnavailable {
-    pub reason:     PullRequestUnavailableReason,
-    pub stale:      Option<ProjectPrInfo>,
-    pub fetched_at: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PullRequestInfo {
-    pub number:     u32,
-    pub title:      String,
-    pub url:        String,
-    pub state:      PullRequestState,
-    pub head:       String,
-    pub head_owner: Option<String>,
-    pub head_repo:  Option<String>,
-    pub base:       String,
-}
-
-impl PullRequestInfo {
-    pub(crate) fn branch_label(&self, base_default: &str) -> String {
-        let head = self.head_owner.as_ref().map_or_else(
-            || self.head.clone(),
-            |owner| format!("{owner}:{}", self.head),
-        );
-        if self.base == base_default {
-            head
-        } else {
-            format!("{head} -> {}", self.base)
-        }
-    }
+/// The recorded time of a pull-request observation.
+#[derive(Clone, Debug, Default)]
+pub(crate) enum PullRequestObservationTime {
+    #[default]
+    Unrecorded,
+    RecordedAt(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,28 +171,87 @@ impl PullRequestState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PullRequestUnavailableReason {
-    Unauthenticated,
-    RateLimited,
-    Network,
-    Forbidden,
-    RepositoryMissing,
-    GraphQlError,
-    IncompletePagination,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PullRequestInfo {
+    pub number:     u32,
+    pub title:      String,
+    pub url:        String,
+    pub state:      PullRequestState,
+    pub head:       String,
+    pub head_owner: Option<String>,
+    pub head_repo:  Option<String>,
+    pub base:       String,
 }
 
-impl PullRequestUnavailableReason {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Unauthenticated => "unauthenticated",
-            Self::RateLimited => "rate limited",
-            Self::Network => "network unavailable",
-            Self::Forbidden => "forbidden",
-            Self::RepositoryMissing => "repository missing",
-            Self::GraphQlError => "github query failed",
-            Self::IncompletePagination => "incomplete results",
+impl PullRequestInfo {
+    pub(crate) fn branch_label(&self, base_default: &str) -> String {
+        let head = self.head_owner.as_ref().map_or_else(
+            || self.head.clone(),
+            |owner| format!("{owner}:{}", self.head),
+        );
+        if self.base == base_default {
+            head
+        } else {
+            format!("{head} -> {}", self.base)
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PullRequestCompleteness {
+    Complete,
+    Truncated { shown: usize },
+}
+
+#[derive(Clone)]
+pub(crate) struct ProjectPrInfo {
+    pub open:           Vec<PullRequestInfo>,
+    pub default_branch: String,
+    pub fetched_at:     String,
+    pub completeness:   PullRequestCompleteness,
+    pub viewer_login:   String,
+    pub owner_repo:     OwnerRepo,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProjectPrUnavailable {
+    pub reason:     PullRequestUnavailableReason,
+    pub stale:      Option<ProjectPrInfo>,
+    pub fetched_at: PullRequestObservationTime,
+}
+
+/// Access to a current or retained pull-request result.
+pub(crate) enum PullRequestInfoAccess<'a> {
+    NoCachedResult,
+    Available(&'a ProjectPrInfo),
+}
+
+/// Persisted pull-request metadata for a single GitHub repository.
+#[derive(Clone, Default)]
+pub(crate) enum ProjectPrData {
+    #[default]
+    Unfetched,
+    Loading(Option<ProjectPrInfo>),
+    Loaded(ProjectPrInfo),
+    Unavailable(ProjectPrUnavailable),
+}
+
+impl ProjectPrData {
+    pub(crate) const fn info(&self) -> PullRequestInfoAccess<'_> {
+        match self {
+            Self::Loaded(info)
+            | Self::Loading(Some(info))
+            | Self::Unavailable(ProjectPrUnavailable {
+                stale: Some(info), ..
+            }) => PullRequestInfoAccess::Available(info),
+            Self::Unfetched | Self::Loading(None) | Self::Unavailable(_) => {
+                PullRequestInfoAccess::NoCachedResult
+            },
+        }
+    }
+
+    pub(crate) const fn needs_fetch(&self) -> bool {
+        matches!(self, Self::Unfetched | Self::Unavailable(_))
     }
 }
 
@@ -239,12 +261,6 @@ pub(crate) enum PullRequestGoneReason {
     Closed,
     Missing,
     Unknown,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PullRequestCompleteness {
-    Complete,
-    Truncated { shown: usize },
 }
 
 /// A single language entry in the language statistics breakdown.
@@ -282,11 +298,10 @@ impl LanguageStats {
 /// Per-project test counts collected by a source scan, bucketed by the
 /// directory and kind of test each one represents.
 ///
-/// `None` on `ProjectInfo` means the scan hasn't completed yet. The
-/// counts are a heuristic: `unit` / `integration` match a fixed
-/// `#[test]`-family attribute set and `doc` counts rustdoc code fences,
-/// both without the item-boundary awareness rustdoc itself has (see
-/// `scan::test_counts`).
+/// `ProjectTestCountScan::AwaitingResult` means the scan has no result yet.
+/// `scan::test_counts` matches a fixed set of `#[test]`-family attributes for `unit` and
+/// `integration`. It counts rustdoc code fences for `doc`.
+/// Neither count uses the item boundaries that rustdoc detects.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct TestCounts {
     /// `#[test]`-family functions under `src/` (unit tests).
@@ -310,6 +325,23 @@ impl TestCounts {
             integration: self.integration + other.integration,
             doc:         self.doc + other.doc,
             doc_ignored: self.doc_ignored + other.doc_ignored,
+        }
+    }
+}
+
+/// Whether a project has a result from the test count scan.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum ProjectTestCountScan {
+    #[default]
+    AwaitingResult,
+    Counted(TestCounts),
+}
+
+impl ProjectTestCountScan {
+    pub(crate) fn counts_or_default(self) -> TestCounts {
+        match self {
+            Self::AwaitingResult => TestCounts::default(),
+            Self::Counted(counts) => counts,
         }
     }
 }

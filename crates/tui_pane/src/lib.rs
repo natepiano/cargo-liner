@@ -500,6 +500,7 @@ pub use process_identity::VerifiedProcessIdentity;
 pub use process_identity::observe_current_process_identity;
 pub use process_identity::revalidate_strong_process_identity;
 pub use process_launch::isolate_process_group;
+pub use process_launch::kill_child_tree;
 pub use progress::CountedPhase;
 pub use progress::Denominator;
 pub use progress::FailureReason;

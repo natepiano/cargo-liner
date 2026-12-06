@@ -322,7 +322,7 @@ pub fn build_pane_data_for_vendored(app: &App, vendored: &VendoredPackage) -> De
     counts.add_cargo(cargo);
     let stats_rows = counts.to_rows();
     let test_rows =
-        package_data::test_rows_from_counts(vendored.info().test_counts.unwrap_or_default());
+        package_data::test_rows_from_counts(vendored.info().test_counts.counts_or_default());
 
     build_pane_data_common(
         app,
@@ -425,13 +425,13 @@ fn build_pane_data_for_workspace(
     let cargo = &ws.cargo;
 
     let mut counts = StructureCounts::default();
-    let mut test_counts = ws.info().test_counts.unwrap_or_default();
+    let mut test_counts = ws.info().test_counts.counts_or_default();
     counts.add_workspace(ws);
     if ws.has_members() {
         for group in ws.groups() {
             for member in group.members() {
                 counts.add_package(member);
-                test_counts = test_counts.merged(member.info().test_counts.unwrap_or_default());
+                test_counts = test_counts.merged(member.info().test_counts.counts_or_default());
             }
         }
     }
@@ -475,7 +475,7 @@ fn build_pane_data_for_package(
     let mut counts = StructureCounts::default();
     counts.add_package(pkg);
     let stats_rows = counts.to_rows();
-    let test_rows = package_data::test_rows_from_counts(pkg.info().test_counts.unwrap_or_default());
+    let test_rows = package_data::test_rows_from_counts(pkg.info().test_counts.counts_or_default());
 
     let worktree_item_ref = worktree_root_display.worktree_item(worktree_item);
     let title = worktree_item.map_or_else(

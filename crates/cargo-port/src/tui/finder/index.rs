@@ -14,6 +14,7 @@ use crate::project::CheckoutInfo;
 use crate::project::Package;
 use crate::project::ProjectEntry;
 use crate::project::ProjectFields;
+use crate::project::PullRequestInfoAccess;
 use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::project::VendoredPackage;
@@ -175,7 +176,10 @@ fn add_pull_request_items(
     if ci::parse_owner_repo(&url).is_none() {
         return;
     }
-    let Some(info) = entry.git_repo.as_ref().and_then(|repo| repo.pr_data.info()) else {
+    let Some(repo) = entry.git_repo.as_ref() else {
+        return;
+    };
+    let PullRequestInfoAccess::Available(info) = repo.pr_data.info() else {
         return;
     };
     let project_label = entry.root_item.root_directory_name().into_string();
