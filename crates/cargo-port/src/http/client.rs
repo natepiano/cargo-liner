@@ -8,8 +8,6 @@ use reqwest::Client;
 use reqwest::Error;
 use tokio::runtime::Handle;
 
-use super::auth::GithubAuth;
-use super::auth::GithubAuthGap;
 use super::constants::ACCEPT_HEADER;
 use super::constants::AUTHORIZATION_HEADER;
 use super::constants::CONTENT_TYPE_HEADER;
@@ -17,6 +15,8 @@ use super::constants::GITHUB_CORE_RATE_LIMIT_CAP;
 use super::constants::GITHUB_JSON_MEDIA_TYPE;
 use super::constants::JSON_MEDIA_TYPE;
 use super::constants::SYNTHETIC_RATE_LIMIT_SECS;
+use super::github_auth::GithubAuth;
+use super::github_auth::GithubAuthGap;
 use super::rate_limit;
 use super::rate_limit::GitHubRateLimit;
 use super::rate_limit::RateLimitBucket;
