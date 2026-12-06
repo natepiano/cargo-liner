@@ -372,7 +372,7 @@ pub(super) fn try_dispatch_out_of_tree_cargo_config_refresh(
     };
     if !matches!(
         lint::classify_cargo_metadata_basename(event_path),
-        Some(lint::CargoMetadataTriggerKind::Config)
+        lint::CargoMetadataRefreshDecision::Refresh(lint::CargoMetadataTriggerKind::Config)
     ) {
         return;
     }

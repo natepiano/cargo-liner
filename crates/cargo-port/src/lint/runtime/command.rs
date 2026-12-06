@@ -1,7 +1,6 @@
 use tui_pane::PERF_LOG_TARGET;
 #[cfg(not(windows))]
 use tui_pane::ShellEnvironment;
-use tui_pane::ascii_trimmed_filename_stem;
 use tui_pane::build_shell_command;
 use tui_pane::isolate_process_group;
 #[cfg(not(windows))]
@@ -337,58 +336,6 @@ fn clear_latest_if_running_under(
     Ok(LatestRunCleanup::Retained)
 }
 
-/// `CommandLabel` shares explicit or automatic naming between display and log paths.
-#[derive(Clone, Copy)]
-enum CommandLabel<'a> {
-    Explicit(&'a str),
-    Automatic,
-}
-
-impl<'a> From<&'a str> for CommandLabel<'a> {
-    fn from(name: &'a str) -> Self {
-        let name = name.trim();
-        if name.is_empty() {
-            Self::Automatic
-        } else {
-            Self::Explicit(name)
-        }
-    }
-}
-
-/// Build the initial `Running` run record with one `Pending` entry per
-/// command. The run id doubles as the `runs/{run_id}` archive directory name,
-/// so it is sanitized to be path-safe — the raw RFC3339 timestamp has `:`,
-/// which is illegal on Windows. `started_at` keeps the unsanitized timestamp.
-pub(super) fn build_pending_run(commands: &[LintCommandConfig], started_at_str: String) -> LintRun {
-    LintRun {
-        run_id:        paths::sanitize_run_id(&started_at_str),
-        started_at:    started_at_str,
-        finished_at:   LintRunFinishTime::NotRecorded,
-        duration_ms:   LintRunDuration::NotRecorded,
-        status:        LintRunStatus::Running,
-        commands:      commands
-            .iter()
-            .enumerate()
-            .map(|(index, command)| {
-                let label = CommandLabel::from(command.name.as_str());
-                let log_name = command_log_name(label, index);
-                LintCommand {
-                    name:        match label {
-                        CommandLabel::Automatic => log_name.clone(),
-                        CommandLabel::Explicit(name) => name.to_string(),
-                    },
-                    command:     command.command.clone(),
-                    status:      LintCommandStatus::Pending,
-                    duration_ms: LintCommandDuration::NotRecorded,
-                    exit_code:   LintCommandExitCode::NotRecorded,
-                    log_file:    format!("{log_name}-latest.log"),
-                }
-            })
-            .collect(),
-        archive_bytes: 0,
-    }
-}
-
 pub(in crate::lint) fn write_latest_under(
     cache_root: &Path,
     project_root: &Path,
@@ -456,7 +403,7 @@ pub(super) fn run_commands_for_project(
     std::fs::create_dir_all(&output_dir)?;
     let run_started = Instant::now();
     let started_at = Local::now().fixed_offset();
-    let mut run = build_pending_run(commands, started_at.to_rfc3339());
+    let mut run = LintRun::pending(commands, started_at.to_rfc3339());
     // Read `prior_latest` with `read_latest_bytes_under` before
     // `write_latest_under` stores `LintRunStatus::Running`, so deferral can
     // restore the prior bytes exactly.
@@ -497,7 +444,7 @@ pub(super) fn run_commands_for_project(
         &mut run,
         config.pause_state,
     )?;
-    run.status = match result {
+    let run_status = match result {
         CommandsResult::AllPassed => LintRunStatus::Passed,
         CommandsResult::SomeFailed => LintRunStatus::Failed,
         #[cfg(not(windows))]
@@ -529,9 +476,12 @@ pub(super) fn run_commands_for_project(
             return Ok(RunAttempt::Deferred);
         },
     };
-    run.finished_at = LintRunFinishTime::Recorded(Local::now().to_rfc3339());
-    run.duration_ms = LintRunDuration::MeasuredMilliseconds(
-        u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    run.finish(
+        run_status,
+        LintRunFinishTime::Recorded(Local::now().to_rfc3339()),
+        LintRunDuration::MeasuredMilliseconds(
+            u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        ),
     );
 
     write_terminal_run(
@@ -604,7 +554,11 @@ fn execute_commands(
     let LintEnvironmentReadiness::Ready = env_probe(context)?;
     #[cfg(not(windows))]
     if let LintEnvironmentReadiness::Unavailable(execution) = env_probe(context)? {
-        record_env_unavailable(run, project_root, &execution);
+        run.record_env_unavailable(
+            shell_command_display(ENV_PROBE_COMMAND, project_root),
+            LintCommandDuration::MeasuredMilliseconds(execution.duration_ms),
+            execution.termination.recorded_exit_code(),
+        );
         return Ok(CommandsResult::EnvUnavailable);
     }
     let mut commands_result = CommandsResult::AllPassed;
@@ -643,12 +597,12 @@ fn execute_commands(
                 return Ok(CommandsResult::Deferred);
             },
         };
-        if let Some(command_run) = run.commands.get_mut(index) {
-            command_run.status = command_status;
-            command_run.duration_ms =
-                LintCommandDuration::MeasuredMilliseconds(execution.duration_ms);
-            command_run.exit_code = execution.termination.recorded_exit_code();
-        }
+        run.record_command_completion(
+            index,
+            command_status,
+            LintCommandDuration::MeasuredMilliseconds(execution.duration_ms),
+            execution.termination.recorded_exit_code(),
+        );
         write_latest_under(context.cache_root, project_root, run)?;
     }
     if !project_still_runnable(project_root) {
@@ -745,30 +699,6 @@ fn env_probe(context: &CommandContext<'_>) -> io::Result<LintEnvironmentReadines
     })
 }
 
-/// Rewrite the run record for a project whose environment could not be loaded:
-/// the probe first, carrying direnv's output in its log, then every configured
-/// command marked `Skipped` — none of them ran, and none of them has a log from
-/// this run to open.
-#[cfg(not(windows))]
-fn record_env_unavailable(run: &mut LintRun, project_root: &Path, execution: &CommandExecution) {
-    for command in &mut run.commands {
-        command.status = LintCommandStatus::Skipped;
-        command.duration_ms = LintCommandDuration::NotRecorded;
-        command.exit_code = LintCommandExitCode::NotRecorded;
-    }
-    run.commands.insert(
-        0,
-        LintCommand {
-            name:        ENV_PROBE_NAME.to_string(),
-            command:     shell_command_display(ENV_PROBE_COMMAND, project_root),
-            status:      LintCommandStatus::Failed,
-            duration_ms: LintCommandDuration::MeasuredMilliseconds(execution.duration_ms),
-            exit_code:   execution.termination.recorded_exit_code(),
-            log_file:    format!("{ENV_PROBE_NAME}-latest.log"),
-        },
-    );
-}
-
 /// Drains one of a command's output pipes, returning its bytes verbatim for the
 /// log while reporting file-lock waits as they arrive. Reading a line at a time
 /// rather than to EOF is what makes a wait observable while the command is
@@ -810,7 +740,7 @@ fn run_command(
     let project_root = context.project_root;
     let output_dir = context.output_dir;
     let child_slot = context.child_slot;
-    let log_name = command_log_name(CommandLabel::from(command.name.as_str()), index);
+    let log_name = LintCommand::log_name(&command.name, index);
     let log_path = output_dir.join(format!("{log_name}-latest.log"));
     let tmp_path = output_dir.join(format!("{log_name}-latest.log.tmp"));
 
@@ -908,19 +838,6 @@ fn run_command(
         termination,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
-}
-
-fn command_log_name(label: CommandLabel<'_>, index: usize) -> String {
-    let base = match label {
-        CommandLabel::Automatic => format!("command-{}", index + 1),
-        CommandLabel::Explicit(name) => name.to_string(),
-    };
-    let sanitized = ascii_trimmed_filename_stem(&base);
-    if sanitized.is_empty() {
-        format!("command-{}", index + 1)
-    } else {
-        sanitized
-    }
 }
 
 #[cfg(test)]
@@ -1386,7 +1303,7 @@ mod tests {
             "[package]\nname='demo'\nversion='0.1.0'\n",
         )
         .expect("write manifest");
-        let run = build_pending_run(&[], Local::now().to_rfc3339());
+        let run = LintRun::pending(&[], Local::now().to_rfc3339());
         write_latest_under(cache_dir.path(), project_dir.path(), &run)
             .expect("write running latest");
         let status_cache = Arc::new(Mutex::new(HashMap::new()));
