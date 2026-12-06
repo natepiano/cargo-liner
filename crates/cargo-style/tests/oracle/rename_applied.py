@@ -571,6 +571,10 @@ def main(root: Path) -> None:
     with Ledger(repo, database):
         pass
     seed_ledger(database, revisions, cases)
+    with (closing(sqlite3.connect(database)) as original,
+          closing(sqlite3.connect(root / "before_sync.sqlite")) as before_sync, before_sync):
+        original.backup(before_sync)
+        before_sync.execute("DELETE FROM sync")
     tip = revisions[Revision.TIP]
     with Ledger(repo, database, access=LedgerAccess.READ_ONLY) as ledger:
         readings = answers(ledger, tip, cases, policy_ids)

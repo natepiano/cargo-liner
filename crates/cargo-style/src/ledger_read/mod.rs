@@ -41,8 +41,8 @@ const LEDGER_READ_ATTEMPTS: usize = 3;
 
 /// One read of the sync row, ledger revision, requested findings and the rows a request reads
 /// beside them.
-pub(crate) struct LedgerSnapshot<T, B = ()> {
-    pub(crate) synced_tip:      String,
+pub(crate) struct LedgerSnapshot<T, B = (), S = String> {
+    pub(crate) synced_tip:      S,
     pub(crate) ledger_revision: LedgerRevision,
     pub(crate) findings:        Vec<FindingLookup<T>>,
     pub(crate) beside:          B,
@@ -74,6 +74,32 @@ impl RenameProofTarget {
             Self::Commit(commit) => commit,
         }
     }
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(crate) enum FindingSync {
+    Recorded(String),
+    NoSync,
+}
+
+impl FindingSync {
+    /// A rename-only request can use its explicit target when the ledger has no sync.
+    pub(crate) fn context<'a>(
+        &'a self,
+        target: &'a RenameProofTarget,
+    ) -> Result<&'a str, LedgerReadFailure> {
+        match (self, target) {
+            (Self::Recorded(tip), _) | (Self::NoSync, RenameProofTarget::Commit(tip)) => Ok(tip),
+            (Self::NoSync, RenameProofTarget::SyncedTip) => {
+                Err(invalid_row("sync", "1", "tip", &"no synced tip"))
+            },
+        }
+    }
+}
+
+impl From<String> for FindingSync {
+    fn from(commit: String) -> Self { Self::Recorded(commit) }
 }
 
 #[derive(Serialize)]
@@ -274,18 +300,29 @@ impl From<io::Error> for LedgerReadFailure {
     fn from(error: io::Error) -> Self { Self::Database(Box::new(error)) }
 }
 
-impl LedgerSnapshot<HeldRename> {
+impl LedgerSnapshot<HeldRename, (), FindingSync> {
     pub(crate) fn read_renames(
         path: &Path,
         ids: &[String],
         target: &RenameProofTarget,
     ) -> Result<Self, LedgerReadFailure> {
-        Self::read_findings_snapshot(path, |connection, tip| {
-            let mut tickets = AppliedTickets::new(connection, target.commit(tip));
+        LedgerSnapshot::read_projection(path, |connection| {
+            let synced_tip = match StoredSync::read(connection)? {
+                StoredSync::Present { tip, .. } => FindingSync::Recorded(tip),
+                StoredSync::Absent => FindingSync::NoSync,
+            };
+            let mut tickets =
+                AppliedTickets::new(connection, target.commit(synced_tip.context(target)?));
+            let ledger_revision = LedgerRevision::read(connection)?;
             let findings = read_findings(connection, ids, |row, id| {
                 read_rename(connection, row, id, &mut tickets)
             })?;
-            Ok((findings, ()))
+            Ok(Self {
+                synced_tip,
+                ledger_revision,
+                findings,
+                beside: (),
+            })
         })
     }
 }

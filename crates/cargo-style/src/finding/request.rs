@@ -40,6 +40,7 @@ use crate::footprint::FootprintError;
 use crate::footprint::FootprintReader;
 use crate::ledger_read::BuiltRow;
 use crate::ledger_read::FindingLookup;
+use crate::ledger_read::FindingSync;
 use crate::ledger_read::HeldAnchor;
 use crate::ledger_read::HeldRename;
 use crate::ledger_read::HeldSite;
@@ -333,12 +334,12 @@ impl FindingProof {
         match self {
             Self::Anchor => {
                 let snapshot = LedgerSnapshot::read_renames(ledger, &ids, &target)?;
-                let mut edits =
-                    FindingEditReader::new(base, repo, &snapshot.synced_tip, &mut source, policy)?;
-                reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding, tip| {
+                let tip = snapshot.synced_tip.context(&target)?;
+                let commit = target.commit(tip).to_owned();
+                let mut edits = FindingEditReader::new(base, repo, tip, &mut source, policy)?;
+                reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
                     let anchor = FindingAnchor::prove(&finding.anchor, &mut source)?;
-                    let edits =
-                        edits.prove(&id, &finding, &anchor, target.commit(tip), &mut source)?;
+                    let edits = edits.prove(&id, &finding, &anchor, &commit, &mut source)?;
                     Ok(FindingAnswer::Known { id, anchor, edits })
                 })
             },
@@ -357,27 +358,23 @@ impl FindingProof {
                     outside:      OutsideReader::default(),
                     declarations: DeclarationReader::new(approvals, built),
                 };
-                reply(
-                    FINDING_PROOF_REPLY_SCHEMA,
-                    ids,
-                    snapshot,
-                    |id, finding, tip| {
-                        let (anchor, site) = rules.prove(&finding, tip, &mut source)?;
-                        let edits = edits.prove(
-                            &id,
-                            &finding.finding,
-                            &anchor,
-                            target.commit(tip),
-                            &mut source,
-                        )?;
-                        Ok(FindingAnswer::WithSite {
-                            id,
-                            anchor,
-                            site: Box::new(site),
-                            edits,
-                        })
-                    },
-                )
+                let tip = snapshot.synced_tip.clone();
+                reply(FINDING_PROOF_REPLY_SCHEMA, ids, snapshot, |id, finding| {
+                    let (anchor, site) = rules.prove(&finding, &tip, &mut source)?;
+                    let edits = edits.prove(
+                        &id,
+                        &finding.finding,
+                        &anchor,
+                        target.commit(&tip),
+                        &mut source,
+                    )?;
+                    Ok(FindingAnswer::WithSite {
+                        id,
+                        anchor,
+                        site: Box::new(site),
+                        edits,
+                    })
+                })
             },
         }
     }
@@ -659,17 +656,17 @@ fn prove_applied<'a>(
         })
 }
 
-fn reply<T, B>(
+fn reply<T, B, S: Into<FindingSync>>(
     schema: u32,
     ids: Vec<String>,
-    snapshot: LedgerSnapshot<T, B>,
-    mut prove: impl FnMut(String, T, &str) -> Result<FindingAnswer, FindingFailure>,
+    snapshot: LedgerSnapshot<T, B, S>,
+    mut prove: impl FnMut(String, T) -> Result<FindingAnswer, FindingFailure>,
 ) -> Result<FindingReply, FindingFailure> {
     let findings = ids
         .into_iter()
         .zip(snapshot.findings)
         .map(|(id, lookup)| match lookup {
-            FindingLookup::Held(finding) => prove(id, finding, &snapshot.synced_tip),
+            FindingLookup::Held(finding) => prove(id, finding),
             FindingLookup::Unknown => Ok(FindingAnswer::Unknown {
                 id,
                 status: UnknownStatus::Finding,
@@ -679,7 +676,7 @@ fn reply<T, B>(
     Ok(FindingReply {
         schema,
         observed: ObservedLedger {
-            synced_tip:      snapshot.synced_tip,
+            synced_tip:      snapshot.synced_tip.into(),
             ledger_revision: snapshot.ledger_revision,
         },
         findings,
@@ -695,7 +692,7 @@ struct FindingReply {
 
 #[derive(Serialize)]
 struct ObservedLedger {
-    synced_tip:      String,
+    synced_tip:      FindingSync,
     ledger_revision: LedgerRevision,
 }
 

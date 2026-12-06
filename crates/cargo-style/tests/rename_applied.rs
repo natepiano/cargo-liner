@@ -48,6 +48,7 @@ enum RenamePolicy {
 #[serde(rename_all = "snake_case")]
 enum LedgerFixture {
     Main,
+    BeforeSync,
     MalformedRules,
     MalformedFindingIds,
 }
@@ -56,6 +57,7 @@ impl LedgerFixture {
     const fn filename(&self) -> &'static str {
         match self {
             Self::Main => "ledger.sqlite",
+            Self::BeforeSync => "before_sync.sqlite",
             Self::MalformedRules => "malformed_rules.sqlite",
             Self::MalformedFindingIds => "malformed_finding_ids.sqlite",
         }
@@ -119,7 +121,52 @@ fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
         assert_failed_request(root, &first.id, failure)?;
     }
     assert_proof_target(root, &oracle.proof_target, &oracle.synced_tip)?;
+    assert_proofs_before_sync(root, &oracle.proof_target)?;
     assert_companion_admissions(root, &oracle.companion_admissions, &oracle.synced_tip)
+}
+
+fn assert_proofs_before_sync(root: &Path, case: &ProofTargetCase) -> TestResult<()> {
+    let ids = case
+        .reverted
+        .iter()
+        .map(|case| case.id.as_str())
+        .collect::<Vec<_>>();
+    let output = finding(
+        root,
+        &LedgerFixture::BeforeSync,
+        &RenamePolicy::Supplied,
+        &ids,
+        &["--rename-target", &case.commit],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["observed"].get("synced_tip"), Some(&Value::Null));
+    let rows = reply["findings"]
+        .as_array()
+        .ok_or("missing finding replies")?;
+    assert_eq!(rows.len(), ids.len());
+    for (row, expected) in rows.iter().zip(&case.targeted) {
+        assert_eq!(&row["rename_applied"], expected);
+        assert_eq!(
+            row["rename_admission"]["source_fingerprint"],
+            case.target_fingerprint
+        );
+    }
+    let without_target = finding(
+        root,
+        &LedgerFixture::BeforeSync,
+        &RenamePolicy::Supplied,
+        &ids,
+        &[],
+    )?;
+    assert!(!without_target.status.success());
+    let diagnostic = String::from_utf8(without_target.stderr)?;
+    assert!(diagnostic.contains("no synced tip"), "{diagnostic}");
+    Ok(())
 }
 
 fn assert_companion_admissions(
