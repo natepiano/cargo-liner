@@ -5,6 +5,8 @@ use ratatui::layout::Position;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::widgets::Paragraph;
+use serde::Deserialize;
+use serde::Serialize;
 use unicode_width::UnicodeWidthStr;
 
 use crate::NavAction;
@@ -17,6 +19,43 @@ pub enum ScrollDirection {
     Up,
     /// Move toward the last row.
     Down,
+}
+
+/// Controls whether a mouse wheel step keeps its direction.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum ScrollInversion {
+    /// Keep the wheel direction.
+    #[default]
+    Normal,
+    /// Reverse the wheel direction.
+    Inverted,
+}
+
+impl ScrollInversion {
+    /// Apply the configured inversion to a mouse wheel step.
+    #[must_use]
+    pub const fn apply(self, direction: ScrollDirection) -> ScrollDirection {
+        match (self, direction) {
+            (Self::Normal, direction) => direction,
+            (Self::Inverted, ScrollDirection::Up) => ScrollDirection::Down,
+            (Self::Inverted, ScrollDirection::Down) => ScrollDirection::Up,
+        }
+    }
+}
+
+impl From<bool> for ScrollInversion {
+    fn from(inverted: bool) -> Self {
+        if inverted {
+            Self::Inverted
+        } else {
+            Self::Normal
+        }
+    }
+}
+
+impl From<ScrollInversion> for bool {
+    fn from(inversion: ScrollInversion) -> Self { matches!(inversion, ScrollInversion::Inverted) }
 }
 
 /// Scroll overflow facts for a rendered viewport.

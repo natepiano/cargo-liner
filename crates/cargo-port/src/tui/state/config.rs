@@ -15,10 +15,10 @@ use tui_pane::WatchedFile;
 
 use crate::config::CargoPortConfig;
 use crate::config::CargoPortConfigurationPathResolution;
-use crate::config::EdgeScroll;
 use crate::config::LintIndicator;
 use crate::config::NonRustInclusion;
 use crate::config::ScrollDirection;
+use crate::navigation::EdgeScroll;
 use crate::scan::ExcludeDirs;
 
 /// Owns the parsed config plus the on-disk watch state.

@@ -6319,7 +6319,6 @@ mod tests {
         use crate::ci::CiStatus;
         use crate::ci::FetchStatus;
         use crate::config::CargoPortConfig;
-        use crate::config::EdgeScroll;
         use crate::constants::GIT_STATUS_UNREADABLE;
         use crate::constants::GIT_UNREADABLE_LABEL;
         use crate::lint::ArchiveSizeLookup;
@@ -6332,6 +6331,7 @@ mod tests {
         use crate::lint::LintRunFinishTime;
         use crate::lint::LintRunPhase;
         use crate::lint::LintRunStatus;
+        use crate::navigation::EdgeScroll;
         use crate::project;
         use crate::project::AbsolutePath;
         use crate::project::AheadBehind;

@@ -1,4 +1,6 @@
 use super::Arc;
+use super::BackgroundTransparency;
+use super::FocusedPaneTint;
 use super::PaneFrame;
 use super::Rect;
 use super::Slot;
@@ -22,40 +24,6 @@ pub(super) struct CellAppearance<Id> {
 pub(super) enum CellIdentity<Id> {
     Summary,
     Slot(Slot<Id>),
-}
-
-/// The background mode recorded by a body paint.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum BackgroundTransparency {
-    Transparent,
-    Opaque,
-}
-
-impl BackgroundTransparency {
-    pub(super) fn current() -> Self {
-        if crate::transparent_background() {
-            Self::Transparent
-        } else {
-            Self::Opaque
-        }
-    }
-}
-
-/// The focused pane tint recorded by a body paint.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum FocusedPaneTint {
-    Enabled,
-    Disabled,
-}
-
-impl FocusedPaneTint {
-    pub(super) fn current() -> Self {
-        if crate::focused_pane_tint_enabled() {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        }
-    }
 }
 
 /// Geometry and appearance from one body paint. Input reads these same pieces.

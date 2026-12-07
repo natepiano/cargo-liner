@@ -292,7 +292,7 @@ impl App {
                 resolved.appearance,
                 ground,
             ),
-            Transparency::Solid => Some(ground),
+            Transparency::Opaque => Some(ground),
         };
         self.themes.set_frame_background(frame_background);
         let mut active_theme = (*resolved.theme).clone();
