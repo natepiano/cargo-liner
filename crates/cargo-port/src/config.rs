@@ -679,20 +679,14 @@ impl CargoPortConfig {
 fn deserialize_navigation_keys<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<VimMode, D::Error> {
-    bool::deserialize(deserializer).map(|enabled| {
-        if enabled {
-            VimMode::Enabled
-        } else {
-            VimMode::Disabled
-        }
-    })
+    bool::deserialize(deserializer).map(VimMode::from)
 }
 
 fn serialize_navigation_keys<S: Serializer>(
     mode: impl Borrow<VimMode>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    serializer.serialize_bool(*mode.borrow() == VimMode::Enabled)
+    serializer.serialize_bool(bool::from(*mode.borrow()))
 }
 
 /// The filesystem root Cargo Port uses for its user-owned configuration.
