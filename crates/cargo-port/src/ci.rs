@@ -75,13 +75,6 @@ pub struct CiRun {
 }
 
 #[derive(Clone, PartialEq, Eq)]
-pub struct CiJob {
-    pub name:      String,
-    pub ci_status: CiStatus,
-    pub timing:    CiJobTiming,
-}
-
-#[derive(Clone, PartialEq, Eq)]
 pub enum CiJobTiming {
     Measured(u64),
     Unavailable,
@@ -95,6 +88,13 @@ impl CiJobTiming {
             Self::Unavailable | Self::CachedText(_) => None,
         }
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct CiJob {
+    pub name:      String,
+    pub ci_status: CiStatus,
+    pub timing:    CiJobTiming,
 }
 
 /// Extract `owner/repo` from a GitHub URL like `https://github.com/owner/repo`.
