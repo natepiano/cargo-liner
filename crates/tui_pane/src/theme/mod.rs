@@ -73,6 +73,8 @@ pub(crate) use self::resolver::resolution_notice;
 pub use self::runtime::ThemeRuntime;
 pub use self::spec::Modifiers;
 pub use self::spec::StyleSpec;
+pub use self::state::BackgroundTransparency;
+pub use self::state::FocusedPaneTint;
 pub(crate) use self::state::RememberedAppearance;
 pub use self::state::ThemeState;
 pub use self::state::apply_system_appearance;

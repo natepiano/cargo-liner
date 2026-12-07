@@ -29,6 +29,7 @@ use tui_pane::ScrollDirection;
 use tui_pane::VimMode;
 
 use super::editor_terminal;
+#[cfg(test)]
 use crate::config::ScrollDirection as ScrollInversion;
 use crate::tui::app::App;
 use crate::tui::app::ConfirmAction;
@@ -667,14 +668,7 @@ fn handle_output_drag(app: &mut App, column: u16, row: u16) {
 }
 
 fn scroll_pane_at(app: &mut App, column: u16, row: u16, direction: ScrollDirection) {
-    let direction = if app.config.invert_scroll() == ScrollInversion::Inverted {
-        match direction {
-            ScrollDirection::Up => ScrollDirection::Down,
-            ScrollDirection::Down => ScrollDirection::Up,
-        }
-    } else {
-        direction
-    };
+    let direction = app.config.invert_scroll().apply(direction);
     let pos = Position::new(column, row);
 
     if scroll_modal_overlay_at(app, pos, direction) {

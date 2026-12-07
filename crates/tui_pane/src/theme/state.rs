@@ -5,6 +5,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use super::Appearance;
 use super::Theme;
 use super::ThemeRegistry;
@@ -12,6 +15,66 @@ use super::fallback_theme;
 use super::resolution_notice;
 use crate::AppIdentity;
 use crate::AppearanceConfig;
+
+/// Controls whether the main screen uses a transparent background.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum BackgroundTransparency {
+    /// Leave the main screen background transparent.
+    #[default]
+    Transparent,
+    /// Paint the main screen background.
+    Opaque,
+}
+
+impl BackgroundTransparency {
+    pub(crate) fn current() -> Self { transparent_background().into() }
+}
+
+impl From<bool> for BackgroundTransparency {
+    fn from(transparent: bool) -> Self {
+        if transparent {
+            Self::Transparent
+        } else {
+            Self::Opaque
+        }
+    }
+}
+
+impl From<BackgroundTransparency> for bool {
+    fn from(value: BackgroundTransparency) -> Self {
+        matches!(value, BackgroundTransparency::Transparent)
+    }
+}
+
+/// Controls whether the focused pane uses a background tint.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(from = "bool", into = "bool")]
+pub enum FocusedPaneTint {
+    /// Apply a background tint to the focused pane.
+    #[default]
+    Enabled,
+    /// Use the standard pane background.
+    Disabled,
+}
+
+impl FocusedPaneTint {
+    pub(crate) fn current() -> Self { focused_pane_tint_enabled().into() }
+}
+
+impl From<bool> for FocusedPaneTint {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+impl From<FocusedPaneTint> for bool {
+    fn from(value: FocusedPaneTint) -> Self { matches!(value, FocusedPaneTint::Enabled) }
+}
 
 /// The system appearance retained for resolving `appearance.mode = "auto"`.
 #[repr(u8)]

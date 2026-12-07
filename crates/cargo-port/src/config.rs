@@ -19,6 +19,9 @@ use serde::Serialize;
 use serde::Serializer;
 use toml::Table;
 use toml::Value;
+pub(crate) use tui_pane::BackgroundTransparency as Transparency;
+pub(crate) use tui_pane::FocusedPaneTint;
+pub(crate) use tui_pane::ScrollInversion as ScrollDirection;
 use tui_pane::SettingsFileSpec;
 use tui_pane::VimMode;
 
@@ -44,6 +47,7 @@ use crate::constants::DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT;
 use crate::constants::DEFAULT_MAIN_BRANCH;
 use crate::constants::DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT;
 use crate::constants::DEFAULT_REMOTE_HOST_URL;
+use crate::navigation::EdgeScroll;
 
 /// The filesystem root Cargo Port uses for its user-owned configuration.
 ///
@@ -125,23 +129,6 @@ impl From<NonRustInclusion> for bool {
     fn from(val: NonRustInclusion) -> Self { matches!(val, NonRustInclusion::Include) }
 }
 
-/// Scroll direction for mouse wheel events.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum ScrollDirection {
-    #[default]
-    Normal,
-    Inverted,
-}
-
-impl From<bool> for ScrollDirection {
-    fn from(b: bool) -> Self { if b { Self::Inverted } else { Self::Normal } }
-}
-
-impl From<ScrollDirection> for bool {
-    fn from(val: ScrollDirection) -> Self { matches!(val, ScrollDirection::Inverted) }
-}
-
 /// Whether newly discovered projects trigger an immediate lint run or wait
 /// for a real file-system change event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,30 +147,6 @@ impl From<bool> for DiscoveryLint {
 
 impl From<DiscoveryLint> for bool {
     fn from(val: DiscoveryLint) -> Self { matches!(val, DiscoveryLint::Immediate) }
-}
-
-/// Whether scrolling past the top or bottom of a list rolls focus to the
-/// adjacent pane in tab order, or stops at the edge.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum EdgeScroll {
-    #[default]
-    Stops,
-    AdvancesPane,
-}
-
-impl From<bool> for EdgeScroll {
-    fn from(enabled: bool) -> Self {
-        if enabled {
-            Self::AdvancesPane
-        } else {
-            Self::Stops
-        }
-    }
-}
-
-impl From<EdgeScroll> for bool {
-    fn from(value: EdgeScroll) -> Self { matches!(value, EdgeScroll::AdvancesPane) }
 }
 
 /// Whether lint status indicators render for projects.
@@ -207,52 +170,6 @@ impl From<bool> for LintIndicator {
 
 impl From<LintIndicator> for bool {
     fn from(value: LintIndicator) -> Self { matches!(value, LintIndicator::Enabled) }
-}
-
-/// Whether the focused pane receives a background tint.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum FocusedPaneTint {
-    #[default]
-    Enabled,
-    Disabled,
-}
-
-impl From<bool> for FocusedPaneTint {
-    fn from(enabled: bool) -> Self {
-        if enabled {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        }
-    }
-}
-
-impl From<FocusedPaneTint> for bool {
-    fn from(value: FocusedPaneTint) -> Self { matches!(value, FocusedPaneTint::Enabled) }
-}
-
-/// Whether the main screen is left transparent or painted solid.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum Transparency {
-    #[default]
-    Transparent,
-    Solid,
-}
-
-impl From<bool> for Transparency {
-    fn from(transparent: bool) -> Self {
-        if transparent {
-            Self::Transparent
-        } else {
-            Self::Solid
-        }
-    }
-}
-
-impl From<Transparency> for bool {
-    fn from(value: Transparency) -> Self { matches!(value, Transparency::Transparent) }
 }
 
 /// Whether GitHub HTTP calls synthesize rate-limit responses.

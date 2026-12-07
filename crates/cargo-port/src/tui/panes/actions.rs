@@ -21,9 +21,9 @@ use super::PaneId;
 use super::PendingCiFetch;
 use super::PendingExampleRun;
 use super::TargetEntry;
-use crate::config::EdgeScroll;
 use crate::lint;
 use crate::lint::ArchiveSizeLookup;
+use crate::navigation::EdgeAdvance;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::CiPagination;
@@ -284,7 +284,11 @@ pub(super) fn dispatch_navigation_action(
     focused: FocusedPane<AppPaneId>,
     app: &mut App,
 ) {
-    let edge_advance = edge_scroll_probe(action, focused, app);
+    let edge_advance = app.config.edge_scroll().focus_at_edge(action);
+    let cursor_before = match edge_advance {
+        EdgeAdvance::Stay => None,
+        EdgeAdvance::Next | EdgeAdvance::Previous => list_cursor(focused, app),
+    };
 
     match focused {
         FocusedPane::App(AppPaneId::ProjectList) => navigate_project_list(app, action),
@@ -302,50 +306,17 @@ pub(super) fn dispatch_navigation_action(
         FocusedPane::Framework(FrameworkFocusId::Toasts) => navigate_toasts(app, action),
     }
 
-    // When `list_cursor(focused, app)` still equals `Some(cursor_before)`, the list cursor hit an
-    // edge; use `EdgeAdvance` to roll focus to the adjacent pane in tab order.
-    if let Some((advance, cursor_before)) = edge_advance
+    // If `list_cursor` still returns `cursor_before`, the cursor reached an edge.
+    // Use `EdgeAdvance` to move focus to the adjacent pane in tab order.
+    if let Some(cursor_before) = cursor_before
         && list_cursor(focused, app) == Some(cursor_before)
     {
-        match advance {
+        match edge_advance {
+            EdgeAdvance::Stay => {},
             EdgeAdvance::Next => tui_pane::focus_next(app),
-            EdgeAdvance::Prev => tui_pane::focus_prev(app),
+            EdgeAdvance::Previous => tui_pane::focus_prev(app),
         }
     }
-}
-
-/// Direction to roll focus when a vertical scroll runs off a list edge.
-enum EdgeAdvance {
-    Next,
-    Prev,
-}
-
-/// Decide whether this navigation should advance the focused pane on a
-/// no-op edge hit, and capture the cursor position to compare against
-/// afterward. Returns `None` when the edge-scroll setting is off, the
-/// action is not a single vertical step, or the focused pane has no
-/// participating list.
-fn edge_scroll_probe(
-    action: NavAction,
-    focused: FocusedPane<AppPaneId>,
-    app: &App,
-) -> Option<(EdgeAdvance, usize)> {
-    if app.config.edge_scroll() == EdgeScroll::Stops {
-        return None;
-    }
-    let advance = match action {
-        NavAction::Up => EdgeAdvance::Prev,
-        NavAction::Down => EdgeAdvance::Next,
-        NavAction::Left
-        | NavAction::Right
-        | NavAction::Home
-        | NavAction::End
-        | NavAction::PageUp
-        | NavAction::PageDown
-        | NavAction::HalfPageUp
-        | NavAction::HalfPageDown => return None,
-    };
-    list_cursor(focused, app).map(|cursor| (advance, cursor))
 }
 
 /// Current cursor row for the focused pane's list, or `None` for panes

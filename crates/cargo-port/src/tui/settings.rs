@@ -2358,7 +2358,7 @@ mod tests {
         let table = settings_table_from_config(&cargo_port_config).expect("settings table");
         assert!(get_transparent(&table));
 
-        cargo_port_config.appearance.transparent = Transparency::Solid;
+        cargo_port_config.appearance.transparent = Transparency::Opaque;
         let table = settings_table_from_config(&cargo_port_config).expect("settings table");
         assert!(!get_transparent(&table));
     }

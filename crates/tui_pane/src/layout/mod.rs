@@ -21,6 +21,7 @@ pub use region::Placed;
 pub use region::Region;
 pub use region::Size;
 pub use viewport::ScrollDirection;
+pub use viewport::ScrollInversion;
 pub use viewport::Viewport;
 pub use viewport::ViewportOverflow;
 pub use viewport::keep_visible_scroll_offset;
