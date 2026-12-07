@@ -1,5 +1,4 @@
 use std::path::Path;
-use std::time::SystemTime;
 
 use chrono::DateTime;
 use chrono::FixedOffset;
@@ -13,7 +12,6 @@ use super::run::LintRunFinishTime;
 use super::run::LintRunStatus;
 use super::runtime;
 use super::status::LintStatus;
-use crate::config::DiscoveryLint;
 use crate::constants::LINTS_HISTORY_JSONL;
 use crate::constants::LINTS_LATEST_JSON;
 
@@ -40,26 +38,6 @@ impl CachedLintOutcome {
 pub enum CachedDisplayTimestamp {
     Available(DateTime<FixedOffset>),
     Unavailable,
-}
-
-/// The source modification time available to the startup lint check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartupSourceFreshness {
-    Unobserved,
-    NewestSourceAt(SystemTime),
-}
-
-/// The decision to schedule a lint during startup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartupLintDecision {
-    Required,
-    Skipped,
-}
-
-/// The effect of a live status update on the historical cache.
-pub(super) enum CachedLintUpdate {
-    PreserveHistorical,
-    ReplaceHistory(CachedLintStatus),
 }
 
 /// Lint status from a historical run during startup or sync.
@@ -123,23 +101,15 @@ impl TryFrom<&LintRun> for CachedLintStatus {
 }
 
 impl CachedLintStatus {
-    /// An update can supply a display result before hydration supplies its start time.
-    pub(super) const fn without_start_time(status: &LintStatus) -> CachedLintUpdate {
-        let (outcome, timestamp) = match status {
-            LintStatus::Passed(timestamp) => (CachedLintOutcome::Passed, *timestamp),
-            LintStatus::Failed(timestamp) => (CachedLintOutcome::Failed, *timestamp),
-            LintStatus::EnvUnavailable(timestamp) => {
-                (CachedLintOutcome::EnvUnavailable, *timestamp)
-            },
-            LintStatus::NoLog => return CachedLintUpdate::ReplaceHistory(Self::NoLog),
-            LintStatus::Running(..) | LintStatus::Stale | LintStatus::Waiting => {
-                return CachedLintUpdate::PreserveHistorical;
-            },
-        };
-        CachedLintUpdate::ReplaceHistory(Self::StartTimeUnavailable {
+    /// Keep a terminal outcome for display before hydration supplies its start time.
+    pub(super) const fn without_start_time(
+        outcome: CachedLintOutcome,
+        timestamp: DateTime<FixedOffset>,
+    ) -> Self {
+        Self::StartTimeUnavailable {
             outcome,
             timestamp: CachedDisplayTimestamp::Available(timestamp),
-        })
+        }
     }
 
     pub const fn into_lint_status(self) -> LintStatus {
@@ -157,62 +127,6 @@ impl CachedLintStatus {
             }
             | Self::NoLog => LintStatus::NoLog,
         }
-    }
-
-    /// Return the decision to lint the project at the end of startup.
-    ///
-    /// `NoLog` uses `on_discovery` to prevent a first launch from linting every project.
-    /// `Terminal` schedules a lint when the newest source time is later than `started_at`.
-    /// The `Terminal` check applies independently of `on_discovery`.
-    /// `Unobserved` and `StartTimeUnavailable` give insufficient evidence
-    /// to schedule a lint for a terminal result.
-    pub fn startup_lint_decision(
-        &self,
-        source_freshness: StartupSourceFreshness,
-        on_discovery: DiscoveryLint,
-    ) -> StartupLintDecision {
-        match self {
-            Self::NoLog => match on_discovery {
-                DiscoveryLint::Immediate => StartupLintDecision::Required,
-                DiscoveryLint::Deferred => StartupLintDecision::Skipped,
-            },
-            Self::Terminal { started_at, .. } => match source_freshness {
-                StartupSourceFreshness::NewestSourceAt(mtime) => {
-                    match compare_source_freshness(mtime, *started_at) {
-                        SourceFreshness::Newer => StartupLintDecision::Required,
-                        SourceFreshness::Covered | SourceFreshness::BeforeUnixEpoch => {
-                            StartupLintDecision::Skipped
-                        },
-                    }
-                },
-                StartupSourceFreshness::Unobserved => StartupLintDecision::Skipped,
-            },
-            Self::StartTimeUnavailable { .. } => StartupLintDecision::Skipped,
-        }
-    }
-}
-
-enum SourceFreshness {
-    Newer,
-    Covered,
-    BeforeUnixEpoch,
-}
-
-/// Compare `mtime` and `last_started_at` in whole seconds.
-/// The comparison prevents RFC3339 rounding from triggering a second run for a change the first run
-/// covered.
-fn compare_source_freshness(
-    mtime: SystemTime,
-    last_started_at: DateTime<FixedOffset>,
-) -> SourceFreshness {
-    let Ok(since_epoch) = mtime.duration_since(SystemTime::UNIX_EPOCH) else {
-        return SourceFreshness::BeforeUnixEpoch;
-    };
-    let mtime_secs = i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX);
-    if mtime_secs > last_started_at.timestamp() {
-        SourceFreshness::Newer
-    } else {
-        SourceFreshness::Covered
     }
 }
 
@@ -255,12 +169,16 @@ pub(crate) fn read_status_from_disk(cache_root: &Path, project_root: &Path) -> C
 mod tests {
     use std::fs::File;
     use std::time::Duration;
+    use std::time::SystemTime;
 
     use super::*;
+    use crate::config::DiscoveryLint;
     use crate::constants::LINTS_RUN_LOCK;
     use crate::lint::history;
     use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::run::LintRunDuration;
+    use crate::lint::startup_lint::StartupLintDecision;
+    use crate::lint::startup_lint::StartupSourceFreshness;
     use crate::lint::status::parse_run;
 
     fn run(status: LintRunStatus) -> LintRun {
@@ -404,84 +322,5 @@ mod tests {
                 assert_eq!(cached.into_lint_status(), LintStatus::NoLog);
             }
         }
-    }
-
-    #[test]
-    fn startup_lint_decision_gates_nolog_by_discovery_and_relints_stale_terminal() {
-        // `CachedLintStatus::NoLog` uses `DiscoveryLint` independently of the source time.
-        assert_eq!(
-            CachedLintStatus::NoLog.startup_lint_decision(
-                StartupSourceFreshness::Unobserved,
-                DiscoveryLint::Immediate,
-            ),
-            StartupLintDecision::Required,
-        );
-        assert_eq!(
-            CachedLintStatus::NoLog.startup_lint_decision(
-                StartupSourceFreshness::Unobserved,
-                DiscoveryLint::Deferred,
-            ),
-            StartupLintDecision::Skipped,
-        );
-
-        // `startup_lint_decision` compares the source time with `started` independently of
-        // `DiscoveryLint`.
-        let started: DateTime<FixedOffset> =
-            DateTime::parse_from_rfc3339("2026-03-30T14:22:01-05:00").expect("parse start");
-        let run_epoch = SystemTime::UNIX_EPOCH
-            + Duration::from_secs(u64::try_from(started.timestamp()).expect("non-negative epoch"));
-        let passed = CachedLintStatus::try_from(&run(LintRunStatus::Passed)).expect("terminal run");
-
-        assert_eq!(
-            passed.startup_lint_decision(
-                StartupSourceFreshness::NewestSourceAt(run_epoch + Duration::from_secs(5)),
-                DiscoveryLint::Deferred,
-            ),
-            StartupLintDecision::Required,
-        );
-        assert_eq!(
-            passed.startup_lint_decision(
-                StartupSourceFreshness::NewestSourceAt(run_epoch - Duration::from_secs(5)),
-                DiscoveryLint::Deferred,
-            ),
-            StartupLintDecision::Skipped,
-        );
-        // `compare_source_freshness` compares whole seconds to account for RFC3339 rounding.
-        assert_eq!(
-            passed.startup_lint_decision(
-                StartupSourceFreshness::NewestSourceAt(run_epoch),
-                DiscoveryLint::Immediate,
-            ),
-            StartupLintDecision::Skipped,
-        );
-        // `startup_lint_decision` skips terminal results when the source time is `Unobserved`.
-        assert_eq!(
-            passed.startup_lint_decision(
-                StartupSourceFreshness::Unobserved,
-                DiscoveryLint::Immediate,
-            ),
-            StartupLintDecision::Skipped,
-        );
-    }
-
-    #[test]
-    fn startup_lint_decision_skips_source_times_before_unix_epoch() {
-        let started_at = DateTime::from_timestamp(-2, 0)
-            .expect("start")
-            .fixed_offset();
-        let cached = CachedLintStatus::Terminal {
-            outcome: CachedLintOutcome::Passed,
-            timestamp: started_at,
-            started_at,
-        };
-        let source_mtime = SystemTime::UNIX_EPOCH - Duration::from_secs(1);
-
-        assert_eq!(
-            cached.startup_lint_decision(
-                StartupSourceFreshness::NewestSourceAt(source_mtime),
-                DiscoveryLint::Immediate,
-            ),
-            StartupLintDecision::Skipped,
-        );
     }
 }

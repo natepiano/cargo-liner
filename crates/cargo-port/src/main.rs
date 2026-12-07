@@ -5,7 +5,6 @@ mod channel;
 mod ci;
 mod config;
 mod constants;
-mod enrichment;
 mod http;
 mod lint;
 mod process_observation;

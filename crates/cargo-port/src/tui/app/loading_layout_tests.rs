@@ -19,6 +19,7 @@ use crate::project::RemoteInfo;
 use crate::project::RemoteKind;
 use crate::project::RemoteList;
 use crate::project::RepoInfo;
+use crate::project::RepositoryDescription;
 use crate::project::ResolvedBranch;
 use crate::project::RootItem;
 use crate::project::RustProject;
@@ -28,7 +29,6 @@ use crate::project::Workspace;
 use crate::project::WorkspaceMetadata;
 use crate::scan;
 use crate::scan::BackgroundMsg;
-use crate::scan::RepositoryDescription;
 use crate::tui::panes::PaneId;
 use crate::tui::test_support;
 

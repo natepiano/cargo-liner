@@ -35,7 +35,7 @@ pub(crate) enum ServiceSignal {
 
 pub(crate) type HttpOutcome<T> = (Option<T>, Option<ServiceSignal>);
 
-pub(super) fn classify_network_error(
+pub(in crate::http) fn classify_network_error(
     service_kind: ServiceKind,
     error: &Error,
 ) -> Option<ServiceSignal> {

@@ -4,9 +4,13 @@ use std::collections::HashSet;
 use super::background;
 use super::cache_dir;
 use crate::ci;
+use crate::ci::CiJob;
 use crate::ci::CiRun;
-use crate::ci::GhRun;
+use crate::ci::CiStatus;
+use crate::ci::FetchStatus;
 use crate::constants::NO_MORE_RUNS_MARKER;
+use crate::http::GhRun;
+use crate::http::GqlCheckRun;
 use crate::http::HttpClient;
 use crate::http::RepoMetadataAvailability;
 use crate::http::ServiceSignal;
@@ -127,18 +131,140 @@ fn fetch_recent_runs(
     }
 
     // `client.batch_fetch_jobs_and_meta` fetches uncached jobs and
-    // `RepoMetaInfo` together in one GraphQL call.
+    // `RepoMetadataAvailability` together in one GraphQL call.
     let (batch, signal) = client.batch_fetch_jobs_and_meta(owner, repo, &uncached);
     let (jobs_map, meta) = batch.unwrap_or_default();
     for gh_run in &uncached {
         if let Some(check_runs) = jobs_map.get(&gh_run.id) {
-            let ci_run = ci::build_ci_run(gh_run, check_runs.clone(), repo_url);
+            let ci_run = build_ci_run(gh_run, check_runs.clone(), repo_url);
             save_cached_run(owner, repo, &ci_run);
             result.push(ci_run);
         }
     }
 
     (result, meta, signal)
+}
+
+/// Build a `CiRun` from a `GhRun` and its GraphQL check runs.
+fn build_ci_run(gh_run: &GhRun, check_runs: Vec<GqlCheckRun>, repo_url: &str) -> CiRun {
+    let mut earliest_start: Option<u64> = None;
+    let mut latest_completion: Option<u64> = None;
+
+    let ci_jobs: Vec<CiJob> = check_runs
+        .into_iter()
+        .map(|job| {
+            if let Some(start) = job.started_at.as_ref().and_then(|s| parse_iso8601(s).ok()) {
+                earliest_start =
+                    Some(earliest_start.map_or(start, |current: u64| current.min(start)));
+            }
+            if let Some(end) = job
+                .completed_at
+                .as_ref()
+                .and_then(|s| parse_iso8601(s).ok())
+            {
+                latest_completion =
+                    Some(latest_completion.map_or(end, |current: u64| current.max(end)));
+            }
+            let conclusion = parse_gql_conclusion(job.conclusion.as_deref());
+            let duration_secs =
+                compute_duration_secs(job.started_at.as_ref(), job.completed_at.as_ref());
+            let duration = duration_secs.map_or_else(|| "—".to_string(), ci::format_secs);
+            CiJob {
+                name: job.name,
+                ci_status: conclusion,
+                duration,
+                duration_secs,
+            }
+        })
+        .collect();
+
+    let wall_clock_secs = earliest_start
+        .zip(latest_completion)
+        .map(|(start, end)| end.saturating_sub(start));
+
+    let conclusion = run_conclusion(&ci_jobs);
+
+    CiRun {
+        run_id: gh_run.id,
+        created_at: gh_run.created_at.clone(),
+        branch: gh_run.head_branch.clone(),
+        url: format!("{repo_url}/actions/runs/{}", gh_run.id),
+        ci_status: conclusion,
+        wall_clock_secs,
+        jobs: ci_jobs,
+        commit_title: gh_run.display_title.clone(),
+        updated_at: Some(gh_run.updated_at.clone()),
+        fetched: FetchStatus::Fetched,
+    }
+}
+
+fn run_conclusion(jobs: &[CiJob]) -> CiStatus {
+    if jobs.iter().any(|j| j.ci_status.is_failure()) {
+        return CiStatus::Failed;
+    }
+    if jobs.iter().any(|j| j.ci_status == CiStatus::Cancelled) {
+        return CiStatus::Cancelled;
+    }
+    if jobs.iter().any(|j| j.ci_status.is_success()) {
+        return CiStatus::Passed;
+    }
+    CiStatus::Skipped
+}
+
+/// Convert a GraphQL `CheckRun` conclusion to a `CiStatus`.
+fn parse_gql_conclusion(conclusion: Option<&str>) -> CiStatus {
+    match conclusion {
+        Some("SUCCESS") => CiStatus::Passed,
+        Some("FAILURE") => CiStatus::Failed,
+        Some("SKIPPED") => CiStatus::Skipped,
+        _ => CiStatus::Cancelled,
+    }
+}
+
+fn compute_duration_secs(
+    started_at: Option<&String>,
+    completed_at: Option<&String>,
+) -> Option<u64> {
+    let start = started_at?;
+    let end = completed_at?;
+    let start_ts = parse_iso8601(start).ok()?;
+    let end_ts = parse_iso8601(end).ok()?;
+    Some(end_ts.saturating_sub(start_ts))
+}
+
+/// Convert an ISO 8601 timestamp in `YYYY-MM-DDTHH:MM:SSZ` format to Unix seconds.
+fn parse_iso8601(s: &str) -> Result<u64, ()> {
+    let s = s.trim_end_matches('Z');
+    let (date_part, time_part) = s.split_once('T').ok_or(())?;
+    let date_parts: Vec<&str> = date_part.split('-').collect();
+    let time_parts: Vec<&str> = time_part.split(':').collect();
+
+    if date_parts.len() != 3 || time_parts.len() != 3 {
+        return Err(());
+    }
+
+    let year: u64 = date_parts[0].parse().map_err(|_| ())?;
+    let month: u64 = date_parts[1].parse().map_err(|_| ())?;
+    let day: u64 = date_parts[2].parse().map_err(|_| ())?;
+    let hour: u64 = time_parts[0].parse().map_err(|_| ())?;
+    let min: u64 = time_parts[1].parse().map_err(|_| ())?;
+    let sec: u64 = time_parts[2].parse().map_err(|_| ())?;
+
+    let days = days_from_civil(year, month, day);
+    Ok(days * 86400 + hour * 3600 + min * 60 + sec)
+}
+
+/// Convert a date to days since the Unix epoch with Howard Hinnant's algorithm.
+const fn days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y / 400;
+    let year_of_era = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let day_of_year = (153 * m + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days_since_epoch_0 = era * 146_097 + day_of_era;
+    // The Unix epoch is day 719468 when day 0 is 0000-03-01.
+    days_since_epoch_0 - 719_468
 }
 
 /// Merge fetched + cached runs, deduplicated by `run_id`, sorted descending.
@@ -249,8 +375,6 @@ fn complete_ci_fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ci::CiStatus;
-    use crate::ci::FetchStatus;
 
     #[test]
     fn ci_cache_dir_scopes_runs_by_repo() {

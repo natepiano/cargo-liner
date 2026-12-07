@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
+use super::cached_status::CachedLintOutcome;
 use super::cached_status::CachedLintStatus;
-use super::cached_status::CachedLintUpdate;
 use super::run::LintRun;
 #[cfg(test)]
 use super::run::LintRunDuration;
@@ -20,6 +20,12 @@ pub enum CachedLintAvailability<'a> {
 pub enum ArchiveSizeLookup {
     UnknownRun,
     KnownBytes(u64),
+}
+
+/// The effect of a live status update on the historical cache.
+enum CachedLintUpdate {
+    PreserveHistorical,
+    ReplaceHistory(CachedLintStatus),
 }
 
 /// Per-project lint state: run history and current status.
@@ -103,9 +109,7 @@ impl LintRuns {
     }
 
     pub const fn set_status(&mut self, status: LintStatus) {
-        if let CachedLintUpdate::ReplaceHistory(cached) =
-            CachedLintStatus::without_start_time(&status)
-        {
+        if let CachedLintUpdate::ReplaceHistory(cached) = cached_lint_update(&status) {
             self.cached_status = cached;
         }
         self.status = status;
@@ -117,6 +121,19 @@ impl LintRuns {
         self.status = LintStatus::NoLog;
         self.cached_status = CachedLintStatus::NoLog;
     }
+}
+
+const fn cached_lint_update(status: &LintStatus) -> CachedLintUpdate {
+    let (outcome, timestamp) = match status {
+        LintStatus::Passed(timestamp) => (CachedLintOutcome::Passed, *timestamp),
+        LintStatus::Failed(timestamp) => (CachedLintOutcome::Failed, *timestamp),
+        LintStatus::EnvUnavailable(timestamp) => (CachedLintOutcome::EnvUnavailable, *timestamp),
+        LintStatus::NoLog => return CachedLintUpdate::ReplaceHistory(CachedLintStatus::NoLog),
+        LintStatus::Running(..) | LintStatus::Stale | LintStatus::Waiting => {
+            return CachedLintUpdate::PreserveHistorical;
+        },
+    };
+    CachedLintUpdate::ReplaceHistory(CachedLintStatus::without_start_time(outcome, timestamp))
 }
 
 #[cfg(test)]

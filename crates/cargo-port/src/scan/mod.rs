@@ -16,7 +16,6 @@ mod test_counts;
 mod tree;
 pub(crate) use background::BackgroundMsg;
 pub(crate) use background::DetailRelevance;
-pub(crate) use background::RepositoryDescription;
 pub(crate) use background::cache_dir;
 pub(crate) use background::emit_git_info;
 pub(crate) use background::emit_service_recovered;
@@ -71,7 +70,3 @@ pub(crate) use source_measurements::SourceMeasurements;
 pub(crate) use test_counts::collect_test_counts_single;
 pub(crate) use tree::build_tree;
 pub(crate) use tree::normalize_workspace_path;
-
-use crate::http::RepoMetaInfo as HttpRepoMetaInfo;
-
-pub(crate) type RepoMetaInfo = HttpRepoMetaInfo;

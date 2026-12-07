@@ -1,5 +1,6 @@
 use std::io;
 use std::io::ErrorKind;
+use std::process::Command;
 use std::process::Output;
 
 /// Result of the one-shot `gh auth token` probe run at startup. Holds the
@@ -17,12 +18,16 @@ pub(super) enum GithubAuth {
 }
 
 impl GithubAuth {
+    pub(super) fn probe() -> Self {
+        Self::classify(Command::new("gh").args(["auth", "token"]).output())
+    }
+
     /// Classify the outcome of the startup `gh auth token` probe. A
     /// success exit yields the trimmed token — or `Unauthenticated` when
     /// stdout is not valid UTF-8. A spawn error of kind `NotFound` means
     /// the `gh` binary is absent; every other outcome (non-success exit,
     /// other spawn errors) is treated as logged-out.
-    pub(super) fn classify(output: io::Result<Output>) -> Self {
+    fn classify(output: io::Result<Output>) -> Self {
         match output {
             Ok(output) if output.status.success() => String::from_utf8(output.stdout)
                 .map_or(Self::Unauthenticated, |token| {

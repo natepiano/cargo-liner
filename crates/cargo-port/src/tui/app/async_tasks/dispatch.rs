@@ -13,7 +13,6 @@ use crate::project::Submodule;
 use crate::project::Visibility;
 use crate::scan::BackgroundMsg;
 use crate::scan::DetailRelevance;
-use crate::scan::RepositoryDescription;
 use crate::tui::app::App;
 use crate::tui::app::ProjectListPresentation;
 use crate::tui::app::RowPresentationState;
@@ -276,10 +275,7 @@ impl App {
                 stars,
                 description,
             } => {
-                let description = match description {
-                    RepositoryDescription::NotProvided => None,
-                    RepositoryDescription::Text(text) => Some(text),
-                };
+                let description = description.into();
                 self.project_list
                     .handle_repo_meta(path.as_path(), stars, description);
             },
@@ -337,8 +333,8 @@ impl App {
             BackgroundMsg::SccacheStats { request_id, result } => {
                 self.overlays.sccache_pane.apply_result(request_id, result);
             },
-            BackgroundMsg::SccacheSummary(summary) => {
-                sccache::apply_summary(self, summary);
+            BackgroundMsg::SccacheSummary(result) => {
+                sccache::apply_summary(self, result);
             },
             BackgroundMsg::CargoMetadata {
                 workspace_root,

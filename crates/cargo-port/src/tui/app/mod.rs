@@ -3092,14 +3092,13 @@ mod tests {
     mod background {
         use scan::CachedRepoData;
         use scan::RepoCacheLookup;
-        use scan::RepoMetaInfo;
 
         use super::*;
         use crate::channel;
-        use crate::http::RepoMetadataDescription;
         use crate::project::AbsolutePath;
         use crate::project::GithubRunCount;
         use crate::project::ProjectPrData;
+        use crate::project::RepositoryDescription;
         use crate::tui::project_list::ExpandTarget;
         use crate::tui::startup_services::WatcherHandle;
         use crate::watcher::WatcherMsg;
@@ -3712,10 +3711,10 @@ mod tests {
                 &success,
                 CachedRepoData {
                     runs:         Vec::new(),
-                    meta:         RepoMetadataAvailability::Loaded(RepoMetaInfo {
+                    meta:         RepoMetadataAvailability::Loaded {
                         stars:       7,
-                        description: RepoMetadataDescription::Text("ok".to_string()),
-                    }),
+                        description: RepositoryDescription::Text("ok".to_string()),
+                    },
                     github_total: GithubRunCount::Known(0),
                     pr_data:      ProjectPrData::Unfetched,
                 },
@@ -6385,6 +6384,8 @@ mod tests {
         use crate::tui::integration::AppPaneId;
         use crate::tui::integration::NavAction;
         use crate::tui::interaction;
+        use crate::tui::interaction::AppHitResolution;
+        use crate::tui::interaction::PaneHoverResolution;
         use crate::tui::panes;
         use crate::tui::panes::BROKEN_WORKTREE_DISK_SUFFIX;
         use crate::tui::panes::DISMISS_SUFFIX;
@@ -6810,7 +6811,7 @@ mod tests {
             for y in area.y..area.bottom() {
                 for x in area.x..area.right() {
                     if interaction::hovered_pane_row_at(app, Position::new(x, y))
-                        == Some(HoveredPaneRow { pane, row })
+                        == PaneHoverResolution::PaneRow(HoveredPaneRow { pane, row })
                     {
                         return (x, y);
                     }
@@ -6972,7 +6973,8 @@ mod tests {
                 panic!("deleted project should have a focused dismiss target");
             };
             let (x, y) = row_dismiss_point(&app, 0);
-            let Some(hit) = interaction::hit_test_at(&app, Position::new(x, y)) else {
+            let AppHitResolution::Target(hit) = interaction::hit_test_at(&app, Position::new(x, y))
+            else {
                 panic!("deleted row dismiss point should hit a target");
             };
             let HoverTarget::Dismiss(mouse_target) = hit else {
@@ -7135,7 +7137,7 @@ mod tests {
             let (x, y) = row_body_point(&app, 1);
             assert_eq!(
                 interaction::hovered_pane_row_at(&app, Position::new(x, y)),
-                Some(HoveredPaneRow {
+                PaneHoverResolution::PaneRow(HoveredPaneRow {
                     pane: PaneId::ProjectList,
                     row:  1,
                 }),
@@ -7201,7 +7203,7 @@ mod tests {
             let (x, y) = pane_row_point(&app.panes.git.viewport, 0);
             assert_eq!(
                 interaction::hovered_pane_row_at(&app, Position::new(x, y)),
-                Some(HoveredPaneRow {
+                PaneHoverResolution::PaneRow(HoveredPaneRow {
                     pane: PaneId::Git,
                     row:  0,
                 }),
@@ -7896,7 +7898,7 @@ mod tests {
             let (x, y) = package_metadata_row_point(&app, 0);
             assert_eq!(
                 interaction::hovered_pane_row_at(&app, Position::new(x, y)),
-                None
+                PaneHoverResolution::NoPaneRow
             );
             click(&mut app, x, y);
 

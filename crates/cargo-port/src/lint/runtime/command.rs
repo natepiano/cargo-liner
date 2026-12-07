@@ -28,7 +28,6 @@ use super::LintCommand;
 use super::LintCommandConfig;
 use super::LintCommandStatus;
 use super::LintRun;
-use super::LintRunOrigin;
 use super::LintRunPhase;
 use super::LintRunStatus;
 use super::LintStatus;
@@ -48,6 +47,7 @@ use super::io;
 use super::io::ErrorKind;
 use super::paths;
 use super::project_still_runnable;
+use super::run_origin::LintRunOrigin;
 use super::status;
 use super::thread;
 #[cfg(all(test, not(windows)))]

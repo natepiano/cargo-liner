@@ -5,12 +5,7 @@ use super::constants::CRATES_IO_MAX_STABLE_VERSION_KEY;
 use super::constants::CRATES_IO_MAX_VERSION_KEY;
 use crate::project::CratesIoRelease;
 
-/// Select the version to show and (when distinct) the newer prerelease
-/// from a crates.io `crate` object. `max_stable_version` is the latest
-/// stable; `max_version` is the highest non-yanked release including
-/// prereleases, so when it differs from the stable it must be a newer
-/// prerelease. A crate with only prereleases shows the newest as its
-/// version. Returns `None` when no version or download count is present.
+/// Read the version fields and download count from a crates.io `crate` object.
 pub(super) fn crates_io_info_from_crate(krate: &Value) -> Option<CratesIoRelease> {
     let stable = krate
         .get(CRATES_IO_MAX_STABLE_VERSION_KEY)
@@ -18,22 +13,10 @@ pub(super) fn crates_io_info_from_crate(krate: &Value) -> Option<CratesIoRelease
     let newest = krate
         .get(CRATES_IO_MAX_VERSION_KEY)
         .and_then(serde_json::Value::as_str);
-    let (version, prerelease) = match (stable, newest) {
-        (Some(stable), Some(newest)) if newest != stable && newest.contains('-') => {
-            (stable.to_string(), Some(newest.to_string()))
-        },
-        (Some(stable), _) => (stable.to_string(), None),
-        (None, Some(newest)) => (newest.to_string(), None),
-        (None, None) => return None,
-    };
     let downloads = krate
         .get(CRATES_IO_DOWNLOADS_KEY)
         .and_then(serde_json::Value::as_u64)?;
-    Some(CratesIoRelease {
-        version,
-        prerelease,
-        downloads,
-    })
+    CratesIoRelease::from_versions(stable, newest, downloads)
 }
 
 #[cfg(test)]

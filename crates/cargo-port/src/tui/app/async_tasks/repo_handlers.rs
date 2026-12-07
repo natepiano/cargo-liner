@@ -14,9 +14,7 @@ use crate::channel::Sender;
 use crate::ci;
 use crate::ci::OwnerRepo;
 use crate::http::HttpClient;
-use crate::http::PullRequestFetch;
 use crate::http::RepoMetadataAvailability;
-use crate::http::RepoMetadataDescription;
 use crate::http::ServiceSignal;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
@@ -47,8 +45,6 @@ use crate::scan::CachedRepoData;
 use crate::scan::CiFetchResult;
 use crate::scan::RepoCache;
 use crate::scan::RepoCacheLookup;
-use crate::scan::RepoMetaInfo;
-use crate::scan::RepositoryDescription;
 use crate::tui::app::App;
 use crate::tui::app::tree_mutation::LeafReplacementOutcome;
 use crate::tui::panes::DetailCacheState;
@@ -136,16 +132,12 @@ impl App {
                     scan::emit_service_signal(&sender, signal);
                 }
                 data.pr_data = match pull_request_fetch {
-                    Some(PullRequestFetch::Loaded(project_pr_info)) => {
-                        ProjectPrData::Loaded(project_pr_info)
-                    },
-                    Some(PullRequestFetch::Unavailable(reason)) => {
-                        ProjectPrData::Unavailable(ProjectPrUnavailable {
-                            reason,
-                            stale,
-                            fetched_at: PullRequestObservationTime::Unrecorded,
-                        })
-                    },
+                    Some(Ok(project_pr_info)) => ProjectPrData::Loaded(project_pr_info),
+                    Some(Err(reason)) => ProjectPrData::Unavailable(ProjectPrUnavailable {
+                        reason,
+                        stale,
+                        fetched_at: PullRequestObservationTime::Unrecorded,
+                    }),
                     None => ProjectPrData::Unavailable(ProjectPrUnavailable {
                         reason: PullRequestUnavailableReason::Network,
                         stale,
@@ -721,11 +713,7 @@ fn emit_repo_metadata(
     path: AbsolutePath,
     metadata: RepoMetadataAvailability,
 ) {
-    if let RepoMetadataAvailability::Loaded(RepoMetaInfo { stars, description }) = metadata {
-        let description = match description {
-            RepoMetadataDescription::NotProvided => RepositoryDescription::NotProvided,
-            RepoMetadataDescription::Text(text) => RepositoryDescription::Text(text),
-        };
+    if let RepoMetadataAvailability::Loaded { stars, description } = metadata {
         let _ = sender.send(BackgroundMsg::RepoMeta {
             path,
             stars,
@@ -827,8 +815,8 @@ fn fetch_pull_requests_for_check_poll(
 ) -> (Option<ProjectPrData>, Option<ServiceSignal>) {
     let (pull_request_fetch, signal) = client.fetch_open_pull_requests(repo.clone());
     let data = match pull_request_fetch {
-        Some(PullRequestFetch::Loaded(project_pr_info)) => ProjectPrData::Loaded(project_pr_info),
-        Some(PullRequestFetch::Unavailable(_)) | None => return (None, signal),
+        Some(Ok(project_pr_info)) => ProjectPrData::Loaded(project_pr_info),
+        Some(Err(_)) | None => return (None, signal),
     };
     store_polled_pull_request_data(repo_cache, repo, &data);
     (Some(data), signal)

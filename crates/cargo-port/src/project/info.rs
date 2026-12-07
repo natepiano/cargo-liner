@@ -26,6 +26,21 @@ pub(crate) enum WorktreeHealth {
     Broken,
 }
 
+#[derive(Clone)]
+pub(crate) enum RepositoryDescription {
+    NotProvided,
+    Text(String),
+}
+
+impl From<RepositoryDescription> for Option<String> {
+    fn from(description: RepositoryDescription) -> Self {
+        match description {
+            RepositoryDescription::NotProvided => None,
+            RepositoryDescription::Text(text) => Some(text),
+        }
+    }
+}
+
 /// GitHub repository metadata fetched from the GitHub API.
 /// `GitHubMetadata::Loaded` can contain zero stars or no description.
 #[derive(Clone, Debug)]

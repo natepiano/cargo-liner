@@ -2,7 +2,16 @@ use std::fmt::Write;
 
 use serde::Deserialize;
 
-use crate::ci::GhRun;
+/// Workflow run from the GitHub REST API (`/actions/runs`).
+#[derive(Deserialize)]
+pub(crate) struct GhRun {
+    pub id:            u64,
+    pub node_id:       String,
+    pub created_at:    String,
+    pub updated_at:    String,
+    pub head_branch:   String,
+    pub display_title: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct GhRunsResponse {
