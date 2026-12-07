@@ -50,9 +50,10 @@ impl GithubQuotaState {
         let real = self.observed.lock().map_or_default(|state| *state);
         match self.mode() {
             GithubQuotaMode::Real => real,
-            GithubQuotaMode::Synthetic { reset_at } => GitHubRateLimit {
-                core:    Some(synthetic_core_quota(reset_at)),
-                graphql: real.graphql,
+            GithubQuotaMode::Synthetic { reset_at } => {
+                let mut quota_snapshot = real;
+                quota_snapshot.update_bucket(RateLimitBucket::Core, synthetic_core_quota(reset_at));
+                quota_snapshot
             },
         }
     }
