@@ -20,6 +20,7 @@ use serde::Serializer;
 use toml::Table;
 use toml::Value;
 pub(crate) use tui_pane::BackgroundTransparency as Transparency;
+use tui_pane::EdgeScroll;
 pub(crate) use tui_pane::FocusedPaneTint;
 pub(crate) use tui_pane::ScrollInversion as ScrollDirection;
 use tui_pane::SettingsFileSpec;
@@ -47,7 +48,6 @@ use crate::constants::DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT;
 use crate::constants::DEFAULT_MAIN_BRANCH;
 use crate::constants::DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT;
 use crate::constants::DEFAULT_REMOTE_HOST_URL;
-use crate::navigation::EdgeScroll;
 
 /// The filesystem root Cargo Port uses for its user-owned configuration.
 ///

@@ -2,6 +2,7 @@ use std::path::Path;
 
 #[cfg(test)]
 use crossterm::event::KeyEvent;
+use tui_pane::EdgeAdvance;
 use tui_pane::FocusedPane;
 use tui_pane::FrameworkFocusId;
 #[cfg(test)]
@@ -23,7 +24,6 @@ use super::PendingExampleRun;
 use super::TargetEntry;
 use crate::lint;
 use crate::lint::ArchiveSizeLookup;
-use crate::navigation::EdgeAdvance;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::CiPagination;

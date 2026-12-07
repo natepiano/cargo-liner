@@ -6296,6 +6296,7 @@ mod tests {
         use tui_pane::ClipboardBackend;
         use tui_pane::ClipboardError;
         use tui_pane::ColorMode;
+        use tui_pane::EdgeScroll;
         use tui_pane::FocusedPane;
         use tui_pane::FrameworkFocusId;
         use tui_pane::GlobalAction as FrameworkGlobalAction;
@@ -6331,7 +6332,6 @@ mod tests {
         use crate::lint::LintRunFinishTime;
         use crate::lint::LintRunPhase;
         use crate::lint::LintRunStatus;
-        use crate::navigation::EdgeScroll;
         use crate::project;
         use crate::project::AbsolutePath;
         use crate::project::AheadBehind;
