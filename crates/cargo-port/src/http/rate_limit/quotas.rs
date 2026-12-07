@@ -2,7 +2,6 @@ use reqwest::Client;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
-use crate::constants::GITHUB_API_BASE;
 use crate::http::client;
 use crate::http::client::HttpOutcome;
 use crate::http::client::ServiceKind;
@@ -72,8 +71,6 @@ impl GitHubRateLimit {
         self.graphql.is_some_and(|quota| quota.remaining == 0)
     }
 }
-
-pub(in crate::http) fn quota_url() -> String { format!("{GITHUB_API_BASE}/rate_limit") }
 
 pub(in crate::http) async fn fetch_quotas(
     client: &Client,
