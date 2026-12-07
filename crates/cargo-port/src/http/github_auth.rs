@@ -46,6 +46,13 @@ impl GithubAuth {
         }
     }
 
+    pub(super) const fn authentication(&self) -> GithubAuthentication {
+        match self {
+            Self::Authenticated(_) => GithubAuthentication::Authenticated,
+            Self::Unauthenticated | Self::NotInstalled => GithubAuthentication::Unauthenticated,
+        }
+    }
+
     /// Projects the auth state to the gap the UI surfaces, dropping the
     /// token. `None` means authenticated — there is nothing to warn about.
     pub(super) const fn gap(&self) -> Option<GithubAuthGap> {
@@ -65,6 +72,11 @@ pub(crate) enum GithubAuthGap {
     /// The `gh` binary was not found on `PATH`.
     NotInstalled,
     /// `gh` is installed but returned no token.
+    Unauthenticated,
+}
+
+pub(crate) enum GithubAuthentication {
+    Authenticated,
     Unauthenticated,
 }
 
