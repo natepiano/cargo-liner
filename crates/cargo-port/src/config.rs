@@ -49,69 +49,6 @@ use crate::constants::DEFAULT_MAIN_BRANCH;
 use crate::constants::DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT;
 use crate::constants::DEFAULT_REMOTE_HOST_URL;
 
-/// The filesystem root Cargo Port uses for its user-owned configuration.
-///
-/// An explicit empty `CARGO_PORT_CONFIG_DIR` is not equivalent to an unset
-/// override. Keeping that state distinct prevents startup from reading or
-/// writing the user's normal configuration after a malformed override.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CargoPortConfigurationPathResolution {
-    /// A configuration root or one of its fixed children is available.
-    Resolved(PathBuf),
-    /// The operating system did not expose a configuration directory.
-    PlatformDirectoryUnavailable,
-    /// `CARGO_PORT_CONFIG_DIR` was present but contained no path.
-    InvalidEmptyOverride,
-}
-
-impl CargoPortConfigurationPathResolution {
-    /// Resolve one fixed configuration child without collapsing failure states.
-    pub(crate) fn child(&self, child_name: &str) -> Self {
-        match self {
-            Self::Resolved(root) => Self::Resolved(root.join(child_name)),
-            Self::PlatformDirectoryUnavailable => Self::PlatformDirectoryUnavailable,
-            Self::InvalidEmptyOverride => Self::InvalidEmptyOverride,
-        }
-    }
-
-    /// Convert at an API boundary that only accepts an optional filesystem
-    /// path. Cargo Port keeps the richer state until that boundary so an
-    /// invalid override cannot be mistaken for a platform lookup failure.
-    pub(crate) fn into_external_path(self) -> Option<PathBuf> {
-        match self {
-            Self::Resolved(path) => Some(path),
-            Self::PlatformDirectoryUnavailable | Self::InvalidEmptyOverride => None,
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-enum ConfigPathOverrideState {
-    Ambient,
-    Installed(PathBuf),
-}
-
-#[cfg(test)]
-thread_local! {
-    static CONFIG_PATH_OVERRIDE: RefCell<ConfigPathOverrideState> = const {
-        RefCell::new(ConfigPathOverrideState::Ambient)
-    };
-}
-
-#[cfg(test)]
-pub(crate) struct ConfigPathOverrideGuard {
-    previous: ConfigPathOverrideState,
-}
-
-#[cfg(test)]
-impl Drop for ConfigPathOverrideGuard {
-    fn drop(&mut self) {
-        let previous = std::mem::replace(&mut self.previous, ConfigPathOverrideState::Ambient);
-        CONFIG_PATH_OVERRIDE.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
 /// Whether non-Rust projects (git repos without `Cargo.toml`) are included in scans.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "bool", into = "bool")]
@@ -756,6 +693,69 @@ fn serialize_navigation_keys<S: Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_bool(*mode.borrow() == VimMode::Enabled)
+}
+
+/// The filesystem root Cargo Port uses for its user-owned configuration.
+///
+/// An explicit empty `CARGO_PORT_CONFIG_DIR` is not equivalent to an unset
+/// override. Keeping that state distinct prevents startup from reading or
+/// writing the user's normal configuration after a malformed override.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum CargoPortConfigurationPathResolution {
+    /// A configuration root or one of its fixed children is available.
+    Resolved(PathBuf),
+    /// The operating system did not expose a configuration directory.
+    PlatformDirectoryUnavailable,
+    /// `CARGO_PORT_CONFIG_DIR` was present but contained no path.
+    InvalidEmptyOverride,
+}
+
+impl CargoPortConfigurationPathResolution {
+    /// Resolve one fixed configuration child without collapsing failure states.
+    pub(crate) fn child(&self, child_name: &str) -> Self {
+        match self {
+            Self::Resolved(root) => Self::Resolved(root.join(child_name)),
+            Self::PlatformDirectoryUnavailable => Self::PlatformDirectoryUnavailable,
+            Self::InvalidEmptyOverride => Self::InvalidEmptyOverride,
+        }
+    }
+
+    /// Convert at an API boundary that only accepts an optional filesystem
+    /// path. Cargo Port keeps the richer state until that boundary so an
+    /// invalid override cannot be mistaken for a platform lookup failure.
+    pub(crate) fn into_external_path(self) -> Option<PathBuf> {
+        match self {
+            Self::Resolved(path) => Some(path),
+            Self::PlatformDirectoryUnavailable | Self::InvalidEmptyOverride => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+enum ConfigPathOverrideState {
+    Ambient,
+    Installed(PathBuf),
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONFIG_PATH_OVERRIDE: RefCell<ConfigPathOverrideState> = const {
+        RefCell::new(ConfigPathOverrideState::Ambient)
+    };
+}
+
+#[cfg(test)]
+pub(crate) struct ConfigPathOverrideGuard {
+    previous: ConfigPathOverrideState,
+}
+
+#[cfg(test)]
+impl Drop for ConfigPathOverrideGuard {
+    fn drop(&mut self) {
+        let previous = std::mem::replace(&mut self.previous, ConfigPathOverrideState::Ambient);
+        CONFIG_PATH_OVERRIDE.with(|slot| *slot.borrow_mut() = previous);
+    }
 }
 
 /// Resolve the one supported Cargo Port configuration root.
