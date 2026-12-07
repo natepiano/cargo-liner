@@ -73,10 +73,10 @@ pub(in crate::lint) fn archive_run_output(
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
     use super::*;
-    use crate::lint::run::LintCommand;
-    use crate::lint::run::LintCommandDuration;
-    use crate::lint::run::LintCommandExitCode;
-    use crate::lint::run::LintCommandStatus;
+    use crate::lint::command::LintCommand;
+    use crate::lint::command::LintCommandDuration;
+    use crate::lint::command::LintCommandExitCode;
+    use crate::lint::command::LintCommandStatus;
     use crate::lint::run::LintRunDuration;
     use crate::lint::run::LintRunFinishTime;
     use crate::lint::run::LintRunStatus;

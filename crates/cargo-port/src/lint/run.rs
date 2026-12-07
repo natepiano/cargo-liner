@@ -1,31 +1,12 @@
 use serde::Deserialize;
 use serde::Serialize;
-use tui_pane::ascii_trimmed_filename_stem;
 
-#[cfg(not(windows))]
-use super::constants::ENV_PROBE_NAME;
+use super::command::LintCommand;
+use super::command::LintCommandDuration;
+use super::command::LintCommandExitCode;
+use super::command::LintCommandStatus;
 use super::paths;
 use crate::config::LintCommandConfig;
-
-/// Origin of a live lint run as reported by the runtime.
-///
-/// This is intentionally separate from `LintStatus`: cached/project status
-/// only needs `Running` / terminal state, while toast routing must distinguish
-/// startup catch-up work from later file-triggered work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LintRunOrigin {
-    CatchUp,
-    Normal,
-}
-
-impl LintRunOrigin {
-    pub const fn merged_with(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Normal, _) | (_, Self::Normal) => Self::Normal,
-            (Self::CatchUp, Self::CatchUp) => Self::CatchUp,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -38,61 +19,6 @@ pub enum LintRunStatus {
     /// code, because nothing examined it. Only `direnv exec` projects can
     /// reach this — see `crate::lint::runtime::command::env_probe`.
     EnvUnavailable,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LintCommandStatus {
-    Pending,
-    Passed,
-    Failed,
-    /// The run ended before this command started, so it has no result and no
-    /// log. Written when the environment probe fails.
-    Skipped,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(from = "Option<u64>", into = "Option<u64>")]
-pub enum LintCommandDuration {
-    #[default]
-    NotRecorded,
-    MeasuredMilliseconds(u64),
-}
-
-impl From<Option<u64>> for LintCommandDuration {
-    fn from(value: Option<u64>) -> Self {
-        value.map_or(Self::NotRecorded, Self::MeasuredMilliseconds)
-    }
-}
-
-impl From<LintCommandDuration> for Option<u64> {
-    fn from(value: LintCommandDuration) -> Self {
-        match value {
-            LintCommandDuration::MeasuredMilliseconds(value) => Some(value),
-            LintCommandDuration::NotRecorded => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(from = "Option<i32>", into = "Option<i32>")]
-pub enum LintCommandExitCode {
-    #[default]
-    NotRecorded,
-    Recorded(i32),
-}
-
-impl From<Option<i32>> for LintCommandExitCode {
-    fn from(value: Option<i32>) -> Self { value.map_or(Self::NotRecorded, Self::Recorded) }
-}
-
-impl From<LintCommandExitCode> for Option<i32> {
-    fn from(value: LintCommandExitCode) -> Self {
-        match value {
-            LintCommandExitCode::Recorded(value) => Some(value),
-            LintCommandExitCode::NotRecorded => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,105 +62,6 @@ impl From<LintRunDuration> for Option<u64> {
             LintRunDuration::MeasuredMilliseconds(value) => Some(value),
             LintRunDuration::NotRecorded => None,
         }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LintCommand {
-    pub name:        String,
-    pub command:     String,
-    pub status:      LintCommandStatus,
-    #[serde(default)]
-    pub duration_ms: LintCommandDuration,
-    #[serde(default)]
-    pub exit_code:   LintCommandExitCode,
-    pub log_file:    String,
-}
-
-impl LintCommand {
-    fn pending(command: &LintCommandConfig, index: usize) -> Self {
-        let label = CommandLabel::from(command.name.as_str());
-        let log_name = command_log_name(label, index);
-        Self {
-            name:        match label {
-                CommandLabel::Automatic => log_name.clone(),
-                CommandLabel::Explicit(name) => name.to_string(),
-            },
-            command:     command.command.clone(),
-            status:      LintCommandStatus::Pending,
-            duration_ms: LintCommandDuration::NotRecorded,
-            exit_code:   LintCommandExitCode::NotRecorded,
-            log_file:    format!("{log_name}-latest.log"),
-        }
-    }
-
-    pub(super) fn log_name(name: &str, index: usize) -> String {
-        command_log_name(CommandLabel::from(name), index)
-    }
-
-    const fn record_completion(
-        &mut self,
-        status: LintCommandStatus,
-        duration: LintCommandDuration,
-        exit_code: LintCommandExitCode,
-    ) {
-        self.status = status;
-        self.duration_ms = duration;
-        self.exit_code = exit_code;
-    }
-
-    #[cfg(not(windows))]
-    fn failed_probe(
-        command: String,
-        duration: LintCommandDuration,
-        exit_code: LintCommandExitCode,
-    ) -> Self {
-        Self {
-            name: ENV_PROBE_NAME.to_string(),
-            command,
-            status: LintCommandStatus::Failed,
-            duration_ms: duration,
-            exit_code,
-            log_file: format!("{ENV_PROBE_NAME}-latest.log"),
-        }
-    }
-
-    #[cfg(not(windows))]
-    const fn skip(&mut self) {
-        self.status = LintCommandStatus::Skipped;
-        self.duration_ms = LintCommandDuration::NotRecorded;
-        self.exit_code = LintCommandExitCode::NotRecorded;
-    }
-}
-
-/// `CommandLabel` shares explicit or automatic naming between display and log paths.
-#[derive(Clone, Copy)]
-enum CommandLabel<'a> {
-    Explicit(&'a str),
-    Automatic,
-}
-
-impl<'a> From<&'a str> for CommandLabel<'a> {
-    fn from(name: &'a str) -> Self {
-        let name = name.trim();
-        if name.is_empty() {
-            Self::Automatic
-        } else {
-            Self::Explicit(name)
-        }
-    }
-}
-
-fn command_log_name(label: CommandLabel<'_>, index: usize) -> String {
-    let base = match label {
-        CommandLabel::Automatic => format!("command-{}", index + 1),
-        CommandLabel::Explicit(name) => name.to_string(),
-    };
-    let sanitized = ascii_trimmed_filename_stem(&base);
-    if sanitized.is_empty() {
-        format!("command-{}", index + 1)
-    } else {
-        sanitized
     }
 }
 

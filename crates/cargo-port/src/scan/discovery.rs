@@ -21,7 +21,6 @@ use crate::config::NonRustInclusion;
 use crate::constants::CARGO_TOML;
 use crate::constants::GIT_DIR;
 use crate::constants::TARGET_DIR;
-use crate::enrichment;
 use crate::http::HttpClient;
 use crate::http::RepoMetadataAvailability;
 use crate::project;
@@ -178,7 +177,7 @@ pub(crate) fn project_detail_job(req: ProjectDetailRequest<'_>) -> impl FnOnce()
         .replace_submodules(&abs, &submodule_paths);
     let enrichment_jobs: Vec<_> = submodules
         .iter()
-        .map(|sub| enrichment::enrichment_job(sub, req.sender, req.fetch_context))
+        .map(|sub| enrichment_job(sub, req.sender, req.fetch_context))
         .collect();
     let sender = req.sender.clone();
     let fetch_context = req.fetch_context.clone();
@@ -202,6 +201,73 @@ pub(crate) fn project_detail_job(req: ProjectDetailRequest<'_>) -> impl FnOnce()
         };
         fetch_project_details(request, enrichment_jobs);
     }
+}
+
+/// Capture source caches before `project_detail_job` enters the background queue.
+/// Initial bulk scans batch language and source work across the project tree.
+/// `emit_git_info` sends checkout and repository messages for each submodule.
+/// The TUI uses `OwnerRepo` to deduplicate queued and running requests for a shared repository.
+fn enrichment_job(
+    entry: &dyn ProjectFields,
+    sender: &Sender<BackgroundMsg>,
+    ctx: &FetchContext,
+) -> impl FnOnce() + Send + use<> {
+    let path: AbsolutePath = entry.path().clone();
+    let language_job =
+        super::language_enrichment_job(path.clone(), sender.clone(), &ctx.source_measurements);
+    let name = entry.crates_io_name().map(str::to_string);
+    let sender = sender.clone();
+    let ctx = ctx.clone();
+    move || {
+        emit_git_info(&sender, &path);
+        emit_disk(&path, &sender);
+        language_job();
+        spawn_test_count_scan(path.clone(), sender.clone());
+        if let Some(name) = name {
+            emit_crates_io(&name, &path, &sender, &ctx);
+        }
+    }
+}
+
+fn emit_disk(path: &AbsolutePath, sender: &Sender<BackgroundMsg>) {
+    let bytes = super::dir_size(path.as_path());
+    let _ = sender.send(BackgroundMsg::DiskUsage {
+        path: path.clone(),
+        bytes,
+    });
+}
+
+fn spawn_test_count_scan(path: AbsolutePath, sender: Sender<BackgroundMsg>) {
+    rayon::spawn(move || {
+        let counts = super::collect_test_counts_single(path.as_path());
+        let _ = sender.send(BackgroundMsg::TestCountsBatch {
+            entries: vec![(path, counts)],
+        });
+    });
+}
+
+fn emit_crates_io(
+    name: &str,
+    path: &AbsolutePath,
+    sender: &Sender<BackgroundMsg>,
+    ctx: &FetchContext,
+) {
+    let _ = sender.send(BackgroundMsg::CratesIoFetchQueued {
+        name: name.to_string(),
+    });
+    let (info, signal) = ctx.client.fetch_crates_io_info(name);
+    if let Some(signal) = signal {
+        emit_service_signal(sender, signal);
+    }
+    if let Some(info) = info {
+        let _ = sender.send(BackgroundMsg::CratesIoVersion {
+            path:    path.clone(),
+            release: info,
+        });
+    }
+    let _ = sender.send(BackgroundMsg::CratesIoFetchComplete {
+        name: name.to_string(),
+    });
 }
 
 fn fetch_project_details(req: ProjectDetailRequest<'_>, enrichment_jobs: Vec<impl FnOnce()>) {

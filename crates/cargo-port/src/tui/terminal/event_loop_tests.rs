@@ -54,7 +54,7 @@ use crate::project::WorkspaceMetadata;
 use crate::scan::BackgroundMsg;
 use crate::scan::CargoMetadataError;
 use crate::scan::ProjectStorage;
-use crate::sccache::SccacheSummary;
+use crate::sccache::StatsResult;
 use crate::tui::app::App;
 use crate::tui::app::ConfirmAction;
 use crate::tui::app::ROW_PRESENTATION_BUILDS;
@@ -722,10 +722,10 @@ fn identical_sccache_replies_preserve_frame_and_width_inputs() {
     let mut frames = FrameState::default();
     assert!(frames.needs_draw(&app, now));
     let reported = || {
-        BackgroundMsg::SccacheSummary(SccacheSummary::Reported {
-            cache_size: "2 GiB".into(),
-            hit_rate:   "50%".into(),
-        })
+        BackgroundMsg::SccacheSummary(StatsResult::Ready(vec![
+            "Cache size   2 GiB".into(),
+            "Cache hits rate   50%".into(),
+        ]))
     };
     queue(&mut app, reported());
     assert!(frames.needs_draw(&app, now));
@@ -733,12 +733,12 @@ fn identical_sccache_replies_preserve_frame_and_width_inputs() {
     assert!(!frames.needs_draw(&app, now));
     queue(
         &mut app,
-        BackgroundMsg::SccacheSummary(SccacheSummary::Unavailable),
+        BackgroundMsg::SccacheSummary(StatsResult::Failed(Vec::new())),
     );
     assert!(frames.needs_draw(&app, now));
     queue(
         &mut app,
-        BackgroundMsg::SccacheSummary(SccacheSummary::Unavailable),
+        BackgroundMsg::SccacheSummary(StatsResult::Failed(Vec::new())),
     );
     assert!(!frames.needs_draw(&app, now));
     app.ensure_fit_widths_cached();

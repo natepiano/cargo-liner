@@ -37,8 +37,24 @@ pub enum HittableId {
     Output,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PaneHoverResolution {
+    PaneRow(HoveredPaneRow),
+    NoPaneRow,
+}
+
+pub(super) enum AppHitResolution {
+    Target(HoverTarget),
+    NoActionableTarget,
+}
+
+pub(super) enum AppViewportAccess<'a> {
+    AppOwned(&'a mut Viewport),
+    FrameworkOwned,
+}
+
 pub(super) fn handle_click(app: &mut App, pos: Position, mode: ClickMode) -> bool {
-    let Some(hover_target) = hit_test_at(app, pos) else {
+    let AppHitResolution::Target(hover_target) = hit_test_at(app, pos) else {
         return false;
     };
     match hover_target {
@@ -79,12 +95,17 @@ pub(super) fn handle_click(app: &mut App, pos: Position, mode: ClickMode) -> boo
     true
 }
 
-pub(super) fn hovered_pane_row_at(app: &App, pos: Position) -> Option<HoveredPaneRow> {
-    match hit_test_at(app, pos)? {
-        HoverTarget::PaneRow { pane, row } => Some(HoveredPaneRow { pane, row }),
-        HoverTarget::GlobalShortcutRow { .. }
-        | HoverTarget::Dismiss(_)
-        | HoverTarget::ToastCard(_) => None,
+pub(super) fn hovered_pane_row_at(app: &App, pos: Position) -> PaneHoverResolution {
+    match hit_test_at(app, pos) {
+        AppHitResolution::Target(HoverTarget::PaneRow { pane, row }) => {
+            PaneHoverResolution::PaneRow(HoveredPaneRow { pane, row })
+        },
+        AppHitResolution::Target(
+            HoverTarget::GlobalShortcutRow { .. }
+            | HoverTarget::Dismiss(_)
+            | HoverTarget::ToastCard(_),
+        )
+        | AppHitResolution::NoActionableTarget => PaneHoverResolution::NoPaneRow,
     }
 }
 
@@ -92,8 +113,11 @@ pub(super) fn hovered_pane_row_at(app: &App, pos: Position) -> Option<HoveredPan
 /// to [`tui_pane::dispatch_hit_test`]; the framework orchestrates
 /// toast → framework overlay → app-modal overlay (finder) → tiled
 /// z-order through this app's [`InputContext`] impl below.
-pub(super) fn hit_test_at(app: &App, pos: Position) -> Option<HoverTarget> {
-    tui_pane::dispatch_hit_test(app, pos)
+pub(super) fn hit_test_at(app: &App, pos: Position) -> AppHitResolution {
+    tui_pane::dispatch_hit_test(app, pos).map_or(
+        AppHitResolution::NoActionableTarget,
+        AppHitResolution::Target,
+    )
 }
 
 impl HitTestRegistry for App {
@@ -194,7 +218,7 @@ pub(super) fn set_pane_pos(app: &mut App, id: PaneId, row: usize) {
         PaneId::Settings => app.framework.settings_pane.select_row(row),
         PaneId::Sccache => app.overlays.sccache_pane.viewport_mut().set_pos(row),
         _ => {
-            if let Some(viewport) = viewport_mut_for(app, id) {
+            if let AppViewportAccess::AppOwned(viewport) = viewport_mut_for(app, id) {
                 viewport.set_pos(row);
             }
         },
@@ -202,7 +226,7 @@ pub(super) fn set_pane_pos(app: &mut App, id: PaneId, row: usize) {
 }
 
 /// Mutable viewport accessor by `PaneId`.
-pub(super) const fn viewport_mut_for(app: &mut App, pane_id: PaneId) -> Option<&mut Viewport> {
+pub(super) const fn viewport_mut_for(app: &mut App, pane_id: PaneId) -> AppViewportAccess<'_> {
     let viewport = match pane_id {
         PaneId::Cpu => &mut app.panes.cpu.viewport,
         PaneId::Lang => &mut app.panes.lang.viewport,
@@ -215,20 +239,30 @@ pub(super) const fn viewport_mut_for(app: &mut App, pane_id: PaneId) -> Option<&
         PaneId::Output => app.panes.output.viewport_mut(),
         PaneId::Targets => &mut app.panes.targets.viewport,
         PaneId::ProjectList => &mut app.panes.project_list.viewport,
-        PaneId::Keymap | PaneId::Settings | PaneId::Toasts => return None,
+        PaneId::Keymap | PaneId::Settings | PaneId::Toasts => {
+            return AppViewportAccess::FrameworkOwned;
+        },
     };
-    Some(viewport)
+    AppViewportAccess::AppOwned(viewport)
 }
 
-const fn set_hovered(app: &mut App, pane: PaneId, row: Option<usize>) {
+const fn set_hovered(app: &mut App, pane: PaneId, row: usize) {
     match pane {
-        PaneId::Toasts => app.framework.toasts.viewport.set_hovered(row),
-        PaneId::Keymap => app.framework.keymap_pane.viewport_mut().set_hovered(row),
-        PaneId::Settings => app.framework.settings_pane.set_hovered(row),
-        PaneId::Sccache => app.overlays.sccache_pane.viewport_mut().set_hovered(row),
+        PaneId::Toasts => app.framework.toasts.viewport.set_hovered(Some(row)),
+        PaneId::Keymap => app
+            .framework
+            .keymap_pane
+            .viewport_mut()
+            .set_hovered(Some(row)),
+        PaneId::Settings => app.framework.settings_pane.set_hovered(Some(row)),
+        PaneId::Sccache => app
+            .overlays
+            .sccache_pane
+            .viewport_mut()
+            .set_hovered(Some(row)),
         _ => {
-            if let Some(viewport) = viewport_mut_for(app, pane) {
-                viewport.set_hovered(row);
+            if let AppViewportAccess::AppOwned(viewport) = viewport_mut_for(app, pane) {
+                viewport.set_hovered(Some(row));
             }
         },
     }
@@ -244,6 +278,6 @@ pub(super) fn apply_hovered_pane_row(app: &mut App) {
     app.panes.output.viewport.set_hovered(None);
     tui_pane::clear_all_hover(app);
     if let Some(hovered_pane_row) = app.panes.hovered_row() {
-        set_hovered(app, hovered_pane_row.pane, Some(hovered_pane_row.row));
+        set_hovered(app, hovered_pane_row.pane, hovered_pane_row.row);
     }
 }

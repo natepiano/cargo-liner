@@ -66,6 +66,7 @@ use super::constants::FIT_ELLIPSIS;
 use super::constants::STRIP_SLOT_COUNT;
 use super::integration::AppGlobalAction;
 use super::interaction;
+use super::interaction::PaneHoverResolution;
 use super::overlays::PopupFrame;
 use super::panes;
 use super::panes::DescriptionState;
@@ -741,10 +742,13 @@ fn sync_pane_focus(app: &mut App) {
 }
 
 fn sync_hovered_pane_row(app: &mut App) {
-    let hovered = app
-        .mouse_pos
-        .and_then(|pos| interaction::hovered_pane_row_at(app, pos));
-    app.panes.set_hover(hovered);
+    let hovered = app.mouse_pos.map_or(PaneHoverResolution::NoPaneRow, |pos| {
+        interaction::hovered_pane_row_at(app, pos)
+    });
+    app.panes.set_hover(match hovered {
+        PaneHoverResolution::PaneRow(row) => Some(row),
+        PaneHoverResolution::NoPaneRow => None,
+    });
     app.apply_hovered_pane_row();
 }
 

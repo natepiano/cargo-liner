@@ -21,7 +21,6 @@ use crate::project::Package;
 use crate::project::ResolvedBranch;
 use crate::project::RustProject;
 use crate::scan::ProjectStorage;
-use crate::sccache::SccacheSummary;
 use crate::sccache::StatsResult;
 use crate::tui::app::App;
 use crate::tui::panes;
@@ -576,10 +575,10 @@ fn status_names_the_disk_cache() -> anyhow::Result<()> {
     let mut app = test_support::project_app();
     sccache::apply_summary(
         &mut app,
-        SccacheSummary::Reported {
-            cache_size: "101 GiB".to_string(),
-            hit_rate:   "4.90 %".to_string(),
-        },
+        StatsResult::Ready(vec![
+            "Cache size   101 GiB".to_string(),
+            "Cache hits rate   4.90 %".to_string(),
+        ]),
     );
     let buffer = test_support::draw_ui(&mut app, WIDTH)?;
     test_support::position(&buffer, "Disk cache")?;

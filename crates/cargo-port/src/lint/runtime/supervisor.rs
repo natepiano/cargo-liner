@@ -27,7 +27,6 @@ use super::LatestLintRecord;
 use super::LintCommandConfig;
 use super::LintConfig;
 use super::LintEventKind;
-use super::LintRunOrigin;
 use super::LintRunStatus;
 use super::LintStatus;
 use super::LintTriggerEvent;
@@ -58,6 +57,8 @@ use super::run_commands_for_project;
 use super::run_lock;
 use super::run_lock::LintRunExclusion;
 use super::run_lock::RunLockAttempt;
+use super::run_origin;
+use super::run_origin::LintRunOrigin;
 use super::status;
 use super::thread;
 use crate::lint;
@@ -758,21 +759,12 @@ pub(super) fn schedule_lint_run(
 ) -> ScheduledLintRun {
     let next = ScheduledLintRun {
         deadline:     now + timing.debounce_for(&trigger.event),
-        origin:       lint_run_origin_for_trigger(&trigger.event),
+        origin:       run_origin::lint_run_origin_for_trigger(&trigger.event),
         requested_at: trigger.requested_at,
     };
     match scheduled {
         LintRunSchedule::Unscheduled => next,
         LintRunSchedule::Pending(current) => current.coalesce(next),
-    }
-}
-
-const fn lint_run_origin_for_trigger(trigger: &LintTriggerEvent) -> LintRunOrigin {
-    match &trigger.trigger {
-        LintTriggerKind::Startup => LintRunOrigin::CatchUp,
-        LintTriggerKind::Manifest | LintTriggerKind::Lockfile | LintTriggerKind::RustSource => {
-            LintRunOrigin::Normal
-        },
     }
 }
 

@@ -23,6 +23,7 @@ use crate::tui::app::scan_state::ScanPhase;
 use crate::tui::dismiss_target::DismissTarget;
 use crate::tui::hit_test::HoverTarget;
 use crate::tui::interaction;
+use crate::tui::interaction::AppHitResolution;
 use crate::tui::project_list::ExpandTarget;
 use crate::tui::project_list::ProjectPathLookup;
 use crate::tui::render;
@@ -761,7 +762,7 @@ fn dismissal_button_keeps_clamped_selection_after_rescan() -> anyhow::Result<()>
     let position = (body.x + body.width.saturating_sub(2), row);
     assert!(matches!(
         interaction::hit_test_at(&app, Position::new(position.0, position.1)),
-        Some(HoverTarget::Dismiss(DismissTarget::DeletedProject(path)))
+        AppHitResolution::Target(HoverTarget::Dismiss(DismissTarget::DeletedProject(path)))
             if path.as_path() == Path::new("/z-choice")
     ));
     input::handle_event(

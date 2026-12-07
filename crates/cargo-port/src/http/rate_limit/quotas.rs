@@ -1,8 +1,17 @@
+use reqwest::Client;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
+use crate::constants::GITHUB_API_BASE;
+use crate::http::client;
+use crate::http::client::HttpOutcome;
+use crate::http::client::ServiceKind;
+use crate::http::client::ServiceSignal;
+use crate::http::constants::ACCEPT_HEADER;
+use crate::http::constants::AUTHORIZATION_HEADER;
 use crate::http::constants::GITHUB_CORE_BUCKET;
 use crate::http::constants::GITHUB_GRAPHQL_BUCKET;
+use crate::http::constants::GITHUB_JSON_MEDIA_TYPE;
 use crate::http::constants::RATE_LIMIT_LIMIT_HEADER;
 use crate::http::constants::RATE_LIMIT_LIMIT_KEY;
 use crate::http::constants::RATE_LIMIT_REMAINING_HEADER;
@@ -42,6 +51,73 @@ pub(crate) struct GitHubRateLimit {
     pub graphql: Option<RateLimitQuota>,
 }
 
+impl GitHubRateLimit {
+    pub(in crate::http) const fn update_bucket(
+        &mut self,
+        bucket: RateLimitBucket,
+        quota: RateLimitQuota,
+    ) {
+        match bucket {
+            RateLimitBucket::Core => self.core = Some(quota),
+            RateLimitBucket::GraphQl => self.graphql = Some(quota),
+        }
+    }
+
+    pub(in crate::http) fn merge_observed(&mut self, observed: Self) {
+        self.core = observed.core.or(self.core);
+        self.graphql = observed.graphql.or(self.graphql);
+    }
+
+    pub(in crate::http) fn graphql_exhausted(self) -> bool {
+        self.graphql.is_some_and(|quota| quota.remaining == 0)
+    }
+}
+
+pub(in crate::http) fn quota_url() -> String { format!("{GITHUB_API_BASE}/rate_limit") }
+
+pub(in crate::http) async fn fetch_quotas(
+    client: &Client,
+    token: Option<&str>,
+    url: &str,
+) -> HttpOutcome<GitHubRateLimit> {
+    let Some(token) = token else {
+        return (None, None);
+    };
+    let response = match client
+        .get(url)
+        .header(AUTHORIZATION_HEADER, format!("Bearer {token}"))
+        .header(ACCEPT_HEADER, GITHUB_JSON_MEDIA_TYPE)
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            return (
+                None,
+                client::classify_network_error(ServiceKind::GitHub, &error),
+            );
+        },
+    };
+    let body = match response.bytes().await {
+        Ok(body) => body,
+        Err(error) => {
+            return (
+                None,
+                client::classify_network_error(ServiceKind::GitHub, &error)
+                    .or(Some(ServiceSignal::Reachable(ServiceKind::GitHub))),
+            );
+        },
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        return (None, Some(ServiceSignal::Reachable(ServiceKind::GitHub)));
+    };
+    let github_rate_limit = parse_rate_limit_response(&json);
+    (
+        Some(github_rate_limit),
+        Some(ServiceSignal::Reachable(ServiceKind::GitHub)),
+    )
+}
+
 /// Read `X-RateLimit-*` headers off a GitHub response and identify which
 /// bucket the response counted against. Returns `None` if the bucket
 /// header is missing or names a resource we don't track (`search`,
@@ -73,7 +149,7 @@ pub(in crate::http) fn parse_rate_limit_headers(
 
 /// Parse a `/rate_limit` JSON response. Missing buckets stay `None` so
 /// the caller can merge selectively.
-pub(in crate::http) fn parse_rate_limit_response(value: &Value) -> GitHubRateLimit {
+fn parse_rate_limit_response(value: &Value) -> GitHubRateLimit {
     let resources = value.get(RATE_LIMIT_RESOURCES_KEY);
     let bucket = |name: &str| -> Option<RateLimitQuota> {
         let entry = resources?.get(name)?;

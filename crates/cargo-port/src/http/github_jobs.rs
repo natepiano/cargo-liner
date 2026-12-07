@@ -9,38 +9,30 @@ use super::constants::GITHUB_GRAPHQL_REPO_KEY;
 use super::constants::GITHUB_GRAPHQL_RUN_ALIAS_PREFIX;
 use super::constants::GITHUB_GRAPHQL_STARGAZER_COUNT_KEY;
 use super::constants::GITHUB_PR_PAGE_SIZE;
-use crate::ci::GhRun;
-use crate::ci::GqlCheckRun;
-
-#[derive(Clone)]
-pub(crate) enum RepoMetadataDescription {
-    NotProvided,
-    Text(String),
-}
-
-impl From<RepoMetadataDescription> for Option<String> {
-    fn from(description: RepoMetadataDescription) -> Self {
-        match description {
-            RepoMetadataDescription::NotProvided => None,
-            RepoMetadataDescription::Text(text) => Some(text),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct RepoMetaInfo {
-    pub stars:       u64,
-    pub description: RepoMetadataDescription,
-}
+use super::workflow_runs::GhRun;
+use crate::project::RepositoryDescription;
 
 #[derive(Clone, Default)]
 pub(crate) enum RepoMetadataAvailability {
-    Loaded(RepoMetaInfo),
+    Loaded {
+        stars:       u64,
+        description: RepositoryDescription,
+    },
     #[default]
     Unavailable,
 }
 
 pub(crate) type GitHubJobsAndMeta = (HashMap<u64, Vec<GqlCheckRun>>, RepoMetadataAvailability);
+
+/// Job from the GraphQL `checkRuns` response (upper-case conclusion).
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct GqlCheckRun {
+    pub(crate) name:         String,
+    pub(crate) conclusion:   Option<String>,
+    pub(crate) started_at:   Option<String>,
+    pub(crate) completed_at: Option<String>,
+}
 
 #[derive(Deserialize)]
 struct GqlCheckRunConnection {
@@ -86,7 +78,7 @@ pub(super) fn parse_jobs_and_meta(body: &[u8]) -> Option<GitHubJobsAndMeta> {
     let json: Value = serde_json::from_slice(body).ok()?;
     let data = json.get(GITHUB_GRAPHQL_DATA_KEY)?;
 
-    // Build `RepoMetaInfo` from the `GITHUB_GRAPHQL_REPO_KEY` object.
+    // Read the repository metadata from `GITHUB_GRAPHQL_REPO_KEY`.
     let repo_meta_info = data
         .get(GITHUB_GRAPHQL_REPO_KEY)
         .and_then(|r| {
@@ -95,15 +87,12 @@ pub(super) fn parse_jobs_and_meta(body: &[u8]) -> Option<GitHubJobsAndMeta> {
                 .get(GITHUB_GRAPHQL_DESCRIPTION_KEY)
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map_or(RepoMetadataDescription::NotProvided, |text| {
-                    RepoMetadataDescription::Text(text.to_string())
+                .map_or(RepositoryDescription::NotProvided, |text| {
+                    RepositoryDescription::Text(text.to_string())
                 });
-            Some(RepoMetaInfo { stars, description })
+            Some(RepoMetadataAvailability::Loaded { stars, description })
         })
-        .map_or(
-            RepoMetadataAvailability::Unavailable,
-            RepoMetadataAvailability::Loaded,
-        );
+        .unwrap_or_default();
 
     // Decode `GqlRunNode` values and index their check runs by `database_id`.
     let jobs = data.as_object().map_or_default(|obj| {
@@ -125,7 +114,7 @@ mod tests {
     use anyhow::Context;
 
     use super::RepoMetadataAvailability;
-    use super::RepoMetadataDescription;
+    use super::RepositoryDescription;
     use super::parse_jobs_and_meta;
 
     #[test]
@@ -150,11 +139,8 @@ mod tests {
         assert!(runs.iter().any(|run| run.name == "check"));
         assert!(matches!(
             metadata,
-            RepoMetadataAvailability::Loaded(info)
-                if info.stars == 17 && matches!(
-                    &info.description,
-                    RepoMetadataDescription::Text(text) if text == "Build results"
-                )
+            RepoMetadataAvailability::Loaded { stars: 17, description: RepositoryDescription::Text(text) }
+                if text == "Build results"
         ));
         Ok(())
     }

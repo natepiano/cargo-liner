@@ -29,21 +29,16 @@ use crate::project::ProjectPrData;
 use crate::project::PullRequestGoneReason;
 use crate::project::PullRequestInfo;
 use crate::project::RepoInfo;
+use crate::project::RepositoryDescription;
 use crate::project::RootItem;
 use crate::project::Submodule;
 use crate::project::TestCounts;
 use crate::project::WorkspaceMetadata;
-use crate::sccache::SccacheSummary;
 use crate::sccache::StatsResult as SccacheStatsResult;
 
 pub(crate) enum DetailRelevance<'a> {
     AffectsPath(&'a Path),
     NoPerPathInvalidation,
-}
-
-pub(crate) enum RepositoryDescription {
-    NotProvided,
-    Text(String),
 }
 
 /// Messages sent from background threads to the main event loop.
@@ -238,7 +233,7 @@ pub(crate) enum BackgroundMsg {
         result:     SccacheStatsResult,
     },
     /// Periodic `sccache --show-stats` summary for the status-line segment.
-    SccacheSummary(SccacheSummary),
+    SccacheSummary(SccacheStatsResult),
     /// `cargo metadata --no-deps --offline` result for one workspace root.
     /// The worker compares the manifest fingerprint before and after the
     /// run, and reports a change as [`CargoMetadataError::ManifestChanged`].

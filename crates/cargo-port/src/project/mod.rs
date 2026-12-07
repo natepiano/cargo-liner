@@ -114,6 +114,7 @@ pub(crate) use info::PullRequestInfoAccess;
 pub(crate) use info::PullRequestObservationTime;
 pub(crate) use info::PullRequestState;
 pub(crate) use info::PullRequestUnavailableReason;
+pub(crate) use info::RepositoryDescription;
 pub(crate) use info::TestCounts;
 pub(crate) use info::Visibility;
 pub(crate) use info::WorktreeHealth;
