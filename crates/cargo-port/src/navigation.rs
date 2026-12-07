@@ -32,7 +32,7 @@ impl From<bool> for EdgeScroll {
 }
 
 impl From<EdgeScroll> for bool {
-    fn from(value: EdgeScroll) -> Self { matches!(value, EdgeScroll::AdvancesPane) }
+    fn from(edge_scroll: EdgeScroll) -> Self { matches!(edge_scroll, EdgeScroll::AdvancesPane) }
 }
 
 /// Focus movement when a vertical step leaves a list cursor at its edge.
