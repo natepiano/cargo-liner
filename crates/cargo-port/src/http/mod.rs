@@ -13,12 +13,12 @@ mod github_pull_requests;
 mod rate_limit;
 mod workflow_runs;
 
-pub(crate) use client::GithubAuthentication;
 pub(crate) use client::HttpClient;
 pub(crate) use client::ServiceKind;
 pub(crate) use client::ServiceRecovery;
 pub(crate) use client::ServiceSignal;
 pub(crate) use github_auth::GithubAuthGap;
+pub(crate) use github_auth::GithubAuthentication;
 pub(crate) use github_jobs::GqlCheckRun;
 pub(crate) use github_jobs::RepoMetadataAvailability;
 pub(crate) use rate_limit::GitHubRateLimit;
