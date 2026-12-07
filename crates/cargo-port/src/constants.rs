@@ -9,6 +9,7 @@ pub(crate) const CI_PASSED: &str = "🟢";
 pub(crate) const CI_FAILED: &str = "🔴";
 pub(crate) const CI_CANCELLED: &str = "🌑";
 pub(crate) const CI_SKIPPED: &str = "⚪";
+pub(crate) const CI_DURATION_UNAVAILABLE: &str = "—";
 pub(crate) const IN_SYNC: &str = "☑️";
 pub(crate) const NO_REMOTE_SYNC: &str = "──";
 pub(crate) const SYNC_UP: &str = "↑";
@@ -115,7 +116,7 @@ pub(crate) const LINTS_RUN_LOCK: &str = "run.lock";
 
 pub(crate) const APP_NAME: &str = "cargo-port";
 pub(crate) const CLIPPY_LINT_COMMAND_NAME: &str = "clippy";
-pub(crate) const CONFIG_FILE: &str = "config.toml";
+pub(crate) use tui_pane::CONFIG_FILENAME as CONFIG_FILE;
 pub(crate) const CONFIG_ROOT_OVERRIDE_ENV: &str = "CARGO_PORT_CONFIG_DIR";
 pub(crate) const DEFAULT_APPEARANCE_MODE: &str = "dark";
 pub(crate) const DEFAULT_CI_RUN_COUNT: u32 = 5;

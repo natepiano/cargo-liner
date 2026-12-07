@@ -269,9 +269,8 @@ impl AppBuilder<Started> {
             inputs.toast_settings,
             inputs.color_mode,
         );
-        let framework_builder = FrameworkKeymap::<App>::builder().vim_mode(
-            integration::vim_mode_from_config(config.current().tui.navigation_keys),
-        );
+        let framework_builder =
+            FrameworkKeymap::<App>::builder().vim_mode(config.current().tui.navigation_keys);
         let framework_builder = if let KeymapFilePath::Resolved(path) = keymap.path() {
             let path = path.to_path_buf();
             let display_path = path.display().to_string();

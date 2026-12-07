@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 #[cfg(test)]
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -13,9 +14,12 @@ use std::time::Duration;
 use confique::Config as _;
 use confique::Layer as _;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
 use toml::Table;
 use toml::Value;
+use tui_pane::VimMode;
 
 use super::constants::APP_NAME;
 use super::constants::CARGO_COMMAND_NAME;
@@ -155,29 +159,6 @@ impl From<bool> for DiscoveryLint {
 
 impl From<DiscoveryLint> for bool {
     fn from(val: DiscoveryLint) -> Self { matches!(val, DiscoveryLint::Immediate) }
-}
-
-/// Whether `hjkl` should mirror arrow-key navigation in non-text panes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum NavigationKeys {
-    #[default]
-    ArrowsOnly,
-    ArrowsAndVim,
-}
-
-impl From<bool> for NavigationKeys {
-    fn from(enabled: bool) -> Self {
-        if enabled {
-            Self::ArrowsAndVim
-        } else {
-            Self::ArrowsOnly
-        }
-    }
-}
-
-impl From<NavigationKeys> for bool {
-    fn from(value: NavigationKeys) -> Self { matches!(value, NavigationKeys::ArrowsAndVim) }
 }
 
 /// Whether scrolling past the top or bottom of a list rolls focus to the
@@ -702,8 +683,9 @@ pub struct TuiConfig {
     pub ci_run_count: u32,
 
     /// Whether `hjkl` mirrors arrow navigation in non-text panes.
-    #[config(default = false)]
-    pub navigation_keys: NavigationKeys,
+    #[config(default = false, deserialize_with = deserialize_navigation_keys)]
+    #[serde(serialize_with = "serialize_navigation_keys")]
+    pub navigation_keys: VimMode,
 
     /// Whether scrolling past the top or bottom of a list moves focus to the
     /// adjacent pane in tab order instead of stopping at the edge.
@@ -764,12 +746,31 @@ pub struct TuiConfig {
     pub discovery_shimmer_secs: f64,
 }
 
+fn deserialize_navigation_keys<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<VimMode, D::Error> {
+    bool::deserialize(deserializer).map(|enabled| {
+        if enabled {
+            VimMode::Enabled
+        } else {
+            VimMode::Disabled
+        }
+    })
+}
+
+fn serialize_navigation_keys<S: Serializer>(
+    mode: impl Borrow<VimMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(*mode.borrow() == VimMode::Enabled)
+}
+
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
             inline_dirs:             vec![DEFAULT_INLINE_DIR.to_string()],
             ci_run_count:            DEFAULT_CI_RUN_COUNT,
-            navigation_keys:         NavigationKeys::ArrowsOnly,
+            navigation_keys:         VimMode::Disabled,
             edge_scroll:             EdgeScroll::Stops,
             include_dirs:            Vec::new(),
             exclude_dirs:            Vec::new(),
@@ -1519,10 +1520,7 @@ mod tests {
             (cargo_port_config.tui.discovery_shimmer_secs - DEFAULT_DISCOVERY_SHIMMER_SECS).abs()
                 < f64::EPSILON
         );
-        assert_eq!(
-            cargo_port_config.tui.navigation_keys,
-            NavigationKeys::ArrowsOnly
-        );
+        assert_eq!(cargo_port_config.tui.navigation_keys, VimMode::Disabled);
         assert_eq!(cargo_port_config.tui.edge_scroll, EdgeScroll::Stops);
         assert_eq!(
             cargo_port_config.mouse.invert_scroll,
@@ -1710,7 +1708,7 @@ mod tests {
         cargo_port_config.tui.main_branch = "primary".to_string();
         cargo_port_config.tui.other_primary_branches =
             vec!["main".to_string(), "release".to_string()];
-        cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+        cargo_port_config.tui.navigation_keys = VimMode::Enabled;
         cargo_port_config.tui.discovery_shimmer_secs = 4.5;
         cargo_port_config.cpu.poll_ms = 1500;
         cargo_port_config.cpu.low_utilization_max_percent = 55;
@@ -1736,7 +1734,7 @@ mod tests {
             reloaded.tui.other_primary_branches,
             vec!["main".to_string(), "release".to_string()]
         );
-        assert_eq!(reloaded.tui.navigation_keys, NavigationKeys::ArrowsAndVim);
+        assert_eq!(reloaded.tui.navigation_keys, VimMode::Enabled);
         assert!((reloaded.tui.discovery_shimmer_secs - 4.5).abs() < f64::EPSILON);
         assert_eq!(reloaded.mouse.invert_scroll, ScrollDirection::Normal);
         assert_eq!(reloaded.tui.include_dirs, [] as [String; 0]);
@@ -1793,10 +1791,7 @@ mod tests {
             cargo_port_config.tui.include_non_rust,
             NonRustInclusion::Include
         );
-        assert_eq!(
-            cargo_port_config.tui.navigation_keys,
-            NavigationKeys::ArrowsAndVim
-        );
+        assert_eq!(cargo_port_config.tui.navigation_keys, VimMode::Enabled);
         assert_eq!(cargo_port_config.tui.edge_scroll, EdgeScroll::AdvancesPane);
         assert_eq!(cargo_port_config.lint.enabled, LintIndicator::Enabled);
         assert_eq!(

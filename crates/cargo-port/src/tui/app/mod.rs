@@ -1328,9 +1328,8 @@ impl App {
     }
 
     pub(super) fn rebuild_framework_keymap_from_disk(&mut self) -> Result<(), String> {
-        let framework_builder = FrameworkKeymap::<Self>::builder().vim_mode(
-            integration::vim_mode_from_config(self.config.current().tui.navigation_keys),
-        );
+        let framework_builder =
+            FrameworkKeymap::<Self>::builder().vim_mode(self.config.current().tui.navigation_keys);
         let framework_builder = if let KeymapFilePath::Resolved(path) = self.keymap.path() {
             let path = path.to_path_buf();
             let display_path = path.display().to_string();
@@ -4347,6 +4346,7 @@ mod tests {
         use tui_pane::Pane;
         use tui_pane::ShortcutState;
         use tui_pane::Shortcuts;
+        use tui_pane::VimMode;
         use tui_pane::Visibility;
         use tui_pane::render_status_bar;
 
@@ -4356,7 +4356,6 @@ mod tests {
         use crate::ci::FetchStatus;
         use crate::config::CargoPortConfig;
         use crate::config::LintIndicator;
-        use crate::config::NavigationKeys;
         use crate::http::RateLimitQuota;
         use crate::lint::LintRun;
         use crate::lint::LintRunDuration;
@@ -5166,7 +5165,7 @@ mod tests {
                 .map(|i| super::make_project(Some("p"), &format!("~/p{i}")))
                 .collect();
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = make_app_with_config_and_keymap_toml(&projects, &cargo_port_config, "");
             let _ = buffer_text_sized(&mut app, 120, 30);
             assert_eq!(app.project_list.cursor(), 0);
@@ -5245,7 +5244,7 @@ mod tests {
         fn generated_navigation_defaults_round_trip_without_collision() {
             let projects = vec![super::make_project(Some("alpha"), "~/alpha")];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let app = make_app_with_config_and_keymap_toml(
                 &projects,
                 &cargo_port_config,
@@ -5288,7 +5287,7 @@ mod tests {
         fn output_pane_navigates_with_vim_keys() {
             let projects = vec![super::make_project(Some("alpha"), "~/alpha")];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = make_app_with_config_and_keymap_toml(&projects, &cargo_port_config, "");
             app.set_example_output((0..30).map(|i| format!("line {i}")).collect());
             // Render once so the viewport learns its length and visible rows.
@@ -5335,7 +5334,7 @@ mod tests {
                 super::make_project(Some("gamma"), "~/gamma"),
             ];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = make_app_with_config_and_keymap_toml(
                 &projects,
                 &cargo_port_config,
@@ -5544,7 +5543,7 @@ mod tests {
         fn keymap_template_omits_generated_vim_bindings() {
             let project = super::make_project(Some("demo"), "~/demo");
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let app = make_app_with_config_and_keymap_toml(&[project], &cargo_port_config, "");
 
             let keymap = Rc::clone(&app.framework_keymap);
@@ -5564,7 +5563,7 @@ mod tests {
         fn startup_warns_for_ignored_reserved_vim_keymap_bindings() {
             let project = super::make_project(Some("demo"), "~/demo");
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let app = make_app_with_config_and_keymap_toml(
                 &[project],
                 &cargo_port_config,
@@ -5890,7 +5889,7 @@ mod tests {
         fn global_shortcuts_overlay_scrolls_with_vim_navigation() {
             let project = super::make_project(Some("demo"), "~/demo");
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = make_app_with_config_and_keymap_toml(&[project], &cargo_port_config, "");
             open_framework_overlay(&mut app, FrameworkGlobalAction::OpenGlobalShortcuts);
             let _ = buffer_text_sized(&mut app, GLOBAL_SHORTCUTS_TEST_WIDTH, 16);
@@ -6119,7 +6118,7 @@ mod tests {
         fn finder_text_input_keeps_vim_k_as_query_text() {
             let project = super::make_project(Some("demo"), "~/demo");
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = super::make_app_with_config(&[project], &cargo_port_config);
             input::open_finder(&mut app);
 
@@ -6310,16 +6309,17 @@ mod tests {
         use tui_pane::ToastId;
         use tui_pane::ToastStyle;
         use tui_pane::Viewport;
+        use tui_pane::VimMode;
 
         use super::FocusedDismissal;
         use super::apply_bg_msg;
         use crate::ci::CiJob;
+        use crate::ci::CiJobTiming;
         use crate::ci::CiRun;
         use crate::ci::CiStatus;
         use crate::ci::FetchStatus;
         use crate::config::CargoPortConfig;
         use crate::config::EdgeScroll;
-        use crate::config::NavigationKeys;
         use crate::constants::GIT_STATUS_UNREADABLE;
         use crate::constants::GIT_UNREADABLE_LABEL;
         use crate::lint::ArchiveSizeLookup;
@@ -6529,10 +6529,9 @@ mod tests {
                 url: format!("https://github.com/natepiano/demo/actions/runs/{run_id}"),
                 ci_status: conclusion,
                 jobs: vec![CiJob {
-                    name:          "build".to_string(),
-                    ci_status:     conclusion,
-                    duration:      "1m".to_string(),
-                    duration_secs: Some(60),
+                    name:      "build".to_string(),
+                    ci_status: conclusion,
+                    timing:    CiJobTiming::Measured(60),
                 }],
                 wall_clock_secs: Some(60),
                 commit_title: Some("commit".to_string()),
@@ -6570,9 +6569,9 @@ mod tests {
         /// singleton that concurrent tests mutate.
         fn make_app_vim(projects: &[RootItem]) -> App {
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = tui_test_support::make_app_with_config(projects, &cargo_port_config);
-            app.config.current_mut().tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            app.config.current_mut().tui.navigation_keys = VimMode::Enabled;
             app
         }
 
@@ -7288,7 +7287,7 @@ mod tests {
         fn settings_overlay_moves_with_vim_keys() {
             let projects = vec![super::make_project(Some("alpha"), "~/alpha")];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = tui_test_support::make_app_with_config(&projects, &cargo_port_config);
             open_settings_overlay(&mut app);
             render_ui(&mut app);
@@ -7315,7 +7314,7 @@ mod tests {
             // adjusting the selected value.
             let projects = vec![super::make_project(Some("alpha"), "~/alpha")];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = tui_test_support::make_app_with_config(&projects, &cargo_port_config);
             app.set_focus_to_pane(PaneId::Cpu);
             open_settings_overlay(&mut app);

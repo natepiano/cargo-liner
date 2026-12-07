@@ -24,6 +24,5 @@ pub(super) use framework_keymap::PackagePane;
 pub(super) use framework_keymap::build_framework_keymap;
 pub(super) use framework_keymap::owner_repo_key;
 pub(super) use framework_keymap::path_key;
-pub(super) use framework_keymap::vim_mode_from_config;
 pub(super) use lint_icon::icon_for as lint_icon_for;
 pub(super) use tui_pane::NavAction;

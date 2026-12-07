@@ -7,8 +7,8 @@ use tui_pane::ColorMode;
 use tui_pane::PaneBorders;
 use unicode_width::UnicodeWidthStr;
 
-use crate::ci;
 use crate::ci::CiJob;
+use crate::ci::CiJobTiming;
 use crate::ci::CiRun;
 use crate::ci::CiStatus;
 use crate::tui::panes::CiData;
@@ -372,10 +372,9 @@ fn phase4e_ci_total_does_not_understate_a_job_duration() -> anyhow::Result<()> {
     run.wall_clock_secs = Some(256);
     run.jobs = (0..8)
         .map(|index| CiJob {
-            name:          format!("test-{index}"),
-            ci_status:     CiStatus::Passed,
-            duration:      "1m 45s".to_string(),
-            duration_secs: Some(105),
+            name:      format!("test-{index}"),
+            ci_status: CiStatus::Passed,
+            timing:    CiJobTiming::Measured(105),
         })
         .collect();
     app.ci.set_content(CiData {
@@ -403,10 +402,9 @@ fn phase4e_ci_total_does_not_understate_a_job_duration() -> anyhow::Result<()> {
 
 fn job(name: &str, seconds: u64) -> CiJob {
     CiJob {
-        name:          name.to_string(),
-        ci_status:     CiStatus::Passed,
-        duration:      ci::format_secs(seconds),
-        duration_secs: Some(seconds),
+        name:      name.to_string(),
+        ci_status: CiStatus::Passed,
+        timing:    CiJobTiming::Measured(seconds),
     }
 }
 

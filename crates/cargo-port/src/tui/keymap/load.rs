@@ -13,6 +13,7 @@ use toml::Table;
 use toml::Value;
 use tui_pane::Action;
 use tui_pane::KeySequence;
+use tui_pane::VimMode;
 
 use super::KeyBind;
 use super::ScopeMap;
@@ -35,7 +36,6 @@ use super::constants::REMOVED_PROJECT_LIST_GLOBAL_ACTIONS;
 use super::resolved_keymap::ResolvedKeymap;
 use crate::config;
 use crate::config::CargoPortConfigurationPathResolution;
-use crate::config::NavigationKeys;
 use crate::constants::KEYMAP_FILE;
 
 pub(crate) struct KeymapLoadResult {
@@ -184,7 +184,7 @@ pub(crate) fn migrate_removed_action_keys_on_disk(path: &Path) -> std::io::Resul
 }
 
 /// Load and validate keymap from disk. Creates the default file if missing.
-pub(crate) fn load_keymap(vim_mode: NavigationKeys) -> KeymapLoadResult {
+pub(crate) fn load_keymap(vim_mode: VimMode) -> KeymapLoadResult {
     let path = match keymap_path() {
         CargoPortConfigurationPathResolution::Resolved(path) => path,
         CargoPortConfigurationPathResolution::PlatformDirectoryUnavailable
@@ -260,7 +260,7 @@ pub(crate) fn load_keymap(vim_mode: NavigationKeys) -> KeymapLoadResult {
 }
 
 /// Load keymap from a TOML string (for testing and hot-reload).
-pub(crate) fn load_keymap_from_str(toml_str: &str, vim_mode: NavigationKeys) -> KeymapLoadResult {
+pub(crate) fn load_keymap_from_str(toml_str: &str, vim_mode: VimMode) -> KeymapLoadResult {
     let mut table: Table = match toml_str.parse() {
         Ok(t) => t,
         Err(e) => {
@@ -355,8 +355,8 @@ fn vim_mode_conflicts(keymap: &ResolvedKeymap) -> Vec<String> {
 
 // ── Internal resolution ──────────────────────────────────────────────
 
-fn is_vim_reserved(bind: &KeyBind, vim_mode: NavigationKeys) -> bool {
-    vim_mode == NavigationKeys::ArrowsAndVim
+fn is_vim_reserved(bind: &KeyBind, vim_mode: VimMode) -> bool {
+    vim_mode == VimMode::Enabled
         && bind.mods == KeyModifiers::NONE
         && matches!(bind.code, KeyCode::Char('h' | 'j' | 'k' | 'l'))
 }
@@ -520,7 +520,7 @@ fn take_legacy_overlay(table: &mut Table, scope: &str) -> Option<Table> {
     }
 }
 
-fn resolve_from_table(table: &Table, vim_mode: NavigationKeys) -> KeymapLoadResult {
+fn resolve_from_table(table: &Table, vim_mode: VimMode) -> KeymapLoadResult {
     let defaults = ResolvedKeymap::defaults();
     let mut keymap = ResolvedKeymap::default();
     let mut errors = Vec::new();
@@ -610,7 +610,7 @@ struct ScopeResolveContext<'a> {
     errors:          &'a mut Vec<KeymapError>,
     warnings:        &'a mut Vec<String>,
     missing_actions: &'a mut Vec<String>,
-    vim_mode:        NavigationKeys,
+    vim_mode:        VimMode,
 }
 
 fn resolve_scope<A: Copy + Eq + std::hash::Hash>(
@@ -848,7 +848,7 @@ clear_history = "d"
     #[test]
     fn default_toml_loads_without_errors() {
         let toml_str = ResolvedKeymap::default_toml();
-        let result = load_keymap_from_str(&toml_str, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(&toml_str, VimMode::Disabled);
         assert!(
             result.errors.is_empty(),
             "errors: {:?}",
@@ -875,7 +875,7 @@ clear_history = "d"
         std::fs::write(&path, &contents).unwrap();
         let _keymap_path = override_keymap_path_for_test(path.clone());
 
-        let loaded = load_keymap(NavigationKeys::ArrowsOnly);
+        let loaded = load_keymap(VimMode::Disabled);
 
         assert!(loaded.errors.is_empty());
         assert_eq!(loaded.missing_actions, [] as [std::string::String; 0]);
@@ -893,7 +893,7 @@ clear_history = "d"
 
     #[test]
     fn action_with_secondary_binding_keeps_its_primary_key_hint() {
-        let result = load_keymap_from_str(APP_SIDE_ARRAY_TOML, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(APP_SIDE_ARRAY_TOML, VimMode::Disabled);
         assert!(result.errors.is_empty());
         let primary = KeyBind::from_parts(KeyCode::Right, KeyModifiers::SHIFT);
         let secondary = KeyBind::from(KeyCode::Char('l'));
@@ -917,7 +917,7 @@ clear_history = "d"
 expand_all = "c"
 collapse_all = "c"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
         assert!(
             result
                 .errors
@@ -933,7 +933,7 @@ collapse_all = "c"
             r#"[project_list]
 expand_all = "-"
 "#,
-            NavigationKeys::ArrowsOnly,
+            VimMode::Disabled,
         );
         let key = KeyBind::from(KeyCode::Char('-'));
         assert_eq!(
@@ -983,7 +983,7 @@ expand_all = "d"
 [ci_runs]
 clear_cache = "d"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
         assert!(
             !result
                 .errors
@@ -1008,7 +1008,7 @@ open_keymap = "Ctrl+k"
 [project_list]
 expand_all = "h"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsAndVim);
+        let result = load_keymap_from_str(toml, VimMode::Enabled);
         assert!(
             result
                 .errors
@@ -1031,7 +1031,7 @@ prev_pane = "Shift+Tab"
 focus_list = "Esc"
 open_keymap = "Ctrl+h"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsAndVim);
+        let result = load_keymap_from_str(toml, VimMode::Enabled);
         assert!(
             !result
                 .errors
@@ -1047,7 +1047,7 @@ open_keymap = "Ctrl+h"
 [project_list]
 claen = "c"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
         let unknown: Vec<_> = result
             .errors
             .iter()
@@ -1099,7 +1099,7 @@ collapse_all = "-"
         );
         assert_eq!(global.get("rescan").and_then(Value::as_str), Some("Ctrl+r"),);
 
-        let result = resolve_from_table(&table, NavigationKeys::ArrowsOnly);
+        let result = resolve_from_table(&table, VimMode::Disabled);
         assert!(
             result
                 .errors
@@ -1165,7 +1165,7 @@ open_editor = "Enter"
 expand_all = "x"
 collapse_all = "x"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
         // expand_all = "x" should be accepted.
         assert_eq!(
             result
@@ -1188,7 +1188,7 @@ collapse_all = "x"
 
     #[test]
     fn malformed_toml_returns_defaults() {
-        let result = load_keymap_from_str("{{invalid toml", NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str("{{invalid toml", VimMode::Disabled);
         assert!(!result.errors.is_empty());
         // Should have defaults for all actions.
         assert!(
@@ -1212,7 +1212,7 @@ collapse_all = "x"
 [package]
 activate = "h"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
         let conflicts = vim_mode_conflicts(&result.keymap);
         assert!(!conflicts.is_empty(), "expected conflict for 'h' binding");
     }
@@ -1253,7 +1253,7 @@ activate = "Enter"
 show_branch = "t"
 clear_cache = "d"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
 
         assert!(
             result.errors.is_empty(),
@@ -1276,7 +1276,7 @@ clear_cache = "d"
         let toml = r"
 [package]
 ";
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
         assert!(
             result
                 .missing_actions
@@ -1295,7 +1295,7 @@ clear_cache = "d"
     #[test]
     fn complete_keymap_has_no_missing() {
         let toml_str = ResolvedKeymap::default_toml();
-        let result = load_keymap_from_str(&toml_str, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(&toml_str, VimMode::Disabled);
         assert!(
             result.missing_actions.is_empty(),
             "default toml should have no missing actions: {:?}",
@@ -1305,7 +1305,7 @@ clear_cache = "d"
 
     #[test]
     fn app_side_loader_accepts_array_bindings_without_marking_actions_missing() {
-        let result = load_keymap_from_str(APP_SIDE_ARRAY_TOML, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(APP_SIDE_ARRAY_TOML, VimMode::Disabled);
 
         assert!(
             result.missing_actions.is_empty(),
@@ -1331,7 +1331,7 @@ clear_cache = "d"
 
     #[test]
     fn vim_reserved_secondary_array_binding_does_not_error_when_primary_is_valid() {
-        let result = load_keymap_from_str(APP_SIDE_ARRAY_TOML, NavigationKeys::ArrowsAndVim);
+        let result = load_keymap_from_str(APP_SIDE_ARRAY_TOML, VimMode::Enabled);
 
         assert!(result.errors.is_empty());
         assert_eq!(
@@ -1372,7 +1372,7 @@ prev_pane = "Shift+Tab"
 dismiss = "x"
 open_keymap = "Ctrl+k"
 "#;
-        let result = load_keymap_from_str(toml, NavigationKeys::ArrowsOnly);
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
         assert!(
             result
                 .missing_actions

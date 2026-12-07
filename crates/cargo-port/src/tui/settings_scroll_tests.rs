@@ -13,11 +13,11 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use tui_pane::SettingsPane;
 use tui_pane::ThemeRegistry;
+use tui_pane::VimMode;
 
 use super::SettingOption;
 use super::selected_setting;
 use super::selection_index_for_setting;
-use crate::config::NavigationKeys;
 use crate::config::ScrollDirection;
 use crate::tui::app::App;
 use crate::tui::input;
@@ -46,7 +46,7 @@ fn the_overlay_selected_row_meets_contrast() {
     let target = selection_index_for_setting(&app, SettingOption::NavigationKeys)
         .expect("navigation keys setting");
     app.framework.settings_pane.select_row(target);
-    let expected_row = if app.config.navigation_keys() == NavigationKeys::ArrowsAndVim {
+    let expected_row = if app.config.navigation_keys() == VimMode::Enabled {
         "▶ Vim nav keys < ON >"
     } else {
         "▶ Vim nav keys < OFF >"
