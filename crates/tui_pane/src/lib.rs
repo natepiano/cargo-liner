@@ -257,6 +257,8 @@ pub use diagnostics::CpuMonitor;
 pub use diagnostics::CpuPoller;
 pub use diagnostics::CpuSeverity;
 pub use diagnostics::CpuUsage;
+pub use diagnostics::DiskReadBytes;
+pub use diagnostics::DiskReadMeasurement;
 pub use diagnostics::GpuUsage;
 pub use diagnostics::PERF_LOG_TARGET;
 pub use diagnostics::RollingMean;

@@ -11,6 +11,8 @@ use std::time::Instant;
 
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
+use tui_pane::DiskReadBytes;
+use tui_pane::DiskReadMeasurement;
 use tui_pane::PERF_LOG_TARGET;
 
 use super::ProjectEntry;
@@ -23,7 +25,6 @@ use crate::constants::CARGO_TOML;
 use crate::constants::GIT_DIR;
 use crate::constants::TARGET_DIR;
 use crate::lint;
-use crate::process_observation::DiskReadBytes;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
 use crate::project::CheckoutMetadataCoverage;
@@ -697,7 +698,7 @@ impl DiskUpdateInputs {
     }
 
     fn measure(self) -> ProjectDiskUpdate {
-        let reads = crate::process_observation::DiskReadMeasurement::start();
+        let reads = DiskReadMeasurement::start();
         let mut update = self.project.refresh();
         let mut target_bytes = HashMap::new();
         let mut external_targets = Vec::new();
