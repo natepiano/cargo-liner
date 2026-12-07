@@ -390,8 +390,6 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
-    #[cfg(unix)]
-    use crate::support;
     use crate::tui::panes::BuildMode;
 
     /// How long the cleanup assertions wait for a killed process to leave the
@@ -531,11 +529,13 @@ mod tests {
 
         assert!(child.try_wait()?.is_some());
         assert_eq!(
-            visibility_before_deadline(|| support::process_group_exists(process_group_id).into()),
+            visibility_before_deadline(|| {
+                tui_pane::process_group_exists(process_group_id).into()
+            }),
             ProcessVisibility::Gone
         );
         assert_eq!(
-            visibility_before_deadline(|| support::process_exists(descendant_pid).into()),
+            visibility_before_deadline(|| tui_pane::process_exists(descendant_pid).into()),
             ProcessVisibility::Gone
         );
         Ok(())

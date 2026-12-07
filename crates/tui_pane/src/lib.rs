@@ -42,6 +42,8 @@ mod pane;
 mod path_normalization;
 mod pinned_footer;
 mod process;
+#[cfg(unix)]
+mod process_groups;
 mod process_identity;
 mod process_launch;
 mod progress;
@@ -500,6 +502,14 @@ pub use pinned_footer::FooterPlacement;
 pub use pinned_footer::footer_placement;
 pub use pinned_footer::render_pinned_footer_lines;
 pub use process::kernel_parent;
+#[cfg(unix)]
+pub use process_groups::hard_kill_process_group;
+#[cfg(unix)]
+pub use process_groups::process_exists;
+#[cfg(unix)]
+pub use process_groups::process_group_exists;
+#[cfg(unix)]
+pub use process_groups::terminate_process_group;
 pub use process_identity::CurrentProcessIdentityObservation;
 pub use process_identity::InsufficientProcessIdentity;
 pub use process_identity::ProcessIdentity;
