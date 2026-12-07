@@ -676,19 +676,6 @@ impl CargoPortConfig {
     }
 }
 
-fn deserialize_navigation_keys<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<VimMode, D::Error> {
-    bool::deserialize(deserializer).map(VimMode::from)
-}
-
-fn serialize_navigation_keys<S: Serializer>(
-    mode: impl Borrow<VimMode>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_bool(bool::from(*mode.borrow()))
-}
-
 /// The filesystem root Cargo Port uses for its user-owned configuration.
 ///
 /// An explicit empty `CARGO_PORT_CONFIG_DIR` is not equivalent to an unset
@@ -800,6 +787,19 @@ fn resolve_configuration_root(
             },
         ),
     }
+}
+
+fn deserialize_navigation_keys<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<VimMode, D::Error> {
+    bool::deserialize(deserializer).map(VimMode::from)
+}
+
+fn serialize_navigation_keys<S: Serializer>(
+    mode: impl Borrow<VimMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(bool::from(*mode.borrow()))
 }
 
 pub(crate) fn default_clippy_lint_command() -> LintCommandConfig {
