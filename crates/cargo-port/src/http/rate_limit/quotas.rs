@@ -9,6 +9,7 @@ use crate::http::client::ServiceSignal;
 use crate::http::constants::ACCEPT_HEADER;
 use crate::http::constants::AUTHORIZATION_HEADER;
 use crate::http::constants::GITHUB_CORE_BUCKET;
+use crate::http::constants::GITHUB_CORE_RATE_LIMIT_CAP;
 use crate::http::constants::GITHUB_GRAPHQL_BUCKET;
 use crate::http::constants::GITHUB_JSON_MEDIA_TYPE;
 use crate::http::constants::RATE_LIMIT_LIMIT_HEADER;
@@ -61,6 +62,11 @@ impl GitHubRateLimit {
     pub(in crate::http) fn graphql_exhausted(self) -> bool {
         self.graphql.is_some_and(|quota| quota.remaining == 0)
     }
+
+    pub(in crate::http) fn has_requests_in_both_buckets(self) -> bool {
+        self.core.is_some_and(|quota| quota.remaining > 0)
+            && self.graphql.is_some_and(|quota| quota.remaining > 0)
+    }
 }
 
 /// Which GitHub rate-limit bucket a response belongs to. The REST and
@@ -70,6 +76,15 @@ impl GitHubRateLimit {
 pub(in crate::http) enum RateLimitBucket {
     Core,
     GraphQl,
+}
+
+pub(in crate::http) const fn synthetic_core_quota(reset_at: u64) -> RateLimitQuota {
+    RateLimitQuota {
+        limit:     GITHUB_CORE_RATE_LIMIT_CAP,
+        used:      GITHUB_CORE_RATE_LIMIT_CAP,
+        remaining: 0,
+        reset_at:  Some(reset_at),
+    }
 }
 
 pub(in crate::http) async fn fetch_quotas(

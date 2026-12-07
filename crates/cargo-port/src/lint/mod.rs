@@ -3,6 +3,7 @@
 mod constants;
 
 mod artifacts;
+mod cache_hydration;
 mod cache_size_index;
 mod cached_status;
 mod command;
@@ -19,8 +20,8 @@ mod trigger;
 
 use std::path::Path;
 
+pub(crate) use cache_hydration::read_status_from_disk;
 pub use cached_status::CachedLintStatus;
-pub(crate) use cached_status::read_status_from_disk;
 #[cfg(test)]
 pub use command::LintCommand;
 pub use command::LintCommandDuration;

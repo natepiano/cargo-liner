@@ -5,6 +5,7 @@ pub(super) use quotas::RateLimitBucket;
 pub(crate) use quotas::RateLimitQuota;
 pub(super) use quotas::fetch_quotas;
 pub(super) use quotas::parse_rate_limit_headers;
+pub(super) use quotas::synthetic_core_quota;
 #[cfg(test)]
 use reqwest::header::HeaderMap;
 #[cfg(test)]

@@ -90,8 +90,11 @@ mod tests {
     use super::StartupLintDecision;
     use super::StartupSourceFreshness;
     use crate::config::DiscoveryLint;
+    use crate::lint::cached_status;
+    use crate::lint::cached_status::CachedDisplayTimestamp;
     use crate::lint::cached_status::CachedLintOutcome;
     use crate::lint::cached_status::CachedLintStatus;
+    use crate::lint::run::LintRunStatus;
 
     #[test]
     fn startup_lint_decision_gates_nolog_by_discovery_and_relints_stale_terminal()
@@ -176,6 +179,64 @@ mod tests {
             ),
             StartupLintDecision::Skipped,
         );
+        Ok(())
+    }
+
+    #[test]
+    fn startup_lint_decision_requires_lint_for_changes_during_a_terminal_run() -> anyhow::Result<()>
+    {
+        for outcome in [
+            LintRunStatus::Passed,
+            LintRunStatus::Failed,
+            LintRunStatus::EnvUnavailable,
+        ] {
+            let record = cached_status::lint_run_fixture(outcome);
+            let cached = CachedLintStatus::try_from(&record)
+                .ok()
+                .context("terminal run")?;
+            let CachedLintStatus::Terminal {
+                started_at,
+                timestamp,
+                ..
+            } = cached
+            else {
+                anyhow::bail!("Expected start and finish times for the terminal run.");
+            };
+            let source_change = started_at + chrono::Duration::seconds(5);
+            assert!(source_change < timestamp);
+            let source_mtime = SystemTime::UNIX_EPOCH
+                + Duration::from_secs(u64::try_from(source_change.timestamp())?);
+            assert_eq!(
+                cached.startup_lint_decision(
+                    StartupSourceFreshness::NewestSourceAt(source_mtime),
+                    DiscoveryLint::Deferred,
+                ),
+                StartupLintDecision::Required,
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn startup_lint_decision_skips_outcomes_with_an_unavailable_start() -> anyhow::Result<()> {
+        let finish = DateTime::parse_from_rfc3339("2026-03-30T14:22:18-05:00")?;
+        let source_freshness = StartupSourceFreshness::NewestSourceAt(SystemTime::now());
+        for outcome in [
+            CachedLintOutcome::Passed,
+            CachedLintOutcome::Failed,
+            CachedLintOutcome::EnvUnavailable,
+        ] {
+            for timestamp in [
+                CachedDisplayTimestamp::Available(finish),
+                CachedDisplayTimestamp::Unavailable,
+            ] {
+                let cached = CachedLintStatus::StartTimeUnavailable { outcome, timestamp };
+                assert_eq!(
+                    cached.startup_lint_decision(source_freshness, DiscoveryLint::Immediate),
+                    StartupLintDecision::Skipped,
+                );
+            }
+        }
         Ok(())
     }
 }
