@@ -11,14 +11,6 @@ pub enum EdgeScroll {
     AdvancesPane,
 }
 
-/// Focus movement when a vertical step leaves a list cursor at its edge.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EdgeAdvance {
-    Stay,
-    Next,
-    Previous,
-}
-
 impl EdgeScroll {
     pub(crate) const fn focus_at_edge(self, action: NavAction) -> EdgeAdvance {
         match (self, action) {
@@ -41,4 +33,12 @@ impl From<bool> for EdgeScroll {
 
 impl From<EdgeScroll> for bool {
     fn from(value: EdgeScroll) -> Self { matches!(value, EdgeScroll::AdvancesPane) }
+}
+
+/// Focus movement when a vertical step leaves a list cursor at its edge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgeAdvance {
+    Stay,
+    Next,
+    Previous,
 }
