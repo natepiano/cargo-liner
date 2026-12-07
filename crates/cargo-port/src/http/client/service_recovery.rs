@@ -56,12 +56,7 @@ impl HttpClient {
     ) -> ServiceRecovery {
         match self.github_quota_state.mode() {
             GithubQuotaMode::Real => match github_rate_limit {
-                Ok(quota)
-                    if quota.core.is_some_and(|core| core.remaining > 0)
-                        && quota.graphql.is_some_and(|graphql| graphql.remaining > 0) =>
-                {
-                    ServiceRecovery::Recovered
-                },
+                Ok(quota) if quota.has_requests_in_both_buckets() => ServiceRecovery::Recovered,
                 Ok(_) => ServiceRecovery::RetryRequired,
                 Err(_) => self.probe_head_async(ServiceKind::GitHub).await,
             },

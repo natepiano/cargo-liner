@@ -4,8 +4,8 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use crate::config::GitHubRateLimitMode;
-use crate::http::constants::GITHUB_CORE_RATE_LIMIT_CAP;
 use crate::http::constants::SYNTHETIC_RATE_LIMIT_SECS;
+use crate::http::rate_limit;
 use crate::http::rate_limit::GitHubRateLimit;
 use crate::http::rate_limit::RateLimitBucket;
 use crate::http::rate_limit::RateLimitQuota;
@@ -52,7 +52,10 @@ impl GithubQuotaState {
             GithubQuotaMode::Real => real,
             GithubQuotaMode::Synthetic { reset_at } => {
                 let mut quota_snapshot = real;
-                quota_snapshot.update_bucket(RateLimitBucket::Core, synthetic_core_quota(reset_at));
+                quota_snapshot.update_bucket(
+                    RateLimitBucket::Core,
+                    rate_limit::synthetic_core_quota(reset_at),
+                );
                 quota_snapshot
             },
         }
@@ -69,15 +72,6 @@ impl GithubQuotaState {
         if let Ok(mut state) = self.observed.lock() {
             state.merge_observed(github_rate_limit);
         }
-    }
-}
-
-const fn synthetic_core_quota(reset_at: u64) -> RateLimitQuota {
-    RateLimitQuota {
-        limit:     GITHUB_CORE_RATE_LIMIT_CAP,
-        used:      GITHUB_CORE_RATE_LIMIT_CAP,
-        remaining: 0,
-        reset_at:  Some(reset_at),
     }
 }
 
