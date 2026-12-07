@@ -7,7 +7,6 @@ mod config;
 mod constants;
 mod http;
 mod lint;
-mod process_observation;
 mod project;
 mod scan;
 mod sccache;

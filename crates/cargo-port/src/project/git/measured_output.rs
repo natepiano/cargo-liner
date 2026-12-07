@@ -2,12 +2,14 @@ use std::io;
 use std::process::Command;
 use std::process::Output;
 
-use crate::process_observation::DiskReadBytes;
+use tui_pane::DiskReadBytes;
+#[cfg(target_os = "linux")]
+use tui_pane::DiskReadMeasurement;
 
 /// `run` captures `Command` output and `DiskReadBytes` before reaping removes the child's counters.
 pub(super) fn run(command: &mut Command) -> io::Result<(Output, DiskReadBytes)> {
     #[cfg(target_os = "linux")]
-    if crate::process_observation::DiskReadMeasurement::enabled() {
+    if DiskReadMeasurement::enabled() {
         return linux::capture(command);
     }
     command
@@ -31,7 +33,7 @@ mod linux {
     use std::process::Output;
     use std::process::Stdio;
 
-    use crate::process_observation::DiskReadBytes;
+    use tui_pane::DiskReadBytes;
 
     /// `GitChildOwner` stops and reaps the child if output capture fails.
     enum GitChildState {

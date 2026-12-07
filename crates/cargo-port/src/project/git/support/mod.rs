@@ -10,12 +10,13 @@ use std::process::Command;
 use std::process::Output;
 
 pub(super) use ahead_behind::parse_ahead_behind;
+use tui_pane::DiskReadBytes;
+use tui_pane::DiskReadMeasurement;
 use tui_pane::PERF_LOG_TARGET;
 
 use super::constants::GIT_BINARY;
 use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::measured_output;
-use crate::process_observation::DiskReadBytes;
 
 /// Standard output of a git command that exited 0.
 #[derive(Debug)]
@@ -119,7 +120,7 @@ fn run(repo_root: &Path, op: &str, args: &[&str]) -> Result<Output, GitReadError
         });
     }
     let started = std::time::Instant::now();
-    let reads = crate::process_observation::DiskReadMeasurement::start();
+    let reads = DiskReadMeasurement::start();
     let mut command = git_command(repo_root);
     command.args(args);
     let result = measured_output::run(&mut command);
