@@ -65,13 +65,20 @@ impl SettingsFileSpec {
         self
     }
 
+    /// Join the OS configuration directory and the application ID.
+    #[must_use]
+    pub fn app_directory(platform_directory: &Path, app_id: &str) -> PathBuf {
+        platform_directory.join(app_id)
+    }
+
     /// Resolve the file path.
     #[must_use]
     pub fn resolved_path(&self) -> Option<PathBuf> {
         if let Some(path) = &self.path {
             return Some(path.clone());
         }
-        dirs::config_dir().map(|path_buf| path_buf.join(self.app_id).join(self.file_name))
+        dirs::config_dir()
+            .map(|path_buf| Self::app_directory(&path_buf, self.app_id).join(self.file_name))
     }
 }
 

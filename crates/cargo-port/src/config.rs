@@ -19,6 +19,7 @@ use serde::Serialize;
 use serde::Serializer;
 use toml::Table;
 use toml::Value;
+use tui_pane::SettingsFileSpec;
 use tui_pane::VimMode;
 
 use super::constants::APP_NAME;
@@ -746,25 +747,6 @@ pub struct TuiConfig {
     pub discovery_shimmer_secs: f64,
 }
 
-fn deserialize_navigation_keys<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<VimMode, D::Error> {
-    bool::deserialize(deserializer).map(|enabled| {
-        if enabled {
-            VimMode::Enabled
-        } else {
-            VimMode::Disabled
-        }
-    })
-}
-
-fn serialize_navigation_keys<S: Serializer>(
-    mode: impl Borrow<VimMode>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serializer.serialize_bool(*mode.borrow() == VimMode::Enabled)
-}
-
 impl Default for TuiConfig {
     fn default() -> Self {
         Self {
@@ -840,6 +822,25 @@ impl CargoPortConfig {
     }
 }
 
+fn deserialize_navigation_keys<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<VimMode, D::Error> {
+    bool::deserialize(deserializer).map(|enabled| {
+        if enabled {
+            VimMode::Enabled
+        } else {
+            VimMode::Disabled
+        }
+    })
+}
+
+fn serialize_navigation_keys<S: Serializer>(
+    mode: impl Borrow<VimMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(*mode.borrow() == VimMode::Enabled)
+}
+
 /// Resolve the one supported Cargo Port configuration root.
 pub(crate) fn cargo_port_configuration_root() -> CargoPortConfigurationPathResolution {
     resolve_configuration_root(
@@ -881,9 +882,10 @@ fn resolve_configuration_root(
         None => platform_configuration_directory.map_or(
             CargoPortConfigurationPathResolution::PlatformDirectoryUnavailable,
             |platform_configuration_directory| {
-                CargoPortConfigurationPathResolution::Resolved(
-                    platform_configuration_directory.join(APP_NAME),
-                )
+                CargoPortConfigurationPathResolution::Resolved(SettingsFileSpec::app_directory(
+                    &platform_configuration_directory,
+                    APP_NAME,
+                ))
             },
         ),
     }

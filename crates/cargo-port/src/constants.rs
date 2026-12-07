@@ -1,3 +1,10 @@
+// Byte-unit constants for `crate::config::canonical_cache_size_unit`.
+pub(crate) use tui_pane::BYTES_PER_GIB;
+pub(crate) use tui_pane::BYTES_PER_KIB;
+pub(crate) use tui_pane::BYTES_PER_MIB;
+pub(crate) use tui_pane::CONFIG_FILENAME as CONFIG_FILE;
+pub(crate) use tui_pane::KEYMAP_FILENAME as KEYMAP_FILE;
+
 /// Two arenas kept the driven process near 200 MiB while the default count retained more freed
 /// pages.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -116,7 +123,6 @@ pub(crate) const LINTS_RUN_LOCK: &str = "run.lock";
 
 pub(crate) const APP_NAME: &str = "cargo-port";
 pub(crate) const CLIPPY_LINT_COMMAND_NAME: &str = "clippy";
-pub(crate) use tui_pane::CONFIG_FILENAME as CONFIG_FILE;
 pub(crate) const CONFIG_ROOT_OVERRIDE_ENV: &str = "CARGO_PORT_CONFIG_DIR";
 pub(crate) const DEFAULT_APPEARANCE_MODE: &str = "dark";
 pub(crate) const DEFAULT_CI_RUN_COUNT: u32 = 5;
@@ -135,13 +141,7 @@ pub(crate) const DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT: u8 = 60;
 pub(crate) const DEFAULT_MAIN_BRANCH: &str = "main";
 pub(crate) const DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT: u8 = 85;
 pub(crate) const DEFAULT_REMOTE_HOST_URL: &str = "https://github.com/";
-pub(crate) const KEYMAP_FILE: &str = "keymap.toml";
 pub(crate) const MIN_CPU_POLL_MS: u64 = 250;
-
-// Byte-unit constants for `crate::config::canonical_cache_size_unit`.
-pub(crate) use tui_pane::BYTES_PER_GIB;
-pub(crate) use tui_pane::BYTES_PER_KIB;
-pub(crate) use tui_pane::BYTES_PER_MIB;
 
 // `crate::sccache::read_stats` uses these command arguments and output labels.
 pub(crate) const SCCACHE_BINARY: &str = "sccache";

@@ -77,6 +77,7 @@ pub use app_config::AppearanceConfig;
 pub use app_config::CONFIG_FILENAME;
 pub use app_config::ConfigError;
 pub use app_config::InitialRows;
+pub use app_config::KEYMAP_FILENAME;
 pub use app_config::LoadedConfig;
 pub use app_config::RejectedThemeFile;
 pub use app_config::ThemeInstallation;
