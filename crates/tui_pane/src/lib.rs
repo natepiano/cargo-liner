@@ -20,6 +20,7 @@ mod constants;
 mod copy;
 mod diagnostics;
 mod disk_usage;
+mod edge_scroll;
 mod expansion;
 mod external_editor;
 #[cfg(feature = "backdrop")]
@@ -274,6 +275,8 @@ pub use diagnostics::ms as perf_log_ms;
 pub use diagnostics::severity as cpu_severity;
 pub use disk_usage::HardLinks;
 pub use disk_usage::dir_size;
+pub use edge_scroll::EdgeAdvance;
+pub use edge_scroll::EdgeScroll;
 pub use expansion::CollapsedRow;
 pub use expansion::ExpansionChange;
 pub use expansion::ExpansionModel;
