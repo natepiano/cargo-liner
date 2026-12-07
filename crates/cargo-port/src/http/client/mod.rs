@@ -275,9 +275,11 @@ impl HttpClient {
 
     /// `HttpClient::fetch_rate_limit_async` fetches and stores the GitHub `/rate_limit` quotas.
     pub(crate) async fn fetch_rate_limit_async(&self) -> HttpOutcome<GitHubRateLimit> {
-        let url = rate_limit::quota_url();
+        let url = Self::quota_url();
         self.fetch_rate_limit_from_url_async(&url).await
     }
+
+    fn quota_url() -> String { format!("{GITHUB_API_BASE}/rate_limit") }
 
     async fn fetch_rate_limit_from_url_async(&self, url: &str) -> HttpOutcome<GitHubRateLimit> {
         let outcome = rate_limit::fetch_quotas(&self.client, self.github_auth.token(), url).await;
