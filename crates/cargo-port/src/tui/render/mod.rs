@@ -84,6 +84,10 @@ use super::settings::SettingsRenderPreparation;
 use super::state::CiStatusLookup;
 use super::state::TargetDirectoryResolution;
 use crate::ci::CiStatus;
+use crate::constants::CI_CANCELLED;
+use crate::constants::CI_FAILED;
+use crate::constants::CI_PASSED;
+use crate::constants::CI_SKIPPED;
 use crate::constants::TARGET_DIR;
 use crate::project;
 use crate::project::AbsolutePath;
@@ -106,6 +110,15 @@ fn format_bytes_with_precision(bytes: u64, precision: usize) -> String {
         format!("{:.*} KiB", precision, bytes as f64 / BYTES_PER_KIB as f64)
     } else {
         format!("{bytes} B")
+    }
+}
+
+pub(super) const fn ci_status_glyph(ci_status: CiStatus) -> &'static str {
+    match ci_status {
+        CiStatus::Passed => CI_PASSED,
+        CiStatus::Failed => CI_FAILED,
+        CiStatus::Cancelled => CI_CANCELLED,
+        CiStatus::Skipped => CI_SKIPPED,
     }
 }
 

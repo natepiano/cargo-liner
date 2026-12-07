@@ -26,6 +26,7 @@ mod tile_fill;
 mod tile_view;
 
 pub use appearance::AppearanceConfig;
+pub use constants::CONFIG_FILENAME;
 pub use identity::AppIdentity;
 pub use initial_rows::InitialRows;
 pub use loaded::ConfigError;

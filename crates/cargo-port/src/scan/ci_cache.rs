@@ -3,8 +3,8 @@ use std::collections::HashSet;
 
 use super::background;
 use super::cache_dir;
-use crate::ci;
 use crate::ci::CiJob;
+use crate::ci::CiJobTiming;
 use crate::ci::CiRun;
 use crate::ci::CiStatus;
 use crate::ci::FetchStatus;
@@ -168,12 +168,10 @@ fn build_ci_run(gh_run: &GhRun, check_runs: Vec<GqlCheckRun>, repo_url: &str) ->
             let conclusion = parse_gql_conclusion(job.conclusion.as_deref());
             let duration_secs =
                 compute_duration_secs(job.started_at.as_ref(), job.completed_at.as_ref());
-            let duration = duration_secs.map_or_else(|| "—".to_string(), ci::format_secs);
             CiJob {
-                name: job.name,
+                name:      job.name,
                 ci_status: conclusion,
-                duration,
-                duration_secs,
+                timing:    duration_secs.map_or(CiJobTiming::Unavailable, CiJobTiming::Measured),
             }
         })
         .collect();

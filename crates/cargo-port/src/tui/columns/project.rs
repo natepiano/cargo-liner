@@ -977,7 +977,7 @@ pub(in crate::tui) fn build_row_cells(row: ProjectRow<'_>) -> RowCells {
     let (ci_text, ci_style) = match row.ci {
         ProjectCiIndicator::Hidden => (String::new(), render::ci_status_style(None)),
         ProjectCiIndicator::Status(status) => (
-            String::from(status.icon()),
+            String::from(render::ci_status_glyph(status)),
             render::ci_status_style(Some(status)),
         ),
     };
@@ -1609,7 +1609,7 @@ mod tests {
         assert_eq!(display_width(line.spans[COL_LINT].content.as_ref()), 0);
         assert_eq!(
             line.spans[COL_CI].content.as_ref(),
-            &format!(" {}", CiStatus::Passed.icon())
+            &format!(" {}", render::ci_status_glyph(CiStatus::Passed))
         );
         assert_eq!(line.width(), widths.total_width());
     }

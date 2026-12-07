@@ -4,10 +4,6 @@ use std::fmt::Formatter;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::constants::CI_CANCELLED;
-use super::constants::CI_FAILED;
-use super::constants::CI_PASSED;
-use super::constants::CI_SKIPPED;
 use super::constants::SECONDS_PER_HOUR;
 use super::constants::SECONDS_PER_MINUTE;
 
@@ -55,22 +51,9 @@ pub enum CiStatus {
 }
 
 impl CiStatus {
-    pub(crate) const fn icon(self) -> &'static str {
-        match self {
-            Self::Passed => CI_PASSED,
-            Self::Failed => CI_FAILED,
-            Self::Cancelled => CI_CANCELLED,
-            Self::Skipped => CI_SKIPPED,
-        }
-    }
-
     pub(crate) const fn is_success(self) -> bool { matches!(self, Self::Passed) }
 
     pub(crate) const fn is_failure(self) -> bool { matches!(self, Self::Failed) }
-}
-
-impl Display for CiStatus {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result { f.write_str(self.icon()) }
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -80,6 +63,7 @@ pub struct CiRun {
     pub branch:          String,
     pub url:             String,
     pub ci_status:       CiStatus,
+    #[serde(with = "cache")]
     pub jobs:            Vec<CiJob>,
     pub wall_clock_secs: Option<u64>,
     #[serde(default)]
@@ -90,12 +74,27 @@ pub struct CiRun {
     pub fetched:         FetchStatus,
 }
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CiJob {
-    pub name:          String,
-    pub ci_status:     CiStatus,
-    pub duration:      String,
-    pub duration_secs: Option<u64>,
+    pub name:      String,
+    pub ci_status: CiStatus,
+    pub timing:    CiJobTiming,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum CiJobTiming {
+    Measured(u64),
+    Unavailable,
+    CachedText(String),
+}
+
+impl CiJobTiming {
+    pub(crate) const fn seconds(&self) -> Option<u64> {
+        match self {
+            Self::Measured(seconds) => Some(*seconds),
+            Self::Unavailable | Self::CachedText(_) => None,
+        }
+    }
 }
 
 /// Extract `owner/repo` from a GitHub URL like `https://github.com/owner/repo`.
@@ -123,5 +122,73 @@ pub(crate) fn format_secs(secs: u64) -> String {
         )
     } else {
         format!("{secs:>2}s")
+    }
+}
+
+mod cache {
+    use std::borrow::Cow;
+
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serialize;
+    use serde::Serializer;
+
+    use super::CiJob;
+    use super::CiJobTiming;
+    use super::CiStatus;
+    use super::format_secs;
+    use crate::constants::CI_DURATION_UNAVAILABLE;
+
+    #[derive(Serialize, Deserialize)]
+    struct CachedCiJob<'a> {
+        name:          Cow<'a, str>,
+        ci_status:     CiStatus,
+        duration:      Cow<'a, str>,
+        duration_secs: Option<u64>,
+    }
+
+    impl<'a> From<&'a CiJob> for CachedCiJob<'a> {
+        fn from(job: &'a CiJob) -> Self {
+            let duration = match &job.timing {
+                CiJobTiming::Measured(seconds) => Cow::Owned(format_secs(*seconds)),
+                CiJobTiming::Unavailable => Cow::Borrowed(CI_DURATION_UNAVAILABLE),
+                CiJobTiming::CachedText(text) => Cow::Borrowed(text.as_str()),
+            };
+            Self {
+                name: Cow::Borrowed(&job.name),
+                ci_status: job.ci_status,
+                duration,
+                duration_secs: job.timing.seconds(),
+            }
+        }
+    }
+
+    impl From<CachedCiJob<'_>> for CiJob {
+        fn from(job: CachedCiJob<'_>) -> Self {
+            let timing = match job.duration_secs {
+                Some(seconds) => CiJobTiming::Measured(seconds),
+                None if job.duration == CI_DURATION_UNAVAILABLE => CiJobTiming::Unavailable,
+                None => CiJobTiming::CachedText(job.duration.into_owned()),
+            };
+            Self {
+                name: job.name.into_owned(),
+                ci_status: job.ci_status,
+                timing,
+            }
+        }
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        jobs: &[CiJob],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(jobs.iter().map(CachedCiJob::from))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<CiJob>, D::Error> {
+        Vec::<CachedCiJob<'_>>::deserialize(deserializer)
+            .map(|jobs| jobs.into_iter().map(CiJob::from).collect())
     }
 }

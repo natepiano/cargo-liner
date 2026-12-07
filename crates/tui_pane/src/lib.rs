@@ -74,6 +74,7 @@ pub use ansi_text::strip_ansi;
 pub use app_config::ActiveThemeOutcome;
 pub use app_config::AppIdentity;
 pub use app_config::AppearanceConfig;
+pub use app_config::CONFIG_FILENAME;
 pub use app_config::ConfigError;
 pub use app_config::InitialRows;
 pub use app_config::LoadedConfig;

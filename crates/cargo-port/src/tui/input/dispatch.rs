@@ -26,9 +26,9 @@ use tui_pane::PERF_LOG_TARGET;
 use tui_pane::Pane;
 use tui_pane::SLOW_INPUT_EVENT_MS;
 use tui_pane::ScrollDirection;
+use tui_pane::VimMode;
 
 use super::editor_terminal;
-use crate::config::NavigationKeys;
 use crate::config::ScrollDirection as ScrollInversion;
 use crate::tui::app::App;
 use crate::tui::app::ConfirmAction;
@@ -282,7 +282,7 @@ fn dispatch_framework_overlay_key(app: &mut App, bind: &KeyBind, normalized: &Ke
 /// consumed. Caller guards on Output focus and non-text-input mode.
 fn dispatch_output_selection_gesture(app: &mut App, raw: &KeyEvent) -> bool {
     let code = raw.code;
-    if app.config.navigation_keys() == NavigationKeys::ArrowsAndVim
+    if app.config.navigation_keys() == VimMode::Enabled
         && code == KeyCode::Char('V')
         && !raw.modifiers.contains(KeyModifiers::CONTROL)
         && !raw.modifiers.contains(KeyModifiers::ALT)
@@ -552,7 +552,7 @@ fn normalize_nav(app: &App, raw: &KeyEvent) -> KeyEvent {
         );
 
     let code = if raw.modifiers == KeyModifiers::NONE
-        && app.config.navigation_keys() == NavigationKeys::ArrowsAndVim
+        && app.config.navigation_keys() == VimMode::Enabled
     {
         if folds_horizontal {
             match raw.code {
