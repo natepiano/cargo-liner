@@ -1,5 +1,3 @@
-//! Free functions shared by unrelated application modules.
-
 #[cfg(unix)]
 use std::io;
 #[cfg(unix)]
