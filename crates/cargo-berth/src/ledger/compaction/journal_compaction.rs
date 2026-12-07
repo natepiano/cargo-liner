@@ -33,6 +33,7 @@ use crate::ledger::journal::Journal;
 use crate::ledger::journal::JournalError;
 use crate::ledger::journal::JournalEvent;
 use crate::ledger::journal::JournalReplay;
+use crate::ledger::lock::MutationLock;
 use crate::ledger::lock::MutationLockError;
 use crate::ledger::preparation;
 use crate::ledger::projection::Projection;
@@ -146,6 +147,12 @@ pub(super) enum CompactionPreparation {
     Unchanged(Option<HistoryCompactionNoProgress>),
     /// A verified replacement bound to its source journal.
     Ready(Box<PreparedJournalCompaction>),
+}
+
+/// The result of preparing an explicit compaction before publication.
+enum ExplicitCompactionPreparation {
+    Prepared(CompactionPreparation),
+    IncompleteFinalRecord,
 }
 
 /// The lock on the journal file that a compaction replaces. A replay checkpoint writer takes the
@@ -276,18 +283,9 @@ impl Ledger {
         self.remove_abandoned_compaction_files()?;
         let repo_instance_id = identity::read_repo_instance_id(&self.paths.repo_instance_id)?;
         let now = RecordedAt::now();
-        let (lock, (), preparation) = preparation::prepare_with_lock(
-            &self.paths.lock,
-            MUTATING_VERB_CONTENTION_TOLERANCE,
-            (),
-            |()| self.prepare_compaction(repo_instance_id, replays_agree, &now),
-            |(), preparation| match preparation {
-                CompactionPreparation::Unchanged(_) => Ok(true),
-                CompactionPreparation::Ready(prepared) => {
-                    prepared.include_committed_tail(&self.paths.journal)
-                },
-            },
-        )?;
+        let (lock, preparation) = self.prepare_explicit_compaction(|| {
+            self.prepare_compaction(repo_instance_id, replays_agree, &now)
+        })?;
         let result = match preparation {
             CompactionPreparation::Unchanged(_) => Ok(JournalCompaction::NothingToCompact),
             CompactionPreparation::Ready(prepared) => {
@@ -306,6 +304,37 @@ impl Ledger {
         };
         std::mem::drop(lock);
         result
+    }
+
+    /// Prepare a rewrite and return it with the mutation lock.
+    fn prepare_explicit_compaction(
+        &self,
+        mut prepare: impl FnMut() -> Result<CompactionPreparation, JournalCompactionError>,
+    ) -> Result<(MutationLock, CompactionPreparation), JournalCompactionError> {
+        let (lock, (), preparation) = preparation::prepare_with_lock(
+            &self.paths.lock,
+            MUTATING_VERB_CONTENTION_TOLERANCE,
+            (),
+            |()| match prepare() {
+                Err(JournalCompactionError::Refused(CompactionRefusal::IncompleteFinalRecord)) => {
+                    Ok(ExplicitCompactionPreparation::IncompleteFinalRecord)
+                },
+                result => result.map(ExplicitCompactionPreparation::Prepared),
+            },
+            |(), preparation| match preparation {
+                ExplicitCompactionPreparation::Prepared(CompactionPreparation::Ready(prepared)) => {
+                    prepared.include_committed_tail(&self.paths.journal)
+                },
+                ExplicitCompactionPreparation::Prepared(CompactionPreparation::Unchanged(_))
+                | ExplicitCompactionPreparation::IncompleteFinalRecord => Ok(true),
+            },
+        )?;
+        let preparation = match preparation {
+            ExplicitCompactionPreparation::Prepared(prepared) => prepared,
+            // An unlocked read can see an append in progress. Read again under MutationLock.
+            ExplicitCompactionPreparation::IncompleteFinalRecord => prepare()?,
+        };
+        Ok((lock, preparation))
     }
 
     /// Read, prune, write and verify a rewrite without owning the mutation lock.
@@ -552,7 +581,6 @@ mod tests {
     use std::ops::RangeInclusive;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
-    use std::sync::Arc;
     use std::sync::Barrier;
     use std::thread;
 
@@ -560,6 +588,7 @@ mod tests {
 
     use super::CompactionPlan;
     use super::CompactionPlanning;
+    use super::CompactionPreparation;
     use super::CompactionRefusal;
     use super::JOURNAL_COMPACTION_TEMPORARY_FILE_NAME;
     use super::JournalCompaction;
@@ -963,7 +992,7 @@ mod tests {
     fn an_event_after_compaction_preparation_invalidates_the_rewrite() -> Result<(), Box<dyn Error>>
     {
         let fixture = CompactionFixture::round_trip()?;
-        let super::CompactionPreparation::Ready(prepared) = fixture.ledger.prepare_compaction(
+        let CompactionPreparation::Ready(prepared) = fixture.ledger.prepare_compaction(
             fixture.repo_instance_id,
             replays_agree,
             &RecordedAt::now(),
@@ -971,7 +1000,7 @@ mod tests {
         else {
             return Err("round-trip fixture must supersede observations".into());
         };
-        let super::CompactionPreparation::Ready(overlapping) = fixture.ledger.prepare_compaction(
+        let CompactionPreparation::Ready(overlapping) = fixture.ledger.prepare_compaction(
             fixture.repo_instance_id,
             replays_agree,
             &RecordedAt::now(),
@@ -1125,7 +1154,7 @@ mod tests {
         let fixture = CompactionFixture::holding(events[..rejected].to_vec())?;
         fixtures::append(&fixture.ledger, &observation)?;
         fixtures::append(&fixture.ledger, &observation)?;
-        let super::CompactionPreparation::Ready(mut prepared) = fixture.ledger.prepare_compaction(
+        let CompactionPreparation::Ready(mut prepared) = fixture.ledger.prepare_compaction(
             fixture.repo_instance_id,
             replays_agree,
             &RecordedAt::now(),
@@ -1217,34 +1246,72 @@ mod tests {
     }
 
     #[test]
+    fn compaction_checks_an_incomplete_final_record_under_the_mutation_lock()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = CompactionFixture::round_trip()?;
+        let mut journal = fs::OpenOptions::new()
+            .append(true)
+            .open(&fixture.ledger.paths.journal)?;
+        let original = fixture.journal()?;
+        journal.set_len(u64::try_from(original.len() - 1)?)?;
+
+        assert!(matches!(
+            fixture.ledger.compact_journal(),
+            Err(JournalCompactionError::Refused(
+                CompactionRefusal::IncompleteFinalRecord
+            ))
+        ));
+        assert_eq!(fixture.journal()?, &original[..original.len() - 1]);
+
+        let mut writer = Some(MutationLock::acquire(
+            &fixture.ledger.paths.lock,
+            MUTATING_VERB_CONTENTION_TOLERANCE,
+        )?);
+        let now = RecordedAt::now();
+        let (_lock, preparation) = fixture.ledger.prepare_explicit_compaction(|| {
+            let preparation =
+                fixture
+                    .ledger
+                    .prepare_compaction(fixture.repo_instance_id, replays_agree, &now);
+            if let Some(writer) = writer.take() {
+                journal.write_all(b"\n")?;
+                journal.sync_all()?;
+                drop(writer);
+            }
+            preparation
+        })?;
+        assert!(matches!(preparation, CompactionPreparation::Ready(_)));
+        Ok(())
+    }
+
+    #[test]
     fn appends_racing_compaction_all_survive() -> Result<(), Box<dyn Error>> {
         let (events, rejected) = fixtures::recent_round_trip_events()?;
         let (renewal, observation) = fixtures::renewal_and_observation(&events[..rejected])?;
-        let fixture = Arc::new(CompactionFixture::holding(events[..rejected].to_vec())?);
-        let start = Arc::new(Barrier::new(2));
-        let renewals = {
-            let fixture = Arc::clone(&fixture);
-            let start = Arc::clone(&start);
-            thread::spawn(move || {
+        let fixture = CompactionFixture::holding(events[..rejected].to_vec())?;
+        let start = Barrier::new(2);
+        let (renewals, observations) = thread::scope(|scope| -> Result<_, Box<dyn Error>> {
+            let renewals = scope.spawn(|| {
                 start.wait();
                 (0..RACING_RENEWALS)
                     .map(|_| fixtures::append(&fixture.ledger, &renewal))
                     .collect::<Result<Vec<_>, _>>()
-            })
-        };
-        start.wait();
-        let mut observations = Vec::new();
-        for _ in 0..RACING_COMPACTIONS {
-            observations.push(fixtures::append(&fixture.ledger, &observation)?);
-            let compaction = fixture.ledger.compact_journal()?;
-            assert!(
-                matches!(compaction, JournalCompaction::Compacted { .. }),
-                "{compaction:?}"
-            );
-        }
-        let renewals = renewals
-            .join()
-            .map_err(|_| "the renewal thread panicked")??;
+            });
+            start.wait();
+            let mut observations = Vec::new();
+            for _ in 0..RACING_COMPACTIONS {
+                observations.push(fixtures::append(&fixture.ledger, &observation)?);
+                let compaction = fixture.ledger.compact_journal()?;
+                assert!(
+                    matches!(compaction, JournalCompaction::Compacted { .. }),
+                    "{compaction:?}"
+                );
+            }
+            let renewals = renewals
+                .join()
+                .map_err(|_| "the renewal thread panicked")??;
+            Ok((renewals, observations))
+        })?;
         let survivors = journal::complete_record_events(&fixture.journal()?)?
             .into_iter()
             .map(|event| event.event_id)
