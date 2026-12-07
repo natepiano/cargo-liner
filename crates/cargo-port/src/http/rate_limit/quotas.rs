@@ -22,15 +22,6 @@ use crate::http::constants::RATE_LIMIT_RESOURCES_KEY;
 use crate::http::constants::RATE_LIMIT_USED_HEADER;
 use crate::http::constants::RATE_LIMIT_USED_KEY;
 
-/// Which GitHub rate-limit bucket a response belongs to. The REST and
-/// GraphQL APIs share `api.github.com` but track their quotas
-/// independently, so detection and display must keep them separate.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::http) enum RateLimitBucket {
-    Core,
-    GraphQl,
-}
-
 /// a single rate-limit bucket. `reset_at` is a Unix epoch
 /// timestamp; `None` means the response did not include a reset header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +61,15 @@ impl GitHubRateLimit {
     pub(in crate::http) fn graphql_exhausted(self) -> bool {
         self.graphql.is_some_and(|quota| quota.remaining == 0)
     }
+}
+
+/// Which GitHub rate-limit bucket a response belongs to. The REST and
+/// GraphQL APIs share `api.github.com` but track their quotas
+/// independently, so detection and display must keep them separate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::http) enum RateLimitBucket {
+    Core,
+    GraphQl,
 }
 
 pub(in crate::http) async fn fetch_quotas(

@@ -4,13 +4,13 @@ use super::ServiceSignal;
 use super::github_quota_state::GithubQuotaMode;
 use crate::http::rate_limit::GitHubRateLimit;
 
-/// A quota reply or the service failure that requires a fallback probe.
-type GithubQuotaProbeResult = Result<GitHubRateLimit, ServiceSignal>;
-
 pub(crate) enum ServiceRecovery {
     Recovered,
     RetryRequired,
 }
+
+/// A quota reply or the service failure that requires a fallback probe.
+type GithubQuotaProbeResult = Result<GitHubRateLimit, ServiceSignal>;
 
 impl HttpClient {
     /// Check recovery without repeating the quota request.
