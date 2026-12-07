@@ -61,24 +61,6 @@ impl From<LintCommandExitCode> for Option<i32> {
     }
 }
 
-/// `CommandLabel` shares explicit or automatic naming between display and log paths.
-#[derive(Clone, Copy)]
-enum CommandLabel<'a> {
-    Explicit(&'a str),
-    Automatic,
-}
-
-impl<'a> From<&'a str> for CommandLabel<'a> {
-    fn from(name: &'a str) -> Self {
-        let name = name.trim();
-        if name.is_empty() {
-            Self::Automatic
-        } else {
-            Self::Explicit(name)
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LintCommand {
     pub name:        String,
@@ -144,6 +126,24 @@ impl LintCommand {
         self.status = LintCommandStatus::Skipped;
         self.duration_ms = LintCommandDuration::NotRecorded;
         self.exit_code = LintCommandExitCode::NotRecorded;
+    }
+}
+
+/// `CommandLabel` shares explicit or automatic naming between display and log paths.
+#[derive(Clone, Copy)]
+enum CommandLabel<'a> {
+    Explicit(&'a str),
+    Automatic,
+}
+
+impl<'a> From<&'a str> for CommandLabel<'a> {
+    fn from(name: &'a str) -> Self {
+        let name = name.trim();
+        if name.is_empty() {
+            Self::Automatic
+        } else {
+            Self::Explicit(name)
+        }
     }
 }
 
