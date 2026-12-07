@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
+use crate::git_objects;
 use crate::outside_reads;
 
 #[derive(Default)]
@@ -35,15 +36,16 @@ impl WorktreeEnd {
         if !outside_reads::is_dir(worktree) {
             return Ok(Self::Committed);
         }
-        let output = outside_reads::output(Command::new("git").arg("-C").arg(worktree).args([
-            "symbolic-ref",
-            "--quiet",
-            "HEAD",
-        ]))
-        .map_err(|source| FindingSourceFailure::GitStart {
-            command: "symbolic-ref",
-            source,
-        })?;
+        let output =
+            git_objects::recorded_output(Command::new("git").arg("-C").arg(worktree).args([
+                "symbolic-ref",
+                "--quiet",
+                "HEAD",
+            ]))
+            .map_err(|source| FindingSourceFailure::GitStart {
+                command: "symbolic-ref",
+                source,
+            })?;
         if output.status.code() == Some(1) {
             return Ok(Self::Committed);
         }
@@ -165,15 +167,16 @@ fn snapshot_git(
     command: &'static str,
     arguments: &[&str],
 ) -> Result<String, FindingSourceFailure> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(worktree)
-        .arg(command)
-        .args(arguments)
-        .env("GIT_INDEX_FILE", repository.join("index"))
-        .env("GIT_OBJECT_DIRECTORY", repository.join("objects"))
-        .output()
-        .map_err(|source| FindingSourceFailure::GitStart { command, source })?;
+    let output = git_objects::output(
+        Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .arg(command)
+            .args(arguments)
+            .env("GIT_INDEX_FILE", repository.join("index"))
+            .env("GIT_OBJECT_DIRECTORY", repository.join("objects")),
+    )
+    .map_err(|source| FindingSourceFailure::GitStart { command, source })?;
     let bytes = finding_source::successful(command, output)?;
     Ok(finding_source::git_text(command, &bytes)?.to_owned())
 }

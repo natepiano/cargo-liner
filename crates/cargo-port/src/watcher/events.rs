@@ -21,6 +21,9 @@ use crate::channel::Sender;
 use crate::config::WatcherConfig;
 use crate::constants::GIT_DIR;
 use crate::lint;
+use crate::lint::CargoMetadataRefreshDecision;
+use crate::lint::LintEventKind;
+use crate::lint::LintTriggerDecision;
 use crate::lint::RuntimeHandle;
 use crate::project::AbsolutePath;
 use crate::project::GitEventRefresh;
@@ -126,7 +129,7 @@ pub(super) fn route_folder_event_with_config(
                 // Preserve metadata refresh when discovery owns its subscription.
                 if matches!(
                     lint::classify_cargo_metadata_basename(path),
-                    Some(lint::CargoMetadataTriggerKind::Config)
+                    CargoMetadataRefreshDecision::Refresh(lint::CargoMetadataTriggerKind::Config)
                 ) {
                     project_event.paths.push(path.clone());
                     continue;
@@ -397,7 +400,7 @@ pub(super) fn handle_notify_event(
             dispatch_project_lint(lint_runtime, entry, event, event_path);
         }
         if let Some(dispatch) = metadata_dispatch
-            && let Some(kind) =
+            && let CargoMetadataRefreshDecision::Refresh(kind) =
                 lint::classify_cargo_metadata_event_path(entry.abs_path.as_path(), event_path)
             && entry.is_alive()
         {
@@ -603,7 +606,9 @@ fn dispatch_project_lint(
     event: &Event,
     path: &Path,
 ) {
-    let Some(trigger) = lint::classify_event_path(&entry.abs_path, event.kind, path) else {
+    let LintTriggerDecision::Trigger(trigger) =
+        lint::classify_event_path(&entry.abs_path, event.kind, path)
+    else {
         return;
     };
     tracing::debug!(
@@ -611,7 +616,7 @@ fn dispatch_project_lint(
         event_path = %path.display(),
         trigger = ?trigger.trigger,
         event_kind = ?trigger.event_kind,
-        removal = trigger.is_removal(),
+        removal = matches!(trigger.event_kind, LintEventKind::Remove),
         "watcher_lint_trigger"
     );
     runtime.lint_trigger(trigger);
@@ -649,7 +654,7 @@ fn schedule_discovery_probe(
         .any(|entry| refresh::is_internal_git_path(event_path, entry))
         || matches!(
             lint::classify_cargo_metadata_basename(event_path),
-            Some(lint::CargoMetadataTriggerKind::Config)
+            CargoMetadataRefreshDecision::Refresh(lint::CargoMetadataTriggerKind::Config)
         )
     {
         return;

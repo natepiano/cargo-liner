@@ -1,6 +1,6 @@
 //! Prove that a held finding's declaration stayed in place or moved.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::rc::Rc;
 
@@ -284,13 +284,41 @@ pub(crate) enum MovedSite {
     StatementRefused(StatementRefusal),
 }
 
-struct GainedItems {
+struct GainedItem {
+    path:  String,
     file:  Rc<DeclarationFile>,
-    items: Vec<usize>,
+    index: usize,
 }
 
 enum GainedDestinations {
-    Known(BTreeMap<String, GainedItems>),
+    None,
+    One(GainedItem),
+    Several(BTreeSet<String>),
+}
+
+impl GainedDestinations {
+    fn record(self, path: &str, file: Rc<DeclarationFile>, items: &[usize]) -> Self {
+        match (self, items) {
+            (destinations, []) => destinations,
+            (Self::None, [index]) => Self::One(GainedItem {
+                path: path.to_owned(),
+                file,
+                index: *index,
+            }),
+            (Self::None, _) => Self::Several(BTreeSet::from([path.to_owned()])),
+            (Self::One(previous), _) => {
+                Self::Several(BTreeSet::from([previous.path, path.to_owned()]))
+            },
+            (Self::Several(mut paths), _) => {
+                let _ = paths.insert(path.to_owned());
+                Self::Several(paths)
+            },
+        }
+    }
+}
+
+enum DestinationRead {
+    Known(GainedDestinations),
     Uncertain,
 }
 
@@ -377,7 +405,7 @@ impl RelocationReader {
                 && changed.contains(path.as_str())
                 && tip.has_rust_path(path)
         });
-        let GainedDestinations::Known(gained) = self.gained_destinations(
+        let DestinationRead::Known(gained) = self.gained_destinations(
             source,
             &declaration,
             &requirement,
@@ -400,8 +428,8 @@ impl RelocationReader {
         read: &str,
         synced_tip: &str,
         candidates: impl Iterator<Item = &'p String>,
-    ) -> Result<GainedDestinations, FindingSourceFailure> {
-        let mut gained = BTreeMap::new();
+    ) -> Result<DestinationRead, FindingSourceFailure> {
+        let mut gained = GainedDestinations::None;
         for path in candidates {
             let before = SourceLocation { commit: read, path };
             let after = SourceLocation {
@@ -412,13 +440,13 @@ impl RelocationReader {
             let file = self.declarations.file(source, after)?;
             let items = self.matching_items(source, declaration, requirement, after, &file)?;
             let (MatchingItems::Known(prior), MatchingItems::Known(items)) = (prior, items) else {
-                return Ok(GainedDestinations::Uncertain);
+                return Ok(DestinationRead::Uncertain);
             };
-            if prior.is_empty() && !items.is_empty() {
-                gained.insert(path.clone(), GainedItems { file, items });
+            if prior.is_empty() {
+                gained = gained.record(path, file, &items);
             }
         }
-        Ok(GainedDestinations::Known(gained))
+        Ok(DestinationRead::Known(gained))
     }
 
     /// The items of the file at `location` that are the declaration, with the trait the
@@ -470,7 +498,7 @@ impl RelocationReader {
 }
 
 fn finish_relocation(
-    gained: BTreeMap<String, GainedItems>,
+    gained: GainedDestinations,
     tip: &RepositoryTip,
     finding: &HeldAnchor,
     read: &str,
@@ -480,20 +508,19 @@ fn finish_relocation(
 ) -> Result<SameDeclaration, RelocationFailure> {
     let old = &old_file.items()[index];
     let declaration = Declaration::from(old);
-    if gained.len() > 1 || gained.values().any(|gain| gain.items.len() > 1) {
+    if let GainedDestinations::Several(paths) = gained {
         return Ok(SameDeclaration::SeveralDestinations {
             declaration,
-            paths: gained.into_keys().collect(),
+            paths: paths.into_iter().collect(),
         });
     }
-    let destination = gained.into_iter().next();
-    if let Some((path, _)) = &destination
+    if let GainedDestinations::One(destination) = &gained
         && matches!(evidence.finding, RelocationFindingState::Filed { .. })
-        && tip.crate_of(path) != tip.crate_of(&finding.path)
+        && tip.crate_of(&destination.path) != tip.crate_of(&finding.path)
     {
         return Ok(SameDeclaration::AnotherCrate {
             declaration,
-            path: path.clone(),
+            path: destination.path.clone(),
         });
     }
     match &evidence.build {
@@ -507,7 +534,12 @@ fn finish_relocation(
         },
         LinkedBuild::NoOpenBuild => {},
     }
-    let Some((path, gain)) = destination else {
+    let GainedDestinations::One(GainedItem {
+        path,
+        file,
+        index: destination_index,
+    }) = gained
+    else {
         return Ok(SameDeclaration::NoDestination {
             declaration,
             original: AnchoredItem {
@@ -517,21 +549,19 @@ fn finish_relocation(
             },
         });
     };
-    let item = &gain.file.items()[gain.items[0]];
-    Ok(
-        match moved_site(&old_file, old, finding, &gain.file, item) {
-            MovedSite::Line(line) => SameDeclaration::Moved {
-                declaration,
-                path,
-                line,
-            },
-            MovedSite::StatementRefused(reason) => SameDeclaration::StatementNotFollowed {
-                declaration,
-                path,
-                reason,
-            },
+    let item = &file.items()[destination_index];
+    Ok(match moved_site(&old_file, old, finding, &file, item) {
+        MovedSite::Line(line) => SameDeclaration::Moved {
+            declaration,
+            path,
+            line,
         },
-    )
+        MovedSite::StatementRefused(reason) => SameDeclaration::StatementNotFollowed {
+            declaration,
+            path,
+            reason,
+        },
+    })
 }
 
 /// A statement line follows only to the one statement line of the destination item that holds

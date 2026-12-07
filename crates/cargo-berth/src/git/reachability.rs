@@ -769,22 +769,6 @@ pub(super) struct MergeTreeProcess {
 
 impl MergeTreeProcess {
     pub(super) fn open(root: &Path, messages: MergeTreeMessages) -> Result<Self, GitError> {
-        Self::open_with_strategy(root, messages, &[])
-    }
-
-    /// Open two checkpoint replays so a rename cannot hide an edit outside the scopes.
-    pub(super) fn open_checkpoint_replays(root: &Path) -> Result<[Self; 2], GitError> {
-        Ok([
-            Self::open(root, MergeTreeMessages::Include)?,
-            Self::open_with_strategy(root, MergeTreeMessages::Include, &["-Xno-renames"])?,
-        ])
-    }
-
-    fn open_with_strategy(
-        root: &Path,
-        messages: MergeTreeMessages,
-        strategy_options: &[&str],
-    ) -> Result<Self, GitError> {
         let message_flag = match messages {
             MergeTreeMessages::Omit => GIT_NO_MESSAGES_ARG,
             MergeTreeMessages::Include => "--messages",
@@ -799,7 +783,6 @@ impl MergeTreeProcess {
                     GIT_NUL_TERMINATED_ARG,
                     GIT_STDIN_ARG,
                 ])
-                .args(strategy_options)
                 .stdin(Stdio::piped()),
         )?;
         let pipes = child.child_mut();
@@ -886,6 +869,35 @@ impl MergeTreeProcess {
             messages: records.messages,
         })
     }
+}
+
+/// Whether Git can replay merge pairs with NUL-delimited conflict records.
+pub(super) enum CheckpointMergeSupport {
+    Available,
+    Unsupported { version: String },
+}
+
+pub(super) fn checkpoint_merge_support(root: &Path) -> io::Result<CheckpointMergeSupport> {
+    let output = command::git_output(root, ["--version"])?;
+    let version = str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|line| line.trim().strip_prefix("git version "))
+        .filter(|_| output.status.success())
+        .ok_or_else(|| io::Error::other("cannot read Git version"))?;
+    let mut components = version.split('.');
+    let (Some(major), Some(minor)) = (components.next(), components.next()) else {
+        return Err(io::Error::other("invalid Git version"));
+    };
+    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
+        return Err(io::Error::other("invalid Git version"));
+    };
+    // Git 2.39 added merge-tree --stdin. Both checkpoint replays use that protocol.
+    if (major, minor) < (2, 39) {
+        return Ok(CheckpointMergeSupport::Unsupported {
+            version: version.to_owned(),
+        });
+    }
+    Ok(CheckpointMergeSupport::Available)
 }
 
 /// Read the `merge-tree --stdin` header, path section, and optional message section.

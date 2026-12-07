@@ -11,7 +11,6 @@ use super::FocusedPane;
 use super::Framework;
 use super::KEYMAP_OVERLAY_PANE_ORDER;
 use super::KeymapUiContext;
-use super::NavigationKeys;
 use super::PaneFocusState;
 use super::PaneId;
 use super::VimMode;
@@ -35,13 +34,6 @@ pub enum AppPaneId {
     Output,
     Finder,
     Sccache,
-}
-
-pub const fn vim_mode_from_config(navigation_keys: NavigationKeys) -> VimMode {
-    match navigation_keys {
-        NavigationKeys::ArrowsOnly => VimMode::Disabled,
-        NavigationKeys::ArrowsAndVim => VimMode::Enabled,
-    }
 }
 
 impl AppPaneId {
@@ -211,12 +203,9 @@ impl KeymapEditContext for App {
     /// Vim mode turns h/j/k/l into motion keys, so binding one to an
     /// action would shadow the motion for as long as vim mode is on.
     fn keymap_reserved_bind(&self, key_bind: KeyBind) -> Option<String> {
-        tui_pane::validate_vim_motion_bind(
-            vim_mode_from_config(self.config.navigation_keys()),
-            key_bind,
-        )
-        .err()
-        .map(|error| error.to_string())
+        tui_pane::validate_vim_motion_bind(self.config.navigation_keys(), key_bind)
+            .err()
+            .map(|error| error.to_string())
     }
 
     fn keymap_generated_bind(
@@ -225,7 +214,7 @@ impl KeymapEditContext for App {
         action_key: &str,
         key_sequence: &KeySequence,
     ) -> bool {
-        self.config.navigation_keys() == NavigationKeys::ArrowsAndVim
+        self.config.navigation_keys() == VimMode::Enabled
             && keymap_ui::is_generated_vim_extra(scope, action_key, key_sequence)
     }
 }

@@ -6,17 +6,17 @@ use serde::Serialize;
 use tui_pane::PERF_LOG_TARGET;
 
 use super::branches;
+#[cfg(test)]
+use super::branches::HeadBranch;
+use super::branches::HeadState;
 use super::branches::ResolvedBranch;
-use super::command;
-use super::command::GitAnswer;
-use super::command::GitReadError;
+use super::branches::TrackedRef;
 use super::constants::GIT_BISECT_BAD_REF;
 use super::constants::GIT_BISECT_GOOD_REF_PREFIX;
 use super::constants::GIT_BISECT_REFS_PREFIX;
 use super::constants::GIT_BISECT_START_FILE;
 use super::constants::GIT_BISECT_VARS_ARG;
 use super::constants::GIT_CHECK_IGNORE_COMMAND;
-use super::constants::GIT_COUNT_ARG;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_DIFF_INDEX_COMMAND;
 use super::constants::GIT_DOUBLE_DASH_ARG;
@@ -27,7 +27,6 @@ use super::constants::GIT_FORMAT_REFNAME_ARG;
 use super::constants::GIT_HEAD;
 use super::constants::GIT_HEAD_REVSPEC_PREFIX;
 use super::constants::GIT_IGNORED_STATUS_CODE;
-use super::constants::GIT_LEFT_RIGHT_ARG;
 use super::constants::GIT_LITERAL_PATHSPEC_PREFIX;
 use super::constants::GIT_LOG_COMMAND;
 use super::constants::GIT_LOG_LAST_COMMIT_ARG;
@@ -41,18 +40,21 @@ use super::constants::GIT_QUIET_ARG;
 use super::constants::GIT_QUIET_SHORT_ARG;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_REV_PARSE_COMMAND;
-use super::constants::GIT_SHORT_HEAD_ARG;
 use super::constants::GIT_STATUS_COMMAND;
 use super::constants::GIT_STATUS_IGNORED_MATCHING_ARG;
 use super::constants::GIT_STATUS_PORCELAIN_V1_ARG;
 use super::constants::GIT_STATUS_UNTRACKED_ALL_ARG;
-use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::GIT_UNTRACKED_STATUS_CODE;
 use super::constants::GIT_VERIFY_ARG;
 use super::discovery;
+use super::discovery::CheckoutGitDirectory;
+use super::discovery::GitRepositoryRoot;
 use super::probes;
 use super::repo::RemoteInfo;
 use super::repo::RepoInfo;
+use super::support;
+use super::support::GitAnswer;
+use super::support::GitReadError;
 use crate::constants::GIT_STATUS_CLEAN;
 use crate::constants::GIT_STATUS_MODIFIED;
 use crate::constants::GIT_STATUS_UNREADABLE;
@@ -60,64 +62,12 @@ use crate::constants::GIT_STATUS_UNTRACKED;
 use crate::constants::GIT_UNREADABLE_LABEL;
 use crate::project::RemoteList;
 
-/// The resolved state of `HEAD` for a checkout.
-///
-/// Replaces the older `branch: Option<String>` field, which conflated distinct cases:
-/// - `Unborn`: repo exists but has no commits.
-/// - `Unreadable`: git cannot read the HEAD file or the ref it names.
-/// - `Branch(name)`: `HEAD` points at the named branch.
-/// - `Detached { short_sha }`: `HEAD` is a detached commit; `short_sha` is the 8-char abbreviation
-///   (matching `ls_tree_submodule_commits`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum HeadState {
-    /// git could not read `HEAD`: the HEAD file or the ref it names is missing or corrupt.
-    Unreadable,
-    Unborn,
-    Branch(String),
-    Detached {
-        short_sha: String,
-    },
-}
-
-impl HeadState {
-    /// The branch name when `HEAD` points at one. `None` for detached
-    /// unborn, and unreadable checkouts. Use for comparisons against
-    /// `local_main_branch` and other branch-name lookups.
-    pub(crate) const fn branch_name(&self) -> Option<&str> {
-        match self {
-            Self::Branch(name) => Some(name.as_str()),
-            Self::Unreadable | Self::Unborn | Self::Detached { .. } => None,
-        }
-    }
-
-    /// Short display label, suitable for compact UI like the finder
-    /// column. `Branch(name)` → `name`, `Detached { short_sha }` →
-    /// `"detached @ <short_sha>"`, `Unborn` / `Unreadable` → `""`.
-    pub(crate) fn display_label(&self) -> String {
-        match self {
-            Self::Branch(name) => name.clone(),
-            Self::Detached { short_sha } => format!("detached @ {short_sha}"),
-            Self::Unreadable | Self::Unborn => String::new(),
-        }
-    }
-}
-
 /// A commit date keeps an empty history distinct from a failed read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub(crate) enum CommitDate {
     At(String),
     #[default]
     NoCommits,
-    Unreadable,
-}
-
-/// The upstream ref confirmed by git for this checkout.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub(crate) enum TrackedRef {
-    Named(String),
-    #[default]
-    Untracked,
     Unreadable,
 }
 
@@ -134,6 +84,77 @@ pub(crate) enum Comparison {
     #[default]
     NotCompared,
     Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum GitStatus {
+    Unreadable,
+    Clean,
+    Modified,
+    Untracked,
+    Ignored,
+}
+
+impl GitStatus {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Unreadable => GIT_UNREADABLE_LABEL,
+            Self::Clean => "clean",
+            Self::Modified => "modified",
+            Self::Untracked => "untracked",
+            Self::Ignored => "ignored",
+        }
+    }
+
+    pub(crate) const fn icon(self) -> &'static str {
+        match self {
+            Self::Unreadable => GIT_STATUS_UNREADABLE,
+            Self::Clean => GIT_STATUS_CLEAN,
+            Self::Modified => GIT_STATUS_MODIFIED,
+            Self::Untracked => GIT_STATUS_UNTRACKED,
+            Self::Ignored => "",
+        }
+    }
+
+    pub(crate) fn label_with_icon(self) -> String {
+        let icon = self.icon();
+        if icon.is_empty() {
+            self.label().to_string()
+        } else {
+            format!("{icon} {}", self.label())
+        }
+    }
+}
+
+/// Progress of an in-flight `git bisect`.
+///
+/// `git bisect` checks out each candidate in detached `HEAD`, so this is
+/// the only context where the Git pane reports position-in-history rather
+/// than just the detached SHA.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum BisectProgress {
+    /// Bisect started, but a known-good and known-bad commit are not both
+    /// marked yet, so git cannot estimate the remaining work.
+    Awaiting,
+    /// Git could not read or estimate the active bisect.
+    Unreadable,
+    /// Narrowing the range, carrying git's own remaining-work estimate:
+    /// `revisions` left to test and the rough `steps` count.
+    Narrowing { revisions: usize, steps: usize },
+}
+
+enum PrimaryRemoteResolution<'a> {
+    NoUpstream,
+    TrackedRefNotInRemoteMetadata,
+    Resolved(&'a RemoteInfo),
+}
+
+pub(crate) enum PrimaryRemoteUrl<'a> {
+    NoResolvedTrackedRemote,
+    UrlUnavailable,
+    Known(&'a str),
 }
 
 /// Per-checkout git metadata: state that can legitimately differ between
@@ -161,41 +182,37 @@ pub(crate) struct CheckoutInfo {
     pub bisect:               Option<BisectProgress>,
 }
 
-/// Progress of an in-flight `git bisect`.
-///
-/// `git bisect` checks out each candidate in detached `HEAD`, so this is
-/// the only context where the Git pane reports position-in-history rather
-/// than just the detached SHA.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum BisectProgress {
-    /// Bisect started, but a known-good and known-bad commit are not both
-    /// marked yet, so git cannot estimate the remaining work.
-    Awaiting,
-    /// Git could not read or estimate the active bisect.
-    Unreadable,
-    /// Narrowing the range, carrying git's own remaining-work estimate:
-    /// `revisions` left to test and the rough `steps` count.
-    Narrowing { revisions: usize, steps: usize },
-}
-
 impl CheckoutInfo {
-    /// The remote matching the current branch's `@{upstream}` within
-    /// `repo`, if any. Lookup is by name match against
-    /// `repo.remotes[i].tracked_ref` — this is rendered data, not hot.
-    pub(crate) fn primary_remote<'r>(&self, repo: &'r RepoInfo) -> Option<&'r RemoteInfo> {
+    /// Find the first remote whose tracked ref matches `primary_tracked_ref`.
+    fn primary_remote<'a>(&self, repo: &'a RepoInfo) -> PrimaryRemoteResolution<'a> {
         match &self.primary_tracked_ref {
-            TrackedRef::Named(want) => repo.remotes.listed().iter().find(
-                |remote| matches!(&remote.tracked_ref, TrackedRef::Named(name) if name == want),
-            ),
-            TrackedRef::Untracked | TrackedRef::Unreadable => None,
+            TrackedRef::Named(want) => repo
+                .remotes
+                .listed()
+                .iter()
+                .find(
+                    |remote| matches!(&remote.tracked_ref, TrackedRef::Named(name) if name == want),
+                )
+                .map_or(
+                    PrimaryRemoteResolution::TrackedRefNotInRemoteMetadata,
+                    PrimaryRemoteResolution::Resolved,
+                ),
+            TrackedRef::Untracked | TrackedRef::Unreadable => PrimaryRemoteResolution::NoUpstream,
         }
     }
 
-    /// The primary remote's URL, looked up against `repo`.
-    pub(crate) fn primary_url<'r>(&self, repo: &'r RepoInfo) -> Option<&'r str> {
-        self.primary_remote(repo)
-            .and_then(|remote| remote.url.as_deref())
+    /// Resolve the URL of the remote named by `primary_tracked_ref`.
+    pub(crate) fn primary_url<'a>(&self, repo: &'a RepoInfo) -> PrimaryRemoteUrl<'a> {
+        match self.primary_remote(repo) {
+            PrimaryRemoteResolution::Resolved(remote) => remote
+                .url
+                .as_deref()
+                .map_or(PrimaryRemoteUrl::UrlUnavailable, PrimaryRemoteUrl::Known),
+            PrimaryRemoteResolution::NoUpstream
+            | PrimaryRemoteResolution::TrackedRefNotInRemoteMetadata => {
+                PrimaryRemoteUrl::NoResolvedTrackedRemote
+            },
+        }
     }
 
     pub(crate) fn primary_ahead_behind(&self, repo: &RepoInfo) -> Comparison {
@@ -203,9 +220,13 @@ impl CheckoutInfo {
             TrackedRef::Unreadable => Comparison::Unreadable,
             TrackedRef::Named(_) => match &repo.remotes {
                 RemoteList::Unreadable => Comparison::Unreadable,
-                RemoteList::Listed(_) => self
-                    .primary_remote(repo)
-                    .map_or(Comparison::NotCompared, |remote| remote.ahead_behind),
+                RemoteList::Listed(_) => match self.primary_remote(repo) {
+                    PrimaryRemoteResolution::Resolved(remote) => remote.ahead_behind,
+                    PrimaryRemoteResolution::NoUpstream
+                    | PrimaryRemoteResolution::TrackedRefNotInRemoteMetadata => {
+                        Comparison::NotCompared
+                    },
+                },
             },
             TrackedRef::Untracked => Comparison::NotCompared,
         }
@@ -217,8 +238,10 @@ impl CheckoutInfo {
     /// which is identical across siblings so probing it once at the
     /// `RepoInfo::get` call avoids redundant work.
     pub(crate) fn get(probe_path: &Path, local_main_branch: &ResolvedBranch) -> Option<Self> {
-        let repo_root = discovery::git_repo_root(probe_path)?;
-        let head = resolve_head_state(&repo_root);
+        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+            return None;
+        };
+        let head = branches::resolve_head_state(&repo_root);
         let (status, refs) = std::thread::scope(|scope| {
             let status = scope.spawn(|| get_git_status(probe_path, &repo_root, &head));
             let refs = CheckoutRefs::probe(&repo_root, head.clone(), local_main_branch);
@@ -253,6 +276,30 @@ impl CheckoutInfo {
     }
 }
 
+/// Wrapper for `CheckoutInfo` that distinguishes "not yet detected"
+/// from "detected with full metadata."
+#[derive(Clone, Debug, Default)]
+pub(crate) enum LocalGitState {
+    /// Not yet detected (during startup/scan).
+    #[default]
+    Pending,
+    /// Per-checkout git metadata detected for this project path.
+    Detected(Box<CheckoutInfo>),
+}
+
+impl LocalGitState {
+    pub(crate) fn detected(checkout_info: CheckoutInfo) -> Self {
+        Self::Detected(Box::new(checkout_info))
+    }
+
+    pub(crate) fn info(&self) -> Option<&CheckoutInfo> {
+        match self {
+            Self::Detected(info) => Some(info),
+            Self::Pending => None,
+        }
+    }
+}
+
 /// The `CheckoutInfo` fields other than `status`. A change of a ref that
 /// `HEAD` does not name cannot change the Git status, so the watcher then
 /// probes only these fields.
@@ -269,8 +316,10 @@ pub(crate) struct CheckoutRefs {
 impl CheckoutRefs {
     /// Probe the fields of `CheckoutInfo` other than `status` for `probe_path`.
     pub(crate) fn get(probe_path: &Path, local_main_branch: &ResolvedBranch) -> Option<Self> {
-        let repo_root = discovery::git_repo_root(probe_path)?;
-        let head = resolve_head_state(&repo_root);
+        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+            return None;
+        };
+        let head = branches::resolve_head_state(&repo_root);
         Some(Self::probe(&repo_root, head, local_main_branch))
     }
 
@@ -329,7 +378,7 @@ fn local_main_comparison(
             Comparison::NotCompared
         },
         (HeadState::Branch(_) | HeadState::Detached { .. }, ResolvedBranch::Named(main)) => {
-            parse_ahead_behind(
+            support::parse_ahead_behind(
                 repo_root,
                 &format!("{GIT_HEAD_REVSPEC_PREFIX}{main}"),
                 "configured_local_main",
@@ -343,7 +392,7 @@ fn last_commit_date(repo_root: &Path, head: &HeadState) -> CommitDate {
     match head {
         HeadState::Unborn => CommitDate::NoCommits,
         HeadState::Unreadable => CommitDate::Unreadable,
-        HeadState::Branch(_) | HeadState::Detached { .. } => match command::git_output_logged(
+        HeadState::Branch(_) | HeadState::Detached { .. } => match support::git_output_logged(
             repo_root,
             "log_last_commit",
             &[
@@ -411,12 +460,14 @@ impl<'a> From<&'a str> for BisectVariable<'a> {
 /// non-bisecting path free of any subprocess spawn — git writes the file
 /// on `git bisect start` and removes it on `git bisect reset`.
 fn bisect_progress(repo_root: &Path) -> Option<BisectProgress> {
-    let git_dir = discovery::resolve_git_dir(repo_root)?;
+    let CheckoutGitDirectory::Resolved(git_dir) = discovery::resolve_git_dir(repo_root) else {
+        return None;
+    };
     if !git_dir.as_path().join(GIT_BISECT_START_FILE).exists() {
         return None;
     }
 
-    let refs = command::git_output_logged(
+    let refs = support::git_output_logged(
         repo_root,
         "bisect_refs",
         &[
@@ -462,7 +513,7 @@ fn bisect_vars(repo_root: &Path, good: &[String]) -> Result<BisectProgress, GitR
         GIT_NOT_ARG,
     ];
     args.extend(good.iter().map(String::as_str));
-    let output = command::git_output_logged(repo_root, "bisect_vars", &args)?;
+    let output = support::git_output_logged(repo_root, "bisect_vars", &args)?;
     parse_bisect_vars(output.trimmed()).ok_or_else(|| GitReadError::unparsable("bisect_vars"))
 }
 
@@ -485,121 +536,10 @@ fn parse_bisect_vars(stdout: &str) -> Option<BisectProgress> {
     })
 }
 
-/// Resolve `HEAD` using the exit status of each git probe.
-///
-/// | Abbreviated HEAD | Follow-up | State |
-/// | --- | --- | --- |
-/// | Branch name, exit 0 | None | Branch |
-/// | HEAD, exit 0 | Verified short SHA, exit 0 and non-empty | Detached |
-/// | HEAD, exit 0 | Verification fails or is empty | Unreadable |
-/// | No successful abbreviated HEAD | symbolic-ref exits 0 | Unborn |
-/// | No successful abbreviated HEAD | symbolic-ref fails | Unreadable |
-pub(super) fn resolve_head_state(repo_root: &Path) -> HeadState {
-    let abbrev = branches::get_current_branch(repo_root);
-    match abbrev.as_deref() {
-        None => unborn_or_unreadable(repo_root),
-        Some(GIT_HEAD) => command::git_output_logged(
-            repo_root,
-            "rev_parse_short_head",
-            &[
-                GIT_REV_PARSE_COMMAND,
-                GIT_VERIFY_ARG,
-                GIT_QUIET_SHORT_ARG,
-                GIT_SHORT_HEAD_ARG,
-                GIT_HEAD,
-            ],
-        )
-        .ok()
-        .and_then(|output| {
-            let sha = output.trimmed().to_string();
-            if sha.is_empty() { None } else { Some(sha) }
-        })
-        .map_or(HeadState::Unreadable, |short_sha| HeadState::Detached {
-            short_sha,
-        }),
-        Some(name) => HeadState::Branch(name.to_string()),
-    }
-}
-
-/// A symbolic HEAD with no readable commit is unborn; a failed symbolic
-/// reference probe means git cannot read HEAD.
-fn unborn_or_unreadable(repo_root: &Path) -> HeadState {
-    match command::git_answer_logged(
-        repo_root,
-        "symbolic_ref_head",
-        &[GIT_SYMBOLIC_REF_COMMAND, GIT_QUIET_SHORT_ARG, GIT_HEAD],
-    ) {
-        Ok(GitAnswer::Yes(_)) => HeadState::Unborn,
-        Ok(GitAnswer::No) | Err(_) => HeadState::Unreadable,
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum GitStatus {
-    Unreadable,
-    Clean,
-    Modified,
-    Untracked,
-    Ignored,
-}
-
-impl GitStatus {
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Unreadable => GIT_UNREADABLE_LABEL,
-            Self::Clean => "clean",
-            Self::Modified => "modified",
-            Self::Untracked => "untracked",
-            Self::Ignored => "ignored",
-        }
-    }
-
-    pub(crate) const fn icon(self) -> &'static str {
-        match self {
-            Self::Unreadable => GIT_STATUS_UNREADABLE,
-            Self::Clean => GIT_STATUS_CLEAN,
-            Self::Modified => GIT_STATUS_MODIFIED,
-            Self::Untracked => GIT_STATUS_UNTRACKED,
-            Self::Ignored => "",
-        }
-    }
-
-    pub(crate) fn label_with_icon(self) -> String {
-        let icon = self.icon();
-        if icon.is_empty() {
-            self.label().to_string()
-        } else {
-            format!("{icon} {}", self.label())
-        }
-    }
-}
-
-/// Wrapper for `CheckoutInfo` that distinguishes "not yet detected"
-/// from "detected with full metadata."
-#[derive(Clone, Debug, Default)]
-pub(crate) enum LocalGitState {
-    /// Not yet detected (during startup/scan).
-    #[default]
-    Pending,
-    /// Per-checkout git metadata detected for this project path.
-    Detected(Box<CheckoutInfo>),
-}
-
-impl LocalGitState {
-    pub(crate) fn info(&self) -> Option<&CheckoutInfo> {
-        match self {
-            Self::Detected(info) => Some(info),
-            Self::Pending => None,
-        }
-    }
-}
-
-/// Ahead/behind of `worktree_dir`'s HEAD vs `primary_dir`'s HEAD. The
-/// primary HEAD is resolved to a commit SHA so refs resolve cleanly across
-/// the worktree's ref namespace.
+/// Compare `HEAD` in `worktree_dir` with `HEAD` in `primary_dir`.
+/// Use the primary commit SHA to compare across the two ref namespaces.
 fn worktree_ahead_behind_primary(worktree_dir: &Path, primary_dir: &Path) -> Comparison {
-    match command::git_answer_logged(
+    match support::git_answer_logged(
         primary_dir,
         "worktree_primary_sha",
         &[
@@ -609,7 +549,7 @@ fn worktree_ahead_behind_primary(worktree_dir: &Path, primary_dir: &Path) -> Com
             GIT_HEAD,
         ],
     ) {
-        Ok(GitAnswer::Yes(output)) if !output.trimmed().is_empty() => parse_ahead_behind(
+        Ok(GitAnswer::Yes(output)) if !output.trimmed().is_empty() => support::parse_ahead_behind(
             worktree_dir,
             &format!("{GIT_HEAD_REVSPEC_PREFIX}{}", output.trimmed()),
             "worktree_vs_primary",
@@ -642,7 +582,7 @@ fn get_git_status(project_dir: &Path, repo_root: &Path, head: &HeadState) -> Git
 fn read_git_status(project_dir: &Path, repo_root: &Path, head: &HeadState) -> GitStatus {
     let relative_path = relative_git_path(repo_root, project_dir);
     if relative_path != "." {
-        match command::git_answer_logged(
+        match support::git_answer_logged(
             repo_root,
             "check_ignore",
             &[
@@ -684,7 +624,7 @@ enum TrackedChange {
 /// index entry that is as new as the index itself.
 /// `git diff --quiet HEAD` then reads only the first listed path.
 fn tracked_change(repo_root: &Path, relative_path: &str) -> TrackedChange {
-    let Ok(listed) = command::git_output_logged(
+    let Ok(listed) = support::git_output_logged(
         repo_root,
         "diff_index_changes",
         &[
@@ -702,7 +642,7 @@ fn tracked_change(repo_root: &Path, relative_path: &str) -> TrackedChange {
         return TrackedChange::Absent;
     };
     let pathspec = format!("{GIT_LITERAL_PATHSPEC_PREFIX}{}", first_path.display());
-    match command::git_answer_logged(
+    match support::git_answer_logged(
         repo_root,
         "diff_first_change",
         &[
@@ -720,7 +660,7 @@ fn tracked_change(repo_root: &Path, relative_path: &str) -> TrackedChange {
 }
 
 fn untracked_status(repo_root: &Path, relative_path: &str) -> GitStatus {
-    command::git_output_logged(
+    support::git_output_logged(
         repo_root,
         "untracked_paths",
         &[
@@ -742,7 +682,7 @@ fn untracked_status(repo_root: &Path, relative_path: &str) -> GitStatus {
 }
 
 fn full_git_status(repo_root: &Path, relative_path: &str) -> GitStatus {
-    let Ok(stdout) = command::git_output_logged(
+    let Ok(stdout) = support::git_output_logged(
         repo_root,
         "status",
         &[
@@ -793,34 +733,6 @@ fn relative_git_path(repo_root: &Path, project_dir: &Path) -> String {
     )
 }
 
-/// Parse `git rev-list --left-right --count` output into `(ahead, behind)`.
-pub(super) fn parse_ahead_behind(
-    project_dir: &Path,
-    revspec: &str,
-    op_suffix: &str,
-) -> Result<AheadBehind, GitReadError> {
-    let op = format!("rev_list_{op_suffix}");
-    let output = command::git_output_logged(
-        project_dir,
-        &op,
-        &[
-            GIT_REV_LIST_COMMAND,
-            GIT_LEFT_RIGHT_ARG,
-            GIT_COUNT_ARG,
-            revspec,
-        ],
-    )?;
-    let mut parts = output.trimmed().split_whitespace();
-    let counts = parts
-        .next()
-        .and_then(|part| part.parse().ok())
-        .zip(parts.next().and_then(|part| part.parse().ok()));
-    match counts {
-        Some((ahead, behind)) if parts.next().is_none() => Ok(AheadBehind { ahead, behind }),
-        Some(_) | None => Err(GitReadError::unparsable(&op)),
-    }
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -841,102 +753,6 @@ mod tests {
     use tracing::span::Record;
 
     use super::*;
-
-    #[test]
-    fn head_state_branch_name_for_branch() {
-        let h = HeadState::Branch("main".to_string());
-        assert_eq!(h.branch_name(), Some("main"));
-    }
-
-    #[test]
-    fn head_state_branch_name_for_detached() {
-        let h = HeadState::Detached {
-            short_sha: "abc12345".to_string(),
-        };
-        assert_eq!(h.branch_name(), None);
-    }
-
-    #[test]
-    fn head_state_branch_name_for_unborn() {
-        assert_eq!(HeadState::Unborn.branch_name(), None);
-    }
-
-    #[test]
-    fn head_state_display_label() {
-        assert_eq!(HeadState::Branch("dev".to_string()).display_label(), "dev");
-        assert_eq!(
-            HeadState::Detached {
-                short_sha: "deadbeef".to_string(),
-            }
-            .display_label(),
-            "detached @ deadbeef"
-        );
-        assert_eq!(HeadState::Unborn.display_label(), "");
-    }
-
-    #[test]
-    fn head_state_serde_round_trip() {
-        for state in [
-            HeadState::Unreadable,
-            HeadState::Unborn,
-            HeadState::Branch("feat/x".to_string()),
-            HeadState::Detached {
-                short_sha: "01234567".to_string(),
-            },
-        ] {
-            let json = serde_json::to_string(&state).expect("serialize");
-            let back: HeadState = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(state, back);
-        }
-    }
-
-    #[test]
-    fn resolve_head_state_reports_unreadable_head_not_unborn() {
-        let corrupt_head = tempfile::tempdir().expect("create corrupt HEAD fixture");
-        crate::test_support::init_git_repo(corrupt_head.path());
-        std::fs::write(corrupt_head.path().join(".git/HEAD"), "garbage\n").expect("corrupt HEAD");
-        assert_eq!(
-            resolve_head_state(corrupt_head.path()),
-            HeadState::Unreadable
-        );
-        assert_eq!(
-            CheckoutInfo::get(
-                corrupt_head.path(),
-                &crate::project::ResolvedBranch::NotFound
-            )
-            .expect("probe corrupt checkout")
-            .head,
-            HeadState::Unreadable,
-        );
-
-        let corrupt_ref = tempfile::tempdir().expect("create corrupt ref fixture");
-        crate::test_support::init_git_repo(corrupt_ref.path());
-        let head = std::fs::read_to_string(corrupt_ref.path().join(".git/HEAD"))
-            .expect("read symbolic HEAD");
-        let branch_ref = head.trim().strip_prefix("ref: ").expect("HEAD names a ref");
-        std::fs::write(corrupt_ref.path().join(".git").join(branch_ref), "zzzz\n")
-            .expect("corrupt branch ref");
-        assert_eq!(
-            resolve_head_state(corrupt_ref.path()),
-            HeadState::Unreadable
-        );
-
-        let unborn = tempfile::tempdir().expect("create unborn fixture");
-        let output = std::process::Command::new(crate::test_support::git_binary())
-            .arg("init")
-            .current_dir(unborn.path())
-            .output()
-            .expect("initialize unborn repository");
-        assert!(output.status.success());
-        assert_eq!(resolve_head_state(unborn.path()), HeadState::Unborn);
-
-        let intact = tempfile::tempdir().expect("create intact fixture");
-        crate::test_support::init_git_repo(intact.path());
-        assert!(matches!(
-            resolve_head_state(intact.path()),
-            HeadState::Branch(_)
-        ));
-    }
 
     #[test]
     fn parse_bisect_vars_reads_nr_and_steps() {
@@ -1007,7 +823,11 @@ bisect_all=13
         let trace = GitStatusTrace::default();
         tracing::subscriber::with_default(trace.clone(), || {
             assert_eq!(
-                get_git_status(&ignored, repo.path(), &resolve_head_state(repo.path())),
+                get_git_status(
+                    &ignored,
+                    repo.path(),
+                    &branches::resolve_head_state(repo.path())
+                ),
                 GitStatus::Ignored
             );
         });
@@ -1028,14 +848,18 @@ bisect_all=13
         std::fs::create_dir(repo.path().join("member")).expect("member");
         std::fs::write(repo.path().join(".git/HEAD"), "garbage\n").expect("corrupt HEAD");
         assert_eq!(
-            get_git_status(repo.path(), repo.path(), &resolve_head_state(repo.path())),
+            get_git_status(
+                repo.path(),
+                repo.path(),
+                &branches::resolve_head_state(repo.path())
+            ),
             GitStatus::Unreadable
         );
         assert_eq!(
             get_git_status(
                 &repo.path().join("member"),
                 repo.path(),
-                &resolve_head_state(repo.path())
+                &branches::resolve_head_state(repo.path())
             ),
             GitStatus::Unreadable
         );
@@ -1077,7 +901,11 @@ bisect_all=13
     }
 
     fn status_of(project_dir: &Path, repo_root: &Path) -> GitStatus {
-        get_git_status(project_dir, repo_root, &resolve_head_state(repo_root))
+        get_git_status(
+            project_dir,
+            repo_root,
+            &branches::resolve_head_state(repo_root),
+        )
     }
 
     #[test]
@@ -1164,7 +992,7 @@ bisect_all=13
         let refs = CheckoutRefs::get(repo.path(), &ResolvedBranch::NotFound).expect("refs");
         info.apply_refs(refs);
 
-        assert_eq!(info.head.branch_name(), Some("feature"));
+        assert_eq!(info.head.branch_name(), HeadBranch::Named("feature"));
         assert_eq!(info.status, GitStatus::Modified);
     }
 
@@ -1197,6 +1025,8 @@ bisect_all=13
         std::fs::write(corrupt.path().join(".git/HEAD"), "garbage\n").expect("corrupt HEAD");
         let info = CheckoutInfo::get(corrupt.path(), &ResolvedBranch::Named("main".into()))
             .expect("checkout");
+        assert_eq!(info.head, HeadState::Unreadable);
+        assert_eq!(info.head.branch_name(), HeadBranch::Unreadable);
         assert_eq!(info.status, GitStatus::Unreadable);
         assert_eq!(info.last_commit, CommitDate::Unreadable);
         assert_eq!(info.primary_tracked_ref, TrackedRef::Unreadable);
@@ -1300,7 +1130,9 @@ bisect_all=13
     fn missing_comparison_ref_is_an_error() {
         let repo = tempfile::tempdir().expect("fixture");
         crate::test_support::init_git_repo(repo.path());
-        assert!(parse_ahead_behind(repo.path(), "HEAD...nope", "missing_ref_test").is_err());
+        assert!(
+            support::parse_ahead_behind(repo.path(), "HEAD...nope", "missing_ref_test").is_err()
+        );
     }
 
     #[test]

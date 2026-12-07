@@ -70,6 +70,21 @@ A trait, type or macro output with a snake_case name therefore keeps its import.
 The module check and the function check share it.
 A glob or grouped `pub use` is not followed, so an import through one is kept.
 
+`ModuleResolver` in `fixes/prefer_module_import/support.rs` resolves names in the
+module namespace. A re-export of a module resolves to that module. A re-export
+of a function or type resolves to `ModuleResolution::NotModule`. Names compare
+without the raw identifier prefix, so `r#outer` and `outer` match.
+
+Each `ModuleBinding { parent, name }` has a set of declared module candidates.
+A `ModuleResolutionPass` computes each binding once. A cycle reads the known
+candidates. A pass repeats only when a binding read during a cycle gains
+candidates. The finite set of declared modules bounds this growth. The result
+is independent of lookup order.
+
+For example, mend can rewrite `use super::reachability::reachability;` as
+`use super::reachability;` and qualify the call as
+`reachability::reachability(...)`. The type import remains separate.
+
 `fixes/imports/gate_tracking.rs` supplies `gate_tracking_visit!`.
 It collects enclosing cfg attributes from items, parameters, fields, generics, patterns, and attribute-bearing expressions.
 Both imports-at-top and inline-path fixes use it.

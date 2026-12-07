@@ -18,7 +18,11 @@ pub(crate) const COVERAGE_SUBCOMMAND: &str = "coverage";
 pub(crate) const FINDING_APPROVALS_FLAG: &str = "--approvals";
 /// The flag that selects a base commit for finding footprint searches.
 pub(crate) const FINDING_BASE_FLAG: &str = "--base";
+/// Request rename admission and applied proofs without a footprint.
+pub(crate) const FINDING_RENAME_ONLY_FLAG: &str = "--rename-only";
 pub(crate) const FINDING_RENAME_POLICY_FLAG: &str = "--rename-policy";
+/// Select the target commit for rename admission and rename applied proofs.
+pub(crate) const FINDING_RENAME_TARGET_FLAG: &str = "--rename-target";
 pub(crate) const FINDING_RULES_FLAG: &str = "--rules";
 /// The subcommand argument that Cargo inserts.
 pub(crate) const STYLE_SUBCOMMAND: &str = "style";
@@ -93,6 +97,13 @@ pub(crate) const PUNCTUATION_PAIRS: [[char; 2]; 9] = [
 pub(crate) const PUNCTUATION_SINGLES: &str = "{}()[];:,.<>!&|+*/%=-?#@'$^~";
 /// The token value that the Python reader gives a block comment with no end.
 pub(crate) const UNTERMINATED_COMMENT: &str = "unterminated comment";
+
+// retained proof reads
+/// Source text bytes that each cache can keep. Parsed data derives from those bytes.
+pub(crate) const PROOF_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const RAW_BLOB_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const SITE_PROOF_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const TREE_BYTES: usize = 32 * 1024 * 1024;
 
 // revision display
 pub(crate) const SHORT_COMMIT_WIDTH: usize = 7;
@@ -176,8 +187,8 @@ pub(crate) const SELECT_HISTORY: &str = "SELECT folders FROM document_histories 
      WHERE document = ?1 AND program_version = ?2 AND refs = ?3";
 pub(crate) const INSERT_HISTORY: &str = "INSERT OR REPLACE INTO document_histories \
      (document, program_version, refs, folders) VALUES (?1, ?2, ?3, ?4)";
-pub(crate) const SELECT_MEMOS: &str = "SELECT finding_id, memo_key, tip, reads, result FROM follow_memos \
-     WHERE unit = ?1 AND program_version = ?2";
+pub(crate) const SELECT_MEMO: &str = "SELECT memo_key, tip, reads, result FROM follow_memos \
+     WHERE unit = ?1 AND program_version = ?2 AND finding_id = ?3";
 pub(crate) const SELECT_MEMO_IDS: &str = "SELECT finding_id FROM follow_memos WHERE unit = ?1";
 pub(crate) const DELETE_MEMO: &str = "DELETE FROM follow_memos WHERE unit = ?1 AND finding_id = ?2";
 pub(crate) const INSERT_MEMO: &str = "INSERT INTO follow_memos \

@@ -26,8 +26,10 @@ use super::CiData;
 use super::data::CiEmptyState;
 use crate::ci;
 use crate::ci::CiJob;
+use crate::ci::CiJobTiming;
 use crate::ci::CiRun;
 use crate::ci::CiStatus;
+use crate::constants::CI_DURATION_UNAVAILABLE;
 use crate::tui::columns::ColumnSpec;
 use crate::tui::columns::ColumnWidths;
 use crate::tui::constants::CI_TIMESTAMP_WIDTH;
@@ -111,7 +113,7 @@ fn infer_ci_columns(runs: &[CiRun]) -> Vec<CiJobColumn> {
     let mut cols: Vec<CiJobColumn> = Vec::new();
     for run in runs {
         for job in &run.jobs {
-            let runtime = job.duration_secs.unwrap_or(0);
+            let runtime = job.timing.seconds().unwrap_or(0);
             if let Some(existing_ci_job_column) = cols.iter_mut().find(|col| col.name == job.name) {
                 existing_ci_job_column.max_runtime_s =
                     existing_ci_job_column.max_runtime_s.max(runtime);
@@ -267,7 +269,10 @@ fn ci_metric_cell(
         spans.push(Span::styled(duration.to_string(), style));
         spans.push(Span::styled(" ".repeat(CI_STATUS_GAP_WIDTH), style));
     }
-    spans.push(Span::styled(status.icon().to_string(), style));
+    spans.push(Span::styled(
+        render::ci_status_glyph(status).to_string(),
+        style,
+    ));
     Cell::from(Line::from(spans).alignment(Alignment::Right))
 }
 
@@ -295,11 +300,19 @@ fn ci_column_data(run: &CiRun, col: &CiDisplayColumn) -> Option<CiColumnData> {
         CiDisplayColumn::Job(name) => {
             let job = run.jobs.iter().find(|job| &job.name == name)?;
             Some(CiColumnData {
-                duration: job.duration.clone(),
+                duration: ci_job_duration(&job.timing),
                 status:   job.ci_status,
             })
         },
         CiDisplayColumn::Other { jobs } => ci_other_column_data(run, jobs),
+    }
+}
+
+fn ci_job_duration(timing: &CiJobTiming) -> String {
+    match timing {
+        CiJobTiming::Measured(seconds) => ci::format_secs(*seconds),
+        CiJobTiming::Unavailable => CI_DURATION_UNAVAILABLE.to_string(),
+        CiJobTiming::CachedText(text) => text.clone(),
     }
 }
 
@@ -315,8 +328,9 @@ fn ci_other_column_data(run: &CiRun, jobs: &[String]) -> Option<CiColumnData> {
 
     let duration_secs = other_jobs
         .iter()
-        .try_fold(0_u64, |total, job| Some(total + job.duration_secs?));
-    let duration = duration_secs.map_or_else(|| "—".to_string(), ci::format_secs);
+        .try_fold(0_u64, |total, job| Some(total + job.timing.seconds()?));
+    let duration =
+        duration_secs.map_or_else(|| CI_DURATION_UNAVAILABLE.to_string(), ci::format_secs);
 
     Some(CiColumnData {
         duration,
@@ -528,7 +542,7 @@ fn ci_status_glyph_width() -> usize {
         CiStatus::Skipped,
     ]
     .into_iter()
-    .map(|status| status.icon().width())
+    .map(|status| render::ci_status_glyph(status).width())
     .max()
     .unwrap_or(0)
 }
@@ -603,7 +617,7 @@ fn ci_total_seconds(run: &CiRun) -> Option<u64> {
         run.wall_clock_secs
     } else {
         run.jobs.iter().try_fold(0_u64, |total, job| {
-            Some(total.saturating_add(job.duration_secs?))
+            Some(total.saturating_add(job.timing.seconds()?))
         })
     }
 }
@@ -1212,6 +1226,7 @@ mod tests {
     use super::constraint_width;
     use super::infer_ci_columns;
     use crate::ci::CiJob;
+    use crate::ci::CiJobTiming;
     use crate::ci::CiRun;
     use crate::ci::CiStatus;
     use crate::ci::FetchStatus;
@@ -1251,11 +1266,36 @@ mod tests {
 
     fn ci_job(name: &str, seconds: u64, status: CiStatus) -> CiJob {
         CiJob {
-            name:          name.to_string(),
-            ci_status:     status,
-            duration:      crate::ci::format_secs(seconds),
-            duration_secs: Some(seconds),
+            name:      name.to_string(),
+            ci_status: status,
+            timing:    CiJobTiming::Measured(seconds),
         }
+    }
+
+    #[test]
+    fn ci_job_durations_keep_cache_fields_and_legacy_text() -> anyhow::Result<()> {
+        let mut cached_run = serde_json::to_value(ci_run_with_jobs(Vec::new()))?;
+        cached_run["jobs"] = serde_json::json!([
+            {"name": "old", "ci_status": "passed", "duration": "unknown"},
+            {"name": "empty", "ci_status": "skipped", "duration": "—", "duration_secs": null},
+            {"name": "timed", "ci_status": "passed", "duration": " 0s", "duration_secs": 0},
+        ]);
+        let run: CiRun = serde_json::from_value(cached_run)?;
+
+        for (name, expected) in [("old", "unknown"), ("empty", "—"), ("timed", " 0s")] {
+            let column = CiDisplayColumn::Job(name.to_string());
+            let data = ci_column_data(&run, &column).expect("cached job should exist");
+            assert_eq!(data.duration, expected);
+        }
+
+        let jobs = &serde_json::to_value(&run)?["jobs"];
+        assert_eq!(jobs[0]["duration"], "unknown");
+        assert_eq!(jobs[0]["duration_secs"], serde_json::Value::Null);
+        assert_eq!(jobs[1]["duration"], "—");
+        assert_eq!(jobs[1]["duration_secs"], serde_json::Value::Null);
+        assert_eq!(jobs[2]["duration"], " 0s");
+        assert_eq!(jobs[2]["duration_secs"], 0);
+        Ok(())
     }
 
     #[test]

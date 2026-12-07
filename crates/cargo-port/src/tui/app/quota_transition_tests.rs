@@ -11,6 +11,7 @@ use crate::project::RemoteInfo;
 use crate::project::RemoteKind;
 use crate::project::RemoteList;
 use crate::project::RepoInfo;
+use crate::project::RepositoryDescription;
 use crate::project::ResolvedBranch;
 use crate::project::TrackedRef;
 use crate::project::WorkflowPresence;
@@ -140,7 +141,7 @@ fn github_stars_recover_from_one_shared_outage_message() -> anyhow::Result<()> {
         BackgroundMsg::RepoMeta {
             path:        path.clone(),
             stars:       0,
-            description: None,
+            description: RepositoryDescription::NotProvided,
         },
     )?;
     for (message, expected) in [
@@ -160,7 +161,7 @@ fn github_stars_recover_from_one_shared_outage_message() -> anyhow::Result<()> {
             BackgroundMsg::RepoMeta {
                 path,
                 stars: 42,
-                description: None,
+                description: RepositoryDescription::NotProvided,
             },
             "42",
         ),

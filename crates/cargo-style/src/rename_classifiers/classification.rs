@@ -1,6 +1,8 @@
 //! Recognize the file and name changes authorized by a finding.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::path::PathBuf;
 
 use fancy_regex::Error;
 use fancy_regex::Regex;
@@ -9,7 +11,7 @@ use super::constants::CASE_INSENSITIVE_RUST_FILE;
 use super::constants::MOVE_DESTINATION;
 use super::constants::PYTHON_SPACE;
 use super::file_rename;
-use super::file_rename::FileMoveApproval;
+use super::file_rename::FileMoveParse;
 use super::file_rename::FileRenamePlan;
 use super::qualified_rename::QualifiedRename;
 use super::qualified_rename::QualifiedRenameApproval;
@@ -36,9 +38,9 @@ impl<'a> RenameIntent<'a> {
             return Self::OtherKind;
         }
         match FileRenamePlan::read(path, edit) {
-            FileMoveApproval::Approved(plan) => return Self::FileMoves(plan),
-            FileMoveApproval::Rejected => return Self::Unparsed,
-            FileMoveApproval::Unapproved => {},
+            FileMoveParse::Parsed(plan) => return Self::FileMoves(plan),
+            FileMoveParse::Invalid => return Self::Unparsed,
+            FileMoveParse::NotFileMove => {},
         }
         let target = item_target(&edit.after);
         if target && !item_target(&edit.before) {
@@ -101,17 +103,16 @@ impl RenameClassifiers {
             return Ok(Vec::new());
         }
         let folder = Path::new(path).parent().unwrap_or_else(|| Path::new(""));
+        let mut seen = HashSet::new();
         self.split_destination
             .captures_iter(&edit.after)
             .filter_map(|matched| match matched {
-                Ok(matched) => matched.get(1).map(|name| {
-                    let name = name.as_str();
-                    Ok(if name.contains('/') {
-                        name.to_owned()
-                    } else {
-                        folder.join(name).to_string_lossy().into_owned()
-                    })
-                }),
+                Ok(matched) => {
+                    let name = matched.get(1)?.as_str();
+                    let destination = split_destination(folder, name);
+                    seen.insert(destination.clone())
+                        .then(|| Ok(destination.to_string_lossy().into_owned()))
+                },
                 Err(error) => Some(Err(error)),
             })
             .collect()
@@ -124,7 +125,9 @@ impl RenameClassifiers {
     ) -> Result<FindingChange<'a>, Error> {
         match edit.kind {
             FindingKind::Rename => {
-                if let FileMoveApproval::Approved(plan) = FileRenamePlan::read(path, edit) {
+                if let FileMoveParse::Parsed(plan) = FileRenamePlan::read(path, edit)
+                    && !plan.has_reused_paths()
+                {
                     return Ok(FindingChange::FileMoves(plan));
                 }
                 if let QualifiedRenameApproval::Approved(rename) = QualifiedRename::read(edit) {
@@ -160,6 +163,26 @@ impl RenameClassifiers {
     }
 }
 
+fn split_destination(folder: &Path, name: &str) -> PathBuf {
+    let Some((first, _)) = name.split_once('/') else {
+        return folder.join(name);
+    };
+    let source = folder.ancestors().find(|path| path.ends_with("src"));
+    if let Some(crate_folder) = source.and_then(Path::parent)
+        && matches!(first, "src" | "tests" | "benches" | "examples")
+    {
+        return crate_folder.join(name);
+    }
+    if let Some(ancestor) = folder
+        .ancestors()
+        .find(|path| path.ends_with(first))
+        .and_then(Path::parent)
+    {
+        return ancestor.join(name);
+    }
+    source.map_or_else(|| PathBuf::from(name), |source| source.join(name))
+}
+
 fn item_target(edit: &str) -> bool {
     let target = edit.trim_matches(tokenizer::python_space);
     let mut components = target.strip_prefix("::").unwrap_or(target).rsplit("::");
@@ -189,4 +212,40 @@ pub(crate) fn stem(path: &str) -> &str {
         .file_stem()
         .and_then(|name| name.to_str())
         .unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use fancy_regex::Error;
+
+    use super::RenameClassifiers;
+    use crate::ledger_read::FindingEdit;
+    use crate::ledger_read::FindingKind;
+
+    #[test]
+    fn split_destinations_keep_the_first_resolved_path() -> Result<(), Error> {
+        let edit = FindingEdit {
+            kind: FindingKind::Restructure,
+            before: String::new(),
+            after: concat!(
+                "Move Item to helper.rs. Move Item to project/helper.rs. Move Item to src/scan.rs. ",
+                "Move Item to tests/check.rs. Move Item to benches/check.rs. Move Item to examples/check.rs. ",
+                "Move Item to cargo-port/src/root.rs. Move Item to scan/other.rs.",
+            ).to_owned(),
+        };
+        assert_eq!(
+            RenameClassifiers::new()?
+                .split_destinations("crates/cargo-port/src/project/info.rs", &edit)?,
+            [
+                "crates/cargo-port/src/project/helper.rs",
+                "crates/cargo-port/src/scan.rs",
+                "crates/cargo-port/tests/check.rs",
+                "crates/cargo-port/benches/check.rs",
+                "crates/cargo-port/examples/check.rs",
+                "crates/cargo-port/src/root.rs",
+                "crates/cargo-port/src/scan/other.rs",
+            ]
+        );
+        Ok(())
+    }
 }

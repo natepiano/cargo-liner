@@ -31,6 +31,7 @@ use crate::scan::BackgroundMsg;
 use crate::tui::app::App;
 use crate::tui::dismiss_target::DismissTarget;
 use crate::tui::finder;
+use crate::tui::finder::FinderTarget;
 use crate::tui::input;
 use crate::tui::interaction;
 use crate::tui::interaction::ClickMode;
@@ -305,27 +306,25 @@ fn finder_offers_each_binary_by_name_and_selects_its_row() -> anyhow::Result<()>
     let mut fixture =
         TargetFixture::with_binaries(false, FixtureBinaries::Named(&["serve", "migrate"]))?;
     input::open_finder(&mut fixture.app);
-    // The fixture package has no examples or benches, so every target result is a binary.
     let binary_names: Vec<_> = fixture
         .app
         .project_list
         .finder
         .index
         .iter()
-        .filter(|item| item.target_name.is_some())
-        .map(|item| (item.display_name.as_str(), item.target_name.as_deref()))
+        .filter_map(|item| match &item.target {
+            FinderTarget::Binary { name } => Some((item.display_name.as_str(), name.as_str())),
+            _ => None,
+        })
         .collect();
-    assert_eq!(
-        binary_names,
-        [("migrate", Some("migrate")), ("serve", Some("serve"))]
-    );
+    assert_eq!(binary_names, [("migrate", "migrate"), ("serve", "serve")]);
     let item = fixture
         .app
         .project_list
         .finder
         .index
         .iter()
-        .position(|item| item.target_name.as_deref() == Some("serve"))
+        .position(|item| matches!(&item.target, FinderTarget::Binary { name } if name == "serve"))
         .context("indexed serve binary")?;
     fixture.app.project_list.finder.results = vec![item];
     finder::dispatch_finder_action(FinderAction::Activate, &mut fixture.app);
@@ -466,7 +465,7 @@ fn finder_target_selection_uses_the_selected_owner_and_holds_deleted_targets() -
         .finder
         .index
         .iter()
-        .position(|item| item.target_name.as_deref() == Some("zeta"))
+        .position(|item| matches!(&item.target, FinderTarget::Binary { name } if name == "zeta"))
         .context("indexed member target")?;
     fixture.app.project_list.finder.results = vec![item];
     finder::dispatch_finder_action(FinderAction::Activate, &mut fixture.app);
@@ -484,7 +483,7 @@ fn finder_target_selection_uses_the_selected_owner_and_holds_deleted_targets() -
         .finder
         .index
         .iter()
-        .position(|item| item.target_name.as_deref() == Some("zeta"))
+        .position(|item| matches!(&item.target, FinderTarget::Binary { name } if name == "zeta"))
         .context("saved member target")?;
     fixture.app.project_list.finder.results = vec![item];
     fixture.delete(1)?;

@@ -2,6 +2,8 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "../src/stage_times_constants.rs"]
+mod stage_times_constants;
 #[path = "support/parity.rs"]
 mod support;
 
@@ -14,6 +16,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
+use std::time::Duration;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
@@ -25,7 +28,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
+use stage_times_constants::STAGE_TIMES_ENV;
+use stage_times_constants::STAGE_TIMES_SCHEMA;
 use support::ParityCheckout;
+use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
@@ -33,15 +39,55 @@ use support::parity_checkout;
 use support::process::start;
 
 const ORACLE: &[u8] = include_bytes!("next/oracle.py");
+const GIT_REPLAY_DELAY: Duration = Duration::from_secs(2);
+const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
+
+#[derive(Deserialize)]
+struct StageReport {
+    schema:        u32,
+    total_seconds: f64,
+    stages:        Vec<StageTime>,
+}
+
+#[derive(Deserialize)]
+struct StageTime {
+    name:    String,
+    seconds: f64,
+}
+
+#[derive(Debug)]
+enum ProgramRecordFormat {
+    WithKind,
+    Legacy,
+}
 
 #[derive(Deserialize)]
 struct NextCase {
-    name:         String,
-    unit:         String,
+    name:           String,
+    unit:           String,
     #[serde(default)]
-    staff_source: StaffSource,
+    staff_source:   StaffSource,
+    decisions_read: Option<Vec<DecisionRead>>,
     #[serde(flatten)]
-    expected:     ExpectedResult,
+    expected:       ExpectedResult,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+struct DecisionRead {
+    path:       String,
+    sha256:     String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    store:      Option<String>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    production: Option<String>,
+    source:     DecisionReadSource,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DecisionReadSource {
+    Scan,
+    Direct,
 }
 
 #[derive(Default, Deserialize)]
@@ -239,7 +285,7 @@ struct SiteCoordinate {
 }
 
 struct DecisionReplay<'a> {
-    checkout: &'a Path,
+    checkout: &'a ParityPython,
     root:     &'a Path,
     case:     &'a Path,
 }
@@ -262,10 +308,190 @@ enum DecisionReplayEffect<'a> {
 enum Entry {
     Directory,
     File(Vec<u8>),
+    Symlink(PathBuf),
 }
 
 #[test]
 fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
+
+#[test]
+fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
+    let fixture = fixture_tempdir("cargo-style-next-timing-");
+    let root = fixture.path();
+    let reports = root.join("reports");
+    fs::create_dir(&reports)?;
+    let unset = root.join("unset-state");
+    let empty = root.join("empty-state");
+    let timed = root.join("timed-state");
+    let fresh_stores = [unset.as_path(), empty.as_path(), timed.as_path()];
+    let mut refusal = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    refusal.current_dir(&reports).arg("next");
+    check_stage_report(
+        &mut refusal,
+        &reports,
+        fresh_stores,
+        1,
+        &["request", "reply"],
+    )?;
+
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
+        return Ok(());
+    };
+    let cases = oracle_cases(&checkout, root, "selected")?;
+    let selected = cases
+        .iter()
+        .find(|case| case.name == "new-read")
+        .ok_or("no new-read case")?;
+    let directory = root.join(&selected.name);
+    let mut command = next_command(root, &directory, &selected.unit, StaffSource::Local)?;
+    install_replay_git_wrapper(&mut command, root, &directory.join("repo"))?;
+    check_stage_report(
+        &mut command,
+        &reports,
+        fresh_stores,
+        0,
+        &["request", "ledger", "git", "cache", "selection", "reply"],
+    )?;
+
+    let answers = StoredAnswers {
+        root,
+        directory: &directory,
+        unit: &selected.unit,
+        store: &timed,
+    };
+    answers.mark_reply()?;
+    command.env("FIXTURE_GIT_DELAY", GIT_REPLAY_DELAY.as_secs().to_string());
+    for format in [ProgramRecordFormat::WithKind, ProgramRecordFormat::Legacy] {
+        if matches!(format, ProgramRecordFormat::Legacy) {
+            answers.remove_saved_program_kinds()?;
+        }
+        let (stored, report) = check_stage_report(
+            &mut command,
+            &reports,
+            [&timed; 3],
+            0,
+            &["request", "ledger", "git", "cache", "reply"],
+        )?;
+        assert_eq!(stored, STORED_MARK_LINE, "{format:?}");
+        let stages: BTreeMap<_, _> = report
+            .stages
+            .iter()
+            .map(|stage| (stage.name.as_str(), stage.seconds))
+            .collect();
+        let delay = GIT_REPLAY_DELAY.as_secs_f64();
+        assert!(stages["git"] >= delay, "{format:?}: {stages:?}");
+        assert!(stages["cache"] < delay, "{format:?}: {stages:?}");
+    }
+    Ok(())
+}
+
+fn install_replay_git_wrapper(
+    command: &mut FixtureCommand,
+    root: &Path,
+    repo: &Path,
+) -> TestResult<()> {
+    let bin = root.join("replay-git");
+    fs::create_dir(&bin)?;
+    let git = bin.join("git");
+    fs::write(
+        &git,
+        format!(
+            r#"#!/bin/sh
+export PATH="$FIXTURE_GIT_PATH"
+if [ -n "${{FIXTURE_GIT_DELAY:-}}" ] && [ -n "${{{STAGE_TIMES_ENV}:-}}" ] &&
+    [ "$#" -eq 3 ] && [ "$1" = "-C" ] && [ "$2" = "$FIXTURE_REPLAY_REPO" ] && [ "$3" = "remote" ]; then
+    sleep "$FIXTURE_GIT_DELAY" || exit
+fi
+exec git "$@"
+"#
+        ),
+    )?;
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700))?;
+    let path = env::var_os("PATH").ok_or("PATH is unset")?;
+    let search_path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
+    command
+        .env("PATH", search_path)
+        .env("FIXTURE_GIT_PATH", path)
+        .env("FIXTURE_REPLAY_REPO", repo)
+        .env_remove("FIXTURE_GIT_DELAY");
+    Ok(())
+}
+
+fn check_stage_report(
+    command: &mut FixtureCommand,
+    reports: &Path,
+    [unset, empty, timed_store]: [&Path; 3],
+    exit_code: i32,
+    active: &[&str],
+) -> TestResult<(Vec<u8>, StageReport)> {
+    let baseline = start(
+        command
+            .env_remove(STAGE_TIMES_ENV)
+            .env(STATE_DIRECTORY, unset),
+    )?
+    .wait_with_output()?;
+    assert_eq!(fs::read_dir(reports)?.count(), 0);
+    let empty =
+        start(command.env(STAGE_TIMES_ENV, "").env(STATE_DIRECTORY, empty))?.wait_with_output()?;
+    assert_eq!(fs::read_dir(reports)?.count(), 0);
+    assert_eq!(baseline.status, empty.status);
+    assert_eq!(baseline.stdout, empty.stdout);
+    assert_eq!(baseline.stderr, empty.stderr);
+
+    let mut child = start(
+        command
+            .env(STAGE_TIMES_ENV, reports)
+            .env(STATE_DIRECTORY, timed_store),
+    )?;
+    let pid = child.child_mut().id();
+    let timed = child.wait_with_output()?;
+    assert_eq!(
+        timed.status.code(),
+        Some(exit_code),
+        "{}",
+        String::from_utf8_lossy(&timed.stderr)
+    );
+    assert_eq!(baseline.status, timed.status);
+    assert_eq!(baseline.stdout, timed.stdout);
+    assert_eq!(baseline.stderr, timed.stderr);
+
+    let path = reports.join(format!("cargo-style-{pid}.json"));
+    let report: StageReport = serde_json::from_slice(&fs::read(&path)?)?;
+    fs::remove_file(path)?;
+    assert_eq!(fs::read_dir(reports)?.count(), 0);
+    assert_eq!(report.schema, STAGE_TIMES_SCHEMA);
+    let names: Vec<_> = report
+        .stages
+        .iter()
+        .map(|stage| stage.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "request",
+            "ledger",
+            "git",
+            "cache",
+            "facts",
+            "selection",
+            "reply"
+        ]
+    );
+    assert!(report.total_seconds > 0.0);
+    for stage in &report.stages {
+        assert!(stage.seconds >= 0.0, "negative time in {}", stage.name);
+        if active.contains(&stage.name.as_str()) {
+            assert!(stage.seconds > 0.0, "no time in {}", stage.name);
+        }
+    }
+    let stage_sum = report.stages.iter().map(|stage| stage.seconds).sum::<f64>();
+    assert!(
+        (stage_sum - report.total_seconds).abs() <= STAGE_ROUNDING_TOLERANCE_SECONDS,
+        "stages sum to {stage_sum}, total is {}",
+        report.total_seconds,
+    );
+    Ok((timed.stdout, report))
+}
 
 #[test]
 fn next_reads_read_windows_and_crate_targets() -> TestResult<()> { compare_group("phase-read") }
@@ -402,6 +628,16 @@ fn next_waits_for_a_queued_proposal_reference_added_on_main() -> TestResult<()> 
 }
 
 #[test]
+fn refused_queued_renames_do_not_block_on_checkpoint_or_sync() -> TestResult<()> {
+    compare_group("refused-queued-renames")
+}
+
+#[test]
+fn next_refuses_invalid_rename_plans_during_selection_and_cleanup() -> TestResult<()> {
+    compare_groups(["queued-rename-reused-path", "queued-rename-cleanup"])
+}
+
+#[test]
 fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
     compare_group("waiver-releases-rank")
 }
@@ -409,6 +645,11 @@ fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
 #[test]
 fn next_waits_for_a_reserved_split_destination_named_in_the_finding() -> TestResult<()> {
     compare_group("reserved-split-destination")
+}
+
+#[test]
+fn next_waits_for_structure_at_crate_source_relative_split_destinations() -> TestResult<()> {
+    compare_group("split-destinations-structure")
 }
 
 #[test]
@@ -526,7 +767,7 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-decision-stores-");
@@ -586,6 +827,45 @@ fn next_checks_legacy_decision_store_ownership() -> TestResult<()> {
 }
 
 #[test]
+fn next_reads_former_decision_store_without_production_document() -> TestResult<()> {
+    compare_group("former-decision-store-without-document")
+}
+
+#[test]
+fn next_reads_queued_decision_outside_the_stores() -> TestResult<()> {
+    compare_group("queued-decision-outside-stores")
+}
+
+#[test]
+fn next_scans_queued_decision_named_dot_md() -> TestResult<()> {
+    compare_group("queued-decision-named-dot-md")
+}
+
+#[test]
+fn next_skips_symlinked_archive_subdirectories() -> TestResult<()> {
+    compare_group("linked-decision-archive")
+}
+
+#[test]
+fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> {
+    compare_group("relative-decision-store")
+}
+
+#[test]
+fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
+        return Ok(());
+    };
+    let fixture = fixture_tempdir("cargo-style-decision-work-tree-");
+    let root = fixture.path();
+    for case in oracle_cases(&checkout, root, "relative-decision-store")? {
+        let work_tree = root.join(&case.name).join("repo");
+        compare_case_with_work_tree(&checkout, root, case, Some(&work_tree))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn next_keeps_legacy_decisions_when_staff_has_a_visitor() -> TestResult<()> {
     compare_group("visitor-staff")
 }
@@ -625,7 +905,7 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 
 #[test]
 fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-next-");
@@ -1319,13 +1599,78 @@ impl StoredAnswers<'_> {
     }
 }
 
+#[test]
+fn follow_memo_keeps_outside_refusal_evidence() -> TestResult<()> {
+    with_follow_memo_case("left-missing-declaration", |answers| {
+        let reply: Value = serde_json::from_slice(&answers.next_without_store()?.stdout)?;
+        let notes = reply["notes"].as_array().ok_or("no follow notes")?;
+        let note = notes
+            .iter()
+            .find(|note| note["kind"] == "follow")
+            .ok_or("no follow note")?;
+        assert_eq!(
+            note["outcome"]["declaration"]["status"],
+            "declaration_gone_from_file"
+        );
+        assert_eq!(note["outside_refusal"]["proof"]["status"], "not_proven");
+        let database = answers.database()?;
+        let stored: Vec<u8> =
+            database.query_row("SELECT result FROM follow_memos", [], |row| row.get(0))?;
+        let memo: Value = serde_json::from_slice(&stored)?;
+        let refusal = &memo["outside_refusal"];
+        let mut note_proof = refusal["proof"].clone();
+        if let Some(items) = refusal["proof"]["candidates"]["items"].as_array() {
+            let mut check_counts = BTreeMap::<&str, usize>::new();
+            let mut no_checks = 0;
+            for item in items {
+                let checks = item["checks"].as_array().ok_or("no candidate checks")?;
+                no_checks += usize::from(checks.is_empty());
+                let distinct_checks = checks
+                    .iter()
+                    .map(|check| check.as_str().ok_or("invalid candidate check"))
+                    .collect::<Result<BTreeSet<_>, _>>()?;
+                for check in distinct_checks {
+                    *check_counts.entry(check).or_default() += 1;
+                }
+            }
+            note_proof["candidates"] = json!({
+                "kind": "examined_candidates",
+                "total": items.len(),
+                "passed": no_checks,
+                "check_counts": check_counts,
+                "no_checks": no_checks,
+            });
+        } else {
+            assert_eq!(note_proof["candidates"]["kind"], "no_candidates");
+        }
+        assert_eq!(note_proof, note["outside_refusal"]["proof"]);
+        assert!(refusal.get("summary").is_none());
+        database.execute(
+            "UPDATE follow_memos SET result = CAST(
+                 json_set(CAST(result AS TEXT), '$.outside_refusal.summary', 'stale summary')
+                 AS BLOB
+             )",
+            [],
+        )?;
+        drop(database);
+        answers.check_follow_memo(FollowMemoResult::Reused)
+    })
+}
+
 fn with_follow_memo(check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    with_follow_memo_case("followed-rename-new-build-time", check)
+}
+
+fn with_follow_memo_case(
+    group: &str,
+    check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>,
+) -> TestResult<()> {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-follow-memo-");
     let root = fixture.path();
-    let case = oracle_cases(&checkout, root, "followed-rename-new-build-time")?
+    let case = oracle_cases(&checkout, root, group)?
         .into_iter()
         .next()
         .ok_or("no follow fixture")?;
@@ -1564,11 +1909,7 @@ impl StoredAnswers<'_> {
 
     /// Replace the stored reply with a mark, and prove that the next request returns the mark.
     fn assert_stored_answer_is_the_reply(&self) -> TestResult<()> {
-        let marked = self.database()?.execute(
-            "UPDATE next_answers SET reply = CAST(?1 AS BLOB) WHERE unit = ?2",
-            [STORED_MARK, self.unit],
-        )?;
-        assert_eq!(marked, 1, "one stored answer for {}", self.unit);
+        self.mark_reply()?;
         let output = self.next(self.unit)?;
         assert_eq!(
             output.stdout,
@@ -1576,6 +1917,40 @@ impl StoredAnswers<'_> {
             "the stored answer: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        Ok(())
+    }
+
+    fn mark_reply(&self) -> TestResult<()> {
+        let marked = self.database()?.execute(
+            "UPDATE next_answers SET reply = CAST(?1 AS BLOB) WHERE unit = ?2",
+            [STORED_MARK, self.unit],
+        )?;
+        assert_eq!(marked, 1, "one stored answer for {}", self.unit);
+        Ok(())
+    }
+
+    fn remove_saved_program_kinds(&self) -> TestResult<()> {
+        let database = self.database()?;
+        let reads: String = database.query_row(
+            "SELECT reads FROM next_answers WHERE unit = ?1",
+            [self.unit],
+            |row| row.get(0),
+        )?;
+        let mut reads: Value = serde_json::from_str(&reads)?;
+        for read in reads["outside"]
+            .as_array_mut()
+            .ok_or("no saved outside reads")?
+        {
+            if read["read"] == "program"
+                && let Some(fields) = read.as_object_mut()
+            {
+                let _ = fields.remove("kind");
+            }
+        }
+        let _ = database.execute(
+            "UPDATE next_answers SET reads = ?1 WHERE unit = ?2",
+            [serde_json::to_string(&reads)?.as_str(), self.unit],
+        )?;
         Ok(())
     }
 
@@ -1687,7 +2062,7 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = fixture_tempdir("cargo-style-next-");
@@ -1699,7 +2074,7 @@ fn compare_group(group: &str) -> TestResult<()> {
 }
 
 /// Build the fixtures of one oracle group under `root` and return its cases.
-fn oracle_cases(checkout: &Path, root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
+fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
     fs::create_dir(root.join("home"))?;
     let output = output_with_input(
         oracle_command(checkout, root)?
@@ -1721,12 +2096,11 @@ fn oracle_cases(checkout: &Path, root: &Path, group: &str) -> TestResult<Vec<Nex
     Ok(cases)
 }
 
-fn oracle_command(checkout: &Path, root: &Path) -> TestResult<FixtureCommand> {
+fn oracle_command(checkout: &ParityPython, root: &Path) -> TestResult<FixtureCommand> {
     let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let helpers = env::join_paths([tests.join("queue"), tests.join("oracle")])?;
-    let mut command = FixtureCommand::new(checkout.join("scripts/lib/py"));
+    let mut command = checkout.command();
     command
-        .current_dir(checkout)
         .env("HOME", root.join("home"))
         .env("XDG_CACHE_HOME", root.join("python-cache"))
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))
@@ -1740,20 +2114,25 @@ fn oracle_command(checkout: &Path, root: &Path) -> TestResult<FixtureCommand> {
     Ok(command)
 }
 
-fn compare_case(checkout: &Path, root: &Path, case: NextCase) -> TestResult<()> {
+fn compare_case(checkout: &ParityPython, root: &Path, case: NextCase) -> TestResult<()> {
+    compare_case_with_work_tree(checkout, root, case, None)
+}
+
+fn compare_case_with_work_tree(
+    checkout: &ParityPython,
+    root: &Path,
+    case: NextCase,
+    git_work_tree: Option<&Path>,
+) -> TestResult<()> {
     let NextCase {
         name,
         unit,
         staff_source,
+        decisions_read,
         expected,
     } = case;
     let directory = root.join(&name);
-    let mut before = BTreeMap::new();
-    read_entries(&directory, &mut before)?;
-    let output = run_next(root, &directory, &unit, staff_source)?;
-    let mut after = BTreeMap::new();
-    read_entries(&directory, &mut after)?;
-    assert!(after == before, "{name}: next changed its input files");
+    let output = run_read_only_next(root, &directory, &name, &unit, staff_source, git_work_tree)?;
 
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     if let ExpectedResult::Refusal {
@@ -1795,6 +2174,7 @@ fn compare_case(checkout: &Path, root: &Path, case: NextCase) -> TestResult<()> 
     );
     assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
     assert_eq!(reply.remove("schema"), Some(json!(1)), "{name}");
+    check_decisions_read(&name, &mut reply, decisions_read)?;
     let observed = reply
         .remove("observed")
         .ok_or_else(|| format!("{name}: missing observed data"))?;
@@ -1840,6 +2220,47 @@ fn compare_case(checkout: &Path, root: &Path, case: NextCase) -> TestResult<()> 
         ExpectedResult::Refusal { .. } => return Err("a refusal cannot return a reply".into()),
     }
     Ok(())
+}
+
+fn check_decisions_read(
+    name: &str,
+    reply: &mut Map<String, Value>,
+    expected: Option<Vec<DecisionRead>>,
+) -> TestResult<()> {
+    let reads: Vec<DecisionRead> = serde_json::from_value(
+        reply
+            .remove("decisions_read")
+            .ok_or("missing decisions_read")?,
+    )?;
+    assert!(
+        reads.windows(2).all(|pair| pair[0].path < pair[1].path),
+        "{name}"
+    );
+    if let Some(expected) = expected {
+        assert_eq!(reads, expected, "{name} decisions read");
+    }
+    Ok(())
+}
+
+fn run_read_only_next(
+    root: &Path,
+    directory: &Path,
+    name: &str,
+    unit: &str,
+    staff_source: StaffSource,
+    git_work_tree: Option<&Path>,
+) -> TestResult<Output> {
+    let mut before = BTreeMap::new();
+    read_entries(directory, &mut before)?;
+    let mut command = next_command(root, directory, unit, staff_source)?;
+    if let Some(work_tree) = git_work_tree {
+        command.env("GIT_WORK_TREE", work_tree);
+    }
+    let output = output_with_input(&mut command, &[])?;
+    let mut after = BTreeMap::new();
+    read_entries(directory, &mut after)?;
+    assert!(after == before, "{name}: next changed its input files");
+    Ok(output)
 }
 
 fn run_next(
@@ -2173,9 +2594,12 @@ fn read_entries(directory: &Path, entries: &mut BTreeMap<PathBuf, Entry>) -> Tes
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
-        let value = if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        let value = if kind.is_dir() {
             read_entries(&path, entries)?;
             Entry::Directory
+        } else if kind.is_symlink() && path.is_dir() {
+            Entry::Symlink(fs::read_link(&path)?)
         } else {
             Entry::File(fs::read(&path)?)
         };

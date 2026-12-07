@@ -11,6 +11,7 @@ use cargo_berth_test_support::fixture_tempdir;
 use serde::Deserialize;
 use serde_json::Value;
 use support::ParityCheckout;
+use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::output_with_input;
@@ -32,7 +33,7 @@ struct ReadingCase {
 
 #[test]
 fn declaration_reading_matches_python() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let temporary = fixture_tempdir("cargo-style-declaration-reading-");
@@ -139,14 +140,17 @@ fn approvals_need_rules() -> TestResult<()> {
     Ok(())
 }
 
-fn oracle_replies(checkout: &Path, root: &Path) -> TestResult<BTreeMap<String, Vec<ReadingCase>>> {
+fn oracle_replies(
+    checkout: &ParityPython,
+    root: &Path,
+) -> TestResult<BTreeMap<String, Vec<ReadingCase>>> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
     std::fs::write(root.join("same_declaration.py"), RELOCATION_ORACLE)?;
     std::fs::write(root.join("outside_rename.py"), OUTSIDE_ORACLE)?;
     let output = output_with_input(
-        FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
+        checkout
+            .command()
             .env("HOME", home)
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))

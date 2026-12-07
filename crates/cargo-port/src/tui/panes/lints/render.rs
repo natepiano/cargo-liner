@@ -13,7 +13,6 @@ use ratatui::text::Text;
 use ratatui::widgets::Cell;
 use ratatui::widgets::Row;
 use ratatui::widgets::Table;
-use ratatui::widgets::TableState;
 use tui_pane::ACTIVITY_SPINNER;
 use tui_pane::ColorMode;
 use tui_pane::PaneFocusState;
@@ -22,6 +21,7 @@ use tui_pane::PaneTitleCount;
 use tui_pane::Viewport;
 use tui_pane::error_color;
 use tui_pane::label_color;
+use tui_pane::render_viewport_table;
 use tui_pane::success_color;
 use tui_pane::title_color;
 use tui_pane::warning_color;
@@ -325,15 +325,12 @@ pub fn render_lints_pane_body(
 
     let table = lint_table(rows, layout);
 
-    let mut table_state = TableState::default().with_selected(Some(viewport.pos()));
-    *table_state.offset_mut() = viewport.scroll_offset();
-    frame.render_stateful_widget(table, table_area, &mut table_state);
-    viewport.set_scroll_offset(table_state.offset());
+    render_viewport_table(frame, table, table_area, viewport);
     let row_rects = lint_row_rects(
         inner,
         header_height,
         row_height,
-        table_state.offset()..run_count,
+        viewport.scroll_offset()..run_count,
         viewport.visible_rows(),
     );
     // The selection bar reaches the left border across the margin cell.

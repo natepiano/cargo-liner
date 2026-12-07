@@ -2,10 +2,16 @@
 //!
 //! Read paths for checkpoint proofs and drift attribution.
 
+use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write;
 use std::path::Path;
 use std::process::Output;
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde::Serialize;
 
 use super::command;
 use super::command::GitCommandOutputAvailability;
@@ -30,13 +36,18 @@ use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_RANGE_COMMIT_RECORD_MARKER;
 use super::constants::GIT_RECURSIVE_ARG;
 use super::constants::GIT_REV_LIST_COMMAND;
+use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_REVERSE_ARG;
 use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
+use super::reachability;
+use super::reachability::CheckpointMergeSupport;
+use super::reachability::MergeTreeMessages;
 use super::reachability::MergeTreeProcess;
 use super::reachability::MergeTreeReply;
 use super::reachability::MergeTreeStatus;
 use crate::ids::GitObjectId;
+use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 
 /// Check every changed path in the candidate range, including changes a later commit reverts.
@@ -65,14 +76,162 @@ pub(crate) fn commit_range_touches_only(
     output.status.success() && all_listed_paths_fit(&output.stdout, &owns_path)
 }
 
+/// Why the checkpoint proof could not establish ownership.
+#[derive(Debug)]
+pub(crate) enum CheckpointRefusal {
+    UnsupportedGit {
+        version: String,
+    },
+    UnavailableEvidence,
+    Ownership {
+        unowned_paths: Vec<UnownedCheckpointPath>,
+        foreign_work:  Vec<ForeignCheckpointWork>,
+    },
+}
+
+impl CheckpointRefusal {
+    pub(crate) fn check_ownership(
+        unowned_paths: Vec<UnownedCheckpointPath>,
+        foreign_work: Vec<ForeignCheckpointWork>,
+    ) -> Result<(), Self> {
+        if unowned_paths.is_empty() && foreign_work.is_empty() {
+            return Ok(());
+        }
+        Err(Self::Ownership {
+            unowned_paths,
+            foreign_work,
+        })
+    }
+}
+
+/// The checkpoint check that found an unowned path.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "checkpoint_ownership_check")]
+#[serde(tag = "check", rename_all = "snake_case")]
+pub(crate) enum CheckpointOwnershipCheck {
+    OrdinaryCommit,
+    MergeConflict,
+    MergeResolution,
+    MergeAttribution,
+    MergeFirstParent,
+    LaterClaimSuffix,
+    ProtectedByOtherWork { reservation_id: ReservationId },
+}
+
+impl CheckpointOwnershipCheck {
+    pub(crate) fn finding(
+        self,
+        commit: &GitObjectId,
+        path: ReservationScopePath,
+    ) -> UnownedCheckpointPath {
+        UnownedCheckpointPath {
+            commit: commit.clone(),
+            path,
+            check: self,
+        }
+    }
+}
+
+/// A path that prevents the ownership proof at a checked commit.
+#[derive(Debug)]
+pub(crate) struct UnownedCheckpointPath {
+    pub(crate) commit: GitObjectId,
+    pub(crate) path:   ReservationScopePath,
+    pub(crate) check:  CheckpointOwnershipCheck,
+}
+
+/// A shared unlanded commit that another reservation protects.
+#[derive(Debug)]
+pub(crate) struct ForeignCheckpointWork {
+    pub(crate) reservation_id: ReservationId,
+    pub(crate) commit:         GitObjectId,
+}
+
+/// The scope proof for one repository path.
+pub(crate) enum CheckpointPathOwnership {
+    Owned,
+    OutsideGroup(ReservationScopePath),
+    ProtectedByOtherWork {
+        path:           ReservationScopePath,
+        reservation_id: ReservationId,
+    },
+}
+
+impl CheckpointPathOwnership {
+    /// Check each commit's paths, including merge changes against the first parent.
+    pub(crate) fn prove_commit_diffs(
+        repository_root: &Path,
+        start: &GitObjectId,
+        end: &GitObjectId,
+        check: impl Fn(CheckpointOwnershipCheck) -> CheckpointOwnershipCheck,
+        assess: impl Fn(&[u8]) -> Result<Self, CheckpointRefusal>,
+    ) -> Result<(), CheckpointRefusal> {
+        let range = format!("{start}..{end}");
+        let commits = read_commit_paths(repository_root, [range.as_str()])
+            .ok_or(CheckpointRefusal::UnavailableEvidence)?;
+        if commits.iter().all(|commit| commit.paths.is_empty()) {
+            return Err(CheckpointRefusal::UnavailableEvidence);
+        }
+        let mut proof = CheckpointPathProof {
+            assess:        &assess,
+            unowned_paths: Vec::new(),
+        };
+        for commit in commits {
+            proof.record(&commit.id, check(commit.check), commit.paths)?;
+        }
+        proof.finish()
+    }
+}
+
+struct CheckpointPathProof<'assessment> {
+    assess:        &'assessment dyn Fn(&[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal>,
+    unowned_paths: Vec<UnownedCheckpointPath>,
+}
+
+impl CheckpointPathProof<'_> {
+    fn record(
+        &mut self,
+        commit: &GitObjectId,
+        check: CheckpointOwnershipCheck,
+        paths: impl IntoIterator<Item = impl AsRef<[u8]>>,
+    ) -> Result<(), CheckpointRefusal> {
+        for path in paths {
+            match (self.assess)(path.as_ref())? {
+                CheckpointPathOwnership::Owned => {},
+                CheckpointPathOwnership::OutsideGroup(path) => {
+                    self.unowned_paths.push(check.finding(commit, path));
+                },
+                CheckpointPathOwnership::ProtectedByOtherWork {
+                    path,
+                    reservation_id,
+                } => {
+                    self.unowned_paths.push(
+                        CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id }
+                            .finding(commit, path),
+                    );
+                },
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(), CheckpointRefusal> {
+        CheckpointRefusal::check_ownership(self.unowned_paths, Vec::new())
+    }
+}
+
 /// Check every commit outside `start` and `landed`, including edits a later commit reverts.
 pub(crate) fn unlanded_commit_paths_fit(
     repository_root: &Path,
     start: &GitObjectId,
     end: &GitObjectId,
     landed: &[&GitObjectId],
-    owns_path: impl Fn(&[u8]) -> bool,
-) -> bool {
+    assess: impl Fn(&[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal>,
+) -> Result<(), CheckpointRefusal> {
+    let mut proof = CheckpointPathProof {
+        assess:        &assess,
+        unowned_paths: Vec::new(),
+    };
     let mut revisions = vec![
         end.to_string(),
         format!("{GIT_EXCLUDE_REVISION_PREFIX}{start}"),
@@ -82,43 +241,93 @@ pub(crate) fn unlanded_commit_paths_fit(
             .iter()
             .map(|tip| format!("{GIT_EXCLUDE_REVISION_PREFIX}{tip}")),
     );
-    if !ordinary_commit_paths_fit(repository_root, &revisions, &owns_path) {
-        return false;
-    }
+    record_ordinary_commit_paths(repository_root, &revisions, &mut proof)?;
 
     let arguments: Vec<_> = [
         GIT_REV_LIST_COMMAND,
         "--topo-order",
         GIT_REVERSE_ARG,
-        GIT_PARENTS_ARG,
-        "--merges",
+        "--no-commit-header",
+        "--format=%H %T %P",
     ]
     .into_iter()
     .map(str::to_owned)
     .chain(revisions)
     .collect();
-    let Some(history) = revision_lines(repository_root, &arguments) else {
-        return false;
-    };
-    let mut merge_replays = None;
-    history.lines().all(|line| {
+    let history = revision_lines(repository_root, &arguments)
+        .ok_or(CheckpointRefusal::UnavailableEvidence)?;
+    record_merge_history(repository_root, &history, &mut proof)?;
+    proof.finish()
+}
+
+/// The content a parent inherits from excluded commits and their imports.
+#[derive(Clone)]
+enum InheritedTree<'history> {
+    AtCommit(&'history str),
+    FromMerge(GitObjectId),
+}
+
+fn record_merge_history(
+    repository_root: &Path,
+    history: &str,
+    proof: &mut CheckpointPathProof<'_>,
+) -> Result<(), CheckpointRefusal> {
+    let mut inherited_trees = HashMap::new();
+    let mut merge_process = None;
+    for line in history.lines() {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        let [commit, first, second] = fields.as_slice() else {
-            // The ownership proof cannot replay an octopus merge.
-            return false;
-        };
-        let replays = if let Some(replays) = &mut merge_replays {
-            replays
-        } else {
-            let Ok(replays) = MergeTreeProcess::open_checkpoint_replays(repository_root) else {
-                return false;
-            };
-            merge_replays.insert(replays)
-        };
-        replays.iter_mut().all(|replay| {
-            merge_commit_paths_fit(repository_root, replay, commit, first, second, &owns_path)
-        })
-    })
+        match fields.as_slice() {
+            [commit, _, parent] => {
+                let inherited = inherited_trees
+                    .get(parent)
+                    .cloned()
+                    .unwrap_or(InheritedTree::AtCommit(parent));
+                inherited_trees.insert(*commit, inherited);
+            },
+            [commit, tree, first, second] => {
+                let commit_id = commit
+                    .parse()
+                    .map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+                let process = if let Some(process) = &mut merge_process {
+                    process
+                } else {
+                    merge_process.insert(open_checkpoint_merge(repository_root)?)
+                };
+                let parents = [first, second].map(|parent| {
+                    let inherited = inherited_trees
+                        .get(parent)
+                        .cloned()
+                        .unwrap_or(InheritedTree::AtCommit(parent));
+                    MergeParent {
+                        commit: parent,
+                        inherited,
+                    }
+                });
+                let inherited =
+                    record_merge_paths(repository_root, process, &commit_id, tree, parents, proof)?;
+                if inherited.to_string() != *tree {
+                    inherited_trees.insert(*commit, InheritedTree::FromMerge(inherited));
+                }
+            },
+            // A root outside the boundaries or a merge with more than two parents is unproven.
+            _ => return Err(CheckpointRefusal::UnavailableEvidence),
+        }
+    }
+    Ok(())
+}
+
+fn open_checkpoint_merge(repository_root: &Path) -> Result<MergeTreeProcess, CheckpointRefusal> {
+    match reachability::checkpoint_merge_support(repository_root)
+        .map_err(|_| CheckpointRefusal::UnavailableEvidence)?
+    {
+        CheckpointMergeSupport::Available => {
+            MergeTreeProcess::open(repository_root, MergeTreeMessages::Include)
+                .map_err(|_| CheckpointRefusal::UnavailableEvidence)
+        },
+        CheckpointMergeSupport::Unsupported { version } => {
+            Err(CheckpointRefusal::UnsupportedGit { version })
+        },
+    }
 }
 
 fn all_listed_paths_fit(paths: &[u8], owns_path: &impl Fn(&[u8]) -> bool) -> bool {
@@ -127,14 +336,17 @@ fn all_listed_paths_fit(paths: &[u8], owns_path: &impl Fn(&[u8]) -> bool) -> boo
         .is_some_and(|paths| paths.split(|byte| *byte == 0).all(owns_path))
 }
 
-fn ordinary_commit_paths_fit(
+fn record_ordinary_commit_paths(
     repository_root: &Path,
     revisions: &[String],
-    owns_path: &impl Fn(&[u8]) -> bool,
-) -> bool {
+    proof: &mut CheckpointPathProof<'_>,
+) -> Result<(), CheckpointRefusal> {
+    let format = format!("--format=%x00{GIT_RANGE_COMMIT_RECORD_MARKER}%x00%H");
     let arguments: Vec<_> = [
         GIT_LOG_COMMAND,
-        GIT_NO_COMMIT_FORMAT_ARG,
+        &format,
+        "--topo-order",
+        GIT_REVERSE_ARG,
         GIT_NAME_ONLY_ARG,
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
@@ -147,17 +359,37 @@ fn ordinary_commit_paths_fit(
     .chain(revisions.iter().cloned())
     .chain([GIT_PATHSPEC_SEPARATOR.to_owned()])
     .collect();
-    command::git_output_dynamic(repository_root, &arguments)
-        .is_ok_and(|output| ownership_paths_fit(&output, owns_path))
+    let output = command::git_output_dynamic(repository_root, &arguments)
+        .map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+    if !output.status.success() {
+        return Err(CheckpointRefusal::UnavailableEvidence);
+    }
+    let records = marked_log_records::<1>(&output.stdout, GIT_RANGE_COMMIT_RECORD_MARKER)
+        .map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+    for record in records {
+        let [commit] = record.fields;
+        let commit = std::str::from_utf8(commit)
+            .ok()
+            .and_then(|commit| commit.parse().ok())
+            .ok_or(CheckpointRefusal::UnavailableEvidence)?;
+        proof.record(
+            &commit,
+            CheckpointOwnershipCheck::OrdinaryCommit,
+            record.paths,
+        )?;
+    }
+    Ok(())
 }
 
-fn tree_diff_paths_fit(
+fn read_tree_changes(
     repository_root: &Path,
     before: &str,
     after: &str,
-    owns_path: &impl Fn(&[u8]) -> bool,
-) -> bool {
-    command::git_output(
+) -> Result<Vec<Vec<u8>>, CheckpointRefusal> {
+    if before == after {
+        return Ok(Vec::new());
+    }
+    let output = command::git_output(
         repository_root,
         [
             GIT_DIFF_TREE_COMMAND,
@@ -171,67 +403,178 @@ fn tree_diff_paths_fit(
             GIT_PATHSPEC_SEPARATOR,
         ],
     )
-    .is_ok_and(|output| ownership_paths_fit(&output, owns_path))
+    .map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+    if !output.status.success() {
+        return Err(CheckpointRefusal::UnavailableEvidence);
+    }
+    if output.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths = output
+        .stdout
+        .strip_suffix(&[0])
+        .ok_or(CheckpointRefusal::UnavailableEvidence)?;
+    paths
+        .split(|byte| *byte == 0)
+        .map(|path| {
+            if path.is_empty() {
+                return Err(CheckpointRefusal::UnavailableEvidence);
+            }
+            Ok(path.to_vec())
+        })
+        .collect()
 }
 
-fn ownership_paths_fit(output: &Output, owns_path: &impl Fn(&[u8]) -> bool) -> bool {
-    output.status.success()
-        && (output.stdout.is_empty() || all_listed_paths_fit(&output.stdout, owns_path))
+struct MergeParent<'history> {
+    commit:    &'history str,
+    inherited: InheritedTree<'history>,
 }
 
-/// Check conflicts and changes from the tree that Git would merge from `first` and `second`.
-fn merge_commit_paths_fit(
+/// Check the real merge, then compare it with a merge of the inherited parts of both parents.
+fn record_merge_paths(
     repository_root: &Path,
     process: &mut MergeTreeProcess,
-    commit: &str,
-    first: &str,
-    second: &str,
-    owns_path: &impl Fn(&[u8]) -> bool,
-) -> bool {
-    let (Ok(first), Ok(second)) = (first.parse(), second.parse()) else {
-        return false;
-    };
-    let Ok(expected) = process.merge(&first, &second) else {
-        return false;
-    };
-    merge_conflict_paths_fit(&expected, owns_path)
-        && tree_diff_paths_fit(
+    commit: &GitObjectId,
+    recorded_tree: &str,
+    [first, second]: [MergeParent<'_>; 2],
+    proof: &mut CheckpointPathProof<'_>,
+) -> Result<GitObjectId, CheckpointRefusal> {
+    let first_commit = first
+        .commit
+        .parse()
+        .map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+    let second_commit = second
+        .commit
+        .parse()
+        .map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+    let expected = process
+        .merge(&first_commit, &second_commit)
+        .map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+    let real_conflicts = merge_conflict_paths(&expected)?;
+    proof.record(
+        commit,
+        CheckpointOwnershipCheck::MergeConflict,
+        real_conflicts.iter().copied(),
+    )?;
+    proof.record(
+        commit,
+        CheckpointOwnershipCheck::MergeResolution,
+        read_tree_changes(repository_root, &expected.tree.to_string(), recorded_tree)?,
+    )?;
+
+    let inherited_first = first.inherited_commit(repository_root, &first_commit)?;
+    let inherited_second = second.inherited_commit(repository_root, &second_commit)?;
+    if inherited_first == first_commit && inherited_second == second_commit {
+        return Ok(expected.tree);
+    }
+    let inherited = process
+        .merge(&inherited_first, &inherited_second)
+        .map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+    proof.record(
+        commit,
+        CheckpointOwnershipCheck::MergeAttribution,
+        read_tree_changes(
             repository_root,
+            &inherited.tree.to_string(),
             &expected.tree.to_string(),
-            commit,
-            owns_path,
-        )
+        )?,
+    )?;
+    // A conflict unique to the inherited replay can leave attribution unproved.
+    for path in merge_conflict_paths(&inherited)?.difference(&real_conflicts) {
+        if !matches!((proof.assess)(path)?, CheckpointPathOwnership::Owned) {
+            return Err(CheckpointRefusal::UnavailableEvidence);
+        }
+    }
+    Ok(inherited.tree)
+}
+
+impl MergeParent<'_> {
+    /// Attach a changed tree to its real parent so Git can calculate the original merge bases.
+    fn inherited_commit(
+        &self,
+        repository_root: &Path,
+        parent: &GitObjectId,
+    ) -> Result<GitObjectId, CheckpointRefusal> {
+        let tree = match &self.inherited {
+            InheritedTree::AtCommit(commit) if *commit == self.commit => return Ok(parent.clone()),
+            InheritedTree::AtCommit(commit) => read_object_id(command::git_output(
+                repository_root,
+                [
+                    GIT_REV_PARSE_COMMAND,
+                    "--verify",
+                    &format!("{commit}^{{tree}}"),
+                ],
+            ))?,
+            InheritedTree::FromMerge(tree) => tree.clone(),
+        };
+        let identity = "cargo-berth <cargo-berth@localhost> 0 +0000";
+        let content = format!(
+            "tree {tree}\nparent {parent}\nauthor {identity}\ncommitter {identity}\n\nCheckpoint parent without range edits\n"
+        );
+        let arguments = ["hash-object", "-t", "commit", "-w", GIT_STDIN_ARG].map(str::to_owned);
+        read_object_id(command::git_output_dynamic_with_input(
+            repository_root,
+            &arguments,
+            content.as_bytes(),
+        ))
+    }
+}
+
+fn read_object_id(output: std::io::Result<Output>) -> Result<GitObjectId, CheckpointRefusal> {
+    let output = output.map_err(|_| CheckpointRefusal::UnavailableEvidence)?;
+    if !output.status.success() {
+        return Err(CheckpointRefusal::UnavailableEvidence);
+    }
+    std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .ok_or(CheckpointRefusal::UnavailableEvidence)
 }
 
 /// Require an owned file for each conflict message. A directory conflict can omit staged files.
-fn merge_conflict_paths_fit(expected: &MergeTreeReply, owns_path: &impl Fn(&[u8]) -> bool) -> bool {
+fn merge_conflict_paths(expected: &MergeTreeReply) -> Result<BTreeSet<&[u8]>, CheckpointRefusal> {
     if matches!(expected.status, MergeTreeStatus::Clean) {
-        return expected.conflict_paths.is_empty();
+        return expected
+            .conflict_paths
+            .is_empty()
+            .then(BTreeSet::new)
+            .ok_or(CheckpointRefusal::UnavailableEvidence);
     }
-    if expected.conflict_paths.is_empty()
-        || !expected.conflict_paths.iter().all(|path| owns_path(path))
-    {
-        return false;
+    if expected.conflict_paths.is_empty() {
+        return Err(CheckpointRefusal::UnavailableEvidence);
     }
-    let mut conflicts = expected
+    let mut paths = expected
+        .conflict_paths
+        .iter()
+        .map(Vec::as_slice)
+        .collect::<BTreeSet<_>>();
+    let conflicts = expected
         .messages
         .iter()
         .filter(|message| message.kind.starts_with(b"CONFLICT"))
-        .peekable();
-    conflicts.peek().is_some()
-        && conflicts.all(|message| {
-            message
-                .paths
-                .iter()
-                .any(|path| expected.conflict_paths.contains(path))
-                && message.paths.iter().all(|path| owns_path(path))
-        })
+        .collect::<Vec<_>>();
+    if conflicts.is_empty() {
+        return Err(CheckpointRefusal::UnavailableEvidence);
+    }
+    for message in conflicts {
+        if !message
+            .paths
+            .iter()
+            .any(|path| expected.conflict_paths.contains(path))
+        {
+            return Err(CheckpointRefusal::UnavailableEvidence);
+        }
+        paths.extend(message.paths.iter().map(Vec::as_slice));
+    }
+    Ok(paths)
 }
 
-/// One first-parent commit of a range and the paths it changed against its first parent.
+/// One commit and the paths it changed against its first parent.
 pub(crate) struct CommitPaths {
+    pub(crate) id:           GitObjectId,
+    pub(crate) check:        CheckpointOwnershipCheck,
     /// The parent that the range walk follows.
-    pub(crate) first_parent: GitObjectId,
+    pub(crate) first_parent: Option<GitObjectId>,
     /// The repository paths the commit changed.
     pub(crate) paths:        Vec<Vec<u8>>,
 }
@@ -248,21 +591,36 @@ pub(crate) fn first_parent_commit_paths(
 ) -> Option<Vec<CommitPaths>> {
     let range = format!("{start}..{end}");
     let excluded_target = format!("{GIT_EXCLUDE_REVISION_PREFIX}{target}");
-    let record_format = format!("--format=%x00{GIT_RANGE_COMMIT_RECORD_MARKER}%x00%P");
-    let arguments = [
+    let commits = read_commit_paths(
+        repository_root,
+        [GIT_FIRST_PARENT_ARG, &range, &excluded_target],
+    )?;
+    commits
+        .iter()
+        .all(|commit| commit.first_parent.is_some())
+        .then_some(commits)
+}
+
+fn read_commit_paths<'argument>(
+    repository_root: &Path,
+    range_arguments: impl IntoIterator<Item = &'argument str>,
+) -> Option<Vec<CommitPaths>> {
+    let record_format = format!("--format=%x00{GIT_RANGE_COMMIT_RECORD_MARKER}%x00%H%x00%P");
+    let arguments: Vec<_> = [
         GIT_LOG_COMMAND,
-        GIT_FIRST_PARENT_ARG,
         GIT_REVERSE_ARG,
         &record_format,
         GIT_NAME_ONLY_ARG,
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
         GIT_FIRST_PARENT_MERGE_DIFF_ARG,
-        &range,
-        &excluded_target,
-        GIT_PATHSPEC_SEPARATOR,
-    ];
-    let output = command::git_output(repository_root, arguments).ok()?;
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(range_arguments.into_iter().map(str::to_owned))
+    .chain([GIT_PATHSPEC_SEPARATOR.to_owned()])
+    .collect();
+    let output = command::git_output_dynamic(repository_root, &arguments).ok()?;
     if !output.status.success() {
         return None;
     }
@@ -271,19 +629,23 @@ pub(crate) fn first_parent_commit_paths(
 
 /// Parse the range log into commits, each with its first parent.
 fn parse_commit_paths(bytes: &[u8]) -> Option<Vec<CommitPaths>> {
-    marked_log_records::<1>(bytes, GIT_RANGE_COMMIT_RECORD_MARKER)
+    marked_log_records::<2>(bytes, GIT_RANGE_COMMIT_RECORD_MARKER)
         .ok()?
         .into_iter()
         .map(|record| {
-            let [parents] = record.fields;
-            let first_parent = std::str::from_utf8(parents)
-                .ok()?
-                .split_ascii_whitespace()
-                .next()?
-                .parse()
-                .ok()?;
+            let [id, parents] = record.fields;
+            let id = std::str::from_utf8(id).ok()?.parse().ok()?;
+            let mut parents = std::str::from_utf8(parents).ok()?.split_ascii_whitespace();
+            let first_parent = parents.next().map(str::parse).transpose().ok()?;
+            let check = if parents.next().is_some() {
+                CheckpointOwnershipCheck::MergeFirstParent
+            } else {
+                CheckpointOwnershipCheck::OrdinaryCommit
+            };
             let paths = record.paths.into_iter().map(<[u8]>::to_vec).collect();
             Some(CommitPaths {
+                id,
+                check,
                 first_parent,
                 paths,
             })
@@ -354,16 +716,25 @@ pub(crate) fn marked_log_records<'bytes, const FIELDS: usize>(
     Ok(records)
 }
 
-/// Prove that two tips share no commits beyond the excluded histories.
-pub(crate) fn commit_ranges_are_disjoint(
+/// The intersection of two checkpoint ranges after excluding landed and inherited commits.
+pub(crate) enum CheckpointRangeIntersection {
+    Disjoint,
+    SharedUnlandedCommit(GitObjectId),
+}
+
+/// Find a commit that two ranges share outside the excluded histories.
+pub(crate) fn checkpoint_range_intersection(
     repository_root: &Path,
     left: &GitObjectId,
     right: &GitObjectId,
     excluded: &[&GitObjectId],
-) -> bool {
-    merge_bases(repository_root, &left.to_string(), &right.to_string()).is_some_and(|bases| {
-        bases.is_empty() || every_commit_reached(repository_root, bases.lines(), excluded)
-    })
+) -> Result<CheckpointRangeIntersection, CheckpointRefusal> {
+    let bases = merge_bases(repository_root, &left.to_string(), &right.to_string())
+        .ok_or(CheckpointRefusal::UnavailableEvidence)?;
+    if bases.is_empty() {
+        return Ok(CheckpointRangeIntersection::Disjoint);
+    }
+    unlanded_commit(repository_root, bases.lines(), excluded)
 }
 
 fn merge_bases(repository_root: &Path, left: &str, right: &str) -> Option<String> {
@@ -387,6 +758,17 @@ fn every_commit_reached<'commit>(
     commits: impl IntoIterator<Item = &'commit str>,
     excluded: &[&GitObjectId],
 ) -> bool {
+    matches!(
+        unlanded_commit(repository_root, commits, excluded),
+        Ok(CheckpointRangeIntersection::Disjoint),
+    )
+}
+
+fn unlanded_commit<'commit>(
+    repository_root: &Path,
+    commits: impl IntoIterator<Item = &'commit str>,
+    excluded: &[&GitObjectId],
+) -> Result<CheckpointRangeIntersection, CheckpointRefusal> {
     let mut arguments = vec![
         GIT_REV_LIST_COMMAND.to_owned(),
         format!("{GIT_MAX_COUNT_ARG_PREFIX}1"),
@@ -397,8 +779,14 @@ fn every_commit_reached<'commit>(
             .iter()
             .map(|commit| format!("{GIT_EXCLUDE_REVISION_PREFIX}{commit}")),
     );
-    command::git_output_dynamic(repository_root, &arguments)
+    let output = command::git_output_dynamic(repository_root, &arguments);
+    if output
+        .as_ref()
         .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+    {
+        return Ok(CheckpointRangeIntersection::Disjoint);
+    }
+    read_object_id(output).map(CheckpointRangeIntersection::SharedUnlandedCommit)
 }
 
 /// Prove that a foreign checkout obtained a linear candidate only through merge parents.

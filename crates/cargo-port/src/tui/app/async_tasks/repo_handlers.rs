@@ -10,10 +10,11 @@ use tui_pane::TrackedItemActivity;
 use tui_pane::TrackedItemTiming;
 
 use super::constants::PR_CHECK_POLL_SECS;
+use crate::channel::Sender;
 use crate::ci;
 use crate::ci::OwnerRepo;
 use crate::http::HttpClient;
-use crate::http::PullRequestFetch;
+use crate::http::RepoMetadataAvailability;
 use crate::http::ServiceSignal;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
@@ -31,6 +32,8 @@ use crate::project::ProjectPrInfo;
 use crate::project::ProjectPrUnavailable;
 use crate::project::PullRequestGoneReason;
 use crate::project::PullRequestInfo;
+use crate::project::PullRequestInfoAccess;
+use crate::project::PullRequestObservationTime;
 use crate::project::PullRequestState;
 use crate::project::PullRequestUnavailableReason;
 use crate::project::RepoInfo;
@@ -41,6 +44,7 @@ use crate::scan::BackgroundMsg;
 use crate::scan::CachedRepoData;
 use crate::scan::CiFetchResult;
 use crate::scan::RepoCache;
+use crate::scan::RepoCacheLookup;
 use crate::tui::app::App;
 use crate::tui::app::tree_mutation::LeafReplacementOutcome;
 use crate::tui::panes::DetailCacheState;
@@ -78,8 +82,9 @@ impl App {
         let repo_url = repo_url.to_string();
         let ci_run_count = self.config.ci_run_count();
         thread::spawn(move || {
-            let mut data =
-                scan::load_cached_repo_data(&repo_cache, &owner_repo).unwrap_or_else(|| {
+            let mut data = match scan::load_cached_repo_data(&repo_cache, &owner_repo) {
+                RepoCacheLookup::Hit(data) => data,
+                RepoCacheLookup::Miss | RepoCacheLookup::Poisoned => {
                     let _ = sender.send(BackgroundMsg::RepoFetchQueued {
                         repo: owner_repo.clone(),
                     });
@@ -90,7 +95,9 @@ impl App {
                         owner_repo.repo(),
                         ci_run_count,
                     );
-                    scan::emit_service_signal(&sender, signal);
+                    if let Some(signal) = signal {
+                        scan::emit_service_signal(&sender, signal);
+                    }
                     let (runs, github_total) = match ci_fetch_result {
                         CiFetchResult::Loaded { runs, github_total } => {
                             (runs, GithubRunCount::Known(github_total))
@@ -105,34 +112,36 @@ impl App {
                     };
                     scan::store_cached_repo_data(&repo_cache, &owner_repo, data.clone());
                     data
-                });
+                },
+            };
             if data.pr_data.needs_fetch() {
                 let _ = sender.send(BackgroundMsg::RepoFetchQueued {
                     repo: owner_repo.clone(),
                 });
-                let stale = data.pr_data.info().cloned();
+                let stale = match data.pr_data.info() {
+                    PullRequestInfoAccess::Available(info) => Some(info.clone()),
+                    PullRequestInfoAccess::NoCachedResult => None,
+                };
                 let _ = sender.send(BackgroundMsg::PullRequests {
                     repo: owner_repo.clone(),
                     data: ProjectPrData::Loading(stale.clone()),
                 });
                 let (pull_request_fetch, signal) =
                     client.fetch_open_pull_requests(owner_repo.clone());
-                scan::emit_service_signal(&sender, signal);
+                if let Some(signal) = signal {
+                    scan::emit_service_signal(&sender, signal);
+                }
                 data.pr_data = match pull_request_fetch {
-                    Some(PullRequestFetch::Loaded(project_pr_info)) => {
-                        ProjectPrData::Loaded(project_pr_info)
-                    },
-                    Some(PullRequestFetch::Unavailable(reason)) => {
-                        ProjectPrData::Unavailable(ProjectPrUnavailable {
-                            reason,
-                            stale,
-                            fetched_at: None,
-                        })
-                    },
+                    Some(Ok(project_pr_info)) => ProjectPrData::Loaded(project_pr_info),
+                    Some(Err(reason)) => ProjectPrData::Unavailable(ProjectPrUnavailable {
+                        reason,
+                        stale,
+                        fetched_at: PullRequestObservationTime::Unrecorded,
+                    }),
                     None => ProjectPrData::Unavailable(ProjectPrUnavailable {
                         reason: PullRequestUnavailableReason::Network,
                         stale,
-                        fetched_at: None,
+                        fetched_at: PullRequestObservationTime::Unrecorded,
                     }),
                 };
                 scan::store_cached_repo_data(&repo_cache, &owner_repo, data.clone());
@@ -146,13 +155,7 @@ impl App {
                 repo: owner_repo.clone(),
                 data: data.pr_data,
             });
-            if let Some(meta) = data.meta {
-                let _ = sender.send(BackgroundMsg::RepoMeta {
-                    path,
-                    stars: meta.stars,
-                    description: meta.description,
-                });
-            }
+            emit_repo_metadata(&sender, path, data.meta);
             // Send `BackgroundMsg::RepoFetchComplete` from the always-run tail so
             // `net.github.repo_fetch_in_flight_mut` clears on cache hits too. The startup toast
             // handling in `handle_repo_fetch_complete` is a no-op for repositories never queued.
@@ -188,7 +191,7 @@ impl App {
         if stores_own_git_state {
             match self.project_list.at_path_mut(path) {
                 ProjectPathLookup::Found(project) => {
-                    project.local_git_state = LocalGitState::Detected(Box::new(checkout_info));
+                    project.local_git_state = LocalGitState::detected(checkout_info);
                 },
                 ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => {},
             }
@@ -503,7 +506,9 @@ impl App {
                 thread::sleep(Duration::from_secs(PR_CHECK_POLL_SECS));
                 let (data, signal) =
                     fetch_pull_requests_for_check_poll(&client, &repo_cache, &repo);
-                scan::emit_service_signal(&sender, signal);
+                if let Some(signal) = signal {
+                    scan::emit_service_signal(&sender, signal);
+                }
                 let Some(data) = data else {
                     continue;
                 };
@@ -542,7 +547,9 @@ impl App {
             for pull_request in pull_requests {
                 let (reason, signal) =
                     client.fetch_pull_request_gone_reason(repo.clone(), pull_request.number);
-                scan::emit_service_signal(&sender, signal);
+                if let Some(signal) = signal {
+                    scan::emit_service_signal(&sender, signal);
+                }
                 let _ = sender.send(BackgroundMsg::PullRequestDisappeared {
                     repo: repo.clone(),
                     pull_request,
@@ -701,6 +708,20 @@ impl App {
     }
 }
 
+fn emit_repo_metadata(
+    sender: &Sender<BackgroundMsg>,
+    path: AbsolutePath,
+    metadata: RepoMetadataAvailability,
+) {
+    if let RepoMetadataAvailability::Loaded { stars, description } = metadata {
+        let _ = sender.send(BackgroundMsg::RepoMeta {
+            path,
+            stars,
+            description,
+        });
+    }
+}
+
 fn transfer_lint_runs(old: &RootItem, item: &mut RootItem, path: &AbsolutePath) {
     if let Some(source) = old.lint_at_path(path.as_path()).cloned()
         && let Some(target) = item.lint_at_path_mut(path.as_path())
@@ -794,23 +815,25 @@ fn fetch_pull_requests_for_check_poll(
 ) -> (Option<ProjectPrData>, Option<ServiceSignal>) {
     let (pull_request_fetch, signal) = client.fetch_open_pull_requests(repo.clone());
     let data = match pull_request_fetch {
-        Some(PullRequestFetch::Loaded(project_pr_info)) => ProjectPrData::Loaded(project_pr_info),
-        Some(PullRequestFetch::Unavailable(_)) | None => return (None, signal),
+        Some(Ok(project_pr_info)) => ProjectPrData::Loaded(project_pr_info),
+        Some(Err(_)) | None => return (None, signal),
     };
     store_polled_pull_request_data(repo_cache, repo, &data);
     (Some(data), signal)
 }
 fn store_polled_pull_request_data(repo_cache: &RepoCache, repo: &OwnerRepo, data: &ProjectPrData) {
-    let Some(mut cached_repo_data) = scan::load_cached_repo_data(repo_cache, repo) else {
+    let RepoCacheLookup::Hit(mut cached_repo_data) = scan::load_cached_repo_data(repo_cache, repo)
+    else {
         return;
     };
     cached_repo_data.pr_data = data.clone();
     scan::store_cached_repo_data(repo_cache, repo, cached_repo_data);
 }
 fn pull_request_still_checking(data: &ProjectPrData, number: u32) -> bool {
-    data.info().is_some_and(|project_pr_info| {
-        project_pr_info.open.iter().any(|pull_request| {
-            pull_request.number == number && pull_request.state == PullRequestState::ChecksFailing
-        })
+    let PullRequestInfoAccess::Available(project_pr_info) = data.info() else {
+        return false;
+    };
+    project_pr_info.open.iter().any(|pull_request| {
+        pull_request.number == number && pull_request.state == PullRequestState::ChecksFailing
     })
 }

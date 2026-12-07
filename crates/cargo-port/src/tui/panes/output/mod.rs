@@ -6,8 +6,6 @@
 //! from `OutputPane`.
 mod pane;
 mod presentation;
-#[cfg(test)]
-mod presentation_tests;
 mod render;
 mod selection;
 

@@ -252,6 +252,7 @@ use crate::channel::Sender;
 use crate::ci::OwnerRepo;
 use crate::config;
 use crate::constants::TARGET_DIR;
+use crate::http::RepoMetadataAvailability;
 use crate::http::ServiceKind;
 use crate::lint;
 use crate::lint::CacheUsage;
@@ -260,6 +261,7 @@ use crate::lint::LintRunOrigin;
 use crate::lint::LintRuns;
 use crate::lint::LintStatus;
 use crate::lint::LintStatusKind;
+use crate::lint::PersistedLintPause;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::DiskMeasurement;
@@ -1143,7 +1145,9 @@ impl App {
     /// triggers those produce are held and shown as `Stale` rather than briefly
     /// starting and then being killed.
     pub(super) fn restore_persisted_lint_pause(&mut self) {
-        if self.lint.is_paused() || !lint::is_set(self.config.current()) {
+        if self.lint.is_paused()
+            || lint::persisted_pause(self.config.current()) == PersistedLintPause::Resumed
+        {
             return;
         }
         let Some(runtime) = self.lint.runtime() else {
@@ -1324,9 +1328,8 @@ impl App {
     }
 
     pub(super) fn rebuild_framework_keymap_from_disk(&mut self) -> Result<(), String> {
-        let framework_builder = FrameworkKeymap::<Self>::builder().vim_mode(
-            integration::vim_mode_from_config(self.config.current().tui.navigation_keys),
-        );
+        let framework_builder =
+            FrameworkKeymap::<Self>::builder().vim_mode(self.config.current().tui.navigation_keys);
         let framework_builder = if let KeymapFilePath::Resolved(path) = self.keymap.path() {
             let path = path.to_path_buf();
             let display_path = path.display().to_string();
@@ -1675,14 +1678,9 @@ impl App {
             ServiceKind::GitHub => self.refetch_missing_github_repos(),
         }
     }
-    /// Identify cached GitHub repo entries that look like failed
-    /// fetches (`meta.is_none()` — a successful `batch_fetch_jobs_and_meta`
-    /// always returns a meta payload, even for repos with zero CI
-    /// runs), invalidate them, then re-fire
-    /// [`App::spawn_repo_fetch_for_git_info`] for every leaf with a
-    /// parseable URL. The existing in-flight dedup absorbs duplicate
-    /// calls; cache hits for entries we left alone return immediately
-    /// without spending a request.
+    /// Remove cached GitHub entries with unavailable repository metadata.
+    /// Call [`App::spawn_repo_fetch_for_git_info`] for each leaf with a parseable URL.
+    /// Requests in progress and cache hits prevent duplicate network requests.
     fn refetch_missing_github_repos(&mut self) {
         self.invalidate_failed_github_cache_entries();
         let leaves = self.collect_leaves_with_repo_urls();
@@ -1690,15 +1688,15 @@ impl App {
             self.spawn_repo_fetch_for_git_info(&path, &url);
         }
     }
-    /// Walk the repo cache and drop entries whose `meta.is_none()` —
-    /// the marker for a fetch that ran during the outage and stored
-    /// empty data. Successful entries (any prior good fetch) keep
-    /// their cached meta and are not refetched.
+    /// Remove entries that have no repository metadata snapshot.
+    /// Entries with metadata remain available for the next fetch.
     fn invalidate_failed_github_cache_entries(&self) {
         let to_invalidate: Vec<OwnerRepo> = match self.net.github.fetch_cache.lock() {
             Ok(cache) => cache
                 .iter()
-                .filter(|(_, cached_repo_data)| cached_repo_data.meta.is_none())
+                .filter(|(_, cached_repo_data)| {
+                    matches!(cached_repo_data.meta, RepoMetadataAvailability::Unavailable)
+                })
                 .map(|(owner_repo, _)| owner_repo.clone())
                 .collect(),
             Err(_) => return,
@@ -3020,6 +3018,7 @@ mod tests {
     use crate::config::NonRustInclusion;
     use crate::config::ScrollDirection;
     use crate::constants::WORKTREE;
+    use crate::http::RepoMetadataAvailability;
     use crate::http::ServiceKind;
     use crate::lint::LintRunOrigin;
     use crate::lint::LintStatus;
@@ -3058,6 +3057,7 @@ mod tests {
     use crate::scan;
     use crate::scan::BackgroundMsg;
     use crate::scan::CiFetchResult;
+    use crate::scan::ProjectDiscoveryOutcome;
     use crate::test_support;
     use crate::tui::columns::COL_NAME;
     use crate::tui::columns::ProjectListWidths;
@@ -3081,15 +3081,23 @@ mod tests {
     use crate::tui::test_support as tui_test_support;
     use crate::tui::test_support::TestApp;
 
+    fn discover_project_for_test(path: &Path, expectation: &str) -> RootItem {
+        match scan::discover_project_item(path) {
+            ProjectDiscoveryOutcome::Discovered(item) => item,
+            ProjectDiscoveryOutcome::Unavailable => panic!("{expectation}"),
+        }
+    }
+
     mod background {
         use scan::CachedRepoData;
-        use scan::RepoMetaInfo;
+        use scan::RepoCacheLookup;
 
         use super::*;
         use crate::channel;
         use crate::project::AbsolutePath;
         use crate::project::GithubRunCount;
         use crate::project::ProjectPrData;
+        use crate::project::RepositoryDescription;
         use crate::tui::project_list::ExpandTarget;
         use crate::tui::startup_services::WatcherHandle;
         use crate::watcher::WatcherMsg;
@@ -3691,12 +3699,9 @@ mod tests {
 
         #[test]
         fn recovery_invalidates_failed_github_cache_entries() {
-            // The repo cache stores both successful and failed fetches; the
-            // failed ones are flagged by `meta.is_none()` (a successful
-            // GraphQL call always returns a meta payload). On recovery, the
-            // refetch sweep must drop the failed entries so the next fetch
-            // actually runs against the network, while leaving successful
-            // entries in place to avoid burning quota on data we already have.
+            // Recovery removes entries with unavailable metadata so the next fetch uses the
+            // network. Keeping entries with loaded metadata avoids requests for data the cache
+            // already has.
             let mut app = make_app(&[]);
             let success = crate::ci::OwnerRepo::new("acme", "good");
             let failure = crate::ci::OwnerRepo::new("acme", "bad");
@@ -3705,10 +3710,10 @@ mod tests {
                 &success,
                 CachedRepoData {
                     runs:         Vec::new(),
-                    meta:         Some(RepoMetaInfo {
+                    meta:         RepoMetadataAvailability::Loaded {
                         stars:       7,
-                        description: Some("ok".to_string()),
-                    }),
+                        description: RepositoryDescription::Text("ok".to_string()),
+                    },
                     github_total: GithubRunCount::Known(0),
                     pr_data:      ProjectPrData::Unfetched,
                 },
@@ -3718,7 +3723,7 @@ mod tests {
                 &failure,
                 CachedRepoData {
                     runs:         Vec::new(),
-                    meta:         None,
+                    meta:         RepoMetadataAvailability::Unavailable,
                     github_total: GithubRunCount::Known(0),
                     pr_data:      ProjectPrData::Unfetched,
                 },
@@ -3738,12 +3743,18 @@ mod tests {
             });
 
             assert!(
-                scan::load_cached_repo_data(&app.net.github.fetch_cache, &success).is_some(),
+                matches!(
+                    scan::load_cached_repo_data(&app.net.github.fetch_cache, &success),
+                    RepoCacheLookup::Hit(_)
+                ),
                 "successful entry must stay cached so the recovery sweep doesn't refetch known-good data"
             );
             assert!(
-                scan::load_cached_repo_data(&app.net.github.fetch_cache, &failure).is_none(),
-                "meta.is_none() entry was a failed outage-time fetch — must be dropped on recovery"
+                matches!(
+                    scan::load_cached_repo_data(&app.net.github.fetch_cache, &failure),
+                    RepoCacheLookup::Miss
+                ),
+                "recovery must remove an entry with unavailable repository metadata"
             );
         }
 
@@ -4335,6 +4346,7 @@ mod tests {
         use tui_pane::Pane;
         use tui_pane::ShortcutState;
         use tui_pane::Shortcuts;
+        use tui_pane::VimMode;
         use tui_pane::Visibility;
         use tui_pane::render_status_bar;
 
@@ -4344,7 +4356,6 @@ mod tests {
         use crate::ci::FetchStatus;
         use crate::config::CargoPortConfig;
         use crate::config::LintIndicator;
-        use crate::config::NavigationKeys;
         use crate::http::RateLimitQuota;
         use crate::lint::LintRun;
         use crate::lint::LintRunDuration;
@@ -5154,7 +5165,7 @@ mod tests {
                 .map(|i| super::make_project(Some("p"), &format!("~/p{i}")))
                 .collect();
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = make_app_with_config_and_keymap_toml(&projects, &cargo_port_config, "");
             let _ = buffer_text_sized(&mut app, 120, 30);
             assert_eq!(app.project_list.cursor(), 0);
@@ -5233,7 +5244,7 @@ mod tests {
         fn generated_navigation_defaults_round_trip_without_collision() {
             let projects = vec![super::make_project(Some("alpha"), "~/alpha")];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let app = make_app_with_config_and_keymap_toml(
                 &projects,
                 &cargo_port_config,
@@ -5276,7 +5287,7 @@ mod tests {
         fn output_pane_navigates_with_vim_keys() {
             let projects = vec![super::make_project(Some("alpha"), "~/alpha")];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = make_app_with_config_and_keymap_toml(&projects, &cargo_port_config, "");
             app.set_example_output((0..30).map(|i| format!("line {i}")).collect());
             // Render once so the viewport learns its length and visible rows.
@@ -5323,7 +5334,7 @@ mod tests {
                 super::make_project(Some("gamma"), "~/gamma"),
             ];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = make_app_with_config_and_keymap_toml(
                 &projects,
                 &cargo_port_config,
@@ -5532,7 +5543,7 @@ mod tests {
         fn keymap_template_omits_generated_vim_bindings() {
             let project = super::make_project(Some("demo"), "~/demo");
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let app = make_app_with_config_and_keymap_toml(&[project], &cargo_port_config, "");
 
             let keymap = Rc::clone(&app.framework_keymap);
@@ -5552,7 +5563,7 @@ mod tests {
         fn startup_warns_for_ignored_reserved_vim_keymap_bindings() {
             let project = super::make_project(Some("demo"), "~/demo");
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let app = make_app_with_config_and_keymap_toml(
                 &[project],
                 &cargo_port_config,
@@ -5878,7 +5889,7 @@ mod tests {
         fn global_shortcuts_overlay_scrolls_with_vim_navigation() {
             let project = super::make_project(Some("demo"), "~/demo");
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = make_app_with_config_and_keymap_toml(&[project], &cargo_port_config, "");
             open_framework_overlay(&mut app, FrameworkGlobalAction::OpenGlobalShortcuts);
             let _ = buffer_text_sized(&mut app, GLOBAL_SHORTCUTS_TEST_WIDTH, 16);
@@ -6107,7 +6118,7 @@ mod tests {
         fn finder_text_input_keeps_vim_k_as_query_text() {
             let project = super::make_project(Some("demo"), "~/demo");
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = super::make_app_with_config(&[project], &cargo_port_config);
             input::open_finder(&mut app);
 
@@ -6298,16 +6309,16 @@ mod tests {
         use tui_pane::ToastId;
         use tui_pane::ToastStyle;
         use tui_pane::Viewport;
+        use tui_pane::VimMode;
 
         use super::FocusedDismissal;
         use super::apply_bg_msg;
         use crate::ci::CiJob;
+        use crate::ci::CiJobTiming;
         use crate::ci::CiRun;
         use crate::ci::CiStatus;
         use crate::ci::FetchStatus;
         use crate::config::CargoPortConfig;
-        use crate::config::EdgeScroll;
-        use crate::config::NavigationKeys;
         use crate::constants::GIT_STATUS_UNREADABLE;
         use crate::constants::GIT_UNREADABLE_LABEL;
         use crate::lint::ArchiveSizeLookup;
@@ -6320,6 +6331,7 @@ mod tests {
         use crate::lint::LintRunFinishTime;
         use crate::lint::LintRunPhase;
         use crate::lint::LintRunStatus;
+        use crate::navigation::EdgeScroll;
         use crate::project;
         use crate::project::AbsolutePath;
         use crate::project::AheadBehind;
@@ -6372,6 +6384,8 @@ mod tests {
         use crate::tui::integration::AppPaneId;
         use crate::tui::integration::NavAction;
         use crate::tui::interaction;
+        use crate::tui::interaction::AppHitResolution;
+        use crate::tui::interaction::PaneHoverResolution;
         use crate::tui::panes;
         use crate::tui::panes::BROKEN_WORKTREE_DISK_SUFFIX;
         use crate::tui::panes::DISMISS_SUFFIX;
@@ -6515,10 +6529,9 @@ mod tests {
                 url: format!("https://github.com/natepiano/demo/actions/runs/{run_id}"),
                 ci_status: conclusion,
                 jobs: vec![CiJob {
-                    name:          "build".to_string(),
-                    ci_status:     conclusion,
-                    duration:      "1m".to_string(),
-                    duration_secs: Some(60),
+                    name:      "build".to_string(),
+                    ci_status: conclusion,
+                    timing:    CiJobTiming::Measured(60),
                 }],
                 wall_clock_secs: Some(60),
                 commit_title: Some("commit".to_string()),
@@ -6556,9 +6569,9 @@ mod tests {
         /// singleton that concurrent tests mutate.
         fn make_app_vim(projects: &[RootItem]) -> App {
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = tui_test_support::make_app_with_config(projects, &cargo_port_config);
-            app.config.current_mut().tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            app.config.current_mut().tui.navigation_keys = VimMode::Enabled;
             app
         }
 
@@ -6797,7 +6810,7 @@ mod tests {
             for y in area.y..area.bottom() {
                 for x in area.x..area.right() {
                     if interaction::hovered_pane_row_at(app, Position::new(x, y))
-                        == Some(HoveredPaneRow { pane, row })
+                        == PaneHoverResolution::PaneRow(HoveredPaneRow { pane, row })
                     {
                         return (x, y);
                     }
@@ -6959,7 +6972,8 @@ mod tests {
                 panic!("deleted project should have a focused dismiss target");
             };
             let (x, y) = row_dismiss_point(&app, 0);
-            let Some(hit) = interaction::hit_test_at(&app, Position::new(x, y)) else {
+            let AppHitResolution::Target(hit) = interaction::hit_test_at(&app, Position::new(x, y))
+            else {
                 panic!("deleted row dismiss point should hit a target");
             };
             let HoverTarget::Dismiss(mouse_target) = hit else {
@@ -7122,7 +7136,7 @@ mod tests {
             let (x, y) = row_body_point(&app, 1);
             assert_eq!(
                 interaction::hovered_pane_row_at(&app, Position::new(x, y)),
-                Some(HoveredPaneRow {
+                PaneHoverResolution::PaneRow(HoveredPaneRow {
                     pane: PaneId::ProjectList,
                     row:  1,
                 }),
@@ -7188,7 +7202,7 @@ mod tests {
             let (x, y) = pane_row_point(&app.panes.git.viewport, 0);
             assert_eq!(
                 interaction::hovered_pane_row_at(&app, Position::new(x, y)),
-                Some(HoveredPaneRow {
+                PaneHoverResolution::PaneRow(HoveredPaneRow {
                     pane: PaneId::Git,
                     row:  0,
                 }),
@@ -7273,7 +7287,7 @@ mod tests {
         fn settings_overlay_moves_with_vim_keys() {
             let projects = vec![super::make_project(Some("alpha"), "~/alpha")];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = tui_test_support::make_app_with_config(&projects, &cargo_port_config);
             open_settings_overlay(&mut app);
             render_ui(&mut app);
@@ -7300,7 +7314,7 @@ mod tests {
             // adjusting the selected value.
             let projects = vec![super::make_project(Some("alpha"), "~/alpha")];
             let mut cargo_port_config = CargoPortConfig::default();
-            cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+            cargo_port_config.tui.navigation_keys = VimMode::Enabled;
             let mut app = tui_test_support::make_app_with_config(&projects, &cargo_port_config);
             app.set_focus_to_pane(PaneId::Cpu);
             open_settings_overlay(&mut app);
@@ -7883,7 +7897,7 @@ mod tests {
             let (x, y) = package_metadata_row_point(&app, 0);
             assert_eq!(
                 interaction::hovered_pane_row_at(&app, Position::new(x, y)),
-                None
+                PaneHoverResolution::NoPaneRow
             );
             click(&mut app, x, y);
 
@@ -10650,6 +10664,8 @@ mod tests {
         use crate::tui::app::startup;
         use crate::tui::columns;
         use crate::tui::columns::LintColumnStatus;
+        use crate::tui::columns::ProjectDiskAnnotation;
+        use crate::tui::columns::ProjectNamePresentation;
         use crate::tui::columns::ProjectRow;
         use crate::tui::columns::RowLifecycle;
         use crate::tui::input;
@@ -11350,19 +11366,22 @@ mod tests {
             let row = columns::build_row_cells(ProjectRow {
                 prefix:            PREFIX_ROOT_LEAF,
                 name:              &item.root_directory_name().into_string(),
-                name_segments:     None,
-                git_status:        app.project_list.git_status_for(item.path()),
+                name_presentation: ProjectNamePresentation::Plain,
+                git_status:        app.project_list.git_status_for(item.path()).into(),
                 lint:              app.lint_cell(&crate::tui::state::Lint::status_for_root(item)),
                 disk:              "0.0",
                 disk_style:        Style::default(),
-                disk_suffix:       Some(" [x]"),
-                disk_suffix_style: Some(Style::default().fg(Color::DarkGray)),
+                disk_annotation:   ProjectDiskAnnotation::Styled {
+                    text:  " [x]",
+                    style: Style::default().fg(Color::DarkGray),
+                },
                 lang_icon:         item.lang_icon(),
                 git_origin_sync:   &app.project_list.git_sync(item.path()),
                 git_main:          &app.project_list.git_main(item.path()),
                 ci:                app
                     .project_list
-                    .ci_status_for_root_item_using_lookup(item, &app.ci.status_lookup()),
+                    .ci_status_for_root_item_using_lookup(item, &app.ci.status_lookup())
+                    .into(),
                 lifecycle:         RowLifecycle::Deleted,
                 worktree_health:   Normal,
             });
@@ -16292,7 +16311,7 @@ mod tests {
         #[test]
         fn manifest_metadata_apply_reads_no_fingerprint() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let mut app = make_app(&[project]);
             FINGERPRINT_CAPTURES.with(|captures| captures.set(0));
@@ -16361,7 +16380,7 @@ mod tests {
         #[test]
         fn orphan_manifest_metadata_error_is_on_its_row_without_toast() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let error = orphan_manifest_failure(scratch.path());
             let mut app = make_app(&[project]);
@@ -16404,7 +16423,7 @@ mod tests {
         #[test]
         fn metadata_io_failure_keeps_toast_without_row_error() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered project");
+            let project = discover_project_for_test(scratch.path(), "discovered project");
             let root = project.path().clone();
             let mut app = make_app(&[project]);
             for message in [
@@ -16445,7 +16464,7 @@ mod tests {
         fn non_rust_rescan_drops_retained_cargo_error() {
             let scratch = orphan_manifest_fixture();
             std::fs::create_dir(scratch.path().join(".git")).expect("Git directory");
-            let project = scan::discover_project_item(scratch.path()).expect("Rust project");
+            let project = discover_project_for_test(scratch.path(), "Rust project");
             let root = project.path().clone();
             let mut config = CargoPortConfig::default();
             config.tui.include_non_rust = NonRustInclusion::Include;
@@ -16507,7 +16526,7 @@ mod tests {
         #[test]
         fn completed_scan_drops_absent_manifest_state() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("Rust project");
+            let project = discover_project_for_test(scratch.path(), "Rust project");
             let root = project.path().clone();
             let mut app = make_app(&[project]);
             app.scan
@@ -16533,7 +16552,7 @@ mod tests {
         #[test]
         fn orphan_manifest_metadata_error_survives_completed_rescan_without_toast() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let error = orphan_manifest_failure(scratch.path());
             let mut app = make_app(&[project]);
@@ -16551,9 +16570,10 @@ mod tests {
             );
             assert!(app.project_list.is_empty(), "rescan clears the old rows");
             app.handle_bg_msg(BackgroundMsg::ScanResult {
-                projects:     vec![
-                    scan::discover_project_item(scratch.path()).expect("rediscovered orphan"),
-                ],
+                projects:     vec![discover_project_for_test(
+                    scratch.path(),
+                    "rediscovered orphan",
+                )],
                 disk_entries: Vec::new(),
             });
             assert!(app.scan.is_complete(), "rescan completed");
@@ -16584,7 +16604,7 @@ mod tests {
         #[test]
         fn orphan_manifest_metadata_error_clears_after_manifest_is_fixed() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let error = orphan_manifest_failure(scratch.path());
             let mut app = make_app(&[project]);
@@ -16634,7 +16654,7 @@ mod tests {
         #[test]
         fn stale_manifest_metadata_failure_does_not_mark_fixed_manifest() {
             let scratch = orphan_manifest_fixture();
-            let project = scan::discover_project_item(scratch.path()).expect("discovered orphan");
+            let project = discover_project_for_test(scratch.path(), "discovered orphan");
             let root = project.path().clone();
             let mut app = make_app(&[project]);
             let generation = app
@@ -18136,13 +18156,13 @@ mod tests {
         use crate::config::LintIndicator;
         use crate::lint;
         use crate::lint::LintRunPhase;
+        use crate::lint::LintTriggerDecision;
         use crate::project::FileStamp;
         use crate::project::ManifestFingerprint;
         use crate::project::PackageRecord;
         use crate::project::PublishPolicy;
         use crate::project::TargetRecord;
         use crate::project::WorkspaceMetadata;
-        use crate::scan;
         use crate::tui::keymap::TargetsAction;
         use crate::tui::panes;
         use crate::tui::panes::PackageContent;
@@ -18887,12 +18907,13 @@ mod tests {
         }
 
         fn expect_registered_project_lints_after_edit(app: &mut App, project_dir: &Path) {
-            let trigger = lint::classify_event_path(
+            let LintTriggerDecision::Trigger(trigger) = lint::classify_event_path(
                 project_dir,
                 EventKind::Modify(ModifyKind::Data(DataChange::Any)),
                 &project_dir.join("src").join("lib.rs"),
-            )
-            .expect("lint trigger should classify test edit");
+            ) else {
+                panic!("lint trigger should classify test edit");
+            };
             app.lint
                 .runtime()
                 .expect("lint runtime fixture should own runtime")
@@ -19035,8 +19056,8 @@ mod tests {
             let mut app = make_app(&[primary_item]);
 
             add_git_worktree(&primary_dir, &linked_dir, "test/brp");
-            let linked_item = scan::discover_project_item(&linked_dir)
-                .expect("linked worktree should be discoverable");
+            let linked_item =
+                discover_project_for_test(&linked_dir, "linked worktree should be discoverable");
             assert!(
                 app.handle_bg_msg(BackgroundMsg::ProjectDiscovered { item: linked_item }),
                 "discovery should request a derived-state rebuild"
@@ -19125,8 +19146,8 @@ mod tests {
             );
 
             add_git_worktree(&primary_dir, &linked_dir, "test/brp");
-            let linked_item = scan::discover_project_item(&linked_dir)
-                .expect("linked worktree should be discoverable");
+            let linked_item =
+                discover_project_for_test(&linked_dir, "linked worktree should be discoverable");
             apply_bg_msg(
                 &mut app,
                 BackgroundMsg::ProjectDiscovered { item: linked_item },

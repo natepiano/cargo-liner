@@ -48,6 +48,7 @@ use crate::project::FirstCommit;
 use crate::project::GitStatus;
 use crate::project::PinnedCommit;
 use crate::project::PullRequestCompleteness;
+use crate::project::PullRequestObservationTime;
 use crate::project::TrackedRef;
 use crate::tui::panes;
 use crate::tui::panes::DescriptionBlock;
@@ -491,10 +492,10 @@ fn pull_request_status_text(section: &PullRequestSection) -> String {
         PullRequestSectionState::Stale => section.unavailable_reason.map_or_else(
             || "stale pull requests".to_string(),
             |reason| {
-                let fetched = section
-                    .fetched_at
-                    .as_deref()
-                    .map_or_default(|ts| format!("; fetched {ts}"));
+                let fetched = match &section.fetched_at {
+                    PullRequestObservationTime::Unrecorded => String::new(),
+                    PullRequestObservationTime::RecordedAt(time) => format!("; fetched {time}"),
+                };
                 format!("stale pull requests: {}{fetched}", reason.label())
             },
         ),

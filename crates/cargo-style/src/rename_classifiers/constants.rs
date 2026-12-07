@@ -16,10 +16,20 @@ pub(super) const MOVE_DESTINATION: &str = concat!(
 );
 pub(super) const SENTENCE_SEPARATOR: &str = r"\s*[.;]\s+";
 pub(super) const PAIR_SEPARATOR: &str = r"(?:\s*,\s*(?:(?:and|plus)\s+)?|\s+(?:and|plus)\s+)";
-pub(super) const RENAME_DESCRIPTION: &str = r"\A\s+\(the type [iİı]t holds\)";
-pub(super) const END_OF_RENAME: &str = r"\A\s*\.?\z";
+pub(super) const RENAME_DESCRIPTION: &str = concat!(
+    r"\A\s+(?:\(the type [iİı]t holds\)|[iİı]n the same d[iİı]rectory",
+    r"(?: \(the parent already carr[iİı]es any dropped doma[iİı]n pref[iİı]x\))?)",
+);
+pub(super) const END_OF_RENAME: &str = concat!(
+    r"\A(?:\.\s+Preserve any separately proposed extract[iİı]on",
+    r" before select[iİı]ng f[iİı]nal [iİı]mports)?\s*\.?\z",
+);
 pub(super) const REFERENCE_NAME: &str = r"[A-Za-zİıſK_][A-Za-zİıſK0-9_]*";
-pub(super) const REFERENCE_TARGET: &str = r"(?:the\s+|all\s+)?(?:module declarat[iİı]ons?|mod(?: l[iİı]nes?)?|pub use(?: l[iİı]nes?)?|[iİı]mports?|path attr[iİı]butes?|documentat[iİı]on references?|`{file}`|{file}|(?:{name}::)+{name}\s+paths?)(?=\z|\s|[;,]|\.(?:\s|\z))";
+pub(super) const REFERENCE_TARGET: &str = concat!(
+    r"(?:the\s+|all\s+)?(?:module declarat[iİı]ons?|mod(?: declarat[iİı]ons?| l[iİı]nes?)?|",
+    r"use/pub use paths?|pub use(?: l[iİı]nes?)?|[iİı]mports?|path attr[iİı]butes?|tests?|",
+    r"documentat[iİı]on references?|`{file}`|{file}|(?:{name}::)+{name}\s+paths?)(?=\z|\s|[;,]|\.(?:\s|\z))",
+);
 pub(super) const REFERENCE_SEPARATOR: &str = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+)";
 
 /// Python's space class includes these four separators in addition to Unicode whitespace.

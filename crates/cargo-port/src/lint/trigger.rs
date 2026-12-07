@@ -36,8 +36,10 @@ pub struct LintTriggerEvent {
     pub event_kind:   LintEventKind,
 }
 
-impl LintTriggerEvent {
-    pub const fn is_removal(&self) -> bool { matches!(self.event_kind, LintEventKind::Remove) }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LintTriggerDecision {
+    Ignore,
+    Trigger(LintTriggerEvent),
 }
 
 /// Kind of trigger for a `cargo metadata` refresh. Driven by the same
@@ -51,6 +53,12 @@ pub(crate) enum CargoMetadataTriggerKind {
     Lockfile,
     Toolchain,
     Config,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CargoMetadataRefreshDecision {
+    Ignore,
+    Refresh(CargoMetadataTriggerKind),
 }
 
 /// Does `path` (under `project_root`) warrant a `cargo metadata` refresh?
@@ -69,53 +77,60 @@ pub(crate) enum CargoMetadataTriggerKind {
 pub(crate) fn classify_cargo_metadata_event_path(
     project_root: &Path,
     path: &Path,
-) -> Option<CargoMetadataTriggerKind> {
+) -> CargoMetadataRefreshDecision {
     if !path.starts_with(project_root) {
-        return None;
+        return CargoMetadataRefreshDecision::Ignore;
     }
     if path.components().any(|component| {
         let part = component.as_os_str();
         part == TARGET_DIR || part == GIT_DIR
     }) {
-        return None;
+        return CargoMetadataRefreshDecision::Ignore;
     }
     classify_cargo_metadata_basename(path)
 }
 
 /// Basename-only variant used by the ancestor `.cargo/` watch-set path,
 /// where the `starts_with(project_root)` gate does not apply.
-pub(crate) fn classify_cargo_metadata_basename(path: &Path) -> Option<CargoMetadataTriggerKind> {
-    let file_name = path.file_name().and_then(|name| name.to_str())?;
-    match file_name {
-        CARGO_TOML => Some(CargoMetadataTriggerKind::Manifest),
-        CARGO_LOCK => Some(CargoMetadataTriggerKind::Lockfile),
-        RUST_TOOLCHAIN | RUST_TOOLCHAIN_TOML => Some(CargoMetadataTriggerKind::Toolchain),
-        CARGO_CONFIG | CARGO_CONFIG_TOML => path
-            .parent()
-            .and_then(|parent| parent.file_name())
-            .and_then(|name| name.to_str())
-            .filter(|name| *name == DOT_CARGO_DIR)
-            .map(|_| CargoMetadataTriggerKind::Config),
-        _ => None,
-    }
+pub(crate) fn classify_cargo_metadata_basename(path: &Path) -> CargoMetadataRefreshDecision {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return CargoMetadataRefreshDecision::Ignore;
+    };
+    let kind = match file_name {
+        CARGO_TOML => CargoMetadataTriggerKind::Manifest,
+        CARGO_LOCK => CargoMetadataTriggerKind::Lockfile,
+        RUST_TOOLCHAIN | RUST_TOOLCHAIN_TOML => CargoMetadataTriggerKind::Toolchain,
+        CARGO_CONFIG | CARGO_CONFIG_TOML
+            if path
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name == DOT_CARGO_DIR) =>
+        {
+            CargoMetadataTriggerKind::Config
+        },
+        _ => return CargoMetadataRefreshDecision::Ignore,
+    };
+    CargoMetadataRefreshDecision::Refresh(kind)
 }
 
 pub(crate) fn classify_event_path(
     project_root: &Path,
     event_kind: EventKind,
     path: &Path,
-) -> Option<LintTriggerEvent> {
+) -> LintTriggerDecision {
     if !path.starts_with(project_root) {
-        return None;
+        return LintTriggerDecision::Ignore;
     }
     if path.components().any(|component| {
         let part = component.as_os_str();
         part == TARGET_DIR || part == GIT_DIR
     }) {
-        return None;
+        return LintTriggerDecision::Ignore;
     }
 
-    let file_name = path.file_name().and_then(|name| name.to_str())?;
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return LintTriggerDecision::Ignore;
+    };
     let trigger = if file_name == CARGO_TOML {
         LintTriggerKind::Manifest
     } else if file_name == CARGO_LOCK {
@@ -123,7 +138,7 @@ pub(crate) fn classify_event_path(
     } else if path.extension().is_some_and(|ext| ext == "rs") {
         LintTriggerKind::RustSource
     } else {
-        return None;
+        return LintTriggerDecision::Ignore;
     };
 
     let event_kind = match event_kind {
@@ -137,11 +152,11 @@ pub(crate) fn classify_event_path(
             // read never triggers a run. The watcher already masks them out via
             // `EventKindMask::CORE`; this keeps the classifier correct regardless
             // of the watcher's config. EventKind::Other remains ignored too.
-            return None;
+            return LintTriggerDecision::Ignore;
         },
     };
 
-    Some(LintTriggerEvent {
+    LintTriggerDecision::Trigger(LintTriggerEvent {
         project_root: AbsolutePath::from(project_root),
         trigger,
         event_kind,
@@ -166,41 +181,43 @@ mod tests {
         let project_dir = tempfile::tempdir().expect("tempdir");
         let modify_kind = EventKind::Modify(ModifyKind::Data(DataChange::Any));
 
-        assert_eq!(
+        assert!(matches!(
             classify_event_path(
                 project_dir.path(),
                 modify_kind,
                 &project_dir.path().join("src/main.rs")
-            )
-            .expect("src main trigger")
-            .trigger,
-            LintTriggerKind::RustSource
+            ),
+            LintTriggerDecision::Trigger(LintTriggerEvent {
+                trigger: LintTriggerKind::RustSource,
+                ..
+            })
+        ));
+        assert!(matches!(
+            classify_event_path(
+                project_dir.path(),
+                modify_kind,
+                &project_dir.path().join("Cargo.toml")
+            ),
+            LintTriggerDecision::Trigger(LintTriggerEvent {
+                trigger: LintTriggerKind::Manifest,
+                ..
+            })
+        ));
+        assert_eq!(
+            classify_event_path(
+                project_dir.path(),
+                modify_kind,
+                &project_dir.path().join("target/debug/app")
+            ),
+            LintTriggerDecision::Ignore
         );
         assert_eq!(
             classify_event_path(
                 project_dir.path(),
                 modify_kind,
-                &project_dir.path().join("Cargo.toml")
-            )
-            .expect("manifest trigger")
-            .trigger,
-            LintTriggerKind::Manifest
-        );
-        assert!(
-            classify_event_path(
-                project_dir.path(),
-                modify_kind,
-                &project_dir.path().join("target/debug/app")
-            )
-            .is_none()
-        );
-        assert!(
-            classify_event_path(
-                project_dir.path(),
-                modify_kind,
                 &project_dir.path().join(".git/index")
-            )
-            .is_none()
+            ),
+            LintTriggerDecision::Ignore
         );
     }
 
@@ -240,7 +257,7 @@ mod tests {
         for (path, expected) in hits {
             assert_eq!(
                 classify_cargo_metadata_basename(path),
-                Some(expected),
+                CargoMetadataRefreshDecision::Refresh(expected),
                 "expected basename hit for {}",
                 path.display()
             );
@@ -257,7 +274,7 @@ mod tests {
         for path in misses {
             assert_eq!(
                 classify_cargo_metadata_basename(path),
-                None,
+                CargoMetadataRefreshDecision::Ignore,
                 "unexpected basename hit for {}",
                 path.display()
             );
@@ -293,7 +310,7 @@ mod tests {
         for (path, expected) in hits {
             assert_eq!(
                 classify_cargo_metadata_event_path(root, &path),
-                Some(expected),
+                CargoMetadataRefreshDecision::Refresh(expected),
                 "expected metadata trigger for {}",
                 path.display()
             );
@@ -312,7 +329,7 @@ mod tests {
         for path in &misses {
             assert_eq!(
                 classify_cargo_metadata_event_path(root, path),
-                None,
+                CargoMetadataRefreshDecision::Ignore,
                 "unexpected metadata trigger for {}",
                 path.display()
             );

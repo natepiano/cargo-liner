@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use tui_pane::PERF_LOG_TARGET;
+use tui_pane::expand_home_path;
 use walkdir::WalkDir;
 
 use super::BackgroundMsg;
@@ -20,8 +21,8 @@ use crate::config::NonRustInclusion;
 use crate::constants::CARGO_TOML;
 use crate::constants::GIT_DIR;
 use crate::constants::TARGET_DIR;
-use crate::enrichment;
 use crate::http::HttpClient;
+use crate::http::RepoMetadataAvailability;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::GitRepoPresence;
@@ -32,43 +33,6 @@ use crate::project::ProjectPrData;
 use crate::project::RootItem;
 use crate::project::Submodule;
 
-/// Build a normalized project item for a discovered root directory.
-///
-/// Unlike `RootItem::from(from_cargo_toml(...))`, this scans nested
-/// manifests under the root and runs them through `build_tree()`, so a newly
-/// discovered workspace arrives with its member groups already populated.
-pub(crate) fn discover_project_item(root_dir: &Path) -> Option<RootItem> {
-    let mut root_items = Vec::new();
-    let mut iter = WalkDir::new(root_dir).into_iter();
-    while let Some(Ok(entry)) = iter.next() {
-        if entry.file_type().is_dir() {
-            let name = entry.file_name();
-            if name == TARGET_DIR || name == GIT_DIR {
-                iter.skip_current_dir();
-                continue;
-            }
-        }
-        if entry.file_type().is_file()
-            && entry.file_name() == CARGO_TOML
-            && matches!(
-                project::manifest_targets(entry.path()),
-                ManifestTargets::Resolvable
-            )
-        {
-            let parsed = project::from_cargo_toml(entry.path()).ok()?;
-            root_items.push(RootItem::from(parsed));
-        }
-    }
-
-    if root_items.is_empty() {
-        return None;
-    }
-
-    tree::build_tree(&root_items, &[])
-        .into_iter()
-        .find(|item| item.path() == root_dir)
-}
-
 /// Shared network context passed to `fetch_project_details`.
 #[derive(Clone)]
 pub(crate) struct FetchContext {
@@ -76,12 +40,17 @@ pub(crate) struct FetchContext {
     pub client:              HttpClient,
 }
 
+pub(crate) enum CratesIoDetailFetch<Name> {
+    Skip,
+    Fetch(Name),
+}
+
 pub(crate) struct ProjectDetailRequest<'a> {
-    pub sender:        &'a Sender<BackgroundMsg>,
-    pub fetch_context: &'a FetchContext,
-    pub abs_path:      &'a Path,
-    pub name:          Option<&'a str>,
-    pub layout:        ProjectGitLayout,
+    pub sender:          &'a Sender<BackgroundMsg>,
+    pub fetch_context:   &'a FetchContext,
+    pub abs_path:        &'a Path,
+    pub crates_io_fetch: CratesIoDetailFetch<&'a str>,
+    pub layout:          ProjectGitLayout,
 }
 
 /// The Git layout that a detail job reads from the disk before it starts.
@@ -107,6 +76,94 @@ impl ProjectGitLayout {
     }
 }
 
+/// Cached CI + metadata results keyed by `"owner/repo"`. Shared across
+/// background tasks so worktrees on the same repo don't make duplicate
+/// HTTP calls.
+#[derive(Clone)]
+pub(crate) struct CachedRepoData {
+    pub(crate) runs:         Vec<CiRun>,
+    pub(crate) meta:         RepoMetadataAvailability,
+    pub(crate) github_total: GithubRunCount,
+    pub(crate) pr_data:      ProjectPrData,
+}
+
+pub(crate) type RepoCache = Arc<Mutex<HashMap<OwnerRepo, CachedRepoData>>>;
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a cache hit must not allocate a box for the cached data"
+)]
+pub(crate) enum RepoCacheLookup {
+    Hit(CachedRepoData),
+    Miss,
+    Poisoned,
+}
+
+pub(super) struct Phase1DiscoverStats {
+    pub(super) visited_dirs:      usize,
+    pub(super) manifests:         usize,
+    pub(super) projects:          usize,
+    pub(super) non_rust_projects: usize,
+}
+
+pub(super) struct Phase1DiscoverResult {
+    pub(super) items:        Vec<RootItem>,
+    pub(super) disk_entries: Vec<(String, AbsolutePath)>,
+    pub(super) stats:        Phase1DiscoverStats,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "successful discovery must not allocate a box for the project"
+)]
+pub(crate) enum ProjectDiscoveryOutcome {
+    Discovered(RootItem),
+    Unavailable,
+}
+
+/// Build a normalized project item for a discovered root directory.
+///
+/// Unlike `RootItem::from(from_cargo_toml(...))`, this scans nested
+/// manifests under the root and runs them through `build_tree()`, so a newly
+/// discovered workspace arrives with its member groups already populated.
+pub(crate) fn discover_project_item(root_dir: &Path) -> ProjectDiscoveryOutcome {
+    let mut root_items = Vec::new();
+    let mut iter = WalkDir::new(root_dir).into_iter();
+    while let Some(Ok(entry)) = iter.next() {
+        if entry.file_type().is_dir() {
+            let name = entry.file_name();
+            if name == TARGET_DIR || name == GIT_DIR {
+                iter.skip_current_dir();
+                continue;
+            }
+        }
+        if entry.file_type().is_file()
+            && entry.file_name() == CARGO_TOML
+            && matches!(
+                project::manifest_targets(entry.path()),
+                ManifestTargets::Resolvable
+            )
+        {
+            let Ok(parsed) = project::from_cargo_toml(entry.path()) else {
+                return ProjectDiscoveryOutcome::Unavailable;
+            };
+            root_items.push(RootItem::from(parsed));
+        }
+    }
+
+    if root_items.is_empty() {
+        return ProjectDiscoveryOutcome::Unavailable;
+    }
+
+    tree::build_tree(&root_items, &[])
+        .into_iter()
+        .find(|item| item.path() == root_dir)
+        .map_or(
+            ProjectDiscoveryOutcome::Unavailable,
+            ProjectDiscoveryOutcome::Discovered,
+        )
+}
+
 /// Capture submodule caches before detail work enters the background queue.
 pub(crate) fn project_detail_job(req: ProjectDetailRequest<'_>) -> impl FnOnce() + Send + use<> {
     let ProjectGitLayout {
@@ -120,24 +177,97 @@ pub(crate) fn project_detail_job(req: ProjectDetailRequest<'_>) -> impl FnOnce()
         .replace_submodules(&abs, &submodule_paths);
     let enrichment_jobs: Vec<_> = submodules
         .iter()
-        .map(|sub| enrichment::enrichment_job(sub, req.sender, req.fetch_context))
+        .map(|sub| enrichment_job(sub, req.sender, req.fetch_context))
         .collect();
     let sender = req.sender.clone();
     let fetch_context = req.fetch_context.clone();
-    let name = req.name.map(str::to_string);
+    let crates_io_fetch = match req.crates_io_fetch {
+        CratesIoDetailFetch::Skip => CratesIoDetailFetch::Skip,
+        CratesIoDetailFetch::Fetch(name) => CratesIoDetailFetch::Fetch(name.to_string()),
+    };
     move || {
         let request = ProjectDetailRequest {
-            sender:        &sender,
-            fetch_context: &fetch_context,
-            abs_path:      abs.as_path(),
-            name:          name.as_deref(),
-            layout:        ProjectGitLayout {
+            sender:          &sender,
+            fetch_context:   &fetch_context,
+            abs_path:        abs.as_path(),
+            crates_io_fetch: match &crates_io_fetch {
+                CratesIoDetailFetch::Skip => CratesIoDetailFetch::Skip,
+                CratesIoDetailFetch::Fetch(name) => CratesIoDetailFetch::Fetch(name.as_str()),
+            },
+            layout:          ProjectGitLayout {
                 repo_presence,
                 submodules,
             },
         };
         fetch_project_details(request, enrichment_jobs);
     }
+}
+
+/// Capture source caches before `project_detail_job` enters the background queue.
+/// Initial bulk scans batch language and source work across the project tree.
+/// `emit_git_info` sends checkout and repository messages for each submodule.
+/// The TUI uses `OwnerRepo` to deduplicate queued and running requests for a shared repository.
+fn enrichment_job(
+    entry: &dyn ProjectFields,
+    sender: &Sender<BackgroundMsg>,
+    ctx: &FetchContext,
+) -> impl FnOnce() + Send + use<> {
+    let path: AbsolutePath = entry.path().clone();
+    let language_job =
+        super::language_enrichment_job(path.clone(), sender.clone(), &ctx.source_measurements);
+    let name = entry.crates_io_name().map(str::to_string);
+    let sender = sender.clone();
+    let ctx = ctx.clone();
+    move || {
+        emit_git_info(&sender, &path);
+        emit_disk(&path, &sender);
+        language_job();
+        spawn_test_count_scan(path.clone(), sender.clone());
+        if let Some(name) = name {
+            emit_crates_io(&name, &path, &sender, &ctx);
+        }
+    }
+}
+
+fn emit_disk(path: &AbsolutePath, sender: &Sender<BackgroundMsg>) {
+    let bytes = super::dir_size(path.as_path());
+    let _ = sender.send(BackgroundMsg::DiskUsage {
+        path: path.clone(),
+        bytes,
+    });
+}
+
+fn spawn_test_count_scan(path: AbsolutePath, sender: Sender<BackgroundMsg>) {
+    rayon::spawn(move || {
+        let counts = super::collect_test_counts_single(path.as_path());
+        let _ = sender.send(BackgroundMsg::TestCountsBatch {
+            entries: vec![(path, counts)],
+        });
+    });
+}
+
+fn emit_crates_io(
+    name: &str,
+    path: &AbsolutePath,
+    sender: &Sender<BackgroundMsg>,
+    ctx: &FetchContext,
+) {
+    let _ = sender.send(BackgroundMsg::CratesIoFetchQueued {
+        name: name.to_string(),
+    });
+    let (info, signal) = ctx.client.fetch_crates_io_info(name);
+    if let Some(signal) = signal {
+        emit_service_signal(sender, signal);
+    }
+    if let Some(info) = info {
+        let _ = sender.send(BackgroundMsg::CratesIoVersion {
+            path:    path.clone(),
+            release: info,
+        });
+    }
+    let _ = sender.send(BackgroundMsg::CratesIoFetchComplete {
+        name: name.to_string(),
+    });
 }
 
 fn fetch_project_details(req: ProjectDetailRequest<'_>, enrichment_jobs: Vec<impl FnOnce()>) {
@@ -169,12 +299,14 @@ fn fetch_project_details(req: ProjectDetailRequest<'_>, enrichment_jobs: Vec<imp
 
     // `client.fetch_crates_io_info` returns version/download details over the
     // network for `CratesIoVersion`; `emit_service_signal` forwards service observations.
-    if let Some(name) = req.name {
+    if let CratesIoDetailFetch::Fetch(name) = req.crates_io_fetch {
         let _ = sender.send(BackgroundMsg::CratesIoFetchQueued {
             name: name.to_string(),
         });
         let (info, signal) = client.fetch_crates_io_info(name);
-        emit_service_signal(sender, signal);
+        if let Some(signal) = signal {
+            emit_service_signal(sender, signal);
+        }
         if let Some(info) = info {
             let _ = sender.send(BackgroundMsg::CratesIoVersion {
                 path:    abs.clone(),
@@ -212,35 +344,19 @@ fn fetch_project_details(req: ProjectDetailRequest<'_>, enrichment_jobs: Vec<imp
     // mark the toast item.
 }
 
-#[derive(Clone)]
-pub(crate) struct RepoMetaInfo {
-    pub stars:       u64,
-    pub description: Option<String>,
-}
-
-/// Cached CI + metadata results keyed by `"owner/repo"`. Shared across
-/// background tasks so worktrees on the same repo don't make duplicate
-/// HTTP calls.
-#[derive(Clone)]
-pub(crate) struct CachedRepoData {
-    pub(crate) runs:         Vec<CiRun>,
-    pub(crate) meta:         Option<RepoMetaInfo>,
-    pub(crate) github_total: GithubRunCount,
-    pub(crate) pr_data:      ProjectPrData,
-}
-
-pub(crate) type RepoCache = Arc<Mutex<HashMap<OwnerRepo, CachedRepoData>>>;
-
 pub(crate) fn new_repo_cache() -> RepoCache { Arc::new(Mutex::new(HashMap::new())) }
 
 pub(crate) fn load_cached_repo_data(
     repo_cache: &RepoCache,
     owner_repo: &OwnerRepo,
-) -> Option<CachedRepoData> {
-    repo_cache
-        .lock()
-        .ok()
-        .and_then(|cache| cache.get(owner_repo).cloned())
+) -> RepoCacheLookup {
+    let Ok(cache) = repo_cache.lock() else {
+        return RepoCacheLookup::Poisoned;
+    };
+    cache
+        .get(owner_repo)
+        .cloned()
+        .map_or(RepoCacheLookup::Miss, RepoCacheLookup::Hit)
 }
 
 pub(crate) fn store_cached_repo_data(
@@ -280,32 +396,6 @@ pub(crate) fn resolve_include_dirs(include_dirs: &[String]) -> Vec<AbsolutePath>
         .collect()
 }
 
-fn expand_home_path(raw: &str) -> PathBuf {
-    if raw == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        return dirs::home_dir().map_or_else(|| PathBuf::from(raw), |home| home.join(rest));
-    }
-    PathBuf::from(raw)
-}
-
-/// Walk `scan_dirs`, discover projects, and stream per-project work immediately. Discovery and
-/// local metadata collection stay on the dedicated scan thread, while disk and network work are
-/// dispatched onto bounded background queues.
-pub(super) struct Phase1DiscoverStats {
-    pub(super) visited_dirs:      usize,
-    pub(super) manifests:         usize,
-    pub(super) projects:          usize,
-    pub(super) non_rust_projects: usize,
-}
-
-pub(super) struct Phase1DiscoverResult {
-    pub(super) items:        Vec<RootItem>,
-    pub(super) disk_entries: Vec<(String, AbsolutePath)>,
-    pub(super) stats:        Phase1DiscoverStats,
-}
-
 fn discover_non_rust_project(
     entry_path: &Path,
     root_items: &mut Vec<RootItem>,
@@ -322,6 +412,9 @@ fn discover_non_rust_project(
     disk_entries.push((disk_path, abs_path));
 }
 
+/// Walk `scan_dirs`, discover projects, and stream per-project work immediately. Discovery and
+/// local metadata collection stay on the dedicated scan thread, while disk and network work are
+/// dispatched onto bounded background queues.
 pub(super) fn phase1_discover(
     scan_dirs: &[AbsolutePath],
     non_rust: NonRustInclusion,

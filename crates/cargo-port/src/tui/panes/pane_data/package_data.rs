@@ -22,6 +22,7 @@ use super::TESTS_TOTAL_LABEL;
 use super::TESTS_UNIT_LABEL;
 use super::TestCounts;
 use super::Workspace;
+use crate::project::CheckoutMetadataCoverage;
 use crate::project::DiskMeasurement;
 use crate::project::LibraryTargetKind;
 use crate::project::PinnedCommit;
@@ -435,9 +436,10 @@ pub(super) fn version_and_description(
 pub(super) fn lookup_out_of_tree_target_bytes(app: &App, abs_path: &AbsolutePath) -> Option<u64> {
     let store = app.scan.metadata_store_handle();
     let guard = store.lock().ok()?;
-    let snap = guard
-        .containing_checkout_root(abs_path)
-        .and_then(|root| guard.get(root))?;
+    let CheckoutMetadataCoverage::Checkout(root) = guard.containing_checkout_root(abs_path) else {
+        return None;
+    };
+    let snap = guard.get(root)?;
     let is_in_tree = snap
         .target_directory
         .as_path()

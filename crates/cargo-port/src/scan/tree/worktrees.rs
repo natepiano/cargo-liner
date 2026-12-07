@@ -6,6 +6,7 @@ use super::Reverse;
 use super::RootItem;
 use super::RustProject;
 use super::WorktreeGroup;
+use crate::project::PrimaryWorktreeIdentity;
 
 /// Group worktree checkouts under their primary project.
 ///
@@ -16,7 +17,10 @@ use super::WorktreeGroup;
 /// and another has not. `NonRust` projects are not grouped.
 fn item_worktree_identity(item: &RootItem) -> Option<&AbsolutePath> {
     match item {
-        RootItem::Rust(p) => p.worktree_status().primary_root(),
+        RootItem::Rust(project) => match project.worktree_status().primary_root() {
+            PrimaryWorktreeIdentity::At(root) => Some(root),
+            PrimaryWorktreeIdentity::NotDetected => None,
+        },
         _ => None,
     }
 }

@@ -1,25 +1,12 @@
 use serde::Deserialize;
 use serde::Serialize;
 
-/// Origin of a live lint run as reported by the runtime.
-///
-/// This is intentionally separate from `LintStatus`: cached/project status
-/// only needs `Running` / terminal state, while toast routing must distinguish
-/// startup catch-up work from later file-triggered work.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LintRunOrigin {
-    CatchUp,
-    Normal,
-}
-
-impl LintRunOrigin {
-    pub const fn merged_with(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Normal, _) | (_, Self::Normal) => Self::Normal,
-            (Self::CatchUp, Self::CatchUp) => Self::CatchUp,
-        }
-    }
-}
+use super::command::LintCommand;
+use super::command::LintCommandDuration;
+use super::command::LintCommandExitCode;
+use super::command::LintCommandStatus;
+use super::paths;
+use crate::config::LintCommandConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -32,61 +19,6 @@ pub enum LintRunStatus {
     /// code, because nothing examined it. Only `direnv exec` projects can
     /// reach this — see `crate::lint::runtime::command::env_probe`.
     EnvUnavailable,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum LintCommandStatus {
-    Pending,
-    Passed,
-    Failed,
-    /// The run ended before this command started, so it has no result and no
-    /// log. Written when the environment probe fails.
-    Skipped,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(from = "Option<u64>", into = "Option<u64>")]
-pub enum LintCommandDuration {
-    #[default]
-    NotRecorded,
-    MeasuredMilliseconds(u64),
-}
-
-impl From<Option<u64>> for LintCommandDuration {
-    fn from(value: Option<u64>) -> Self {
-        value.map_or(Self::NotRecorded, Self::MeasuredMilliseconds)
-    }
-}
-
-impl From<LintCommandDuration> for Option<u64> {
-    fn from(value: LintCommandDuration) -> Self {
-        match value {
-            LintCommandDuration::MeasuredMilliseconds(value) => Some(value),
-            LintCommandDuration::NotRecorded => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(from = "Option<i32>", into = "Option<i32>")]
-pub enum LintCommandExitCode {
-    #[default]
-    NotRecorded,
-    Recorded(i32),
-}
-
-impl From<Option<i32>> for LintCommandExitCode {
-    fn from(value: Option<i32>) -> Self { value.map_or(Self::NotRecorded, Self::Recorded) }
-}
-
-impl From<LintCommandExitCode> for Option<i32> {
-    fn from(value: LintCommandExitCode) -> Self {
-        match value {
-            LintCommandExitCode::Recorded(value) => Some(value),
-            LintCommandExitCode::NotRecorded => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,18 +66,6 @@ impl From<LintRunDuration> for Option<u64> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct LintCommand {
-    pub name:        String,
-    pub command:     String,
-    pub status:      LintCommandStatus,
-    #[serde(default)]
-    pub duration_ms: LintCommandDuration,
-    #[serde(default)]
-    pub exit_code:   LintCommandExitCode,
-    pub log_file:    String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LintRun {
     pub run_id:        String,
     pub started_at:    String,
@@ -161,6 +81,69 @@ pub struct LintRun {
     /// longer walks every run's directory at startup to size the list.
     #[serde(default)]
     pub archive_bytes: u64,
+}
+
+impl LintRun {
+    /// Create a `Running` record with one `Pending` entry per command.
+    /// `run_id` names the directory at `runs/{run_id}`.
+    /// Sanitize `run_id` because Windows paths cannot contain the colons in an RFC 3339 timestamp.
+    /// `started_at` keeps the original timestamp.
+    pub(super) fn pending(commands: &[LintCommandConfig], started_at: String) -> Self {
+        Self {
+            run_id: paths::sanitize_run_id(&started_at),
+            started_at,
+            finished_at: LintRunFinishTime::NotRecorded,
+            duration_ms: LintRunDuration::NotRecorded,
+            status: LintRunStatus::Running,
+            commands: commands
+                .iter()
+                .enumerate()
+                .map(|(index, command)| LintCommand::pending(command, index))
+                .collect(),
+            archive_bytes: 0,
+        }
+    }
+
+    pub(super) fn record_command_completion(
+        &mut self,
+        index: usize,
+        status: LintCommandStatus,
+        duration: LintCommandDuration,
+        exit_code: LintCommandExitCode,
+    ) {
+        if let Some(command) = self.commands.get_mut(index) {
+            command.record_completion(status, duration, exit_code);
+        }
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        status: LintRunStatus,
+        finished_at: LintRunFinishTime,
+        duration: LintRunDuration,
+    ) {
+        self.status = status;
+        self.finished_at = finished_at;
+        self.duration_ms = duration;
+    }
+
+    /// Insert the failed probe before the configured commands. Its log contains the direnv output.
+    /// Mark each configured command as `Skipped` because it did not run or produce a log.
+    #[cfg(not(windows))]
+    pub(super) fn record_env_unavailable(
+        &mut self,
+        probe_display: String,
+        duration: LintCommandDuration,
+        exit_code: LintCommandExitCode,
+    ) {
+        for command in &mut self.commands {
+            command.skip();
+        }
+        self.commands.insert(
+            0,
+            LintCommand::failed_probe(probe_display, duration, exit_code),
+        );
+    }
 }
 
 #[cfg(test)]

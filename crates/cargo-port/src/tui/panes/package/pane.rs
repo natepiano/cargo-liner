@@ -1925,10 +1925,8 @@ fn ci_display_style(display: &CiDisplay) -> Style {
     }
 }
 
-/// Render a typed [`CiDisplay`] to the string shown in the
-/// Package detail row. The `ci_status` icon is read from
-/// `CiStatus::icon()` at render time, in parallel with
-/// `lint_display_to_string`.
+/// Render [`CiDisplay`] in the Package detail row.
+/// Use `ci_status_glyph` for the CI glyph. See `lint_display_to_string` for lint glyphs.
 fn ci_display_to_string(display: &CiDisplay) -> String {
     match display {
         CiDisplay::Unreadable => GIT_UNREADABLE_LABEL.to_string(),
@@ -1940,7 +1938,7 @@ fn ci_display_to_string(display: &CiDisplay) -> String {
         } => {
             let count_label = format!("local {local}");
             ci_status.map_or(count_label.clone(), |status| {
-                format!("{} {count_label}", status.icon())
+                format!("{} {count_label}", render::ci_status_glyph(status))
             })
         },
     }

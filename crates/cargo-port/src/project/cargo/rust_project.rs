@@ -5,10 +5,11 @@ use super::rust_info::RustInfo;
 use super::vendored_package::VendoredPackage;
 use super::workspace::Workspace;
 use crate::lint::LintRuns;
-use crate::project::fields::ProjectFields;
+use crate::project::ProjectFields;
+use crate::project::ProjectInfo;
 use crate::project::git::CheckoutInfo;
+use crate::project::git::PrimaryWorktreeIdentity;
 use crate::project::git::WorktreeStatus;
-use crate::project::info::ProjectInfo;
 use crate::project::info::Visibility;
 use crate::project::info::WorktreeHealth;
 use crate::project::paths::AbsolutePath;
@@ -56,10 +57,12 @@ impl RustProject {
 
     pub(crate) fn linked_primary_root(&self) -> Option<AbsolutePath> {
         let status = self.worktree_status();
-        if status.is_linked_worktree() {
-            status.primary_root().cloned()
-        } else {
-            None
+        if !status.is_linked_worktree() {
+            return None;
+        }
+        match status.primary_root() {
+            PrimaryWorktreeIdentity::At(root) => Some(root.clone()),
+            PrimaryWorktreeIdentity::NotDetected => None,
         }
     }
 

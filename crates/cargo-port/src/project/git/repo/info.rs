@@ -15,11 +15,11 @@ use crate::config;
 use crate::project::git::branches;
 use crate::project::git::branches::ResolvedBranch;
 use crate::project::git::checkout::CommitDate;
-use crate::project::git::checkout::{self};
-use crate::project::git::command::GitReadError;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
 use crate::project::git::discovery;
+use crate::project::git::discovery::GitRepositoryRoot;
 use crate::project::git::probes;
+use crate::project::git::support::GitReadError;
 
 /// Remote configuration is one read: a failure invalidates the listing.
 #[derive(Debug, Clone, Serialize)]
@@ -90,10 +90,12 @@ impl RepoInfo {
     /// worktree. Excludes `first_commit`, which is handled by
     /// `schedule_git_first_commit_refreshes` batched by repo root.
     pub(crate) fn get(probe_path: &Path) -> Option<Self> {
-        let repo_root = discovery::git_repo_root(probe_path)?;
+        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+            return None;
+        };
         let active_config = config::active_config();
 
-        // `checkout::resolve_head_state`, `branches::get_upstream_branch` and the
+        // `branches::resolve_head_state`, `branches::get_upstream_branch` and the
         // default-branch probe supply `RemoteResolveContext` because
         // `remote::build_remote_info` uses it to resolve `RemoteInfo::tracked_ref`
         // and compute `RemoteInfo::ahead_behind`. Linked checkouts reuse this
@@ -101,7 +103,7 @@ impl RepoInfo {
         let ((head, current_upstream), default_branch, local_main_branch) =
             std::thread::scope(|scope| {
                 let current = scope.spawn(|| {
-                    let head = checkout::resolve_head_state(&repo_root);
+                    let head = branches::resolve_head_state(&repo_root);
                     let tracked_ref = branches::get_upstream_branch(&repo_root, &head);
                     (head, tracked_ref)
                 });

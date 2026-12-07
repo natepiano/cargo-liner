@@ -2,6 +2,7 @@ use chrono::Utc;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::GithubAuthentication;
 use super::client::HttpClient;
 use super::client::HttpOutcome;
 use super::client::ServiceKind;
@@ -17,15 +18,15 @@ use crate::project::PullRequestInfo;
 use crate::project::PullRequestState;
 use crate::project::PullRequestUnavailableReason;
 
-pub(crate) enum PullRequestFetch {
-    Loaded(ProjectPrInfo),
-    Unavailable(PullRequestUnavailableReason),
-}
-
 type PullRequestPages = Result<
     (Vec<GqlPullRequestNode>, String, PullRequestCompleteness),
     PullRequestUnavailableReason,
 >;
+
+pub(in crate::http) enum GithubViewerIdentity {
+    Unresolved,
+    Known(String),
+}
 
 #[derive(Deserialize)]
 struct GqlViewer {
@@ -130,65 +131,40 @@ struct GqlPullRequestStatusResponse {
     errors: Option<Vec<Value>>,
 }
 
-impl HttpClient {
-    async fn github_viewer_login_async(
-        &self,
-    ) -> HttpOutcome<Result<String, PullRequestUnavailableReason>> {
-        if let Ok(cache) = self.github_viewer_login.lock()
-            && let Some(login) = cache.clone()
-        {
-            return (Some(Ok(login)), None);
-        }
-        let (body, signal) = self.github_graphql_async("{ viewer { login } }").await;
-        let Some(body) = body else {
-            return (Some(Err(unavailable_reason_from_signal(signal))), signal);
-        };
-        let Ok(gql_viewer_response) = serde_json::from_slice::<GqlViewerResponse>(&body) else {
-            return (
-                Some(Err(PullRequestUnavailableReason::GraphQlError)),
-                signal,
-            );
-        };
-        if gql_viewer_response
-            .errors
-            .as_ref()
-            .is_some_and(|errors| !errors.is_empty())
-        {
-            return (Some(Err(PullRequestUnavailableReason::Forbidden)), signal);
-        }
-        let Some(login) = gql_viewer_response.data.map(|data| data.viewer.login) else {
-            return (
-                Some(Err(PullRequestUnavailableReason::GraphQlError)),
-                signal,
-            );
-        };
-        if let Ok(mut cache) = self.github_viewer_login.lock() {
-            *cache = Some(login.clone());
-        }
-        (Some(Ok(login)), signal)
+pub(super) fn decode_viewer_login(body: &[u8]) -> Result<String, PullRequestUnavailableReason> {
+    let Ok(gql_viewer_response) = serde_json::from_slice::<GqlViewerResponse>(body) else {
+        return Err(PullRequestUnavailableReason::GraphQlError);
+    };
+    if gql_viewer_response
+        .errors
+        .as_ref()
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        return Err(PullRequestUnavailableReason::Forbidden);
     }
+    let Some(login) = gql_viewer_response.data.map(|data| data.viewer.login) else {
+        return Err(PullRequestUnavailableReason::GraphQlError);
+    };
+    Ok(login)
+}
 
+impl HttpClient {
     pub(crate) async fn fetch_open_pull_requests_async(
         &self,
         owner_repo: OwnerRepo,
-    ) -> HttpOutcome<PullRequestFetch> {
-        if !self.has_github_token() {
+    ) -> HttpOutcome<Result<ProjectPrInfo, PullRequestUnavailableReason>> {
+        if matches!(
+            self.github_authentication(),
+            GithubAuthentication::Unauthenticated
+        ) {
             return (
-                Some(PullRequestFetch::Unavailable(
-                    PullRequestUnavailableReason::Unauthenticated,
-                )),
+                Some(Err(PullRequestUnavailableReason::Unauthenticated)),
                 None,
             );
         }
-        if self
-            .rate_limit()
-            .graphql
-            .is_some_and(|rate_limit_quota| rate_limit_quota.remaining == 0)
-        {
+        if self.rate_limit().graphql_exhausted() {
             return (
-                Some(PullRequestFetch::Unavailable(
-                    PullRequestUnavailableReason::RateLimited,
-                )),
+                Some(Err(PullRequestUnavailableReason::RateLimited)),
                 Some(ServiceSignal::RateLimited(ServiceKind::GitHub)),
             );
         }
@@ -198,12 +174,7 @@ impl HttpClient {
             let pull_request_unavailable_reason = viewer
                 .and_then(Result::err)
                 .unwrap_or_else(|| unavailable_reason_from_signal(viewer_signal));
-            return (
-                Some(PullRequestFetch::Unavailable(
-                    pull_request_unavailable_reason,
-                )),
-                viewer_signal,
-            );
+            return (Some(Err(pull_request_unavailable_reason)), viewer_signal);
         };
 
         let search_query = format!(
@@ -218,12 +189,7 @@ impl HttpClient {
             let pull_request_unavailable_reason = pages
                 .and_then(Result::err)
                 .unwrap_or_else(|| unavailable_reason_from_signal(signal));
-            return (
-                Some(PullRequestFetch::Unavailable(
-                    pull_request_unavailable_reason,
-                )),
-                signal,
-            );
+            return (Some(Err(pull_request_unavailable_reason)), signal);
         };
         let project_pr_info = build_project_pr_info(
             owner_repo,
@@ -232,7 +198,7 @@ impl HttpClient {
             nodes,
             completeness,
         );
-        (Some(PullRequestFetch::Loaded(project_pr_info)), signal)
+        (Some(Ok(project_pr_info)), signal)
     }
 
     pub(crate) async fn fetch_pull_request_gone_reason_async(
@@ -240,7 +206,10 @@ impl HttpClient {
         owner_repo: OwnerRepo,
         number: u32,
     ) -> HttpOutcome<PullRequestGoneReason> {
-        if !self.has_github_token() {
+        if matches!(
+            self.github_authentication(),
+            GithubAuthentication::Unauthenticated
+        ) {
             return (Some(PullRequestGoneReason::Unknown), None);
         }
         let query = pull_request_status_query(owner_repo.owner(), owner_repo.repo(), number);
@@ -381,7 +350,7 @@ impl HttpClient {
     pub(crate) fn fetch_open_pull_requests(
         &self,
         owner_repo: OwnerRepo,
-    ) -> HttpOutcome<PullRequestFetch> {
+    ) -> HttpOutcome<Result<ProjectPrInfo, PullRequestUnavailableReason>> {
         self.handle
             .block_on(self.fetch_open_pull_requests_async(owner_repo))
     }
@@ -396,7 +365,7 @@ impl HttpClient {
     }
 }
 
-const fn unavailable_reason_from_signal(
+pub(super) const fn unavailable_reason_from_signal(
     service_signal: Option<ServiceSignal>,
 ) -> PullRequestUnavailableReason {
     match service_signal {

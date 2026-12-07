@@ -1,8 +1,9 @@
 mod cargo;
+mod constants;
 mod entry;
-mod fields;
 mod git;
 mod info;
+mod nodes;
 mod non_rust;
 mod paths;
 mod root_item;
@@ -11,6 +12,7 @@ mod root_item;
 pub(crate) use cargo::Cargo;
 #[cfg(test)]
 pub(crate) use cargo::CargoParseResult;
+pub(crate) use cargo::CheckoutMetadataCoverage;
 pub(crate) use cargo::CratesIoRelease;
 pub(crate) use cargo::CratesIoReleaseState;
 #[cfg(test)]
@@ -28,33 +30,33 @@ pub(crate) use cargo::ManifestTargets;
 pub(crate) use cargo::MemberGroup;
 // `Package`, `RustProject`, `Workspace` and related cargo types represent project-list nodes.
 pub(crate) use cargo::Package;
+pub(crate) use cargo::PackageMetadataLookup;
 pub(crate) use cargo::PackageRecord;
 pub(crate) use cargo::ProjectType;
+#[cfg(test)]
 pub(crate) use cargo::PublishPolicy;
 #[cfg(test)]
 pub(crate) use cargo::PublishStatus;
 pub(crate) use cargo::RustInfo;
 pub(crate) use cargo::RustProject;
+#[cfg(test)]
 pub(crate) use cargo::TargetRecord;
 pub(crate) use cargo::VendoredPackage;
 pub(crate) use cargo::Workspace;
 pub(crate) use cargo::WorkspaceMetadata;
 pub(crate) use cargo::WorkspaceMetadataStore;
 pub(crate) use cargo::from_cargo_toml;
-pub(crate) use cargo::from_git_dir;
 pub(crate) use cargo::manifest_targets;
 pub(crate) use entry::EntryRepository;
-pub(crate) use entry::GitHubMetadata;
-pub(crate) use entry::GitRepo;
 pub(crate) use entry::ProjectEntry;
-pub(crate) use entry::RepositoryProbe;
-pub(crate) use fields::ProjectFields;
 pub(crate) use git::AheadBehind;
 // `git` re-exports repository, checkout and discovery APIs used by project consumers.
 pub(crate) use git::BisectProgress;
+pub(crate) use git::CheckoutGitDirectory;
 pub(crate) use git::CheckoutInfo;
 pub(crate) use git::CheckoutRefs;
 pub(crate) use git::CommitDate;
+pub(crate) use git::CommonGitDirectory;
 pub(crate) use git::Comparison;
 pub(crate) use git::FirstCommit;
 #[cfg(test)]
@@ -66,10 +68,13 @@ pub(crate) use git::GitEventVisibilityCache;
 pub(crate) use git::GitOrigin;
 pub(crate) use git::GitRefreshScope;
 pub(crate) use git::GitRepoPresence;
+pub(crate) use git::GitRepositoryRoot;
 pub(crate) use git::GitStatus;
+pub(crate) use git::HeadBranch;
 pub(crate) use git::HeadState;
 pub(crate) use git::LocalGitState;
-pub(crate) use git::PinnedCommit;
+pub(crate) use git::PrimaryRemoteUrl;
+pub(crate) use git::PrimaryWorktreeIdentity;
 pub(crate) use git::PushDisabledReason;
 pub(crate) use git::PushState;
 #[cfg(test)]
@@ -80,14 +85,12 @@ pub(crate) use git::RepoInfo;
 pub(crate) use git::ResolvedBranch;
 // `Submodule` and the following `git` exports describe nested repositories and
 // checkout identity.
-pub(crate) use git::Submodule;
 pub(crate) use git::TrackedRef;
 #[cfg(test)]
 pub(crate) use git::WorkflowPresence;
 pub(crate) use git::WorktreeGroup;
 pub(crate) use git::WorktreeStatus;
 pub(crate) use git::get_first_commit;
-pub(crate) use git::get_submodules;
 pub(crate) use git::git_repo_root;
 pub(crate) use git::resolve_common_git_dir;
 pub(crate) use git::resolve_git_dir;
@@ -100,19 +103,31 @@ pub(crate) use info::LangEntry;
 pub(crate) use info::LanguageStats;
 pub(crate) use info::ProjectCiData;
 pub(crate) use info::ProjectCiInfo;
-pub(crate) use info::ProjectInfo;
 pub(crate) use info::ProjectPrData;
 pub(crate) use info::ProjectPrInfo;
 pub(crate) use info::ProjectPrUnavailable;
+pub(crate) use info::ProjectTestCountScan;
 pub(crate) use info::PullRequestCompleteness;
 pub(crate) use info::PullRequestGoneReason;
 pub(crate) use info::PullRequestInfo;
+pub(crate) use info::PullRequestInfoAccess;
+pub(crate) use info::PullRequestObservationTime;
 pub(crate) use info::PullRequestState;
 pub(crate) use info::PullRequestUnavailableReason;
+pub(crate) use info::RepositoryDescription;
 pub(crate) use info::TestCounts;
 pub(crate) use info::Visibility;
 pub(crate) use info::WorktreeHealth;
+pub(crate) use nodes::GitHubMetadata;
+pub(crate) use nodes::GitRepo;
+pub(crate) use nodes::PinnedCommit;
+pub(crate) use nodes::ProjectFields;
+pub(crate) use nodes::ProjectInfo;
+pub(crate) use nodes::RepositoryProbe;
+pub(crate) use nodes::Submodule;
+pub(crate) use nodes::get_submodules;
 pub(crate) use non_rust::NonRustProject;
+pub(crate) use non_rust::from_git_dir;
 // `paths` re-exports path wrappers and path-rendering helpers.
 pub(crate) use paths::AbsolutePath;
 pub(crate) use paths::DisplayPath;

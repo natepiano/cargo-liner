@@ -28,7 +28,9 @@ use crate::footprint::FootprintBase;
 use crate::footprint::FootprintReader;
 use crate::footprint::TicketReservation;
 use crate::ledger_read;
+use crate::ledger_read::FindingLookup;
 use crate::ledger_read::HeldSite;
+use crate::ledger_read::LedgerSnapshot;
 use crate::ledger_read::OpenFinding;
 use crate::ledger_read::OpenFindingState;
 use crate::ledger_read::decisions;
@@ -46,6 +48,7 @@ use crate::next::constants::BUILT_IN;
 use crate::next::constants::NOTHING_LEFT;
 use crate::next::decisions::ApprovedDecision;
 use crate::next::decisions::DecisionFiles;
+use crate::next::decisions::DecisionRead;
 use crate::next::follow;
 use crate::next::follow::BuiltHistory;
 use crate::next::follow::FollowInputs;
@@ -65,6 +68,8 @@ use crate::queue::reply::TicketKind;
 use crate::queue::request::QueueError;
 use crate::queue::selection::SelectionWork;
 use crate::relocation_ledger::LinkedBuild;
+use crate::rename_classifiers::FileRenamePlan;
+use crate::rename_classifiers::RenameIntent;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -121,6 +126,12 @@ pub(in crate::next) struct DecisionLoop {
     pub(in crate::next) renumber:   RenumberAfterClose,
 }
 
+pub(in crate::next) enum QueuedRenamePlan {
+    Valid,
+    Refused { reason: String },
+    ReadFailure(QueueError),
+}
+
 #[derive(Default)]
 pub(in crate::next) enum DecisionWait {
     #[default]
@@ -169,6 +180,10 @@ pub(in crate::next) struct DecisionCandidate {
 }
 
 impl DecisionProjection {
+    pub(in crate::next) fn into_reads(self) -> Result<Vec<DecisionRead>, QueueError> {
+        self.files.into_reads()
+    }
+
     pub(in crate::next) fn new(files: DecisionFiles, rows: DecisionRows) -> Self {
         Self {
             rows,
@@ -381,9 +396,7 @@ impl DecisionSelection<'_, '_> {
                     let paths = if ticket.state == TicketState::Queued {
                         ticket.assignment_paths(self.connection)?
                     } else {
-                        TicketReservation::read(self.connection, &id)?
-                            .reserved
-                            .paths
+                        TicketReservation::read(self.connection, &id)?.reserved_paths()
                     };
                     structure.extend(paths);
                 }
@@ -680,6 +693,54 @@ impl DecisionSelection<'_, '_> {
         ticket: &StoredTicket,
     ) -> Result<BTreeSet<String>, QueueError> {
         Ok(self.decisions.rows.named(&ticket.finding_ids)?)
+    }
+
+    pub(in crate::next) fn queued_rename_plan(&self, ids: &BTreeSet<String>) -> QueuedRenamePlan {
+        let mut plans = Vec::new();
+        for id in ids {
+            let read;
+            let site = if let Some(site) = self.decisions.held.get(id) {
+                site
+            } else {
+                read = match LedgerSnapshot::read_site_rows_in(
+                    self.connection,
+                    self.synced,
+                    std::slice::from_ref(id),
+                ) {
+                    Ok(read) => read,
+                    Err(error) => return QueuedRenamePlan::ReadFailure(error.into()),
+                };
+                let [FindingLookup::Held(site)] = read.as_slice() else {
+                    return QueuedRenamePlan::ReadFailure(QueueError::MissingDecisionFinding(
+                        id.clone(),
+                    ));
+                };
+                site
+            };
+            let path = &site.finding.anchor.path;
+            match RenameIntent::read(path, &site.finding.edit) {
+                RenameIntent::FileMoves(plan) => plans.push(plan),
+                RenameIntent::Unparsed => {
+                    return QueuedRenamePlan::Refused {
+                        reason: format!("{id}: cannot parse all file renames in {path}"),
+                    };
+                },
+                RenameIntent::Qualified(_) | RenameIntent::Binding | RenameIntent::OtherKind => {},
+            }
+        }
+        let reused = FileRenamePlan::reused_paths(&plans)
+            .into_iter()
+            .collect::<Vec<_>>();
+        if reused.is_empty() {
+            QueuedRenamePlan::Valid
+        } else {
+            QueuedRenamePlan::Refused {
+                reason: format!(
+                    "paths used in more than one file rename: {}",
+                    reused.join(", ")
+                ),
+            }
+        }
     }
 
     pub(in crate::next) fn queued_rank_reason(

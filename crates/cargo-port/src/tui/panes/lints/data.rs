@@ -1,6 +1,6 @@
 use itertools::Itertools;
+use tui_pane::parse_rfc3339_timestamp;
 
-use crate::lint;
 use crate::lint::ArchiveSizeLookup;
 use crate::lint::LintRun;
 use crate::lint::LintRunPhase;
@@ -154,10 +154,12 @@ fn aggregate_group_lints(app: &App, paths: Vec<AbsolutePath>, is_rust: bool) -> 
                 })
         })
         .collect();
-    // Sort `merged` newest-first using `lint::parse_timestamp` on `started_at`: RFC3339 offsets can
-    // differ across DST, so raw timestamp strings cannot establish instant order.
+    // Sort `merged` by descending `started_at` with `parse_rfc3339_timestamp`.
+    // Compare the parsed instants to account for offset changes such as daylight saving time.
     merged.sort_by(|a, b| {
-        lint::parse_timestamp(&b.0.started_at).cmp(&lint::parse_timestamp(&a.0.started_at))
+        parse_rfc3339_timestamp(&b.0.started_at)
+            .ok()
+            .cmp(&parse_rfc3339_timestamp(&a.0.started_at).ok())
     });
 
     // `merged.into_iter().multiunzip()` builds index-aligned `runs`, `sizes` and `owner_of` vectors

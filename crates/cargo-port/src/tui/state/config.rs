@@ -10,15 +10,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use tui_pane::VimMode;
 use tui_pane::WatchedFile;
 
 use crate::config::CargoPortConfig;
 use crate::config::CargoPortConfigurationPathResolution;
-use crate::config::EdgeScroll;
 use crate::config::LintIndicator;
-use crate::config::NavigationKeys;
 use crate::config::NonRustInclusion;
 use crate::config::ScrollDirection;
+use crate::navigation::EdgeScroll;
 use crate::scan::ExcludeDirs;
 
 /// Owns the parsed config plus the on-disk watch state.
@@ -73,9 +73,7 @@ impl Config {
         ExcludeDirs::from(self.current().tui.exclude_dirs.as_slice())
     }
 
-    pub(crate) const fn navigation_keys(&self) -> NavigationKeys {
-        self.current().tui.navigation_keys
-    }
+    pub(crate) const fn navigation_keys(&self) -> VimMode { self.current().tui.navigation_keys }
 
     pub(crate) const fn edge_scroll(&self) -> EdgeScroll { self.current().tui.edge_scroll }
 

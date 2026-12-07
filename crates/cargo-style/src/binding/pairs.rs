@@ -95,10 +95,16 @@ pub(super) struct PairIndex(usize);
 
 impl<'a> From<&[BindingRename<'a>]> for RenamePairs<'a> {
     fn from(renames: &[BindingRename<'a>]) -> Self {
-        let mut pairs = renames
+        renames
             .iter()
             .map(|rename| (rename.old, rename.new))
-            .collect::<Vec<_>>();
+            .collect()
+    }
+}
+
+impl<'a> FromIterator<(&'a str, &'a str)> for RenamePairs<'a> {
+    fn from_iter<T: IntoIterator<Item = (&'a str, &'a str)>>(pairs: T) -> Self {
+        let mut pairs = pairs.into_iter().collect::<Vec<_>>();
         pairs.sort_unstable();
         pairs.dedup();
         Self(pairs)

@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 #[cfg(test)]
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -13,9 +14,16 @@ use std::time::Duration;
 use confique::Config as _;
 use confique::Layer as _;
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
 use toml::Table;
 use toml::Value;
+pub(crate) use tui_pane::BackgroundTransparency as Transparency;
+pub(crate) use tui_pane::FocusedPaneTint;
+pub(crate) use tui_pane::ScrollInversion as ScrollDirection;
+use tui_pane::SettingsFileSpec;
+use tui_pane::VimMode;
 
 use super::constants::APP_NAME;
 use super::constants::CARGO_COMMAND_NAME;
@@ -39,6 +47,7 @@ use crate::constants::DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT;
 use crate::constants::DEFAULT_MAIN_BRANCH;
 use crate::constants::DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT;
 use crate::constants::DEFAULT_REMOTE_HOST_URL;
+use crate::navigation::EdgeScroll;
 
 /// The filesystem root Cargo Port uses for its user-owned configuration.
 ///
@@ -120,23 +129,6 @@ impl From<NonRustInclusion> for bool {
     fn from(val: NonRustInclusion) -> Self { matches!(val, NonRustInclusion::Include) }
 }
 
-/// Scroll direction for mouse wheel events.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum ScrollDirection {
-    #[default]
-    Normal,
-    Inverted,
-}
-
-impl From<bool> for ScrollDirection {
-    fn from(b: bool) -> Self { if b { Self::Inverted } else { Self::Normal } }
-}
-
-impl From<ScrollDirection> for bool {
-    fn from(val: ScrollDirection) -> Self { matches!(val, ScrollDirection::Inverted) }
-}
-
 /// Whether newly discovered projects trigger an immediate lint run or wait
 /// for a real file-system change event.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,53 +147,6 @@ impl From<bool> for DiscoveryLint {
 
 impl From<DiscoveryLint> for bool {
     fn from(val: DiscoveryLint) -> Self { matches!(val, DiscoveryLint::Immediate) }
-}
-
-/// Whether `hjkl` should mirror arrow-key navigation in non-text panes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum NavigationKeys {
-    #[default]
-    ArrowsOnly,
-    ArrowsAndVim,
-}
-
-impl From<bool> for NavigationKeys {
-    fn from(enabled: bool) -> Self {
-        if enabled {
-            Self::ArrowsAndVim
-        } else {
-            Self::ArrowsOnly
-        }
-    }
-}
-
-impl From<NavigationKeys> for bool {
-    fn from(value: NavigationKeys) -> Self { matches!(value, NavigationKeys::ArrowsAndVim) }
-}
-
-/// Whether scrolling past the top or bottom of a list rolls focus to the
-/// adjacent pane in tab order, or stops at the edge.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum EdgeScroll {
-    #[default]
-    Stops,
-    AdvancesPane,
-}
-
-impl From<bool> for EdgeScroll {
-    fn from(enabled: bool) -> Self {
-        if enabled {
-            Self::AdvancesPane
-        } else {
-            Self::Stops
-        }
-    }
-}
-
-impl From<EdgeScroll> for bool {
-    fn from(value: EdgeScroll) -> Self { matches!(value, EdgeScroll::AdvancesPane) }
 }
 
 /// Whether lint status indicators render for projects.
@@ -225,52 +170,6 @@ impl From<bool> for LintIndicator {
 
 impl From<LintIndicator> for bool {
     fn from(value: LintIndicator) -> Self { matches!(value, LintIndicator::Enabled) }
-}
-
-/// Whether the focused pane receives a background tint.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum FocusedPaneTint {
-    #[default]
-    Enabled,
-    Disabled,
-}
-
-impl From<bool> for FocusedPaneTint {
-    fn from(enabled: bool) -> Self {
-        if enabled {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        }
-    }
-}
-
-impl From<FocusedPaneTint> for bool {
-    fn from(value: FocusedPaneTint) -> Self { matches!(value, FocusedPaneTint::Enabled) }
-}
-
-/// Whether the main screen is left transparent or painted solid.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum Transparency {
-    #[default]
-    Transparent,
-    Solid,
-}
-
-impl From<bool> for Transparency {
-    fn from(transparent: bool) -> Self {
-        if transparent {
-            Self::Transparent
-        } else {
-            Self::Solid
-        }
-    }
-}
-
-impl From<Transparency> for bool {
-    fn from(value: Transparency) -> Self { matches!(value, Transparency::Transparent) }
 }
 
 /// Whether GitHub HTTP calls synthesize rate-limit responses.
@@ -702,8 +601,9 @@ pub struct TuiConfig {
     pub ci_run_count: u32,
 
     /// Whether `hjkl` mirrors arrow navigation in non-text panes.
-    #[config(default = false)]
-    pub navigation_keys: NavigationKeys,
+    #[config(default = false, deserialize_with = deserialize_navigation_keys)]
+    #[serde(serialize_with = "serialize_navigation_keys")]
+    pub navigation_keys: VimMode,
 
     /// Whether scrolling past the top or bottom of a list moves focus to the
     /// adjacent pane in tab order instead of stopping at the edge.
@@ -769,7 +669,7 @@ impl Default for TuiConfig {
         Self {
             inline_dirs:             vec![DEFAULT_INLINE_DIR.to_string()],
             ci_run_count:            DEFAULT_CI_RUN_COUNT,
-            navigation_keys:         NavigationKeys::ArrowsOnly,
+            navigation_keys:         VimMode::Disabled,
             edge_scroll:             EdgeScroll::Stops,
             include_dirs:            Vec::new(),
             exclude_dirs:            Vec::new(),
@@ -839,6 +739,25 @@ impl CargoPortConfig {
     }
 }
 
+fn deserialize_navigation_keys<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<VimMode, D::Error> {
+    bool::deserialize(deserializer).map(|enabled| {
+        if enabled {
+            VimMode::Enabled
+        } else {
+            VimMode::Disabled
+        }
+    })
+}
+
+fn serialize_navigation_keys<S: Serializer>(
+    mode: impl Borrow<VimMode>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(*mode.borrow() == VimMode::Enabled)
+}
+
 /// Resolve the one supported Cargo Port configuration root.
 pub(crate) fn cargo_port_configuration_root() -> CargoPortConfigurationPathResolution {
     resolve_configuration_root(
@@ -880,9 +799,10 @@ fn resolve_configuration_root(
         None => platform_configuration_directory.map_or(
             CargoPortConfigurationPathResolution::PlatformDirectoryUnavailable,
             |platform_configuration_directory| {
-                CargoPortConfigurationPathResolution::Resolved(
-                    platform_configuration_directory.join(APP_NAME),
-                )
+                CargoPortConfigurationPathResolution::Resolved(SettingsFileSpec::app_directory(
+                    &platform_configuration_directory,
+                    APP_NAME,
+                ))
             },
         ),
     }
@@ -1519,10 +1439,7 @@ mod tests {
             (cargo_port_config.tui.discovery_shimmer_secs - DEFAULT_DISCOVERY_SHIMMER_SECS).abs()
                 < f64::EPSILON
         );
-        assert_eq!(
-            cargo_port_config.tui.navigation_keys,
-            NavigationKeys::ArrowsOnly
-        );
+        assert_eq!(cargo_port_config.tui.navigation_keys, VimMode::Disabled);
         assert_eq!(cargo_port_config.tui.edge_scroll, EdgeScroll::Stops);
         assert_eq!(
             cargo_port_config.mouse.invert_scroll,
@@ -1710,7 +1627,7 @@ mod tests {
         cargo_port_config.tui.main_branch = "primary".to_string();
         cargo_port_config.tui.other_primary_branches =
             vec!["main".to_string(), "release".to_string()];
-        cargo_port_config.tui.navigation_keys = NavigationKeys::ArrowsAndVim;
+        cargo_port_config.tui.navigation_keys = VimMode::Enabled;
         cargo_port_config.tui.discovery_shimmer_secs = 4.5;
         cargo_port_config.cpu.poll_ms = 1500;
         cargo_port_config.cpu.low_utilization_max_percent = 55;
@@ -1736,7 +1653,7 @@ mod tests {
             reloaded.tui.other_primary_branches,
             vec!["main".to_string(), "release".to_string()]
         );
-        assert_eq!(reloaded.tui.navigation_keys, NavigationKeys::ArrowsAndVim);
+        assert_eq!(reloaded.tui.navigation_keys, VimMode::Enabled);
         assert!((reloaded.tui.discovery_shimmer_secs - 4.5).abs() < f64::EPSILON);
         assert_eq!(reloaded.mouse.invert_scroll, ScrollDirection::Normal);
         assert_eq!(reloaded.tui.include_dirs, [] as [String; 0]);
@@ -1793,10 +1710,7 @@ mod tests {
             cargo_port_config.tui.include_non_rust,
             NonRustInclusion::Include
         );
-        assert_eq!(
-            cargo_port_config.tui.navigation_keys,
-            NavigationKeys::ArrowsAndVim
-        );
+        assert_eq!(cargo_port_config.tui.navigation_keys, VimMode::Enabled);
         assert_eq!(cargo_port_config.tui.edge_scroll, EdgeScroll::AdvancesPane);
         assert_eq!(cargo_port_config.lint.enabled, LintIndicator::Enabled);
         assert_eq!(

@@ -27,6 +27,7 @@ use constants::FINDING_REPO_FLAG;
 use constants::FINDING_SUBCOMMAND;
 use ledger_revision::observed_revision;
 use support::ParityCheckout;
+use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::output_with_input;
@@ -55,7 +56,7 @@ struct AnchorFixture {
 }
 
 impl AnchorFixture {
-    fn new(checkout: &Path) -> TestResult<Self> {
+    fn new(checkout: &ParityPython) -> TestResult<Self> {
         let directory = fixture_tempdir("cargo-style-finding-");
         let root = directory.path();
         let repository = root.join("repo");
@@ -72,8 +73,8 @@ impl AnchorFixture {
         let home = root.join("home");
         std::fs::create_dir(&home)?;
         let output = output_with_input(
-            FixtureCommand::new(checkout.join("scripts/lib/py"))
-                .current_dir(checkout)
+            checkout
+                .command()
                 .env("HOME", &home)
                 .env("XDG_CACHE_HOME", root.join("python-cache"))
                 .env("CONF_DIR", root.join("config"))
@@ -222,7 +223,7 @@ impl AnchorCase {
 
 #[test]
 fn finding_rejects_a_path_outside_the_repository() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = AnchorFixture::new(&checkout)?;
@@ -247,7 +248,7 @@ fn directory_bytes(directory: &Path) -> TestResult<BTreeMap<OsString, Vec<u8>>> 
 
 #[test]
 fn finding_leaves_both_wal_ledger_directories_unchanged() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = AnchorFixture::new(&checkout)?;
@@ -347,7 +348,7 @@ fn assert_finding_leaves_store_unchanged(fixture: &AnchorFixture) -> TestResult<
 
 #[test]
 fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = AnchorFixture::new(&checkout)?;
@@ -363,7 +364,7 @@ fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()>
 
 #[test]
 fn ledger_failures_report_one_diagnostic_and_no_reply() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let fixture = AnchorFixture::new(&checkout)?;

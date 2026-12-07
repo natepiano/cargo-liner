@@ -10,6 +10,7 @@
 
 use crossterm::event::KeyCode;
 use crossterm::event::KeyModifiers;
+use tui_pane::canonical_shifted_ascii;
 
 /// Cargo-port's [`tui_pane::KeyBind::canonicalize_code`] hook: collapses
 /// `+` and `=` so a user binding to either key matches presses of
@@ -34,47 +35,6 @@ pub(crate) fn canonical_event_code_and_mods(
         mods
     };
     (code, mods)
-}
-
-/// Convert Shift-modified ASCII punctuation to the character produced by the
-/// keyboard layout and remove the now-redundant Shift modifier.
-///
-/// Each match accepts both CSI-u representations used by terminals: the base
-/// key plus Shift (`/` + Shift) and the resulting character plus Shift (`?` +
-/// Shift). Space is intentionally absent so Shift+Space remains distinct from
-/// Space during keymap lookup.
-fn canonical_shifted_ascii(code: KeyCode, mods: KeyModifiers) -> (KeyCode, KeyModifiers) {
-    if !mods.contains(KeyModifiers::SHIFT) {
-        return (code, mods);
-    }
-    let KeyCode::Char(character) = code else {
-        return (code, mods);
-    };
-    let shifted = match character {
-        '`' | '~' => '~',
-        '1' | '!' => '!',
-        '2' | '@' => '@',
-        '3' | '#' => '#',
-        '4' | '$' => '$',
-        '5' | '%' => '%',
-        '6' | '^' => '^',
-        '7' | '&' => '&',
-        '8' | '*' => '*',
-        '9' | '(' => '(',
-        '0' | ')' => ')',
-        '-' | '_' => '_',
-        '=' | '+' => '+',
-        '[' | '{' => '{',
-        ']' | '}' => '}',
-        '\\' | '|' => '|',
-        ';' | ':' => ':',
-        '\'' | '"' => '"',
-        ',' | '<' => '<',
-        '.' | '>' => '>',
-        '/' | '?' => '?',
-        _ => return (code, mods),
-    };
-    (KeyCode::Char(shifted), mods - KeyModifiers::SHIFT)
 }
 
 #[cfg(test)]

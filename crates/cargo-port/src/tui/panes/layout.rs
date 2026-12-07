@@ -9,8 +9,8 @@ use tui_pane::ResolvedPaneLayout;
 use unicode_width::UnicodeWidthStr;
 
 use super::constants::CPU_PANE_WIDTH;
+use super::constants::CPU_STATIC_INNER_HEIGHT;
 use super::constants::PANE_BORDER_HEIGHT;
-use super::cpu;
 use super::lang;
 use super::spec::PaneId;
 use super::targets;
@@ -194,7 +194,7 @@ pub(in crate::tui) fn resolve_layout(
         .map(|(pane, _)| match pane {
             PaneId::Lang => middle.lang_rows.saturating_add(PANE_BORDER_HEIGHT),
             PaneId::Targets => middle.targets_rows.saturating_add(PANE_BORDER_HEIGHT),
-            _ => cpu::cpu_required_pane_height(core_count),
+            _ => cpu_required_pane_height(core_count),
         })
         .max()
         .unwrap_or(0);
@@ -337,6 +337,15 @@ fn language_width_before_targets_cut(width: u16, cpu_width: u16, middle: MiddleP
         .min(middle.lang_width.max(language_min))
 }
 
+fn cpu_required_inner_height(core_count: usize) -> u16 {
+    let core_rows = u16::try_from(core_count).unwrap_or(u16::MAX);
+    CPU_STATIC_INNER_HEIGHT.saturating_add(core_rows)
+}
+
+pub(in crate::tui) fn cpu_required_pane_height(core_count: usize) -> u16 {
+    cpu_required_inner_height(core_count).saturating_add(2)
+}
+
 /// Heights for the three tiled rows. The top row (Details/Git) is sized to the
 /// tallest project's content (`top_required_inner`, measured across all
 /// projects, plus the pane border) so the middle row (Lang/CPU/Targets) grows
@@ -349,7 +358,7 @@ fn tiled_row_constraints(
     total_height: u16,
     top_required_inner: u16,
 ) -> [Constraint; 3] {
-    let cpu_floor = cpu::cpu_required_pane_height(core_count);
+    let cpu_floor = cpu_required_pane_height(core_count);
     let minimum_outer_rows = 8;
     let top_content = top_required_inner.saturating_add(PANE_BORDER_HEIGHT);
 
@@ -588,8 +597,8 @@ mod tests {
 
     #[test]
     fn resolved_layout_floors_cpu_at_required_height_when_top_is_tall() {
-        // `resolve_layout` caps an oversized top row so `PaneId::Cpu` retains at least
-        // `cpu::cpu_required_pane_height(12)`.
+        // `resolve_layout` limits the top row so `PaneId::Cpu` retains
+        // `cpu_required_pane_height(12)`.
         let layout = resolve_layout(
             Rect::new(0, 0, 120, 40),
             ProjectColumnLayout {
@@ -606,7 +615,7 @@ mod tests {
 
         assert_eq!(
             layout.area(PaneId::Cpu).height,
-            super::cpu::cpu_required_pane_height(12)
+            super::cpu_required_pane_height(12)
         );
     }
 
@@ -639,7 +648,7 @@ mod tests {
     fn resolved_layout_grows_middle_when_top_content_is_short() {
         // `short` gives `PaneId::Cpu` more than `cpu_floor` and `PaneId::Targets` more height than
         // `tall`, because its shorter top row frees middle-row space.
-        let cpu_floor = super::cpu::cpu_required_pane_height(12);
+        let cpu_floor = super::cpu_required_pane_height(12);
         let tall_resolved_pane_layout = resolve_layout(
             Rect::new(0, 0, 120, 40),
             ProjectColumnLayout {

@@ -42,6 +42,8 @@ use crate::http::HttpClient;
 use crate::lint::RuntimeHandle;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::CheckoutGitDirectory;
+use crate::project::CommonGitDirectory;
 use crate::project::GitEventVisibilityCache;
 use crate::project::GitRefreshScope;
 #[cfg(test)]
@@ -704,11 +706,22 @@ fn apply_watch_request(
     if let Some(parent) = req.abs_path.parent() {
         state.project_parents.insert(AbsolutePath::from(parent));
     }
-    let git_dir = req.repo_root.as_deref().and_then(project::resolve_git_dir);
-    let common_git_dir = req
-        .repo_root
-        .as_deref()
-        .and_then(project::resolve_common_git_dir);
+    let git_dir =
+        req.repo_root
+            .as_deref()
+            .and_then(|repo_root| match project::resolve_git_dir(repo_root) {
+                CheckoutGitDirectory::Resolved(path) => Some(path),
+                CheckoutGitDirectory::MissingEntry
+                | CheckoutGitDirectory::UnreadablePointer
+                | CheckoutGitDirectory::InvalidPointer => None,
+            });
+    let common_git_dir = req.repo_root.as_deref().and_then(|repo_root| {
+        match project::resolve_common_git_dir(repo_root) {
+            CommonGitDirectory::Resolved(path) => Some(path),
+            CommonGitDirectory::CheckoutDirectoryUnavailable
+            | CommonGitDirectory::UnreadableCommonPointer => None,
+        }
+    });
     state.discovered.insert(req.abs_path.clone());
     let entry = ProjectEntry {
         git_event_visibility: std::sync::Mutex::new(

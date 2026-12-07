@@ -4,7 +4,10 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use crate::declarations::DeclarationAt;
+use crate::declarations::DeclarationOwner;
 use crate::declarations::DeclaredFile;
+use crate::declarations::DeclaredItem;
+use crate::declarations::ImplMembership;
 use crate::enclosing_items;
 use crate::enclosing_items::EnclosingItem;
 use crate::enclosing_items::OwnerBody;
@@ -17,7 +20,7 @@ use crate::tokenizer;
 use crate::unicode_tables::SPACE;
 
 pub(crate) struct SourceSites {
-    source:       Rc<Utf8Source>,
+    lines:        Rc<SourceLines>,
     items:        Vec<EnclosingItem>,
     word_lines:   Vec<usize>,
     declarations: Rc<DeclaredFile>,
@@ -25,18 +28,48 @@ pub(crate) struct SourceSites {
 }
 
 impl SourceSites {
-    pub(crate) fn read(source: Rc<Utf8Source>) -> Result<Self, UnreadableItems> {
+    pub(crate) fn read(source: &Utf8Source) -> Result<Self, UnreadableItems> {
         let syntax = source.parsed_syntax();
         let items = enclosing_items::read(&source.lines, &syntax.tokens)?;
         let word_lines = syntax.tokens.iter().map(|token| token.line).collect();
         let declarations = Rc::clone(&syntax.declarations);
         Ok(Self {
-            source,
+            lines: Rc::clone(&source.lines),
             items,
             word_lines,
             declarations,
             body_lines: OnceCell::new(),
         })
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let item_text = self
+            .items
+            .iter()
+            .map(|item| {
+                item.kind.capacity() + strings_bytes(&item.identity) + strings_bytes(&item.header)
+            })
+            .sum::<usize>();
+        let declaration_text = self
+            .declarations
+            .items
+            .iter()
+            .map(declaration_heap_bytes)
+            .sum::<usize>();
+        // Reserve the body line mask before skeleton initializes it.
+        let line_count = self.lines.count();
+        size_of::<Self>()
+            + size_of::<SourceLines>()
+            + self.lines.text().len()
+            + line_index_bytes(line_count)
+            + line_count * size_of::<bool>()
+            + self.word_lines.capacity() * size_of::<usize>()
+            + self.items.capacity() * size_of::<EnclosingItem>()
+            + size_of::<DeclaredFile>()
+            + self.declarations.items.capacity() * size_of::<DeclaredItem>()
+            + self.declarations.span_storage_bytes()
+            + item_text
+            + declaration_text
     }
 
     pub(crate) fn line(&self, number: usize) -> SiteLine<'_> { self.lines().line(number) }
@@ -53,7 +86,7 @@ impl SourceSites {
         }
     }
 
-    fn lines(&self) -> &SourceLines { &self.source.lines }
+    fn lines(&self) -> &SourceLines { &self.lines }
 
     fn owner(&self, line: usize) -> DeclarationAt<'_> {
         self.declarations.at(&self.word_lines, line)
@@ -196,10 +229,87 @@ impl SourceSites {
     }
 }
 
+fn declaration_heap_bytes(item: &DeclaredItem) -> usize {
+    let owner = match item.owner() {
+        DeclarationOwner::Module => 0,
+        DeclarationOwner::ImplOrTrait(name) => name.capacity(),
+    };
+    item.keyword().len()
+        + item.name.capacity()
+        + owner
+        + membership_heap_bytes(item.implemented_trait())
+        + membership_heap_bytes(item.implemented_type())
+}
+
+fn membership_heap_bytes(membership: &ImplMembership) -> usize {
+    match membership {
+        ImplMembership::State(_) => 0,
+        ImplMembership::Path(path) => strings_bytes(&path.path) + strings_bytes(&path.arguments),
+    }
+}
+
+fn strings_bytes(strings: &Vec<String>) -> usize {
+    strings.capacity() * size_of::<String>() + strings.iter().map(String::capacity).sum::<usize>()
+}
+
+/// Bound the capacity of the line index on the pinned toolchain.
+fn line_index_bytes(length: usize) -> usize {
+    // The Vec starts with four entries and doubles when full.
+    if length == 0 {
+        return 0;
+    }
+    length.next_power_of_two().max(4) * size_of::<usize>()
+}
+
 pub(crate) fn trim(text: &str) -> &str {
     text.trim_matches(|character| tokenizer::in_table(SPACE, character))
 }
 
+pub(crate) fn class_ranges(ranges: &[(u32, u32)]) -> String {
+    ranges
+        .iter()
+        .map(|(first, last)| {
+            if first == last {
+                format!(r"\x{{{first:x}}}")
+            } else {
+                format!(r"\x{{{first:x}}}-\x{{{last:x}}}")
+            }
+        })
+        .collect()
+}
+
 fn unique_line<'a>(lines: impl Iterator<Item = &'a str>, text: &str) -> bool {
     lines.filter(|line| trim(line) == text).take(2).count() == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceSites;
+    use crate::enclosing_items::UnreadableItems;
+    use crate::finding_source::Utf8Source;
+    use crate::retained_reads::RetainedReads;
+
+    const LINES: usize = 4096;
+
+    #[test]
+    fn blank_line_indexes_count_toward_the_site_proof_budget() -> Result<(), UnreadableItems> {
+        let blank = "\n".repeat(LINES - 1);
+        let old = Utf8Source::new(format!("{blank}fn old() {{}}\n"));
+        let new = Utf8Source::new(format!("{blank}fn new() {{}}\n"));
+        let old_proof = SourceSites::read(&old)?;
+        let new_proof = SourceSites::read(&new)?;
+        let old_bytes = old_proof.retained_bytes();
+        let new_bytes = new_proof.retained_bytes();
+        let index_bytes = LINES * size_of::<usize>();
+        let minimum = old.lines.text().len() + index_bytes;
+        assert!(old_bytes >= minimum);
+        assert!(old_bytes < minimum + index_bytes);
+
+        let mut proofs = RetainedReads::new(2 * minimum - 1);
+        proofs.keep("old", old_proof, old_bytes);
+        proofs.keep("new", new_proof, new_bytes);
+        assert!(proofs.get("old").is_none());
+        assert!(proofs.get("new").is_some());
+        Ok(())
+    }
 }

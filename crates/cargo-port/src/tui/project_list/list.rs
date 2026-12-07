@@ -53,9 +53,11 @@ use crate::project::GitHubInfo;
 use crate::project::GitHubMetadata;
 use crate::project::GitRepo;
 use crate::project::GitStatus;
+use crate::project::HeadBranch;
 use crate::project::LanguageStats;
 use crate::project::Package;
 use crate::project::PackageRecord;
+use crate::project::PrimaryRemoteUrl;
 use crate::project::ProjectCiData;
 use crate::project::ProjectCiInfo;
 use crate::project::ProjectEntry;
@@ -63,6 +65,8 @@ use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
+use crate::project::ProjectTestCountScan;
+use crate::project::PullRequestInfoAccess;
 use crate::project::RepoInfo;
 use crate::project::RootItem;
 use crate::project::RustInfo;
@@ -1047,9 +1051,13 @@ impl ProjectList {
     ) -> Option<&ProjectPrInfo> {
         self.roots.values().find_map(|entry| {
             let url = self.fetch_url_for(entry.root_item.path())?;
-            (ci::parse_owner_repo(&url).as_ref() == Some(owner_repo))
-                .then(|| entry.git_repo.as_ref()?.pr_data.info())
-                .flatten()
+            if ci::parse_owner_repo(&url).as_ref() != Some(owner_repo) {
+                return None;
+            }
+            match entry.git_repo.as_ref()?.pr_data.info() {
+                PullRequestInfoAccess::Available(info) => Some(info),
+                PullRequestInfoAccess::NoCachedResult => None,
+            }
         })
     }
 
@@ -1136,7 +1144,10 @@ impl ProjectList {
     pub(in crate::tui) fn primary_url_for(&self, path: &Path) -> Option<&str> {
         let checkout = self.git_info_for(path)?;
         let repo = self.repo_info_for(path)?;
-        checkout.primary_url(repo)
+        match checkout.primary_url(repo) {
+            PrimaryRemoteUrl::Known(url) => Some(url),
+            PrimaryRemoteUrl::NoResolvedTrackedRemote | PrimaryRemoteUrl::UrlUnavailable => None,
+        }
     }
 
     /// Sync state for the checkout at `path`. Pending checkout or repository
@@ -2386,7 +2397,10 @@ impl ProjectList {
 
     pub(in crate::tui) fn current_branch_for(&self, path: &Path) -> Option<&str> {
         let owner = self.ci_branch_owner_path(path);
-        self.git_info_for(owner.as_path())?.head.branch_name()
+        match self.git_info_for(owner.as_path())?.head.branch_name() {
+            HeadBranch::Named(branch) => Some(branch),
+            HeadBranch::Detached | HeadBranch::Unborn | HeadBranch::Unreadable => None,
+        }
     }
 
     /// Whether the all/branch CI filter applies at `path`. It applies
@@ -2831,7 +2845,7 @@ impl ProjectList {
         for (path, counts) in entries {
             match self.at_path_mut(path.as_path()) {
                 ProjectPathLookup::Found(project) => {
-                    project.test_counts = Some(counts);
+                    project.test_counts = ProjectTestCountScan::Counted(counts);
                 },
                 ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => {},
             }

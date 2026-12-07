@@ -1,7 +1,6 @@
 use std::path::Path;
 
 use super::cache_size_index;
-use super::history;
 use super::paths;
 
 /// Reclaim a project's lint cache directory. Best-effort: silent
@@ -17,11 +16,14 @@ pub(super) fn reclaim_project_cache(project_root: &Path) {
 /// tests can target a tempdir.
 pub(super) fn reclaim_project_cache_under(cache_root: &Path, project_root: &Path) {
     let project_dir = paths::project_dir_under(cache_root, project_root);
-    let bytes = history::project_dir_bytes(&project_dir);
+    let bytes = project_dir_bytes(&project_dir);
     if std::fs::remove_dir_all(&project_dir).is_ok() && bytes > 0 {
         cache_size_index::adjust(cache_root, -i64::try_from(bytes).unwrap_or(i64::MAX));
     }
 }
+
+/// Measure the project directory so reclamation can subtract its bytes from the cache index.
+fn project_dir_bytes(project_dir: &Path) -> u64 { tui_pane::total_bytes_under(project_dir) }
 
 #[cfg(test)]
 #[allow(
@@ -33,6 +35,7 @@ mod tests {
     use crate::lint::LintRunDuration;
     use crate::lint::LintRunFinishTime;
     use crate::lint::history;
+    use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::paths;
     use crate::lint::run::LintRun;
     use crate::lint::run::LintRunStatus;
@@ -58,7 +61,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &run(LintRunStatus::Passed),
-            None,
+            CacheRetentionPolicy::Unlimited,
         )
         .expect("append history");
         let project_cache = paths::project_dir_under(cache_dir.path(), project_dir.path());

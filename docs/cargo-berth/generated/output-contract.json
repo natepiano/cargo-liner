@@ -7633,6 +7633,152 @@
             }
           ]
         },
+        "checkpoint_foreign_work_finding": {
+          "description": "Evidence that a checkpoint would include another checkout's unlanded work.",
+          "oneOf": [
+            {
+              "properties": {
+                "check": {
+                  "const": "foreign_work",
+                  "type": "string"
+                },
+                "commit": {
+                  "$ref": "#/$defs/GitObjectId"
+                },
+                "reservation_id": {
+                  "$ref": "#/$defs/uuid_v7_identifier"
+                }
+              },
+              "required": [
+                "check",
+                "commit",
+                "reservation_id"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "checkpoint_ownership_finding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/checkpoint_ownership_path"
+            },
+            {
+              "$ref": "#/$defs/checkpoint_foreign_work_finding"
+            }
+          ],
+          "description": "Evidence that prevents a release checkpoint."
+        },
+        "checkpoint_ownership_path": {
+          "description": "One path that prevents the checkpoint proof.",
+          "oneOf": [
+            {
+              "properties": {
+                "check": {
+                  "const": "ordinary_commit",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "check"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "check": {
+                  "const": "merge_conflict",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "check"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "check": {
+                  "const": "merge_resolution",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "check"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "check": {
+                  "const": "merge_attribution",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "check"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "check": {
+                  "const": "merge_first_parent",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "check"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "check": {
+                  "const": "later_claim_suffix",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "check"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "check": {
+                  "const": "protected_by_other_work",
+                  "type": "string"
+                },
+                "reservation_id": {
+                  "$ref": "#/$defs/uuid_v7_identifier"
+                }
+              },
+              "required": [
+                "check",
+                "reservation_id"
+              ],
+              "type": "object"
+            }
+          ],
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "commit": {
+              "$ref": "#/$defs/GitObjectId"
+            },
+            "path": {
+              "$ref": "#/$defs/ReservationScopePath"
+            }
+          },
+          "required": [
+            "path",
+            "commit",
+            "command"
+          ],
+          "type": "object"
+        },
         "claim_payload": {
           "description": "Typed outcomes returned by `claim`.",
           "oneOf": [
@@ -9636,6 +9782,13 @@
               "description": "Durable coordination alerts relevant to this response.",
               "items": {
                 "$ref": "#/$defs/alert"
+              },
+              "type": "array"
+            },
+            "checkpoint_ownership": {
+              "description": "Ownership findings that prevent a release checkpoint.",
+              "items": {
+                "$ref": "#/$defs/checkpoint_ownership_finding"
               },
               "type": "array"
             }

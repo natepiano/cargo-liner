@@ -3,28 +3,144 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::checkout::CheckoutInfo;
-use super::command;
-use super::command::GitAnswer;
-use super::constants::GIT_HEAD;
-use super::constants::GIT_LS_TREE_COMMAND;
-use super::constants::GIT_QUIET_SHORT_ARG;
-use super::constants::GIT_REV_PARSE_COMMAND;
-use super::constants::GIT_SUBMODULE_BRANCH_KEY;
-use super::constants::GIT_SUBMODULE_PATH_KEY;
-use super::constants::GIT_SUBMODULE_URL_KEY;
-use super::constants::GIT_TREE_SUBMODULE_MODE;
-use super::constants::GIT_VERIFY_ARG;
-use super::discovery::WorktreeStatus;
-use crate::project::GitRepo;
-use crate::project::fields::ProjectFields;
-use crate::project::info::ProjectInfo;
-use crate::project::info::Visibility;
-use crate::project::info::WorktreeHealth;
-use crate::project::paths;
-use crate::project::paths::AbsolutePath;
-use crate::project::paths::DisplayPath;
-use crate::project::paths::RootDirectoryName;
+use super::GitHubInfo;
+use super::constants::NOT_GIT;
+use super::git;
+use super::git::CheckoutInfo;
+use super::git::GIT_HEAD;
+use super::git::GIT_LS_TREE_COMMAND;
+use super::git::GIT_QUIET_SHORT_ARG;
+use super::git::GIT_REV_PARSE_COMMAND;
+use super::git::GIT_SUBMODULE_BRANCH_KEY;
+use super::git::GIT_SUBMODULE_PATH_KEY;
+use super::git::GIT_SUBMODULE_URL_KEY;
+use super::git::GIT_TREE_SUBMODULE_MODE;
+use super::git::GIT_VERIFY_ARG;
+use super::git::GitAnswer;
+use super::git::LocalGitState;
+use super::git::RepoInfo;
+use super::git::WorktreeStatus;
+use super::info::DiskMeasurement;
+use super::info::LanguageStats;
+use super::info::ProjectCiData;
+use super::info::ProjectPrData;
+use super::info::ProjectTestCountScan;
+use super::info::Visibility;
+use super::info::WorktreeHealth;
+use super::paths;
+use super::paths::AbsolutePath;
+use super::paths::DisplayPath;
+use super::paths::RootDirectoryName;
+
+/// The Git probe distinguishes pending data from a completed probe outside Git.
+#[derive(Clone, Default)]
+pub(crate) enum RepositoryProbe {
+    #[default]
+    Awaiting,
+    NoRepository,
+    Repository(RepoInfo),
+}
+
+impl RepositoryProbe {
+    pub(crate) const fn as_ref(&self) -> Option<&RepoInfo> {
+        match self {
+            Self::Repository(info) => Some(info),
+            Self::Awaiting | Self::NoRepository => None,
+        }
+    }
+
+    pub(crate) const fn as_mut(&mut self) -> Option<&mut RepoInfo> {
+        match self {
+            Self::Repository(info) => Some(info),
+            Self::Awaiting | Self::NoRepository => None,
+        }
+    }
+}
+
+/// GitHub metadata stays `NotLoaded` until a repository metadata fetch stores it.
+/// Zero stars or an absent description are loaded values.
+#[derive(Clone, Default)]
+pub(crate) enum GitHubMetadata {
+    #[default]
+    NotLoaded,
+    Loaded(GitHubInfo),
+}
+
+impl GitHubMetadata {
+    pub(crate) const fn as_ref(&self) -> Option<&GitHubInfo> {
+        match self {
+            Self::Loaded(info) => Some(info),
+            Self::NotLoaded => None,
+        }
+    }
+}
+
+/// Store the repository probe and shared metadata on the containing entry.
+#[derive(Clone, Default)]
+pub(crate) struct GitRepo {
+    pub repo_info:   RepositoryProbe,
+    pub github_info: GitHubMetadata,
+    pub ci_data:     ProjectCiData,
+    pub pr_data:     ProjectPrData,
+}
+
+impl GitRepo {
+    pub(crate) fn without_repository() -> Self {
+        Self {
+            repo_info: RepositoryProbe::NoRepository,
+            ..Self::default()
+        }
+    }
+}
+
+/// Shared metadata for all project types (Rust and non-Rust).
+///
+/// Identity fields (`path`, `name`) live on each project struct directly —
+/// they must not be exposed through `info_mut()` to prevent accidental
+/// mutation of lookup keys.
+#[derive(Clone, Default)]
+pub(crate) struct ProjectInfo {
+    pub disk:            DiskMeasurement,
+    pub local_git_state: LocalGitState,
+    pub language_stats:  Option<LanguageStats>,
+    pub test_counts:     ProjectTestCountScan,
+    pub visibility:      Visibility,
+    pub worktree_health: WorktreeHealth,
+    pub submodules:      Vec<Submodule>,
+}
+
+impl ProjectInfo {
+    #[cfg(test)]
+    #[expect(dead_code, reason = "Reserved for later-stage test helpers")]
+    pub(crate) fn for_tests() -> Self { Self::default() }
+}
+
+/// Shared field access for every concrete project-list node.
+///
+/// Once a type implements this trait it participates in all generic
+/// disk/git/visibility/enrichment logic — there is no looser tier.
+pub(crate) trait ProjectFields {
+    fn path(&self) -> &AbsolutePath;
+    fn name(&self) -> Option<&str>;
+    fn visibility(&self) -> Visibility;
+    fn worktree_health(&self) -> WorktreeHealth;
+    fn disk_usage_bytes(&self) -> Option<u64>;
+    fn git_info(&self) -> Option<&CheckoutInfo>;
+    fn info(&self) -> &ProjectInfo;
+    fn display_path(&self) -> DisplayPath;
+    fn root_directory_name(&self) -> RootDirectoryName;
+
+    /// Git worktree status (not-git / primary / linked). Lives as a
+    /// top-level identity field on each project type — not inside
+    /// `ProjectInfo` — so `handle_project_refreshed` cannot accidentally
+    /// overwrite the freshly-detected value when copying runtime data
+    /// across a refresh.
+    fn worktree_status(&self) -> &WorktreeStatus;
+
+    /// Crates.io package name to query, when the entry corresponds to a
+    /// publishable crate. Default `None` — opt in by overriding.
+    fn crates_io_name(&self) -> Option<&str> { None }
+}
 
 /// The commit the parent recorded for a submodule path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -33,32 +149,6 @@ pub(crate) enum PinnedCommit {
     #[default]
     Absent,
     Unreadable,
-}
-
-/// A parent tree listing, or the reason no pins can be read from it.
-enum SubmodulePins {
-    Listed(HashMap<String, String>),
-    NoCommits,
-    Unreadable,
-}
-
-impl SubmodulePins {
-    fn for_path(&self, path: &str) -> PinnedCommit {
-        match self {
-            Self::Listed(pins) => pins
-                .get(path)
-                .map_or(PinnedCommit::Absent, |sha| PinnedCommit::Sha(sha.clone())),
-            Self::NoCommits => PinnedCommit::Absent,
-            Self::Unreadable => PinnedCommit::Unreadable,
-        }
-    }
-}
-
-struct SubmoduleDeclaration {
-    name:          String,
-    relative_path: String,
-    url:           Option<String>,
-    branch:        Option<String>,
 }
 
 /// A git submodule that participates as a concrete project-list node.
@@ -111,7 +201,31 @@ impl ProjectFields for Submodule {
     fn worktree_status(&self) -> &WorktreeStatus { &NOT_GIT }
 }
 
-static NOT_GIT: WorktreeStatus = WorktreeStatus::NotGit;
+/// A parent tree listing, or the reason no pins can be read from it.
+enum SubmodulePins {
+    Listed(HashMap<String, String>),
+    NoCommits,
+    Unreadable,
+}
+
+impl SubmodulePins {
+    fn for_path(&self, path: &str) -> PinnedCommit {
+        match self {
+            Self::Listed(pins) => pins
+                .get(path)
+                .map_or(PinnedCommit::Absent, |sha| PinnedCommit::Sha(sha.clone())),
+            Self::NoCommits => PinnedCommit::Absent,
+            Self::Unreadable => PinnedCommit::Unreadable,
+        }
+    }
+}
+
+struct SubmoduleDeclaration {
+    name:          String,
+    relative_path: String,
+    url:           Option<String>,
+    branch:        Option<String>,
+}
 
 /// Parse `.gitmodules` and resolve pinned commits for all submodules.
 pub(crate) fn get_submodules(project_root: &Path) -> Vec<Submodule> {
@@ -191,13 +305,13 @@ fn parse_key_value(line: &str) -> Option<(&str, &str)> {
 /// unreadable pins when the parent's tree cannot be read.
 fn ls_tree_submodule_commits(project_root: &Path) -> SubmodulePins {
     let mut map = std::collections::HashMap::new();
-    let output = command::git_output_logged(
+    let output = git::git_output_logged(
         project_root,
         "ls_tree_submodule_commits",
         &[GIT_LS_TREE_COMMAND, GIT_HEAD],
     );
     let Ok(stdout) = output else {
-        return match command::git_answer_logged(
+        return match git::git_answer_logged(
             project_root,
             "submodule_parent_head",
             &[

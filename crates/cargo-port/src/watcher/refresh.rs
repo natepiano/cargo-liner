@@ -11,6 +11,8 @@ use std::time::Instant;
 
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
+use tui_pane::DiskReadBytes;
+use tui_pane::DiskReadMeasurement;
 use tui_pane::PERF_LOG_TARGET;
 
 use super::ProjectEntry;
@@ -23,9 +25,9 @@ use crate::constants::CARGO_TOML;
 use crate::constants::GIT_DIR;
 use crate::constants::TARGET_DIR;
 use crate::lint;
-use crate::process_observation::DiskReadBytes;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutInfo;
+use crate::project::CheckoutMetadataCoverage;
 use crate::project::CheckoutRefs;
 use crate::project::GitRefreshScope;
 use crate::project::RepoInfo;
@@ -96,7 +98,7 @@ enum DiskProbeScope {
 
 fn disk_probe_scope(dispatch: &MetadataDispatchContext, path: &AbsolutePath) -> DiskProbeScope {
     if let Ok(store) = dispatch.metadata_store.lock()
-        && let Some(root) = store.containing_checkout_root(path)
+        && let CheckoutMetadataCoverage::Checkout(root) = store.containing_checkout_root(path)
         && let Some(target) = store.resolved_target_dir(path)
     {
         if !target.starts_with(root) {
@@ -371,7 +373,7 @@ pub(super) fn try_dispatch_out_of_tree_cargo_config_refresh(
     };
     if !matches!(
         lint::classify_cargo_metadata_basename(event_path),
-        Some(lint::CargoMetadataTriggerKind::Config)
+        lint::CargoMetadataRefreshDecision::Refresh(lint::CargoMetadataTriggerKind::Config)
     ) {
         return;
     }
@@ -696,7 +698,7 @@ impl DiskUpdateInputs {
     }
 
     fn measure(self) -> ProjectDiskUpdate {
-        let reads = crate::process_observation::DiskReadMeasurement::start();
+        let reads = DiskReadMeasurement::start();
         let mut update = self.project.refresh();
         let mut target_bytes = HashMap::new();
         let mut external_targets = Vec::new();

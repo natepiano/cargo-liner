@@ -9,6 +9,9 @@ use crate::lint;
 use crate::lint::CachedLintAvailability;
 use crate::lint::LintRun;
 use crate::lint::RegisterProjectRequest;
+use crate::lint::StartupLintDecision;
+use crate::lint::StartupLintRequestTime;
+use crate::lint::StartupSourceFreshness;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::RootItem;
@@ -144,19 +147,12 @@ impl App {
         if startup_effect == StartupEffect::Suppressed {
             return;
         }
-        let cache_size_bytes = self
-            .config
-            .current()
-            .lint
-            .cache_size_bytes()
-            .unwrap_or(None);
         let sender = self.background.background_sender();
         let handle = self.net.http_client().handle;
         handle.spawn(async move {
-            let cache_usage =
-                tokio::task::spawn_blocking(move || lint::retained_cache_usage(cache_size_bytes))
-                    .await
-                    .unwrap_or_default();
+            let cache_usage = tokio::task::spawn_blocking(lint::retained_cache_usage)
+                .await
+                .unwrap_or_default();
             let _ = sender.send(BackgroundMsg::LintCacheUsage { usage: cache_usage });
         });
     }
@@ -287,9 +283,16 @@ impl App {
                 CachedLintAvailability::SupersededByLiveOrPending => continue,
             };
             let max_source_mtime = self.startup.source_mtimes.get(&request.abs_path).copied();
-            if cached_lint_status.should_lint_on_startup(max_source_mtime, discovery_lint) {
-                pending.push((request.abs_path, max_source_mtime));
-            }
+            let source_freshness = max_source_mtime.map_or(
+                StartupSourceFreshness::Unobserved,
+                StartupSourceFreshness::NewestSourceAt,
+            );
+            let pending_request =
+                match cached_lint_status.startup_lint_decision(source_freshness, discovery_lint) {
+                    StartupLintDecision::Required => (request.abs_path, max_source_mtime),
+                    StartupLintDecision::Skipped => continue,
+                };
+            pending.push(pending_request);
         }
 
         self.startup.source_mtimes.clear();
@@ -298,7 +301,11 @@ impl App {
         }
 
         for (path, max_source_mtime) in pending.iter().cloned() {
-            runtime.request_startup_lint(path, max_source_mtime);
+            let request_time = max_source_mtime.map_or(
+                StartupLintRequestTime::AtRequest,
+                StartupLintRequestTime::SourceChangedAt,
+            );
+            runtime.request_startup_lint(path, request_time);
         }
         tracing::trace!(
             target: PERF_LOG_TARGET,

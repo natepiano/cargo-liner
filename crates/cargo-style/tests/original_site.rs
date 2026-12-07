@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use support::ParityCheckout;
+use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::output_with_input;
@@ -56,7 +57,7 @@ struct OracleAnswers {
 
 #[test]
 fn original_site_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout() else {
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
         return Ok(());
     };
     let directory = fixture_tempdir("cargo-style-original-site-");
@@ -87,12 +88,12 @@ fn original_site_matches_python_in_request_order() -> TestResult<()> {
     Ok(())
 }
 
-fn original_site_answers(checkout: &Path, root: &Path) -> TestResult<OracleAnswers> {
+fn original_site_answers(checkout: &ParityPython, root: &Path) -> TestResult<OracleAnswers> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
     let output = output_with_input(
-        FixtureCommand::new(checkout.join("scripts/lib/py"))
-            .current_dir(checkout)
+        checkout
+            .command()
             .env("HOME", home)
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))

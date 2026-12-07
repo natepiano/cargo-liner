@@ -33,6 +33,7 @@ use tui_pane::SettingsStore;
 use tui_pane::ToastDuration;
 use tui_pane::ToastSettings;
 use tui_pane::ViewportOverflow;
+use tui_pane::VimMode;
 use tui_pane::error_color;
 use tui_pane::inline_error_color;
 use tui_pane::label_color;
@@ -722,7 +723,7 @@ pub(super) fn settings_table_from_config(
     )?;
     set_navigation_keys(
         &mut table,
-        bool::from(cargo_port_config.tui.navigation_keys),
+        cargo_port_config.tui.navigation_keys == VimMode::Enabled,
     )?;
     set_edge_scroll(&mut table, bool::from(cargo_port_config.tui.edge_scroll))?;
     set_ci_run_count(&mut table, i64::from(cargo_port_config.tui.ci_run_count))?;
@@ -880,7 +881,7 @@ fn set_include_non_rust(table: &mut Table, value: bool) -> Result<(), SettingsEr
 
 fn get_navigation_keys(table: &Table) -> bool {
     read_bool(table, "tui", "navigation_keys")
-        .unwrap_or_else(|| bool::from(default_config().tui.navigation_keys))
+        .unwrap_or_else(|| default_config().tui.navigation_keys == VimMode::Enabled)
 }
 
 fn set_navigation_keys(table: &mut Table, value: bool) -> Result<(), SettingsError> {
@@ -1325,7 +1326,7 @@ fn general_settings_rows(app: &App, cargo_port_config: &CargoPortConfig) -> Vec<
         (
             Some(SettingOption::NavigationKeys),
             "Vim nav keys".to_string(),
-            on_off(bool::from(app.config.navigation_keys())),
+            on_off(app.config.navigation_keys() == VimMode::Enabled),
         ),
         (
             Some(SettingOption::EdgeScroll),
@@ -1478,7 +1479,7 @@ fn parse_lint_cache_size(value: &str) -> Result<String, String> {
 }
 
 fn toggle_vim_mode(app: &mut App) {
-    if !bool::from(app.config.navigation_keys()) {
+    if app.config.navigation_keys() == VimMode::Disabled {
         // `keymap_ui::vim_mode_conflicts` checks h/j/k/l bindings before
         // `toggle_vim_mode` enables Vim navigation.
         let conflicts = keymap_ui::vim_mode_conflicts(app);
@@ -1491,7 +1492,7 @@ fn toggle_vim_mode(app: &mut App) {
             return;
         }
     }
-    let next = !bool::from(app.config.navigation_keys());
+    let next = app.config.navigation_keys() == VimMode::Disabled;
     let _ = save_app_setting_with_toast(app, |table| set_navigation_keys(table, next));
 }
 
@@ -2357,7 +2358,7 @@ mod tests {
         let table = settings_table_from_config(&cargo_port_config).expect("settings table");
         assert!(get_transparent(&table));
 
-        cargo_port_config.appearance.transparent = Transparency::Solid;
+        cargo_port_config.appearance.transparent = Transparency::Opaque;
         let table = settings_table_from_config(&cargo_port_config).expect("settings table");
         assert!(!get_transparent(&table));
     }

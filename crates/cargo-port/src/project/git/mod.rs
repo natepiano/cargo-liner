@@ -1,6 +1,5 @@
 mod branches;
 mod checkout;
-mod command;
 mod constants;
 mod discovery;
 mod event_visibility;
@@ -8,10 +7,13 @@ mod measured_output;
 mod probes;
 mod refresh_scope;
 mod repo;
-mod submodule;
+mod support;
 mod worktree_group;
 
+pub(crate) use branches::HeadBranch;
+pub(crate) use branches::HeadState;
 pub(crate) use branches::ResolvedBranch;
+pub(crate) use branches::TrackedRef;
 pub(crate) use checkout::AheadBehind;
 pub(crate) use checkout::BisectProgress;
 pub(crate) use checkout::CheckoutInfo;
@@ -19,14 +21,22 @@ pub(crate) use checkout::CheckoutRefs;
 pub(crate) use checkout::CommitDate;
 pub(crate) use checkout::Comparison;
 pub(crate) use checkout::GitStatus;
-pub(crate) use checkout::HeadState;
 pub(crate) use checkout::LocalGitState;
-pub(crate) use checkout::TrackedRef;
-#[cfg(test)]
-pub(crate) use command::GIT_COMMAND_METADATA_STORE;
-#[cfg(test)]
-pub(crate) use command::GIT_COMMANDS;
+pub(crate) use checkout::PrimaryRemoteUrl;
+pub(super) use constants::GIT_HEAD;
+pub(super) use constants::GIT_LS_TREE_COMMAND;
+pub(super) use constants::GIT_QUIET_SHORT_ARG;
+pub(super) use constants::GIT_REV_PARSE_COMMAND;
+pub(super) use constants::GIT_SUBMODULE_BRANCH_KEY;
+pub(super) use constants::GIT_SUBMODULE_PATH_KEY;
+pub(super) use constants::GIT_SUBMODULE_URL_KEY;
+pub(super) use constants::GIT_TREE_SUBMODULE_MODE;
+pub(super) use constants::GIT_VERIFY_ARG;
+pub(crate) use discovery::CheckoutGitDirectory;
+pub(crate) use discovery::CommonGitDirectory;
 pub(crate) use discovery::GitRepoPresence;
+pub(crate) use discovery::GitRepositoryRoot;
+pub(crate) use discovery::PrimaryWorktreeIdentity;
 pub(crate) use discovery::WorktreeStatus;
 pub(crate) use discovery::get_worktree_health;
 pub(crate) use discovery::get_worktree_status;
@@ -48,7 +58,11 @@ pub(crate) use repo::RepoInfo;
 #[cfg(test)]
 pub(crate) use repo::WorkflowPresence;
 pub(crate) use repo::get_first_commit;
-pub(crate) use submodule::PinnedCommit;
-pub(crate) use submodule::Submodule;
-pub(crate) use submodule::get_submodules;
+#[cfg(test)]
+pub(crate) use support::GIT_COMMAND_METADATA_STORE;
+#[cfg(test)]
+pub(crate) use support::GIT_COMMANDS;
+pub(super) use support::GitAnswer;
+pub(super) use support::git_answer_logged;
+pub(super) use support::git_output_logged;
 pub(crate) use worktree_group::WorktreeGroup;

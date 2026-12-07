@@ -10,4 +10,5 @@ pub(super) use self::selection::DecisionProjection;
 pub(super) use self::selection::DecisionSelection;
 pub(super) use self::selection::DecisionWork;
 pub(super) use self::selection::QueuedEditPaths;
+pub(super) use self::selection::QueuedRenamePlan;
 pub(super) use self::selection::RenumberAfterClose;

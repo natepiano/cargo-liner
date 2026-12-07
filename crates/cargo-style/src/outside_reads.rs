@@ -8,6 +8,7 @@ use std::fs;
 use std::fs::FileType;
 use std::io;
 use std::io::ErrorKind;
+use std::ops::Range;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -20,6 +21,9 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use rayon::prelude::*;
 use serde::Deserialize;
@@ -29,6 +33,7 @@ use sha2::Sha256;
 
 use crate::facts;
 use crate::next::DecisionStaff;
+use crate::stage_times;
 use crate::tip_reads;
 
 /// One input read outside Git and the ledger, with what the read gave.
@@ -75,13 +80,49 @@ pub(crate) enum OutsideRead {
     Variable { name: String, value: ReadResult },
     /// The exit status, and the standard output when the caller reads it, of a program that
     /// reads no standard input.
-    Program {
-        program:   String,
-        arguments: Vec<String>,
-        directory: Option<String>,
-        capture:   Capture,
-        output:    ReadResult,
-    },
+    Program(ProgramRead),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SavedProgramRead")]
+pub(crate) struct ProgramRead {
+    #[serde(flatten)]
+    observation: CommandObservation,
+    kind:        ProgramKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct CommandObservation {
+    program:   String,
+    arguments: Vec<String>,
+    directory: Option<String>,
+    capture:   Capture,
+    output:    ReadResult,
+}
+
+#[derive(Deserialize)]
+struct SavedProgramRead {
+    #[serde(flatten)]
+    observation: CommandObservation,
+    #[serde(default)]
+    kind:        Option<ProgramKind>,
+}
+
+impl From<SavedProgramRead> for ProgramRead {
+    fn from(saved: SavedProgramRead) -> Self {
+        let kind = saved.kind.unwrap_or_else(|| {
+            // Git callers wrote the literal program name `git` before `kind` was saved.
+            if saved.observation.program == "git" {
+                ProgramKind::Git
+            } else {
+                ProgramKind::Other
+            }
+        });
+        Self {
+            observation: saved.observation,
+            kind,
+        }
+    }
 }
 
 /// What one read gave: a digest of its bytes, or the kind of its failure.
@@ -106,6 +147,13 @@ pub(crate) enum Links {
 pub(crate) enum Capture {
     StatusAndOutput,
     Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ProgramKind {
+    Git,
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +195,12 @@ pub(crate) enum ReadCheck {
     Changed,
 }
 
+#[derive(Clone, Copy)]
+enum GitReplay<'a> {
+    Untimed,
+    Timed(&'a Mutex<Vec<Range<Instant>>>),
+}
+
 enum Recording {
     Off,
     On(Vec<OutsideRead>),
@@ -179,14 +233,42 @@ pub(crate) fn unrecordable() {
 /// Read each recorded input again, and stop at the first one that gives a different result.
 /// The reads run in parallel: the program reads wait on child processes.
 pub(crate) fn check(reads: &[OutsideRead]) -> ReadCheck {
-    if reads
-        .par_iter()
-        .all(|read| read.again().as_ref() == Some(read))
-    {
-        ReadCheck::Unchanged
-    } else {
-        ReadCheck::Changed
+    let check = |git_replay| {
+        if reads
+            .par_iter()
+            .all(|read| read.again(git_replay).as_ref() == Some(read))
+        {
+            ReadCheck::Unchanged
+        } else {
+            ReadCheck::Changed
+        }
+    };
+    if !stage_times::RECORDING.load(Ordering::Relaxed) {
+        return check(GitReplay::Untimed);
     }
+    let spans = Mutex::new(Vec::new());
+    let result = check(GitReplay::Timed(&spans));
+    stage_times::charge_parallel_git(union_duration(
+        spans.into_inner().unwrap_or_else(PoisonError::into_inner),
+    ));
+    result
+}
+
+/// Count each instant once when multiple Git children run at the same time.
+fn union_duration(mut spans: Vec<Range<Instant>>) -> Duration {
+    spans.sort_unstable_by_key(|span| span.start);
+    let Some(first) = spans.first() else {
+        return Duration::ZERO;
+    };
+    let mut end = first.start;
+    let mut elapsed = Duration::ZERO;
+    for span in spans {
+        if span.end > end {
+            elapsed += span.end - span.start.max(end);
+            end = span.end;
+        }
+    }
+    elapsed
 }
 
 pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
@@ -296,45 +378,57 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::home_dir()
 }
 
-/// Run a program that reads no standard input, and record its status and standard output. A
-/// program with explicit environment changes cannot be run again from the record.
-pub(crate) fn output(command: &mut Command) -> io::Result<Output> {
-    run(command, Capture::StatusAndOutput)
-}
-
 /// Run a program that reads no standard input and writes nothing that the caller reads.
 pub(crate) fn status(command: &mut Command) -> io::Result<ExitStatus> {
-    let _ = command.stdout(Stdio::null()).stderr(Stdio::null());
-    run(command, Capture::Status).map(|output| output.status)
+    run(
+        command,
+        Capture::Status,
+        ProgramKind::Other,
+        Command::output,
+    )
+    .map(|output| output.status)
 }
 
-fn run(command: &mut Command, capture: Capture) -> io::Result<Output> {
-    let output = command.stdin(Stdio::null()).output();
+/// Configure standard I/O and record the result of the supplied runner.
+pub(crate) fn run(
+    command: &mut Command,
+    capture: Capture,
+    kind: ProgramKind,
+    execute: impl FnOnce(&mut Command) -> io::Result<Output>,
+) -> io::Result<Output> {
+    let _ = command.stdin(Stdio::null());
+    if capture == Capture::Status {
+        let _ = command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
+    let output = execute(command);
     if command.get_envs().next().is_some() {
         unrecordable();
         return output;
     }
     record(|| {
-        Some(OutsideRead::Program {
-            program: text(Path::new(command.get_program()))?,
-            arguments: command
-                .get_args()
-                .map(|argument| text(Path::new(argument)))
-                .collect::<Option<_>>()?,
-            directory: match command.get_current_dir() {
-                Some(directory) => Some(text(directory)?),
-                None => None,
+        Some(OutsideRead::Program(ProgramRead {
+            observation: CommandObservation {
+                program: text(Path::new(command.get_program()))?,
+                arguments: command
+                    .get_args()
+                    .map(|argument| text(Path::new(argument)))
+                    .collect::<Option<_>>()?,
+                directory: match command.get_current_dir() {
+                    Some(directory) => Some(text(directory)?),
+                    None => None,
+                },
+                capture,
+                output: program_result(output.as_ref().map_err(io::Error::kind), capture),
             },
-            capture,
-            output: program_result(output.as_ref().map_err(io::Error::kind), capture),
-        })
+            kind,
+        }))
     });
     output
 }
 
 impl OutsideRead {
     /// The same read, made now.
-    fn again(&self) -> Option<Self> {
+    fn again(&self, git_replay: GitReplay<'_>) -> Option<Self> {
         Some(match self {
             Self::File { path, .. } => Self::File {
                 path:    path.clone(),
@@ -385,37 +479,46 @@ impl OutsideRead {
                 name:  name.clone(),
                 value: variable_result(std::env::var_os(name).as_deref()),
             },
-            Self::Program {
-                program,
-                arguments,
-                directory,
-                capture,
-                ..
-            } => {
-                let mut command = Command::new(program);
+            Self::Program(ProgramRead { observation, kind }) => {
+                let mut command = Command::new(&observation.program);
                 let _ = command
-                    .args(arguments)
+                    .args(&observation.arguments)
                     .stdin(Stdio::null())
                     .stderr(Stdio::null());
-                if *capture == Capture::Status {
+                if observation.capture == Capture::Status {
                     let _ = command.stdout(Stdio::null());
                 }
-                if let Some(directory) = directory {
+                if let Some(directory) = &observation.directory {
                     let _ = command.current_dir(directory);
                 }
-                Self::Program {
-                    program:   program.clone(),
-                    arguments: arguments.clone(),
-                    directory: directory.clone(),
-                    capture:   *capture,
-                    output:    program_result(
-                        command.output().as_ref().map_err(io::Error::kind),
-                        *capture,
-                    ),
-                }
+                let output = match (kind, git_replay) {
+                    (ProgramKind::Git, GitReplay::Timed(spans)) => replay_git(&mut command, spans),
+                    _ => command.output(),
+                };
+                Self::Program(ProgramRead {
+                    observation: CommandObservation {
+                        output: program_result(
+                            output.as_ref().map_err(io::Error::kind),
+                            observation.capture,
+                        ),
+                        ..observation.clone()
+                    },
+                    kind:        *kind,
+                })
             },
         })
     }
+}
+
+fn replay_git(command: &mut Command, spans: &Mutex<Vec<Range<Instant>>>) -> io::Result<Output> {
+    let start = Instant::now();
+    let output = command.output();
+    let end = Instant::now();
+    spans
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(start..end);
+    output
 }
 
 fn recording() -> MutexGuard<'static, Recording> {

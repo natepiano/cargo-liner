@@ -20,7 +20,6 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::string::FromUtf8Error;
 
 use catalog::CoverageCatalog;
 use catalog::CoverageRule;
@@ -191,8 +190,6 @@ pub(crate) enum CoverageError {
         #[source]
         source: io::Error,
     },
-    #[error("cannot encode the lint configuration as UTF-8")]
-    LintEncoding(#[source] FromUtf8Error),
     #[error("cannot encode coverage data")]
     Encode(#[from] serde_json::Error),
     #[error("cannot write the coverage reply")]

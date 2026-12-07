@@ -1,9 +1,6 @@
 use crate::config;
 use crate::config::CargoPortConfig;
 use crate::constants::APP_NAME;
-use crate::constants::CI_CACHE_DIR;
-use crate::constants::LINTS_CACHE_DIR;
-use crate::constants::LINTS_PAUSED_MARKER;
 use crate::project::AbsolutePath;
 
 /// Default app-owned cache root under the platform cache directory.
@@ -15,7 +12,7 @@ pub(crate) fn default_app_cache_root() -> AbsolutePath {
 }
 
 /// Resolve the configured cache root for a given `CargoPortConfig`.
-fn configured_app_cache_root_for(cargo_port_config: &CargoPortConfig) -> AbsolutePath {
+pub(crate) fn configured_app_cache_root_for(cargo_port_config: &CargoPortConfig) -> AbsolutePath {
     if cargo_port_config.cache.root.is_empty() {
         return default_app_cache_root();
     }
@@ -24,29 +21,9 @@ fn configured_app_cache_root_for(cargo_port_config: &CargoPortConfig) -> Absolut
 }
 
 /// Resolve the active app cache root from the process' last good config.
-fn app_cache_root() -> AbsolutePath {
+pub(crate) fn app_cache_root() -> AbsolutePath {
     let cargo_port_config = config::active_config();
     configured_app_cache_root_for(&cargo_port_config)
-}
-
-/// Cache root for repo-keyed CI data.
-pub(crate) fn ci_cache_root() -> AbsolutePath { app_cache_root().join(CI_CACHE_DIR).into() }
-
-/// Cache root for project-keyed lint runs under a specific config.
-pub(crate) fn lint_runs_root_for(cargo_port_config: &CargoPortConfig) -> AbsolutePath {
-    configured_app_cache_root_for(cargo_port_config)
-        .join(LINTS_CACHE_DIR)
-        .into()
-}
-
-/// Cache root for project-keyed lint runs.
-pub(crate) fn lint_runs_root() -> AbsolutePath { app_cache_root().join(LINTS_CACHE_DIR).into() }
-
-/// Persisted lint-pause marker under a specific config's lint cache root.
-pub(crate) fn lint_pause_marker_for(cargo_port_config: &CargoPortConfig) -> AbsolutePath {
-    lint_runs_root_for(cargo_port_config)
-        .join(LINTS_PAUSED_MARKER)
-        .into()
 }
 
 #[cfg(test)]

@@ -66,6 +66,7 @@ use super::constants::FIT_ELLIPSIS;
 use super::constants::STRIP_SLOT_COUNT;
 use super::integration::AppGlobalAction;
 use super::interaction;
+use super::interaction::PaneHoverResolution;
 use super::overlays::PopupFrame;
 use super::panes;
 use super::panes::DescriptionState;
@@ -83,6 +84,10 @@ use super::settings::SettingsRenderPreparation;
 use super::state::CiStatusLookup;
 use super::state::TargetDirectoryResolution;
 use crate::ci::CiStatus;
+use crate::constants::CI_CANCELLED;
+use crate::constants::CI_FAILED;
+use crate::constants::CI_PASSED;
+use crate::constants::CI_SKIPPED;
 use crate::constants::TARGET_DIR;
 use crate::project;
 use crate::project::AbsolutePath;
@@ -105,6 +110,15 @@ fn format_bytes_with_precision(bytes: u64, precision: usize) -> String {
         format!("{:.*} KiB", precision, bytes as f64 / BYTES_PER_KIB as f64)
     } else {
         format!("{bytes} B")
+    }
+}
+
+pub(super) const fn ci_status_glyph(ci_status: CiStatus) -> &'static str {
+    match ci_status {
+        CiStatus::Passed => CI_PASSED,
+        CiStatus::Failed => CI_FAILED,
+        CiStatus::Cancelled => CI_CANCELLED,
+        CiStatus::Skipped => CI_SKIPPED,
     }
 }
 
@@ -741,10 +755,13 @@ fn sync_pane_focus(app: &mut App) {
 }
 
 fn sync_hovered_pane_row(app: &mut App) {
-    let hovered = app
-        .mouse_pos
-        .and_then(|pos| interaction::hovered_pane_row_at(app, pos));
-    app.panes.set_hover(hovered);
+    let hovered = app.mouse_pos.map_or(PaneHoverResolution::NoPaneRow, |pos| {
+        interaction::hovered_pane_row_at(app, pos)
+    });
+    app.panes.set_hover(match hovered {
+        PaneHoverResolution::PaneRow(row) => Some(row),
+        PaneHoverResolution::NoPaneRow => None,
+    });
     app.apply_hovered_pane_row();
 }
 

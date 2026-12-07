@@ -1,10 +1,10 @@
 use std::cmp::Ordering;
 use std::path::Path;
-use std::time::SystemTime;
 
 use chrono::DateTime;
 use chrono::FixedOffset;
 use chrono::Utc;
+use tui_pane::parse_rfc3339_timestamp;
 
 use super::artifacts;
 use super::artifacts::LatestLintRecord;
@@ -15,7 +15,6 @@ use super::run::LintRunDuration;
 use super::run::LintRunFinishTime;
 use super::run::LintRunStatus;
 use crate::config;
-use crate::config::DiscoveryLint;
 
 /// Whether a live lint command is making progress or is stopped waiting for a
 /// cargo file lock. Detected from command output by
@@ -59,7 +58,7 @@ pub enum LintStatus {
     Stale,
     /// A lint command deferred the last run and its retry is pending. The
     /// prior result stays in `latest.json`. Published by the worker only and
-    /// never held in [`CachedLintStatus`].
+    /// never held in [`super::cached_status::CachedLintStatus`].
     Waiting,
     #[default]
     NoLog,
@@ -128,143 +127,6 @@ impl LintStatus {
     }
 }
 
-/// Outcome of a terminal lint run, independent of its timestamps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CachedLintOutcome {
-    Passed,
-    Failed,
-    EnvUnavailable,
-}
-
-impl CachedLintOutcome {
-    const fn into_lint_status(self, timestamp: DateTime<FixedOffset>) -> LintStatus {
-        match self {
-            Self::Passed => LintStatus::Passed(timestamp),
-            Self::Failed => LintStatus::Failed(timestamp),
-            Self::EnvUnavailable => LintStatus::EnvUnavailable(timestamp),
-        }
-    }
-}
-
-/// Lint status hydrated from a historical run during startup/sync.
-///
-/// `Terminal` owns the validated start of the same run as its outcome and
-/// display timestamp. `StartTimeUnavailable` names a terminal result with no
-/// validated start: a persisted record whose start is missing or invalid, or a
-/// display-only update (`CachedLintStatus::without_start_time`) held until
-/// `LintRuns::set_hydrated_runs` supplies the record. Its optional finish
-/// timestamp preserves whatever display information could be parsed. No variant can
-/// represent a live worker's `LintStatus::Running` state.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum CachedLintStatus {
-    Terminal {
-        outcome:    CachedLintOutcome,
-        timestamp:  DateTime<FixedOffset>,
-        started_at: DateTime<FixedOffset>,
-    },
-    StartTimeUnavailable {
-        outcome:   CachedLintOutcome,
-        timestamp: Option<DateTime<FixedOffset>>,
-    },
-    #[default]
-    NoLog,
-}
-
-impl CachedLintStatus {
-    /// Hydrate a single run, pairing its outcome with its own validated start.
-    /// `Running` records are not historical terminal results.
-    pub fn from_run(run: &LintRun) -> Option<Self> {
-        let outcome = match run.status {
-            LintRunStatus::Passed => CachedLintOutcome::Passed,
-            LintRunStatus::Failed => CachedLintOutcome::Failed,
-            LintRunStatus::EnvUnavailable => CachedLintOutcome::EnvUnavailable,
-            LintRunStatus::Running => return None,
-        };
-        let finished_at = match &run.finished_at {
-            LintRunFinishTime::Recorded(value) => parse_timestamp(value),
-            LintRunFinishTime::NotRecorded => None,
-        };
-        Some(parse_timestamp(&run.started_at).map_or(
-            Self::StartTimeUnavailable {
-                outcome,
-                timestamp: finished_at,
-            },
-            |started_at| Self::Terminal {
-                outcome,
-                timestamp: finished_at.unwrap_or(started_at),
-                started_at,
-            },
-        ))
-    }
-
-    /// A display-only update cannot supply a run's start. Keep its result
-    /// explicit until `LintRuns::set_hydrated_runs` supplies the actual record.
-    pub(super) const fn without_start_time(status: &LintStatus) -> Option<Self> {
-        let (outcome, timestamp) = match status {
-            LintStatus::Passed(timestamp) => (CachedLintOutcome::Passed, *timestamp),
-            LintStatus::Failed(timestamp) => (CachedLintOutcome::Failed, *timestamp),
-            LintStatus::EnvUnavailable(timestamp) => {
-                (CachedLintOutcome::EnvUnavailable, *timestamp)
-            },
-            LintStatus::NoLog => return Some(Self::NoLog),
-            LintStatus::Running(..) | LintStatus::Stale | LintStatus::Waiting => return None,
-        };
-        Some(Self::StartTimeUnavailable {
-            outcome,
-            timestamp: Some(timestamp),
-        })
-    }
-
-    pub const fn into_lint_status(self) -> LintStatus {
-        match self {
-            Self::Terminal {
-                outcome, timestamp, ..
-            }
-            | Self::StartTimeUnavailable {
-                outcome,
-                timestamp: Some(timestamp),
-            } => outcome.into_lint_status(timestamp),
-            Self::StartTimeUnavailable {
-                timestamp: None, ..
-            }
-            | Self::NoLog => LintStatus::NoLog,
-        }
-    }
-
-    /// Should this project be linted as the startup phase closes?
-    ///
-    /// - `NoLog` is the discovery case, gated by `on_discovery` so turning discovery linting off
-    ///   does not lint every project on the first launch.
-    /// - `Terminal` re-lints only when `max_source_mtime` is newer than its `started_at`,
-    ///   independently of `on_discovery`: an edited project always re-lints.
-    /// - `StartTimeUnavailable` cannot establish staleness and skips startup re-lint, preserving
-    ///   the policy for an unparseable run start.
-    pub fn should_lint_on_startup(
-        &self,
-        max_source_mtime: Option<SystemTime>,
-        on_discovery: DiscoveryLint,
-    ) -> bool {
-        match self {
-            Self::NoLog => on_discovery == DiscoveryLint::Immediate,
-            Self::Terminal { started_at, .. } => {
-                max_source_mtime.is_some_and(|mtime| source_is_newer(mtime, *started_at))
-            },
-            Self::StartTimeUnavailable { .. } => false,
-        }
-    }
-}
-
-/// True when `mtime` is at least one whole second newer than `last_started_at`.
-/// Comparing at second granularity keeps sub-second mtime / RFC3339 rounding
-/// noise from re-triggering a lint that already covered the change.
-fn source_is_newer(mtime: SystemTime, last_started_at: DateTime<FixedOffset>) -> bool {
-    let Ok(since_epoch) = mtime.duration_since(SystemTime::UNIX_EPOCH) else {
-        return false;
-    };
-    let mtime_secs = i64::try_from(since_epoch.as_secs()).unwrap_or(i64::MAX);
-    mtime_secs > last_started_at.timestamp()
-}
-
 pub fn read_status_under(cache_root: &Path, project_root: &Path) -> LintStatus {
     read_status_from_path(&paths::latest_path_under(cache_root, project_root))
 }
@@ -276,16 +138,12 @@ fn read_status_from_path(path: &Path) -> LintStatus {
     }
 }
 
-pub(crate) fn parse_timestamp(value: &str) -> Option<DateTime<FixedOffset>> {
-    DateTime::parse_from_rfc3339(value.trim()).ok()
-}
-
 pub(super) fn parse_run(run: &LintRun) -> LintStatus {
     let timestamp = match &run.finished_at {
-        LintRunFinishTime::Recorded(value) => parse_timestamp(value),
+        LintRunFinishTime::Recorded(value) => parse_rfc3339_timestamp(value).ok(),
         LintRunFinishTime::NotRecorded => None,
     }
-    .or_else(|| parse_timestamp(&run.started_at));
+    .or_else(|| parse_rfc3339_timestamp(&run.started_at).ok());
     let Some(ts) = timestamp else {
         return LintStatus::NoLog;
     };
@@ -318,16 +176,12 @@ pub(super) fn parse_run(run: &LintRun) -> LintStatus {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
-    use std::time::Duration;
-    use std::time::SystemTime;
-
     use chrono::DateTime;
-    use chrono::FixedOffset;
     use chrono::Utc;
 
     use super::*;
-    use crate::config::DiscoveryLint;
     use crate::lint::history;
+    use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::runtime;
 
     fn run(status: LintRunStatus) -> LintRun {
@@ -466,7 +320,7 @@ mod tests {
             cache_dir.path(),
             dir.path(),
             &run(LintRunStatus::Failed),
-            None,
+            CacheRetentionPolicy::Unlimited,
         )
         .expect("append history");
         write_latest(cache_dir.path(), dir.path(), &run(LintRunStatus::Passed));
@@ -477,100 +331,5 @@ mod tests {
             ),
             "should read latest.json, not older history"
         );
-    }
-
-    #[test]
-    fn hydrated_terminal_uses_its_start_instead_of_its_finish_for_staleness() {
-        for outcome in [
-            LintRunStatus::Passed,
-            LintRunStatus::Failed,
-            LintRunStatus::EnvUnavailable,
-        ] {
-            let record = run(outcome);
-            let started = parse_timestamp(&record.started_at).expect("start");
-            let LintRunFinishTime::Recorded(finish_text) = &record.finished_at else {
-                panic!("finish text");
-            };
-            let finished = parse_timestamp(finish_text).expect("finish");
-            let source_mtime = SystemTime::UNIX_EPOCH
-                + Duration::from_secs(u64::try_from(started.timestamp() + 5).expect("epoch"));
-            let cached = CachedLintStatus::from_run(&record).expect("terminal run");
-            assert!(
-                matches!(cached, CachedLintStatus::Terminal { started_at, timestamp, .. }
-                if started_at == started && timestamp == finished)
-            );
-            assert!(cached.should_lint_on_startup(Some(source_mtime), DiscoveryLint::Deferred));
-            assert_eq!(cached.into_lint_status(), parse_run(&record));
-        }
-    }
-
-    #[test]
-    fn unavailable_start_is_named_and_skips_startup_lint_without_losing_the_display_result() {
-        for outcome in [
-            LintRunStatus::Passed,
-            LintRunStatus::Failed,
-            LintRunStatus::EnvUnavailable,
-        ] {
-            for started_at in ["", "not a timestamp"] {
-                let mut record = run(outcome.clone());
-                record.started_at = started_at.to_string();
-                let cached = CachedLintStatus::from_run(&record).expect("terminal run");
-                assert!(matches!(
-                    cached,
-                    CachedLintStatus::StartTimeUnavailable { .. }
-                ));
-                assert!(
-                    !cached
-                        .should_lint_on_startup(Some(SystemTime::now()), DiscoveryLint::Immediate)
-                );
-                assert_eq!(cached.into_lint_status(), parse_run(&record));
-
-                record.finished_at = LintRunFinishTime::NotRecorded;
-                let cached = CachedLintStatus::from_run(&record).expect("terminal run");
-                assert!(matches!(
-                    cached,
-                    CachedLintStatus::StartTimeUnavailable {
-                        timestamp: None,
-                        ..
-                    }
-                ));
-                assert!(
-                    !cached
-                        .should_lint_on_startup(Some(SystemTime::now()), DiscoveryLint::Immediate)
-                );
-                assert_eq!(cached.into_lint_status(), LintStatus::NoLog);
-            }
-        }
-    }
-
-    #[test]
-    fn should_lint_on_startup_gates_nolog_by_discovery_and_relints_stale_terminal() {
-        // `CachedLintStatus::NoLog` (never linted) is the discovery case, gated by
-        // `DiscoveryLint` and independent of any source mtime.
-        assert!(CachedLintStatus::NoLog.should_lint_on_startup(None, DiscoveryLint::Immediate));
-        assert!(!CachedLintStatus::NoLog.should_lint_on_startup(None, DiscoveryLint::Deferred));
-
-        // `passed.should_lint_on_startup` re-lints a terminal result only when the
-        // source mtime post-dates `started`, independently of `DiscoveryLint`.
-        let started: DateTime<FixedOffset> =
-            DateTime::parse_from_rfc3339("2026-03-30T14:22:01-05:00").expect("parse start");
-        let run_epoch = SystemTime::UNIX_EPOCH
-            + Duration::from_secs(u64::try_from(started.timestamp()).expect("non-negative epoch"));
-        let passed = CachedLintStatus::from_run(&run(LintRunStatus::Passed)).expect("terminal run");
-
-        assert!(passed.should_lint_on_startup(
-            Some(run_epoch + Duration::from_secs(5)),
-            DiscoveryLint::Deferred,
-        ));
-        assert!(!passed.should_lint_on_startup(
-            Some(run_epoch - Duration::from_secs(5)),
-            DiscoveryLint::Deferred,
-        ));
-        // `source_is_newer` rejects a source mtime in the same whole second as
-        // `started`, preserving the rounding-noise guard.
-        assert!(!passed.should_lint_on_startup(Some(run_epoch), DiscoveryLint::Immediate,));
-        // `should_lint_on_startup` treats `max_source_mtime: None` as insufficient
-        // evidence to re-lint a terminal result.
-        assert!(!passed.should_lint_on_startup(None, DiscoveryLint::Immediate));
     }
 }

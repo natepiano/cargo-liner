@@ -24,6 +24,9 @@ use serde_json::Error as JsonError;
 
 use crate::blob_reader::BlobReader;
 use crate::commit_ancestry::Ancestry;
+use crate::constants::PROOF_SOURCE_BYTES;
+use crate::constants::RAW_BLOB_BYTES;
+use crate::constants::TREE_BYTES;
 use crate::declarations;
 use crate::error::ReaderError;
 use crate::fact_store::AnswerRow;
@@ -32,14 +35,14 @@ use crate::fact_store::CachedAnswer;
 use crate::fact_store::CachedCells;
 use crate::fact_store::CachedCodeIdentity;
 use crate::fact_store::CachedFact;
-use crate::fact_store::CachedMemos;
 use crate::fact_store::CellRow;
 use crate::fact_store::FactCache;
+use crate::fact_store::PendingMemos;
 use crate::fact_store::StoredMemo;
 use crate::facts;
 use crate::facts::BlobSource;
-use crate::facts::CodeIdentity;
 use crate::facts::StoredSyntax;
+use crate::git_objects;
 use crate::git_objects::ReplacementRefs;
 use crate::history_reader::HistoryReader;
 use crate::ledger_read::LedgerReadFailure;
@@ -47,23 +50,25 @@ use crate::ledger_read::LedgerSnapshot;
 use crate::outside_reads;
 use crate::outside_reads::OutsideRead;
 use crate::outside_reads::ReadCheck;
+use crate::retained_reads::RetainedReads;
 use crate::source_lines::LineContinuity;
 use crate::source_lines::LineMapping;
 use crate::source_lines::PatchLineMap;
 use crate::source_lines::SiteLine;
 use crate::source_lines::SourceLines;
+use crate::stage_times;
+use crate::stage_times::Stage;
 use crate::tip_reads;
 use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
 use crate::tip_view::WorkspaceReadFailure;
 use crate::tokenizer;
-use crate::tokenizer::CommentSpan;
-use crate::tokenizer::TokenReading;
 use crate::tree_changes::TreeChanges;
 
 struct ReadTree {
     id:    String,
     blobs: TreeBlobs,
+    bytes: usize,
 }
 
 /// Git reads shared by the finding proofs in one request.
@@ -72,10 +77,10 @@ pub(crate) struct FindingSource<'a> {
     blob_reader:   BlobReader<'a>,
     fact_cache:    FactCache,
     commits:       HashMap<String, CommitResolution>,
-    trees:         HashMap<String, ReadTree>,
-    sources:       HashMap<String, SourceText>,
-    tips:          HashMap<String, Rc<RepositoryTip>>,
-    raw_blobs:     HashMap<String, Vec<u8>>,
+    trees:         RetainedReads<String, ReadTree>,
+    sources:       RetainedReads<String, SourceText>,
+    tips:          RetainedReads<String, Rc<RepositoryTip>>,
+    raw_blobs:     RetainedReads<String, Vec<u8>>,
     history:       HistoryReader,
     ancestors:     HashMap<(String, String), bool>,
     patches:       HashMap<(String, String, String), MyersPatch>,
@@ -125,10 +130,7 @@ pub(crate) enum AnswerRecall {
 
 enum FollowMemoWrites {
     Inactive,
-    Collecting {
-        unit: String,
-        rows: BTreeMap<String, StoredMemo>,
-    },
+    Collecting { unit: String, rows: PendingMemos },
 }
 
 struct MyersPatch {
@@ -167,6 +169,8 @@ pub(crate) enum FindingSourceFailure {
     MissingBlob(String),
     #[error("cannot write the stored commit revisions for git cat-file")]
     CommitCheck(#[source] Error),
+    #[error(transparent)]
+    CodeIdentity(#[from] JsonError),
     #[error("source blob {0} is not UTF-8")]
     SourceEncoding(String),
     #[error("cannot read source at {path}")]
@@ -298,10 +302,10 @@ impl<'a> FindingSource<'a> {
             history,
             fact_cache,
             commits: HashMap::new(),
-            trees: HashMap::new(),
-            sources: HashMap::new(),
-            tips: HashMap::new(),
-            raw_blobs: HashMap::new(),
+            trees: RetainedReads::new(TREE_BYTES),
+            sources: RetainedReads::new(PROOF_SOURCE_BYTES),
+            tips: RetainedReads::new(TREE_BYTES),
+            raw_blobs: RetainedReads::new(RAW_BLOB_BYTES),
             ancestors: HashMap::new(),
             patches: HashMap::new(),
             changes: HashMap::new(),
@@ -319,7 +323,7 @@ impl<'a> FindingSource<'a> {
         if !self.blob_reader.has_stable_objects() {
             return None;
         }
-        match self.fact_cache.lookup_membership(key) {
+        match stage_times::during!(Stage::Cache, || self.fact_cache.lookup_membership(key)) {
             CachedFact::Found(membership) => Some(membership),
             CachedFact::Missing | CachedFact::Unavailable => None,
         }
@@ -331,10 +335,12 @@ impl<'a> FindingSource<'a> {
         if !self.blob_reader.has_stable_objects() {
             return;
         }
-        let mut writer = self.blob_reader.writable_fact_cache();
-        writer.store_membership(key, membership);
-        writer.finish();
-        self.fact_cache = self.blob_reader.existing_fact_cache();
+        stage_times::during!(Stage::Cache, || {
+            let mut writer = self.blob_reader.writable_fact_cache();
+            writer.store_membership(key, membership);
+            writer.finish();
+            self.fact_cache = self.blob_reader.existing_fact_cache();
+        });
     }
 
     pub(crate) fn resolve_branch_point(
@@ -344,11 +350,13 @@ impl<'a> FindingSource<'a> {
         let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
         let remotes = successful(
             "remote",
-            outside_reads::output(Command::new("git").arg("-C").arg(self.repo).arg("remote"))
-                .map_err(|source| FindingSourceFailure::GitStart {
-                    command: "remote",
-                    source,
-                })?,
+            git_objects::recorded_output(
+                Command::new("git").arg("-C").arg(self.repo).arg("remote"),
+            )
+            .map_err(|source| FindingSourceFailure::GitStart {
+                command: "remote",
+                source,
+            })?,
         )?;
         if git_text("remote", &remotes)?
             .lines()
@@ -494,15 +502,14 @@ impl<'a> FindingSource<'a> {
         match entries.get(path) {
             Some(entry) if entry.kind == EntryKind::Blob => {
                 let blob = entry.object.clone();
-                let bytes = match self.raw_blobs.entry(blob) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => {
-                        let bytes = self.blob_reader.raw_bytes(entry.key())?.ok_or_else(|| {
-                            FindingSourceFailure::MissingBlob(entry.key().clone())
-                        })?;
-                        entry.insert(bytes)
-                    },
-                };
+                let bytes = self.raw_blobs.read(blob, |blob| {
+                    let bytes = self
+                        .blob_reader
+                        .raw_bytes(blob)?
+                        .ok_or_else(|| FindingSourceFailure::MissingBlob(blob.clone()))?;
+                    let size = bytes.capacity();
+                    Ok::<_, FindingSourceFailure>((bytes, size))
+                })?;
                 Ok(TreeFile::Bytes(bytes))
             },
             Some(entry) if entry.kind == EntryKind::Directory => {
@@ -535,7 +542,9 @@ impl<'a> FindingSource<'a> {
         if !self.can_memo_history() {
             return Ok(None);
         }
-        let CachedCells::Found(stored) = self.fact_cache.lookup_cells(request, key) else {
+        let CachedCells::Found(stored) =
+            stage_times::during!(Stage::Cache, || self.fact_cache.lookup_cells(request, key))
+        else {
             return Ok(None);
         };
         let Ok(reads) = serde_json::from_str::<CellReads>(&stored.reads) else {
@@ -675,15 +684,19 @@ impl<'a> FindingSource<'a> {
 
     /// Read the stored proposal path text from the document's history.
     pub(crate) fn cached_document_history(&mut self, document: &str, refs: &str) -> CachedFact {
-        self.fact_cache.lookup_history(document, refs)
+        stage_times::during!(Stage::Cache, || {
+            self.fact_cache.lookup_history(document, refs)
+        })
     }
 
     /// Store the proposal path text from the document's history.
     pub(crate) fn store_document_history(&mut self, document: &str, refs: &str, paths: &str) {
-        let mut writer = self.blob_reader.writable_fact_cache();
-        writer.store_history(document, refs, paths);
-        writer.finish();
-        self.fact_cache = self.blob_reader.existing_fact_cache();
+        stage_times::during!(Stage::Cache, || {
+            let mut writer = self.blob_reader.writable_fact_cache();
+            writer.store_history(document, refs, paths);
+            writer.finish();
+            self.fact_cache = self.blob_reader.existing_fact_cache();
+        });
     }
 
     /// Collect the follow memos for this unit until the ledger confirms the read.
@@ -691,31 +704,26 @@ impl<'a> FindingSource<'a> {
         if self.can_memo_history() {
             self.follow_memos = FollowMemoWrites::Collecting {
                 unit: unit.to_owned(),
-                rows: BTreeMap::new(),
+                rows: PendingMemos::default(),
             };
         }
     }
 
-    pub(crate) fn follow_memos(&mut self) -> Vec<StoredMemo> {
+    pub(crate) fn follow_memo(&mut self, finding: &str) -> Option<StoredMemo> {
         let FollowMemoWrites::Collecting { unit, .. } = &self.follow_memos else {
-            return Vec::new();
+            return None;
         };
         if !self.can_memo_history() {
-            return Vec::new();
+            return None;
         }
-        match self.fact_cache.lookup_memos(unit) {
-            CachedMemos::Found(memos) => memos,
-            CachedMemos::Unavailable => Vec::new(),
-        }
+        stage_times::during!(Stage::Cache, || self.fact_cache.lookup_memo(unit, finding))
     }
 
-    pub(crate) fn keep_follow_memos(&mut self, memos: Vec<StoredMemo>) {
-        if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
-            rows.extend(
-                memos
-                    .into_iter()
-                    .map(|memo| (memo.finding_id.clone(), memo)),
-            );
+    pub(crate) fn keep_follow_memo(&mut self, memo: StoredMemo) {
+        if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos
+            && rows.keep(memo).is_err()
+        {
+            self.follow_memos = FollowMemoWrites::Inactive;
         }
     }
 
@@ -741,7 +749,8 @@ impl<'a> FindingSource<'a> {
         if let Some(identity) = self.pending_code.get(blob) {
             return Ok(CachedCodeIdentity::Found(identity.clone()));
         }
-        let identity = self.fact_cache.lookup_code_identity(blob);
+        let identity =
+            stage_times::during!(Stage::Cache, || self.fact_cache.lookup_code_identity(blob));
         if matches!(identity, CachedCodeIdentity::Found(_))
             && self.blob_reader.raw_bytes(blob)?.is_none()
         {
@@ -763,12 +772,14 @@ impl<'a> FindingSource<'a> {
         ledger: &Path,
         mut read: impl FnMut(&mut Self, &Connection) -> Result<R, E>,
     ) -> Result<R, E> {
-        let result = LedgerSnapshot::read_projection(ledger, |connection| {
-            self.pending_cells.clear();
-            if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
-                rows.clear();
-            }
-            read(self, connection)
+        let result = stage_times::during!(Stage::Ledger, || {
+            LedgerSnapshot::read_projection(ledger, |connection| {
+                self.pending_cells.clear();
+                if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
+                    *rows = PendingMemos::default();
+                }
+                read(self, connection)
+            })
         });
         let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
         let store_history = result.is_ok() && self.can_memo_history();
@@ -776,23 +787,25 @@ impl<'a> FindingSource<'a> {
         let store_memos =
             store_history && matches!(follow_memos, FollowMemoWrites::Collecting { .. });
         if store_cells || store_memos || !self.pending_code.is_empty() {
-            let mut writer = self.blob_reader.writable_fact_cache();
-            if store_memos && let FollowMemoWrites::Collecting { unit, rows } = follow_memos {
-                writer.store_memos(&unit, &rows);
-            }
-            if store_cells {
-                for pending in self.pending_cells.drain(..) {
-                    writer.store_cells(&CellRow {
-                        request: &pending.request,
-                        key:     &pending.key,
-                        reads:   &pending.reads,
-                        summary: &pending.summary,
-                    });
+            stage_times::during!(Stage::Cache, || {
+                let mut writer = self.blob_reader.writable_fact_cache();
+                if store_memos && let FollowMemoWrites::Collecting { unit, rows } = follow_memos {
+                    writer.store_memos(&unit, &rows);
                 }
-            }
-            writer.store_code_identities(&std::mem::take(&mut self.pending_code));
-            writer.finish();
-            self.fact_cache = self.blob_reader.existing_fact_cache();
+                if store_cells {
+                    for pending in self.pending_cells.drain(..) {
+                        writer.store_cells(&CellRow {
+                            request: &pending.request,
+                            key:     &pending.key,
+                            reads:   &pending.reads,
+                            summary: &pending.summary,
+                        });
+                    }
+                }
+                writer.store_code_identities(&std::mem::take(&mut self.pending_code));
+                writer.finish();
+                self.fact_cache = self.blob_reader.existing_fact_cache();
+            });
         }
         self.pending_cells.clear();
         result
@@ -815,16 +828,17 @@ impl<'a> FindingSource<'a> {
             writeln!(input, "{revision}^{{commit}}").map_err(FindingSourceFailure::CommitCheck)?;
         }
         input.rewind().map_err(FindingSourceFailure::CommitCheck)?;
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(self.repo)
-            .args(["cat-file", "--batch-check=%(objectname)"])
-            .stdin(input)
-            .output()
-            .map_err(|source| FindingSourceFailure::GitStart {
-                command: "cat-file",
-                source,
-            })?;
+        let output = git_objects::output(
+            Command::new("git")
+                .arg("-C")
+                .arg(self.repo)
+                .args(["cat-file", "--batch-check=%(objectname)"])
+                .stdin(input),
+        )
+        .map_err(|source| FindingSourceFailure::GitStart {
+            command: "cat-file",
+            source,
+        })?;
         let response = successful("cat-file", output)?;
         let response = git_text("cat-file", &response)?;
         let mut lines = response.lines();
@@ -862,38 +876,51 @@ impl<'a> FindingSource<'a> {
     }
 
     fn read_tree(&mut self, commit: &str) -> Result<&ReadTree, FindingSourceFailure> {
-        Ok(match self.trees.entry(commit.to_owned()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let (id, entries) = self.blob_reader.inventory(commit)?.into_entries();
-                let undecodable = entries
-                    .iter()
-                    .any(|(path, ..)| std::str::from_utf8(path).is_err());
-                let blobs = if undecodable {
-                    TreeBlobs::Undecodable(
-                        entries
-                            .into_iter()
-                            .filter_map(|(path, _, kind, object)| {
-                                (kind == "blob").then_some((path, object))
-                            })
-                            .collect(),
-                    )
-                } else {
-                    let entries = entries
+        self.trees.read(commit.to_owned(), |commit| {
+            let (id, entries) = self.blob_reader.inventory(commit)?.into_entries();
+            let size = entries
+                .iter()
+                .map(|(path, mode, _, object)| {
+                    size_of::<(String, TreeEntry)>()
+                        + path.capacity()
+                        + mode.capacity()
+                        + object.capacity()
+                })
+                .sum::<usize>();
+            let undecodable = entries
+                .iter()
+                .any(|(path, ..)| std::str::from_utf8(path).is_err());
+            let blobs = if undecodable {
+                TreeBlobs::Undecodable(
+                    entries
                         .into_iter()
-                        .map(|(path, mode, kind, object)| {
-                            let kind = match kind.as_str() {
-                                "tree" => EntryKind::Directory,
-                                "commit" => EntryKind::Submodule,
-                                _ => EntryKind::Blob,
-                            };
-                            Ok((String::from_utf8(path)?, TreeEntry { mode, object, kind }))
+                        .filter_map(|(path, _, kind, object)| {
+                            (kind == "blob").then_some((path, object))
                         })
-                        .collect::<Result<TreeEntries, FromUtf8Error>>()?;
-                    TreeBlobs::Listed(Rc::new(entries))
-                };
-                entry.insert(ReadTree { id, blobs })
-            },
+                        .collect(),
+                )
+            } else {
+                let entries = entries
+                    .into_iter()
+                    .map(|(path, mode, kind, object)| {
+                        let kind = match kind.as_str() {
+                            "tree" => EntryKind::Directory,
+                            "commit" => EntryKind::Submodule,
+                            _ => EntryKind::Blob,
+                        };
+                        Ok((String::from_utf8(path)?, TreeEntry { mode, object, kind }))
+                    })
+                    .collect::<Result<TreeEntries, FromUtf8Error>>()?;
+                TreeBlobs::Listed(Rc::new(entries))
+            };
+            Ok((
+                ReadTree {
+                    id,
+                    blobs,
+                    bytes: size,
+                },
+                size,
+            ))
         })
     }
 
@@ -909,18 +936,40 @@ impl<'a> FindingSource<'a> {
     }
 
     pub(crate) fn source(&mut self, blob: &str) -> Result<&SourceText, FindingSourceFailure> {
-        Ok(match self.sources.entry(blob.to_owned()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let source = match self.blob_reader.source(blob)? {
-                    BlobSource::Utf8(text) => SourceText::Utf8(Rc::new(Utf8Source::new(text))),
-                    BlobSource::NotUtf8(text) => SourceText::NotUtf8(text),
-                    BlobSource::Missing => {
-                        return Err(FindingSourceFailure::MissingBlob(blob.to_owned()));
-                    },
-                };
-                entry.insert(source)
-            },
+        self.sources.read(blob.to_owned(), |blob| {
+            match self.blob_reader.source(blob)? {
+                BlobSource::Utf8(text) => {
+                    let size = text.len();
+                    Ok((SourceText::Utf8(Rc::new(Utf8Source::new(text))), size))
+                },
+                BlobSource::NotUtf8(text) => {
+                    let size = text.len();
+                    Ok((SourceText::NotUtf8(text), size))
+                },
+                BlobSource::Missing => Err(FindingSourceFailure::MissingBlob(blob.clone())),
+            }
+        })
+    }
+
+    /// Read a code digest without retaining the source or its tokens.
+    pub(crate) fn read_code_identity(
+        &self,
+        blob: &str,
+    ) -> Result<BlobCodeIdentity, FindingSourceFailure> {
+        let text = match self.blob_reader.source(blob)? {
+            BlobSource::Utf8(text) => text,
+            BlobSource::NotUtf8(_) => return Ok(BlobCodeIdentity::NotUtf8),
+            BlobSource::Missing => return Err(FindingSourceFailure::MissingBlob(blob.to_owned())),
+        };
+        stage_times::during!(Stage::Facts, || {
+            let characters = text.chars().collect::<Vec<_>>();
+            let reading = tokenizer::read_with_comments(&characters);
+            Ok(
+                match facts::rust_code(&characters, &reading.tokens, &reading.comments)? {
+                    facts::CodeIdentity::Digest(digest) => BlobCodeIdentity::Digest(digest),
+                    facts::CodeIdentity::UnreadableTokens => BlobCodeIdentity::UnreadableTokens,
+                },
+            )
         })
     }
 
@@ -934,7 +983,9 @@ impl<'a> FindingSource<'a> {
             return Err(FindingSourceFailure::UnreadableTip(commit.to_owned()));
         };
         let tip = Rc::new(tip);
-        self.tips.insert(commit.to_owned(), Rc::clone(&tip));
+        // The tip shares its inventory with the tree cache and can outlive its entry there.
+        let size = tip.retained_index_bytes() + self.read_tree(commit)?.bytes;
+        let _ = self.tips.keep(commit.to_owned(), Rc::clone(&tip), size);
         Ok(tip)
     }
 
@@ -1097,17 +1148,18 @@ impl<'a> FindingSource<'a> {
         worktree: &Path,
         commit: &str,
     ) -> Result<bool, FindingSourceFailure> {
-        let status = outside_reads::status(Command::new("git").arg("-C").arg(worktree).args([
-            "merge-base",
-            "--is-ancestor",
-            "--",
-            commit,
-            "HEAD",
-        ]))
-        .map_err(|source| FindingSourceFailure::GitStart {
-            command: "merge-base",
-            source,
-        })?;
+        let status =
+            git_objects::recorded_status(Command::new("git").arg("-C").arg(worktree).args([
+                "merge-base",
+                "--is-ancestor",
+                "--",
+                commit,
+                "HEAD",
+            ]))
+            .map_err(|source| FindingSourceFailure::GitStart {
+                command: "merge-base",
+                source,
+            })?;
         Ok(status.success())
     }
 
@@ -1304,51 +1356,29 @@ pub(crate) enum SourceText {
 }
 
 pub(crate) struct Utf8Source {
-    pub(crate) lines: SourceLines,
-    parsed:           OnceCell<ParsedSyntax>,
-    code_identity:    OnceCell<CodeIdentity>,
-}
-
-/// The syntax of a source, with the comments its code identity reads.
-struct ParsedSyntax {
-    syntax:   StoredSyntax,
-    comments: Vec<CommentSpan>,
+    pub(crate) lines: Rc<SourceLines>,
+    syntax:           OnceCell<StoredSyntax>,
 }
 
 impl Utf8Source {
     pub(crate) fn new(text: String) -> Self {
         Self {
-            lines:         text.into(),
-            parsed:        OnceCell::new(),
-            code_identity: OnceCell::new(),
+            lines:  Rc::new(text.into()),
+            syntax: OnceCell::new(),
         }
     }
 
-    pub(crate) fn parsed_syntax(&self) -> &StoredSyntax { &self.parse().syntax }
-
-    /// The Rust code identity, from the one lexical reading of the text.
-    pub(crate) fn code_identity(&self) -> Result<&CodeIdentity, JsonError> {
-        if let Some(code_identity) = self.code_identity.get() {
-            return Ok(code_identity);
-        }
-        let parsed = self.parse();
-        let chars: Vec<_> = self.lines.text().chars().collect();
-        let code_identity = facts::rust_code(&chars, &parsed.syntax.tokens, &parsed.comments)?;
-        Ok(self.code_identity.get_or_init(|| code_identity))
-    }
-
-    fn parse(&self) -> &ParsedSyntax {
-        self.parsed.get_or_init(|| {
-            let chars: Vec<_> = self.lines.text().chars().collect();
-            let TokenReading { tokens, comments } = tokenizer::read_with_comments(&chars);
-            let declarations = Rc::new(declarations::read_tokens(&tokens));
-            ParsedSyntax {
-                syntax: StoredSyntax {
+    pub(crate) fn parsed_syntax(&self) -> &StoredSyntax {
+        self.syntax.get_or_init(|| {
+            stage_times::during!(Stage::Facts, || {
+                let characters = self.lines.text().chars().collect::<Vec<_>>();
+                let tokens = tokenizer::read_with_comments(&characters).tokens;
+                let declarations = Rc::new(declarations::read_tokens(&tokens));
+                StoredSyntax {
                     tokens,
                     declarations,
-                },
-                comments,
-            }
+                }
+            })
         })
     }
 }
@@ -1416,13 +1446,14 @@ pub(crate) fn git(
     command: &'static str,
     arguments: &[&str],
 ) -> Result<Output, FindingSourceFailure> {
-    Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .arg(command)
-        .args(arguments)
-        .output()
-        .map_err(|source| FindingSourceFailure::GitStart { command, source })
+    git_objects::output(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .arg(command)
+            .args(arguments),
+    )
+    .map_err(|source| FindingSourceFailure::GitStart { command, source })
 }
 
 pub(crate) fn successful(
@@ -1522,13 +1553,8 @@ mod tests {
             )?;
 
             let mut source = FindingSource::open(&repo)?;
-            let SourceText::Utf8(text) = source.source(&blob)? else {
-                return Err("fixture source is not UTF-8".into());
-            };
-            let CodeIdentity::Digest(digest) = text.code_identity()? else {
-                return Err("fixture source has no digest".into());
-            };
-            let identity = BlobCodeIdentity::Digest(digest.clone());
+            let identity = source.read_code_identity(&blob)?;
+            assert!(matches!(identity, BlobCodeIdentity::Digest(_)));
             let result = source.read_ledger(&ledger, |source, connection| {
                 assert!(source.cached_cells("coverage", "fixture-key")?.is_none());
                 source.store_cells("coverage", "fixture-key", br#"{"cells":[]}"#.to_vec());

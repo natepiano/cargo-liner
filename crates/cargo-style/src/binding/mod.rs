@@ -12,6 +12,7 @@ mod scan;
 
 pub(crate) use self::alignment::CurrentAdmission;
 pub(crate) use self::alignment::map_current_rename;
+pub(crate) use self::applied::AppliedCompanions;
 pub(crate) use self::applied::BindingOutcome;
 pub(crate) use self::applied::BindingProof;
 pub(crate) use self::applied::ComparisonSource;

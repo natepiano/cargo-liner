@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 
+use super::cached_status::CachedLintOutcome;
+use super::cached_status::CachedLintStatus;
 use super::run::LintRun;
 #[cfg(test)]
 use super::run::LintRunDuration;
 #[cfg(test)]
 use super::run::LintRunFinishTime;
 use super::status;
-use super::status::CachedLintStatus;
 use super::status::LintStatus;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,12 @@ pub enum CachedLintAvailability<'a> {
 pub enum ArchiveSizeLookup {
     UnknownRun,
     KnownBytes(u64),
+}
+
+/// The effect of a live status update on the historical cache.
+enum CachedLintUpdate {
+    PreserveHistorical,
+    ReplaceHistory(CachedLintStatus),
 }
 
 /// Per-project lint state: run history and current status.
@@ -78,7 +85,7 @@ impl LintRuns {
         self.status = runs.first().map_or(LintStatus::NoLog, status::parse_run);
         self.cached_status = runs
             .first()
-            .and_then(CachedLintStatus::from_run)
+            .and_then(|run| CachedLintStatus::try_from(run).ok())
             .unwrap_or_default();
         self.archive_bytes = runs
             .iter()
@@ -102,7 +109,7 @@ impl LintRuns {
     }
 
     pub const fn set_status(&mut self, status: LintStatus) {
-        if let Some(cached) = CachedLintStatus::without_start_time(&status) {
+        if let CachedLintUpdate::ReplaceHistory(cached) = cached_lint_update(&status) {
             self.cached_status = cached;
         }
         self.status = status;
@@ -114,15 +121,19 @@ impl LintRuns {
         self.status = LintStatus::NoLog;
         self.cached_status = CachedLintStatus::NoLog;
     }
+}
 
-    /// True iff `run_id` has an entry in the archive-size map. Distinct from
-    /// `archive_bytes(run_id) == 0`, which could mean either "no entry" or
-    /// "entry, zero bytes." Test-only — production code always asks for the
-    /// size, never whether we know it.
-    #[cfg(test)]
-    pub fn has_archive_entry(&self, run_id: &str) -> bool {
-        self.archive_bytes.contains_key(run_id)
-    }
+const fn cached_lint_update(status: &LintStatus) -> CachedLintUpdate {
+    let (outcome, timestamp) = match status {
+        LintStatus::Passed(timestamp) => (CachedLintOutcome::Passed, *timestamp),
+        LintStatus::Failed(timestamp) => (CachedLintOutcome::Failed, *timestamp),
+        LintStatus::EnvUnavailable(timestamp) => (CachedLintOutcome::EnvUnavailable, *timestamp),
+        LintStatus::NoLog => return CachedLintUpdate::ReplaceHistory(CachedLintStatus::NoLog),
+        LintStatus::Running(..) | LintStatus::Stale | LintStatus::Waiting => {
+            return CachedLintUpdate::PreserveHistorical;
+        },
+    };
+    CachedLintUpdate::ReplaceHistory(CachedLintStatus::without_start_time(outcome, timestamp))
 }
 
 #[cfg(test)]
@@ -147,9 +158,9 @@ mod tests {
         let mut lr = LintRuns::default();
         lr.set_runs(vec![make_run("a"), make_run("b")]);
 
-        assert!(lr.has_archive_entry("a"));
-        assert!(lr.has_archive_entry("b"));
-        assert!(!lr.has_archive_entry("c"));
+        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::KnownBytes(0));
+        assert_eq!(lr.archive_bytes("b"), ArchiveSizeLookup::KnownBytes(0));
+        assert_eq!(lr.archive_bytes("c"), ArchiveSizeLookup::UnknownRun);
     }
 
     #[test]
@@ -178,10 +189,10 @@ mod tests {
     fn clear_runs_empties_archive_entries() {
         let mut lr = LintRuns::default();
         lr.set_runs(vec![make_run("a")]);
-        assert!(lr.has_archive_entry("a"));
+        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::KnownBytes(0));
 
         lr.clear_runs();
-        assert!(!lr.has_archive_entry("a"));
+        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::UnknownRun);
         assert_eq!(lr.runs(), []);
     }
 
@@ -191,8 +202,8 @@ mod tests {
         lr.set_runs(vec![make_run("a")]);
         lr.set_runs(vec![make_run("b")]);
 
-        assert!(!lr.has_archive_entry("a"), "old run's entry should be gone");
-        assert!(lr.has_archive_entry("b"));
+        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::UnknownRun);
+        assert_eq!(lr.archive_bytes("b"), ArchiveSizeLookup::KnownBytes(0));
     }
 
     #[test]
@@ -214,7 +225,7 @@ mod tests {
             CachedLintAvailability::Available(&CachedLintStatus::NoLog)
         );
         let terminal = make_run("terminal");
-        let expected = CachedLintStatus::from_run(&terminal);
+        let expected = CachedLintStatus::try_from(&terminal).ok();
         lr.set_runs(vec![terminal]);
         assert_eq!(
             lr.cached_status(),

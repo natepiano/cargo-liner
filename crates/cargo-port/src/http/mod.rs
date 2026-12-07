@@ -4,19 +4,24 @@
 //! HTTP. Sync wrappers (`handle.block_on`) are provided for callers
 //! that run on std/rayon threads during TUI startup and background work.
 
-mod auth;
 mod client;
 mod constants;
 mod crates_io;
-mod github_actions;
+mod github_auth;
+mod github_jobs;
 mod github_pull_requests;
 mod rate_limit;
+mod workflow_runs;
 
-pub(crate) use auth::GithubAuthGap;
+pub(crate) use client::GithubAuthentication;
 pub(crate) use client::HttpClient;
 pub(crate) use client::ServiceKind;
+pub(crate) use client::ServiceRecovery;
 pub(crate) use client::ServiceSignal;
-pub(crate) use github_actions::WorkflowRunWindow;
-pub(crate) use github_pull_requests::PullRequestFetch;
+pub(crate) use github_auth::GithubAuthGap;
+pub(crate) use github_jobs::GqlCheckRun;
+pub(crate) use github_jobs::RepoMetadataAvailability;
 pub(crate) use rate_limit::GitHubRateLimit;
 pub(crate) use rate_limit::RateLimitQuota;
+pub(crate) use workflow_runs::GhRun;
+pub(crate) use workflow_runs::WorkflowRunWindow;

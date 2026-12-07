@@ -8,6 +8,7 @@
 
 mod constants;
 mod cpu;
+mod disk_reads;
 mod perf_log;
 
 pub use constants::CPU_SMOOTHING_WINDOW_POLLS;
@@ -28,5 +29,7 @@ pub use cpu::RollingMean;
 pub use cpu::blank_bar_color;
 pub use cpu::filled_cells;
 pub use cpu::severity;
+pub use disk_reads::DiskReadBytes;
+pub use disk_reads::DiskReadMeasurement;
 pub use perf_log::init;
 pub use perf_log::ms;

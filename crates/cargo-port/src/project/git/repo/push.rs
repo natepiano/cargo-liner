@@ -3,14 +3,14 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::project::git::command;
-use crate::project::git::command::GitAnswer;
-use crate::project::git::command::GitReadError;
 use crate::project::git::constants::GIT_CONFIG_COMMAND;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PREFIX;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_PATTERN;
 use crate::project::git::constants::GIT_CONFIG_REMOTE_PUSHURL_SUFFIX;
 use crate::project::git::constants::GIT_GET_REGEXP_ARG;
+use crate::project::git::support;
+use crate::project::git::support::GitAnswer;
+use crate::project::git::support::GitReadError;
 
 /// A well-known push-disable sentinel that users put in `remote.<name>.pushurl`
 /// to lock out accidental pushes.
@@ -96,7 +96,7 @@ pub(super) fn list_remote_pushurls(
     repo_root: &Path,
 ) -> Result<HashMap<String, String>, GitReadError> {
     let mut map = HashMap::new();
-    let output = command::git_answer_logged(
+    let output = support::git_answer_logged(
         repo_root,
         "config_get_regexp_pushurl",
         &[

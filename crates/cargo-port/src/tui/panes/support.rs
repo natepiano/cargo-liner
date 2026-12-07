@@ -289,6 +289,40 @@ pub(super) fn detail_header_groups(
         .collect()
 }
 
+/// Map a tokei language name to an icon for the project and Languages panes.
+pub(super) fn language_icon(language: &str) -> &'static str {
+    // Each trailing comment shows the glyph for its escape in `language_icon`.
+    match language.to_ascii_lowercase().as_str() {
+        "rust" => "\u{1f980}",                                                 // 🦀
+        "c" | "c++" | "c header" | "c++ header" | "c++ module" => "\u{1f30a}", // 🌊
+        "java" => "\u{2615}",                                                  // ☕
+        "go" => "Go",
+        "python" => "\u{1f40d}", // 🐍
+        "javascript" | "jsx" => "JS",
+        "typescript" | "tsx" => "TS",
+        "markdown" => "M\u{2193}", // M↓
+        "shell" | "bash" | "zsh" | "fish" => "$_",
+        "liquid" => "\u{1f4a7}",      // 💧
+        "toml" => "\u{2699}\u{fe0f}", // ⚙️
+        "json" => "{}",
+        "html" => "\u{1f310}",       // 🌐
+        "plain text" => "\u{1f4c4}", // 📄
+        "xml" => "<>",
+        "glsl" | "webgpu shader language" => "\u{1f53a}", // 🔺 (shading languages)
+        "svg" => "\u{1f4d0}",                             // 📐
+        "yaml" => "Y:",
+        "bitbake" => "\u{1f35e}",          // 🍞
+        "cmake" => "\u{1f528}",            // 🔨
+        "makefile" => "\u{1f6e0}\u{fe0f}", // 🛠️
+        "autoconf" => "\u{1f527}",         // 🔧
+        "asciidoc" => "A\u{2193}",         // A↓
+        "batch" => "C:",
+        // `language_icon` maps tokei's "Rusty Object Notation" name to the abbreviated RON label.
+        "rusty object notation" => "RON",
+        _ => "  ",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::Terminal;

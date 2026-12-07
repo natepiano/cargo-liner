@@ -26,9 +26,10 @@ use tui_pane::PERF_LOG_TARGET;
 use tui_pane::Pane;
 use tui_pane::SLOW_INPUT_EVENT_MS;
 use tui_pane::ScrollDirection;
+use tui_pane::VimMode;
 
 use super::editor_terminal;
-use crate::config::NavigationKeys;
+#[cfg(test)]
 use crate::config::ScrollDirection as ScrollInversion;
 use crate::tui::app::App;
 use crate::tui::app::ConfirmAction;
@@ -42,7 +43,9 @@ use crate::tui::integration::FinderPane;
 use crate::tui::integration::NavAction;
 use crate::tui::integration::OutputPane;
 use crate::tui::interaction;
+use crate::tui::interaction::AppViewportAccess;
 use crate::tui::interaction::ClickMode;
+use crate::tui::interaction::PaneHoverResolution;
 use crate::tui::keymap;
 use crate::tui::keymap::OutputAction;
 use crate::tui::keymap::ProjectListAction;
@@ -280,7 +283,7 @@ fn dispatch_framework_overlay_key(app: &mut App, bind: &KeyBind, normalized: &Ke
 /// consumed. Caller guards on Output focus and non-text-input mode.
 fn dispatch_output_selection_gesture(app: &mut App, raw: &KeyEvent) -> bool {
     let code = raw.code;
-    if app.config.navigation_keys() == NavigationKeys::ArrowsAndVim
+    if app.config.navigation_keys() == VimMode::Enabled
         && code == KeyCode::Char('V')
         && !raw.modifiers.contains(KeyModifiers::CONTROL)
         && !raw.modifiers.contains(KeyModifiers::ALT)
@@ -550,7 +553,7 @@ fn normalize_nav(app: &App, raw: &KeyEvent) -> KeyEvent {
         );
 
     let code = if raw.modifiers == KeyModifiers::NONE
-        && app.config.navigation_keys() == NavigationKeys::ArrowsAndVim
+        && app.config.navigation_keys() == VimMode::Enabled
     {
         if folds_horizontal {
             match raw.code {
@@ -665,14 +668,7 @@ fn handle_output_drag(app: &mut App, column: u16, row: u16) {
 }
 
 fn scroll_pane_at(app: &mut App, column: u16, row: u16, direction: ScrollDirection) {
-    let direction = if app.config.invert_scroll() == ScrollInversion::Inverted {
-        match direction {
-            ScrollDirection::Up => ScrollDirection::Down,
-            ScrollDirection::Down => ScrollDirection::Up,
-        }
-    } else {
-        direction
-    };
+    let direction = app.config.invert_scroll().apply(direction);
     let pos = Position::new(column, row);
 
     if scroll_modal_overlay_at(app, pos, direction) {
@@ -709,7 +705,7 @@ fn scroll_pane_at(app: &mut App, column: u16, row: u16, direction: ScrollDirecti
             panes::navigate_package_detail(app, action);
             return;
         }
-        if let Some(pane) = interaction::viewport_mut_for(app, pane_id) {
+        if let AppViewportAccess::AppOwned(pane) = interaction::viewport_mut_for(app, pane_id) {
             if direction == ScrollDirection::Up {
                 pane.up();
             } else {
@@ -773,7 +769,7 @@ fn handle_mouse_click(app: &mut App, column: u16, row: u16, mode: ClickMode) {
     // starts over instead of extending from the old anchor. Handled here
     // because the generic hit-test only moves the cursor.
     if matches!(mode, interaction::ClickMode::Dispatch)
-        && let Some(hovered) = interaction::hovered_pane_row_at(app, pos)
+        && let PaneHoverResolution::PaneRow(hovered) = interaction::hovered_pane_row_at(app, pos)
         && hovered.pane == PaneId::Output
     {
         app.set_focus(FocusedPane::App(AppPaneId::Output));

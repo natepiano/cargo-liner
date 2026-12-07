@@ -7,6 +7,8 @@ use crate::commit_ancestry::CommitAncestry;
 use crate::outside_reads;
 use crate::outside_reads::Links;
 use crate::outside_reads::PathKind;
+use crate::stage_times;
+use crate::stage_times::Stage;
 use crate::tree_changes;
 use crate::tree_changes::TreeChanges;
 
@@ -44,16 +46,16 @@ impl HistoryReader {
             Self::InProcess {
                 repository,
                 ancestry,
-            } => ancestry.ancestry(repository, base, tip),
+            } => stage_times::during!(Stage::Git, || ancestry.ancestry(repository, base, tip)),
             Self::Git => Ancestry::Unproved,
         }
     }
 
     pub(crate) fn changed_paths(&self, read: &str, tip: &str) -> TreeChanges {
         match self {
-            Self::InProcess { repository, .. } => {
+            Self::InProcess { repository, .. } => stage_times::during!(Stage::Git, || {
                 tree_changes::changed_paths(repository, read, tip)
-            },
+            }),
             Self::Git => TreeChanges::Unproved,
         }
     }

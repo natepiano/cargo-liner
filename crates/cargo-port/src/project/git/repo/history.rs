@@ -5,8 +5,6 @@ use crate::constants::SECONDS_PER_DAY;
 use crate::constants::SECONDS_PER_HOUR;
 use crate::constants::SECONDS_PER_MINUTE;
 use crate::project::git::checkout::CommitDate;
-use crate::project::git::command;
-use crate::project::git::command::GitAnswer;
 use crate::project::git::constants::GIT_FORMAT_ISO8601_ARG;
 use crate::project::git::constants::GIT_HEAD;
 use crate::project::git::constants::GIT_LOG_COMMAND;
@@ -16,12 +14,16 @@ use crate::project::git::constants::GIT_REV_PARSE_COMMAND;
 use crate::project::git::constants::GIT_REVERSE_ARG;
 use crate::project::git::constants::GIT_VERIFY_ARG;
 use crate::project::git::discovery;
+use crate::project::git::discovery::CommonGitDirectory;
+use crate::project::git::discovery::GitRepositoryRoot;
+use crate::project::git::support;
+use crate::project::git::support::GitAnswer;
 
 pub(crate) fn get_first_commit(project_dir: &Path) -> CommitDate {
-    let Some(repo_root) = discovery::git_repo_root(project_dir) else {
+    let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(project_dir) else {
         return CommitDate::Unreadable;
     };
-    command::git_output_logged(
+    support::git_output_logged(
         &repo_root,
         "log_first_commit",
         &[
@@ -33,7 +35,7 @@ pub(crate) fn get_first_commit(project_dir: &Path) -> CommitDate {
         ],
     )
     .map_or_else(
-        |_| match command::git_answer_logged(
+        |_| match support::git_answer_logged(
             &repo_root,
             "first_commit_head",
             &[
@@ -62,7 +64,10 @@ pub(crate) fn get_first_commit(project_dir: &Path) -> CommitDate {
 /// 8601. `FETCH_HEAD` is rewritten on every `git fetch` regardless of whether
 /// refs changed, so its mtime is the most reliable "last fetched" signal.
 pub(super) fn get_last_fetched(repo_root: &Path) -> Option<String> {
-    let common_dir = discovery::resolve_common_git_dir(repo_root)?;
+    let CommonGitDirectory::Resolved(common_dir) = discovery::resolve_common_git_dir(repo_root)
+    else {
+        return None;
+    };
     let fetch_head = common_dir.join("FETCH_HEAD");
     let modified = std::fs::metadata(&fetch_head).ok()?.modified().ok()?;
     system_time_to_iso8601_utc(modified)

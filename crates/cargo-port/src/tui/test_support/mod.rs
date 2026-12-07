@@ -433,6 +433,7 @@ pub(super) fn draw_disk_loading_transition_for_test(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http::GithubAuthentication;
 
     fn test_project() -> RootItem {
         RootItem::Rust(RustProject::Package(Package {
@@ -446,7 +447,10 @@ mod tests {
     fn test_http_client_skips_host_github_auth() {
         let client = test_http_client();
 
-        assert!(!client.has_github_token());
+        assert!(matches!(
+            client.github_authentication(),
+            GithubAuthentication::Unauthenticated
+        ));
     }
 
     #[test]
@@ -490,7 +494,7 @@ mod tests {
         let app = make_app_with_lint_runtime(&[], &cargo_port_config);
         let counts = app.startup_effect_counts();
         let configured_cache_root = Path::new(&app.config.current().cache.root);
-        let lint_cache_root = crate::cache_paths::lint_runs_root_for(app.config.current());
+        let lint_cache_root = crate::lint::lint_runs_root_for(app.config.current());
 
         assert_eq!(configured_cache_root, app.fixture_cache_root());
         assert!(

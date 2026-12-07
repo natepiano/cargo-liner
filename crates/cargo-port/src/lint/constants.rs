@@ -15,6 +15,17 @@ pub(super) const DELETE_LINT_DEBOUNCE: Duration = Duration::from_millis(1500);
 pub(super) const LINT_DEBOUNCE: Duration = Duration::from_millis(750);
 pub(super) const STOP_POLL: Duration = Duration::from_millis(250);
 
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_DEBOUNCE: Duration = Duration::from_millis(20);
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_DELETE_DEBOUNCE: Duration = Duration::from_millis(40);
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_IDLE: Duration = Duration::ZERO;
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_DEFER_RETRY: Duration = Duration::from_millis(30);
+#[cfg(test)]
+pub(super) const RUNTIME_TEST_STOP_POLL: Duration = Duration::from_millis(10);
+
 // `runtime::command` uses `DEFER_EXIT_CODE` for deferral and
 // `FILE_LOCK_WAIT_MARKER` to classify output.
 /// Exit status (`EX_TEMPFAIL`) a lint command returns to say "not now": the
@@ -27,3 +38,10 @@ pub(super) const DEFER_EXIT_CODE: i32 = 75;
 /// `Blocking` word. Cargo prints nothing when it finally acquires the lock, so
 /// the next line that does not match is the acquire signal.
 pub(super) const FILE_LOCK_WAIT_MARKER: &str = "waiting for file lock";
+
+/// `record_env_unavailable` uses this name for the probe record.
+#[cfg(not(windows))]
+pub(super) const ENV_PROBE_NAME: &str = "direnv";
+/// `env_probe` runs a no-op to check whether direnv can start the shell.
+#[cfg(not(windows))]
+pub(super) const ENV_PROBE_COMMAND: &str = ":";

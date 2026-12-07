@@ -266,12 +266,14 @@ mod tests {
     use super::RecoveryOutcome;
     use super::ToastId;
     use crate::ci::OwnerRepo;
+    use crate::http::RepoMetadataAvailability;
     use crate::http::ServiceKind;
     use crate::http::ServiceSignal;
     use crate::project::GithubRunCount;
     use crate::project::ProjectPrData;
     use crate::scan;
     use crate::scan::CachedRepoData;
+    use crate::scan::RepoCacheLookup;
     use crate::tui::test_support;
 
     #[test]
@@ -283,7 +285,7 @@ mod tests {
             &owner_repo,
             CachedRepoData {
                 runs:         Vec::new(),
-                meta:         None,
+                meta:         RepoMetadataAvailability::Unavailable,
                 github_total: GithubRunCount::Known(0),
                 pr_data:      ProjectPrData::Unfetched,
             },
@@ -291,7 +293,10 @@ mod tests {
 
         app.apply_recovery_outcome(ServiceKind::GitHub, RecoveryOutcome::NoTransition);
         assert!(
-            scan::load_cached_repo_data(&app.net.github.fetch_cache, &owner_repo).is_some(),
+            matches!(
+                scan::load_cached_repo_data(&app.net.github.fetch_cache, &owner_repo),
+                RepoCacheLookup::Hit(_)
+            ),
             "NoTransition must not refetch failed entries"
         );
 
@@ -299,13 +304,19 @@ mod tests {
         // after startup handoff. Only a user-visible `WithToast` outage refetches.
         app.apply_recovery_outcome(ServiceKind::GitHub, RecoveryOutcome::Silent);
         assert!(
-            scan::load_cached_repo_data(&app.net.github.fetch_cache, &owner_repo).is_some(),
+            matches!(
+                scan::load_cached_repo_data(&app.net.github.fetch_cache, &owner_repo),
+                RepoCacheLookup::Hit(_)
+            ),
             "Silent must not refetch failed entries after a grace-window blip"
         );
 
         app.apply_recovery_outcome(ServiceKind::GitHub, RecoveryOutcome::WithToast(ToastId(1)));
         assert!(
-            scan::load_cached_repo_data(&app.net.github.fetch_cache, &owner_repo).is_none(),
+            matches!(
+                scan::load_cached_repo_data(&app.net.github.fetch_cache, &owner_repo),
+                RepoCacheLookup::Miss
+            ),
             "WithToast must invalidate failed entries for refetch"
         );
     }

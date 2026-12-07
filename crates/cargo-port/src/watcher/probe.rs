@@ -14,13 +14,16 @@ use crate::constants::GIT_DIR;
 use crate::http::HttpClient;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::GitRepositoryRoot;
 use crate::project::RootItem;
 use crate::project::RootItem::NonRust;
 use crate::scan;
 use crate::scan::BackgroundMsg;
+use crate::scan::CratesIoDetailFetch;
 use crate::scan::ExcludeDirs;
 use crate::scan::FetchContext;
 use crate::scan::ProjectDetailRequest;
+use crate::scan::ProjectDiscoveryOutcome;
 use crate::scan::ProjectGitLayout;
 use crate::scan::SourceMeasurements;
 
@@ -29,13 +32,14 @@ pub(super) fn spawn_project_refresh(
     project_root: AbsolutePath,
 ) {
     rayon::spawn(move || {
-        let Some(item) = scan::discover_project_item(&project_root).or_else(|| {
-            let cargo_toml = project_root.join(CARGO_TOML);
-            project::from_cargo_toml(&cargo_toml)
-                .ok()
-                .map(RootItem::from)
-        }) else {
-            return;
+        let item = match scan::discover_project_item(&project_root) {
+            ProjectDiscoveryOutcome::Discovered(item) => item,
+            ProjectDiscoveryOutcome::Unavailable => {
+                let Ok(project) = project::from_cargo_toml(&project_root.join(CARGO_TOML)) else {
+                    return;
+                };
+                RootItem::from(project)
+            },
         };
         let disk_entries = scan::disk_usage_batch_for_item(&item);
         let root_path = AbsolutePath::from(item.path().to_path_buf());
@@ -78,7 +82,10 @@ fn project_probe_outcome(item: &RootItem) -> FolderProbeOutcome {
     FolderProbeOutcome::Project(WatchRequest {
         project_label: item.path().to_string(),
         abs_path:      item.path().clone(),
-        repo_root:     project::git_repo_root(item.path()),
+        repo_root:     match project::git_repo_root(item.path()) {
+            GitRepositoryRoot::Detected(root) => Some(root),
+            GitRepositoryRoot::NotDetected => None,
+        },
     })
 }
 
@@ -171,7 +178,9 @@ pub(super) fn probe_new_projects(
                 sender: &sender,
                 fetch_context: &fetch_context,
                 abs_path: &abs_path,
-                name: project_name.as_deref(),
+                crates_io_fetch: project_name
+                    .as_deref()
+                    .map_or(CratesIoDetailFetch::Skip, CratesIoDetailFetch::Fetch),
                 layout,
             };
             rayon::spawn(scan::project_detail_job(request));
@@ -229,7 +238,10 @@ pub(super) fn project_level_dir(
 pub(super) fn probe_project(dir: &Path, non_rust: NonRustInclusion) -> Option<RootItem> {
     let cargo_toml = dir.join(CARGO_TOML);
     if cargo_toml.exists() {
-        return scan::discover_project_item(dir);
+        return match scan::discover_project_item(dir) {
+            ProjectDiscoveryOutcome::Discovered(item) => Some(item),
+            ProjectDiscoveryOutcome::Unavailable => None,
+        };
     }
     if non_rust == NonRustInclusion::Include && dir.join(GIT_DIR).is_dir() {
         return Some(NonRust(project::from_git_dir(dir)));
