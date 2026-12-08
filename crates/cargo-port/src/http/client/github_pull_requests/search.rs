@@ -1,32 +1,14 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::ServiceKind;
-use super::ServiceSignal;
+use super::graphql_string;
 use crate::ci::OwnerRepo;
 use crate::http::constants::GITHUB_PR_PAGE_SIZE;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
-use crate::project::PullRequestGoneReason;
 use crate::project::PullRequestInfo;
 use crate::project::PullRequestState;
 use crate::project::PullRequestUnavailableReason;
-
-#[derive(Deserialize)]
-struct GqlViewer {
-    login: String,
-}
-
-#[derive(Deserialize)]
-struct GqlViewerData {
-    viewer: GqlViewer,
-}
-
-#[derive(Deserialize)]
-struct GqlViewerResponse {
-    data:   Option<GqlViewerData>,
-    errors: Option<Vec<Value>>,
-}
 
 #[derive(Deserialize)]
 struct GqlBranchRef {
@@ -41,9 +23,9 @@ struct GqlPullRequestRepository {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct GqlPageInfo {
-    pub(super) has_next_page: bool,
-    pub(super) end_cursor:    Option<String>,
+pub(in crate::http::client) struct GqlPageInfo {
+    pub(in crate::http::client) has_next_page: bool,
+    pub(in crate::http::client) end_cursor:    Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -59,7 +41,7 @@ struct GqlPullRequestHeadRepository {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct GqlPullRequestNode {
+pub(in crate::http::client) struct GqlPullRequestNode {
     number:             u32,
     title:              String,
     url:                String,
@@ -90,55 +72,13 @@ struct GqlPullRequestsResponse {
     errors: Option<Vec<Value>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GqlPullRequestStatusNode {
-    merged:        bool,
-    closed:        bool,
-    base_ref_name: String,
+pub(in crate::http::client) struct GqlPullRequestPage {
+    pub(in crate::http::client) default_branch: Option<String>,
+    pub(in crate::http::client) page_info:      GqlPageInfo,
+    pub(in crate::http::client) nodes:          Vec<Option<GqlPullRequestNode>>,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GqlPullRequestStatusRepository {
-    pull_request: Option<GqlPullRequestStatusNode>,
-}
-
-#[derive(Deserialize)]
-struct GqlPullRequestStatusData {
-    repository: Option<GqlPullRequestStatusRepository>,
-}
-
-#[derive(Deserialize)]
-struct GqlPullRequestStatusResponse {
-    data:   Option<GqlPullRequestStatusData>,
-    errors: Option<Vec<Value>>,
-}
-
-pub(super) struct GqlPullRequestPage {
-    pub(super) default_branch: Option<String>,
-    pub(super) page_info:      GqlPageInfo,
-    pub(super) nodes:          Vec<Option<GqlPullRequestNode>>,
-}
-
-pub(super) fn decode_viewer_login(body: &[u8]) -> Result<String, PullRequestUnavailableReason> {
-    let Ok(gql_viewer_response) = serde_json::from_slice::<GqlViewerResponse>(body) else {
-        return Err(PullRequestUnavailableReason::GraphQlError);
-    };
-    if gql_viewer_response
-        .errors
-        .as_ref()
-        .is_some_and(|errors| !errors.is_empty())
-    {
-        return Err(PullRequestUnavailableReason::Forbidden);
-    }
-    let Some(login) = gql_viewer_response.data.map(|data| data.viewer.login) else {
-        return Err(PullRequestUnavailableReason::GraphQlError);
-    };
-    Ok(login)
-}
-
-pub(super) fn decode_pull_request_page(
+pub(in crate::http::client) fn decode_pull_request_page(
     body: &[u8],
 ) -> Result<GqlPullRequestPage, PullRequestUnavailableReason> {
     let gql_pull_requests_response: GqlPullRequestsResponse =
@@ -166,54 +106,7 @@ pub(super) fn decode_pull_request_page(
     })
 }
 
-pub(super) fn decode_pull_request_status(body: &[u8]) -> PullRequestGoneReason {
-    let Ok(gql_pull_request_status_response) =
-        serde_json::from_slice::<GqlPullRequestStatusResponse>(body)
-    else {
-        return PullRequestGoneReason::Unknown;
-    };
-    if gql_pull_request_status_response
-        .errors
-        .as_ref()
-        .is_some_and(|errors| !errors.is_empty())
-    {
-        return PullRequestGoneReason::Unknown;
-    }
-    let Some(gql_pull_request_status_repository) = gql_pull_request_status_response
-        .data
-        .and_then(|data| data.repository)
-    else {
-        return PullRequestGoneReason::Missing;
-    };
-    let Some(pull_request) = gql_pull_request_status_repository.pull_request else {
-        return PullRequestGoneReason::Missing;
-    };
-    PullRequestGoneReason::from_github_status(
-        pull_request.merged,
-        pull_request.closed,
-        pull_request.base_ref_name,
-    )
-}
-
-pub(super) const fn unavailable_reason_from_signal(
-    service_signal: Option<ServiceSignal>,
-) -> PullRequestUnavailableReason {
-    match service_signal {
-        Some(ServiceSignal::RateLimited(ServiceKind::GitHub)) => {
-            PullRequestUnavailableReason::RateLimited
-        },
-        Some(ServiceSignal::Unreachable(ServiceKind::GitHub)) => {
-            PullRequestUnavailableReason::Network
-        },
-        _ => PullRequestUnavailableReason::GraphQlError,
-    }
-}
-
-fn graphql_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-pub(super) fn pull_requests_query(
+pub(in crate::http::client) fn pull_requests_query(
     owner: &str,
     repo: &str,
     search_query: &str,
@@ -234,16 +127,7 @@ pub(super) fn pull_requests_query(
     )
 }
 
-pub(super) fn pull_request_status_query(owner: &str, repo: &str, number: u32) -> String {
-    let owner = graphql_string(owner);
-    let repo = graphql_string(repo);
-    format!(
-        "{{ repository(owner: {owner}, name: {repo}) {{ pullRequest(number: {number}) \
-         {{ merged closed baseRefName }} }} }}"
-    )
-}
-
-pub(super) fn build_project_pr_info(
+pub(in crate::http::client) fn build_project_pr_info(
     owner_repo: OwnerRepo,
     viewer_login: String,
     default_branch: String,
