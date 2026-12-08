@@ -37,8 +37,8 @@ use super::constants::USER_AGENT_HEADER;
 use super::crates_io;
 use super::github_auth::GithubAuth;
 use super::github_auth::GithubAuthGap;
-use super::github_jobs;
-use super::github_jobs::GitHubJobsAndMeta;
+use super::github_jobs_and_meta;
+use super::github_jobs_and_meta::GitHubJobsAndMeta;
 use super::rate_limit;
 use super::rate_limit::GitHubRateLimit;
 use super::workflow_runs;
@@ -509,10 +509,11 @@ impl HttpClient {
         repo: &str,
         runs: &[&GhRun],
     ) -> HttpOutcome<GitHubJobsAndMeta> {
-        let query = github_jobs::jobs_and_meta_query(owner, repo, runs);
+        let query = github_jobs_and_meta::jobs_and_meta_query(owner, repo, runs);
         let (body, signal) = self.github_graphql_async(&query).await;
         (
-            body.as_deref().and_then(github_jobs::parse_jobs_and_meta),
+            body.as_deref()
+                .and_then(github_jobs_and_meta::parse_jobs_and_meta),
             signal,
         )
     }
