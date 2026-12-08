@@ -9,5 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A folder tree that reads a drive and keeps the size of every folder. A size
-  equals `du -x -B1`. A hard-linked file counts one time.
+- A folder tree and a fanotify watch that update allocated sizes after a walk.
+- Tracked roots with a configured depth and a choice of index or measure mode.
+- A time limit and a processor share limit for each tracked folder in measure mode.
+
+### Changed
+
+- One fanotify mark serves all tracked roots on its filesystem.
+- Version 2 of `sizes.json` reports roots and folder sample times.
+- The `rewalk` command selects a root with `--root`.
+
+### Fixed
+
+- Root ownership follows bind mounts and updates when a root opens on rewalk.
+- A rewalk reads a replacement root at its configured path in both modes.
+- A change in ownership keeps the last published sizes in both modes until new reads complete.
+- An index rewalk keeps complete samples and removes a missing folder after its parent read.
+- A root without file handles leaves roots on other filesystems available.
+- A refused rewalk keeps the current root layout.
+- A refused folder read leaves other measure samples active and retries descendant discovery.
+- An index read updates the sample time of a sibling when the read changes its hard-link charge.
+- The first ready report includes changes that arrive during the first walk and its completion reads.
+- The measure worker can accept a rewalk during continuous changes in the first walk.
+- A failed containment probe reports an error.

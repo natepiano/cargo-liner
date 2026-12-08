@@ -98,6 +98,18 @@ impl LinkTable {
             .is_some_and(|file| file.holders.len() < file.link_count as usize)
     }
 
+    pub(super) fn outside_charges(&self) -> impl Iterator<Item = (FileHandle, FolderId, u64)> + '_ {
+        self.files.iter().filter_map(|(_, file)| {
+            if file.holders.len() >= file.link_count as usize {
+                return None;
+            }
+            match file.charge() {
+                Charge::Folder { folder, bytes } => Some((file.file_handle, folder, bytes)),
+                Charge::Nobody => None,
+            }
+        })
+    }
+
     /// Record one more name of `link` in `folder`.
     pub(super) fn hold(&mut self, link: LinkId, folder: FolderId) -> ChargeChange {
         self.change(link, |file| file.holders.push(folder))

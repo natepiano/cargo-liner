@@ -1,8 +1,6 @@
-//! The settings file of the service.
+//! Reads and checks the settings file of the service.
 
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -12,51 +10,40 @@ use std::time::Duration;
 use serde::Deserialize;
 use thiserror::Error;
 
-/// The settings file as it is written. Each key is required.
+use crate::measure::MeasureLimits;
+use crate::roots;
+use crate::roots::RootConfig;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
-    drives:            Vec<PathBuf>,
-    keep_bytes:        u64,
-    settle_seconds:    u64,
-    refresh_seconds:   u64,
-    runtime_directory: PathBuf,
+    roots:                    Vec<RootConfig>,
+    measure_interval_seconds: Seconds,
+    measure_processor_share:  f64,
+    settle_seconds:           Seconds,
+    refresh_seconds:          Seconds,
+    runtime_directory:        PathBuf,
 }
 
-/// A key of the settings file that has a value the service cannot use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Key {
-    Drives,
-    SettleSeconds,
-    RefreshSeconds,
-    RuntimeDirectory,
+/// A number of seconds in the settings file.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Seconds {
+    Whole(u64),
+    Fraction(f64),
 }
 
-impl Display for Key {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Drives => "drives",
-            Self::SettleSeconds => "settle_seconds",
-            Self::RefreshSeconds => "refresh_seconds",
-            Self::RuntimeDirectory => "runtime_directory",
-        })
+impl Seconds {
+    fn positive(self) -> Option<Duration> {
+        match self {
+            Self::Whole(value) => Some(Duration::from_secs(value)),
+            Self::Fraction(value) => Duration::try_from_secs_f64(value).ok(),
+        }
+        .filter(|duration| !duration.is_zero())
     }
 }
 
-/// What is wrong with the value of a [`Key`].
-#[derive(Debug, Error)]
-pub(crate) enum Problem {
-    #[error("names no drive")]
-    Empty,
-    #[error("holds a path that is not absolute: {}", .0.display())]
-    NotAbsolute(PathBuf),
-    #[error("is zero")]
-    Zero,
-    #[error("is shorter than `settle_seconds`")]
-    ShorterThanSettle,
-}
-
-/// Why the service has no [`Config`].
+/// Why the service cannot use its settings.
 #[derive(Debug, Error)]
 pub(crate) enum ConfigError {
     #[error("{}: {source}", .path.display())]
@@ -66,26 +53,25 @@ pub(crate) enum ConfigError {
         path:   PathBuf,
         source: toml::de::Error,
     },
-    #[error("{}: `{key}` {problem}", .path.display())]
+    #[error("{}: `{key}` {reason}", .path.display())]
     Value {
-        path:    PathBuf,
-        key:     Key,
-        problem: Problem,
+        path:   PathBuf,
+        key:    &'static str,
+        reason: String,
     },
 }
 
 /// The checked settings of the service.
 #[derive(Debug)]
 pub(crate) struct Config {
-    drives:            Vec<PathBuf>,
-    keep_bytes:        u64,
+    roots:             Vec<RootConfig>,
+    measure_limits:    MeasureLimits,
     settle:            Duration,
     refresh:           Duration,
     runtime_directory: PathBuf,
 }
 
 impl Config {
-    /// Read and check the settings file at `path`.
     pub(crate) fn read(path: &Path) -> Result<Self, ConfigError> {
         let text = fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_path_buf(),
@@ -94,69 +80,81 @@ impl Config {
         Self::parse(path, &text)
     }
 
-    /// Check the settings text `text` of the file at `path`.
     fn parse(path: &Path, text: &str) -> Result<Self, ConfigError> {
-        let file: ConfigFile = toml::from_str(text).map_err(|source| ConfigError::Parse {
+        let mut file: ConfigFile = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
         })?;
-        let problem = |key, problem| ConfigError::Value {
+        let invalid = |key, reason: String| ConfigError::Value {
             path: path.to_path_buf(),
             key,
-            problem,
+            reason,
         };
-        if file.drives.is_empty() {
-            return Err(problem(Key::Drives, Problem::Empty));
+        if file.roots.is_empty() {
+            return Err(invalid("roots", "names no root".to_owned()));
         }
-        if let Some(drive) = file.drives.iter().find(|drive| drive.is_relative()) {
-            return Err(problem(Key::Drives, not_absolute(drive)));
+        let mut paths = HashSet::new();
+        for root in &mut file.roots {
+            if !roots::absolute_root(&root.path) {
+                return Err(invalid(
+                    "roots.path",
+                    format!(
+                        "must be absolute and contain no '..': {}",
+                        root.path.display()
+                    ),
+                ));
+            }
+            root.path = root.path.components().collect();
+            if !paths.insert(root.path.clone()) {
+                return Err(invalid(
+                    "roots.path",
+                    format!("names a root twice: {}", root.path.display()),
+                ));
+            }
         }
         if file.runtime_directory.is_relative() {
-            return Err(problem(
-                Key::RuntimeDirectory,
-                not_absolute(&file.runtime_directory),
+            return Err(invalid(
+                "runtime_directory",
+                format!(
+                    "holds a path that is not absolute: {}",
+                    file.runtime_directory.display()
+                ),
             ));
         }
-        let settle =
-            seconds(file.settle_seconds).map_err(|error| problem(Key::SettleSeconds, error))?;
-        let refresh =
-            seconds(file.refresh_seconds).map_err(|error| problem(Key::RefreshSeconds, error))?;
+        let seconds = |key, count: Seconds| {
+            count
+                .positive()
+                .ok_or_else(|| invalid(key, "must give a positive duration".to_owned()))
+        };
+        let interval = seconds("measure_interval_seconds", file.measure_interval_seconds)?;
+        let measure_limits = MeasureLimits::new(interval, file.measure_processor_share)
+            .map_err(|error| invalid("measure_processor_share", error.to_string()))?;
+        let settle = seconds("settle_seconds", file.settle_seconds)?;
+        let refresh = seconds("refresh_seconds", file.refresh_seconds)?;
         if refresh < settle {
-            return Err(problem(Key::RefreshSeconds, Problem::ShorterThanSettle));
+            return Err(invalid(
+                "refresh_seconds",
+                "is shorter than `settle_seconds`".to_owned(),
+            ));
         }
         Ok(Self {
-            drives: file.drives,
-            keep_bytes: file.keep_bytes,
+            roots: file.roots,
+            measure_limits,
             settle,
             refresh,
             runtime_directory: file.runtime_directory,
         })
     }
 
-    /// The mount of each drive to measure. The list is never empty.
-    pub(crate) fn drives(&self) -> &[PathBuf] { &self.drives }
+    pub(crate) fn roots(&self) -> &[RootConfig] { &self.roots }
 
-    /// The size from which a folder is in the sizes file.
-    pub(crate) const fn keep_bytes(&self) -> u64 { self.keep_bytes }
+    pub(crate) const fn measure_limits(&self) -> MeasureLimits { self.measure_limits }
 
-    /// The shortest time between two writes of the sizes file.
     pub(crate) const fn settle(&self) -> Duration { self.settle }
 
-    /// The longest time between two writes of the sizes file.
     pub(crate) const fn refresh(&self) -> Duration { self.refresh }
 
-    /// The folder of the sizes file and the control socket.
     pub(crate) fn runtime_directory(&self) -> &Path { &self.runtime_directory }
-}
-
-fn not_absolute(path: &Path) -> Problem { Problem::NotAbsolute(path.to_path_buf()) }
-
-/// Convert a positive number of seconds to a duration.
-const fn seconds(count: u64) -> Result<Duration, Problem> {
-    if count == 0 {
-        return Err(Problem::Zero);
-    }
-    Ok(Duration::from_secs(count))
 }
 
 #[cfg(test)]
@@ -169,45 +167,33 @@ mod tests {
     use std::time::Duration;
 
     use super::Config;
+    use crate::roots::Depth;
+    use crate::roots::FollowMode;
 
     const PATH: &str = "/etc/cargo-tonnage.toml";
-
-    const LINES: [&str; 5] = [
-        r#"drives = ["/", "/build"]"#,
-        "keep_bytes = 268435456",
+    const LINES: [&str; 8] = [
+        "measure_interval_seconds = 10",
+        "measure_processor_share = 0.05",
         "settle_seconds = 2",
         "refresh_seconds = 60",
         r#"runtime_directory = "/run/cargo-tonnage""#,
+        "[[roots]]\npath = \"/build\"",
+        "depth = 2",
+        "follow = \"index\"",
     ];
 
     fn parse(lines: &[&str]) -> Result<Config, String> {
         Config::parse(Path::new(PATH), &lines.join("\n")).map_err(|error| error.to_string())
     }
 
-    /// The settings file with the line that starts with `key` in place of `line`.
-    fn with(key: &str, line: &str) -> Vec<String> {
-        LINES
-            .iter()
-            .map(|&current| {
-                if current.starts_with(key) {
-                    line.to_owned()
-                } else {
-                    current.to_owned()
-                }
-            })
-            .collect()
-    }
-
-    fn error_of(lines: &[String]) -> String {
-        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-        parse(&lines).expect_err("the settings are refused")
-    }
-
     #[test]
     fn a_complete_file_gives_each_value() {
-        let config = parse(&LINES).expect("the settings are read");
-        assert_eq!(config.drives(), [Path::new("/"), Path::new("/build")]);
-        assert_eq!(config.keep_bytes(), 268_435_456);
+        let config = parse(&LINES).expect("read the settings");
+        assert_eq!(config.roots().len(), 1);
+        let root = config.roots().first().expect("get the configured root");
+        assert_eq!(root.path, Path::new("/build"));
+        assert_eq!(root.depth, Depth::Grandchildren);
+        assert_eq!(root.follow, FollowMode::Index);
         assert_eq!(config.settle(), Duration::from_secs(2));
         assert_eq!(config.refresh(), Duration::from_secs(60));
         assert_eq!(config.runtime_directory(), Path::new("/run/cargo-tonnage"));
@@ -215,41 +201,76 @@ mod tests {
 
     #[test]
     fn each_error_names_its_key() {
-        let cases = [
-            (with("drives", "drives = []"), "`drives`"),
-            (with("drives", r#"drives = ["build"]"#), "`drives`"),
+        for (index, line, key) in [
+            (5, "[[roots]]\npath = \"build\"", "roots.path"),
+            (6, "depth = 3", "depth"),
+            (7, "follow = \"wrong\"", "follow"),
             (
-                with("settle_seconds", "settle_seconds = 0"),
-                "`settle_seconds`",
+                0,
+                "measure_interval_seconds = 0",
+                "measure_interval_seconds",
             ),
             (
-                with("refresh_seconds", "refresh_seconds = 0"),
-                "`refresh_seconds`",
+                1,
+                "measure_processor_share = -0.5",
+                "measure_processor_share",
             ),
             (
-                with("refresh_seconds", "refresh_seconds = 1"),
-                "`refresh_seconds`",
+                1,
+                "measure_processor_share = nan",
+                "measure_processor_share",
             ),
             (
-                with("runtime_directory", r#"runtime_directory = "run""#),
-                "`runtime_directory`",
+                1,
+                "measure_processor_share = 1.5",
+                "measure_processor_share",
             ),
-            (with("keep_bytes", "keep_bytes = 1\ncolour = 1"), "`colour`"),
-        ];
-        for (lines, key) in cases {
-            let error = error_of(&lines);
+            (2, "settle_seconds = 0", "settle_seconds"),
+            (3, "refresh_seconds = 0", "refresh_seconds"),
+            (3, "refresh_seconds = 1", "refresh_seconds"),
+            (4, "runtime_directory = \"run\"", "runtime_directory"),
+            (7, "follow = \"index\"\ncolour = 1", "colour"),
+        ] {
+            let mut lines = LINES;
+            lines[index] = line;
+            let error = parse(&lines).expect_err("refuse the value");
             assert!(error.contains(key), "{key} is not in: {error}");
             assert!(error.starts_with(PATH), "the path is not in: {error}");
         }
+        let error = parse(
+            &LINES[..5]
+                .iter()
+                .copied()
+                .chain(["roots = []"])
+                .collect::<Vec<_>>(),
+        )
+        .expect_err("refuse empty roots");
+        assert!(error.contains("`roots`"), "{error}");
     }
 
     #[test]
     fn each_missing_key_is_named() {
-        for (index, line) in LINES.iter().enumerate() {
-            let key = line.split(' ').next().expect("a key");
-            let mut lines: Vec<String> = LINES.iter().map(|&line| line.to_owned()).collect();
-            lines.remove(index);
-            let error = error_of(&lines);
+        for index in [0, 1, 2, 3, 4, 6, 7] {
+            let mut lines = LINES.to_vec();
+            let removed = lines.remove(index);
+            let key = removed
+                .split_ascii_whitespace()
+                .next()
+                .expect("get the key");
+            let error = parse(&lines).expect_err("require the key");
+            assert!(
+                error.contains(&format!("`{key}`")),
+                "{key} is not in: {error}"
+            );
+        }
+        for (lines, key) in [
+            (&LINES[..5], "roots"),
+            (
+                &[&LINES[..5], &["[[roots]]", LINES[6], LINES[7]]].concat()[..],
+                "path",
+            ),
+        ] {
+            let error = parse(lines).expect_err("require the key");
             assert!(
                 error.contains(&format!("`{key}`")),
                 "{key} is not in: {error}"

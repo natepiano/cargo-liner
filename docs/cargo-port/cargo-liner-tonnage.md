@@ -1,12 +1,12 @@
 # cargo-tonnage
 
-> **Status: IMPLEMENTATION PLAN — phased, direct-ready.** A Linux service that keeps the folder sizes of each drive current and writes them for the Disks page.
+> **Status: IMPLEMENTATION PLAN — phased, direct-ready.** A Linux service that keeps the sizes of the tracked folders of each configured root current and writes them for the Disks page.
 
 > **As-built disposition: create**
 
 ## Delegation Context
 
-- **Project:** `crates/cargo-tonnage` (new) — a service that walks each configured drive once, then follows changes with fanotify. It writes every folder of 256 MiB or more to one JSON file.
+- **Project:** `crates/cargo-tonnage` (new) — a service that follows each configured root with fanotify. It keeps one size for each tracked folder (the root and the folders at most 1 or 2 levels below it) and writes them to one JSON file.
 - **Project started:** 2026-12-01T23:47:51.147+00:00
 - **Stack:** Rust edition 2024, toolchain from `rust-toolchain.toml`. `rustix` 1.1 (`fs`, `mount`, `system`), `libc` 0.2.189 (fanotify and file handles), `clap`, `serde`, `serde_json`, `toml`, `rustc-hash`, `tempfile`. No `tui_pane` dependency: the service has no screen.
 - **Layout:** `crates/cargo-tonnage/src/{main,cli,config,constants,file_handle,folder_contents}.rs`, `src/folder_tree/`, `src/drive/`, `src/follow/`, `src/output/`, `src/control/`, and `crates/cargo-tonnage/tests/`.
@@ -15,7 +15,7 @@
   - `crates/cargo-tile/src/hook.rs:1051` — Unix socket pattern: private directory, socket mode 0600, owned-file removal on drop.
   - `crates/cargo-tile/src/cli.rs:143` — the `cargo tile` word that cargo adds.
   - `crates/tui_pane/src/disk_usage.rs` — `HardLinks`; its rule "count an inode once" is the rule here.
-  - `crates/cargo-port/src/scan/disk_measurements.rs` — cargo-port's index. It keeps one path for each file, so it cannot hold the 22.7 million files of `/`.
+  - `crates/cargo-port/src/scan/disk_measurements.rs` — cargo-port's index. It keeps a full path for each file: about 750 bytes for each file, so 3.3 GB for `/build`.
   - `/home/natepiano/.claude/scripts/disks/measure.py` — the present `du` measure that this output replaces.
 - **Test lanes:** `crates/cargo-tonnage/tests/`
 - **Build:** `bash ~/.claude/scripts/direct/verify.sh check cargo-tonnage`
@@ -24,12 +24,12 @@
 - **Invariants:**
   - A size is `st_blocks * 512`. A folder's size includes its own blocks and its children. (report unit, 2026-12-01: as `du -B1`.)
   - A hard-linked inode counts once on each drive. (report unit, 2026-12-01.)
-  - No configured value is in the code. `/etc/cargo-tonnage.toml` holds the drives, limits, times and folder. (User rule "no hard-coded config", 2026-10-31.)
+  - No configured value is in the code. `/etc/cargo-tonnage.toml` holds the roots, limits, times and folder. (User rule "no hard-coded config", 2026-10-31.)
   - The service writes only in its runtime folder on `/run`. A write on a measured drive would change the sizes that it reports. (Plan author.)
   - The service never holds a file open on a measured drive longer than one folder read. (Plan author: a held folder blocks an unmount.)
   - The service code is Linux only. On other systems the crate compiles, prints one line and exits 1. (Plan author: the Mac is out of scope in List 1120.)
   - A type makes an invalid state impossible. No placeholder values, no `bool` that stands for a state. (User rule.)
-  - The one approved `unsafe` call is `name_to_handle_at` in `src/file_handle.rs` (showrunner, 2026-12-02 00:10 EST). fanotify uses nix 0.29 with the `fanotify` feature for initialization and marks, and `AsFd` with a safe read for the parser. Each approved unsafe block has a `// SAFETY:` line and an allow with a reason. (Workspace lint.)
+  - The approved `unsafe` calls are `name_to_handle_at` (showrunner, 2026-12-02 00:10 EST) and `open_by_handle_at` (showrunner, 2026-12-08 11:58 PST: FFI only, the result fd into an `OwnedFd` at once), both in `src/file_handle.rs`. No other `unsafe` item without a new ruling. fanotify uses nix 0.29 with the `fanotify` feature for initialization and marks, and `AsFd` with a safe read for the parser. Each approved unsafe block has a `// SAFETY:` line and an allow with a reason. (Workspace lint.)
   - Each test is less than 1 s at normal load. (User rule.)
 
 ## Output contract
@@ -136,54 +136,125 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 - A shared writable mapping sends no `FAN_MODIFY`; its blocks count at `FAN_CLOSE_WRITE`.
 - The live test `a_filesystem_watch_keeps_live_sizes_equal_to_du` runs on natedev in `unshare -Urm` (10,000 changes, settle 2, about 21 s).
 
-### Phase 4 — Live acceptance on natedev  · status: todo
+### Phase 4 — Tracked roots and the measure-again mode  · status: done
 
 **Depends on:** Phase 3
 
 #### Work Order
 
-**Goal:** The service runs on natedev for `/` and `/build`, and its cost and correctness are measured.
+**Goal:** The service keeps one size for each tracked folder of each configured root. It does not keep a record for each folder of a drive.
 
 **Spec:**
 
-1. The NixOS part is outside this repository. The phase 2 checkpoint notice carried its text (sent 2026-12-02 02:20 EST): `modules/common/pkgs/cargo-tonnage.nix`, `modules/linux/cargo-tonnage.nix` and an import in `configuration.nix` of the nixos repo. The sent text is the file `nixos_phase2_notice.txt` in the unit session directory. The configuration is the README sample: `keep_bytes = 268435456`, `settle_seconds = 2`, `refresh_seconds = 60`. Run each live `cargo-tonnage rewalk` as `natepiano`, because the control socket has mode `0600`. Before the deploy, check with `findmnt` that `/` and `/build` are the roots of two filesystems. After a crate repair under Spec 3 reaches main, the nixos owner pins that main commit, nate rebuilds, and the affected measurements run again. The nixos owner adds a package in the form of `modules/common/pkgs/cargo-tile.nix` (`-p cargo-tonnage`, pinned `cargo-liner` input), `/etc/cargo-tonnage.toml`, and a service. nate rebuilds. The service: `User = natepiano`; `AmbientCapabilities` and `CapabilityBoundingSet` = `CAP_SYS_ADMIN CAP_DAC_READ_SEARCH`; `NoNewPrivileges = true`; `RuntimeDirectory = cargo-tonnage`; `RuntimeDirectoryMode = 0755` (report unit, 2026-12-01); `Restart = on-failure`; `Nice = 10`; `IOSchedulingClass = idle`; `MemoryMax = 2G`. The binary is in the Nix store, because a program of natepiano must not change a file that runs with `CAP_SYS_ADMIN`.
-2. Measure on natedev, three times each, and write the median and spread in the README:
-   - first walk time and memory for each drive;
-   - memory and CPU of the full service (one reader thread per drive) after 1 hour of normal builds; give the single-name inode index of each drive as 8 bytes for each indexed entry;
-   - overflow count in that hour for each drive, from the journal line `cargo-tonnage: <mount>: fanotify queue overflow`; count the malformed-buffer and reader-failure lines (`cargo-tonnage: <mount>: <cause>`) apart. A batch keeps only its first loss, so the journal counts reported recoveries;
-   - update time under normal builds, from a size change to the corrected `sizes.json` entry: a change in a followed folder, and a folder move that the sweep corrects (a detached folder);
-   - time of 100,000 small writes with the service on and off;
-   - the largest difference from `du -x -B1` over each reported folder.
-3. Repair each cause in the crate when a limit fails: memory 1.5 GB, mean CPU 5% of one core, no overflow in the hour, 10% more time for small writes, 0.1% difference from `du` beyond the changes that occur during `du`, update time `settle_seconds` + 3 s for a followed change and 2 × `settle_seconds` + 3 s for a sweep.
-4. README: the commands, configuration, file form, Linux support and rewalk are in it now. It also has four limits now: sizes kept during a rewalk, a deleted file that stays open, a write through a shared writable mapping, and a write through a file opened by handle. Keep them. Add the service needs, the measured results, the limit that a file below a mount point counts for its own drive, and the recovery of each `error`:
-   - open failure: the cause is given;
-   - watch install failure: `cannot mark the filesystem with fanotify: <cause>`, and the last `walked_at` stays;
-   - refused read: the path is given, and the sizes and `walked_at` stay;
-   - recovery: `cargo-tonnage rewalk --drive <mount>` after the cause is repaired. A rewalk also installs the watch again.
+1. Configuration (`/etc/cargo-tonnage.toml`). Each key is required, and each error names its key.
+   - `[[roots]]` — one table for each root: `path` (absolute), `depth` (0, 1 or 2) and `follow` (`"index"` or `"measure"`). The tracked folders of a root are the root and each folder at most `depth` levels below it, on the filesystem of the root.
+   - `measure_interval_seconds` — the shortest time between two measures of one tracked folder (natedev: 10).
+   - `measure_processor_share` — the largest share of one core that the measures of one folder use (natedev: 0.05). After a measure of `t` processor seconds, the next measure of that folder waits at least `t / measure_processor_share`.
+   - `settle_seconds`, `refresh_seconds` and `runtime_directory` stay. `drives` and `keep_bytes` are removed.
+   - A root can be inside another root (natedev: `/home/natepiano`, `/tmp` and `/session` are inside `/`). Its folders have the records of the inner root. The outer folder size includes the inner root sizes, and its measure does not enter the inner root.
+2. One fanotify group for each filesystem with one `FAN_MARK_FILESYSTEM` mark (natedev: `/` and `/build`). Phase 3 code for the mark, the parser, the reader and the batch stays.
+3. `follow = "measure"`: an event in a folder marks the tracked folder that holds it as changed. The batch finds that tracked folder from the directory handle (open by handle, then the path) and keeps a cache of directory handle to tracked folder. After `settle_seconds`, the service measures each changed tracked folder again, within the limits of Spec 1. A measure is `du -x -B1` of that folder: `st_blocks * 512`, each inode one time in each measure, on the filesystem of the root.
+4. A new folder at a tracked level (create or move in, `FAN_ONDIR`) gets a record and a measure. A removed or moved-out folder loses its record. The tracked folder that holds the change is measured again.
+5. `sizes.json` version 2 (contract below). The Disks page reads it after Phase 6.
+6. Remove the code that only the per-folder tree uses when Phase 5 replaces it. In this phase, the `"index"` roots use the Phase 3 tree, and its sizes give the tracked folders.
+
+**Output contract, version 2** (replaces version 1 at the Phase 6 deploy):
+
+```json
+{"version":2,"host":"natedev","updated_at":1796170000,
+ "roots":[{"path":"/build","depth":2,"follow":"index","state":"ready","walked_at":1796169000,"error":null,
+           "folders":{"/build":{"bytes":3100000000000,"measured_at":1796170000},
+                      "/build/hana":{"bytes":900000000000,"measured_at":1796170000}}}]}
+```
+
+- `folders` holds each tracked folder of the root and no other folder. `measured_at` is the time of the newest size of that folder.
+- `state`, `walked_at` and `error` keep the version 1 meaning, for each root.
+- The write rules of version 1 (item 4) and `cargo-tonnage rewalk [--root <path>]` stay. `--drive` becomes `--root`.
 
 **Files:**
-- `crates/cargo-tonnage/README.md` — measured facts and use
-- `crates/cargo-tonnage/CHANGELOG.md` — measured facts and use
-- `crates/cargo-tonnage/src/` — repairs of measured causes
-- `crates/cargo-tonnage/tests/` — regression tests for the repairs
+- `crates/cargo-tonnage/src/config.rs`, `src/constants.rs` — roots and the new keys
+- `crates/cargo-tonnage/src/roots/` (new) — tracked folders, nesting, new and removed folders
+- `crates/cargo-tonnage/src/measure/` (new) — one folder measure, its schedule and limits
+- `crates/cargo-tonnage/src/follow/`, `src/drive/` — one group for each filesystem, changed tracked folders
+- `crates/cargo-tonnage/src/output/`, `src/control/`, `src/cli.rs` — version 2, `--root`
+- `crates/cargo-tonnage/tests/` — process tests in `unshare -Urm` on tmpfs
 
-**Workers:** 1 writer
-- `impl` — the natedev measurements, README, changelog, crate repairs and their tests. Coordinate the rebuild with nate, and the package and service with the NixOS owner.
+**Acceptance gate:** `verify.sh test cargo-tonnage --local` and `verify.sh lint cargo-tonnage --local` pass. Tests show: a change below a tracked folder changes only its size and its tracked parents; a new folder at a tracked level appears in `sizes.json` and a removed one goes; a nested root is not measured twice; the two measure limits hold; each folder equals `du -x -B1` after the changes settle. Each test is less than 1 s at normal load.
 
-**State:** none
+### Phase 5 — File index for the "index" roots  · status: todo
 
-**Constraints from prior phases:** Use the Phase 2 checkpoint text for the NixOS package, configuration and service. Pin the main commit of Phase 3 in the `cargo-liner` flake input before nate rebuilds. Make sure that `/build` is mounted before the service starts. Measure `du -x -B1` on the same drive view that Phase 1 scans: a non-recursive clone of the mount, so files below a mount point count. A repair that changes `Change::LinkedFile` or `FolderTree::single_name_folder` names its holder check, and its types keep a reachable indexed holder apart from no holder. `Change::LinkedFile` also carries files with one name.
+**Depends on:** Phase 4
 
-**`du` comparison method:**
-1. Run `du -x -B1` as root on a non-recursive bind mount of the drive, so it has the read access of the service.
-2. Reject a `du` run that reports an error or exits non-zero.
-3. Run `du` one time before and one time after one read of `sizes.json`.
-4. A reported size passes when it is within 0.1% of the range of the two `du` results. This rule applies to each drive total and each reported folder.
-5. Compare only folders at or above `keep_bytes` in both `du` runs. Record a folder that crosses `keep_bytes` between the runs, and do not fail it.
+#### Work Order
 
-**Acceptance gate:** `verify.sh test cargo-tonnage` and `verify.sh lint cargo-tonnage` pass. Each limit of Spec 3 passes on natedev. natedev is never quiet, so each drive total and each reported folder passes the `du` comparison method; exact equality is the Phase 3 gate on a test filesystem. Each update time of Spec 2 meets its Spec 3 limit under normal builds. For folders that differ only in which folder carries a shared inode, the combined total of the group is the measure, and the README records those groups. The installed `cargo-tonnage rewalk` is accepted by the live service. Carried from Phase 3, which ran without `CAP_SYS_ADMIN`: under the live service, an extended attribute on a quiet folder in `/build` (ext4) at or above `keep_bytes` reaches `sizes.json` within 5 s. First prove with `du` that the attribute allocates a block. The folder then equals `du -x -B1`, and `walked_at` does not change. The report unit confirms that the Disks page shows both drives after the deploy, keeps the sizes and the last walk time during a requested rewalk, and shows the one-line cause of a drive in `error`. The report unit checks the `error` fields and the return to `ready` with a fixture; this phase checks the live `rewalk` command.
+**Goal:** A root with `follow = "index"` (natedev: `/build`) has one small record for each file and folder. A change corrects the size of its tracked folder in less than 2 s with no measure.
+
+**Spec:**
+
+1. The record of an inode holds its blocks and the number of its tracked folder, keyed by the inode. One record is at most 16 bytes of data. The index holds no path and no name.
+2. The first walk and `rewalk` fill the index. An event finds its inode from the file handle (`FAN_REPORT_FID | FAN_REPORT_DIR_FID | FAN_REPORT_TARGET_FID`) and its tracked folder from the record of its parent folder.
+3. Create, change and delete correct the record and the total of one tracked folder. A file moved to another tracked folder moves its blocks. A folder moved to another tracked folder starts a walk of that folder only. A hard-linked inode counts one time in the root. An overflow starts a rewalk, as in Phase 3.
+4. The index replaces the Phase 1 folder tree. Remove `folder_tree/` and each caller that only it uses.
+5. Carried from the Phase 4 review:
+   - A hard link across a nested-root boundary that changes during an ownership rewalk must correct the owned holder. Phase 4 lists it as a README limit (finding F034).
+   - The first unread index report needs a sample origin for an index root, not `SampleOrigin::Measure` (finding F035).
+   - Keep the Phase 4 regression tests of the index report: complete samples kept during an ownership rewalk, and a deleted folder absent during a rewalk.
+6. Live memory proof on natedev: a `#[ignore]` test walks `/build` as `natepiano` into the index and gives the record count and the process memory (`VmRSS` minus the memory before the walk). The limit is 200 MB for the full `/build` index (4.7 million entries now).
+
+**Files:**
+- `crates/cargo-tonnage/src/index/` (new) — the inode records and the tracked-folder totals
+- `crates/cargo-tonnage/src/follow/`, `src/drive/` — events to records, folder moves
+- `crates/cargo-tonnage/src/folder_tree/` — removed
+- `crates/cargo-tonnage/tests/` — index tests and the live memory test
+
+**Acceptance gate:** test and lint pass as in Phase 4. Tests show each case of Spec 3 against `du -x -B1`, and an update within `settle_seconds` + 1 s. The live memory test on natedev gives less than 200 MB; the README records the count, the memory and the load.
+
+### Phase 6 — Disks page and service text  · status: todo
+
+**Depends on:** Phase 5
+
+#### Work Order
+
+**Goal:** The Disks page shows the tracked folders of each root from `sizes.json` version 2, and the service text is ready for nate.
+
+**Spec:**
+
+1. The Disks page code is in `~/.claude/scripts/disks/`. A unit does not edit `~/.claude`, so the director sends the change to the showrunner: read version 2, show each root with its tracked folders and the age of each size, and show the one-line `error` of a root.
+2. Write the new NixOS text for the nixos owner: `/etc/cargo-tonnage.toml` with the natedev roots, and the service of the Phase 4 old Work Order with the same two rights. Send it; do not apply it.
+3. README and CHANGELOG: configuration, version 2, the two follow modes, the measure limits, the memory result and the limits of each mode.
+
+**Acceptance gate:** the showrunner confirms the Disks page change on a fixture `sizes.json` version 2. The README matches the code.
+
+### Phase 7 — Live acceptance on natedev  · status: blocked on nate's word
+
+**Depends on:** Phase 6
+
+#### Work Order
+
+**Goal:** The service runs on natedev with the natedev roots, and its cost and sizes are measured.
+
+**Spec:** nate gives a second word before the install and the NixOS change. Then use the measurement tools in the unit session folder `phases/4/measure/` (first walk, 1-hour cost, overflow, update time, 100,000 small writes, `du` difference). Limits: total memory 200 MB; mean processor 5% of one core; for `/build`, a size less than 2 s after its change settles; each folder within 0.1% of `du -x -B1` beyond the changes during `du`.
+
+**Acceptance gate:** each limit passes on natedev, and the README records the medians and spreads.
+
+### natedev roots
+
+| Root | Depth | Follow | Tracked folders now |
+| --- | --- | --- | --- |
+| `/build` | 2 | index | about 220 |
+| `/` | 1 | measure | 18 |
+| `/home/natepiano` | 2 | measure | about 3,100 |
+| `/tmp` | 1 | measure | about 10,900 |
+| `/session` | 1 | measure | about 2,670 |
+| `/tmp/claude` | 2 | measure | about 5,340 |
+
+`/`, `/home/natepiano`, `/tmp` and `/session` are on one filesystem, so they share one fanotify mark. `/tmp/claude` is its own root at depth 2 (dwight, Dec 8). Its largest tracked folder has about 460,000 files; one measure takes about 2 processor seconds, so `measure_processor_share` = 0.05 keeps that size up to about 40 s old under steady changes. Smaller folders stay about 13 s old.
 
 ## Source
+
+2026-12-08, List 1120 decision of nate (dwight tab, typed 11:25 PST Dec 8, relayed by the showrunner): "do the one that takes about 165MB and is under 2 seconds". This is option 6: a small record for each file of `/build`, and a measure of a changed tracked folder for the other roots. Limits from dwight: no install on natedev and no NixOS change before a second word of nate; the tracked folders as proposed (`/build` depth 2, `/` depth 1, `/home/natepiano` depth 2, the level-1 folders of `/tmp` and `/session`); the wait values are configuration keys; the memory is proved by a measurement on natedev, under 200 MB; the Disks page change goes with it. New configuration key names and rights go to nate before a merge.
+
+nate, dwight tab, Dec 7: "there has to be a way to keep track of the size of a few hundred folders in real time without taking 0.6 GiB"; "we have a top level folder with maybe 1 or 2 levels below that we need to see ... the roots that we are tracking are what's important and we can get notifications from when new folder show up there or not".
 
 2026-12-01 18:37 EST
 

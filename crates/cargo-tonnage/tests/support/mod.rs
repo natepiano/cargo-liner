@@ -18,8 +18,12 @@ use std::time::Instant;
 use serde_json::Value;
 use tempfile::TempDir;
 
+mod namespace;
+pub(super) use namespace::kernel_predates_namespace_tmpfs_marks;
+pub(super) use namespace::user_mount_namespace;
+
 pub(super) const BINARY: &str = env!("CARGO_BIN_EXE_cargo-tonnage");
-pub(super) const KEEP_BYTES: u64 = 1;
+pub(super) const TRACKED_DEPTH: u8 = 2;
 pub(super) const RESPONSE_LIMIT: Duration = Duration::from_millis(800);
 const RETRY_INTERVAL: Duration = Duration::from_millis(2);
 
@@ -40,15 +44,22 @@ impl ServicePaths {
             drive,
             runtime,
         };
-        paths.write_settings(&paths.settings(KEEP_BYTES));
+        paths.write_settings(&paths.settings(TRACKED_DEPTH));
         paths
     }
 
-    pub(super) fn settings(&self, keep_bytes: u64) -> [(&'static str, String); 5] {
+    pub(super) fn settings(&self, depth: u8) -> [(&'static str, String); 6] {
         let quote_path = |path: &Path| serde_json::to_string(path).expect("quote a UTF-8 path");
         [
-            ("drives", format!("[{}]", quote_path(&self.drive))),
-            ("keep_bytes", keep_bytes.to_string()),
+            (
+                "roots",
+                format!(
+                    r#"[{{path = {}, depth = {depth}, follow = "index"}}]"#,
+                    quote_path(&self.drive)
+                ),
+            ),
+            ("measure_interval_seconds", "10".to_owned()),
+            ("measure_processor_share", "0.05".to_owned()),
             // Use the publication times from the README configuration sample.
             ("settle_seconds", "2".to_owned()),
             ("refresh_seconds", "60".to_owned()),
@@ -160,23 +171,14 @@ pub(super) fn parse_sizes(bytes: &[u8]) -> Value {
 }
 
 pub(super) fn single_drive<'a>(report: &'a Value, root: &Path) -> &'a Value {
-    let drives = report["drives"].as_array().expect("get the drive list");
+    let drives = report["roots"].as_array().expect("get the drive list");
     assert_eq!(drives.len(), 1, "{report}");
     let drive = &drives[0];
     assert_eq!(
-        drive["mount"],
+        drive["path"],
         root.to_str().expect("get the UTF-8 drive path")
     );
     drive
-}
-
-pub(super) fn user_mount_namespace(command: &Command) -> Command {
-    let mut namespace = Command::new("unshare");
-    namespace
-        .args(["-Urm", "--"])
-        .arg(command.get_program())
-        .args(command.get_args());
-    namespace
 }
 
 pub(super) fn can_unshare(test: &str) -> bool {
@@ -207,13 +209,4 @@ pub(super) fn traced(command: &Command, trace_path: &Path, options: &[&str]) -> 
 pub(super) fn mark_permission_error(error: &str) -> bool {
     error.starts_with("cannot mark the filesystem with fanotify:")
         && error.contains(&io::Error::from_raw_os_error(libc::EPERM).to_string())
-}
-
-pub(super) fn kernel_predates_namespace_tmpfs_marks() -> bool {
-    let system = rustix::system::uname();
-    let release = system.release().to_string_lossy();
-    let mut components = release.split(['.', '-']);
-    let major = components.next().and_then(|part| part.parse::<u32>().ok());
-    let minor = components.next().and_then(|part| part.parse::<u32>().ok());
-    matches!((major, minor), (Some(major), Some(minor)) if (major, minor) < (6, 16))
 }

@@ -6,7 +6,12 @@ use std::io::ErrorKind;
 use std::mem;
 use std::os::fd::AsRawFd;
 use std::os::fd::BorrowedFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
 
+use libc::O_CLOEXEC;
+use libc::O_DIRECTORY;
+use libc::O_PATH;
 use libc::c_int;
 use libc::c_uint;
 use rustix::io::Errno;
@@ -26,8 +31,9 @@ struct HandleTooLong {
 /// of a deleted file has a different [`FileHandle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FileHandle {
-    kind:  c_int,
-    bytes: [u8; HANDLE_BYTES as usize],
+    kind:   c_int,
+    length: c_uint,
+    bytes:  [u8; HANDLE_BYTES as usize],
 }
 
 impl FileHandle {
@@ -50,12 +56,47 @@ impl FileHandle {
             .get_mut(..handle.len())
             .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, "a file handle is too long"))?;
         destination.copy_from_slice(handle);
-        Ok(Self { kind, bytes })
+        let length = c_uint::try_from(handle.len()).map_err(io::Error::other)?;
+        Ok(Self {
+            kind,
+            length,
+            bytes,
+        })
     }
 
     /// The handle of the open file `fd`.
     pub(crate) fn of_open(fd: BorrowedFd<'_>) -> io::Result<Self> {
         read_handle(fd, c"", libc::AT_EMPTY_PATH)
+    }
+
+    /// Open a directory for path lookup on the filesystem of `mount`.
+    #[allow(
+        unsafe_code,
+        reason = "open_by_handle_at resolves fanotify directory handles"
+    )]
+    pub(crate) fn open_directory(self, mount: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+        let mut handle = HandleBuffer {
+            header: libc::file_handle {
+                handle_bytes: self.length,
+                handle_type:  self.kind,
+                f_handle:     [],
+            },
+            bytes:  self.bytes,
+        };
+        // SAFETY: The mount is live, the header describes initialized bytes, and success gives one
+        // new fd.
+        unsafe {
+            let fd = libc::open_by_handle_at(
+                mount.as_raw_fd(),
+                (&raw mut handle).cast(),
+                O_PATH | O_DIRECTORY | O_CLOEXEC,
+            );
+            if fd >= 0 {
+                Ok(OwnedFd::from_raw_fd(fd))
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
     }
 }
 
@@ -98,8 +139,9 @@ fn read_handle(folder: BorrowedFd<'_>, name: &CStr, flags: c_int) -> io::Result<
     };
     if status == 0 {
         return Ok(FileHandle {
-            kind:  handle_buffer.header.handle_type,
-            bytes: handle_buffer.bytes,
+            kind:   handle_buffer.header.handle_type,
+            length: handle_buffer.header.handle_bytes,
+            bytes:  handle_buffer.bytes,
         });
     }
     let error = io::Error::last_os_error();

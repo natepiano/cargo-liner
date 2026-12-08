@@ -22,6 +22,8 @@ use crate::file_handle::FileHandle;
 use crate::folder_contents::FolderContents;
 use crate::folder_contents::LinkedName;
 use crate::folder_contents::Subfolder;
+use crate::output::UnixSeconds;
+use crate::roots::Depth;
 
 /// A folder of a [`FolderTree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -41,6 +43,21 @@ enum LastScan {
     In(WalkNumber),
 }
 
+/// The most recent read that contributed to this folder's size.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FolderRead {
+    Unread,
+    ReadAt(UnixSeconds),
+}
+
+/// The current tree entry for a tracked folder.
+pub(crate) struct TrackedSize {
+    pub(crate) path:   PathBuf,
+    pub(crate) handle: FileHandle,
+    pub(crate) bytes:  u64,
+    pub(crate) read:   FolderRead,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Place {
     Root,
@@ -55,6 +72,7 @@ struct Folder {
     place:        Place,
     file_handle:  FileHandle,
     last_scan:    LastScan,
+    size_read:    FolderRead,
     /// The blocks of the folder and of each of its files with one name.
     own_bytes:    u64,
     /// The sorted inode numbers of the files with one name.
@@ -121,6 +139,7 @@ impl FolderTree {
             place: Place::Root,
             file_handle,
             last_scan: LastScan::Never,
+            size_read: FolderRead::Unread,
             own_bytes: 0,
             total_bytes: 0,
             children: Vec::new(),
@@ -183,6 +202,7 @@ impl FolderTree {
         id: FolderId,
         contents: FolderContents,
         kind: ScanKind,
+        at: UnixSeconds,
     ) -> Vec<FolderId> {
         let Some(folder) = self.folders.get_mut(id.0) else {
             return Vec::new();
@@ -195,7 +215,7 @@ impl FolderTree {
         } else {
             self.shrink(id, before - contents.own_bytes);
         }
-        self.apply_links(id, &contents.links);
+        self.apply_links(id, &contents.links, at);
         let mut due = self.apply_subfolders(id, contents.subfolders);
         if matches!(kind, ScanKind::Change) {
             due.extend(contents.links.iter().filter_map(|link| {
@@ -206,7 +226,20 @@ impl FolderTree {
                 }
             }));
         }
+        self.note_size_read(id, at);
         due
+    }
+
+    fn note_size_read(&mut self, id: FolderId, at: UnixSeconds) {
+        let mut next = id;
+        while let Some(folder) = self.folders.get_mut(next.0) {
+            folder.size_read = FolderRead::ReadAt(at);
+            if let Place::Under(parent) = folder.place {
+                next = parent;
+            } else {
+                break;
+            }
+        }
     }
 
     fn single_name_folder(&self, inode: u64) -> Option<FolderId> {
@@ -264,31 +297,68 @@ impl FolderTree {
         }
     }
 
+    /// Read the current sizes to the configured depth without visiting deeper folders.
+    pub(crate) fn tracked_sizes(&self, depth: Depth) -> Vec<TrackedSize> {
+        self.selected_sizes(|path, _| depth.tracks(path))
+    }
+
+    /// The charged path of each linked inode that has a name outside this tree.
+    pub(crate) fn outside_charges(&self) -> impl Iterator<Item = (FileHandle, PathBuf, u64)> + '_ {
+        self.link_table
+            .outside_charges()
+            .filter_map(|(handle, holder, bytes)| match self.location(holder) {
+                Location::Reachable { path, .. } => Some((handle, path, bytes)),
+                Location::Detached | Location::Gone => None,
+            })
+    }
+
+    #[cfg(test)]
     /// Each folder of `keep_bytes` or more with its size, and always the root.
     pub(crate) fn folders_of(&self, keep_bytes: u64) -> Vec<(PathBuf, u64)> {
+        self.selected_sizes(|_, bytes| bytes >= keep_bytes)
+            .into_iter()
+            .map(|entry| (entry.path, entry.bytes))
+            .collect()
+    }
+
+    fn selected_sizes(&self, keep: impl Fn(&Path, u64) -> bool) -> Vec<TrackedSize> {
         let mut kept = Vec::new();
         let mut pending = vec![(self.root, PathBuf::new())];
         while let Some((id, parent)) = pending.pop() {
             let Some(folder) = self.folders.get(id.0) else {
                 continue;
             };
-            if id != self.root && folder.total_bytes < keep_bytes {
-                continue;
-            }
             let path = parent.join(&*folder.name);
+            if id != self.root {
+                let root = self
+                    .folders
+                    .get(self.root.0)
+                    .map(|folder| Path::new(&folder.name));
+                if let Some(root) = root
+                    && let Ok(relative) = path.strip_prefix(root)
+                    && !keep(relative, folder.total_bytes)
+                {
+                    continue;
+                }
+            }
             for &child in &folder.children {
                 pending.push((child, path.clone()));
             }
-            kept.push((path, folder.total_bytes));
+            kept.push(TrackedSize {
+                path,
+                handle: folder.file_handle,
+                bytes: folder.total_bytes,
+                read: folder.size_read,
+            });
         }
         kept
     }
 
-    fn apply_links(&mut self, id: FolderId, names: &[LinkedName]) {
+    fn apply_links(&mut self, id: FolderId, names: &[LinkedName], at: UnixSeconds) {
         let mut links = Vec::with_capacity(names.len());
         for name in names {
             let (link, change) = self.link_table.read(name);
-            self.settle(&change);
+            self.settle(&change, at);
             links.push(link);
         }
         links.sort_unstable();
@@ -299,11 +369,11 @@ impl FolderTree {
         let before = mem::replace(&mut folder.links, links.clone());
         for link in missing_from(&before, &links) {
             let change = self.link_table.hold(link, id);
-            self.settle(&change);
+            self.settle(&change, at);
         }
         for link in missing_from(&links, &before) {
             let change = self.link_table.release(link, id);
-            self.settle(&change);
+            self.settle(&change, at);
         }
     }
 
@@ -349,6 +419,7 @@ impl FolderTree {
                     place:        Place::Detached(self.sweep),
                     file_handle:  subfolder.file_handle,
                     last_scan:    LastScan::Never,
+                    size_read:    FolderRead::Unread,
                     own_bytes:    0,
                     total_bytes:  0,
                     children:     Vec::new(),
@@ -438,6 +509,7 @@ impl FolderTree {
 
     /// Remove the folder `id` with its subtree and its hard-link names.
     fn remove(&mut self, id: FolderId) {
+        let at = UnixSeconds::now();
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             let Some(folder) = self.folders.remove(id.0) else {
@@ -446,21 +518,27 @@ impl FolderTree {
             self.by_handle.remove(&folder.file_handle);
             for &link in &folder.links {
                 let change = self.link_table.release(link, id);
-                self.settle(&change);
+                self.settle(&change, at);
             }
             pending.extend(folder.children);
         }
     }
 
-    fn settle(&mut self, change: &ChargeChange) {
+    fn settle(&mut self, change: &ChargeChange, at: UnixSeconds) {
         if change.before == change.after {
             return;
         }
         if let Charge::Folder { folder, bytes } = change.before {
             self.shrink(folder, bytes);
+            if bytes != 0 {
+                self.note_size_read(folder, at);
+            }
         }
         if let Charge::Folder { folder, bytes } = change.after {
             self.grow(folder, bytes);
+            if bytes != 0 {
+                self.note_size_read(folder, at);
+            }
         }
     }
 
