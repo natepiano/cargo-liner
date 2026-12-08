@@ -5,7 +5,6 @@ mod github_pull_requests;
 mod github_quota_state;
 mod github_transport;
 mod quota_refresh;
-mod rate_limit_disposition;
 mod service_recovery;
 mod service_signal;
 
