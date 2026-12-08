@@ -12,7 +12,7 @@ use crate::http::client::workflow_runs::GhRun;
 use crate::http::constants::GITHUB_GRAPHQL_DATA_KEY;
 use crate::http::constants::GITHUB_PR_PAGE_SIZE;
 
-pub(crate) type GitHubJobsAndMeta = (HashMap<u64, Vec<GqlCheckRun>>, RepoMetadataAvailability);
+pub(crate) type JobsAndMetaBatch = (HashMap<u64, Vec<GqlCheckRun>>, RepoMetadataAvailability);
 
 impl HttpClient {
     /// Fetch job details and repository metadata in one GraphQL request.
@@ -21,7 +21,7 @@ impl HttpClient {
         owner: &str,
         repo: &str,
         runs: &[&GhRun],
-    ) -> HttpOutcome<GitHubJobsAndMeta> {
+    ) -> HttpOutcome<JobsAndMetaBatch> {
         let query = jobs_and_meta_query(owner, repo, runs);
         let (body, signal) = self.github_graphql_async(&query).await;
         (body.as_deref().and_then(parse_jobs_and_meta), signal)
@@ -33,7 +33,7 @@ impl HttpClient {
         owner: &str,
         repo: &str,
         runs: &[&GhRun],
-    ) -> HttpOutcome<GitHubJobsAndMeta> {
+    ) -> HttpOutcome<JobsAndMetaBatch> {
         self.handle
             .block_on(self.batch_fetch_jobs_and_meta_async(owner, repo, runs))
     }
@@ -61,7 +61,7 @@ fn jobs_and_meta_query(owner: &str, repo: &str, runs: &[&GhRun]) -> String {
     format!("{{ {} }}", parts.join(" "))
 }
 
-fn parse_jobs_and_meta(body: &[u8]) -> Option<GitHubJobsAndMeta> {
+fn parse_jobs_and_meta(body: &[u8]) -> Option<JobsAndMetaBatch> {
     let json: Value = serde_json::from_slice(body).ok()?;
     let data = json.get(GITHUB_GRAPHQL_DATA_KEY)?;
     let metadata = repo_metadata::decode_repo_metadata(data);
