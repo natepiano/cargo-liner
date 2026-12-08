@@ -1,12 +1,13 @@
 mod connection;
 mod crates_io;
-mod github_actions;
+mod github_jobs_and_meta;
 mod github_pull_requests;
 mod github_quota_state;
 mod github_transport;
 mod quota_refresh;
 mod service_recovery;
 mod service_signal;
+mod workflow_runs;
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -16,6 +17,8 @@ use reqwest::Client;
 use tokio::runtime::Handle;
 
 use self::connection::ProxyPolicy;
+pub(crate) use self::github_jobs_and_meta::GqlCheckRun;
+pub(crate) use self::github_jobs_and_meta::RepoMetadataAvailability;
 use self::github_pull_requests::GqlPullRequestNode;
 use self::github_quota_state::GithubQuotaState;
 pub(crate) use self::service_recovery::ServiceRecovery;
@@ -23,6 +26,8 @@ pub(super) use self::service_signal::HttpOutcome;
 pub(crate) use self::service_signal::ServiceKind;
 pub(crate) use self::service_signal::ServiceSignal;
 pub(super) use self::service_signal::classify_network_error;
+pub(crate) use self::workflow_runs::GhRun;
+pub(crate) use self::workflow_runs::WorkflowRunWindow;
 use super::GithubAuthentication;
 use super::constants::GITHUB_PR_PAGE_CAP;
 use super::github_auth::GithubAuth;
