@@ -5,7 +5,6 @@ use super::command::LintCommand;
 use super::command::LintCommandDuration;
 use super::command::LintCommandExitCode;
 use super::command::LintCommandStatus;
-use super::paths;
 use crate::config::LintCommandConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -90,7 +89,7 @@ impl LintRun {
     /// `started_at` keeps the original timestamp.
     pub(super) fn pending(commands: &[LintCommandConfig], started_at: String) -> Self {
         Self {
-            run_id: paths::sanitize_run_id(&started_at),
+            run_id: tui_pane::ascii_filename_component(&started_at),
             started_at,
             finished_at: LintRunFinishTime::NotRecorded,
             duration_ms: LintRunDuration::NotRecorded,

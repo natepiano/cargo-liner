@@ -12,6 +12,7 @@ mod paths;
 mod pause;
 mod reclaim;
 mod run;
+mod run_lock;
 mod runs;
 mod runtime;
 mod startup_lint;

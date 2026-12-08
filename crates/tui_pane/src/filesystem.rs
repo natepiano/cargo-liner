@@ -27,6 +27,22 @@ pub fn total_bytes_under(root: &Path) -> u64 {
         .sum()
 }
 
+/// Keep ASCII letters, digits, hyphens, periods, and underscores.
+/// Replace each other character with a hyphen.
+#[must_use]
+pub fn ascii_filename_component(value: &str) -> String {
+    value
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '.' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
 /// Keep ASCII letters, digits, hyphens, and underscores.
 /// Replace each other character with a hyphen, then trim edge hyphens.
 /// The result can be empty. This filter permits names reserved by some platforms.
@@ -52,6 +68,18 @@ pub fn ascii_trimmed_filename_stem(value: &str) -> String {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_filename_component_replaces_disallowed_characters() {
+        // `ascii_filename_component` replaces colons with hyphens because Windows paths forbid
+        // colons. It keeps the digits, periods, and existing hyphens so the timestamp still
+        // identifies the run.
+        assert_eq!(
+            ascii_filename_component("2026-05-25T17:20:44.592-04:00"),
+            "2026-05-25T17-20-44.592-04-00"
+        );
+        assert_eq!(ascii_filename_component("run-abc"), "run-abc");
+    }
 
     #[test]
     fn metadata_errors_return_zero_and_files_report_their_length() {
