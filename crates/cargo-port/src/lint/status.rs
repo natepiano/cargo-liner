@@ -4,7 +4,6 @@ use std::path::Path;
 use chrono::DateTime;
 use chrono::FixedOffset;
 use chrono::Utc;
-use tui_pane::parse_rfc3339_timestamp;
 
 use super::artifacts;
 use super::artifacts::LatestLintRecord;
@@ -12,8 +11,10 @@ use super::paths;
 use super::run::LintRun;
 #[cfg(test)]
 use super::run::LintRunDuration;
+#[cfg(test)]
 use super::run::LintRunFinishTime;
 use super::run::LintRunStatus;
+use super::run::LintRunTimestamp;
 use crate::config;
 
 /// Whether a live lint command is making progress or is stopped waiting for a
@@ -139,12 +140,7 @@ fn read_status_from_path(path: &Path) -> LintStatus {
 }
 
 pub(super) fn parse_run(run: &LintRun) -> LintStatus {
-    let timestamp = match &run.finished_at {
-        LintRunFinishTime::Recorded(value) => parse_rfc3339_timestamp(value).ok(),
-        LintRunFinishTime::NotRecorded => None,
-    }
-    .or_else(|| parse_rfc3339_timestamp(&run.started_at).ok());
-    let Some(ts) = timestamp else {
+    let LintRunTimestamp::Recorded(ts) = run.effective_timestamp() else {
         return LintStatus::NoLog;
     };
 

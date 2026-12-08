@@ -31,14 +31,29 @@ mod tests {
     use super::retained_cache_usage_under;
     use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::history::records;
+    use crate::lint::run::LintRun;
+    use crate::lint::run::LintRunDuration;
+    use crate::lint::run::LintRunFinishTime;
     use crate::lint::run::LintRunStatus;
     use crate::lint::runtime;
+
+    fn run(status: LintRunStatus) -> LintRun {
+        LintRun {
+            run_id: "run-1".to_string(),
+            started_at: "2026-03-30T14:22:01-05:00".to_string(),
+            finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
+            duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
+            status,
+            commands: Vec::new(),
+            archive_bytes: 0,
+        }
+    }
 
     #[test]
     fn retained_cache_usage_counts_latest_and_history_bytes() {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
-        let completed = records::run(LintRunStatus::Passed);
+        let completed = run(LintRunStatus::Passed);
 
         runtime::write_latest_under(cache_dir.path(), project_dir.path(), &completed)
             .expect("write latest");
