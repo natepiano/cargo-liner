@@ -4,18 +4,16 @@ use std::fs::File;
 use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
-use std::io::Write;
 use std::path::Path;
 
 use tui_pane::file_size_or_zero;
-use tui_pane::parse_rfc3339_timestamp;
 use tui_pane::total_bytes_under;
-use walkdir::WalkDir;
 
-use crate::constants::LINTS_HISTORY_JSONL;
+use super::prunable_run;
+use crate::lint::artifacts;
 use crate::lint::cache_size_index;
 use crate::lint::run::LintRun;
-use crate::lint::run::LintRunFinishTime;
+use crate::lint::run::LintRunTimestamp;
 use crate::project::AbsolutePath;
 
 /// The byte budget for retained lint artifacts.
@@ -59,83 +57,11 @@ impl PruningProgress {
     }
 }
 
-/// A single run in a single history file, with enough context to remove it
-/// and its archived output directory.
-#[derive(Debug)]
-struct PrunableRun {
-    history_path:      AbsolutePath,
-    line_index:        usize,
-    sort_key:          i64,
-    run_id:            String,
-    /// Project cache directory containing `runs/{run_id}/` archives.
-    project_cache_dir: AbsolutePath,
-}
-
 fn history_line_sort_key(run: &LintRun) -> i64 {
-    match &run.finished_at {
-        LintRunFinishTime::Recorded(value) => parse_rfc3339_timestamp(value).ok(),
-        LintRunFinishTime::NotRecorded => None,
+    match run.effective_timestamp() {
+        LintRunTimestamp::Recorded(timestamp) => timestamp.timestamp_millis(),
+        LintRunTimestamp::Unavailable => i64::MIN,
     }
-    .or_else(|| parse_rfc3339_timestamp(&run.started_at).ok())
-    .map_or(i64::MIN, |timestamp| timestamp.timestamp_millis())
-}
-
-/// Collect all runs across all history files, paired with their archive
-/// output directory.
-fn collect_prunable_runs(cache_root: &Path) -> io::Result<Vec<PrunableRun>> {
-    let mut runs = Vec::new();
-
-    for history_pb in WalkDir::new(cache_root)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file())
-        .filter(|entry| entry.file_name() == LINTS_HISTORY_JSONL)
-        .map(walkdir::DirEntry::into_path)
-    {
-        let history_path = AbsolutePath::from(history_pb);
-        let project_cache_dir = history_path
-            .parent()
-            .map_or_else(|| "/".into(), AbsolutePath::from);
-
-        let file = File::open(&*history_path)?;
-        let reader = BufReader::new(file);
-        for (line_index, line) in reader.lines().enumerate() {
-            let line = line?;
-            let Ok(run) = serde_json::from_str::<LintRun>(&line) else {
-                continue;
-            };
-            runs.push(PrunableRun {
-                history_path: history_path.clone(),
-                line_index,
-                sort_key: history_line_sort_key(&run),
-                run_id: run.run_id,
-                project_cache_dir: project_cache_dir.clone(),
-            });
-        }
-    }
-
-    Ok(runs)
-}
-
-fn rewrite_history_file(path: &Path, kept_indices: &[usize]) -> io::Result<()> {
-    if kept_indices.is_empty() {
-        match std::fs::remove_file(path) {
-            Ok(()) | Err(_) => return Ok(()),
-        }
-    }
-
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let all_lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
-
-    let tmp_path = path.with_extension("jsonl.tmp");
-    let mut out = File::create(&tmp_path)?;
-    for &index in kept_indices {
-        if let Some(line) = all_lines.get(index) {
-            writeln!(out, "{line}")?;
-        }
-    }
-    std::fs::rename(tmp_path, path)
 }
 
 /// Remove the oldest complete runs (history line + archived output directory)
@@ -159,7 +85,7 @@ pub(super) fn prune_runs_under(
     }
 
     let mut total_bytes = bytes_before;
-    let mut runs = collect_prunable_runs(cache_root)?;
+    let mut runs = prunable_run::collect_prunable_runs(cache_root, history_line_sort_key)?;
     if runs.is_empty() {
         return Ok(PruneStats::default());
     }
@@ -235,7 +161,7 @@ pub(super) fn prune_runs_under(
         // Subtract `file_before - file_after` after `rewrite_history_file` from
         // `total_bytes` to account for deleted history lines.
         let file_before = file_size_or_zero(history_path.as_path());
-        rewrite_history_file(history_path, &kept)?;
+        artifacts::rewrite_history_file(history_path, &kept)?;
         let file_after = file_size_or_zero(history_path.as_path());
         total_bytes = total_bytes.saturating_sub(file_before.saturating_sub(file_after));
     }
@@ -255,6 +181,18 @@ mod tests {
     use crate::lint::history::records;
     use crate::lint::paths;
 
+    fn archive_run_with_logs(
+        cache_root: &Path,
+        project_root: &Path,
+        run_id: &str,
+        started_at: &str,
+        content: &str,
+    ) -> LintRun {
+        let run = archive::run_with_commands(run_id, started_at);
+        archive::write_fake_logs(cache_root, project_root, content);
+        archive::archive_run_output(cache_root, project_root, &run).expect("archive run")
+    }
+
     fn append_archived_run(
         cache_root: &Path,
         project_root: &Path,
@@ -270,7 +208,7 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
 
-        let older = archive::archive_run_with_logs(
+        let older = archive_run_with_logs(
             cache_dir.path(),
             project_dir.path(),
             "run-older",
@@ -284,7 +222,7 @@ mod tests {
             CacheRetentionPolicy::Unlimited,
         );
 
-        let newer = archive::archive_run_with_logs(
+        let newer = archive_run_with_logs(
             cache_dir.path(),
             project_dir.path(),
             "run-newer",
@@ -332,7 +270,7 @@ mod tests {
         let project_a = tempfile::tempdir().expect("tempdir");
         let project_b = tempfile::tempdir().expect("tempdir");
 
-        let old_a = archive::archive_run_with_logs(
+        let old_a = archive_run_with_logs(
             cache_dir.path(),
             project_a.path(),
             "run-old-a",
@@ -346,7 +284,7 @@ mod tests {
             CacheRetentionPolicy::Unlimited,
         );
 
-        let new_b = archive::archive_run_with_logs(
+        let new_b = archive_run_with_logs(
             cache_dir.path(),
             project_b.path(),
             "run-new-b",
@@ -390,7 +328,7 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
 
-        let completed = archive::archive_run_with_logs(
+        let completed = archive_run_with_logs(
             cache_dir.path(),
             project_dir.path(),
             "run-keep",
@@ -422,7 +360,7 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
 
-        let older = archive::archive_run_with_logs(
+        let older = archive_run_with_logs(
             cache_dir.path(),
             project_dir.path(),
             "run-older",
@@ -436,7 +374,7 @@ mod tests {
             CacheRetentionPolicy::Unlimited,
         );
 
-        let newer = archive::archive_run_with_logs(
+        let newer = archive_run_with_logs(
             cache_dir.path(),
             project_dir.path(),
             "run-newer",
@@ -464,7 +402,7 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
 
-        let older = archive::archive_run_with_logs(
+        let older = archive_run_with_logs(
             cache_dir.path(),
             project_dir.path(),
             "run-older",
@@ -480,7 +418,7 @@ mod tests {
 
         // `huge_content` makes the `newer` run's archived logs exceed the cache budget.
         let huge_content = "x".repeat(10_000);
-        let newer = archive::archive_run_with_logs(
+        let newer = archive_run_with_logs(
             cache_dir.path(),
             project_dir.path(),
             "run-newer",
@@ -519,7 +457,7 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
 
-        let completed = archive::archive_run_with_logs(
+        let completed = archive_run_with_logs(
             cache_dir.path(),
             project_dir.path(),
             "run-keep",
