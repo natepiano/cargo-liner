@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::graphql_input;
+use super::support;
 use crate::project::PullRequestGoneReason;
 
 #[derive(Deserialize)]
@@ -63,8 +63,8 @@ pub(in crate::http::client) fn pull_request_status_query(
     repo: &str,
     number: u32,
 ) -> String {
-    let owner = graphql_input::graphql_string(owner);
-    let repo = graphql_input::graphql_string(repo);
+    let owner = support::graphql_string(owner);
+    let repo = support::graphql_string(repo);
     format!(
         "{{ repository(owner: {owner}, name: {repo}) {{ pullRequest(number: {number}) \
          {{ merged closed baseRefName }} }} }}"

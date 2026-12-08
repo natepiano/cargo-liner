@@ -1,6 +1,6 @@
-mod graphql_input;
 mod search;
 mod status;
+mod support;
 mod viewer;
 
 pub(super) use search::GqlPullRequestNode;
