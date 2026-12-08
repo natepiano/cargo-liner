@@ -1,3 +1,5 @@
+use chrono::Utc;
+
 use crate::ci::CiRun;
 use crate::ci::OwnerRepo;
 
@@ -171,6 +173,33 @@ pub(crate) enum PullRequestState {
 }
 
 impl PullRequestState {
+    pub(crate) fn from_github_status(
+        is_draft: bool,
+        review_decision: Option<&str>,
+        merge_state_status: Option<&str>,
+    ) -> Self {
+        if is_draft {
+            return Self::Draft;
+        }
+        if review_decision == Some("CHANGES_REQUESTED") {
+            return Self::ChangesRequested;
+        }
+        match merge_state_status {
+            Some("UNSTABLE") => return Self::ChecksFailing,
+            Some("BLOCKED" | "DIRTY" | "HAS_HOOKS") => return Self::Blocked,
+            Some("BEHIND") => return Self::Behind,
+            _ => {},
+        }
+        match review_decision {
+            Some("REVIEW_REQUIRED") => Self::ReviewRequired,
+            Some("APPROVED") => Self::Approved,
+            _ => match merge_state_status {
+                Some("CLEAN") | None => Self::Ready,
+                Some(_) => Self::Unknown,
+            },
+        }
+    }
+
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Draft => "draft",
@@ -228,6 +257,25 @@ pub(crate) struct ProjectPrInfo {
     pub owner_repo:     OwnerRepo,
 }
 
+impl ProjectPrInfo {
+    pub(crate) fn new(
+        open: Vec<PullRequestInfo>,
+        default_branch: String,
+        completeness: PullRequestCompleteness,
+        viewer_login: String,
+        owner_repo: OwnerRepo,
+    ) -> Self {
+        Self {
+            open,
+            default_branch,
+            fetched_at: Utc::now().format("%+").to_string(),
+            completeness,
+            viewer_login,
+            owner_repo,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ProjectPrUnavailable {
     pub reason:     PullRequestUnavailableReason,
@@ -276,6 +324,18 @@ pub(crate) enum PullRequestGoneReason {
     Closed,
     Missing,
     Unknown,
+}
+
+impl PullRequestGoneReason {
+    pub(crate) fn from_github_status(merged: bool, closed: bool, base: String) -> Self {
+        if merged {
+            Self::Merged { base }
+        } else if closed {
+            Self::Closed
+        } else {
+            Self::Unknown
+        }
+    }
 }
 
 /// A single language entry in the language statistics breakdown.
