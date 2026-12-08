@@ -2,26 +2,26 @@ use reqwest::Client;
 use reqwest::header::HeaderMap;
 use serde_json::Value;
 
-use crate::http::client;
-use crate::http::client::HttpOutcome;
-use crate::http::client::ServiceKind;
-use crate::http::client::ServiceSignal;
-use crate::http::constants::ACCEPT_HEADER;
-use crate::http::constants::AUTHORIZATION_HEADER;
-use crate::http::constants::GITHUB_CORE_BUCKET;
-use crate::http::constants::GITHUB_CORE_RATE_LIMIT_CAP;
-use crate::http::constants::GITHUB_GRAPHQL_BUCKET;
-use crate::http::constants::GITHUB_JSON_MEDIA_TYPE;
-use crate::http::constants::RATE_LIMIT_LIMIT_HEADER;
-use crate::http::constants::RATE_LIMIT_LIMIT_KEY;
-use crate::http::constants::RATE_LIMIT_REMAINING_HEADER;
-use crate::http::constants::RATE_LIMIT_REMAINING_KEY;
-use crate::http::constants::RATE_LIMIT_RESET_HEADER;
-use crate::http::constants::RATE_LIMIT_RESET_KEY;
-use crate::http::constants::RATE_LIMIT_RESOURCE_HEADER;
-use crate::http::constants::RATE_LIMIT_RESOURCES_KEY;
-use crate::http::constants::RATE_LIMIT_USED_HEADER;
-use crate::http::constants::RATE_LIMIT_USED_KEY;
+use super::client;
+use super::client::HttpOutcome;
+use super::client::ServiceKind;
+use super::client::ServiceSignal;
+use super::constants::ACCEPT_HEADER;
+use super::constants::AUTHORIZATION_HEADER;
+use super::constants::GITHUB_CORE_BUCKET;
+use super::constants::GITHUB_CORE_RATE_LIMIT_CAP;
+use super::constants::GITHUB_GRAPHQL_BUCKET;
+use super::constants::GITHUB_JSON_MEDIA_TYPE;
+use super::constants::RATE_LIMIT_LIMIT_HEADER;
+use super::constants::RATE_LIMIT_LIMIT_KEY;
+use super::constants::RATE_LIMIT_REMAINING_HEADER;
+use super::constants::RATE_LIMIT_REMAINING_KEY;
+use super::constants::RATE_LIMIT_RESET_HEADER;
+use super::constants::RATE_LIMIT_RESET_KEY;
+use super::constants::RATE_LIMIT_RESOURCE_HEADER;
+use super::constants::RATE_LIMIT_RESOURCES_KEY;
+use super::constants::RATE_LIMIT_USED_HEADER;
+use super::constants::RATE_LIMIT_USED_KEY;
 
 /// a single rate-limit bucket. `reset_at` is a Unix epoch
 /// timestamp; `None` means the response did not include a reset header.
@@ -191,11 +191,11 @@ mod tests {
     use super::RateLimitBucket;
     use super::parse_rate_limit_headers;
     use super::parse_rate_limit_response;
-    use crate::http::rate_limit;
+    use crate::http::support;
 
     #[test]
     fn rate_limit_headers_core_bucket_parsed() {
-        let headers = rate_limit::header_map(&[
+        let headers = support::header_map(&[
             ("x-ratelimit-resource", "core"),
             ("x-ratelimit-limit", "5000"),
             ("x-ratelimit-used", "42"),
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn rate_limit_headers_graphql_bucket_parsed() {
-        let headers = rate_limit::header_map(&[
+        let headers = support::header_map(&[
             ("x-ratelimit-resource", "graphql"),
             ("x-ratelimit-limit", "5000"),
             ("x-ratelimit-used", "12"),
@@ -225,13 +225,13 @@ mod tests {
 
     #[test]
     fn rate_limit_headers_missing_are_none() {
-        let headers = rate_limit::header_map(&[("x-ratelimit-resource", "core")]);
+        let headers = support::header_map(&[("x-ratelimit-resource", "core")]);
         assert!(parse_rate_limit_headers(&headers).is_none());
     }
 
     #[test]
     fn rate_limit_headers_unknown_bucket_is_none() {
-        let headers = rate_limit::header_map(&[
+        let headers = support::header_map(&[
             ("x-ratelimit-resource", "search"),
             ("x-ratelimit-limit", "30"),
             ("x-ratelimit-used", "0"),
