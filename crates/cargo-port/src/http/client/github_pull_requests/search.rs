@@ -1,13 +1,9 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::gql_pull_request_node::GqlPullRequestNode;
 use super::support;
-use crate::ci::OwnerRepo;
 use crate::http::constants::GITHUB_PR_PAGE_SIZE;
-use crate::project::ProjectPrInfo;
-use crate::project::PullRequestCompleteness;
-use crate::project::PullRequestInfo;
-use crate::project::PullRequestState;
 use crate::project::PullRequestUnavailableReason;
 
 #[derive(Deserialize)]
@@ -15,31 +11,6 @@ use crate::project::PullRequestUnavailableReason;
 pub(in crate::http::client) struct GqlPageInfo {
     pub(in crate::http::client) has_next_page: bool,
     pub(in crate::http::client) end_cursor:    Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GqlRepositoryOwner {
-    login: String,
-}
-
-#[derive(Deserialize)]
-struct GqlPullRequestHeadRepository {
-    name:  String,
-    owner: GqlRepositoryOwner,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(in crate::http::client) struct GqlPullRequestNode {
-    number:             u32,
-    title:              String,
-    url:                String,
-    is_draft:           bool,
-    review_decision:    Option<String>,
-    merge_state_status: Option<String>,
-    head_ref_name:      String,
-    base_ref_name:      String,
-    head_repository:    Option<GqlPullRequestHeadRepository>,
 }
 
 pub(in crate::http::client) struct GqlPullRequestPage {
@@ -125,41 +96,4 @@ pub(in crate::http::client) fn pull_requests_query(
          isDraft reviewDecision mergeStateStatus headRefName baseRefName \
          headRepository {{ name owner {{ login }} }} }} }} }} }}"
     )
-}
-
-pub(in crate::http::client) fn build_project_pr_info(
-    owner_repo: OwnerRepo,
-    viewer_login: String,
-    default_branch: String,
-    nodes: Vec<GqlPullRequestNode>,
-    pull_request_completeness: PullRequestCompleteness,
-) -> ProjectPrInfo {
-    ProjectPrInfo::new(
-        nodes.into_iter().map(pull_request_info_from_node).collect(),
-        default_branch,
-        pull_request_completeness,
-        viewer_login,
-        owner_repo,
-    )
-}
-
-fn pull_request_info_from_node(node: GqlPullRequestNode) -> PullRequestInfo {
-    let pull_request_state = PullRequestState::from_github_status(
-        node.is_draft,
-        node.review_decision.as_deref(),
-        node.merge_state_status.as_deref(),
-    );
-    PullRequestInfo {
-        number:     node.number,
-        title:      node.title,
-        url:        node.url,
-        state:      pull_request_state,
-        head:       node.head_ref_name,
-        head_owner: node
-            .head_repository
-            .as_ref()
-            .map(|repo| repo.owner.login.clone()),
-        head_repo:  node.head_repository.map(|repo| repo.name),
-        base:       node.base_ref_name,
-    }
 }
