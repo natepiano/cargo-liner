@@ -44,12 +44,58 @@ pub(crate) struct FolderContents {
     pub(crate) subfolders:   Vec<Subfolder>,
 }
 
+/// Selects the data to read from each entry.
+#[derive(Clone, Copy)]
+enum ReadPolicy {
+    Directories,
+    Blocks(SingleNames),
+}
+
+#[derive(Clone, Copy)]
+enum SingleNames {
+    CountBlocks,
+    RecordInode,
+}
+
+impl ReadPolicy {
+    const fn selects(self, kind: FileType) -> bool {
+        matches!(self, Self::Blocks(_)) || matches!(kind, FileType::Directory | FileType::Unknown)
+    }
+
+    /// Add a single-name file directly. Only other entries need a file handle.
+    fn records_handle(self, measured: &Statx, contents: &mut FolderContents) -> bool {
+        let Self::Blocks(names) = self else {
+            return false;
+        };
+        if measured.stx_nlink != 1 {
+            return true;
+        }
+        contents.own_bytes += bytes_of(measured);
+        if matches!(names, SingleNames::RecordInode) {
+            contents.single_names.push(measured.stx_ino);
+        }
+        false
+    }
+}
+
 impl FolderContents {
     /// Read each entry of the open folder `folder`.
     ///
     /// An entry that goes away during the read is not in the result. A subfolder on
     /// another device is not in the result.
     pub(crate) fn read(folder: BorrowedFd<'_>) -> io::Result<Self> {
+        Self::scan(folder, ReadPolicy::Blocks(SingleNames::RecordInode))
+    }
+
+    pub(crate) fn read_sizes(folder: BorrowedFd<'_>) -> io::Result<Self> {
+        Self::scan(folder, ReadPolicy::Blocks(SingleNames::CountBlocks))
+    }
+
+    pub(crate) fn read_subfolders(folder: BorrowedFd<'_>) -> io::Result<Vec<Subfolder>> {
+        Self::scan(folder, ReadPolicy::Directories).map(|contents| contents.subfolders)
+    }
+
+    fn scan(folder: BorrowedFd<'_>, policy: ReadPolicy) -> io::Result<Self> {
         let own = measure(folder, c"", AtFlags::EMPTY_PATH)?;
         let mut contents = Self {
             own_bytes:    bytes_of(&own),
@@ -65,6 +111,9 @@ impl FolderContents {
             if name == c"." || name == c".." {
                 continue;
             }
+            if !policy.selects(entry.file_type()) {
+                continue;
+            }
             let measured = match measure(folder, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(measured) => measured,
                 Err(Errno::NOENT) => continue,
@@ -72,12 +121,11 @@ impl FolderContents {
             };
             let is_folder =
                 FileType::from_raw_mode(measured.stx_mode.into()) == FileType::Directory;
-            if !is_folder && measured.stx_nlink == 1 {
-                contents.own_bytes += bytes_of(&measured);
-                contents.single_names.push(measured.stx_ino);
-                continue;
-            }
-            if is_folder && device_of(&measured) != device_of(&own) {
+            if is_folder {
+                if device_of(&measured) != device_of(&own) {
+                    continue;
+                }
+            } else if !policy.records_handle(&measured, &mut contents) {
                 continue;
             }
             let file_handle = match FileHandle::of(folder, name) {

@@ -11,37 +11,37 @@ pub(super) struct SizesFile<'a> {
     version:    u32,
     host:       &'a str,
     updated_at: UnixSeconds,
-    keep_bytes: u64,
-    drives:     &'a [DriveReport],
+    roots:      &'a [DriveReport],
 }
 
 impl<'a> SizesFile<'a> {
     pub(super) const fn new(
         host: &'a str,
         updated_at: UnixSeconds,
-        keep_bytes: u64,
-        drives: &'a [DriveReport],
+        roots: &'a [DriveReport],
     ) -> Self {
         Self {
             version: SIZES_FILE_VERSION,
             host,
             updated_at,
-            keep_bytes,
-            drives,
+            roots,
         }
     }
 }
 
 /// A time as whole seconds since 1970-01-01 UTC.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub(crate) struct UnixSeconds(u64);
 
 impl UnixSeconds {
-    pub(crate) fn now() -> Self {
+    pub(crate) fn now() -> Self { Self::from(SystemTime::now()) }
+}
+
+impl From<SystemTime> for UnixSeconds {
+    fn from(time: SystemTime) -> Self {
         Self(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
+            time.duration_since(SystemTime::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs()),
         )
     }
@@ -60,29 +60,38 @@ mod tests {
     use crate::output::DriveReport;
     use crate::output::DriveState;
     use crate::output::FolderSizes;
+    use crate::output::SizeSample;
     use crate::output::WalkHistory;
+    use crate::roots::Depth;
+    use crate::roots::FollowMode;
 
     fn report(state: DriveState) -> DriveReport {
         let mount = PathBuf::from("/build");
-        let folders = vec![(mount.clone(), 3_100), (mount.join("hana"), 900)];
+        let mut folders = FolderSizes::unread(&mount);
+        let measured_at = UnixSeconds(1_796_169_500);
+        folders.set(mount.join("hana"), SizeSample::indexed(900, measured_at));
+        folders.set(mount, SizeSample::indexed(3_100, measured_at));
         DriveReport {
+            depth: Depth::Children,
+            follow: FollowMode::Index,
             state,
-            folders: FolderSizes::from_tree(&mount, folders).expect("the mount is first"),
+            folders,
         }
     }
 
     fn json(state: DriveState) -> String {
         let drives = [report(state)];
-        let file = SizesFile::new("natedev", UnixSeconds(1_796_170_000), 256, &drives);
+        let file = SizesFile::new("natedev", UnixSeconds(1_796_170_000), &drives);
         serde_json::to_string(&file).expect("the file is written")
     }
 
     fn expected(drive: &str) -> String {
         format!(
             concat!(
-                r#"{{"version":1,"host":"natedev","updated_at":1796170000,"keep_bytes":256,"#,
-                r#""drives":[{{"mount":"/build",{}"#,
-                r#","folders":{{"/build":3100,"/build/hana":900}}}}]}}"#,
+                r#"{{"version":2,"host":"natedev","updated_at":1796170000,"#,
+                r#""roots":[{{"path":"/build","depth":1,"follow":"index",{}"#,
+                r#","folders":{{"/build":{{"bytes":3100,"measured_at":1796169500}},"#,
+                r#""/build/hana":{{"bytes":900,"measured_at":1796169500}}}}}}]}}"#,
             ),
             drive
         )

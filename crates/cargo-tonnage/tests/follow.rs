@@ -22,10 +22,12 @@ use std::time::Instant;
 use rustix::mount;
 use serde_json::Value;
 
-use self::support::KEEP_BYTES;
 use self::support::ServicePaths;
+use self::support::TRACKED_DEPTH;
 use self::support::TonnageProcess;
 
+#[path = "follow/measure.rs"]
+mod measure;
 mod support;
 
 const UPDATE_LIMIT: Duration = Duration::from_secs(5);
@@ -81,7 +83,7 @@ fn mark_error(record: &Value) -> &str {
 
 fn rewalk(paths: &ServicePaths) {
     let (status, stderr) =
-        support::exit_output(paths.command(&["rewalk"]).arg("--drive").arg(&paths.drive));
+        support::exit_output(paths.command(&["rewalk"]).arg("--root").arg(&paths.drive));
     assert!(status.success(), "{stderr}");
 }
 
@@ -238,7 +240,13 @@ fn du(root: &Path) -> FolderSizes {
                 bytes.parse::<u64>().expect("read the du size"),
             )
         })
-        .filter(|(path, bytes)| path == root || *bytes >= KEEP_BYTES)
+        .filter(|(path, _)| {
+            path.strip_prefix(root)
+                .expect("get the relative path")
+                .components()
+                .count()
+                <= usize::from(TRACKED_DEPTH)
+        })
         .collect()
 }
 
@@ -249,7 +257,12 @@ fn reported_sizes(drive: &Value) -> FolderSizes {
         .as_object()
         .expect("read the folder sizes")
         .iter()
-        .map(|(path, size)| (path.into(), size.as_u64().expect("read a folder size")))
+        .map(|(path, size)| {
+            (
+                path.into(),
+                size["bytes"].as_u64().expect("read a folder size"),
+            )
+        })
         .collect()
 }
 
@@ -269,7 +282,7 @@ fn follow_changes(parent: &Path, extra_check: impl FnOnce(&mut LiveDrive)) {
     paths.drive = parent.join("measured");
     let staging = parent.join("staging");
     fs::create_dir(&staging).expect("create a folder outside the measured drive");
-    paths.write_settings(&paths.settings(KEEP_BYTES));
+    paths.write_settings(&paths.settings(TRACKED_DEPTH));
 
     for lane in ["left", "right"] {
         let lane = paths.drive.join(lane);

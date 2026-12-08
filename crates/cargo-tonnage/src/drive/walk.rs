@@ -18,6 +18,7 @@ use crate::folder_tree::FolderLookup;
 use crate::folder_tree::FolderTree;
 use crate::folder_tree::Location;
 use crate::folder_tree::ScanKind;
+use crate::output::UnixSeconds;
 
 /// What is left of a [`Walk`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +97,18 @@ impl Walk {
             }
         }
         Ok(())
+    }
+
+    /// The subtrees that still have an unread descendant after the drain.
+    pub(super) fn incomplete_subtrees(&self, tree: &FolderTree) -> FxHashSet<PathBuf> {
+        self.unread
+            .keys()
+            .filter_map(|&id| match tree.location(id) {
+                Location::Reachable { path, .. } => Some(path),
+                Location::Detached | Location::Gone => None,
+            })
+            .flat_map(|path| path.ancestors().map(Path::to_path_buf).collect::<Vec<_>>())
+            .collect()
     }
 
     /// Scan the changed folders before the remaining steps of the full walk.
@@ -181,6 +194,7 @@ impl Walk {
 
     fn scan(&mut self, tree: &mut FolderTree, drive: &Drive, id: FolderId, kind: ScanKind) {
         let result = match tree.location(id) {
+            Location::Reachable { path, .. } if !drive.owns(&path) => return,
             Location::Reachable { path, file_handle } => read(drive, path, file_handle),
             Location::Detached => Err(FolderIssue::MovedOrRemoved),
             Location::Gone => {
@@ -191,7 +205,8 @@ impl Walk {
         match result {
             Ok(contents) => {
                 self.unread.remove(&id);
-                self.pending.extend(tree.apply(id, contents, kind));
+                self.pending
+                    .extend(tree.apply(id, contents, kind, UnixSeconds::now()));
             },
             Err(issue) => {
                 self.unread.insert(id, issue);
@@ -210,7 +225,7 @@ fn read(
         if FileHandle::of_open(folder.as_fd())? != file_handle {
             return Err(Errno::STALE.into());
         }
-        FolderContents::read(folder.as_fd())
+        FolderContents::read(folder.as_fd()).map(|contents| drive.owned_contents(&path, contents))
     })();
     contents.map_err(|source| match Errno::from_io_error(&source) {
         Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::AGAIN | Errno::STALE) => {
@@ -644,7 +659,7 @@ mod tests {
             watch.inject(change, now);
         }
         let batch = watch.take().expect("take the batch");
-        let ChangeBatch::Pending { folders, links } = batch else {
+        let ChangeBatch::Pending { folders, links, .. } = batch else {
             assert!(matches!(batch, ChangeBatch::Pending { .. }), "{batch:?}");
             return;
         };

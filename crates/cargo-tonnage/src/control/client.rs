@@ -12,8 +12,8 @@ use anyhow::Context;
 use thiserror::Error;
 
 use super::line;
-use super::request::MountWithNewlineError;
 use super::request::RewalkTarget;
+use super::request::RootWithNewlineError;
 use crate::config::Config;
 use crate::constants::ANSWER_ERROR_PREFIX;
 use crate::constants::ANSWER_OK;
@@ -36,7 +36,7 @@ enum RewalkError {
     #[error("{0}")]
     Refused(String),
     #[error(transparent)]
-    InvalidMount(#[from] MountWithNewlineError),
+    InvalidRoot(#[from] RootWithNewlineError),
 }
 
 /// Ask the service in `runtime_directory` to walk the drives in `target`.

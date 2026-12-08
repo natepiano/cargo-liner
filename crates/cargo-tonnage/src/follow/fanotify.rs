@@ -161,7 +161,16 @@ fn parse_handles(
     if mask & FAN_ONDIR != 0 {
         // A directory can have only its own FID, for example the root of a filesystem.
         if let Some(handle) = folder.or(file) {
-            change(Change::Folder(handle));
+            let changes_path = (MaskFlags::FAN_CREATE
+                | MaskFlags::FAN_DELETE
+                | MaskFlags::FAN_MOVED_FROM
+                | MaskFlags::FAN_MOVED_TO)
+                .bits();
+            if mask & changes_path != 0 {
+                change(Change::DirectoryEntry(handle));
+            } else {
+                change(Change::Folder(handle));
+            }
         }
     } else {
         if let Some(handle) = folder {

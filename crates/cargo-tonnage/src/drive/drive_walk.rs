@@ -6,6 +6,8 @@ use std::time::Instant;
 use rustc_hash::FxHashSet;
 
 use super::Drive;
+use super::index_samples::IndexRead;
+use super::index_samples::IndexSamples;
 use super::walk::Walk;
 use super::walk::WalkProgress;
 use super::worker::Reporter;
@@ -20,6 +22,16 @@ use crate::follow::WatchFailure;
 use crate::output::DriveState;
 use crate::output::WalkHistory;
 
+#[cfg(test)]
+#[path = "../../tests/support/namespace_test.rs"]
+mod namespace_test;
+#[cfg(test)]
+#[path = "../../tests/follow/index_rewalk.rs"]
+mod rewalk_test;
+#[cfg(test)]
+#[path = "../../tests/support/namespace.rs"]
+mod support;
+
 pub(super) enum WalkInterrupted {
     Lost(LostChanges),
     ReaderFailed(WatchFailure),
@@ -32,6 +44,7 @@ pub(super) struct DriveWalk<'a> {
     pub(super) tree:     &'a mut FolderTree,
     pub(super) watch:    &'a DriveWatch,
     pub(super) reporter: &'a Reporter,
+    pub(super) samples:  &'a mut IndexSamples,
     pub(super) history:  WalkHistory,
     pub(super) settle:   Duration,
 }
@@ -40,6 +53,8 @@ impl DriveWalk<'_> {
     pub(super) fn run(&mut self) -> Result<Walk, WalkInterrupted> {
         let mut walk = Walk::start(self.tree);
         let mut last_report = Instant::now();
+        #[cfg(test)]
+        rewalk_test::pause(self.history, |pauses| &pauses.before_root);
         self.scan(&mut walk, &mut last_report)?;
         walk.retry_refused();
         self.scan(&mut walk, &mut last_report)?;
@@ -53,6 +68,17 @@ impl DriveWalk<'_> {
     fn scan(&mut self, walk: &mut Walk, last_report: &mut Instant) -> Result<(), WalkInterrupted> {
         while walk.step(self.tree, self.drive) == WalkProgress::Working {
             let now = Instant::now();
+            if follow::settle_remaining(*last_report, now, self.settle).is_zero() {
+                let folders = self
+                    .samples
+                    .report(self.reporter, self.tree, IndexRead::Walking);
+                self.reporter
+                    .send(DriveState::walking(self.history), folders)
+                    .map_err(|Stopped| WalkInterrupted::Stopped)?;
+                #[cfg(test)]
+                rewalk_test::pause(self.history, |pauses| &pauses.after_root_report);
+                *last_report = now;
+            }
             let due = match self.watch.arrival() {
                 WatchArrival::Idle => false,
                 WatchArrival::ChangedAt(first) => {
@@ -62,12 +88,6 @@ impl DriveWalk<'_> {
             };
             if due {
                 self.apply(walk, self.watch.take())?;
-            }
-            if follow::settle_remaining(*last_report, now, self.settle).is_zero() {
-                self.reporter
-                    .send_tree(DriveState::walking(self.history), self.tree)
-                    .map_err(|Stopped| WalkInterrupted::Stopped)?;
-                *last_report = now;
             }
         }
         Ok(())
@@ -87,7 +107,7 @@ impl DriveWalk<'_> {
                     FxHashSet::default(),
                 );
             },
-            ChangeBatch::Pending { folders, links } => {
+            ChangeBatch::Pending { folders, links, .. } => {
                 walk.scan_batch(self.tree, self.drive, folders, links);
             },
             ChangeBatch::Lost(cause) => return Err(WalkInterrupted::Lost(cause)),

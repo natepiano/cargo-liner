@@ -6,17 +6,18 @@ use thiserror::Error;
 use crate::file_handle::FileHandle;
 
 /// A change from one fanotify group.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
     /// The folder needs a read.
     Folder(FileHandle),
+    DirectoryEntry(FileHandle),
     /// The folders with a name of this file may need a read.
     LinkedFile(FileHandle),
     Lost(LostChanges),
 }
 
 /// Why the drive needs another walk.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub(crate) enum LostChanges {
     #[error("fanotify queue overflow")]
     QueueOverflow,
@@ -24,13 +25,21 @@ pub(crate) enum LostChanges {
     MalformedBuffer(String),
 }
 
+/// Whether a directory name may have changed.
+#[derive(Debug)]
+pub(crate) enum DirectoryChanges {
+    Stable,
+    Entries(FxHashSet<FileHandle>),
+}
+
 /// The changes since the drive thread took its last batch.
 #[derive(Debug)]
 pub(crate) enum ChangeBatch {
     Empty,
     Pending {
-        folders: FxHashSet<FileHandle>,
-        links:   FxHashSet<FileHandle>,
+        folders:     FxHashSet<FileHandle>,
+        links:       FxHashSet<FileHandle>,
+        directories: DirectoryChanges,
     },
     Lost(LostChanges),
 }
@@ -44,13 +53,21 @@ pub(super) enum WaitingChanges {
 impl From<Change> for WaitingChanges {
     fn from(change: Change) -> Self {
         match change {
-            Change::Folder(handle) => Self::Pending(ChangedHandles {
-                folders: FxHashSet::from_iter([handle]),
-                links:   FxHashSet::default(),
-            }),
+            Change::Folder(handle) | Change::DirectoryEntry(handle) => {
+                Self::Pending(ChangedHandles {
+                    folders:     FxHashSet::from_iter([handle]),
+                    links:       FxHashSet::default(),
+                    directories: if matches!(change, Change::DirectoryEntry(_)) {
+                        DirectoryChanges::Entries(FxHashSet::from_iter([handle]))
+                    } else {
+                        DirectoryChanges::Stable
+                    },
+                })
+            },
             Change::LinkedFile(handle) => Self::Pending(ChangedHandles {
-                folders: FxHashSet::default(),
-                links:   FxHashSet::from_iter([handle]),
+                folders:     FxHashSet::default(),
+                links:       FxHashSet::from_iter([handle]),
+                directories: DirectoryChanges::Stable,
             }),
             Change::Lost(cause) => Self::Lost(cause),
         }
@@ -66,6 +83,18 @@ impl WaitingChanges {
             Change::Folder(handle) => {
                 handles.folders.insert(handle);
             },
+            Change::DirectoryEntry(handle) => {
+                handles.folders.insert(handle);
+                match &mut handles.directories {
+                    DirectoryChanges::Stable => {
+                        handles.directories =
+                            DirectoryChanges::Entries(FxHashSet::from_iter([handle]));
+                    },
+                    DirectoryChanges::Entries(parents) => {
+                        parents.insert(handle);
+                    },
+                }
+            },
             Change::LinkedFile(handle) => {
                 handles.links.insert(handle);
             },
@@ -78,8 +107,9 @@ impl From<WaitingChanges> for ChangeBatch {
     fn from(changes: WaitingChanges) -> Self {
         match changes {
             WaitingChanges::Pending(handles) => Self::Pending {
-                folders: handles.folders,
-                links:   handles.links,
+                folders:     handles.folders,
+                links:       handles.links,
+                directories: handles.directories,
             },
             WaitingChanges::Lost(cause) => Self::Lost(cause),
         }
@@ -88,8 +118,9 @@ impl From<WaitingChanges> for ChangeBatch {
 
 /// The handles of a batch that has changes.
 pub(super) struct ChangedHandles {
-    folders: FxHashSet<FileHandle>,
-    links:   FxHashSet<FileHandle>,
+    folders:     FxHashSet<FileHandle>,
+    links:       FxHashSet<FileHandle>,
+    directories: DirectoryChanges,
 }
 
 #[cfg(test)]
