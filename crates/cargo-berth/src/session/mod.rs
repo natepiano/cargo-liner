@@ -44,7 +44,7 @@ use crate::ledger::ClaimSource;
 use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
-use crate::ledger::ReplayPosition;
+use crate::ledger::SessionJournalAppend;
 use crate::ledger::SessionJournalPosition;
 use crate::ledger::publication;
 use crate::reservation::MergeExtent;
@@ -1021,25 +1021,28 @@ impl PreparedSessionMappingPublication {
         )
     }
 
-    /// Publish the recovered index at its replayed position.
-    pub(crate) fn publish(self, ledger_directory: &Path) -> SessionIdentityMappingPublication {
-        self.publish_at(ledger_directory, None)
-    }
-
     /// Stamp the prepared entries with the position of the durable append.
     pub(crate) fn publish_after_append(
-        self,
+        mut self,
         ledger_directory: &Path,
-        replay: ReplayPosition,
+        append: SessionJournalAppend,
     ) -> SessionIdentityMappingPublication {
-        self.publish_at(ledger_directory, Some(replay))
+        if let Self::Ready { position, .. } = &mut self
+            && let SessionJournalAppend::Written(append) = append
+        {
+            if !position.is_some_and(|position| append.continues(position)) {
+                return match Self::recover_index(ledger_directory) {
+                    Ok(recovered) => recovered.publish(ledger_directory),
+                    Err(error) => Err(error).into(),
+                };
+            }
+            *position = Some(append.position());
+        }
+        self.publish(ledger_directory)
     }
 
-    fn publish_at(
-        self,
-        ledger_directory: &Path,
-        replay: Option<ReplayPosition>,
-    ) -> SessionIdentityMappingPublication {
+    /// Publish the recovered index at its replayed position.
+    pub(crate) fn publish(self, ledger_directory: &Path) -> SessionIdentityMappingPublication {
         match self {
             Self::Unchanged => SessionIdentityMappingPublication::Published,
             Self::LeftUnmapped => SessionIdentityMappingPublication::LeftUnmapped,
@@ -1049,8 +1052,6 @@ impl PreparedSessionMappingPublication {
             } => {
                 let result = (|| {
                     if let Some(position) = position {
-                        let position =
-                            replay.map_or(position, |replay| position.with_replay(replay));
                         bytes.truncate(bytes.len() - 1);
                         bytes.extend_from_slice(b",\"journal_position\":");
                         serde_json::to_writer(&mut bytes, &position)

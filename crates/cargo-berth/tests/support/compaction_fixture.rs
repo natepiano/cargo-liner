@@ -32,6 +32,7 @@ const GIT: GitDriver = GitDriver {
 /// Fixture commits skip the managed hooks, which no check here is about.
 const HOOKS_DISABLED: &str = "core.hooksPath=/dev/null";
 pub(super) const HELD_PATH: &str = "src/held.rs";
+pub(super) const HOLDER_CHECKOUT: &str = "holder";
 const HOLDER_COMMITS: usize = 3;
 const STRAYING_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2c";
 
@@ -65,7 +66,7 @@ pub(super) const PREPARED_COMPACTION: LedgerTemplate = LedgerTemplate {
 fn build_compaction_history(root: &Path) -> TestResult {
     INITIALIZED_REPOSITORY.restore_into(root);
     std::fs::create_dir_all(root.join(".git/fixture-worktrees"))?;
-    let holder = root.join(".git/fixture-worktrees/holder");
+    let holder = root.join(".git/fixture-worktrees").join(HOLDER_CHECKOUT);
     GIT.add_worktree_without_hooks(root, &holder, "holder", "main");
     let holder = std::fs::canonicalize(holder)?;
 
