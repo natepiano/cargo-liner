@@ -3,6 +3,7 @@ mod crates_io;
 mod github_actions;
 mod github_pull_requests;
 mod github_quota_state;
+mod github_transport;
 mod quota_refresh;
 mod rate_limit_disposition;
 mod service_recovery;
@@ -17,33 +18,21 @@ use tokio::runtime::Handle;
 
 use self::connection::ProxyPolicy;
 use self::github_pull_requests::GqlPullRequestNode;
-use self::github_quota_state::GithubQuotaMode;
 use self::github_quota_state::GithubQuotaState;
-use self::rate_limit_disposition::RateLimitDisposition;
-use self::rate_limit_disposition::github_rate_limit_disposition;
-use self::rate_limit_disposition::graphql_body_rate_limit_disposition;
 pub(crate) use self::service_recovery::ServiceRecovery;
 pub(super) use self::service_signal::HttpOutcome;
 pub(crate) use self::service_signal::ServiceKind;
 pub(crate) use self::service_signal::ServiceSignal;
 pub(super) use self::service_signal::classify_network_error;
 use super::GithubAuthentication;
-use super::constants::ACCEPT_HEADER;
-use super::constants::AUTHORIZATION_HEADER;
-use super::constants::CONTENT_TYPE_HEADER;
-use super::constants::GITHUB_JSON_MEDIA_TYPE;
 use super::constants::GITHUB_PR_PAGE_CAP;
-use super::constants::JSON_MEDIA_TYPE;
 use super::github_auth::GithubAuth;
 use super::github_auth::GithubAuthGap;
-use super::rate_limit;
 use super::rate_limit::GitHubRateLimit;
 use crate::ci::OwnerRepo;
 use crate::config;
 use crate::config::GitHubRateLimitMode;
 use crate::constants::DEFAULT_MAIN_BRANCH;
-use crate::constants::GITHUB_API_BASE;
-use crate::constants::GITHUB_GRAPHQL_URL;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestGoneReason;
@@ -125,127 +114,6 @@ impl HttpClient {
     #[cfg(test)]
     pub(crate) fn store_rate_limit_for_test(&self, quota: GitHubRateLimit) {
         self.github_quota_state.merge_observed(quota);
-    }
-
-    // `HttpClient::github_get_async` and the following methods perform asynchronous requests.
-
-    async fn github_get_async(&self, path: &str) -> HttpOutcome<Vec<u8>> {
-        let token = match self.github_quota_state.mode() {
-            GithubQuotaMode::Real => self.github_auth.token(),
-            GithubQuotaMode::Synthetic { .. } => {
-                return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
-            },
-        };
-        let Some(token) = token else {
-            return (None, None);
-        };
-        let url = format!("{GITHUB_API_BASE}/{path}");
-        let response = match self
-            .client
-            .get(&url)
-            .header(AUTHORIZATION_HEADER, format!("Bearer {token}"))
-            .header(ACCEPT_HEADER, GITHUB_JSON_MEDIA_TYPE)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return (
-                    None,
-                    service_signal::classify_network_error(ServiceKind::GitHub, &error),
-                );
-            },
-        };
-        if let Some((bucket, quota)) = rate_limit::parse_rate_limit_headers(response.headers()) {
-            self.github_quota_state.update_bucket(bucket, quota);
-        }
-        let status = response.status();
-        let rate_limit_disposition = github_rate_limit_disposition(status, response.headers());
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(error) => {
-                return (
-                    None,
-                    service_signal::classify_network_error(ServiceKind::GitHub, &error)
-                        .or(Some(ServiceSignal::Reachable(ServiceKind::GitHub))),
-                );
-            },
-        };
-        match rate_limit_disposition {
-            RateLimitDisposition::ReportRefusal => {
-                (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)))
-            },
-            RateLimitDisposition::ProcessResponse => (
-                Some(body.to_vec()),
-                Some(ServiceSignal::Reachable(ServiceKind::GitHub)),
-            ),
-        }
-    }
-
-    async fn github_graphql_async(&self, query: &str) -> HttpOutcome<Vec<u8>> {
-        let token = match self.github_quota_state.mode() {
-            GithubQuotaMode::Real => self.github_auth.token(),
-            GithubQuotaMode::Synthetic { .. } => {
-                return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
-            },
-        };
-        let Some(token) = token else {
-            return (None, None);
-        };
-        let payload = serde_json::json!({ "query": query });
-        let response = match self
-            .client
-            .post(GITHUB_GRAPHQL_URL)
-            .header(AUTHORIZATION_HEADER, format!("Bearer {token}"))
-            .header(CONTENT_TYPE_HEADER, JSON_MEDIA_TYPE)
-            .body(payload.to_string())
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return (
-                    None,
-                    service_signal::classify_network_error(ServiceKind::GitHub, &error),
-                );
-            },
-        };
-        if let Some((bucket, quota)) = rate_limit::parse_rate_limit_headers(response.headers()) {
-            self.github_quota_state.update_bucket(bucket, quota);
-        }
-        let status = response.status();
-        let http_rate_limit = github_rate_limit_disposition(status, response.headers());
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(error) => {
-                return (
-                    None,
-                    service_signal::classify_network_error(ServiceKind::GitHub, &error)
-                        .or(Some(ServiceSignal::Reachable(ServiceKind::GitHub))),
-                );
-            },
-        };
-        match http_rate_limit {
-            RateLimitDisposition::ReportRefusal => {
-                return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
-            },
-            RateLimitDisposition::ProcessResponse => {},
-        }
-        // `graphql_body_rate_limit_disposition` inspects the body's
-        // `errors[].type` for `RATE_LIMITED` because GraphQL returns HTTP 200 on rate-limit,
-        // making status-code detection alone insufficient.
-        if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) {
-            match graphql_body_rate_limit_disposition(&json) {
-                RateLimitDisposition::ReportRefusal => {
-                    return (None, Some(ServiceSignal::RateLimited(ServiceKind::GitHub)));
-                },
-                RateLimitDisposition::ProcessResponse => {},
-            }
-        }
-        (
-            Some(body.to_vec()),
-            Some(ServiceSignal::Reachable(ServiceKind::GitHub)),
-        )
     }
 
     const fn unavailable_reason_from_signal(
