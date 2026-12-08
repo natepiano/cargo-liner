@@ -268,7 +268,7 @@ impl HttpClient {
                 cursor.as_deref(),
             );
             let (body, page_signal) = self.github_graphql_async(&query).await;
-            signal = combine_optional_signal(signal, page_signal);
+            signal = ServiceSignal::combine(signal, page_signal);
             let Some(body) = body else {
                 return (Some(Err(unavailable_reason_from_signal(signal))), signal);
             };
@@ -376,25 +376,6 @@ pub(super) const fn unavailable_reason_from_signal(
             PullRequestUnavailableReason::Network
         },
         _ => PullRequestUnavailableReason::GraphQlError,
-    }
-}
-
-const fn combine_optional_signal(
-    left_service_signal: Option<ServiceSignal>,
-    right_service_signal: Option<ServiceSignal>,
-) -> Option<ServiceSignal> {
-    match (left_service_signal, right_service_signal) {
-        (Some(ServiceSignal::Unreachable(service)), _)
-        | (_, Some(ServiceSignal::Unreachable(service))) => {
-            Some(ServiceSignal::Unreachable(service))
-        },
-        (Some(ServiceSignal::RateLimited(service)), _)
-        | (_, Some(ServiceSignal::RateLimited(service))) => {
-            Some(ServiceSignal::RateLimited(service))
-        },
-        (Some(ServiceSignal::Reachable(service)), _)
-        | (_, Some(ServiceSignal::Reachable(service))) => Some(ServiceSignal::Reachable(service)),
-        (None, None) => None,
     }
 }
 
