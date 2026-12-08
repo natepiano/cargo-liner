@@ -3,8 +3,6 @@ use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
 
-#[cfg(test)]
-pub(super) use self::tests::run;
 use super::pruning;
 use super::pruning::CacheRetentionPolicy;
 use super::pruning::ProtectedHistoryRun;
@@ -88,18 +86,6 @@ mod tests {
     use crate::lint::run::LintRunDuration;
     use crate::lint::run::LintRunFinishTime;
     use crate::lint::runtime;
-
-    pub(in crate::lint::history) fn run(status: LintRunStatus) -> LintRun {
-        LintRun {
-            run_id: "run-1".to_string(),
-            started_at: "2026-03-30T14:22:01-05:00".to_string(),
-            finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
-            duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
-            status,
-            commands: Vec::new(),
-            archive_bytes: 0,
-        }
-    }
 
     #[test]
     fn reads_newest_first_and_excludes_running_records() {

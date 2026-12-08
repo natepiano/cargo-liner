@@ -1,7 +1,6 @@
 mod command;
 mod handle;
 mod request;
-mod run_lock;
 mod run_origin;
 mod supervisor;
 
@@ -45,7 +44,6 @@ pub use handle::StartupLintRequestTime;
 use handle::SupervisorMsg;
 pub use request::RegisterProjectRequest;
 pub use request::project_is_eligible;
-pub(super) use run_lock::is_held as run_lock_is_held;
 pub use run_origin::LintRunOrigin;
 #[cfg(test)]
 use supervisor::WorkerStart;

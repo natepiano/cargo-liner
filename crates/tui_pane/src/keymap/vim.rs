@@ -18,6 +18,20 @@ pub enum VimMode {
     Enabled,
 }
 
+impl From<bool> for VimMode {
+    fn from(enabled: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+impl From<VimMode> for bool {
+    fn from(mode: VimMode) -> Self { matches!(mode, VimMode::Enabled) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::VimMode;

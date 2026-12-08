@@ -20,6 +20,7 @@ mod constants;
 mod copy;
 mod diagnostics;
 mod disk_usage;
+mod edge_scroll;
 mod expansion;
 mod external_editor;
 #[cfg(feature = "backdrop")]
@@ -41,6 +42,8 @@ mod pane;
 mod path_normalization;
 mod pinned_footer;
 mod process;
+#[cfg(unix)]
+mod process_groups;
 mod process_identity;
 mod process_launch;
 mod progress;
@@ -274,6 +277,8 @@ pub use diagnostics::ms as perf_log_ms;
 pub use diagnostics::severity as cpu_severity;
 pub use disk_usage::HardLinks;
 pub use disk_usage::dir_size;
+pub use edge_scroll::EdgeAdvance;
+pub use edge_scroll::EdgeScroll;
 pub use expansion::CollapsedRow;
 pub use expansion::ExpansionChange;
 pub use expansion::ExpansionModel;
@@ -346,6 +351,7 @@ pub use favorites_overlay::save_favorite;
 #[cfg(feature = "backdrop")]
 pub use favorites_overlay::show_random_favorite;
 pub use file_content_hash::FileContentHash;
+pub use filesystem::ascii_filename_component;
 pub use filesystem::ascii_trimmed_filename_stem;
 pub use filesystem::file_size_or_zero;
 pub use filesystem::total_bytes_under;
@@ -497,6 +503,14 @@ pub use pinned_footer::FooterPlacement;
 pub use pinned_footer::footer_placement;
 pub use pinned_footer::render_pinned_footer_lines;
 pub use process::kernel_parent;
+#[cfg(unix)]
+pub use process_groups::hard_kill_process_group;
+#[cfg(unix)]
+pub use process_groups::process_exists;
+#[cfg(unix)]
+pub use process_groups::process_group_exists;
+#[cfg(unix)]
+pub use process_groups::terminate_process_group;
 pub use process_identity::CurrentProcessIdentityObservation;
 pub use process_identity::InsufficientProcessIdentity;
 pub use process_identity::ProcessIdentity;

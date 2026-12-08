@@ -359,28 +359,6 @@ impl BackgroundMsg {
     }
 }
 
-pub(super) const fn combine_service_signal(
-    left: Option<ServiceSignal>,
-    right: Option<ServiceSignal>,
-) -> Option<ServiceSignal> {
-    // `combine_service_signal` gives `ServiceSignal::Unreachable` priority
-    // over `RateLimited` and `Reachable`, so failure wins over success and
-    // network failure trumps rate limiting within a batch.
-    match (left, right) {
-        (Some(ServiceSignal::Unreachable(service)), _)
-        | (_, Some(ServiceSignal::Unreachable(service))) => {
-            Some(ServiceSignal::Unreachable(service))
-        },
-        (Some(ServiceSignal::RateLimited(service)), _)
-        | (_, Some(ServiceSignal::RateLimited(service))) => {
-            Some(ServiceSignal::RateLimited(service))
-        },
-        (Some(ServiceSignal::Reachable(service)), _)
-        | (_, Some(ServiceSignal::Reachable(service))) => Some(ServiceSignal::Reachable(service)),
-        (None, None) => None,
-    }
-}
-
 pub(crate) fn emit_service_signal(sender: &Sender<BackgroundMsg>, signal: ServiceSignal) {
     let msg = match signal {
         ServiceSignal::Reachable(service) => BackgroundMsg::ServiceReachable { service },

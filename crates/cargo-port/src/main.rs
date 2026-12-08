@@ -7,11 +7,9 @@ mod config;
 mod constants;
 mod http;
 mod lint;
-mod navigation;
 mod project;
 mod scan;
 mod sccache;
-mod support;
 #[cfg(test)]
 mod test_support;
 mod themes;

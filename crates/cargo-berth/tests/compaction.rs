@@ -4,14 +4,18 @@
 //! One fixture holds a reservation whose holder committed between board runs, so several
 //! holder observations accumulate, then an incursion, its resolution, and a release.
 
+use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::Output;
 use std::process::Stdio;
 
 use cargo_berth_test_support::DirectorySnapshot;
+use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::json;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -20,6 +24,7 @@ use tempfile::TempDir;
 mod compaction_fixture;
 use compaction_fixture::EXECUTABLE;
 use compaction_fixture::HELD_PATH;
+use compaction_fixture::HOLDER_CHECKOUT;
 use compaction_fixture::TestResult;
 use compaction_fixture::run;
 
@@ -27,6 +32,7 @@ const SESSION: &str = "compaction";
 const JOURNAL_BYTE_OFFSET: &str = "journal_byte_offset";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LAST_ACTIVITY_AT: &str = "last_activity_at";
+const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 
 #[test]
 fn compaction_changes_no_reader_output_and_a_second_run_finds_nothing() -> TestResult {
@@ -79,6 +85,75 @@ fn compaction_changes_no_reader_output_and_a_second_run_finds_nothing() -> TestR
         "the board reports the shorter journal"
     );
     Ok(())
+}
+
+#[test]
+fn clear_session_and_drift_recover_after_journal_compaction() -> TestResult {
+    let fixture = CompactionFixture::new()?;
+    let root = fixture.root.path();
+    let checkout = fixture.worktrees.path().join(HOLDER_CHECKOUT);
+    let claim = run_for_session(
+        &checkout,
+        &["claim", "file:recovery.txt", "--run", FIRST_RUN, "--json"],
+    )?;
+    assert_success(&claim);
+    let reservation = claim_id(&claim);
+    let mapping_path = root.join(SESSION_MAPPING_PATH);
+    let mut mapping: Value = serde_json::from_slice(&fs::read(&mapping_path)?)?;
+    let position = &mut mapping["journal_position"];
+    let old_end = position["end"].as_u64().ok_or("saved journal offset")?;
+    let journal_path = root.join(JOURNAL_PATH);
+
+    let compacted = run(root, &["init", "--compact-journal", "--json"])?;
+    assert_success(&compacted);
+    assert_eq!(json(&compacted)["payload"]["data"]["status"], "compacted");
+    let replacement = fs::metadata(&journal_path)?;
+    assert_ne!(position["inode"], replacement.ino());
+    assert!(replacement.len() < old_end);
+
+    // Grow the replacement past the old offset with a claim that has no session.
+    let reason =
+        "Add enough journal bytes for the old offset to fall within a record. ".repeat(128);
+    assert_success(&run(
+        root,
+        &[
+            "claim",
+            "file:journal-growth.txt",
+            "--why",
+            &reason,
+            "--json",
+        ],
+    )?);
+    let journal = fs::read(&journal_path)?;
+    let end = usize::try_from(old_end)?;
+    assert!(end < journal.len() && journal[end - 1] != b'\n');
+
+    // Reproduce the saved mapping fault with the new identity and the old offset and generation.
+    position["device"] = replacement.dev().into();
+    position["inode"] = replacement.ino().into();
+    fs::write(mapping_path, serde_json::to_vec(&mapping)?)?;
+
+    let cleared = run_for_session(&checkout, &["identity", "clear-session", "--json"])?;
+    let drift = run_for_session(
+        &checkout,
+        &["drift", "--reservation", &reservation, "--json"],
+    )?;
+    assert_success(&cleared);
+    assert_eq!(
+        json(&cleared)["payload"]["data"]["status"],
+        "session_mapping_removed"
+    );
+    assert_success(&drift);
+    Ok(())
+}
+
+fn run_for_session(checkout: &Path, arguments: &[&str]) -> TestResult<Output> {
+    Ok(berth_command(EXECUTABLE)
+        .args(arguments)
+        .current_dir(checkout)
+        .env_remove("CARGO_BERTH_RUN")
+        .env("CARGO_BERTH_SESSION_ID", SESSION)
+        .output()?)
 }
 
 /// A repository whose journal holds superseded holder observations beside an incursion, its

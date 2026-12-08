@@ -1,11 +1,326 @@
 mod connection;
-mod http_client;
+mod crates_io;
+mod github_jobs_and_meta;
+mod github_pull_requests;
+mod github_quota_state;
+mod github_transport;
+mod quota_refresh;
+mod service_recovery;
 mod service_signal;
+mod workflow_runs;
 
-pub(crate) use http_client::GithubAuthentication;
-pub(crate) use http_client::HttpClient;
-pub(crate) use http_client::ServiceRecovery;
-pub(super) use service_signal::HttpOutcome;
-pub(crate) use service_signal::ServiceKind;
-pub(crate) use service_signal::ServiceSignal;
-pub(super) use service_signal::classify_network_error;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use reqwest::Client;
+use tokio::runtime::Handle;
+
+use self::connection::ProxyPolicy;
+pub(crate) use self::github_jobs_and_meta::GqlCheckRun;
+pub(crate) use self::github_jobs_and_meta::RepoMetadataAvailability;
+use self::github_pull_requests::GqlPullRequestNode;
+use self::github_quota_state::GithubQuotaState;
+pub(crate) use self::service_recovery::ServiceRecovery;
+pub(super) use self::service_signal::HttpOutcome;
+pub(crate) use self::service_signal::ServiceKind;
+pub(crate) use self::service_signal::ServiceSignal;
+pub(super) use self::service_signal::classify_network_error;
+pub(crate) use self::workflow_runs::GhRun;
+pub(crate) use self::workflow_runs::WorkflowRunWindow;
+use super::GithubAuthentication;
+use super::constants::GITHUB_PR_PAGE_CAP;
+use super::github_auth::GithubAuth;
+use super::github_auth::GithubAuthGap;
+use super::rate_limit::GitHubRateLimit;
+use crate::ci::OwnerRepo;
+use crate::config;
+use crate::config::GitHubRateLimitMode;
+use crate::constants::DEFAULT_MAIN_BRANCH;
+use crate::project::ProjectPrInfo;
+use crate::project::PullRequestCompleteness;
+use crate::project::PullRequestGoneReason;
+use crate::project::PullRequestUnavailableReason;
+
+enum GithubViewerIdentity {
+    Unresolved,
+    Known(String),
+}
+
+/// Shared HTTP client backed by `reqwest::Client` for connection
+/// pooling and async I/O. `Clone` is cheap — the underlying client uses
+/// `Arc`. A `tokio::runtime::Handle` is stored so sync callers can
+/// dispatch async work via `block_on`.
+#[derive(Clone)]
+pub(crate) struct HttpClient {
+    client:              Client,
+    github_auth:         GithubAuth,
+    github_viewer_login: Arc<Mutex<GithubViewerIdentity>>,
+    /// `GithubQuotaMode::Synthetic` refuses GitHub REST and GraphQL requests.
+    /// `github_recovery_after_quota_async` requires a retry in that mode.
+    /// `fetch_rate_limit_async` still fetches live quotas for the display.
+    github_quota_state:  Arc<GithubQuotaState>,
+    pub(crate) handle:   Handle,
+    retry_timeout:       Duration,
+}
+
+impl HttpClient {
+    /// Build a new client. Obtains the GitHub auth token from `gh auth
+    /// token` (single subprocess call). If `gh` is unavailable or not
+    /// authenticated, GitHub API methods degrade gracefully.
+    pub(crate) fn new(handle: Handle) -> Option<Self> {
+        let http_config = config::active_config().http;
+        let client = connection::build_client(ProxyPolicy::System, &http_config).ok()?;
+        let github_auth = GithubAuth::probe();
+        Some(Self {
+            client,
+            github_auth,
+            github_viewer_login: Arc::new(Mutex::new(GithubViewerIdentity::Unresolved)),
+            github_quota_state: Arc::default(),
+            handle,
+            retry_timeout: http_config.retry(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_without_github_auth_for_test(handle: Handle) -> Option<Self> {
+        let http_config = config::active_config().http;
+        let client = connection::build_client(ProxyPolicy::Disabled, &http_config).ok()?;
+        Some(Self {
+            client,
+            github_auth: GithubAuth::Unauthenticated,
+            github_viewer_login: Arc::new(Mutex::new(GithubViewerIdentity::Unresolved)),
+            github_quota_state: Arc::default(),
+            handle,
+            retry_timeout: http_config.retry(),
+        })
+    }
+
+    /// Report whether `HttpClient` received a GitHub token at construction.
+    /// Without a token, `github_get_async` and `github_graphql_async` skip authenticated requests.
+    /// Without authenticated requests, CI runs and quota buckets cannot load.
+    pub(crate) const fn github_authentication(&self) -> GithubAuthentication {
+        self.github_auth.authentication()
+    }
+
+    /// The GitHub auth gap to surface at startup, or `None` when a token
+    /// was obtained. Drives the startup toast copy and the git-pane row.
+    pub(crate) const fn github_auth_gap(&self) -> Option<GithubAuthGap> { self.github_auth.gap() }
+
+    /// Apply the `[debug] force_github_rate_limit` setting.
+    pub(crate) fn set_force_github_rate_limit(&self, policy: GitHubRateLimitMode) {
+        self.github_quota_state.set_force_rate_limit(policy);
+    }
+
+    /// Return the quota snapshot with the synthetic core quota when enabled.
+    pub(crate) fn rate_limit(&self) -> GitHubRateLimit { self.github_quota_state.rate_limit() }
+
+    #[cfg(test)]
+    pub(crate) fn store_rate_limit_for_test(&self, quota: GitHubRateLimit) {
+        self.github_quota_state.merge_observed(quota);
+    }
+
+    const fn unavailable_reason_from_signal(
+        service_signal: Option<ServiceSignal>,
+    ) -> PullRequestUnavailableReason {
+        match service_signal {
+            Some(ServiceSignal::RateLimited(ServiceKind::GitHub)) => {
+                PullRequestUnavailableReason::RateLimited
+            },
+            Some(ServiceSignal::Unreachable(ServiceKind::GitHub)) => {
+                PullRequestUnavailableReason::Network
+            },
+            _ => PullRequestUnavailableReason::GraphQlError,
+        }
+    }
+
+    async fn github_viewer_login_async(
+        &self,
+    ) -> HttpOutcome<Result<String, PullRequestUnavailableReason>> {
+        if let Ok(cache) = self.github_viewer_login.lock()
+            && let GithubViewerIdentity::Known(login) = &*cache
+        {
+            return (Some(Ok(login.clone())), None);
+        }
+        let (body, signal) = self.github_graphql_async("{ viewer { login } }").await;
+        let Some(body) = body else {
+            return (
+                Some(Err(Self::unavailable_reason_from_signal(signal))),
+                signal,
+            );
+        };
+        let login = match github_pull_requests::decode_viewer_login(&body) {
+            Ok(login) => login,
+            Err(reason) => return (Some(Err(reason)), signal),
+        };
+        if let Ok(mut cache) = self.github_viewer_login.lock() {
+            *cache = GithubViewerIdentity::Known(login.clone());
+        }
+        (Some(Ok(login)), signal)
+    }
+
+    pub(crate) async fn fetch_open_pull_requests_async(
+        &self,
+        owner_repo: OwnerRepo,
+    ) -> HttpOutcome<Result<ProjectPrInfo, PullRequestUnavailableReason>> {
+        if matches!(
+            self.github_authentication(),
+            GithubAuthentication::Unauthenticated
+        ) {
+            return (
+                Some(Err(PullRequestUnavailableReason::Unauthenticated)),
+                None,
+            );
+        }
+        if self.rate_limit().graphql_exhausted() {
+            return (
+                Some(Err(PullRequestUnavailableReason::RateLimited)),
+                Some(ServiceSignal::RateLimited(ServiceKind::GitHub)),
+            );
+        }
+
+        let (viewer, viewer_signal) = self.github_viewer_login_async().await;
+        let Some(Ok(viewer_login)) = viewer else {
+            let pull_request_unavailable_reason = viewer
+                .and_then(Result::err)
+                .unwrap_or_else(|| Self::unavailable_reason_from_signal(viewer_signal));
+            return (Some(Err(pull_request_unavailable_reason)), viewer_signal);
+        };
+
+        let search_query = format!(
+            "repo:{}/{} is:pr is:open author:{viewer_login}",
+            owner_repo.owner(),
+            owner_repo.repo()
+        );
+        let (pages, signal) = self
+            .fetch_pull_request_pages(&owner_repo, &search_query)
+            .await;
+        let Some(Ok((nodes, default_branch, completeness))) = pages else {
+            let pull_request_unavailable_reason = pages
+                .and_then(Result::err)
+                .unwrap_or_else(|| Self::unavailable_reason_from_signal(signal));
+            return (Some(Err(pull_request_unavailable_reason)), signal);
+        };
+        let project_pr_info = github_pull_requests::build_project_pr_info(
+            owner_repo,
+            viewer_login,
+            default_branch,
+            nodes,
+            completeness,
+        );
+        (Some(Ok(project_pr_info)), signal)
+    }
+
+    pub(crate) async fn fetch_pull_request_gone_reason_async(
+        &self,
+        owner_repo: OwnerRepo,
+        number: u32,
+    ) -> HttpOutcome<PullRequestGoneReason> {
+        if matches!(
+            self.github_authentication(),
+            GithubAuthentication::Unauthenticated
+        ) {
+            return (Some(PullRequestGoneReason::Unknown), None);
+        }
+        let query = github_pull_requests::pull_request_status_query(
+            owner_repo.owner(),
+            owner_repo.repo(),
+            number,
+        );
+        let (body, signal) = self.github_graphql_async(&query).await;
+        let Some(body) = body else {
+            return (Some(PullRequestGoneReason::Unknown), signal);
+        };
+        (
+            Some(github_pull_requests::decode_pull_request_status(&body)),
+            signal,
+        )
+    }
+
+    async fn fetch_pull_request_pages(
+        &self,
+        owner_repo: &OwnerRepo,
+        search_query: &str,
+    ) -> HttpOutcome<
+        Result<
+            (Vec<GqlPullRequestNode>, String, PullRequestCompleteness),
+            PullRequestUnavailableReason,
+        >,
+    > {
+        let mut all_nodes = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut default_branch = None;
+        let mut signal = None;
+
+        for _ in 0..GITHUB_PR_PAGE_CAP {
+            let query = github_pull_requests::pull_requests_query(
+                owner_repo.owner(),
+                owner_repo.repo(),
+                search_query,
+                cursor.as_deref(),
+            );
+            let (body, page_signal) = self.github_graphql_async(&query).await;
+            signal = ServiceSignal::combine(signal, page_signal);
+            let Some(body) = body else {
+                return (
+                    Some(Err(Self::unavailable_reason_from_signal(signal))),
+                    signal,
+                );
+            };
+            let page = match github_pull_requests::decode_pull_request_page(&body) {
+                Ok(page) => page,
+                Err(reason) => return (Some(Err(reason)), signal),
+            };
+            if default_branch.is_none() {
+                default_branch = page.default_branch;
+            }
+            all_nodes.extend(page.nodes.into_iter().flatten());
+            if !page.page_info.has_next_page {
+                return (
+                    Some(Ok((
+                        all_nodes,
+                        default_branch.unwrap_or_else(|| DEFAULT_MAIN_BRANCH.to_string()),
+                        PullRequestCompleteness::Complete,
+                    ))),
+                    signal,
+                );
+            }
+            let Some(next_cursor) = page.page_info.end_cursor else {
+                return (
+                    Some(Err(PullRequestUnavailableReason::IncompletePagination)),
+                    signal,
+                );
+            };
+            cursor = Some(next_cursor);
+        }
+
+        let shown = all_nodes.len();
+        (
+            Some(Ok((
+                all_nodes,
+                default_branch.unwrap_or_else(|| DEFAULT_MAIN_BRANCH.to_string()),
+                PullRequestCompleteness::Truncated { shown },
+            ))),
+            signal,
+        )
+    }
+}
+
+impl HttpClient {
+    pub(crate) fn fetch_open_pull_requests(
+        &self,
+        owner_repo: OwnerRepo,
+    ) -> HttpOutcome<Result<ProjectPrInfo, PullRequestUnavailableReason>> {
+        self.handle
+            .block_on(self.fetch_open_pull_requests_async(owner_repo))
+    }
+
+    pub(crate) fn fetch_pull_request_gone_reason(
+        &self,
+        owner_repo: OwnerRepo,
+        number: u32,
+    ) -> HttpOutcome<PullRequestGoneReason> {
+        self.handle
+            .block_on(self.fetch_pull_request_gone_reason_async(owner_repo, number))
+    }
+}

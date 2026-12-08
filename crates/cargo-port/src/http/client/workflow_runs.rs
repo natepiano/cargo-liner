@@ -2,6 +2,9 @@ use std::fmt::Write;
 
 use serde::Deserialize;
 
+use super::HttpClient;
+use super::HttpOutcome;
+
 /// Workflow run from the GitHub REST API (`/actions/runs`).
 #[derive(Deserialize)]
 pub(crate) struct GhRun {
@@ -34,7 +37,35 @@ pub(crate) enum WorkflowRunWindow<'a> {
     CreatedBefore(&'a str),
 }
 
-pub(super) fn workflow_runs_path(
+impl HttpClient {
+    pub(crate) async fn list_runs_async(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: Option<&str>,
+        count: u32,
+        run_window: WorkflowRunWindow<'_>,
+    ) -> HttpOutcome<GhRunsList> {
+        let path = workflow_runs_path(owner, repo, branch, count, run_window);
+        let (body, signal) = self.github_get_async(&path).await;
+        (body.as_deref().and_then(parse_workflow_runs), signal)
+    }
+
+    /// List recent completed workflow runs (sync wrapper).
+    pub(crate) fn list_runs(
+        &self,
+        owner: &str,
+        repo: &str,
+        branch: Option<&str>,
+        count: u32,
+        run_window: WorkflowRunWindow<'_>,
+    ) -> HttpOutcome<GhRunsList> {
+        self.handle
+            .block_on(self.list_runs_async(owner, repo, branch, count, run_window))
+    }
+}
+
+fn workflow_runs_path(
     owner: &str,
     repo: &str,
     branch: Option<&str>,
@@ -55,7 +86,7 @@ pub(super) fn workflow_runs_path(
     path
 }
 
-pub(super) fn parse_workflow_runs(body: &[u8]) -> Option<GhRunsList> {
+fn parse_workflow_runs(body: &[u8]) -> Option<GhRunsList> {
     serde_json::from_slice::<GhRunsResponse>(body)
         .ok()
         .map(|response| GhRunsList {

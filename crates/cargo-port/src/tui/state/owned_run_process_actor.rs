@@ -43,9 +43,10 @@ use crate::channel;
 use crate::channel::Receiver;
 use crate::channel::RecvTimeoutError;
 use crate::channel::Sender;
-#[cfg(unix)]
-use crate::support;
 use crate::tui::app::OwnedRunEvent;
+
+#[cfg(unix)]
+const PROTECTED_PROCESS_GROUP_ERROR: &str = "refusing to signal Cargo Port's process group";
 
 /// How the actor resolved one accepted owned-group termination request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,7 +200,8 @@ fn signal_owned_process_group(
     process_group_id: u32,
     process_identity: &ProcessIdentity,
 ) -> OwnedProcessGroupSignalOutcome {
-    let group_signal_sent = support::terminate_process_group(process_group_id).is_ok();
+    let group_signal_sent =
+        tui_pane::terminate_process_group(process_group_id, PROTECTED_PROCESS_GROUP_ERROR).is_ok();
     if group_signal_sent {
         return OwnedProcessGroupSignalOutcome::Sent;
     }
@@ -654,12 +656,12 @@ fn close_command_admission_after_reap(
 #[cfg(unix)]
 pub(crate) fn discard_unverified_owned_process_group(child: &mut Child) {
     let process_group_id = child.id();
-    let _ = support::terminate_process_group(process_group_id);
-    let _ = support::hard_kill_process_group(process_group_id);
+    let _ = tui_pane::terminate_process_group(process_group_id, PROTECTED_PROCESS_GROUP_ERROR);
+    let _ = tui_pane::hard_kill_process_group(process_group_id, PROTECTED_PROCESS_GROUP_ERROR);
     let _ = child.kill();
     let _ = child.wait();
     for _ in 0..UNACTIVATED_GROUP_EXIT_POLL_ATTEMPTS {
-        if !support::process_group_exists(process_group_id) {
+        if !tui_pane::process_group_exists(process_group_id) {
             break;
         }
         std::thread::sleep(UNACTIVATED_GROUP_EXIT_POLL_INTERVAL);

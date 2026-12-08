@@ -2,9 +2,9 @@ use std::io;
 use std::path::Path;
 
 #[cfg(test)]
-pub(super) use self::tests::archive_run_with_logs;
-#[cfg(test)]
 pub(super) use self::tests::run_with_commands;
+#[cfg(test)]
+pub(super) use self::tests::write_fake_logs;
 use crate::lint::cache_size_index;
 use crate::lint::paths;
 use crate::lint::run::LintRun;
@@ -110,7 +110,11 @@ mod tests {
         }
     }
 
-    fn write_fake_logs(cache_root: &Path, project_root: &Path, content: &str) {
+    pub(in crate::lint::history) fn write_fake_logs(
+        cache_root: &Path,
+        project_root: &Path,
+        content: &str,
+    ) {
         let output_dir = paths::output_dir_under(cache_root, project_root);
         std::fs::create_dir_all(&output_dir).expect("create output dir");
         std::fs::write(
@@ -123,18 +127,6 @@ mod tests {
             format!("mend: {content}\n"),
         )
         .expect("write mend log");
-    }
-
-    pub(in crate::lint::history) fn archive_run_with_logs(
-        cache_root: &Path,
-        project_root: &Path,
-        run_id: &str,
-        started_at: &str,
-        content: &str,
-    ) -> LintRun {
-        let run = run_with_commands(run_id, started_at);
-        write_fake_logs(cache_root, project_root, content);
-        archive_run_output(cache_root, project_root, &run).expect("archive run")
     }
 
     #[test]

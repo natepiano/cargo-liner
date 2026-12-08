@@ -1,11 +1,13 @@
+use chrono::DateTime;
+use chrono::FixedOffset;
 use serde::Deserialize;
 use serde::Serialize;
+use tui_pane::parse_rfc3339_timestamp;
 
 use super::command::LintCommand;
 use super::command::LintCommandDuration;
 use super::command::LintCommandExitCode;
 use super::command::LintCommandStatus;
-use super::paths;
 use crate::config::LintCommandConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -83,14 +85,29 @@ pub struct LintRun {
     pub archive_bytes: u64,
 }
 
+pub(super) enum LintRunTimestamp {
+    Recorded(DateTime<FixedOffset>),
+    Unavailable,
+}
+
 impl LintRun {
+    pub(super) fn effective_timestamp(&self) -> LintRunTimestamp {
+        let finished_at = match &self.finished_at {
+            LintRunFinishTime::Recorded(value) => parse_rfc3339_timestamp(value).ok(),
+            LintRunFinishTime::NotRecorded => None,
+        };
+        finished_at
+            .or_else(|| parse_rfc3339_timestamp(&self.started_at).ok())
+            .map_or(LintRunTimestamp::Unavailable, LintRunTimestamp::Recorded)
+    }
+
     /// Create a `Running` record with one `Pending` entry per command.
     /// `run_id` names the directory at `runs/{run_id}`.
     /// Sanitize `run_id` because Windows paths cannot contain the colons in an RFC 3339 timestamp.
     /// `started_at` keeps the original timestamp.
     pub(super) fn pending(commands: &[LintCommandConfig], started_at: String) -> Self {
         Self {
-            run_id: paths::sanitize_run_id(&started_at),
+            run_id: tui_pane::ascii_filename_component(&started_at),
             started_at,
             finished_at: LintRunFinishTime::NotRecorded,
             duration_ms: LintRunDuration::NotRecorded,
@@ -143,6 +160,19 @@ impl LintRun {
             0,
             LintCommand::failed_probe(probe_display, duration, exit_code),
         );
+    }
+}
+
+#[cfg(test)]
+pub(super) fn lint_run_fixture(status: LintRunStatus) -> LintRun {
+    LintRun {
+        run_id: "run-1".to_string(),
+        started_at: "2026-03-30T14:22:01-05:00".to_string(),
+        finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
+        duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
+        status,
+        commands: Vec::new(),
+        archive_bytes: 0,
     }
 }
 

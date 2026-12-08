@@ -3,6 +3,7 @@ use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::io::ErrorKind;
+use std::io::Write;
 use std::path::Path;
 
 use super::cache_size_index;
@@ -71,6 +72,27 @@ pub fn read_history_file(path: &Path) -> Vec<LintRun> {
         .map_while(Result::ok)
         .filter_map(|line| serde_json::from_str::<LintRun>(&line).ok())
         .collect()
+}
+
+pub(super) fn rewrite_history_file(path: &Path, kept_indices: &[usize]) -> io::Result<()> {
+    if kept_indices.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) | Err(_) => return Ok(()),
+        }
+    }
+
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let all_lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
+
+    let tmp_path = path.with_extension("jsonl.tmp");
+    let mut out = File::create(&tmp_path)?;
+    for &index in kept_indices {
+        if let Some(line) = all_lines.get(index) {
+            writeln!(out, "{line}")?;
+        }
+    }
+    std::fs::rename(tmp_path, path)
 }
 
 #[cfg(test)]

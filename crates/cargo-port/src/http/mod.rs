@@ -6,22 +6,20 @@
 
 mod client;
 mod constants;
-mod crates_io;
 mod github_auth;
-mod github_jobs;
-mod github_pull_requests;
 mod rate_limit;
-mod workflow_runs;
+#[cfg(test)]
+mod support;
 
-pub(crate) use client::GithubAuthentication;
+pub(crate) use client::GhRun;
+pub(crate) use client::GqlCheckRun;
 pub(crate) use client::HttpClient;
+pub(crate) use client::RepoMetadataAvailability;
 pub(crate) use client::ServiceKind;
 pub(crate) use client::ServiceRecovery;
 pub(crate) use client::ServiceSignal;
+pub(crate) use client::WorkflowRunWindow;
 pub(crate) use github_auth::GithubAuthGap;
-pub(crate) use github_jobs::GqlCheckRun;
-pub(crate) use github_jobs::RepoMetadataAvailability;
+pub(crate) use github_auth::GithubAuthentication;
 pub(crate) use rate_limit::GitHubRateLimit;
 pub(crate) use rate_limit::RateLimitQuota;
-pub(crate) use workflow_runs::GhRun;
-pub(crate) use workflow_runs::WorkflowRunWindow;
