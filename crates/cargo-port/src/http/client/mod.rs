@@ -258,6 +258,20 @@ impl HttpClient {
         )
     }
 
+    const fn unavailable_reason_from_signal(
+        service_signal: Option<ServiceSignal>,
+    ) -> PullRequestUnavailableReason {
+        match service_signal {
+            Some(ServiceSignal::RateLimited(ServiceKind::GitHub)) => {
+                PullRequestUnavailableReason::RateLimited
+            },
+            Some(ServiceSignal::Unreachable(ServiceKind::GitHub)) => {
+                PullRequestUnavailableReason::Network
+            },
+            _ => PullRequestUnavailableReason::GraphQlError,
+        }
+    }
+
     async fn github_viewer_login_async(
         &self,
     ) -> HttpOutcome<Result<String, PullRequestUnavailableReason>> {
@@ -269,9 +283,7 @@ impl HttpClient {
         let (body, signal) = self.github_graphql_async("{ viewer { login } }").await;
         let Some(body) = body else {
             return (
-                Some(Err(github_pull_requests::unavailable_reason_from_signal(
-                    signal,
-                ))),
+                Some(Err(Self::unavailable_reason_from_signal(signal))),
                 signal,
             );
         };
@@ -307,10 +319,9 @@ impl HttpClient {
 
         let (viewer, viewer_signal) = self.github_viewer_login_async().await;
         let Some(Ok(viewer_login)) = viewer else {
-            let pull_request_unavailable_reason =
-                viewer.and_then(Result::err).unwrap_or_else(|| {
-                    github_pull_requests::unavailable_reason_from_signal(viewer_signal)
-                });
+            let pull_request_unavailable_reason = viewer
+                .and_then(Result::err)
+                .unwrap_or_else(|| Self::unavailable_reason_from_signal(viewer_signal));
             return (Some(Err(pull_request_unavailable_reason)), viewer_signal);
         };
 
@@ -325,7 +336,7 @@ impl HttpClient {
         let Some(Ok((nodes, default_branch, completeness))) = pages else {
             let pull_request_unavailable_reason = pages
                 .and_then(Result::err)
-                .unwrap_or_else(|| github_pull_requests::unavailable_reason_from_signal(signal));
+                .unwrap_or_else(|| Self::unavailable_reason_from_signal(signal));
             return (Some(Err(pull_request_unavailable_reason)), signal);
         };
         let project_pr_info = github_pull_requests::build_project_pr_info(
@@ -390,9 +401,7 @@ impl HttpClient {
             signal = ServiceSignal::combine(signal, page_signal);
             let Some(body) = body else {
                 return (
-                    Some(Err(github_pull_requests::unavailable_reason_from_signal(
-                        signal,
-                    ))),
+                    Some(Err(Self::unavailable_reason_from_signal(signal))),
                     signal,
                 );
             };
