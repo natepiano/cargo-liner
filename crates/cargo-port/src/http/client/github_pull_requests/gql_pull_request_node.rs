@@ -35,11 +35,14 @@ pub(in crate::http::client) fn build_project_pr_info(
     owner_repo: OwnerRepo,
     viewer_login: String,
     default_branch: String,
-    nodes: Vec<GqlPullRequestNode>,
+    gql_pull_request_nodes: Vec<GqlPullRequestNode>,
     pull_request_completeness: PullRequestCompleteness,
 ) -> ProjectPrInfo {
     ProjectPrInfo::new(
-        nodes.into_iter().map(pull_request_info_from_node).collect(),
+        gql_pull_request_nodes
+            .into_iter()
+            .map(pull_request_info_from_node)
+            .collect(),
         default_branch,
         pull_request_completeness,
         viewer_login,
