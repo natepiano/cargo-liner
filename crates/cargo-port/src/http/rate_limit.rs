@@ -1,17 +1,10 @@
-use reqwest::Client;
 use reqwest::header::HeaderMap;
+use serde_json::Error;
 use serde_json::Value;
 
-use super::client;
-use super::client::HttpOutcome;
-use super::client::ServiceKind;
-use super::client::ServiceSignal;
-use super::constants::ACCEPT_HEADER;
-use super::constants::AUTHORIZATION_HEADER;
 use super::constants::GITHUB_CORE_BUCKET;
 use super::constants::GITHUB_CORE_RATE_LIMIT_CAP;
 use super::constants::GITHUB_GRAPHQL_BUCKET;
-use super::constants::GITHUB_JSON_MEDIA_TYPE;
 use super::constants::RATE_LIMIT_LIMIT_HEADER;
 use super::constants::RATE_LIMIT_LIMIT_KEY;
 use super::constants::RATE_LIMIT_REMAINING_HEADER;
@@ -87,49 +80,6 @@ pub(in crate::http) const fn synthetic_core_quota(reset_at: u64) -> RateLimitQuo
     }
 }
 
-pub(in crate::http) async fn fetch_quotas(
-    client: &Client,
-    token: Option<&str>,
-    url: &str,
-) -> HttpOutcome<GitHubRateLimit> {
-    let Some(token) = token else {
-        return (None, None);
-    };
-    let response = match client
-        .get(url)
-        .header(AUTHORIZATION_HEADER, format!("Bearer {token}"))
-        .header(ACCEPT_HEADER, GITHUB_JSON_MEDIA_TYPE)
-        .send()
-        .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            return (
-                None,
-                client::classify_network_error(ServiceKind::GitHub, &error),
-            );
-        },
-    };
-    let body = match response.bytes().await {
-        Ok(body) => body,
-        Err(error) => {
-            return (
-                None,
-                client::classify_network_error(ServiceKind::GitHub, &error)
-                    .or(Some(ServiceSignal::Reachable(ServiceKind::GitHub))),
-            );
-        },
-    };
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return (None, Some(ServiceSignal::Reachable(ServiceKind::GitHub)));
-    };
-    let github_rate_limit = parse_rate_limit_response(&json);
-    (
-        Some(github_rate_limit),
-        Some(ServiceSignal::Reachable(ServiceKind::GitHub)),
-    )
-}
-
 /// Read `X-RateLimit-*` headers off a GitHub response and identify which
 /// bucket the response counted against. Returns `None` if the bucket
 /// header is missing or names a resource we don't track (`search`,
@@ -159,9 +109,10 @@ pub(in crate::http) fn parse_rate_limit_headers(
     ))
 }
 
-/// Parse a `/rate_limit` JSON response. Missing buckets stay `None` so
-/// the caller can merge selectively.
-fn parse_rate_limit_response(value: &Value) -> GitHubRateLimit {
+/// Parse a `/rate_limit` JSON response into `GitHubRateLimit`.
+/// Missing buckets stay `None` so `GitHubRateLimit::merge_observed` keeps the cached values.
+pub(in crate::http) fn parse_rate_limit_response(body: &[u8]) -> Result<GitHubRateLimit, Error> {
+    let value: Value = serde_json::from_slice(body)?;
     let resources = value.get(RATE_LIMIT_RESOURCES_KEY);
     let bucket = |name: &str| -> Option<RateLimitQuota> {
         let entry = resources?.get(name)?;
@@ -174,10 +125,10 @@ fn parse_rate_limit_response(value: &Value) -> GitHubRateLimit {
                 .and_then(serde_json::Value::as_u64),
         })
     };
-    GitHubRateLimit {
+    Ok(GitHubRateLimit {
         core:    bucket(GITHUB_CORE_BUCKET),
         graphql: bucket(GITHUB_GRAPHQL_BUCKET),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -248,7 +199,7 @@ mod tests {
                 "graphql": { "limit": 5000, "used": 12,  "remaining": 4988, "reset": 1_717_000_000 },
             },
         });
-        let github_rate_limit = parse_rate_limit_response(&body);
+        let github_rate_limit = parse_rate_limit_response(body.to_string().as_bytes()).unwrap();
         let core = github_rate_limit.core.unwrap();
         assert_eq!(core.limit, 5000);
         assert_eq!(core.used, 42);
@@ -266,7 +217,7 @@ mod tests {
                 "core": { "limit": 5000, "used": 0, "remaining": 5000 },
             },
         });
-        let github_rate_limit = parse_rate_limit_response(&body);
+        let github_rate_limit = parse_rate_limit_response(body.to_string().as_bytes()).unwrap();
         assert!(github_rate_limit.core.is_some());
         assert!(github_rate_limit.graphql.is_none());
     }

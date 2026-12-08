@@ -1,6 +1,12 @@
 use super::HttpClient;
 use super::HttpOutcome;
+use super::ServiceKind;
+use super::ServiceSignal;
+use super::classify_network_error;
 use crate::constants::GITHUB_API_BASE;
+use crate::http::constants::ACCEPT_HEADER;
+use crate::http::constants::AUTHORIZATION_HEADER;
+use crate::http::constants::GITHUB_JSON_MEDIA_TYPE;
 use crate::http::rate_limit;
 use crate::http::rate_limit::GitHubRateLimit;
 
@@ -14,11 +20,35 @@ impl HttpClient {
     fn quota_url() -> String { format!("{GITHUB_API_BASE}/rate_limit") }
 
     async fn fetch_rate_limit_from_url_async(&self, url: &str) -> HttpOutcome<GitHubRateLimit> {
-        let outcome = rate_limit::fetch_quotas(&self.client, self.github_auth.token(), url).await;
-        if let Some(quotas) = outcome.0 {
+        let Some(token) = self.github_auth.token() else {
+            return (None, None);
+        };
+        let response = match self
+            .client
+            .get(url)
+            .header(AUTHORIZATION_HEADER, format!("Bearer {token}"))
+            .header(ACCEPT_HEADER, GITHUB_JSON_MEDIA_TYPE)
+            .send()
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => return (None, classify_network_error(ServiceKind::GitHub, &error)),
+        };
+        let reachable = Some(ServiceSignal::Reachable(ServiceKind::GitHub));
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) => {
+                return (
+                    None,
+                    classify_network_error(ServiceKind::GitHub, &error).or(reachable),
+                );
+            },
+        };
+        let quotas = rate_limit::parse_rate_limit_response(&body).ok();
+        if let Some(quotas) = quotas {
             self.github_quota_state.merge_observed(quotas);
         }
-        outcome
+        (quotas, reachable)
     }
 
     /// `HttpClient::fetch_rate_limit` updates the shared quota cache on success.
