@@ -11,17 +11,6 @@ use crate::project::PullRequestState;
 use crate::project::PullRequestUnavailableReason;
 
 #[derive(Deserialize)]
-struct GqlBranchRef {
-    name: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GqlPullRequestRepository {
-    default_branch_ref: Option<GqlBranchRef>,
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::http::client) struct GqlPageInfo {
     pub(in crate::http::client) has_next_page: bool,
@@ -53,6 +42,23 @@ pub(in crate::http::client) struct GqlPullRequestNode {
     head_repository:    Option<GqlPullRequestHeadRepository>,
 }
 
+pub(in crate::http::client) struct GqlPullRequestPage {
+    pub(in crate::http::client) default_branch: Option<String>,
+    pub(in crate::http::client) page_info:      GqlPageInfo,
+    pub(in crate::http::client) nodes:          Vec<Option<GqlPullRequestNode>>,
+}
+
+#[derive(Deserialize)]
+struct GqlBranchRef {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GqlPullRequestRepository {
+    default_branch_ref: Option<GqlBranchRef>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GqlPullRequestSearch {
@@ -70,12 +76,6 @@ struct GqlPullRequestsData {
 struct GqlPullRequestsResponse {
     data:   Option<GqlPullRequestsData>,
     errors: Option<Vec<Value>>,
-}
-
-pub(in crate::http::client) struct GqlPullRequestPage {
-    pub(in crate::http::client) default_branch: Option<String>,
-    pub(in crate::http::client) page_info:      GqlPageInfo,
-    pub(in crate::http::client) nodes:          Vec<Option<GqlPullRequestNode>>,
 }
 
 pub(in crate::http::client) fn decode_pull_request_page(
