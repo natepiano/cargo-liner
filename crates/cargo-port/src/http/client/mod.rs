@@ -1,4 +1,6 @@
 mod connection;
+mod crates_io;
+mod github_actions;
 mod github_pull_requests;
 mod github_quota_state;
 mod quota_refresh;
@@ -29,31 +31,19 @@ use super::GithubAuthentication;
 use super::constants::ACCEPT_HEADER;
 use super::constants::AUTHORIZATION_HEADER;
 use super::constants::CONTENT_TYPE_HEADER;
-use super::constants::CRATES_IO_CRATE_KEY;
 use super::constants::GITHUB_JSON_MEDIA_TYPE;
 use super::constants::GITHUB_PR_PAGE_CAP;
 use super::constants::JSON_MEDIA_TYPE;
-use super::constants::USER_AGENT_HEADER;
-use super::crates_io;
 use super::github_auth::GithubAuth;
 use super::github_auth::GithubAuthGap;
-use super::github_jobs_and_meta;
-use super::github_jobs_and_meta::GitHubJobsAndMeta;
 use super::rate_limit;
 use super::rate_limit::GitHubRateLimit;
-use super::workflow_runs;
-use super::workflow_runs::GhRun;
-use super::workflow_runs::GhRunsList;
-use super::workflow_runs::WorkflowRunWindow;
 use crate::ci::OwnerRepo;
 use crate::config;
 use crate::config::GitHubRateLimitMode;
-use crate::constants::CRATES_IO_API_BASE;
-use crate::constants::CRATES_IO_USER_AGENT;
 use crate::constants::DEFAULT_MAIN_BRANCH;
 use crate::constants::GITHUB_API_BASE;
 use crate::constants::GITHUB_GRAPHQL_URL;
-use crate::project::CratesIoRelease;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestGoneReason;
@@ -442,90 +432,6 @@ impl HttpClient {
             signal,
         )
     }
-
-    pub(crate) async fn fetch_crates_io_info_async(
-        &self,
-        crate_name: &str,
-    ) -> HttpOutcome<CratesIoRelease> {
-        let url = format!("{CRATES_IO_API_BASE}/crates/{crate_name}");
-        let response = match self
-            .client
-            .get(&url)
-            .header(USER_AGENT_HEADER, CRATES_IO_USER_AGENT)
-            .send()
-            .await
-        {
-            Ok(response) => response,
-            Err(error) => {
-                return (
-                    None,
-                    service_signal::classify_network_error(ServiceKind::CratesIo, &error),
-                );
-            },
-        };
-        // Return `ServiceSignal::RateLimited(ServiceKind::CratesIo)` for 429
-        // so service recovery can pause, probe and refetch missing versions.
-        // Otherwise `crates_io_info_from_crate` could return no version while
-        // this request reports `ServiceSignal::Reachable`.
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return (
-                None,
-                Some(ServiceSignal::RateLimited(ServiceKind::CratesIo)),
-            );
-        }
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(error) => {
-                return (
-                    None,
-                    service_signal::classify_network_error(ServiceKind::CratesIo, &error)
-                        .or(Some(ServiceSignal::Reachable(ServiceKind::CratesIo))),
-                );
-            },
-        };
-        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&body) else {
-            return (None, Some(ServiceSignal::Reachable(ServiceKind::CratesIo)));
-        };
-        let Some(krate) = json.get(CRATES_IO_CRATE_KEY) else {
-            return (None, Some(ServiceSignal::Reachable(ServiceKind::CratesIo)));
-        };
-        (
-            crates_io::crates_io_info_from_crate(krate),
-            Some(ServiceSignal::Reachable(ServiceKind::CratesIo)),
-        )
-    }
-
-    pub(crate) async fn list_runs_async(
-        &self,
-        owner: &str,
-        repo: &str,
-        branch: Option<&str>,
-        count: u32,
-        run_window: WorkflowRunWindow<'_>,
-    ) -> HttpOutcome<GhRunsList> {
-        let path = workflow_runs::workflow_runs_path(owner, repo, branch, count, run_window);
-        let (body, signal) = self.github_get_async(&path).await;
-        (
-            body.as_deref().and_then(workflow_runs::parse_workflow_runs),
-            signal,
-        )
-    }
-
-    /// Fetch job details and repository metadata in one GraphQL request.
-    pub(crate) async fn batch_fetch_jobs_and_meta_async(
-        &self,
-        owner: &str,
-        repo: &str,
-        runs: &[&GhRun],
-    ) -> HttpOutcome<GitHubJobsAndMeta> {
-        let query = github_jobs_and_meta::jobs_and_meta_query(owner, repo, runs);
-        let (body, signal) = self.github_graphql_async(&query).await;
-        (
-            body.as_deref()
-                .and_then(github_jobs_and_meta::parse_jobs_and_meta),
-            signal,
-        )
-    }
 }
 
 impl HttpClient {
@@ -544,35 +450,5 @@ impl HttpClient {
     ) -> HttpOutcome<PullRequestGoneReason> {
         self.handle
             .block_on(self.fetch_pull_request_gone_reason_async(owner_repo, number))
-    }
-
-    /// Fetch crates.io info (sync wrapper).
-    pub(crate) fn fetch_crates_io_info(&self, crate_name: &str) -> HttpOutcome<CratesIoRelease> {
-        self.handle
-            .block_on(self.fetch_crates_io_info_async(crate_name))
-    }
-
-    /// List recent completed workflow runs (sync wrapper).
-    pub(crate) fn list_runs(
-        &self,
-        owner: &str,
-        repo: &str,
-        branch: Option<&str>,
-        count: u32,
-        run_window: WorkflowRunWindow<'_>,
-    ) -> HttpOutcome<GhRunsList> {
-        self.handle
-            .block_on(self.list_runs_async(owner, repo, branch, count, run_window))
-    }
-
-    /// Batch-fetch job details + repo metadata (sync wrapper).
-    pub(crate) fn batch_fetch_jobs_and_meta(
-        &self,
-        owner: &str,
-        repo: &str,
-        runs: &[&GhRun],
-    ) -> HttpOutcome<GitHubJobsAndMeta> {
-        self.handle
-            .block_on(self.batch_fetch_jobs_and_meta_async(owner, repo, runs))
     }
 }
