@@ -1,5 +1,7 @@
 mod connection;
+mod github_pull_requests;
 mod github_quota_state;
+mod quota_refresh;
 mod rate_limit_disposition;
 mod service_recovery;
 mod service_signal;
@@ -12,6 +14,7 @@ use reqwest::Client;
 use tokio::runtime::Handle;
 
 use self::connection::ProxyPolicy;
+use self::github_pull_requests::GqlPullRequestNode;
 use self::github_quota_state::GithubQuotaMode;
 use self::github_quota_state::GithubQuotaState;
 use self::rate_limit_disposition::RateLimitDisposition;
@@ -36,8 +39,6 @@ use super::github_auth::GithubAuth;
 use super::github_auth::GithubAuthGap;
 use super::github_jobs;
 use super::github_jobs::GitHubJobsAndMeta;
-use super::github_pull_requests;
-use super::github_pull_requests::GqlPullRequestNode;
 use super::rate_limit;
 use super::rate_limit::GitHubRateLimit;
 use super::workflow_runs;
@@ -57,11 +58,6 @@ use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestGoneReason;
 use crate::project::PullRequestUnavailableReason;
-
-type PullRequestPages = Result<
-    (Vec<GqlPullRequestNode>, String, PullRequestCompleteness),
-    PullRequestUnavailableReason,
->;
 
 enum GithubViewerIdentity {
     Unresolved,
@@ -372,7 +368,12 @@ impl HttpClient {
         &self,
         owner_repo: &OwnerRepo,
         search_query: &str,
-    ) -> HttpOutcome<PullRequestPages> {
+    ) -> HttpOutcome<
+        Result<
+            (Vec<GqlPullRequestNode>, String, PullRequestCompleteness),
+            PullRequestUnavailableReason,
+        >,
+    > {
         let mut all_nodes = Vec::new();
         let mut cursor: Option<String> = None;
         let mut default_branch = None;
@@ -431,22 +432,6 @@ impl HttpClient {
             ))),
             signal,
         )
-    }
-
-    /// `HttpClient::fetch_rate_limit_async` fetches and stores the GitHub `/rate_limit` quotas.
-    pub(crate) async fn fetch_rate_limit_async(&self) -> HttpOutcome<GitHubRateLimit> {
-        let url = Self::quota_url();
-        self.fetch_rate_limit_from_url_async(&url).await
-    }
-
-    fn quota_url() -> String { format!("{GITHUB_API_BASE}/rate_limit") }
-
-    async fn fetch_rate_limit_from_url_async(&self, url: &str) -> HttpOutcome<GitHubRateLimit> {
-        let outcome = rate_limit::fetch_quotas(&self.client, self.github_auth.token(), url).await;
-        if let Some(quotas) = outcome.0 {
-            self.github_quota_state.merge_observed(quotas);
-        }
-        outcome
     }
 
     pub(crate) async fn fetch_crates_io_info_async(
@@ -534,9 +519,6 @@ impl HttpClient {
 }
 
 impl HttpClient {
-    /// Call GitHub's `/rate_limit` endpoint, which is itself exempt from
-    /// the quota and therefore safe to poll while we're rate-limited.
-    /// Updates the shared live `rate_limit` on success.
     pub(crate) fn fetch_open_pull_requests(
         &self,
         owner_repo: OwnerRepo,
@@ -552,11 +534,6 @@ impl HttpClient {
     ) -> HttpOutcome<PullRequestGoneReason> {
         self.handle
             .block_on(self.fetch_pull_request_gone_reason_async(owner_repo, number))
-    }
-
-    /// Fetch `/rate_limit` (sync wrapper).
-    pub(crate) fn fetch_rate_limit(&self) -> HttpOutcome<GitHubRateLimit> {
-        self.handle.block_on(self.fetch_rate_limit_async())
     }
 
     /// Fetch crates.io info (sync wrapper).
@@ -587,134 +564,5 @@ impl HttpClient {
     ) -> HttpOutcome<GitHubJobsAndMeta> {
         self.handle
             .block_on(self.batch_fetch_jobs_and_meta_async(owner, repo, runs))
-    }
-}
-
-#[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    reason = "tests should panic on unexpected values"
-)]
-mod tests {
-    use std::io::Read;
-    use std::io::Write as _;
-    use std::net::TcpListener;
-    use std::thread;
-
-    use serde_json::json;
-
-    use super::rate_limit::RateLimitQuota;
-    use super::*;
-    use crate::test_support;
-
-    fn test_client(handle: &Handle) -> HttpClient {
-        HttpClient {
-            client:              connection::build_client(
-                ProxyPolicy::Disabled,
-                &crate::config::HttpConfig::default(),
-            )
-            .expect("build http client"),
-            github_auth:         GithubAuth::Unauthenticated,
-            github_viewer_login: Arc::new(Mutex::new(GithubViewerIdentity::Unresolved)),
-            github_quota_state:  Arc::default(),
-            handle:              handle.clone(),
-            retry_timeout:       crate::config::HttpConfig::default().retry(),
-        }
-    }
-
-    #[test]
-    fn quota_refresh_keeps_cached_buckets_when_replies_omit_them() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind quota listener");
-        let addr = listener.local_addr().expect("read quota listener address");
-        let replies = [
-            (
-                "200 OK",
-                json!({"resources": {
-                    "core": {"limit": 5000, "used": 261, "remaining": 4739, "reset": 1234},
-                    "graphql": {"limit": 5000, "used": 179, "remaining": 4821, "reset": 5678}
-                }}),
-            ),
-            (
-                "500 Internal Server Error",
-                json!({"message": "Internal Server Error"}),
-            ),
-            (
-                "200 OK",
-                json!({"resources": {
-                    "core": {"limit": 5000, "used": 262, "remaining": 4738, "reset": 1234}
-                }}),
-            ),
-            (
-                "200 OK",
-                json!({"resources": {
-                    "graphql": {"limit": 5000, "used": 180, "remaining": 4820, "reset": 5678}
-                }}),
-            ),
-        ];
-        let server = thread::spawn(move || {
-            for (status, body) in replies {
-                let (mut stream, _) = listener.accept().expect("accept quota request");
-                let mut buffer = [0_u8; 4096];
-                let size = stream.read(&mut buffer).expect("read quota request");
-                assert!(buffer[..size].starts_with(b"GET /rate_limit HTTP/1.1\r\n"));
-                let body = body.to_string();
-                write!(stream,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                ).expect("write quota response");
-            }
-        });
-        let runtime = test_support::test_runtime();
-        let mut client = test_client(runtime.handle());
-        client.github_auth = GithubAuth::Authenticated("quota-test".to_string());
-        let url = format!("http://{addr}/rate_limit");
-        let mut snapshots = Vec::new();
-        for _ in 0..4 {
-            runtime.block_on(client.fetch_rate_limit_from_url_async(&url));
-            snapshots.push(client.rate_limit());
-        }
-        server.join().expect("join quota server");
-        let initial = GitHubRateLimit {
-            core:    Some(RateLimitQuota {
-                limit:     5000,
-                used:      261,
-                remaining: 4739,
-                reset_at:  Some(1234),
-            }),
-            graphql: Some(RateLimitQuota {
-                limit:     5000,
-                used:      179,
-                remaining: 4821,
-                reset_at:  Some(5678),
-            }),
-        };
-        assert_eq!(snapshots[0], initial);
-        assert_eq!(
-            snapshots[1], initial,
-            "error reply must retain both buckets"
-        );
-        let refreshed_core = RateLimitQuota {
-            used: 262,
-            remaining: 4738,
-            ..initial.core.expect("observed core quota")
-        };
-        assert_eq!(
-            snapshots[2],
-            GitHubRateLimit {
-                core: Some(refreshed_core),
-                ..initial
-            }
-        );
-        assert_eq!(
-            snapshots[3],
-            GitHubRateLimit {
-                core:    Some(refreshed_core),
-                graphql: Some(RateLimitQuota {
-                    used: 180,
-                    remaining: 4820,
-                    ..initial.graphql.expect("observed GraphQL quota")
-                }),
-            }
-        );
     }
 }
