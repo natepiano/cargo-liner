@@ -6,7 +6,6 @@
 
 mod client;
 mod constants;
-mod crates_io;
 mod github_auth;
 mod github_jobs_and_meta;
 mod rate_limit;
