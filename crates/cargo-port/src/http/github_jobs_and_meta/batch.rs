@@ -1,21 +1,18 @@
-mod check_runs;
-mod repo_metadata;
-
 use std::collections::HashMap;
 
 use serde_json::Value;
 
-pub(crate) use self::check_runs::GqlCheckRun;
-use self::check_runs::decode_check_runs;
-pub(crate) use self::repo_metadata::RepoMetadataAvailability;
-use self::repo_metadata::decode_repo_metadata;
-use super::constants::GITHUB_GRAPHQL_DATA_KEY;
-use super::constants::GITHUB_PR_PAGE_SIZE;
-use super::workflow_runs::GhRun;
+use super::check_runs;
+use super::check_runs::GqlCheckRun;
+use super::repo_metadata;
+use super::repo_metadata::RepoMetadataAvailability;
+use crate::http::constants::GITHUB_GRAPHQL_DATA_KEY;
+use crate::http::constants::GITHUB_PR_PAGE_SIZE;
+use crate::http::workflow_runs::GhRun;
 
 pub(crate) type GitHubJobsAndMeta = (HashMap<u64, Vec<GqlCheckRun>>, RepoMetadataAvailability);
 
-pub(super) fn jobs_and_meta_query(owner: &str, repo: &str, runs: &[&GhRun]) -> String {
+pub(in crate::http) fn jobs_and_meta_query(owner: &str, repo: &str, runs: &[&GhRun]) -> String {
     let repo_fragment = format!(
         "repo: repository(owner: \"{owner}\", name: \"{repo}\") {{ stargazerCount description }}"
     );
@@ -37,11 +34,11 @@ pub(super) fn jobs_and_meta_query(owner: &str, repo: &str, runs: &[&GhRun]) -> S
     format!("{{ {} }}", parts.join(" "))
 }
 
-pub(super) fn parse_jobs_and_meta(body: &[u8]) -> Option<GitHubJobsAndMeta> {
+pub(in crate::http) fn parse_jobs_and_meta(body: &[u8]) -> Option<GitHubJobsAndMeta> {
     let json: Value = serde_json::from_slice(body).ok()?;
     let data = json.get(GITHUB_GRAPHQL_DATA_KEY)?;
-    let metadata = decode_repo_metadata(data);
-    let jobs = decode_check_runs(data);
+    let metadata = repo_metadata::decode_repo_metadata(data);
+    let jobs = check_runs::decode_check_runs(data);
 
     Some((jobs, metadata))
 }
