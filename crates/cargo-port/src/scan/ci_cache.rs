@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
 
-use super::background;
 use super::cache_dir;
 use crate::ci::CiJob;
 use crate::ci::CiJobTiming;
@@ -313,7 +312,7 @@ pub(crate) fn fetch_ci_runs_cached(
     (
         result,
         meta,
-        background::combine_service_signal(list_signal, detail_signal),
+        ServiceSignal::combine(list_signal, detail_signal),
     )
 }
 
@@ -339,10 +338,7 @@ pub(crate) fn fetch_older_runs(
         Vec::new(),
         |runs| fetch_recent_runs(client, repo_url, owner, repo, runs),
     );
-    (
-        result,
-        background::combine_service_signal(list_signal, detail_signal),
-    )
+    (result, ServiceSignal::combine(list_signal, detail_signal))
 }
 
 /// Classify the list reply before loading details and merging the cache.

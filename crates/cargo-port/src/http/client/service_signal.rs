@@ -33,6 +33,27 @@ pub(crate) enum ServiceSignal {
     RateLimited(ServiceKind),
 }
 
+impl ServiceSignal {
+    /// `ServiceSignal::combine` gives `Unreachable` priority over `RateLimited` and `Reachable`.
+    /// This makes network failure take priority over rate limiting within a batch.
+    /// `RateLimited` takes priority over `Reachable` so a failure takes priority over success.
+    /// The left signal takes priority when both variants match.
+    pub(crate) const fn combine(left: Option<Self>, right: Option<Self>) -> Option<Self> {
+        match (left, right) {
+            (Some(Self::Unreachable(service)), _) | (_, Some(Self::Unreachable(service))) => {
+                Some(Self::Unreachable(service))
+            },
+            (Some(Self::RateLimited(service)), _) | (_, Some(Self::RateLimited(service))) => {
+                Some(Self::RateLimited(service))
+            },
+            (Some(Self::Reachable(service)), _) | (_, Some(Self::Reachable(service))) => {
+                Some(Self::Reachable(service))
+            },
+            (None, None) => None,
+        }
+    }
+}
+
 pub(crate) type HttpOutcome<T> = (Option<T>, Option<ServiceSignal>);
 
 pub(in crate::http) fn classify_network_error(
