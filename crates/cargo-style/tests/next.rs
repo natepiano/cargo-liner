@@ -952,6 +952,11 @@ fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
         unchanged.stdout, STORED_MARK_LINE,
         "the staff pause keeps the stored answer"
     );
+    let moved = answers.next_with_moved_state()?;
+    assert_eq!(
+        moved.stdout, STORED_MARK_LINE,
+        "the same state bytes at another path keep the stored answer"
+    );
 
     for change in [
         AnswerInput::StateFile,
@@ -1899,6 +1904,24 @@ impl StoredAnswers<'_> {
         Ok(start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[])?)
     }
 
+    /// Request with the same state bytes at another path, as the adapter does on each call. The
+    /// original path is absent during the call, as the adapter removes each temporary state file.
+    fn next_with_moved_state(&self) -> TestResult<Output> {
+        let original = self.directory.join("state.json");
+        let moved = self.root.join("moved-state.json");
+        fs::rename(&original, &moved)?;
+        let mut command = next_command_with_state(
+            self.root,
+            self.directory,
+            self.unit,
+            StaffSource::Local,
+            &moved,
+        )?;
+        let output = start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[]);
+        fs::rename(&moved, &original)?;
+        Ok(output?)
+    }
+
     fn next_without_store(&self) -> TestResult<Output> {
         run_next(self.root, self.directory, self.unit, StaffSource::Local)
     }
@@ -2278,6 +2301,22 @@ fn next_command(
     unit: &str,
     staff_source: StaffSource,
 ) -> TestResult<FixtureCommand> {
+    next_command_with_state(
+        root,
+        directory,
+        unit,
+        staff_source,
+        &directory.join("state.json"),
+    )
+}
+
+fn next_command_with_state(
+    root: &Path,
+    directory: &Path,
+    unit: &str,
+    staff_source: StaffSource,
+    state: &Path,
+) -> TestResult<FixtureCommand> {
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .current_dir(directory)
@@ -2292,7 +2331,7 @@ fn next_command(
         .arg("--ledger")
         .arg(directory.join("ledger.sqlite"))
         .args(["--unit", unit, "--state"])
-        .arg(directory.join("state.json"));
+        .arg(state);
     configure_staff(&mut command, root, directory, staff_source)?;
     Ok(command)
 }

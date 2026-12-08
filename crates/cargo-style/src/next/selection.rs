@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::process::ExitCode;
 
 use rusqlite::Connection;
@@ -466,18 +467,21 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
     let revision = source.read_ledger(&request.ledger, |_, connection| {
         Ok::<_, QueueError>(LedgerRevision::read(connection)?)
     })?;
-    if let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
+    let state_bytes = StateBytes::read(request);
+    if let AnswerKey::Keyed(key) = AnswerKey::new(request, &state_bytes, &revision)
         && let AnswerRecall::Hit(reply) =
             stage_times::during!(Stage::Cache, || source.cached_answer(&request.unit, &key))
     {
         stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
         return Ok(ExitCode::SUCCESS);
     }
-    outside_reads::start();
-    source.start_follow_memos(&request.unit);
+    // The answer key holds the state bytes, so the state file is read before outside reads are
+    // recorded: the adapter removes each temporary state path after its call.
     let state = stage_times::during!(Stage::Request, || {
         NextState::read(&request.state, &request.unit)
     })?;
+    outside_reads::start();
+    source.start_follow_memos(&request.unit);
     let catalog = stage_times::during!(Stage::Request, || Catalog::read(&request.repo))?;
     let (reply, code, revision) = source.read_ledger(&request.ledger, |source, connection| {
         stage_times::during!(Stage::Selection, || {
@@ -491,7 +495,7 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
     })?;
     if code == ExitCode::SUCCESS
         && let RecordedReads::Checkable(reads) = outside_reads::finish()
-        && let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
+        && let AnswerKey::Keyed(key) = AnswerKey::new(request, &state_bytes, &revision)
     {
         stage_times::during!(Stage::Cache, || {
             source.store_answer(&request.unit, &key, reads, &reply);
@@ -501,28 +505,57 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
     Ok(code)
 }
 
-/// The key of a stored answer: the request paths, the unit and the ledger revision. A ledger
-/// without a revision gives no key, because no stored answer can prove that it did not change.
+/// The key of a stored answer: the repository and ledger paths, the state bytes, the unit and the
+/// ledger revision. The state enters by its bytes, because the adapter writes the same state to a
+/// new temporary path on each call. A ledger without a revision or a state that cannot be read
+/// gives no key, because no stored answer can prove that its inputs did not change.
 enum AnswerKey {
     Keyed(String),
     Unkeyed,
 }
 
+/// The digest of the state file, read once per request so that the recall key and the stored key
+/// name the same bytes.
+enum StateBytes {
+    /// The digest of the file, or none when the file does not exist.
+    Read(Option<[u8; 32]>),
+    Unreadable,
+}
+
+impl StateBytes {
+    fn read(request: &UnitRequest) -> Self {
+        match std::fs::read(&request.state) {
+            Ok(bytes) => Self::Read(Some(Sha256::digest(&bytes).into())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::Read(None),
+            Err(_) => Self::Unreadable,
+        }
+    }
+}
+
 impl AnswerKey {
-    fn new(request: &UnitRequest, revision: &LedgerRevision) -> Self {
+    fn new(request: &UnitRequest, state: &StateBytes, revision: &LedgerRevision) -> Self {
         let LedgerRevision::Revision(revision) = revision else {
             return Self::Unkeyed;
         };
+        let StateBytes::Read(state) = state else {
+            return Self::Unkeyed;
+        };
         let mut digest = Sha256::new();
-        digest.update(b"next reply with decision read sources\0");
+        digest.update(b"next reply keyed by state bytes\0");
         for part in [
             request.repo.as_os_str(),
             request.ledger.as_os_str(),
-            request.state.as_os_str(),
             OsStr::new(&request.unit),
         ] {
             digest.update(part.as_encoded_bytes());
             digest.update([0]);
+        }
+        match state {
+            Some(state) => {
+                digest.update([1]);
+                digest.update(state);
+            },
+            None => digest.update([0]),
         }
         digest.update(revision.to_le_bytes());
         Self::Keyed(facts::hexadecimal(&digest.finalize()))
