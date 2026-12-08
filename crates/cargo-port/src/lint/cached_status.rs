@@ -3,8 +3,6 @@ use chrono::FixedOffset;
 use tui_pane::parse_rfc3339_timestamp;
 
 use super::run::LintRun;
-#[cfg(test)]
-use super::run::LintRunDuration;
 use super::run::LintRunFinishTime;
 use super::run::LintRunStatus;
 use super::status::LintStatus;
@@ -57,6 +55,36 @@ pub enum CachedLintStatus {
     NoLog,
 }
 
+impl CachedLintStatus {
+    /// Keep a terminal outcome for display before hydration supplies its start time.
+    pub(super) const fn without_start_time(
+        outcome: CachedLintOutcome,
+        timestamp: DateTime<FixedOffset>,
+    ) -> Self {
+        Self::StartTimeUnavailable {
+            outcome,
+            timestamp: CachedDisplayTimestamp::Available(timestamp),
+        }
+    }
+
+    pub const fn into_lint_status(self) -> LintStatus {
+        match self {
+            Self::Terminal {
+                outcome, timestamp, ..
+            }
+            | Self::StartTimeUnavailable {
+                outcome,
+                timestamp: CachedDisplayTimestamp::Available(timestamp),
+            } => outcome.into_lint_status(timestamp),
+            Self::StartTimeUnavailable {
+                timestamp: CachedDisplayTimestamp::Unavailable,
+                ..
+            }
+            | Self::NoLog => LintStatus::NoLog,
+        }
+    }
+}
+
 /// A `Running` lint run has no terminal outcome to cache.
 #[derive(Debug)]
 pub struct NotTerminalLintRun;
@@ -94,49 +122,6 @@ impl TryFrom<&LintRun> for CachedLintStatus {
     }
 }
 
-impl CachedLintStatus {
-    /// Keep a terminal outcome for display before hydration supplies its start time.
-    pub(super) const fn without_start_time(
-        outcome: CachedLintOutcome,
-        timestamp: DateTime<FixedOffset>,
-    ) -> Self {
-        Self::StartTimeUnavailable {
-            outcome,
-            timestamp: CachedDisplayTimestamp::Available(timestamp),
-        }
-    }
-
-    pub const fn into_lint_status(self) -> LintStatus {
-        match self {
-            Self::Terminal {
-                outcome, timestamp, ..
-            }
-            | Self::StartTimeUnavailable {
-                outcome,
-                timestamp: CachedDisplayTimestamp::Available(timestamp),
-            } => outcome.into_lint_status(timestamp),
-            Self::StartTimeUnavailable {
-                timestamp: CachedDisplayTimestamp::Unavailable,
-                ..
-            }
-            | Self::NoLog => LintStatus::NoLog,
-        }
-    }
-}
-
-#[cfg(test)]
-pub(super) fn lint_run_fixture(status: LintRunStatus) -> LintRun {
-    LintRun {
-        run_id: "run-1".to_string(),
-        started_at: "2026-03-30T14:22:01-05:00".to_string(),
-        finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
-        duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
-        status,
-        commands: Vec::new(),
-        archive_bytes: 0,
-    }
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -145,6 +130,7 @@ pub(super) fn lint_run_fixture(status: LintRunStatus) -> LintRun {
 )]
 mod tests {
     use super::*;
+    use crate::lint::run::lint_run_fixture;
     use crate::lint::status::parse_run;
 
     #[test]
