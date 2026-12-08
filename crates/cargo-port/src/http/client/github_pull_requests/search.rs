@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::graphql_string;
+use super::graphql_input;
 use crate::ci::OwnerRepo;
 use crate::http::constants::GITHUB_PR_PAGE_SIZE;
 use crate::project::ProjectPrInfo;
@@ -112,11 +112,11 @@ pub(in crate::http::client) fn pull_requests_query(
     search_query: &str,
     cursor: Option<&str>,
 ) -> String {
-    let owner = graphql_string(owner);
-    let repo = graphql_string(repo);
-    let search_query = graphql_string(search_query);
+    let owner = graphql_input::graphql_string(owner);
+    let repo = graphql_input::graphql_string(repo);
+    let search_query = graphql_input::graphql_string(search_query);
     let after = cursor.map_or_else(String::new, |cursor| {
-        format!(", after: {}", graphql_string(cursor))
+        format!(", after: {}", graphql_input::graphql_string(cursor))
     });
     format!(
         "{{ repository(owner: {owner}, name: {repo}) {{ defaultBranchRef {{ name }} }} \
