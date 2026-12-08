@@ -475,11 +475,13 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
         stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
         return Ok(ExitCode::SUCCESS);
     }
-    outside_reads::start();
-    source.start_follow_memos(&request.unit);
+    // The answer key holds the state bytes, so the state file is read before outside reads are
+    // recorded: the adapter removes each temporary state path after its call.
     let state = stage_times::during!(Stage::Request, || {
         NextState::read(&request.state, &request.unit)
     })?;
+    outside_reads::start();
+    source.start_follow_memos(&request.unit);
     let catalog = stage_times::during!(Stage::Request, || Catalog::read(&request.repo))?;
     let (reply, code, revision) = source.read_ledger(&request.ledger, |source, connection| {
         stage_times::during!(Stage::Selection, || {

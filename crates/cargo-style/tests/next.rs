@@ -1904,10 +1904,12 @@ impl StoredAnswers<'_> {
         Ok(start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[])?)
     }
 
-    /// Request with the same state bytes at another path, as the adapter does on each call.
+    /// Request with the same state bytes at another path, as the adapter does on each call. The
+    /// original path is absent during the call, as the adapter removes each temporary state file.
     fn next_with_moved_state(&self) -> TestResult<Output> {
+        let original = self.directory.join("state.json");
         let moved = self.root.join("moved-state.json");
-        fs::copy(self.directory.join("state.json"), &moved)?;
+        fs::rename(&original, &moved)?;
         let mut command = next_command_with_state(
             self.root,
             self.directory,
@@ -1915,7 +1917,9 @@ impl StoredAnswers<'_> {
             StaffSource::Local,
             &moved,
         )?;
-        Ok(start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[])?)
+        let output = start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[]);
+        fs::rename(&moved, &original)?;
+        Ok(output?)
     }
 
     fn next_without_store(&self) -> TestResult<Output> {
