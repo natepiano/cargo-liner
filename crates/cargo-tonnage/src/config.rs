@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use thiserror::Error;
+use toml::Table;
 
 use crate::measure::MeasureLimits;
 use crate::roots;
@@ -17,12 +18,11 @@ use crate::roots::RootConfig;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigFile {
-    roots:                    Vec<RootConfig>,
-    measure_interval_seconds: Seconds,
-    measure_processor_share:  f64,
-    settle_seconds:           Seconds,
-    refresh_seconds:          Seconds,
-    runtime_directory:        PathBuf,
+    roots:             Vec<RootConfig>,
+    measure:           Table,
+    settle_seconds:    Seconds,
+    refresh_seconds:   Seconds,
+    runtime_directory: PathBuf,
 }
 
 /// A number of seconds in the settings file.
@@ -81,6 +81,11 @@ impl Config {
     }
 
     fn parse(path: &Path, text: &str) -> Result<Self, ConfigError> {
+        const INTERVAL_FIELD: &str = "interval_seconds";
+        const SHARE_FIELD: &str = "processor_share";
+        const INTERVAL: &str = "measure.interval_seconds";
+        const SHARE: &str = "measure.processor_share";
+
         let mut file: ConfigFile = toml::from_str(text).map_err(|source| ConfigError::Parse {
             path: path.to_path_buf(),
             source,
@@ -126,9 +131,30 @@ impl Config {
                 .positive()
                 .ok_or_else(|| invalid(key, "must give a positive duration".to_owned()))
         };
-        let interval = seconds("measure_interval_seconds", file.measure_interval_seconds)?;
-        let measure_limits = MeasureLimits::new(interval, file.measure_processor_share)
-            .map_err(|error| invalid("measure_processor_share", error.to_string()))?;
+        if let Some(key) = file
+            .measure
+            .keys()
+            .find(|key| ![INTERVAL_FIELD, SHARE_FIELD].contains(&key.as_str()))
+        {
+            return Err(invalid(
+                "measure",
+                format!("contains unknown key `measure.{key}`"),
+            ));
+        }
+        let mut setting = |field, key| {
+            file.measure
+                .remove(field)
+                .ok_or_else(|| invalid(key, "is required".to_owned()))
+        };
+        let interval = setting(INTERVAL_FIELD, INTERVAL)?
+            .try_into()
+            .map_err(|error: toml::de::Error| invalid(INTERVAL, error.message().to_owned()))?;
+        let share = setting(SHARE_FIELD, SHARE)?
+            .try_into()
+            .map_err(|error: toml::de::Error| invalid(SHARE, error.message().to_owned()))?;
+        let interval = seconds(INTERVAL, interval)?;
+        let measure_limits = MeasureLimits::new(interval, share)
+            .map_err(|error| invalid(SHARE, error.to_string()))?;
         let settle = seconds("settle_seconds", file.settle_seconds)?;
         let refresh = seconds("refresh_seconds", file.refresh_seconds)?;
         if refresh < settle {
@@ -172,8 +198,8 @@ mod tests {
 
     const PATH: &str = "/etc/cargo-tonnage.toml";
     const LINES: [&str; 8] = [
-        "measure_interval_seconds = 10",
-        "measure_processor_share = 0.05",
+        "measure.interval_seconds = 10",
+        "measure.processor_share = 0.05",
         "settle_seconds = 2",
         "refresh_seconds = 60",
         r#"runtime_directory = "/run/cargo-tonnage""#,
@@ -207,24 +233,35 @@ mod tests {
             (7, "follow = \"wrong\"", "follow"),
             (
                 0,
-                "measure_interval_seconds = 0",
-                "measure_interval_seconds",
+                "measure.interval_seconds = 0",
+                "measure.interval_seconds",
             ),
             (
                 1,
-                "measure_processor_share = -0.5",
-                "measure_processor_share",
+                "measure.processor_share = -0.5",
+                "measure.processor_share",
             ),
             (
                 1,
-                "measure_processor_share = nan",
-                "measure_processor_share",
+                "measure.processor_share = nan",
+                "measure.processor_share",
             ),
             (
                 1,
-                "measure_processor_share = 1.5",
-                "measure_processor_share",
+                "measure.processor_share = 1.5",
+                "measure.processor_share",
             ),
+            (
+                0,
+                r#"measure.interval_seconds = "ten""#,
+                "measure.interval_seconds",
+            ),
+            (
+                1,
+                r#"measure.processor_share = "half""#,
+                "measure.processor_share",
+            ),
+            (1, "measure.unexpected = 1", "measure.unexpected"),
             (2, "settle_seconds = 0", "settle_seconds"),
             (3, "refresh_seconds = 0", "refresh_seconds"),
             (3, "refresh_seconds = 1", "refresh_seconds"),
@@ -265,6 +302,7 @@ mod tests {
         }
         for (lines, key) in [
             (&LINES[..5], "roots"),
+            (&LINES[2..], "measure"),
             (
                 &[&LINES[..5], &["[[roots]]", LINES[6], LINES[7]]].concat()[..],
                 "path",

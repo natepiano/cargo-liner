@@ -148,8 +148,8 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 
 1. Configuration (`/etc/cargo-tonnage.toml`). Each key is required, and each error names its key.
    - `[[roots]]` — one table for each root: `path` (absolute), `depth` (0, 1 or 2) and `follow` (`"index"` or `"measure"`). The tracked folders of a root are the root and each folder at most `depth` levels below it, on the filesystem of the root.
-   - `measure_interval_seconds` — the shortest time between two measures of one tracked folder (natedev: 10).
-   - `measure_processor_share` — the largest share of one core that the measures of one folder use (natedev: 0.05). After a measure of `t` processor seconds, the next measure of that folder waits at least `t / measure_processor_share`.
+   - `[measure] interval_seconds` — the shortest time between two measures of one tracked folder (natedev: 10).
+   - `[measure] processor_share` — the largest share of one core that the measures of one folder use (natedev: 0.05). After a measure of `t` processor seconds, the next measure of that folder waits at least `t / processor_share`.
    - `settle_seconds`, `refresh_seconds` and `runtime_directory` stay. `drives` and `keep_bytes` are removed.
    - A root can be inside another root (natedev: `/home/natepiano`, `/tmp` and `/session` are inside `/`). Its folders have the records of the inner root. The outer folder size includes the inner root sizes, and its measure does not enter the inner root.
 2. One fanotify group for each filesystem with one `FAN_MARK_FILESYSTEM` mark (natedev: `/` and `/build`). Phase 3 code for the mark, the parser, the reader and the batch stays.
@@ -248,7 +248,7 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 | `/session` | 1 | measure | about 2,670 |
 | `/tmp/claude` | 2 | measure | about 5,340 |
 
-`/`, `/home/natepiano`, `/tmp` and `/session` are on one filesystem, so they share one fanotify mark. `/tmp/claude` is its own root at depth 2 (dwight, Dec 8). Its largest tracked folder has about 460,000 files; one measure takes about 2 processor seconds, so `measure_processor_share` = 0.05 keeps that size up to about 40 s old under steady changes. Smaller folders stay about 13 s old.
+`/`, `/home/natepiano`, `/tmp` and `/session` are on one filesystem, so they share one fanotify mark. `/tmp/claude` is its own root at depth 2 (dwight, Dec 8). Its largest tracked folder has about 460,000 files; one measure takes about 2 processor seconds, so `[measure] processor_share` = 0.05 keeps that size up to about 40 s old under steady changes. Smaller folders stay about 13 s old.
 
 ## Source
 

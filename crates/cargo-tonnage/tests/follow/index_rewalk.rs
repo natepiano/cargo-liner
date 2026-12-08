@@ -86,8 +86,9 @@ fn deleted_during_index_rewalk() {
              runtime_directory = {}\n\
              settle_seconds = 0.000000001\n\
              refresh_seconds = 60\n\
-             measure_interval_seconds = 10\n\
-             measure_processor_share = 0.05\n",
+             [measure]\n\
+             interval_seconds = 10\n\
+             processor_share = 0.05\n",
             serde_json::to_string(&root).expect("quote the root path"),
             serde_json::to_string(&runtime).expect("quote the runtime path"),
         ),

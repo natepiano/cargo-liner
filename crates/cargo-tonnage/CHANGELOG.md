@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One fanotify mark serves all tracked roots on its filesystem.
 - Version 2 of `sizes.json` reports roots and folder sample times.
 - The `rewalk` command selects a root with `--root`.
+- The `[measure]` table holds the required `interval_seconds` and `processor_share` settings.
 
 ### Fixed
 

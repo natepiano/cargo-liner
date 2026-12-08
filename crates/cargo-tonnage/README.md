@@ -18,11 +18,13 @@ control socket has mode `0600`.
 Set each key. Use absolute paths and positive times in seconds. The time keys accept fractional seconds.
 
 ```toml
-measure_interval_seconds = 10
-measure_processor_share = 0.05
 settle_seconds = 2
 refresh_seconds = 60
 runtime_directory = "/run/cargo-tonnage"
+
+[measure]
+interval_seconds = 10
+processor_share = 0.05
 
 [[roots]]
 path = "/build"
@@ -47,10 +49,10 @@ filesystem.
 The first event in a batch starts the settle time. In measure mode, each
 tracked folder also has two limits.
 
-- The next measure waits at least `measure_interval_seconds` after the
+- The next measure waits at least `measure.interval_seconds` after the
   previous measure ends.
 - The next measure waits at least the previous measure's processor time
-  divided by `measure_processor_share`. Use a share greater than 0 and
+  divided by `measure.processor_share`. Use a share greater than 0 and
   at most 1.
 
 The first walk can repeat a read to include a change that arrives during the walk.

@@ -112,6 +112,9 @@ fn invalid_settings_name_the_key_for_each_command() {
     let mut unknown = settings.to_vec();
     unknown.push(("unexpected_key", "1".to_owned()));
     cases.push(("unexpected_key", unknown));
+    let mut legacy = settings.to_vec();
+    legacy.push(("measure_interval_seconds", "10".to_owned()));
+    cases.push(("unknown field `measure_interval_seconds`", legacy));
     for (key, value) in [
         ("roots", "[]"),
         (

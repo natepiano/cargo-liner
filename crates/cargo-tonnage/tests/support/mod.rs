@@ -58,8 +58,8 @@ impl ServicePaths {
                     quote_path(&self.drive)
                 ),
             ),
-            ("measure_interval_seconds", "10".to_owned()),
-            ("measure_processor_share", "0.05".to_owned()),
+            ("measure.interval_seconds", "10".to_owned()),
+            ("measure.processor_share", "0.05".to_owned()),
             // Use the publication times from the README configuration sample.
             ("settle_seconds", "2".to_owned()),
             ("refresh_seconds", "60".to_owned()),
