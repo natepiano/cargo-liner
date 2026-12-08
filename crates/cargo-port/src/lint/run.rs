@@ -147,6 +147,19 @@ impl LintRun {
 }
 
 #[cfg(test)]
+pub(super) fn lint_run_fixture(status: LintRunStatus) -> LintRun {
+    LintRun {
+        run_id: "run-1".to_string(),
+        started_at: "2026-03-30T14:22:01-05:00".to_string(),
+        finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
+        duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
+        status,
+        commands: Vec::new(),
+        archive_bytes: 0,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 

@@ -46,10 +46,10 @@ mod tests {
 
     use super::read_status_from_disk;
     use crate::constants::LINTS_RUN_LOCK;
-    use crate::lint::cached_status;
     use crate::lint::history;
     use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::paths;
+    use crate::lint::run;
     use crate::lint::run::LintRunStatus;
     use crate::lint::runtime;
     use crate::lint::status::LintStatus;
@@ -67,7 +67,7 @@ mod tests {
         runtime::write_latest_under(
             cache_dir.path(),
             project_dir.path(),
-            &cached_status::lint_run_fixture(LintRunStatus::Running),
+            &run::lint_run_fixture(LintRunStatus::Running),
         )?;
 
         let _ = read_status_from_disk(cache_dir.path(), project_dir.path());
@@ -86,13 +86,13 @@ mod tests {
         history::append_history_under(
             cache_dir.path(),
             project_dir.path(),
-            &cached_status::lint_run_fixture(LintRunStatus::Failed),
+            &run::lint_run_fixture(LintRunStatus::Failed),
             CacheRetentionPolicy::Unlimited,
         )?;
         runtime::write_latest_under(
             cache_dir.path(),
             project_dir.path(),
-            &cached_status::lint_run_fixture(LintRunStatus::Running),
+            &run::lint_run_fixture(LintRunStatus::Running),
         )?;
 
         let status = read_status_from_disk(cache_dir.path(), project_dir.path());

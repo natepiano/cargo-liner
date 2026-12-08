@@ -90,10 +90,10 @@ mod tests {
     use super::StartupLintDecision;
     use super::StartupSourceFreshness;
     use crate::config::DiscoveryLint;
-    use crate::lint::cached_status;
     use crate::lint::cached_status::CachedDisplayTimestamp;
     use crate::lint::cached_status::CachedLintOutcome;
     use crate::lint::cached_status::CachedLintStatus;
+    use crate::lint::run;
     use crate::lint::run::LintRunStatus;
 
     #[test]
@@ -190,7 +190,7 @@ mod tests {
             LintRunStatus::Failed,
             LintRunStatus::EnvUnavailable,
         ] {
-            let record = cached_status::lint_run_fixture(outcome);
+            let record = run::lint_run_fixture(outcome);
             let cached = CachedLintStatus::try_from(&record)
                 .ok()
                 .context("terminal run")?;
