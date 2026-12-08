@@ -11,6 +11,8 @@ mod github_auth;
 mod github_jobs;
 mod github_pull_requests;
 mod rate_limit;
+#[cfg(test)]
+mod support;
 mod workflow_runs;
 
 pub(crate) use client::HttpClient;
