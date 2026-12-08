@@ -1,0 +1,86 @@
+mod check_runs;
+mod repo_metadata;
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+pub(crate) use self::check_runs::GqlCheckRun;
+use self::check_runs::decode_check_runs;
+pub(crate) use self::repo_metadata::RepoMetadataAvailability;
+use self::repo_metadata::decode_repo_metadata;
+use super::constants::GITHUB_GRAPHQL_DATA_KEY;
+use super::constants::GITHUB_PR_PAGE_SIZE;
+use super::workflow_runs::GhRun;
+
+pub(crate) type GitHubJobsAndMeta = (HashMap<u64, Vec<GqlCheckRun>>, RepoMetadataAvailability);
+
+pub(super) fn jobs_and_meta_query(owner: &str, repo: &str, runs: &[&GhRun]) -> String {
+    let repo_fragment = format!(
+        "repo: repository(owner: \"{owner}\", name: \"{repo}\") {{ stargazerCount description }}"
+    );
+
+    let run_fragment = format!(
+        "checkSuite {{ checkRuns(first: {GITHUB_PR_PAGE_SIZE}) {{ nodes {{ \
+         name conclusion startedAt completedAt }} }} }}"
+    );
+
+    let mut parts = vec![repo_fragment];
+    for (i, gh_run) in runs.iter().enumerate() {
+        parts.push(format!(
+            "run_{i}: node(id: \"{}\") \
+             {{ ... on WorkflowRun {{ databaseId {run_fragment} }} }}",
+            gh_run.node_id
+        ));
+    }
+
+    format!("{{ {} }}", parts.join(" "))
+}
+
+pub(super) fn parse_jobs_and_meta(body: &[u8]) -> Option<GitHubJobsAndMeta> {
+    let json: Value = serde_json::from_slice(body).ok()?;
+    let data = json.get(GITHUB_GRAPHQL_DATA_KEY)?;
+    let metadata = decode_repo_metadata(data);
+    let jobs = decode_check_runs(data);
+
+    Some((jobs, metadata))
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::Context;
+
+    use super::RepoMetadataAvailability;
+    use super::parse_jobs_and_meta;
+
+    #[test]
+    fn jobs_and_meta_accepts_partial_graphql_data() -> anyhow::Result<()> {
+        let (jobs, metadata) = parse_jobs_and_meta(
+            br#"{
+                "data": {
+                    "repo": {"stargazerCount": 17, "description": "Build results"},
+                    "run_0": {
+                        "databaseId": 42,
+                        "checkSuite": {"checkRuns": {"nodes": [{"name": "check"}]}}
+                    },
+                    "run_1": {"databaseId": 43, "checkSuite": null}
+                },
+                "errors": [{"message": "Check suite unavailable"}]
+            }"#,
+        )
+        .context("decode GraphQL job data")?;
+        assert_eq!(jobs.len(), 1);
+        assert!(jobs.contains_key(&42));
+        assert!(matches!(metadata, RepoMetadataAvailability::Loaded { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_and_meta_distinguishes_missing_reply_data_from_missing_metadata() {
+        assert!(parse_jobs_and_meta(br#"{"errors":[]}"#).is_none());
+        assert!(matches!(
+            parse_jobs_and_meta(br#"{"data":{}}"#),
+            Some((jobs, RepoMetadataAvailability::Unavailable)) if jobs.is_empty()
+        ));
+    }
+}
