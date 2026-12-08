@@ -351,6 +351,7 @@ pub use favorites_overlay::save_favorite;
 #[cfg(feature = "backdrop")]
 pub use favorites_overlay::show_random_favorite;
 pub use file_content_hash::FileContentHash;
+pub use filesystem::ascii_filename_component;
 pub use filesystem::ascii_trimmed_filename_stem;
 pub use filesystem::file_size_or_zero;
 pub use filesystem::total_bytes_under;

@@ -11,9 +11,9 @@
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::fs::TryLockError;
+use std::io;
+use std::path::Path;
 
-use super::Path;
-use super::io;
 use super::paths;
 use crate::constants::LINTS_RUN_LOCK;
 
@@ -58,7 +58,7 @@ pub(super) fn try_acquire(cache_root: &Path, project_root: &Path) -> io::Result<
 
 /// Whether a run holds the project's lock right now. Never creates the lock
 /// file: a project without one has no run in flight.
-pub(in crate::lint) fn is_held(cache_root: &Path, project_root: &Path) -> bool {
+pub(super) fn is_held(cache_root: &Path, project_root: &Path) -> bool {
     let path = paths::project_dir_under(cache_root, project_root).join(LINTS_RUN_LOCK);
     let Ok(file) = OpenOptions::new().write(true).open(path) else {
         return false;

@@ -54,9 +54,6 @@ use super::paths;
 use super::publish_status;
 use super::request;
 use super::run_commands_for_project;
-use super::run_lock;
-use super::run_lock::LintRunExclusion;
-use super::run_lock::RunLockAttempt;
 use super::run_origin;
 use super::run_origin::LintRunOrigin;
 use super::status;
@@ -78,6 +75,9 @@ use crate::lint::constants::RUNTIME_TEST_IDLE;
 #[cfg(test)]
 use crate::lint::constants::RUNTIME_TEST_STOP_POLL;
 use crate::lint::history::CacheRetentionPolicy;
+use crate::lint::run_lock;
+use crate::lint::run_lock::LintRunExclusion;
+use crate::lint::run_lock::RunLockAttempt;
 
 /// Debounce, quiet-time and poll intervals for lint workers. [`spawn`] builds
 /// it from `LintConfig`; tests spawn with shorter intervals so a trigger lints
@@ -1000,8 +1000,8 @@ mod tests {
     use crate::lint::StartupLintRequestTime;
     use crate::lint::constants::DEFER_EXIT_CODE;
     use crate::lint::history;
+    use crate::lint::run_lock::HeldRunLock;
     use crate::lint::runtime;
-    use crate::lint::runtime::run_lock::HeldRunLock;
     use crate::lint::trigger::LintEventKind::CreateOrModify;
     use crate::lint::trigger::LintEventKind::Remove;
     use crate::lint::trigger::LintTriggerKind::RustSource;
@@ -1750,7 +1750,7 @@ mod tests {
         let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let finished_at = Local::now().to_rfc3339();
         let cached_run = LintRun {
-            run_id:        paths::sanitize_run_id(&finished_at),
+            run_id:        tui_pane::ascii_filename_component(&finished_at),
             started_at:    finished_at.clone(),
             finished_at:   LintRunFinishTime::Recorded(finished_at),
             duration_ms:   LintRunDuration::MeasuredMilliseconds(1),
