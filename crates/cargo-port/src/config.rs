@@ -207,11 +207,6 @@ pub struct LintCommandConfig {
     pub command: String,
 }
 
-enum LintCommandResolution {
-    UnrecognizedBuiltin,
-    Command(LintCommandConfig),
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
 pub struct LintConfig {
     /// Show a lint status indicator per project by reading cache-rooted
@@ -286,19 +281,6 @@ impl LintConfig {
 
 impl Default for LintConfig {
     fn default() -> Self { configuration_defaults() }
-}
-
-pub(crate) struct ParsedCacheSize {
-    pub bytes:      Option<u64>,
-    pub normalized: String,
-}
-
-enum CacheSizeUnitResolution {
-    Supported {
-        canonical_label: &'static str,
-        bytes_per_unit:  u64,
-    },
-    Unsupported,
 }
 
 /// A finite storage threshold, parsed with the shared cache-size grammar.
@@ -674,6 +656,24 @@ impl CargoPortConfig {
             .map_err(|err| format!("config from table: {err}"))
             .and_then(normalize_config)
     }
+}
+
+enum LintCommandResolution {
+    UnrecognizedBuiltin,
+    Command(LintCommandConfig),
+}
+
+pub(crate) struct ParsedCacheSize {
+    pub bytes:      Option<u64>,
+    pub normalized: String,
+}
+
+enum CacheSizeUnitResolution {
+    Supported {
+        canonical_label: &'static str,
+        bytes_per_unit:  u64,
+    },
+    Unsupported,
 }
 
 /// The filesystem root Cargo Port uses for its user-owned configuration.
