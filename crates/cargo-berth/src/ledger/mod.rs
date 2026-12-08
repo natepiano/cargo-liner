@@ -99,6 +99,7 @@ pub(crate) use journal::ReservationScopeAdditionSet;
 pub(crate) use journal::ReservationScopeSet;
 pub(crate) use journal::ReservationSnapshot;
 pub(crate) use journal::ScopeKind;
+pub(crate) use journal::SessionJournalAppend;
 pub(crate) use journal::SessionJournalPosition;
 pub(crate) use journal::SkippedDeferral;
 pub(crate) use journal::SkippedIntegrationHoldSet;

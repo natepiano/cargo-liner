@@ -1138,13 +1138,13 @@ impl Ledger {
             .reservations
             .as_ref()
             .map_err(|error| LedgerError::ReservationReplay(error.clone()))?;
-        Journal::open_existing(&self.paths.journal)
+        let append = Journal::open_existing(&self.paths.journal)
             .map_err(LedgerError::from)?
             .append_prepared(&plan.records)
             .map_err(journal_append_transaction_error)?;
         let session_mapping_publication = plan
             .publication
-            .publish_after_append(&self.paths.directory, (&replay.core).into());
+            .publish_after_append(&self.paths.directory, append);
         plan.gate_policy.publish_projection(
             &self.paths,
             repository,
@@ -1968,14 +1968,15 @@ impl LedgerTransaction {
         &mut self,
         batch: PreparedReconciliationAppend,
     ) -> Result<SessionIdentityMappingPublication, LedgerTransactionError> {
-        self.journal
+        let append = self
+            .journal
             .append_prepared(&batch.records)
             .map_err(journal_append_transaction_error)?;
         self.retired_replays
             .push(std::mem::replace(&mut self.replay, batch.replay));
         Ok(batch
             .session_mapping
-            .publish_after_append(&self.ledger_directory, (&self.replay).into()))
+            .publish_after_append(&self.ledger_directory, append))
     }
 
     fn admit(
@@ -2032,26 +2033,29 @@ impl LedgerTransaction {
                 .map_err(LedgerError::Io)
                 .map_err(LedgerTransactionError::LedgerUnreadable)?;
         }
-        if let Err(error) = self.journal.append_prepared(&records) {
-            if matches!(&error, JournalAppendError::Open(_))
-                && let Some((reservation_id, tip)) = kept_work
-                && let Err(cleanup_error) =
-                    git::delete_kept_work_ref(&self.repository_root, reservation_id, tip)
-            {
-                return Err(LedgerTransactionError::LedgerUnreadable(LedgerError::Io(
-                    std::io::Error::other(format!(
-                        "{error}; kept-tip ref cleanup failed: {cleanup_error}"
-                    )),
-                )));
-            }
-            return Err(journal_append_transaction_error(error));
-        }
+        let append = match self.journal.append_prepared(&records) {
+            Ok(append) => append,
+            Err(error) => {
+                if matches!(&error, JournalAppendError::Open(_))
+                    && let Some((reservation_id, tip)) = kept_work
+                    && let Err(cleanup_error) =
+                        git::delete_kept_work_ref(&self.repository_root, reservation_id, tip)
+                {
+                    return Err(LedgerTransactionError::LedgerUnreadable(LedgerError::Io(
+                        std::io::Error::other(format!(
+                            "{error}; kept-tip ref cleanup failed: {cleanup_error}"
+                        )),
+                    )));
+                }
+                return Err(journal_append_transaction_error(error));
+            },
+        };
         self.journal
             .advance_repairing_tail(&mut self.replay)
             .map_err(LedgerError::from)
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
         let session_mapping_publication =
-            publication.publish_after_append(&self.ledger_directory, (&self.replay).into());
+            publication.publish_after_append(&self.ledger_directory, append);
         Ok(JournalAppend {
             event,
             session_mapping_publication,

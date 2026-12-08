@@ -28,7 +28,6 @@ use serde::Deserialize;
 use serde::Serialize;
 use uuid::Uuid;
 
-use super::ReplayPosition;
 use super::compaction::SupersededExtents;
 use super::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use super::constants::COORDINATION_RUN_ENVIRONMENT;
@@ -868,31 +867,89 @@ impl From<AnswerSubject> for AnswerSubjectWire {
 /// The complete journal prefix represented by a session index.
 #[derive(Clone, Copy, Deserialize, Serialize)]
 pub(crate) struct SessionJournalPosition {
-    device:     u64,
-    inode:      u64,
+    #[serde(flatten)]
+    file:       JournalFileIdentity,
     end:        u64,
     generation: ProjectionGeneration,
 }
 
 impl SessionJournalPosition {
     pub(crate) fn is_current(self, directory: &Path) -> bool {
-        fs::metadata(directory.join(super::constants::JOURNAL_FILE_NAME)).is_ok_and(|metadata| {
-            self.device == metadata.dev()
-                && self.inode == metadata.ino()
-                && self.end == metadata.len()
+        let Ok(mut journal) = File::open(directory.join(super::constants::JOURNAL_FILE_NAME))
+        else {
+            return false;
+        };
+        journal.metadata().is_ok_and(|metadata| {
+            self.end == metadata.len() && self.matches_prefix(&mut journal, &metadata)
         })
     }
 
-    pub(crate) fn with_replay(self, replay: ReplayPosition) -> Self {
-        Self {
-            end: u64::from(replay.end_offset),
-            generation: replay.generation,
-            ..self
+    fn matches_prefix(self, journal: &mut File, metadata: &Metadata) -> bool {
+        if self.file != JournalFileIdentity::from(metadata) || self.end > metadata.len() {
+            return false;
+        }
+        if self.end == 0 {
+            return self.generation == ProjectionGeneration::from(0);
+        }
+
+        let mut bytes = Vec::new();
+        let maximum = MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES as u64 + 1;
+        let mut size = 4096_u64;
+        // Find the record before the saved offset. Most records fit in the first read.
+        loop {
+            let start = self.end.saturating_sub(size);
+            let Ok(length) = usize::try_from(self.end - start) else {
+                return false;
+            };
+            bytes.resize(length, 0);
+            if journal.seek(SeekFrom::Start(start)).is_err()
+                || journal.read_exact(&mut bytes).is_err()
+            {
+                return false;
+            }
+            let Some(record_end) = bytes.strip_suffix(b"\n") else {
+                return false;
+            };
+            let previous_end = record_end.iter().rposition(|byte| *byte == b'\n');
+            if start == 0 || previous_end.is_some() {
+                let record = &record_end[previous_end.map_or(0, |index| index + 1)..];
+                return serde_json::from_slice::<JournalGenerationHeader>(record)
+                    .is_ok_and(|header| header.projection_generation == self.generation);
+            }
+            if size == maximum {
+                return false;
+            }
+            size = (size * 2).min(maximum);
         }
     }
 }
 
-/// Fold the records that follow the index's journal position.
+#[derive(Deserialize)]
+struct JournalGenerationHeader {
+    projection_generation: ProjectionGeneration,
+}
+
+/// The positions on either side of one durable append.
+pub(crate) enum SessionJournalAppend {
+    Empty,
+    Written(WrittenSessionJournalAppend),
+}
+
+/// A durable append and the byte offset where it began.
+pub(crate) struct WrittenSessionJournalAppend {
+    start: u64,
+    end:   SessionJournalPosition,
+}
+
+impl WrittenSessionJournalAppend {
+    pub(crate) fn continues(&self, position: SessionJournalPosition) -> bool {
+        position.file == self.end.file && position.end == self.start
+    }
+
+    pub(crate) const fn position(&self) -> SessionJournalPosition { self.end }
+}
+
+/// Fold the records after a validated prefix, or fold the whole journal.
 pub(crate) fn read_session_journal(
     directory: &Path,
     position: Option<SessionJournalPosition>,
@@ -900,31 +957,22 @@ pub(crate) fn read_session_journal(
 ) -> Result<SessionJournalPosition, JournalError> {
     let mut journal = File::open(directory.join(super::constants::JOURNAL_FILE_NAME))?;
     let metadata = journal.metadata()?;
-    let device = metadata.dev();
-    let inode = metadata.ino();
-    let start = position
-        .filter(|position| {
-            position.device == device && position.inode == inode && position.end <= metadata.len()
-        })
-        .map_or(0, |position| position.end);
-    let previous_generation = position.map_or_else(
+    let position = position.filter(|position| position.matches_prefix(&mut journal, &metadata));
+    let start = position.map_or(0, |position| position.end);
+    let mut generation = position.map_or_else(
         || ProjectionGeneration::from(0),
         |position| position.generation,
     );
-    let mut generation = previous_generation;
     journal.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     journal.read_to_end(&mut bytes)?;
     let complete = decode_complete_records(&bytes, 1, |event, _| {
-        generation = generation.max(event.projection_generation());
-        if position.is_none() || event.projection_generation() > previous_generation {
-            apply(event);
-        }
+        generation = event.projection_generation();
+        apply(event);
     })?;
     let complete = u64::try_from(complete).map_err(JournalError::JournalTooLarge)?;
     Ok(SessionJournalPosition {
-        device,
-        inode,
+        file: JournalFileIdentity::from(&metadata),
         end: start + complete,
         generation,
     })
@@ -2656,22 +2704,39 @@ pub(super) struct Journal {
 }
 
 /// Validated newline-terminated journal records, encoded before acquisition.
-pub(super) struct PreparedJournalAppend {
-    records: Vec<u8>,
+pub(super) struct PreparedJournalAppend(EncodedJournalAppend);
+
+enum EncodedJournalAppend {
+    Empty,
+    Records {
+        bytes:      Vec<u8>,
+        generation: ProjectionGeneration,
+    },
 }
 
 impl PreparedJournalAppend {
     pub(super) fn encode(events: &[JournalEvent]) -> Result<Self, JournalAppendError> {
+        let Some(last) = events.last() else {
+            return Ok(Self(EncodedJournalAppend::Empty));
+        };
         let mut records = Vec::new();
         for event in events {
             super::record_size::CallerJournalInput::from(&event.operation).validate()?;
             let record = super::record_size::DerivedJournalRecord::encode(event)?;
             records.extend(record.into_bytes());
         }
-        Ok(Self { records })
+        Ok(Self(EncodedJournalAppend::Records {
+            bytes:      records,
+            generation: last.projection_generation(),
+        }))
     }
 
-    pub(super) fn records(&self) -> &[u8] { &self.records }
+    pub(super) fn records(&self) -> &[u8] {
+        match &self.0 {
+            EncodedJournalAppend::Empty => &[],
+            EncodedJournalAppend::Records { bytes, .. } => bytes,
+        }
+    }
 }
 
 impl Journal {
@@ -2821,6 +2886,7 @@ impl Journal {
     /// Append one validated reconciliation set with one durable write barrier.
     pub(super) fn append_events(&self, events: &[JournalEvent]) -> Result<(), JournalAppendError> {
         self.append_prepared(&PreparedJournalAppend::encode(events)?)
+            .map(drop)
     }
 
     /// Confirm durability after an interrupted append left a complete record.
@@ -2833,23 +2899,35 @@ impl Journal {
     pub(super) fn append_prepared(
         &self,
         prepared: &PreparedJournalAppend,
-    ) -> Result<(), JournalAppendError> {
-        if prepared.records.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<SessionJournalAppend, JournalAppendError> {
+        let EncodedJournalAppend::Records { bytes, generation } = &prepared.0 else {
+            return Ok(SessionJournalAppend::Empty);
+        };
 
         let mut journal_file = OpenOptions::new()
             .append(true)
             .open(&self.path)
             .map_err(JournalAppendError::Open)?;
+        let metadata = journal_file.metadata().map_err(JournalAppendError::Open)?;
         journal_file
-            .write_all(&prepared.records)
+            .write_all(bytes)
+            .map_err(JournalAppendError::WriteOrSync)?;
+        let end = journal_file
+            .stream_position()
             .map_err(JournalAppendError::WriteOrSync)?;
         #[cfg(test)]
         let sync = &self.append_sync;
         #[cfg(not(test))]
         let sync = File::sync_all;
-        sync(&journal_file).map_err(JournalAppendError::WriteOrSync)
+        sync(&journal_file).map_err(JournalAppendError::WriteOrSync)?;
+        Ok(SessionJournalAppend::Written(WrittenSessionJournalAppend {
+            start: metadata.len(),
+            end:   SessionJournalPosition {
+                file: JournalFileIdentity::from(&metadata),
+                end,
+                generation: *generation,
+            },
+        }))
     }
 }
 
