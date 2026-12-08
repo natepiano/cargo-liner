@@ -1,10 +1,10 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::client::ServiceKind;
-use super::client::ServiceSignal;
-use super::constants::GITHUB_PR_PAGE_SIZE;
+use super::ServiceKind;
+use super::ServiceSignal;
 use crate::ci::OwnerRepo;
+use crate::http::constants::GITHUB_PR_PAGE_SIZE;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestGoneReason;

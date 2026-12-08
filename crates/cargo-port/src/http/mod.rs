@@ -9,7 +9,6 @@ mod constants;
 mod crates_io;
 mod github_auth;
 mod github_jobs;
-mod github_pull_requests;
 mod rate_limit;
 #[cfg(test)]
 mod support;
