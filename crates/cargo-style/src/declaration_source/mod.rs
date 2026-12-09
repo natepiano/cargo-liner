@@ -21,7 +21,7 @@ use self::normalized_source::NormalizedSource;
 pub(crate) use self::statement_location::StatementLocation;
 pub(crate) use self::statement_location::StatementRefusal;
 use self::statement_location::StatementTokens;
-use crate::constants::PROOF_SOURCE_BYTES;
+use crate::constants::DECLARATION_SOURCE_BYTES;
 use crate::declarations;
 use crate::declarations::DeclarationAt;
 use crate::declarations::DeclarationIndexAt;
@@ -89,7 +89,7 @@ pub(crate) struct DeclarationFile {
 impl Default for DeclarationSource {
     fn default() -> Self {
         Self {
-            files:   RetainedReads::new(PROOF_SOURCE_BYTES),
+            files:   RetainedReads::new(DECLARATION_SOURCE_BYTES),
             empty:   OnceCell::new(),
             modules: HashMap::new(),
         }
