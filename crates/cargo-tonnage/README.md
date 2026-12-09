@@ -41,10 +41,11 @@ Each root has its own record. Set `depth` to 0 for the root only. Set it to 1
 to include its children or 2 to include its grandchildren. These folders
 must be on the same filesystem as the root.
 
-Use `follow = "index"` to keep a folder tree and update it from fanotify
-events. Use `follow = "measure"` to measure a tracked folder again after a
-change. The service shares one fanotify mark between roots on the same
-filesystem.
+Use `follow = "index"` to index the files and folders on ext4 or tmpfs.
+The index stores each inode's blocks and tracked folder. It stores no file
+paths or names. Fanotify events update the inode records.
+Use `follow = "measure"` to measure a tracked folder again after a change.
+The service shares one fanotify mark between roots on the same filesystem.
 
 The first event in a batch starts the settle time. In measure mode, each
 tracked folder also has two limits.
@@ -95,7 +96,8 @@ characters.
 
 A size is the space a file uses on the drive, as `du -x -B1` gives it. The
 folder size includes its own blocks. A measure counts each hard-linked inode
-once. Index mode charges the inode to one folder of the root.
+once. Index mode charges the inode to one folder of the root. When two nested roots
+hold names of one inode, their combined size counts the inode once.
 
 A nested root on the same filesystem owns its folder records. The outer
 root adds the inner size to its tracked parents. The outer scan skips the
@@ -119,7 +121,23 @@ its new size when the file closes. A write through a file opened by handle
 can give no folder event. Its size can stay unchanged until a folder read.
 A new hard link outside a measure root can leave the original folder size
 unchanged until the service measures that folder again.
-A hard-link change across a nested root boundary during an ownership rewalk can leave the indexed folder size stale until its next change.
+Index mode reads a moved folder at its new location. Queue overflow starts
+a rewalk. That rewalk reuses the inode table.
+
+The ignored test `the_build_index_fits_in_200_mb` walks `/build` as the
+current user. It uses no mount clone or fanotify mark. It prints the
+estimated capacity in bytes for the index structures. The steady RSS
+increase uses the RSS before the first walk as its baseline. Peak RSS is
+cumulative. The limit for both is 200 MB.
+
+The release test on natedev on 2026-12-08 gave these results.
+
+| Pass | Inode records | Refused folders | Steady increase (bytes) | Peak RSS (bytes) | Load at end (1, 5, 15 min) |
+| --- | ---: | ---: | ---: | ---: | --- |
+| First walk | 4,515,955 | 14 | 164,917,248 | 177,057,792 | 9.61, 14.68, 18.55 |
+| Rewalk | 4,514,183 | 14 | 157,925,376 | 177,057,792 | 10.65, 13.12, 17.40 |
+
+The load averages before the first walk were 11.19, 18.73, and 20.37.
 
 ## Service requirements and errors
 

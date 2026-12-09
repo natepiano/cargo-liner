@@ -1,9 +1,11 @@
 //! Opens a drive and reads its folders.
 
 mod drive_walk;
+mod index_changes;
+mod index_root;
 mod index_samples;
+mod index_walk;
 mod open_drive;
-mod walk;
 mod worker;
 
 use std::fs;
@@ -45,16 +47,24 @@ pub(crate) use self::worker::WorkerSettings;
 use crate::file_handle::FileHandle;
 use crate::folder_contents::FolderContents;
 use crate::folder_contents::Subfolder;
-use crate::folder_tree::FolderTree;
 use crate::follow::DriveWatch;
 use crate::follow::FilesystemWatches;
 use crate::follow::WatchFailure;
 
 /// A drive, open at its root folder.
 pub(crate) struct Drive {
-    mount:    PathBuf,
-    folder:   OwnedFd,
-    excluded: Vec<PathBuf>,
+    mount:       PathBuf,
+    folder:      OwnedFd,
+    excluded:    Vec<PathBuf>,
+    #[cfg(test)]
+    path_source: PathSource,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathSource {
+    Kernel,
+    Fixture,
 }
 
 impl Drive {
@@ -66,9 +76,11 @@ impl Drive {
             | OpenTreeFlags::OPEN_TREE_CLOEXEC
             | OpenTreeFlags::AT_EMPTY_PATH;
         Ok(Self {
-            mount:    mount.to_path_buf(),
-            folder:   open_tree(source, c"", flags)?,
-            excluded: Vec::new(),
+            mount:                    mount.to_path_buf(),
+            folder:                   open_tree(source, c"", flags)?,
+            excluded:                 Vec::new(),
+            #[cfg(test)]
+            path_source:              PathSource::Kernel,
         })
     }
 
@@ -81,14 +93,25 @@ impl Drive {
     pub(crate) fn path(&self) -> &Path { &self.mount }
 
     /// Open a plain folder as a drive.
-    #[cfg(test)]
     pub(crate) fn folder(path: &Path) -> io::Result<Self> {
         Ok(Self {
-            mount:    path.to_path_buf(),
-            folder:   rustix::fs::open(path, folder_flags(), Mode::empty())?,
-            excluded: Vec::new(),
+            mount:                    path.to_path_buf(),
+            folder:                   rustix::fs::open(path, folder_flags(), Mode::empty())?,
+            excluded:                 Vec::new(),
+            #[cfg(test)]
+            path_source:              PathSource::Kernel,
         })
     }
+
+    #[cfg(test)]
+    fn folder_fixture(path: &Path) -> io::Result<Self> {
+        let mut drive = Self::folder(path)?;
+        drive.path_source = PathSource::Fixture;
+        Ok(drive)
+    }
+
+    #[cfg(test)]
+    const fn uses_fixture_paths(&self) -> bool { matches!(self.path_source, PathSource::Fixture) }
 
     /// Mark this drive's filesystem and start its reader.
     pub(crate) fn watch_filesystem(
@@ -167,8 +190,7 @@ impl Drive {
         Ok(found)
     }
 
-    fn event_path(&self, device: Dev, handle: FileHandle) -> io::Result<Option<PathBuf>> {
-        // Linux rejects an O_PATH descriptor as the mount argument to open_by_handle_at.
+    fn live_path(&self, device: Dev, handle: FileHandle) -> io::Result<PathBuf> {
         let mount = open_named_root(&self.mount)?;
         if rustix::fs::fstat(&mount)?.st_dev != device {
             return Err(io::Error::other(format!(
@@ -177,9 +199,12 @@ impl Drive {
             )));
         }
         let opened = handle.open_directory(mount.as_fd())?;
-        drop(mount);
         let path = fs::read_link(format!("/proc/self/fd/{}", opened.as_raw_fd()))?;
-        drop(opened);
+        Ok(path)
+    }
+
+    fn event_path(&self, device: Dev, handle: FileHandle) -> io::Result<Option<PathBuf>> {
+        let path = self.live_path(device, handle)?;
         let Ok(relative) = path.strip_prefix(&self.mount) else {
             return Ok(None);
         };
@@ -195,12 +220,10 @@ impl Drive {
             Mode::empty(),
             resolve,
         )?;
-        Ok((FileHandle::of_open(folder.as_fd())? == handle).then(|| relative.to_path_buf()))
-    }
-
-    /// A tree that has only the root folder of this drive.
-    fn new_tree(&self) -> io::Result<FolderTree> {
-        Ok(FolderTree::new(&self.mount, self.root_handle()?))
+        if FileHandle::of_open(folder.as_fd())? != handle {
+            return Err(Errno::STALE.into());
+        }
+        Ok(Some(relative.to_path_buf()))
     }
 
     /// Open the folder at `path`, which is relative to the root. A path through
@@ -316,8 +339,8 @@ mod tests {
         let opened = drive
             .open_folder(Path::new("inner"))
             .expect("open the mount point");
-        let contents = FolderContents::read(opened.as_fd()).expect("read the mount point");
+        let contents = FolderContents::read_sizes(opened.as_fd()).expect("read the mount point");
         assert!(contents.own_bytes > 0, "the covered file counts");
-        drive.new_tree().expect("make the tree");
+        drive.root_handle().expect("read the root handle");
     }
 }

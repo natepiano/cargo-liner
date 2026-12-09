@@ -11,6 +11,7 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::SendError;
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -75,6 +76,12 @@ pub(crate) struct DriveWorker {
     commands: Arc<Sender<DriveCommand>>,
 }
 
+pub(crate) struct StartedDrive {
+    pub(crate) worker: DriveWorker,
+    pub(crate) first:  DriveReport,
+    pub(crate) thread: JoinHandle<()>,
+}
+
 impl DriveWorker {
     #[cfg(test)]
     pub(crate) fn from_channel(mount: PathBuf, commands: Sender<DriveCommand>) -> Self {
@@ -93,7 +100,7 @@ impl DriveWorker {
         reports: Sender<ReportUpdate>,
         watches: FilesystemWatches,
         excluded: Vec<PathBuf>,
-    ) -> io::Result<(Self, DriveReport)> {
+    ) -> io::Result<StartedDrive> {
         let mount = root.path.clone();
         let reporter = Reporter {
             mount: mount.clone(),
@@ -109,25 +116,29 @@ impl DriveWorker {
         let commands = Arc::new(commands);
         let weak_commands = Arc::downgrade(&commands);
         let thread = thread::Builder::new().name(format!("root {}", mount.display()));
-        let first = match root.follow {
+        let (first, thread) = match root.follow {
             FollowMode::Index => {
                 let mut installer = WatchInstaller::Kernel {
                     watches,
                     commands: weak_commands,
                 };
                 let history = WalkHistory::NeverCompleted;
-                let (session, state) =
-                    match OpenDrive::open(&mount, reporter.excluded.clone(), &mut installer) {
-                        Ok(opened) => {
-                            let state = match &opened.watch {
-                                WatchState::Following(_) => DriveState::FirstWalk,
-                                WatchState::Failed(error) => DriveState::error(error, history),
-                            };
-                            (DriveSession::Open(opened), state)
-                        },
-                        Err(error) => (DriveSession::Closed, open_error(&error, history)),
-                    };
-                let first = reporter.report(state, FolderSizes::unread(&mount));
+                let (session, state) = match OpenDrive::open(
+                    &mount,
+                    reporter.excluded.clone(),
+                    reporter.depth,
+                    &mut installer,
+                ) {
+                    Ok(opened) => {
+                        let state = match &opened.watch {
+                            WatchState::Following(_) => DriveState::FirstWalk,
+                            WatchState::Failed(error) => DriveState::error(error, history),
+                        };
+                        (DriveSession::Open(opened), state)
+                    },
+                    Err(error) => (DriveSession::Closed, open_error(&error, history)),
+                };
+                let first = reporter.report(state, FolderSizes::unread_index(&mount));
                 let drive = DriveThread {
                     reporter,
                     commands: received,
@@ -136,8 +147,7 @@ impl DriveWorker {
                     session,
                     history,
                 };
-                thread.spawn(move || drive.run())?;
-                first
+                (first, thread.spawn(move || drive.run())?)
             },
             FollowMode::Measure => {
                 let first = reporter.report(DriveState::FirstWalk, FolderSizes::unread(&mount));
@@ -149,11 +159,14 @@ impl DriveWorker {
                     watches,
                     weak_commands,
                 );
-                thread.spawn(move || worker.run(&received))?;
-                first
+                (first, thread.spawn(move || worker.run(&received))?)
             },
         };
-        Ok((Self { mount, commands }, first))
+        Ok(StartedDrive {
+            worker: Self { mount, commands },
+            first,
+            thread,
+        })
     }
 
     pub(crate) fn mount(&self) -> &Path { &self.mount }
@@ -196,9 +209,18 @@ impl Reporter {
     }
 
     pub(crate) fn send(&self, state: DriveState, folders: FolderSizes) -> Result<(), Stopped> {
+        self.send_with_exclusions(state, folders, &self.excluded)
+    }
+
+    pub(super) fn send_with_exclusions(
+        &self,
+        state: DriveState,
+        folders: FolderSizes,
+        excluded: &[PathBuf],
+    ) -> Result<(), Stopped> {
         let update = ReportUpdate {
             drive:    self.index,
-            excluded: self.excluded.clone(),
+            excluded: excluded.to_vec(),
             report:   self.report(state, folders),
         };
         self.reports.send(update).map_err(|_| Stopped)
@@ -215,7 +237,7 @@ impl Reporter {
     }
 }
 
-/// The thread of one drive. It alone has the tree, so the tree needs no lock.
+/// The thread that owns one root index.
 struct DriveThread {
     reporter:  Reporter,
     commands:  Receiver<DriveCommand>,
@@ -282,15 +304,17 @@ impl DriveThread {
         let opened = self.installer.open_root(&self.reporter);
         let old = std::mem::replace(&mut self.session, DriveSession::Closed);
         let reopened = opened.and_then(|drive| match old {
-            DriveSession::Open(opened) => opened.reopen(drive, &mut self.installer),
-            DriveSession::Closed => OpenDrive::new(drive, &mut self.installer),
+            DriveSession::Open(opened) => {
+                opened.reopen(drive, self.reporter.depth, &mut self.installer)
+            },
+            DriveSession::Closed => OpenDrive::new(drive, self.reporter.depth, &mut self.installer),
         });
         match reopened {
             Ok(opened) => self.session = DriveSession::Open(opened),
             Err(error) => {
                 return self.reporter.send(
                     open_error(&error, self.history),
-                    FolderSizes::unread(&self.reporter.mount),
+                    FolderSizes::unread_index(&self.reporter.mount),
                 );
             },
         }
@@ -356,8 +380,10 @@ fn open_error(error: &Error, history: WalkHistory) -> DriveState {
 mod tests {
     use std::fs;
     use std::fs::File;
+    use std::io;
     use std::os::fd::AsFd;
     use std::path::Path;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -383,14 +409,12 @@ mod tests {
     use super::WatchInstaller;
     use super::WatchState;
     use crate::drive::Drive;
+    use crate::drive::index_root::IndexRoot;
     use crate::drive::index_samples::IndexRead;
     use crate::drive::index_samples::IndexSamples;
+    use crate::drive::index_walk::DirectoryRead;
+    use crate::drive::index_walk::IndexWalk;
     use crate::file_handle::FileHandle;
-    use crate::folder_contents::FolderContents;
-    use crate::folder_tree::FolderId;
-    use crate::folder_tree::FolderLookup;
-    use crate::folder_tree::FolderTree;
-    use crate::folder_tree::ScanKind;
     use crate::follow::DriveWatch;
     use crate::follow::TestChange;
     use crate::output::DriveIndex;
@@ -438,8 +462,9 @@ mod tests {
             folder: TempDir,
             mut installer: WatchInstaller,
         ) -> Self {
-            let drive = Drive::folder(folder.path()).expect("open the drive folder");
-            let opened = OpenDrive::new(drive, &mut installer).expect("make the drive tree");
+            let drive = Drive::folder_fixture(folder.path()).expect("open the drive folder");
+            let opened = OpenDrive::new(drive, Depth::Grandchildren, &mut installer)
+                .expect("make the root index");
             let (send, commands) = mpsc::channel();
             let (updates, reports) = mpsc::channel();
             let (diagnostic, diagnostics) = mpsc::channel();
@@ -494,6 +519,11 @@ mod tests {
 
         pub(in crate::drive) fn rewalk(&mut self) {
             assert!(self.thread.rewalk().is_ok());
+        }
+
+        pub(in crate::drive) fn rewalk_excluding(&mut self, excluded: Vec<PathBuf>) {
+            self.thread.reporter.excluded = excluded;
+            self.rewalk();
         }
 
         pub(in crate::drive) fn complete_walk(&mut self) -> UnixSeconds {
@@ -574,15 +604,18 @@ mod tests {
         let worker = Worker::new();
         let root = worker.folder.path();
         fs::write(root.join("file"), vec![1; 4096])?;
-        let mut tree = Drive::folder(root)?.new_tree()?;
+        let drive = Drive::folder(root)?;
+        let root_handle = drive.root_handle()?;
+        let mut index = IndexRoot::new(root_handle, Depth::Grandchildren)?;
+        let mut walk = IndexWalk::default();
         let reporter = &worker.thread.reporter;
         let path = root.to_string_lossy();
         let mut samples = IndexSamples::new(rustix::fs::stat(root)?.st_dev);
         let incomplete = FxHashSet::default();
-        let mut report = |tree: &FolderTree| {
+        let mut report = |index: &IndexRoot| {
             let folders = samples.report(
                 reporter,
-                tree,
+                index,
                 IndexRead::Drained {
                     incomplete: &incomplete,
                 },
@@ -591,22 +624,21 @@ mod tests {
             let value = serde_json::to_value(worker.next_report()).expect("serialize the report");
             value["folders"].clone()
         };
-        assert!(report(&tree)[path.as_ref()]["measured_at"].is_null());
+        assert!(report(&index)[path.as_ref()]["measured_at"].is_null());
 
         for time in [
             SystemTime::UNIX_EPOCH,
             SystemTime::UNIX_EPOCH + Duration::from_secs(1),
         ] {
             let at = UnixSeconds::from(time);
-            let folder = File::open(root)?;
-            let due = tree.apply(
-                tree.root(),
-                FolderContents::read(folder.as_fd())?,
-                ScanKind::FullWalk,
-                at,
-            );
-            assert_eq!(due, [] as [FolderId; 0]);
-            let sample = &report(&tree)[path.as_ref()];
+            let read = DirectoryRead {
+                path:   Path::new("").into(),
+                handle: root_handle,
+                parent: root_handle,
+            };
+            walk.read(&mut index, &drive, &read, at)?;
+            assert!(walk.pending.is_empty());
+            let sample = &report(&index)[path.as_ref()];
             assert_eq!(sample["measured_at"], serde_json::to_value(at)?);
             assert_eq!(sample["bytes"], du_bytes(root));
         }
@@ -617,36 +649,30 @@ mod tests {
         fs::create_dir(&sibling)?;
         fs::write(charged.join("file"), vec![1; 4096])?;
         fs::hard_link(charged.join("file"), sibling.join("file"))?;
-        let mut tree = Drive::folder(root)?.new_tree()?;
-        let scan = |tree: &mut FolderTree, id, path: &Path, at| -> anyhow::Result<()> {
-            let folder = File::open(path)?;
-            tree.apply(
-                id,
-                FolderContents::read(folder.as_fd())?,
-                ScanKind::FullWalk,
-                at,
-            );
-            Ok(())
-        };
+        let mut index = IndexRoot::new(root_handle, Depth::Grandchildren)?;
         let before = UnixSeconds::from(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
         let after = UnixSeconds::from(SystemTime::UNIX_EPOCH + Duration::from_secs(20));
-        let root_id = tree.root();
-        // Read the holder first so the charge stays there after a read of the sibling.
-        let children = FolderContents::read(File::open(root)?.as_fd())?;
-        tree.apply(root_id, children, ScanKind::FullWalk, before);
-        let find = |path: &Path| match tree.find(handle(path)) {
-            FolderLookup::Known(id) => Some(id),
-            FolderLookup::UnknownToTree => None,
+        let mut walk = IndexWalk::default();
+        let read_root = DirectoryRead {
+            path:   Path::new("").into(),
+            handle: root_handle,
+            parent: root_handle,
         };
-        let charged_id = find(&charged).expect("find the charged folder");
-        let sibling_id = find(&sibling).expect("find the sibling folder");
-        scan(&mut tree, charged_id, &charged, before)?;
-        scan(&mut tree, sibling_id, &sibling, before)?;
+        walk.read(&mut index, &drive, &read_root, before)?;
+        walk.pending.sort_by(|one, two| one.path.cmp(&two.path));
+        let [charged_read, sibling_read] = walk.pending.as_slice() else {
+            anyhow::bail!("expected the two hard-link directories");
+        };
+        let charged_read = charged_read.clone();
+        let sibling_read = sibling_read.clone();
+        walk.pending.clear();
+        walk.read(&mut index, &drive, &charged_read, before)?;
+        walk.read(&mut index, &drive, &sibling_read, before)?;
         let charged_path = charged.to_string_lossy();
-        let before_growth = report(&tree);
+        let before_growth = report(&index);
         fs::write(sibling.join("file"), vec![1; 8192])?;
-        scan(&mut tree, sibling_id, &sibling, after)?;
-        let after_growth = report(&tree);
+        walk.read(&mut index, &drive, &sibling_read, after)?;
+        let after_growth = report(&index);
         assert_eq!(after_growth[path.as_ref()]["bytes"], du_bytes(root));
         let sample = &after_growth[charged_path.as_ref()];
         assert_ne!(
@@ -655,6 +681,74 @@ mod tests {
         );
         assert_eq!(sample["bytes"], du_bytes(&charged));
         assert_eq!(sample["measured_at"], serde_json::to_value(after)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "walks the complete /build filesystem on natedev"]
+    fn the_build_index_fits_in_200_mb() -> anyhow::Result<()> {
+        fn memory(field: &str) -> io::Result<u64> {
+            let status = fs::read_to_string("/proc/self/status")?;
+            let value = status
+                .lines()
+                .find_map(|line| {
+                    let (name, size) = line.split_once(':')?;
+                    (name == field)
+                        .then(|| size.split_ascii_whitespace().next())
+                        .flatten()
+                })
+                .ok_or_else(|| io::Error::other(format!("missing {field}")))?;
+            let kibibytes = value.parse::<u64>().map_err(io::Error::other)?;
+            Ok(kibibytes * 1024)
+        }
+
+        const MEMORY_LIMIT_BYTES: u64 = 200_000_000;
+
+        let root = Path::new("/build");
+        let drive = Drive::folder(root)?;
+        let handle = drive.root_handle()?;
+        let reporter = Reporter {
+            mount:       root.to_path_buf(),
+            index:       DriveIndex(0),
+            depth:       Depth::Grandchildren,
+            follow:      FollowMode::Index,
+            reports:     mpsc::channel().0,
+            diagnostics: mpsc::channel().0,
+            excluded:    Vec::new(),
+        };
+        let before = memory("VmRSS")?;
+        let mut index = IndexRoot::new(handle, reporter.depth)?;
+        let mut samples = IndexSamples::new(rustix::fs::stat(root)?.st_dev);
+        for pass in ["walk", "rewalk"] {
+            let mut walk = IndexWalk::start(&mut index, handle)?;
+            walk.finish(&mut index, &drive);
+            let incomplete = walk.incomplete();
+            let report = samples.report(
+                &reporter,
+                &index,
+                IndexRead::Drained {
+                    incomplete: &incomplete,
+                },
+            );
+            index.print_memory();
+            walk.print_memory();
+            samples.print_memory();
+            let incomplete_bytes = crate::index::table_bytes::<PathBuf>(incomplete.capacity())
+                + incomplete.iter().map(PathBuf::capacity).sum::<usize>();
+            println!("incomplete_path_bytes={incomplete_bytes}");
+            let records = index.files.count();
+            let refused = walk.refused_count();
+            let steady = memory("VmRSS")?.saturating_sub(before);
+            let peak = memory("VmHWM")?;
+            let load = fs::read_to_string("/proc/loadavg")?;
+            println!(
+                "{pass} records={records} refused={refused} steady_bytes={steady} peak_bytes={peak} load={}",
+                load.trim()
+            );
+            assert!(steady < MEMORY_LIMIT_BYTES, "{pass} steady bytes: {steady}");
+            assert!(peak < MEMORY_LIMIT_BYTES, "{pass} peak bytes: {peak}");
+            let _ = std::hint::black_box(&report);
+        }
         Ok(())
     }
 

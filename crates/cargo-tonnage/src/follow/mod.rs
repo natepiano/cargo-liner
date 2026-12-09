@@ -20,8 +20,13 @@ use thiserror::Error;
 
 use self::batch::Change;
 pub(crate) use self::batch::ChangeBatch;
+pub(crate) use self::batch::ChangedTargets;
 pub(crate) use self::batch::DirectoryChanges;
+pub(crate) use self::batch::EventName;
 pub(crate) use self::batch::LostChanges;
+pub(crate) use self::batch::Operation;
+pub(crate) use self::batch::TargetChange;
+pub(crate) use self::batch::TargetKind;
 use self::batch::WaitingChanges;
 #[cfg(test)]
 pub(crate) use self::fanotify::read_test_changes;

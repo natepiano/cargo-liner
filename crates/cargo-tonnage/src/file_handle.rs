@@ -2,6 +2,7 @@
 
 use std::ffi::CStr;
 use std::io;
+use std::io::Error;
 use std::io::ErrorKind;
 use std::mem;
 use std::os::fd::AsRawFd;
@@ -11,6 +12,7 @@ use std::os::fd::OwnedFd;
 
 use libc::O_CLOEXEC;
 use libc::O_DIRECTORY;
+use libc::O_NOFOLLOW;
 use libc::O_PATH;
 use libc::c_int;
 use libc::c_uint;
@@ -23,6 +25,19 @@ use crate::constants::HANDLE_BYTES;
 #[error("a file handle of this drive has {bytes} bytes, and the limit is {HANDLE_BYTES}")]
 struct HandleTooLong {
     bytes: c_uint,
+}
+
+/// The inode number and generation on one filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct InodeIdentity {
+    pub(crate) number:     u64,
+    pub(crate) generation: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IndexHandleFormat {
+    Ext4,
+    Tmpfs,
 }
 
 /// The identity of a file on its drive, from `name_to_handle_at`.
@@ -69,12 +84,78 @@ impl FileHandle {
         read_handle(fd, c"", libc::AT_EMPTY_PATH)
     }
 
-    /// Open a directory for path lookup on the filesystem of `mount`.
+    pub(crate) fn inode(self) -> io::Result<InodeIdentity> {
+        let (words, _) = self.bytes.as_chunks::<4>();
+        match (self.kind, self.length, words) {
+            // ext4: inode and generation. tmpfs: generation and 64-bit inode.
+            (1, 8, [inode, generation, _]) => Ok(InodeIdentity {
+                number:     u64::from(u32::from_ne_bytes(*inode)),
+                generation: u32::from_ne_bytes(*generation),
+            }),
+            (1, 12, [generation, inode_low, inode_high]) => Ok(InodeIdentity {
+                number:     u64::from(u32::from_ne_bytes(*inode_low))
+                    | (u64::from(u32::from_ne_bytes(*inode_high)) << 32),
+                generation: u32::from_ne_bytes(*generation),
+            }),
+            _ => Err(unsupported_index_handle()),
+        }
+    }
+
+    pub(crate) fn index_parts(
+        self,
+    ) -> io::Result<([u8; HANDLE_BYTES as usize], IndexHandleFormat)> {
+        let format = match (self.kind, self.length) {
+            (1, 8) => IndexHandleFormat::Ext4,
+            (1, 12) => IndexHandleFormat::Tmpfs,
+            _ => return Err(unsupported_index_handle()),
+        };
+        Ok((self.bytes, format))
+    }
+
+    pub(crate) const fn from_index_parts(
+        bytes: [u8; HANDLE_BYTES as usize],
+        format: IndexHandleFormat,
+    ) -> Self {
+        Self {
+            kind: 1,
+            length: match format {
+                IndexHandleFormat::Ext4 => 8,
+                IndexHandleFormat::Tmpfs => 12,
+            },
+            bytes,
+        }
+    }
+
+    pub(crate) fn from_index_inode(inode: InodeIdentity, format: IndexHandleFormat) -> Self {
+        let number = inode.number.to_le_bytes();
+        let low = u32::from_le_bytes([number[0], number[1], number[2], number[3]]).to_ne_bytes();
+        let high = u32::from_le_bytes([number[4], number[5], number[6], number[7]]).to_ne_bytes();
+        let generation = inode.generation.to_ne_bytes();
+        let [first, second, third] = match format {
+            IndexHandleFormat::Ext4 => [low, generation, [0; 4]],
+            IndexHandleFormat::Tmpfs => [generation, low, high],
+        };
+        let mut bytes = [0; HANDLE_BYTES as usize];
+        bytes[..4].copy_from_slice(&first);
+        bytes[4..8].copy_from_slice(&second);
+        bytes[8..].copy_from_slice(&third);
+        Self::from_index_parts(bytes, format)
+    }
+
+    pub(crate) fn open_directory(self, mount: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+        self.open(mount, O_DIRECTORY)
+    }
+
+    pub(crate) fn open_entry(self, mount: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+        self.open(mount, O_NOFOLLOW)
+    }
+
+    /// Open the inode on the filesystem of `mount`.
     #[allow(
         unsafe_code,
         reason = "open_by_handle_at resolves fanotify directory handles"
     )]
-    pub(crate) fn open_directory(self, mount: BorrowedFd<'_>) -> io::Result<OwnedFd> {
+    fn open(self, mount: BorrowedFd<'_>, flags: c_int) -> io::Result<OwnedFd> {
         let mut handle = HandleBuffer {
             header: libc::file_handle {
                 handle_bytes: self.length,
@@ -89,7 +170,7 @@ impl FileHandle {
             let fd = libc::open_by_handle_at(
                 mount.as_raw_fd(),
                 (&raw mut handle).cast(),
-                O_PATH | O_DIRECTORY | O_CLOEXEC,
+                O_PATH | O_CLOEXEC | flags,
             );
             if fd >= 0 {
                 Ok(OwnedFd::from_raw_fd(fd))
@@ -98,6 +179,10 @@ impl FileHandle {
             }
         }
     }
+}
+
+fn unsupported_index_handle() -> Error {
+    io::Error::new(ErrorKind::Unsupported, "unsupported index file handle")
 }
 
 /// The memory that `name_to_handle_at` fills: the header, then the handle bytes
@@ -164,6 +249,20 @@ mod tests {
     use std::os::fd::AsFd;
 
     use super::FileHandle;
+
+    #[test]
+    fn an_index_inode_can_restore_its_handle() -> anyhow::Result<()> {
+        let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        for length in [8, 12] {
+            let handle = FileHandle::from_event(1, &bytes[..length])?;
+            let (_, format) = handle.index_parts()?;
+            assert_eq!(
+                FileHandle::from_index_inode(handle.inode()?, format),
+                handle
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_name_and_its_open_file_have_one_handle() {

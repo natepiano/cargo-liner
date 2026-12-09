@@ -11,6 +11,7 @@ use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -19,6 +20,12 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use rustix::event;
+use rustix::event::PollFd;
+use rustix::event::PollFlags;
+use rustix::event::Timespec;
+use rustix::fs::inotify;
+use rustix::io::Errno;
 use rustix::mount;
 use serde_json::Value;
 
@@ -26,8 +33,12 @@ use self::support::ServicePaths;
 use self::support::TRACKED_DEPTH;
 use self::support::TonnageProcess;
 
+#[path = "follow/index.rs"]
+mod index;
 #[path = "follow/measure.rs"]
 mod measure;
+#[path = "support/namespace_test.rs"]
+mod namespace_test;
 mod support;
 
 const UPDATE_LIMIT: Duration = Duration::from_secs(5);
@@ -43,10 +54,14 @@ fn a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk() {
     }
     let paths = ServicePaths::new();
     let trace = paths.directory.path().join("mark.trace");
+    File::create(&trace).expect("create the mark trace");
+    let trace_changes = inotify::init(inotify::CreateFlags::CLOEXEC).expect("start inotify");
+    inotify::add_watch(&trace_changes, &trace, inotify::WatchFlags::MODIFY)
+        .expect("watch the mark trace");
     let command = support::traced(
         &paths.command(&["serve"]),
         &trace,
-        &["-e", "trace=fanotify_mark"],
+        &["-Z", "-e", "trace=fanotify_mark"],
     );
     let mut service = TonnageProcess::start(&mut support::user_mount_namespace(&command));
     let report = paths.first_sizes(&mut service);
@@ -61,15 +76,39 @@ fn a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk() {
     assert_eq!(attempts(), 1);
 
     rewalk(&paths);
-    support::within_response_limit("retry the filesystem mark", || {
-        (attempts() == 2).then_some(())
-    });
+    let deadline = Instant::now() + UPDATE_LIMIT;
+    while attempts() < 2 {
+        assert!(
+            file_event(&trace_changes, deadline) || attempts() == 2,
+            "timed out waiting to retry the filesystem mark"
+        );
+    }
+    assert_eq!(attempts(), 2);
     assert!(service.exited().is_none(), "the service still runs");
     let next = paths.read_sizes().expect("read the current sizes");
     assert_eq!(
         mark_error(support::single_drive(&next, &paths.drive)),
         error
     );
+}
+
+/// Wait for a change on the watched file or directory.
+fn file_event(notifications: &OwnedFd, deadline: Instant) -> bool {
+    let mut events = [PollFd::new(notifications, PollFlags::IN)];
+    loop {
+        let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))
+            .expect("set the file event deadline");
+        let ready = match event::poll(&mut events, Some(&timeout)) {
+            Err(Errno::INTR) if Instant::now() < deadline => continue,
+            Err(Errno::INTR) => return false,
+            result => result.expect("wait for a file notification"),
+        };
+        if ready == 0 {
+            return false;
+        }
+        rustix::io::read(notifications, &mut [0; 4096]).expect("consume the file notification");
+        return true;
+    }
 }
 
 fn mark_error(record: &Value) -> &str {

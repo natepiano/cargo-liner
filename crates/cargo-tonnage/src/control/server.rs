@@ -30,6 +30,7 @@ use rustix::fs::open;
 use rustix::io::Errno;
 use rustix::net;
 use rustix::net::AddressFamily;
+use rustix::net::Shutdown;
 use rustix::net::SocketAddrUnix;
 use rustix::net::SocketFlags;
 use rustix::net::SocketType;
@@ -180,6 +181,13 @@ impl ControlSocket {
             .context("listen on the control socket")
     }
 
+    pub(crate) fn stop(&self) { let _ = net::shutdown(&self.listener, Shutdown::Read); }
+
+    #[cfg(test)]
+    pub(crate) fn listener_handle(&self) -> io::Result<OwnedFd> {
+        Ok(rustix::io::dup(&self.listener)?)
+    }
+
     /// Answer each request without waiting for other clients.
     pub(crate) fn answer_each(
         &self,
@@ -189,6 +197,11 @@ impl ControlSocket {
     ) {
         thread::scope(|scope| {
             for client in self.listener.incoming() {
+                if let Err(error) = &client
+                    && error.kind() == ErrorKind::InvalidInput
+                {
+                    break;
+                }
                 let started = client.and_then(|client| {
                     let deadline = Instant::now() + CONTROL_CLIENT_TIMEOUT;
                     thread::Builder::new().spawn_scoped(scope, move || {

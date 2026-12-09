@@ -12,6 +12,8 @@ use rustix::io::Errno;
 use crate::drive::Drive;
 use crate::file_handle::FileHandle;
 use crate::folder_contents::FolderContents;
+#[cfg(test)]
+use crate::index;
 use crate::output::SizeSample;
 
 /// A read that could not measure a folder.
@@ -33,14 +35,40 @@ impl MeasureReadError {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Charge {
+    Measured(u64),
+    Indexed(u64),
+}
+
+impl Charge {
+    const fn bytes(self) -> u64 {
+        match self {
+            Self::Measured(bytes) | Self::Indexed(bytes) => bytes,
+        }
+    }
+
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Indexed(first), Self::Indexed(second)) => Self::Indexed(first.max(second)),
+            (Self::Measured(first), Self::Measured(second)) => Self::Measured(first.max(second)),
+            (index @ Self::Indexed(_), Self::Measured(_))
+            | (Self::Measured(_), index @ Self::Indexed(_)) => index,
+        }
+    }
+}
+
 /// The bytes of one measured subtree and the inodes that may also have names outside it.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Allocation {
     own:    u64,
-    linked: FxHashMap<FileHandle, u64>,
+    linked: FxHashMap<FileHandle, Charge>,
 }
 
 impl Allocation {
+    #[cfg(test)]
+    pub(crate) fn memory_bytes(&self) -> usize { index::map_bytes(&self.linked) }
+
     pub(crate) fn from_bytes(own: u64) -> Self {
         Self {
             own,
@@ -48,23 +76,30 @@ impl Allocation {
         }
     }
 
-    pub(crate) fn bytes(&self) -> u64 { self.own + self.linked.values().sum::<u64>() }
+    pub(crate) fn bytes(&self) -> u64 {
+        self.own
+            + self
+                .linked
+                .values()
+                .map(|charge| charge.bytes())
+                .sum::<u64>()
+    }
 
     pub(crate) fn holds(&self, handle: FileHandle) -> bool { self.linked.contains_key(&handle) }
 
     /// Preserve the identity of bytes that the index has already charged.
     pub(crate) fn preserve_charge(&mut self, handle: FileHandle, bytes: u64) {
         self.own = self.own.saturating_sub(bytes);
-        self.linked.insert(handle, bytes);
+        self.linked.insert(handle, Charge::Indexed(bytes));
     }
 
     pub(crate) fn include(&mut self, child: &Self) {
         self.own += child.own;
-        for (&handle, &bytes) in &child.linked {
+        for (&handle, &charge) in &child.linked {
             self.linked
                 .entry(handle)
-                .and_modify(|current| *current = (*current).max(bytes))
-                .or_insert(bytes);
+                .and_modify(|current| *current = current.combine(charge))
+                .or_insert(charge);
         }
     }
 }
@@ -99,7 +134,7 @@ pub(super) fn measure(drive: &Drive, path: &Path) -> Result<SizeSample, MeasureR
             contents
                 .links
                 .into_iter()
-                .map(|link| (link.file_handle, link.bytes)),
+                .map(|link| (link.file_handle, Charge::Measured(link.bytes))),
         );
         pending.extend(
             contents

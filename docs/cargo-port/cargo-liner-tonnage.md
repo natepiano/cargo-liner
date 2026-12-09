@@ -181,7 +181,7 @@ Agreed with the report unit on 2026-12-01 (reader: the Disks page, List 1099).
 
 **Acceptance gate:** `verify.sh test cargo-tonnage --local` and `verify.sh lint cargo-tonnage --local` pass. Tests show: a change below a tracked folder changes only its size and its tracked parents; a new folder at a tracked level appears in `sizes.json` and a removed one goes; a nested root is not measured twice; the two measure limits hold; each folder equals `du -x -B1` after the changes settle. Each test is less than 1 s at normal load.
 
-### Phase 5 — File index for the "index" roots  · status: todo
+### Phase 5 — File index for the "index" roots  · status: done
 
 **Depends on:** Phase 4
 

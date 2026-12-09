@@ -337,7 +337,8 @@ mod tests {
     use crate::drive::Drive;
     use crate::drive::DriveWake;
     use crate::measure::MeasureLimits;
-    use crate::output::SizeSample;
+    use crate::output::FolderSampleLookup;
+    use crate::output::FolderSizes;
     use crate::roots::Depth;
 
     #[test]
@@ -368,6 +369,10 @@ mod tests {
 
     #[test]
     fn a_read_error_keeps_other_sizes_current_and_retries_on_a_change() -> anyhow::Result<()> {
+        let bytes_at = |state: &FolderSizes, path: &Path| match state.get(path) {
+            FolderSampleLookup::Present(sample) => Some(sample.bytes()),
+            FolderSampleLookup::OutsideReport => None,
+        };
         for depth in [Depth::Children, Depth::Grandchildren] {
             let root = tempfile::tempdir()?;
             let refused = root.path().join("refused");
@@ -393,10 +398,7 @@ mod tests {
             assert!(cause.is_some_and(|cause| cause.contains(&refused.display().to_string())));
             let changed = folders.sizes(root.path());
             assert_eq!(changed.get(&refused), original.get(&refused));
-            assert_ne!(
-                changed.get(&sibling).map(SizeSample::bytes),
-                original.get(&sibling).map(SizeSample::bytes)
-            );
+            assert_ne!(bytes_at(&changed, &sibling), bytes_at(&original, &sibling));
             folders.dirty_ancestors(Path::new("refused"));
             folders.scan_due(&drive, depth, limits, MeasurePass::FirstWalkCompletion)?;
             assert!(folders.refusal().is_none());
@@ -409,9 +411,9 @@ mod tests {
                 assert!(output.status.success(), "{output:?}");
                 let size = String::from_utf8(output.stdout)?;
                 let bytes = size.split_once('\t').expect("read the du size").0.parse()?;
-                assert_eq!(recovered.get(&unseen).map(SizeSample::bytes), Some(bytes));
+                assert_eq!(bytes_at(&recovered, &unseen), Some(bytes));
             } else {
-                assert_eq!(recovered.get(&unseen), None);
+                assert_eq!(recovered.get(&unseen), FolderSampleLookup::OutsideReport);
             }
         }
         Ok(())

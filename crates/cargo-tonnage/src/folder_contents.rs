@@ -3,11 +3,15 @@
 use std::ffi::CStr;
 use std::ffi::OsStr;
 use std::io;
+use std::io::ErrorKind;
+use std::os::fd::AsFd;
 use std::os::fd::BorrowedFd;
 use std::os::unix::ffi::OsStrExt;
 
 use rustix::fs::AtFlags;
 use rustix::fs::FileType;
+use rustix::fs::Mode;
+use rustix::fs::OFlags;
 use rustix::fs::RawDir;
 use rustix::fs::Statx;
 use rustix::fs::StatxFlags;
@@ -17,14 +21,13 @@ use rustix::io::Errno;
 use crate::constants::BYTES_PER_BLOCK;
 use crate::constants::DIRECTORY_BUFFER_BYTES;
 use crate::file_handle::FileHandle;
+use crate::file_handle::InodeIdentity;
 
 /// One name of a file that has more than one name.
 #[derive(Debug)]
 pub(crate) struct LinkedName {
     pub(crate) file_handle: FileHandle,
-    pub(crate) inode:       u64,
     pub(crate) bytes:       u64,
-    pub(crate) link_count:  u32,
 }
 
 /// A folder in the folder that was read.
@@ -38,42 +41,32 @@ pub(crate) struct Subfolder {
 #[derive(Debug)]
 pub(crate) struct FolderContents {
     /// The blocks of the folder and of each entry that has one name.
-    pub(crate) own_bytes:    u64,
-    pub(crate) single_names: Vec<u64>,
-    pub(crate) links:        Vec<LinkedName>,
-    pub(crate) subfolders:   Vec<Subfolder>,
+    pub(crate) own_bytes:  u64,
+    pub(crate) links:      Vec<LinkedName>,
+    pub(crate) subfolders: Vec<Subfolder>,
 }
 
 /// Selects the data to read from each entry.
 #[derive(Clone, Copy)]
 enum ReadPolicy {
     Directories,
-    Blocks(SingleNames),
-}
-
-#[derive(Clone, Copy)]
-enum SingleNames {
-    CountBlocks,
-    RecordInode,
+    Blocks,
 }
 
 impl ReadPolicy {
     const fn selects(self, kind: FileType) -> bool {
-        matches!(self, Self::Blocks(_)) || matches!(kind, FileType::Directory | FileType::Unknown)
+        matches!(self, Self::Blocks) || matches!(kind, FileType::Directory | FileType::Unknown)
     }
 
     /// Add a single-name file directly. Only other entries need a file handle.
-    fn records_handle(self, measured: &Statx, contents: &mut FolderContents) -> bool {
-        let Self::Blocks(names) = self else {
+    const fn records_handle(self, measured: &Statx, contents: &mut FolderContents) -> bool {
+        let Self::Blocks = self else {
             return false;
         };
         if measured.stx_nlink != 1 {
             return true;
         }
         contents.own_bytes += bytes_of(measured);
-        if matches!(names, SingleNames::RecordInode) {
-            contents.single_names.push(measured.stx_ino);
-        }
         false
     }
 }
@@ -83,12 +76,8 @@ impl FolderContents {
     ///
     /// An entry that goes away during the read is not in the result. A subfolder on
     /// another device is not in the result.
-    pub(crate) fn read(folder: BorrowedFd<'_>) -> io::Result<Self> {
-        Self::scan(folder, ReadPolicy::Blocks(SingleNames::RecordInode))
-    }
-
     pub(crate) fn read_sizes(folder: BorrowedFd<'_>) -> io::Result<Self> {
-        Self::scan(folder, ReadPolicy::Blocks(SingleNames::CountBlocks))
+        Self::scan(folder, ReadPolicy::Blocks)
     }
 
     pub(crate) fn read_subfolders(folder: BorrowedFd<'_>) -> io::Result<Vec<Subfolder>> {
@@ -98,10 +87,9 @@ impl FolderContents {
     fn scan(folder: BorrowedFd<'_>, policy: ReadPolicy) -> io::Result<Self> {
         let own = measure(folder, c"", AtFlags::EMPTY_PATH)?;
         let mut contents = Self {
-            own_bytes:    bytes_of(&own),
-            single_names: Vec::new(),
-            links:        Vec::new(),
-            subfolders:   Vec::new(),
+            own_bytes:  bytes_of(&own),
+            links:      Vec::new(),
+            subfolders: Vec::new(),
         };
         let mut buffer = Vec::with_capacity(DIRECTORY_BUFFER_BYTES);
         let mut entries = RawDir::new(folder, buffer.spare_capacity_mut());
@@ -141,13 +129,10 @@ impl FolderContents {
             } else {
                 contents.links.push(LinkedName {
                     file_handle,
-                    inode: measured.stx_ino,
                     bytes: bytes_of(&measured),
-                    link_count: measured.stx_nlink,
                 });
             }
         }
-        contents.single_names.sort_unstable();
         Ok(contents)
     }
 }
@@ -161,6 +146,101 @@ const fn bytes_of(measured: &Statx) -> u64 { measured.stx_blocks * BYTES_PER_BLO
 
 const fn device_of(measured: &Statx) -> (u32, u32) {
     (measured.stx_dev_major, measured.stx_dev_minor)
+}
+
+/// The blocks and link count of an inode read through its file descriptor.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexedEntry {
+    pub(crate) handle: FileHandle,
+    pub(crate) blocks: u64,
+    pub(crate) links:  u32,
+}
+
+impl IndexedEntry {
+    pub(crate) fn open(folder: BorrowedFd<'_>) -> io::Result<Self> {
+        Self::from_stat(folder, &measure(folder, c"", AtFlags::EMPTY_PATH)?)
+    }
+
+    fn from_stat(file: BorrowedFd<'_>, result: &Statx) -> io::Result<Self> {
+        let handle = FileHandle::of_open(file)?;
+        if handle.inode()?.number != result.stx_ino {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "file handle and statx disagree",
+            ));
+        }
+        Ok(Self {
+            handle,
+            blocks: result.stx_blocks,
+            links: result.stx_nlink,
+        })
+    }
+}
+
+/// Read a name through a descriptor so its blocks and generation describe one inode.
+pub(crate) fn index_name(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<IndexedEntry> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let entry = rustix::fs::openat(parent, name, flags, Mode::empty())?;
+    IndexedEntry::open(entry.as_fd())
+}
+
+/// Read the records of owned files. Give the children to the caller for later reads.
+pub(crate) fn index_entries(
+    folder: BorrowedFd<'_>,
+    mut accept: impl FnMut(IndexedEntry) -> io::Result<()>,
+) -> io::Result<Vec<Subfolder>> {
+    let own = measure(folder, c"", AtFlags::EMPTY_PATH)?;
+    let mut children = Vec::new();
+    let mut buffer = Vec::with_capacity(DIRECTORY_BUFFER_BYTES);
+    let mut entries = RawDir::new(folder, buffer.spare_capacity_mut());
+    while let Some(entry) = entries.next() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = match rustix::fs::openat(folder, name, flags, Mode::empty()) {
+            Ok(file) => file,
+            Err(Errno::NOENT | Errno::STALE) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let measured = measure(file.as_fd(), c"", AtFlags::EMPTY_PATH)?;
+        if device_of(&measured) != device_of(&own) || measured.stx_nlink == 0 {
+            continue;
+        }
+        let entry = IndexedEntry::from_stat(file.as_fd(), &measured)?;
+        if FileType::from_raw_mode(measured.stx_mode.into()) == FileType::Directory {
+            children.push(Subfolder {
+                name:        OsStr::from_bytes(name.to_bytes()).into(),
+                file_handle: entry.handle,
+            });
+        } else {
+            accept(entry)?;
+        }
+    }
+    Ok(children)
+}
+
+/// Find one of an inode's names in a directory.
+pub(crate) fn find_index_name(
+    folder: BorrowedFd<'_>,
+    inode: InodeIdentity,
+) -> io::Result<Option<IndexedEntry>> {
+    let mut buffer = Vec::with_capacity(DIRECTORY_BUFFER_BYTES);
+    let mut entries = RawDir::new(folder, buffer.spare_capacity_mut());
+    while let Some(entry) = entries.next() {
+        let entry = entry?;
+        if entry.ino() == inode.number && entry.file_name() != c"." && entry.file_name() != c".." {
+            match index_name(folder, entry.file_name()) {
+                Ok(found) if found.handle.inode()? == inode => return Ok(Some(found)),
+                Ok(_) => (),
+                Err(error) if Errno::from_io_error(&error) == Some(Errno::NOENT) => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -183,7 +263,7 @@ mod tests {
         assert_ne!(device("/dev"), device("/dev/shm"));
         let folder = File::open("/dev").expect("open the folder");
 
-        let contents = FolderContents::read(folder.as_fd()).expect("read the folder");
+        let contents = FolderContents::read_sizes(folder.as_fd()).expect("read the folder");
 
         let names: Vec<_> = contents
             .subfolders

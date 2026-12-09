@@ -19,8 +19,16 @@ use crate::roots::RootLayout;
 
 /// Start the drive and control threads. Write the sizes file on this thread.
 pub(crate) fn serve(config_path: &Path) -> anyhow::Result<()> {
+    serve_with_control(config_path, |_| Ok(()))
+}
+
+pub(crate) fn serve_with_control(
+    config_path: &Path,
+    bound: impl FnOnce(&ControlSocket) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
     let config = Config::read(config_path).context("read settings for serve")?;
     let control = Arc::new(ControlSocket::bind(config.runtime_directory())?);
+    bound(&control)?;
     let settings = WorkerSettings {
         measure_limits: config.measure_limits(),
         settle:         config.settle(),
@@ -28,37 +36,45 @@ pub(crate) fn serve(config_path: &Path) -> anyhow::Result<()> {
     let (reports, updates) = mpsc::channel();
     let layout = Arc::new(RwLock::new(RootLayout::read(config.roots())?));
     let watches = FilesystemWatches::default();
-    let (workers, first_reports): (Vec<_>, Vec<_>) = config
-        .roots()
-        .iter()
-        .enumerate()
-        .map(|(index, root)| {
-            let excluded = layout
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .exclusions(index);
-            DriveWorker::start(
-                root,
-                DriveIndex(index),
-                settings,
-                reports.clone(),
-                watches.clone(),
-                excluded,
-            )
-            .with_context(|| format!("start the worker for {}", root.path.display()))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .unzip();
+    let mut workers = Vec::new();
+    let mut first_reports = Vec::new();
+    let mut threads = Vec::new();
+    for (index, root) in config.roots().iter().enumerate() {
+        let excluded = layout
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .exclusions(index);
+        let started = DriveWorker::start(
+            root,
+            DriveIndex(index),
+            settings,
+            reports.clone(),
+            watches.clone(),
+            excluded,
+        )
+        .with_context(|| format!("start the worker for {}", root.path.display()))?;
+        workers.push(started.worker);
+        first_reports.push(started.first);
+        threads.push(started.thread);
+    }
     drop(reports);
-    let listener = Arc::clone(&control);
     let roots = config.roots().to_vec();
     let routing = Arc::clone(&layout);
-    thread::Builder::new()
+    let socket = Arc::clone(&control);
+    let listener = thread::Builder::new()
         .name("control".to_owned())
-        .spawn(move || listener.answer_each(&workers, &roots, &routing))
+        .spawn(move || socket.answer_each(&workers, &roots, &routing))
         .context("start the control thread")?;
     Publisher::new(&config, host_name(), first_reports, layout).run(&updates);
+    control.stop();
+    listener
+        .join()
+        .map_err(|_| anyhow::anyhow!("the control thread panicked"))?;
+    for thread in threads {
+        thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("a drive worker panicked"))?;
+    }
     Ok(())
 }
 

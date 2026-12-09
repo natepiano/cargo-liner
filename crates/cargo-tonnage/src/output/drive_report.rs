@@ -147,6 +147,7 @@ mod tests {
     use super::DriveState;
     use super::FolderSizes;
     use super::WalkHistory;
+    use crate::output::FolderSampleLookup;
     use crate::output::SizeSample;
     use crate::output::UnixSeconds;
     use crate::roots::Depth;
@@ -159,7 +160,7 @@ mod tests {
             depth:   Depth::Root,
             follow:  FollowMode::Index,
             state:   DriveState::FirstWalk,
-            folders: FolderSizes::unread(path),
+            folders: FolderSizes::unread_index(path),
         };
         let text = serde_json::to_string(&report)?;
         assert!(
@@ -176,11 +177,13 @@ mod tests {
         let sample = SizeSample::indexed(4096, UnixSeconds::now());
         for path in [Path::new("/other"), Path::new("/build/hana/../other")] {
             sizes.set(path.to_path_buf(), sample.clone());
-            assert!(sizes.get(path).is_none());
+            assert!(matches!(sizes.get(path), FolderSampleLookup::OutsideReport));
         }
         let child = root.join("data");
         sizes.set(child.clone(), sample.clone());
-        assert_eq!(sizes.get(&child), Some(&sample));
+        assert!(
+            matches!(sizes.get(&child), FolderSampleLookup::Present(actual) if actual == &sample)
+        );
     }
 
     #[test]

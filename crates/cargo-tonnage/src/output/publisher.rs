@@ -27,6 +27,9 @@ use crate::roots::FollowMode;
 use crate::roots::RootLayout;
 use crate::roots::SharedLayout;
 
+// Bound the work before a rename if workers send reports faster than the writer.
+const MAX_QUEUED_REPORTS: usize = 256;
+
 /// Keeps the newest report of each drive and writes them to the sizes file.
 #[derive(Debug)]
 pub(crate) struct Publisher {
@@ -75,17 +78,28 @@ impl Publisher {
     pub(crate) fn run(mut self, updates: &Receiver<ReportUpdate>) {
         let mut schedule = WriteSchedule::new(self.settle, self.refresh, Instant::now());
         self.write(&mut schedule);
-        loop {
-            let wait = schedule.remaining(Instant::now());
-            match updates.recv_timeout(wait) {
-                Ok(update) => schedule.note(self.keep(update)),
-                Err(RecvTimeoutError::Timeout) => {},
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-            if schedule.remaining(Instant::now()).is_zero() {
-                self.write(&mut schedule);
-            }
+        while self.receive_and_publish(&mut schedule, updates) != ReceiveOutcome::ChannelClosed {}
+    }
+
+    fn receive_and_publish(
+        &mut self,
+        schedule: &mut WriteSchedule,
+        updates: &Receiver<ReportUpdate>,
+    ) -> ReceiveOutcome {
+        let wait = schedule.remaining(Instant::now());
+        match updates.recv_timeout(wait) {
+            Ok(update) => schedule.note(self.keep(update)),
+            Err(RecvTimeoutError::Timeout) => {},
+            Err(RecvTimeoutError::Disconnected) => return ReceiveOutcome::ChannelClosed,
         }
+        if schedule.remaining(Instant::now()).is_zero() {
+            // Include index sizes already in the queue when a measure or refresh is due.
+            for update in updates.try_iter().take(MAX_QUEUED_REPORTS) {
+                self.keep(update);
+            }
+            self.write(schedule);
+        }
+        ReceiveOutcome::Continue
     }
 
     fn keep(&mut self, update: ReportUpdate) -> ReportChange {
@@ -113,7 +127,9 @@ impl Publisher {
                     report.folders = FolderSizes::unread(report.folders.path());
                 },
             }
-            report.state = DriveState::walking(history);
+            if !matches!(report.state, DriveState::Error { .. }) {
+                report.state = DriveState::walking(history);
+            }
         }
         for (child, relative) in layout.children(index) {
             let child = self.aggregate(layout, child);
@@ -169,6 +185,12 @@ impl Publisher {
             },
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ReceiveOutcome {
+    Continue,
+    ChannelClosed,
 }
 
 /// Whether the incoming [`ReportUpdate`] differs from the stored [`DriveReport`].
@@ -276,6 +298,7 @@ mod tests {
     use serde_json::Value;
 
     use super::Publisher;
+    use super::ReceiveOutcome;
     use super::ReportChange;
     use super::SizesWriter;
     use super::WriteSchedule;
@@ -352,9 +375,105 @@ mod tests {
         let aggregate = publisher.aggregate(&layout, 0);
         assert_eq!(aggregate.state, DriveState::Ready(at));
         assert_eq!(
-            aggregate.folders.get(&outer).map(SizeSample::bytes),
+            match aggregate.folders.get(&outer) {
+                crate::output::folder_sizes::FolderSampleLookup::Present(sample) =>
+                    Some(sample.bytes()),
+                crate::output::folder_sizes::FolderSampleLookup::OutsideReport => None,
+            },
             Some(4096 + 8192)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_due_measure_or_refresh_includes_a_queued_index_size() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(SIZES_FILE_NAME);
+        let settle = Duration::from_secs(3);
+        let allowance = Duration::from_secs(1);
+        for reason in [ReportChange::Changed, ReportChange::Same] {
+            let refresh = if reason == ReportChange::Changed {
+                REFRESH
+            } else {
+                settle + allowance
+            };
+            let at = UnixSeconds::now();
+            let measure = |folders| {
+                let mut report = reports_at(folders, at).remove(0);
+                report.follow = FollowMode::Measure;
+                report
+            };
+            let mut publisher = Publisher {
+                writer: SizesWriter {
+                    directory: directory.path().to_path_buf(),
+                    host:      "natedev".to_owned(),
+                },
+                drives: vec![measure(1), reports_at(1, at).remove(0)],
+                published: Vec::new(),
+                layout: Arc::new(RwLock::new(RootLayout::default())),
+                excluded: vec![Vec::new(); 2],
+                settle,
+                refresh,
+            };
+            let (send, updates) = mpsc::channel();
+            let queue = |drive, report| {
+                send.send(ReportUpdate {
+                    drive: DriveIndex(drive),
+                    excluded: Vec::new(),
+                    report,
+                })
+                .expect("queue the report");
+            };
+            let start = Instant::now();
+            let last_write = start
+                .checked_sub(settle)
+                .expect("set the previous write time");
+            let mut schedule = WriteSchedule::new(settle, refresh, last_write);
+            let batch_end = start + settle;
+            thread::sleep(Duration::from_millis(250));
+            queue(0, measure(2));
+            assert_eq!(
+                publisher.receive_and_publish(&mut schedule, &updates),
+                ReceiveOutcome::Continue
+            );
+            let first_write = schedule.last_write;
+            let first = File::open(&path)?;
+            let report: Value = serde_json::from_reader(&first)?;
+            assert_eq!(
+                report["roots"][0]["folders"]["/build"]["bytes"],
+                2_u64 << 30
+            );
+
+            assert!(
+                (Duration::from_secs(2)..settle)
+                    .contains(&batch_end.saturating_duration_since(first_write))
+            );
+            let deadline = batch_end + settle + allowance;
+            let wake = first_write + settle + allowance;
+            assert!(wake <= deadline && wake + settle > deadline);
+            let measure_folders = if reason == ReportChange::Changed {
+                3
+            } else {
+                2
+            };
+            thread::sleep(batch_end.saturating_duration_since(Instant::now()));
+            queue(0, measure(measure_folders));
+            queue(1, reports_at(2, at).remove(0));
+            // Let both reports reach the queue before the publisher wakes.
+            thread::sleep(wake.saturating_duration_since(Instant::now()));
+            assert_eq!(
+                publisher.receive_and_publish(&mut schedule, &updates),
+                ReceiveOutcome::Continue
+            );
+
+            assert!((wake..=deadline).contains(&schedule.last_write));
+            assert_ne!(first.metadata()?.ino(), fs::metadata(&path)?.ino());
+            let report = read_whole(&path).expect("read the rename before the deadline");
+            assert_eq!(
+                report["roots"][1]["folders"]["/build"]["bytes"],
+                2_u64 << 30
+            );
+        }
         Ok(())
     }
 

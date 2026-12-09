@@ -108,6 +108,7 @@ pub(crate) enum IndexProgress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SampleOrigin {
     Measure,
+    UnreadIndex,
     Index {
         folder:   IndexFolder,
         progress: IndexProgress,
@@ -120,15 +121,46 @@ struct FolderSample {
     origin: SampleOrigin,
 }
 
+/// Whether a path has a sample in this root.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FolderSampleLookup<'a> {
+    Present(&'a SizeSample),
+    OutsideReport,
+}
+
 impl FolderSizes {
-    pub(crate) fn unread(root: &Path) -> Self {
+    pub(crate) fn unread(root: &Path) -> Self { Self::first(root, SampleOrigin::Measure) }
+
+    #[cfg(test)]
+    pub(crate) fn memory_bytes(&self) -> (usize, usize) {
+        // The BTreeMap does not expose its capacity.
+        let paths = self.root.capacity()
+            + self
+                .samples
+                .keys()
+                .map(|path| size_of::<(PathBuf, FolderSample)>() + path.capacity())
+                .sum::<usize>();
+        let charges = self
+            .samples
+            .values()
+            .map(|sample| match &sample.size {
+                SizeSample::Unread => 0,
+                SizeSample::Measured { allocation, .. } => allocation.memory_bytes(),
+            })
+            .sum();
+        (paths, charges)
+    }
+
+    pub(crate) fn unread_index(root: &Path) -> Self { Self::first(root, SampleOrigin::UnreadIndex) }
+
+    fn first(root: &Path, origin: SampleOrigin) -> Self {
         Self {
             root:    root.to_path_buf(),
             samples: BTreeMap::from([(
                 root.to_path_buf(),
                 FolderSample {
-                    size:   SizeSample::Unread,
-                    origin: SampleOrigin::Measure,
+                    size: SizeSample::Unread,
+                    origin,
                 },
             )]),
         }
@@ -165,18 +197,25 @@ impl FolderSizes {
 
     pub(super) fn path(&self) -> &Path { &self.root }
 
-    pub(crate) fn get(&self, path: &Path) -> Option<&SizeSample> {
-        self.samples.get(path).map(|record| &record.size)
+    pub(crate) fn get(&self, path: &Path) -> FolderSampleLookup<'_> {
+        self.samples
+            .get(path)
+            .map_or(FolderSampleLookup::OutsideReport, |record| {
+                FolderSampleLookup::Present(&record.size)
+            })
     }
 
     pub(super) fn root_is_unread(&self) -> bool {
-        matches!(self.get(&self.root), Some(SizeSample::Unread))
+        matches!(
+            self.get(&self.root),
+            FolderSampleLookup::Present(SizeSample::Unread)
+        )
     }
 
     pub(super) fn retain_unread(&mut self, previous: &Self) {
         for (path, sample) in &mut self.samples {
             if matches!(sample.size, SizeSample::Unread)
-                && let Some(previous) = previous.get(path)
+                && let FolderSampleLookup::Present(previous) = previous.get(path)
             {
                 sample.size = previous.clone();
             }
@@ -235,7 +274,7 @@ impl FolderSizes {
     }
 
     pub(crate) fn with_child(&mut self, relative: &Path, child: &Self) {
-        if let Some(sample) = child.get(&child.root) {
+        if let FolderSampleLookup::Present(sample) = child.get(&child.root) {
             for path in relative.ancestors().skip(1) {
                 if let Some(record) = self.samples.get_mut(&self.root.join(path))
                     && let parent @ SizeSample::Measured { .. } = &mut record.size

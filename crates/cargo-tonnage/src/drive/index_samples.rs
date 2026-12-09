@@ -1,6 +1,5 @@
-//! Keeps complete index samples while the tree reads their replacements.
+//! Keeps complete index samples until the new subtree is ready.
 
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -8,17 +7,19 @@ use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use rustix::fs::Dev;
 
+use super::index_root::IndexRoot;
 use super::worker::Reporter;
+use super::worker::Stopped;
 use crate::file_handle::FileHandle;
-use crate::folder_tree::FolderRead;
-use crate::folder_tree::FolderTree;
-use crate::measure::Allocation;
+#[cfg(test)]
+use crate::index;
+use crate::index::IndexReadTime;
 use crate::output;
+use crate::output::DriveState;
 use crate::output::FolderSizes;
 use crate::output::IndexFolder;
 use crate::output::IndexProgress;
 use crate::output::SizeSample;
-use crate::output::UnixSeconds;
 
 #[derive(Clone, Copy)]
 pub(super) enum IndexRead<'a> {
@@ -31,9 +32,15 @@ struct CompleteSize {
     excluded: Arc<[PathBuf]>,
 }
 
+struct DrainedSamples {
+    folders:  FolderSizes,
+    excluded: Arc<[PathBuf]>,
+}
+
 pub(super) struct IndexSamples {
     device:   Dev,
     complete: FxHashMap<FileHandle, CompleteSize>,
+    drained:  Option<DrainedSamples>,
 }
 
 impl IndexSamples {
@@ -41,39 +48,69 @@ impl IndexSamples {
         Self {
             device,
             complete: FxHashMap::default(),
+            drained: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn print_memory(&self) {
+        let complete = index::map_bytes(&self.complete);
+        if let Some(last) = &self.drained {
+            let exclusions = size_of_val(last.excluded.as_ref())
+                + last.excluded.iter().map(PathBuf::capacity).sum::<usize>();
+            let (paths, charges) = last.folders.memory_bytes();
+            println!(
+                "complete_sample_table_bytes={complete} reporting_paths_min_bytes={paths} sample_link_tables_bytes={charges} sample_exclusions_bytes={exclusions}"
+            );
+        }
+    }
+
+    pub(super) fn report_failed_drain(
+        &self,
+        reporter: &Reporter,
+        state: DriveState,
+    ) -> Result<(), Stopped> {
+        match &self.drained {
+            Some(last) => {
+                reporter.send_with_exclusions(state, last.folders.clone(), &last.excluded)
+            },
+            None => reporter.send(state, FolderSizes::unread_index(&reporter.mount)),
         }
     }
 
     pub(super) fn report(
         &mut self,
         reporter: &Reporter,
-        tree: &FolderTree,
+        index: &IndexRoot,
         read: IndexRead<'_>,
     ) -> FolderSizes {
-        let tracked = tree.tracked_sizes(reporter.depth);
-        let mut folders = FolderSizes::unread(&reporter.mount);
+        let mut folders = FolderSizes::unread_index(&reporter.mount);
         let mut previous = std::mem::take(&mut self.complete);
-        let mut totals = FxHashMap::default();
         let excluded = reporter.excluded.as_slice();
-        for entry in &tracked {
-            let Ok(relative) = entry.path.strip_prefix(&reporter.mount) else {
-                continue;
-            };
+        let boundaries: Arc<[PathBuf]> = Arc::from(excluded);
+        for entry in index.tracked_sizes() {
+            let relative = entry.path;
             if excluded.iter().any(|child| relative.starts_with(child)) {
                 continue;
             }
+            let path = reporter.mount.join(relative);
             let folder = IndexFolder {
                 device: self.device,
                 handle: entry.handle,
             };
             if let IndexRead::Drained { incomplete } = read
-                && let FolderRead::ReadAt(at) = entry.read
+                && let IndexReadTime::ReadAt(at) = entry.read
                 && !incomplete.contains(relative)
             {
-                totals.insert(
-                    entry.path.as_path(),
-                    (folder, Allocation::from_bytes(entry.bytes), at),
+                let size = SizeSample::with_time(entry.allocation, at);
+                self.complete.insert(
+                    folder.handle,
+                    CompleteSize {
+                        size:     size.clone(),
+                        excluded: Arc::clone(&boundaries),
+                    },
                 );
+                folders.set_index(path, size, folder, IndexProgress::Complete);
                 continue;
             }
             let mut size = SizeSample::Unread;
@@ -83,42 +120,14 @@ impl IndexSamples {
                 }
                 self.complete.insert(entry.handle, last);
             }
-            folders.set_index(
-                entry.path.clone(),
-                size,
-                folder,
-                IndexProgress::AwaitingCompletion,
-            );
+            folders.set_index(path, size, folder, IndexProgress::AwaitingCompletion);
         }
-        if !totals.is_empty() {
-            let excluded: Arc<[PathBuf]> = Arc::from(excluded);
-            add_outside_charges(tree, &reporter.mount, &mut totals);
-            for (path, (folder, total, at)) in totals {
-                let size = SizeSample::with_time(total, at);
-                self.complete.insert(
-                    folder.handle,
-                    CompleteSize {
-                        size:     size.clone(),
-                        excluded: Arc::clone(&excluded),
-                    },
-                );
-                folders.set_index(path.to_path_buf(), size, folder, IndexProgress::Complete);
-            }
+        if matches!(read, IndexRead::Drained { .. }) {
+            self.drained = Some(DrainedSamples {
+                folders:  folders.clone(),
+                excluded: boundaries,
+            });
         }
         folders
-    }
-}
-
-fn add_outside_charges(
-    tree: &FolderTree,
-    root: &Path,
-    totals: &mut FxHashMap<&Path, (IndexFolder, Allocation, UnixSeconds)>,
-) {
-    for (handle, path, bytes) in tree.outside_charges() {
-        for parent in root.join(path).ancestors() {
-            if let Some((_, total, _)) = totals.get_mut(parent) {
-                total.preserve_charge(handle, bytes);
-            }
-        }
     }
 }

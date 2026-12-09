@@ -5,14 +5,19 @@
 )]
 
 use std::fs;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -21,18 +26,60 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::fs::inotify;
+use rustix::net;
 use serde_json::Value;
 
 use super::namespace_test;
 use super::namespace_test::Tmpfs;
+use crate::config::Config;
+use crate::constants::CONTROL_SOCKET_NAME;
 use crate::constants::SIZES_FILE_NAME;
 use crate::control;
 use crate::control::RewalkTarget;
+use crate::drive::Drive;
+use crate::drive::index_root::IndexRoot;
+use crate::drive::index_walk;
+use crate::drive::index_walk::IndexWalk;
+use crate::drive::index_walk::NameLookup;
 use crate::drive::worker;
+use crate::drive::worker::Worker;
+use crate::file_handle::FileHandle;
+use crate::follow::DriveWatch;
+use crate::follow::TestChange;
+use crate::index::IndexLookup;
+use crate::output::DriveIndex;
+use crate::output::DriveReport;
+use crate::output::DriveState;
+use crate::output::FolderSizes;
+use crate::output::Publisher;
+use crate::output::ReportUpdate;
+use crate::output::SizeSample;
+use crate::output::UnixSeconds;
 use crate::output::WalkHistory;
+use crate::roots::Depth;
+use crate::roots::FollowMode;
+use crate::roots::RootLayout;
 use crate::service;
 
 static PAUSES: OnceLock<RewalkPauses> = OnceLock::new();
+
+static AFTER_READ: OnceLock<ReadPause> = OnceLock::new();
+
+struct ReadPause {
+    path:    std::path::PathBuf,
+    entered: mpsc::Sender<()>,
+    resume:  Mutex<Option<Receiver<()>>>,
+}
+
+pub(in crate::drive) fn pause_after_read(path: &Path) {
+    if let Some(pause) = AFTER_READ.get()
+        && pause.path == path
+        && let Some(resume) = pause.resume.lock().expect("lock the read pause").take()
+    {
+        pause.entered.send(()).expect("signal the completed read");
+        let _ = resume.recv();
+    }
+}
 
 pub(super) struct RewalkPauses {
     pub(super) before_root:       Mutex<Option<Receiver<()>>>,
@@ -98,6 +145,7 @@ fn deleted_during_index_rewalk() {
     inotify::add_watch(&publications, &runtime, inotify::WatchFlags::MOVED_TO)
         .expect("watch for sizes file renames");
     let sizes = runtime.join(SIZES_FILE_NAME);
+    let _service;
     let (read_root, before_root) = mpsc::channel();
     let (read_sibling, after_root_report) = mpsc::channel();
     assert!(
@@ -109,11 +157,7 @@ fn deleted_during_index_rewalk() {
             .is_ok(),
         "set the rewalk pauses once"
     );
-    // The namespace test process stops the service when it exits.
-    let service_config = config.clone();
-    drop(thread::spawn(move || {
-        service::serve(&service_config).expect("run the service");
-    }));
+    _service = TestService::start(config.clone());
     let before = published(&sizes, &publications, |report| report["state"] == "ready");
     assert_eq!(
         sample(&before, &deleted)["bytes"],
@@ -137,18 +181,286 @@ fn deleted_during_index_rewalk() {
         "{progress}"
     );
 
+    fs::remove_dir(&added).expect("remove the folder listed by the parent read");
+    fs::create_dir(&added).expect("replace the folder before its read");
+    fs::write(added.join("current"), [1; 4096]).expect("write to the replacement folder");
     read_sibling.send(()).expect("release the next read");
     let after = published(&sizes, &publications, |report| {
         assert!(sample(report, &deleted).is_null(), "{report}");
         report["state"] == "ready"
     });
     assert_eq!(sample(&after, &root)["bytes"], worker::du_bytes(&root));
+    assert_eq!(sample(&after, &added)["bytes"], worker::du_bytes(&added));
+}
+
+#[test]
+fn the_first_ready_index_includes_a_write_through_the_new_nested_root() {
+    let name = concat!(
+        module_path!(),
+        "::the_first_ready_index_includes_a_write_through_the_new_nested_root"
+    );
+    let (_, name) = name.split_once("::").expect("remove the crate name");
+    namespace_test::in_namespace(name, hard_link_during_ownership_rewalk);
+}
+
+fn hard_link_during_ownership_rewalk() {
+    let directory = tempfile::tempdir().expect("create the test directory");
+    let root = directory.path().join("index");
+    let runtime = directory.path().join("run");
+    fs::create_dir(&root).expect("create a mount point");
+    fs::create_dir(&runtime).expect("create the runtime folder");
+    let _mounted = Tmpfs::mount(&root);
+    let owned = root.join("owned");
+    let nested = root.join("nested");
+    fs::create_dir(&owned).expect("create the tracked holder");
+    let original = owned.join("file");
+    fs::write(&original, [1; 4096]).expect("write the original file");
+    let config = directory.path().join("tonnage.toml");
+    fs::write(
+        &config,
+        format!(
+            "roots = [{{path = {}, depth = 1, follow = \"index\"}}, {{path = {}, depth = 0, follow = \"measure\"}}]\n\
+             runtime_directory = {}\n\
+             settle_seconds = 0.01\n\
+             refresh_seconds = 60\n\
+             [measure]\n\
+             interval_seconds = 0.02\n\
+             processor_share = 1.0\n",
+            serde_json::to_string(&root).expect("quote the root path"),
+            serde_json::to_string(&nested).expect("quote the nested path"),
+            serde_json::to_string(&runtime).expect("quote the runtime path"),
+        ),
+    ).expect("write the settings");
+    let publications = inotify::init(inotify::CreateFlags::CLOEXEC).expect("start inotify");
+    inotify::add_watch(&publications, &runtime, inotify::WatchFlags::MOVED_TO)
+        .expect("watch for sizes file renames");
+    let sizes = runtime.join(SIZES_FILE_NAME);
+    let service = TestService::start(config.clone());
+    let before = published(&sizes, &publications, |report| report["state"] == "ready");
+    let (entered, read) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    assert!(
+        AFTER_READ
+            .set(ReadPause {
+                path: "owned".into(),
+                entered,
+                resume: Mutex::new(Some(resume)),
+            })
+            .is_ok()
+    );
+
+    fs::create_dir(&nested).expect("create the nested root");
+    let link = nested.join("link");
+    fs::hard_link(&original, &link).expect("link into the nested root");
+    control::rewalk(&config, &RewalkTarget::OneRoot(nested)).expect("request the ownership rewalk");
+    read.recv_timeout(Duration::from_millis(500))
+        .expect("wait for the old size read");
+    let walking = published(&sizes, &publications, |report| report["state"] == "walking");
+    assert_eq!(sample(&walking, &owned), sample(&before, &owned));
+
+    fs::write(&link, vec![1; 32_768]).expect("write through the excluded name");
+    let expected = worker::du_bytes(&owned);
+    assert_ne!(sample(&before, &owned)["bytes"], expected);
+    release.send(()).expect("release the ownership rewalk");
+    let ready = published(&sizes, &publications, |report| report["state"] == "ready");
+    assert_eq!(sample(&ready, &owned)["bytes"], expected, "{ready}");
+    assert_eq!(sample(&ready, &root)["bytes"], worker::du_bytes(&root));
+    assert!(runtime.join(CONTROL_SOCKET_NAME).exists());
+    drop(service);
+    assert!(!runtime.join(CONTROL_SOCKET_NAME).exists());
+    assert!(directory.path().is_dir());
+    let folder = File::open(&root).expect("open the mounted root after the service stops");
+    assert_eq!(
+        rustix::fs::fstatfs(&folder)
+            .expect("read the filesystem type")
+            .f_type,
+        libc::TMPFS_MAGIC
+    );
+}
+
+#[test]
+fn a_name_lookup_distinguishes_a_moved_parent_from_a_deleted_parent() {
+    let name = concat!(
+        module_path!(),
+        "::a_name_lookup_distinguishes_a_moved_parent_from_a_deleted_parent"
+    );
+    let (_, name) = name.split_once("::").expect("remove the crate name");
+    namespace_test::in_namespace(name, check_name_lookup);
+}
+
+fn check_name_lookup() {
+    let folder = tempfile::tempdir().expect("create the test directory");
+    let _mount = Tmpfs::mount(folder.path());
+    let root = folder.path().join("index");
+    let holder = root.join("holder");
+    let outside = folder.path().join("outside");
+    fs::create_dir_all(&holder).expect("create the indexed holder");
+    let file = holder.join("file");
+    fs::write(&file, [1; 4096]).expect("write the indexed file");
+    let inode = worker::handle(&file)
+        .inode()
+        .expect("read the file identity");
+    let drive = Drive::open_root(&root, Vec::new()).expect("open the indexed root");
+    let handle = drive.root_handle().expect("read the root handle");
+    let mut index = IndexRoot::new(handle, Depth::Children).expect("create the index");
+    let mut walk = IndexWalk::start(&mut index, handle).expect("start the walk");
+    walk.finish(&mut index, &drive);
+    walk.result(&drive).expect("complete the walk");
+    let parent = match index.files.lookup_directory(worker::handle(&holder)) {
+        IndexLookup::Found(parent) => Some(parent),
+        IndexLookup::Outside | IndexLookup::Stale => None,
+    }
+    .expect("find the indexed holder");
+    let lookup = || index_walk::find_name(&drive, &index, parent, inode).expect("find the name");
+    assert!(
+        matches!(lookup(), NameLookup::Found(entry) if entry.handle.inode().ok() == Some(inode))
+    );
+    fs::remove_file(&file).expect("remove the file name");
+    assert!(matches!(lookup(), NameLookup::NotPresent));
+    fs::rename(&holder, &outside).expect("move the holder outside the root");
+    assert!(matches!(lookup(), NameLookup::OutsideParent));
+    fs::remove_dir(&outside).expect("delete the holder");
+    assert!(matches!(lookup(), NameLookup::StaleParent));
+}
+
+#[test]
+fn a_failed_ownership_rewalk_keeps_the_du_total() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let runtime = directory.path();
+    let root = tempfile::tempdir()?;
+    let outer = root.path().to_path_buf();
+    let nested = outer.join("nested");
+    let config = ownership_settings(runtime, &outer, &nested)?;
+    let layout = Arc::new(RwLock::new(RootLayout::read(config.roots())?));
+    fs::create_dir(&nested)?;
+    fs::write(nested.join("file"), [1; 8192])?;
+    let nested_size = worker::du_bytes(&nested);
+    let expected = worker::du_bytes(&outer);
+
+    let invalid = FileHandle::from_event(1, &[1])?;
+    let mut drains = 0;
+    let mut worker = Worker::with_watch(
+        root,
+        DriveWatch::test_with_drain(move || {
+            drains += 1;
+            if drains == 2 {
+                vec![TestChange::LinkedFile(invalid)]
+            } else {
+                Vec::new()
+            }
+        }),
+    );
+    worker.rewalk();
+    let _walking = worker.next_report();
+    let complete = worker.next_report();
+    assert!(matches!(complete.state, DriveState::Ready(_)));
+    let at = UnixSeconds::now();
+    let nested_report = |state, folders| DriveReport {
+        state,
+        folders,
+        depth: Depth::Root,
+        follow: FollowMode::Measure,
+    };
+    let initial = vec![
+        complete,
+        nested_report(DriveState::FirstWalk, FolderSizes::unread(&nested)),
+    ];
+    let publisher = Publisher::new(&config, "test".to_owned(), initial, Arc::clone(&layout));
+    let publications = inotify::init(inotify::CreateFlags::CLOEXEC)?;
+    inotify::add_watch(&publications, runtime, inotify::WatchFlags::MOVED_TO)?;
+    let sizes = runtime.join(SIZES_FILE_NAME);
+    thread::scope(|scope| -> anyhow::Result<()> {
+        let (send, receive) = mpsc::channel();
+        scope.spawn(move || publisher.run(&receive));
+        let first = published(&sizes, &publications, |report| report["state"] == "ready");
+        assert_eq!(sample(&first, &outer)["bytes"], expected);
+
+        let new_layout = RootLayout::read(config.roots())?;
+        let excluded = new_layout.exclusions(0);
+        assert_eq!(excluded, [PathBuf::from("nested")]);
+        *layout.write().expect("write the layout") = new_layout;
+        worker.rewalk_excluding(excluded);
+        send.send(worker.reports.try_recv()?)?;
+        let failed = worker.reports.try_recv()?;
+        assert!(matches!(failed.report.state, DriveState::Error { .. }));
+        let mut measured = FolderSizes::unread(&nested);
+        measured.set(nested.clone(), SizeSample::indexed(nested_size, at));
+        send.send(ReportUpdate {
+            drive:    DriveIndex(1),
+            excluded: Vec::new(),
+            report:   nested_report(DriveState::Ready(at), measured),
+        })?;
+        send.send(failed)?;
+        let report = published(&sizes, &publications, |report| report["state"] == "error");
+        assert_eq!(sample(&report, &outer)["bytes"], expected, "{report}");
+        assert!(sample(&report, &nested).is_null(), "{report}");
+        assert_eq!(report["walked_at"], first["walked_at"]);
+        Ok(())
+    })
+}
+
+fn ownership_settings(runtime: &Path, outer: &Path, nested: &Path) -> anyhow::Result<Config> {
+    let path = runtime.join("tonnage.toml");
+    fs::write(
+        &path,
+        format!(
+            r#"roots = [{{path = {}, depth = 2, follow = "index"}}, {{path = {}, depth = 0, follow = "measure"}}]
+runtime_directory = {}
+settle_seconds = 0.01
+refresh_seconds = 60
+[measure]
+interval_seconds = 0.02
+processor_share = 1.0
+"#,
+            serde_json::to_string(outer)?,
+            serde_json::to_string(nested)?,
+            serde_json::to_string(runtime)?,
+        ),
+    )?;
+    Ok(Config::read(&path)?)
+}
+
+struct TestService {
+    listener: OwnedFd,
+    thread:   Option<JoinHandle<anyhow::Result<()>>>,
+}
+
+impl TestService {
+    fn start(config: PathBuf) -> Self {
+        let (ready, started) = mpsc::channel();
+        let thread = thread::spawn(move || {
+            service::serve_with_control(&config, |control| {
+                let handle = control.listener_handle()?;
+                ready.send(handle).map_err(std::io::Error::other)
+            })
+        });
+        let listener = started.recv().expect("start the service");
+        Self {
+            listener,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for TestService {
+    fn drop(&mut self) {
+        let stop = net::shutdown(&self.listener, net::Shutdown::Read);
+        let result = self.thread.take().map(JoinHandle::join);
+        if !thread::panicking() {
+            stop.expect("stop the service listener");
+            result
+                .expect("take the service thread")
+                .expect("join the service thread")
+                .expect("stop the service");
+        }
+    }
 }
 
 fn sample<'a>(root: &'a Value, path: &Path) -> &'a Value {
     &root["folders"][path.to_str().expect("read the test path")]
 }
 
+#[track_caller]
 fn published(path: &Path, publications: &OwnedFd, accept: impl Fn(&Value) -> bool) -> Value {
     let start = Instant::now();
     loop {
@@ -167,7 +479,11 @@ fn published(path: &Path, publications: &OwnedFd, accept: impl Fn(&Value) -> boo
         let timeout = Timespec::try_from(remaining).expect("set the publication deadline");
         let mut events = [PollFd::new(publications, PollFlags::IN)];
         let ready = event::poll(&mut events, Some(&timeout)).expect("wait for a sizes file rename");
-        assert!(ready > 0, "timed out waiting for the sizes file");
+        assert!(
+            ready > 0,
+            "timed out waiting for the sizes file: {:?}",
+            fs::read_to_string(path)
+        );
         rustix::io::read(publications, &mut [0; 4096]).expect("read the rename events");
     }
 }

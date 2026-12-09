@@ -15,19 +15,15 @@ use std::time::Instant;
 use rustix::mount;
 use serde_json::Value;
 
+use super::namespace_test;
+use super::namespace_test::Tmpfs;
 use super::support;
 use super::support::ServicePaths;
 use super::support::TonnageProcess;
 
-#[path = "../support/namespace_test.rs"]
-mod namespace_test;
-
-use self::namespace_test::Tmpfs;
-use self::namespace_test::in_namespace;
-
 #[test]
 fn measure_roots_follow_changes_on_one_filesystem() {
-    in_namespace(
+    namespace_test::in_namespace(
         "measure::measure_roots_follow_changes_on_one_filesystem",
         measure_roots,
     );
@@ -35,12 +31,12 @@ fn measure_roots_follow_changes_on_one_filesystem() {
 
 #[test]
 fn rewalk_opens_a_new_or_replaced_root() {
-    in_namespace("measure::rewalk_opens_a_new_or_replaced_root", rewalk_roots);
+    namespace_test::in_namespace("measure::rewalk_opens_a_new_or_replaced_root", rewalk_roots);
 }
 
 #[test]
 fn an_ownership_change_keeps_published_samples_during_rewalk() {
-    in_namespace(
+    namespace_test::in_namespace(
         "measure::an_ownership_change_keeps_published_samples_during_rewalk",
         rewalk_ownership,
     );
@@ -48,7 +44,7 @@ fn an_ownership_change_keeps_published_samples_during_rewalk() {
 
 #[test]
 fn an_unsupported_root_leaves_another_filesystem_available() {
-    in_namespace(
+    namespace_test::in_namespace(
         "measure::an_unsupported_root_leaves_another_filesystem_available",
         unsupported_root,
     );
@@ -56,7 +52,7 @@ fn an_unsupported_root_leaves_another_filesystem_available() {
 
 #[test]
 fn a_rewalk_completes_while_writes_continue_during_the_first_walk() {
-    in_namespace(
+    namespace_test::in_namespace(
         "measure::a_rewalk_completes_while_writes_continue_during_the_first_walk",
         rewalk_during_first_walk,
     );
@@ -64,7 +60,7 @@ fn a_rewalk_completes_while_writes_continue_during_the_first_walk() {
 
 #[test]
 fn a_failed_containment_probe_reports_an_error() {
-    in_namespace(
+    namespace_test::in_namespace(
         "measure::a_failed_containment_probe_reports_an_error",
         failed_containment_probe,
     );
@@ -72,7 +68,7 @@ fn a_failed_containment_probe_reports_an_error() {
 
 #[test]
 fn the_measure_worker_waits_for_both_limits() {
-    in_namespace(
+    namespace_test::in_namespace(
         "measure::the_measure_worker_waits_for_both_limits",
         worker_limits,
     );
@@ -80,7 +76,7 @@ fn the_measure_worker_waits_for_both_limits() {
 
 #[test]
 fn the_first_ready_measure_includes_a_change_during_the_walk() {
-    in_namespace(
+    namespace_test::in_namespace(
         "measure::the_first_ready_measure_includes_a_change_during_the_walk",
         first_ready_includes_change,
     );

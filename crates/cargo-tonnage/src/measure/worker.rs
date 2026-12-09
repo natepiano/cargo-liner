@@ -330,6 +330,7 @@ impl OpenMeasure {
                 folders,
                 links,
                 directories,
+                ..
             } => {
                 if let DirectoryChanges::Entries(parents) = directories {
                     self.folders.note_topology(&self.drive, depth, parents)?;
