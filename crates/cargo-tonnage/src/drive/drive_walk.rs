@@ -1,27 +1,40 @@
 //! Reads a full drive and applies watch changes before the ready report.
 
+use std::io::Error;
 use std::time::Duration;
 use std::time::Instant;
 
-use rustc_hash::FxHashSet;
-
 use super::Drive;
-use super::walk::Walk;
-use super::walk::WalkProgress;
+use super::index_changes;
+use super::index_root::IndexRoot;
+use super::index_samples::IndexRead;
+use super::index_samples::IndexSamples;
+use super::index_walk::IndexWalk;
 use super::worker::Reporter;
 use super::worker::Stopped;
-use crate::folder_tree::FolderTree;
 use crate::follow;
 use crate::follow::ChangeBatch;
 use crate::follow::DriveWatch;
 use crate::follow::LostChanges;
-use crate::follow::WatchArrival;
 use crate::follow::WatchFailure;
 use crate::output::DriveState;
 use crate::output::WalkHistory;
 
+#[cfg(test)]
+#[path = "../../tests/support/namespace_test.rs"]
+mod namespace_test;
+#[cfg(test)]
+#[path = "../../tests/follow/index_rewalk.rs"]
+mod rewalk_test;
+#[cfg(test)]
+pub(super) use self::rewalk_test::pause_after_read;
+#[cfg(test)]
+#[path = "../../tests/support/namespace.rs"]
+mod support;
+
 pub(super) enum WalkInterrupted {
     Lost(LostChanges),
+    Read(Error),
     ReaderFailed(WatchFailure),
     Stopped,
 }
@@ -29,44 +42,44 @@ pub(super) enum WalkInterrupted {
 /// One full walk, with a batch drain before it can report completion.
 pub(super) struct DriveWalk<'a> {
     pub(super) drive:    &'a Drive,
-    pub(super) tree:     &'a mut FolderTree,
+    pub(super) index:    &'a mut IndexRoot,
     pub(super) watch:    &'a DriveWatch,
     pub(super) reporter: &'a Reporter,
+    pub(super) samples:  &'a mut IndexSamples,
     pub(super) history:  WalkHistory,
     pub(super) settle:   Duration,
 }
 
 impl DriveWalk<'_> {
-    pub(super) fn run(&mut self) -> Result<Walk, WalkInterrupted> {
-        let mut walk = Walk::start(self.tree);
+    pub(super) fn run(&mut self) -> Result<IndexWalk, WalkInterrupted> {
+        let root = self.drive.root_handle().map_err(WalkInterrupted::Read)?;
+        let mut walk = IndexWalk::start(self.index, root).map_err(WalkInterrupted::Read)?;
         let mut last_report = Instant::now();
+        #[cfg(test)]
+        rewalk_test::pause(self.history, |pauses| &pauses.before_root);
         self.scan(&mut walk, &mut last_report)?;
-        walk.retry_refused();
+        walk.retry_failures();
         self.scan(&mut walk, &mut last_report)?;
         self.apply(&mut walk, self.watch.drain())?;
-        // Each parent has had a read. Remove the folders that remain detached.
-        walk.sweep(self.tree);
-        walk.sweep(self.tree);
         Ok(walk)
     }
 
-    fn scan(&mut self, walk: &mut Walk, last_report: &mut Instant) -> Result<(), WalkInterrupted> {
-        while walk.step(self.tree, self.drive) == WalkProgress::Working {
+    fn scan(
+        &mut self,
+        walk: &mut IndexWalk,
+        last_report: &mut Instant,
+    ) -> Result<(), WalkInterrupted> {
+        while walk.step(self.index, self.drive) {
             let now = Instant::now();
-            let due = match self.watch.arrival() {
-                WatchArrival::Idle => false,
-                WatchArrival::ChangedAt(first) => {
-                    follow::settle_remaining(first, now, self.settle).is_zero()
-                },
-                WatchArrival::ReaderFailed => true,
-            };
-            if due {
-                self.apply(walk, self.watch.take())?;
-            }
             if follow::settle_remaining(*last_report, now, self.settle).is_zero() {
+                let folders = self
+                    .samples
+                    .report(self.reporter, self.index, IndexRead::Walking);
                 self.reporter
-                    .send_tree(DriveState::walking(self.history), self.tree)
+                    .send(DriveState::walking(self.history), folders)
                     .map_err(|Stopped| WalkInterrupted::Stopped)?;
+                #[cfg(test)]
+                rewalk_test::pause(self.history, |pauses| &pauses.after_root_report);
                 *last_report = now;
             }
         }
@@ -75,20 +88,19 @@ impl DriveWalk<'_> {
 
     fn apply(
         &mut self,
-        walk: &mut Walk,
+        walk: &mut IndexWalk,
         batch: Result<ChangeBatch, WatchFailure>,
     ) -> Result<(), WalkInterrupted> {
         match batch.map_err(WalkInterrupted::ReaderFailed)? {
-            ChangeBatch::Empty => {
-                walk.scan_batch(
-                    self.tree,
-                    self.drive,
-                    FxHashSet::default(),
-                    FxHashSet::default(),
-                );
-            },
-            ChangeBatch::Pending { folders, links } => {
-                walk.scan_batch(self.tree, self.drive, folders, links);
+            ChangeBatch::Empty => (),
+            ChangeBatch::Pending {
+                targets,
+                fallback,
+                links,
+                ..
+            } => {
+                index_changes::apply(self.index, self.drive, walk, targets, fallback, links)
+                    .map_err(WalkInterrupted::Read)?;
             },
             ChangeBatch::Lost(cause) => return Err(WalkInterrupted::Lost(cause)),
         }
@@ -103,9 +115,42 @@ mod tests {
 
     use crate::drive::worker;
     use crate::drive::worker::Worker;
-    use crate::folder_tree::FolderLookup;
+    use crate::file_handle::FileHandle;
     use crate::follow::DriveWatch;
     use crate::follow::TestChange;
+    use crate::index::IndexLookup;
+
+    #[test]
+    fn a_failed_completion_drain_keeps_the_last_complete_samples() -> anyhow::Result<()> {
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("file");
+        fs::write(&file, [1; 8192])?;
+        let invalid = FileHandle::from_event(1, &[1])?;
+        let mut drains = 0;
+        let watch = DriveWatch::test_with_drain(move || {
+            drains += 1;
+            if drains == 2 {
+                vec![TestChange::LinkedFile(invalid)]
+            } else {
+                Vec::new()
+            }
+        });
+        let mut worker = Worker::with_watch(folder, watch);
+        worker.rewalk();
+        let _walking = worker.next_report();
+        let before = worker.check_du(worker.next_report());
+        fs::write(file, [1; 16_384])?;
+
+        worker.rewalk();
+        let _walking = worker.next_report();
+        let failed = serde_json::to_value(worker.next_report())?;
+        assert_eq!(failed["state"], "error");
+        assert_eq!(failed["walked_at"], before["walked_at"]);
+        assert_eq!(failed["folders"], before["folders"]);
+
+        worker.complete_walk();
+        Ok(())
+    }
 
     #[test]
     fn the_first_ready_report_after_the_completion_drain_gives_du_sizes() -> io::Result<()> {
@@ -135,12 +180,12 @@ mod tests {
         };
         let mut worker = Worker::with_watch(folder, DriveWatch::test_with_drain(drain));
         worker.complete_walk();
-        let known = worker.opened().tree.find(moved);
-        assert!(matches!(known, FolderLookup::Known(_)));
+        let known = worker.opened().index.files.lookup_directory(moved);
+        assert!(matches!(known, IndexLookup::Found(_)));
 
         worker.complete_walk();
 
-        assert_eq!(worker.opened().tree.find(moved), known);
+        assert_eq!(worker.opened().index.files.lookup_directory(moved), known);
         assert!(
             worker.reports.try_recv().is_err(),
             "one rewalk must complete the move"

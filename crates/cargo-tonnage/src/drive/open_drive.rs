@@ -1,7 +1,8 @@
-//! Owns the tree and watch of an open drive.
+//! Owns an open drive index and its watch.
 
 use std::io;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Weak;
 use std::sync::mpsc::Sender;
 use std::time::Duration;
@@ -10,46 +11,81 @@ use std::time::Instant;
 use super::Drive;
 use super::drive_walk::DriveWalk;
 use super::drive_walk::WalkInterrupted;
-use super::walk::Walk;
+use super::index_changes;
+use super::index_root::IndexRoot;
+use super::index_samples::IndexRead;
+use super::index_samples::IndexSamples;
+use super::index_walk::IndexWalk;
 use super::worker::DriveCommand;
 use super::worker::Reporter;
 use super::worker::Stopped;
-use crate::folder_tree::DetachedFolders;
-use crate::folder_tree::FolderTree;
 use crate::follow;
 use crate::follow::BatchDue;
 use crate::follow::ChangeBatch;
 use crate::follow::DriveWatch;
+use crate::follow::FilesystemWatches;
 use crate::follow::WatchArrival;
 use crate::follow::WatchFailure;
 use crate::output::DriveState;
 use crate::output::UnixSeconds;
 use crate::output::WalkHistory;
+use crate::roots::Depth;
 
 /// The open drive, its folders and the watch over its filesystem.
 pub(super) struct OpenDrive {
     drive:            Drive,
-    pub(super) tree:  Box<FolderTree>,
+    pub(super) index: IndexRoot,
     pub(super) watch: WatchState,
-    follow:           Walk,
-    sweep:            SweepSchedule,
+    samples:          IndexSamples,
+    follow:           IndexStatus,
+}
+
+enum IndexStatus {
+    NeedsWalk,
+    Drained(IndexWalk),
 }
 
 impl OpenDrive {
-    pub(super) fn open(mount: &Path, installer: &mut WatchInstaller) -> io::Result<Self> {
-        Self::new(Drive::open(mount)?, installer)
+    pub(super) fn open(
+        mount: &Path,
+        excluded: Vec<PathBuf>,
+        depth: Depth,
+        installer: &mut WatchInstaller,
+    ) -> io::Result<Box<Self>> {
+        Self::new(Drive::open_root(mount, excluded)?, depth, installer)
     }
 
-    pub(super) fn new(drive: Drive, installer: &mut WatchInstaller) -> io::Result<Self> {
-        let tree = Box::new(drive.new_tree()?);
+    pub(super) fn new(
+        drive: Drive,
+        depth: Depth,
+        installer: &mut WatchInstaller,
+    ) -> io::Result<Box<Self>> {
+        let index = IndexRoot::new(drive.root_handle()?, depth)?;
+        let device = rustix::fs::fstat(&drive.folder)?.st_dev;
         let watch = installer.install(&drive);
-        Ok(Self {
+        Ok(Box::new(Self {
             drive,
-            tree,
+            index,
             watch,
-            follow: Walk::follow(),
-            sweep: SweepSchedule::Idle,
-        })
+            samples: IndexSamples::new(device),
+            follow: IndexStatus::NeedsWalk,
+        }))
+    }
+
+    pub(super) fn reopen(
+        mut self: Box<Self>,
+        drive: Drive,
+        depth: Depth,
+        installer: &mut WatchInstaller,
+    ) -> io::Result<Box<Self>> {
+        if !self.drive.same_root(&drive)? {
+            return Self::new(drive, depth, installer);
+        }
+        self.drive = drive;
+        if matches!(self.watch, WatchState::Failed(_)) {
+            self.watch = installer.install(&self.drive);
+        }
+        Ok(self)
     }
 
     pub(super) fn measure(
@@ -59,35 +95,46 @@ impl OpenDrive {
         settle: Duration,
         installer: &mut WatchInstaller,
     ) -> Result<(), Stopped> {
-        self.sweep = SweepSchedule::Idle;
         loop {
             let watch = match &self.watch {
                 WatchState::Following(watch) => watch,
                 WatchState::Failed(error) => {
-                    return reporter.send_tree(DriveState::error(error, *history), &self.tree);
+                    let folders = self
+                        .samples
+                        .report(reporter, &self.index, IndexRead::Walking);
+                    return reporter.send(DriveState::error(error, *history), folders);
                 },
             };
-            reporter.send_tree(DriveState::walking(*history), &self.tree)?;
+            let folders = self
+                .samples
+                .report(reporter, &self.index, IndexRead::Walking);
+            reporter.send(DriveState::walking(*history), folders)?;
             let mut walk = DriveWalk {
                 drive: &self.drive,
-                tree: &mut self.tree,
+                index: &mut self.index,
                 watch,
                 reporter,
+                samples: &mut self.samples,
                 history: *history,
                 settle,
             };
             match walk.run() {
                 Ok(finished) => {
-                    self.follow = finished;
-                    let state = if let Err(error) = self.follow.result(&self.tree, &reporter.mount)
-                    {
+                    let state = if let Err(error) = finished.result(&self.drive) {
                         DriveState::error(error, *history)
                     } else {
                         let time = UnixSeconds::now();
                         *history = WalkHistory::LastCompleted(time);
                         DriveState::Ready(time)
                     };
-                    return reporter.send_tree(state, &self.tree);
+                    self.follow = IndexStatus::Drained(finished);
+                    return self.report_drained(reporter, state);
+                },
+                Err(WalkInterrupted::Read(cause)) => {
+                    self.follow = IndexStatus::NeedsWalk;
+                    return self
+                        .samples
+                        .report_failed_drain(reporter, DriveState::error(cause, *history));
                 },
                 Err(WalkInterrupted::Lost(cause)) => reporter.diagnostic(&cause),
                 Err(WalkInterrupted::ReaderFailed(cause)) => {
@@ -110,18 +157,12 @@ impl OpenDrive {
         self.watch = installer.install(&self.drive);
     }
 
-    /// Install a watch after an earlier install failed.
-    pub(super) fn retry_watch(&mut self, installer: &mut WatchInstaller) {
-        self.watch = installer.install(&self.drive);
-    }
-
     pub(super) fn next_wake(&self, settle: Duration, now: Instant) -> DriveWake {
-        let sweep = self.sweep.wake(settle, now);
         match &self.watch {
             WatchState::Following(watch) => match watch.arrival() {
-                WatchArrival::Idle => sweep,
+                WatchArrival::Idle => DriveWake::OnCommand,
                 WatchArrival::ChangedAt(first) => {
-                    sweep.earlier(follow::settle_remaining(first, now, settle))
+                    DriveWake::After(follow::settle_remaining(first, now, settle))
                 },
                 WatchArrival::ReaderFailed => DriveWake::After(Duration::ZERO),
             },
@@ -140,16 +181,29 @@ impl OpenDrive {
         let WatchState::Following(watch) = &self.watch else {
             return Ok(());
         };
+        let IndexStatus::Drained(follow) = &mut self.follow else {
+            return self.measure(reporter, history, settle, installer);
+        };
         match watch.take_due(now, settle) {
-            Ok(BatchDue::Ready(ChangeBatch::Pending { folders, links })) => {
-                self.follow
-                    .scan_batch(&mut self.tree, &self.drive, folders, links);
-            },
-            Ok(BatchDue::Ready(ChangeBatch::Empty) | BatchDue::AwaitingSettle) => {
-                if !self.sweep.wake(settle, now).is_due() {
-                    return Ok(());
+            Ok(BatchDue::Ready(ChangeBatch::Pending {
+                targets,
+                fallback,
+                links,
+                ..
+            })) => {
+                if let Err(error) = index_changes::apply(
+                    &mut self.index,
+                    &self.drive,
+                    follow,
+                    targets,
+                    fallback,
+                    links,
+                ) {
+                    reporter.diagnostic(&error);
+                    return self.measure(reporter, history, settle, installer);
                 }
             },
+            Ok(BatchDue::Ready(ChangeBatch::Empty) | BatchDue::AwaitingSettle) => return Ok(()),
             Ok(BatchDue::Ready(ChangeBatch::Lost(cause))) => {
                 reporter.diagnostic(&cause);
                 return self.measure(reporter, history, settle, installer);
@@ -159,11 +213,7 @@ impl OpenDrive {
                 return self.measure(reporter, history, settle, installer);
             },
         }
-        self.sweep = match self.follow.sweep(&mut self.tree) {
-            DetachedFolders::None => SweepSchedule::Idle,
-            DetachedFolders::AwaitingSweep => SweepSchedule::StartedAt(now),
-        };
-        let state = match self.follow.result(&self.tree, &reporter.mount) {
+        let state = match follow.result(&self.drive) {
             Err(error) => DriveState::error(error, *history),
             Ok(()) => match *history {
                 WalkHistory::LastCompleted(time) => DriveState::Ready(time),
@@ -172,35 +222,33 @@ impl OpenDrive {
                 },
             },
         };
-        reporter.send_tree(state, &self.tree)
+        self.report_drained(reporter, state)
     }
-}
 
-/// When the drive must check detached folders again.
-enum SweepSchedule {
-    Idle,
-    StartedAt(Instant),
-}
-
-impl SweepSchedule {
-    fn wake(&self, settle: Duration, now: Instant) -> DriveWake {
-        match *self {
-            Self::Idle => DriveWake::OnCommand,
-            Self::StartedAt(start) => {
-                DriveWake::After(follow::settle_remaining(start, now, settle))
+    fn report_drained(&mut self, reporter: &Reporter, state: DriveState) -> Result<(), Stopped> {
+        let IndexStatus::Drained(walk) = &self.follow else {
+            return Err(Stopped);
+        };
+        let incomplete = walk.incomplete();
+        let folders = self.samples.report(
+            reporter,
+            &self.index,
+            IndexRead::Drained {
+                incomplete: &incomplete,
             },
-        }
+        );
+        reporter.send(state, folders)
     }
 }
 
 /// How long the thread can wait for its next command.
-pub(super) enum DriveWake {
+pub(crate) enum DriveWake {
     OnCommand,
     After(Duration),
 }
 
 impl DriveWake {
-    fn earlier(self, delay: Duration) -> Self {
+    pub(crate) fn earlier(self, delay: Duration) -> Self {
         match self {
             Self::OnCommand => Self::After(delay),
             Self::After(remaining) => Self::After(remaining.min(delay)),
@@ -214,7 +262,10 @@ impl DriveWake {
 
 /// How to install a watch for this drive.
 pub(super) enum WatchInstaller {
-    Kernel(Weak<Sender<DriveCommand>>),
+    Kernel {
+        watches:  FilesystemWatches,
+        commands: Weak<Sender<DriveCommand>>,
+    },
     #[cfg(test)]
     Test(Box<TestWatchInstaller>),
 }
@@ -223,9 +274,21 @@ pub(super) enum WatchInstaller {
 type TestWatchInstaller = dyn FnMut() -> Result<DriveWatch, WatchFailure> + Send;
 
 impl WatchInstaller {
+    pub(super) fn open_root(&self, reporter: &Reporter) -> io::Result<Drive> {
+        match self {
+            Self::Kernel { .. } => Drive::open_root(&reporter.mount, reporter.excluded.clone()),
+            #[cfg(test)]
+            Self::Test(_) => {
+                let mut drive = Drive::folder_fixture(&reporter.mount)?;
+                drive.excluded.clone_from(&reporter.excluded);
+                Ok(drive)
+            },
+        }
+    }
+
     fn install(&mut self, drive: &Drive) -> WatchState {
         let result = match self {
-            Self::Kernel(commands) => drive.watch(commands.clone()),
+            Self::Kernel { watches, commands } => drive.watch_filesystem(watches, commands.clone()),
             #[cfg(test)]
             Self::Test(install) => install(),
         };
@@ -247,7 +310,6 @@ mod tests {
     use std::io;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::time::Duration;
     use std::time::Instant;
 
     use anyhow::Context;
@@ -258,11 +320,11 @@ mod tests {
     use crate::drive::worker;
     use crate::drive::worker::SETTLE;
     use crate::drive::worker::Worker;
-    use crate::folder_tree::FolderLookup;
     use crate::follow::DriveWatch;
     use crate::follow::LostChanges;
     use crate::follow::TestChange;
     use crate::follow::WatchFailure;
+    use crate::index::IndexLookup;
     use crate::output::DriveState;
     use crate::output::WalkHistory;
 
@@ -334,8 +396,7 @@ mod tests {
     }
 
     #[test]
-    fn steady_changes_keep_the_first_deadline_and_a_quiet_sweep_corrects_sizes()
-    -> anyhow::Result<()> {
+    fn steady_changes_keep_the_first_deadline_and_remove_deleted_folders() -> anyhow::Result<()> {
         let mut worker = Worker::new();
         let one = worker.folder.path().join("one");
         let two = worker.folder.path().join("two");
@@ -349,7 +410,7 @@ mod tests {
         let initial = serde_json::to_value(&report)?;
         worker.check_ready(report);
         let bytes = |path: &Path| {
-            initial["folders"][path.to_string_lossy().as_ref()]
+            initial["folders"][path.to_string_lossy().as_ref()]["bytes"]
                 .as_u64()
                 .context("read the folder size")
         };
@@ -359,7 +420,8 @@ mod tests {
             two
         };
         let folder = worker::handle(&removed);
-        let known = worker.opened().tree.find(folder);
+        let known = worker.opened().index.files.lookup_directory(folder);
+        assert!(matches!(known, IndexLookup::Found(_)));
 
         let now = Instant::now();
         let renamed = worker.folder.path().join("renamed");
@@ -370,41 +432,22 @@ mod tests {
         worker.note_folder(worker.folder.path(), later);
         worker.check(later);
         assert!(worker.reports.try_recv().is_err());
+        assert!(matches!(worker.next_wake(later), DriveWake::After(delay) if delay == SETTLE / 2));
 
         worker.check(now + SETTLE);
-        let first_batch = serde_json::to_value(worker.next_report())?;
-        let mount = worker.folder.path();
-        assert!(
-            first_batch["folders"][mount.to_string_lossy().as_ref()]
-                .as_u64()
-                .context("read the drive size")?
-                < worker::du_bytes(mount)
-        );
-        assert_eq!(worker.opened().tree.find(folder), known);
-        assert!(
-            matches!(worker.next_wake(now + SETTLE), DriveWake::After(delay) if delay == SETTLE)
-        );
-
-        let sweep = now + SETTLE * 2;
-        let just_before = Duration::from_millis(1);
-        let arrival = sweep
-            .checked_sub(just_before)
-            .context("set the batch arrival")?;
-        let pending = SETTLE
-            .checked_sub(just_before)
-            .context("set the remaining batch time")?;
-        worker.note_folder(mount, arrival);
-        assert!(
-            matches!(worker.next_wake(arrival), DriveWake::After(delay) if delay == just_before)
-        );
-
-        worker.check(sweep);
         worker.check_ready(worker.next_report());
         assert_eq!(
-            worker.opened().tree.find(folder),
-            FolderLookup::UnknownToTree
+            worker.opened().index.files.lookup_directory(folder),
+            IndexLookup::Outside
         );
-        assert!(matches!(worker.next_wake(sweep), DriveWake::After(delay) if delay == pending));
+        assert!(matches!(
+            worker.next_wake(now + SETTLE),
+            DriveWake::OnCommand
+        ));
+
+        let arrival = now + SETTLE * 2;
+        worker.note_folder(worker.folder.path(), arrival);
+        assert!(matches!(worker.next_wake(arrival), DriveWake::After(delay) if delay == SETTLE));
         worker.check(arrival + SETTLE);
         worker.check_ready(worker.next_report());
         assert!(matches!(

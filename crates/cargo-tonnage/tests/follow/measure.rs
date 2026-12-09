@@ -1,0 +1,722 @@
+//! Tests the measure mode on namespace-owned tmpfs.
+
+use std::cell::Cell;
+use std::fs;
+use std::fs::OpenOptions;
+use std::os::unix::fs::FileExt;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::process::Command;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use rustix::mount;
+use serde_json::Value;
+
+use super::namespace_test;
+use super::namespace_test::Tmpfs;
+use super::support;
+use super::support::ServicePaths;
+use super::support::TonnageProcess;
+
+#[test]
+fn measure_roots_follow_changes_on_one_filesystem() {
+    namespace_test::in_namespace(
+        "measure::measure_roots_follow_changes_on_one_filesystem",
+        measure_roots,
+    );
+}
+
+#[test]
+fn rewalk_opens_a_new_or_replaced_root() {
+    namespace_test::in_namespace("measure::rewalk_opens_a_new_or_replaced_root", rewalk_roots);
+}
+
+#[test]
+fn an_ownership_change_keeps_published_samples_during_rewalk() {
+    namespace_test::in_namespace(
+        "measure::an_ownership_change_keeps_published_samples_during_rewalk",
+        rewalk_ownership,
+    );
+}
+
+#[test]
+fn an_unsupported_root_leaves_another_filesystem_available() {
+    namespace_test::in_namespace(
+        "measure::an_unsupported_root_leaves_another_filesystem_available",
+        unsupported_root,
+    );
+}
+
+#[test]
+fn a_rewalk_completes_while_writes_continue_during_the_first_walk() {
+    namespace_test::in_namespace(
+        "measure::a_rewalk_completes_while_writes_continue_during_the_first_walk",
+        rewalk_during_first_walk,
+    );
+}
+
+#[test]
+fn a_failed_containment_probe_reports_an_error() {
+    namespace_test::in_namespace(
+        "measure::a_failed_containment_probe_reports_an_error",
+        failed_containment_probe,
+    );
+}
+
+#[test]
+fn the_measure_worker_waits_for_both_limits() {
+    namespace_test::in_namespace(
+        "measure::the_measure_worker_waits_for_both_limits",
+        worker_limits,
+    );
+}
+
+#[test]
+fn the_first_ready_measure_includes_a_change_during_the_walk() {
+    namespace_test::in_namespace(
+        "measure::the_first_ready_measure_includes_a_change_during_the_walk",
+        first_ready_includes_change,
+    );
+}
+
+fn namespace_filesystem(paths: &ServicePaths) -> Tmpfs<'_> { Tmpfs::mount(&paths.drive) }
+
+fn measure_roots() {
+    let paths = ServicePaths::new();
+    let mounted = namespace_filesystem(&paths);
+    let outer = paths.drive.join("outer");
+    let real_inner = outer.join("nested");
+    let inner = paths.drive.join("inner-bind");
+    let left = outer.join("left");
+    let right = outer.join("right");
+    let deep = left.join("below-tracked-depth");
+    for path in [&real_inner, &right, &deep, &inner] {
+        fs::create_dir_all(path).expect("create a tracked folder");
+    }
+    mount::mount_bind(&real_inner, &inner).expect("bind the nested folder");
+    let bound = Tmpfs(&inner);
+    write(&inner.join("file"), 4096);
+    write(&inner.join("shared"), 8192);
+    fs::hard_link(real_inner.join("shared"), left.join("shared"))
+        .expect("link an inode across roots");
+    write(&deep.join("file"), 4096);
+
+    let trace = paths.directory.path().join("marks.trace");
+    let mut service = start_mixed_roots(&paths, &outer, &inner, &trace);
+    let before = observe(&paths, &mut service, |report| {
+        drive(report, 0)["state"] == "ready" && drive(report, 1)["state"] == "ready"
+    });
+    let initial = drive(&before, 0);
+    assert_eq!(bytes(initial, &outer), du(&outer));
+    assert_eq!(bytes(initial, &left), du(&left));
+    assert_eq!(bytes(drive(&before, 1), &inner), du(&inner));
+    assert!(sample(initial, &real_inner).is_null());
+    assert!(sample(initial, &deep).is_null());
+    let initial_trace = fs::read_to_string(&trace).expect("read the mark trace");
+    assert_eq!(initial_trace.matches("FAN_MARK_FILESYSTEM").count(), 1);
+    assert_eq!(reads_of(&initial_trace, "nested"), 0);
+
+    write(&deep.join("file"), 16_384);
+    let changed = sizes(&paths, &mut service, &outer, &left, &inner);
+    let after_change = fs::read_to_string(&trace).expect("read the measure trace");
+    let reads = &after_change[initial_trace.len()..];
+    assert_eq!(reads_of(reads, "left"), 2, "{reads}");
+    assert_eq!(reads_of(reads, "right"), 1, "{reads}");
+    assert_eq!(reads_of(reads, "nested"), 0, "{reads}");
+    assert_eq!(sample(drive(&changed, 0), &right), sample(initial, &right));
+    assert_eq!(
+        sample(drive(&changed, 1), &inner),
+        sample(drive(&before, 1), &inner)
+    );
+
+    let new = outer.join("new");
+    fs::create_dir(&new).expect("create a tracked folder");
+    write(&new.join("file"), 8192);
+    let added = sizes(&paths, &mut service, &outer, &new, &inner);
+    assert_eq!(bytes(drive(&added, 0), &new), du(&new));
+
+    fs::rename(&new, paths.drive.join("outside")).expect("move the tracked folder out of the root");
+    let outer_bytes = du(&outer);
+    observe(&paths, &mut service, |report| {
+        sample(drive(report, 0), &new).is_null() && bytes(drive(report, 0), &outer) == outer_bytes
+    });
+
+    let before_nested =
+        fs::read_to_string(&trace).expect("read the trace before an unrelated move");
+    let outer_worker = reading_worker(&initial_trace, "right");
+    fs::create_dir(paths.drive.join("unrelated")).expect("create a folder outside both roots");
+    write(&inner.join("file"), 32_768);
+    let nested = sizes(&paths, &mut service, &outer, &left, &inner);
+    let after_nested = fs::read_to_string(&trace).expect("read the handle trace");
+    assert!(after_nested.contains("open_by_handle_at("));
+    let nested_reads = &after_nested[before_nested.len()..];
+    assert_eq!(reads_of(nested_reads, "nested"), 0);
+    assert_eq!(
+        worker_reads(nested_reads, outer_worker, "."),
+        0,
+        "{nested_reads}"
+    );
+    assert_eq!(drive(&nested, 0)["walked_at"], initial["walked_at"]);
+    assert_eq!(
+        drive(&nested, 1)["walked_at"],
+        drive(&before, 1)["walked_at"]
+    );
+    assert_eq!(
+        sample(drive(&nested, 0), &left),
+        sample(drive(&changed, 0), &left)
+    );
+    // An outer-root publication ensures its worker has processed the earlier event.
+    write(&outer.join("barrier"), 4096);
+    sizes(&paths, &mut service, &outer, &left, &inner);
+    let after_barrier = fs::read_to_string(&trace).expect("read the trace after the outer update");
+    let outer_reads = &after_barrier[before_nested.len()..];
+    assert_eq!(
+        worker_reads(outer_reads, outer_worker, "."),
+        1,
+        "{outer_reads}"
+    );
+    drop(service);
+    drop(bound);
+    drop(mounted);
+}
+
+fn start_mixed_roots(
+    paths: &ServicePaths,
+    outer: &Path,
+    inner: &Path,
+    trace: &Path,
+) -> TonnageProcess {
+    settings(
+        paths,
+        format!(
+            r#"[{{path = {}, depth = 1, follow = "measure"}}, {{path = {}, depth = 0, follow = "index"}}]"#,
+            serde_json::to_string(outer).expect("quote the outer path"),
+            serde_json::to_string(inner).expect("quote the inner path"),
+        ),
+    );
+    TonnageProcess::start(&mut support::traced(
+        &paths.command(&["serve"]),
+        trace,
+        &["-e", "trace=fanotify_mark,open_by_handle_at,openat2"],
+    ))
+}
+
+fn rewalk_roots() {
+    for mode in ["measure", "index"] {
+        rewalk_root(mode);
+    }
+}
+
+fn rewalk_root(mode: &str) {
+    let paths = ServicePaths::new();
+    let _mounted = namespace_filesystem(&paths);
+    let outer = paths.drive.join("outer");
+    let inner = outer.join("new-root");
+    let symlinked = paths.drive.join("symlink");
+    fs::create_dir(&outer).expect("create the outer root");
+    symlink(&outer, &symlinked).expect("create a symbolic link");
+    settings(
+        &paths,
+        format!(
+            r#"[{{path = {}, depth = 1, follow = "measure"}}, {{path = {}, depth = 0, follow = "{mode}"}}, {{path = {}, depth = 0, follow = "measure"}}]"#,
+            serde_json::to_string(&outer).expect("quote the outer root"),
+            serde_json::to_string(&inner).expect("quote the inner root"),
+            serde_json::to_string(&symlinked).expect("quote the symbolic link"),
+        ),
+    );
+    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let initial = wait_for(&paths, &mut service, |report| {
+        drive(report, 0)["state"] == "ready"
+            && drive(report, 1)["state"] == "error"
+            && drive(report, 2)["state"] == "error"
+    });
+    assert!(
+        drive(&initial, 1)["error"]
+            .as_str()
+            .expect("read the open error")
+            .contains("No such file")
+    );
+    assert!(
+        drive(&initial, 2)["error"]
+            .as_str()
+            .expect("read the open error")
+            .contains("symbolic link")
+    );
+
+    for file_size in [4096, 16_384] {
+        fs::create_dir(&inner).expect("create the configured root");
+        write(&inner.join("file"), file_size);
+        request_rewalk(&paths, &inner);
+        let settled = wait_for(&paths, &mut service, |report| {
+            drive(report, 0)["state"] == "ready"
+                && drive(report, 1)["state"] == "ready"
+                && bytes(drive(report, 1), &inner) == file_size as u64
+        });
+        assert_eq!(bytes(drive(&settled, 0), &outer), du(&outer));
+        assert!(sample(drive(&settled, 0), &inner).is_null());
+        if file_size == 4096 {
+            fs::rename(&inner, paths.drive.join("old-root")).expect("move the old root away");
+        }
+    }
+}
+
+fn request_rewalk(paths: &ServicePaths, root: &Path) {
+    let rewalk = paths
+        .command(&[
+            "rewalk",
+            "--root",
+            root.to_str().expect("read the configured path"),
+        ])
+        .output()
+        .expect("request a rewalk");
+    assert!(rewalk.status.success(), "{rewalk:?}");
+}
+
+fn rewalk_ownership() {
+    for mode in ["measure", "index"] {
+        rewalk_ownership_in_mode(mode);
+    }
+}
+
+fn rewalk_ownership_in_mode(mode: &str) {
+    let paths = ServicePaths::new();
+    let _mounted = namespace_filesystem(&paths);
+    let boundary = paths.drive.join("boundary");
+    fs::create_dir(&boundary).expect("create the parent of the nested root");
+    let inner = boundary.join("inner");
+    let sibling = paths.drive.join("sibling");
+    let descendant = sibling.join("descendant");
+    fs::create_dir_all(&descendant).expect("create the sibling and its descendant");
+    write(&sibling.join("original"), 4096);
+    write(&descendant.join("allocated"), 16_384);
+    let depth = if mode == "index" { 2 } else { 1 };
+    let mut config = paths.settings(1);
+    config[0].1 = format!(
+        r#"[{{path = {}, depth = {depth}, follow = "{mode}"}}, {{path = {}, depth = 0, follow = "measure"}}]"#,
+        serde_json::to_string(&paths.drive).expect("quote the outer root"),
+        serde_json::to_string(&inner).expect("quote the inner root"),
+    );
+    "0.25".clone_into(&mut config[1].1);
+    "1.0".clone_into(&mut config[2].1);
+    "0.01".clone_into(&mut config[3].1);
+    paths.write_settings(&config);
+    let command = paths.command(&["serve"]);
+    let trace = paths.directory.path().join("ownership.trace");
+    let mut service = if mode == "index" {
+        slow_index(&command, &trace)
+    } else {
+        TonnageProcess::start(&mut paths.command(&["serve"]))
+    };
+    let initial = wait_for(&paths, &mut service, |report| {
+        drive(report, 0)["state"] == "ready" && drive(report, 1)["state"] == "error"
+    });
+    assert_eq!(bytes(drive(&initial, 0), &paths.drive), du(&paths.drive));
+    assert_eq!(bytes(drive(&initial, 0), &sibling), du(&sibling));
+
+    fs::create_dir(&inner).expect("create the nested root");
+    write(&inner.join("file"), 8192);
+    let baseline = if mode == "index" {
+        fs::read_to_string(&trace)
+            .expect("read the first walk trace")
+            .len()
+    } else {
+        0
+    };
+    request_rewalk(&paths, &inner);
+    let fresh = sibling.join("fresh");
+    if mode == "index" {
+        support::within_response_limit("start the sibling read on rewalk", || {
+            let text = fs::read_to_string(&trace).expect("read the rewalk trace");
+            (reads_of(&text[baseline..], "sibling") > 0).then_some(())
+        });
+        fs::create_dir(&fresh).expect("create a tracked child during the sibling read");
+    }
+    let saw_child_pending = Cell::new(mode == "measure");
+    let saw_root_held = Cell::new(false);
+    wait_for(&paths, &mut service, |report| {
+        let outer = drive(report, 0);
+        assert_eq!(
+            sample(outer, &sibling),
+            sample(drive(&initial, 0), &sibling),
+            "{report}"
+        );
+        if outer["state"] == "walking" && !sample(outer, &fresh).is_null() {
+            assert!(sample(outer, &fresh)["measured_at"].is_null(), "{report}");
+            saw_child_pending.set(true);
+        }
+        if outer["state"] == "walking" && drive(report, 1)["state"] == "ready" {
+            assert_eq!(
+                sample(outer, &paths.drive),
+                sample(drive(&initial, 0), &paths.drive),
+                "{report}"
+            );
+            saw_root_held.set(true);
+        }
+        saw_child_pending.get() && saw_root_held.get()
+    });
+    let current = wait_for(&paths, &mut service, |report| {
+        drive(report, 0)["state"] == "ready"
+    });
+    assert_eq!(bytes(drive(&current, 0), &paths.drive), du(&paths.drive));
+    assert_eq!(bytes(drive(&current, 0), &sibling), du(&sibling));
+    assert!(sample(drive(&current, 0), &inner).is_null());
+}
+
+fn slow_index(command: &Command, trace: &Path) -> TonnageProcess {
+    TonnageProcess::start(&mut support::traced(
+        command,
+        trace,
+        &[
+            "-e",
+            "trace=openat2,getdents64",
+            "-e",
+            "inject=getdents64:delay_enter=22ms",
+        ],
+    ))
+}
+
+fn unsupported_root() {
+    let paths = ServicePaths::new();
+    let _healthy = namespace_filesystem(&paths);
+    let unsupported = paths.directory.path().join("unsupported");
+    fs::create_dir(&unsupported).expect("create the ramfs mount point");
+    mount::mount(
+        "ramfs",
+        &unsupported,
+        "ramfs",
+        mount::MountFlags::empty(),
+        None,
+    )
+    .expect("mount the filesystem without directory handles");
+    let _unsupported = Tmpfs(&unsupported);
+    settings(
+        &paths,
+        format!(
+            r#"[{{path = {}, depth = 0, follow = "index"}}, {{path = {}, depth = 0, follow = "index"}}]"#,
+            serde_json::to_string(&unsupported).expect("quote the unsupported root"),
+            serde_json::to_string(&paths.drive).expect("quote the healthy root"),
+        ),
+    );
+    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let ready = wait_for(&paths, &mut service, |report| {
+        drive(report, 0)["state"] == "error" && drive(report, 1)["state"] == "ready"
+    });
+    assert_eq!(bytes(drive(&ready, 1), &paths.drive), du(&paths.drive));
+    let error = drive(&ready, 0)["error"]
+        .as_str()
+        .expect("read the handle error");
+    assert!(error.contains("Operation not supported"), "{error}");
+
+    write(&paths.drive.join("file"), 8192);
+    request_rewalk(&paths, &paths.drive);
+    request_rewalk(&paths, &unsupported);
+    let expected = du(&paths.drive);
+    let updated = wait_for(&paths, &mut service, |report| {
+        drive(report, 1)["state"] == "ready" && bytes(drive(report, 1), &paths.drive) == expected
+    });
+    assert_eq!(drive(&updated, 0)["error"], error);
+}
+
+fn rewalk_during_first_walk() {
+    let paths = ServicePaths::new();
+    let _mounted = namespace_filesystem(&paths);
+    let inner = paths.drive.join("inner");
+    fs::create_dir(paths.drive.join("last")).expect("create a folder to slow the first walk");
+    settings(
+        &paths,
+        format!(
+            r#"[{{path = {}, depth = 1, follow = "measure"}}, {{path = {}, depth = 0, follow = "index"}}]"#,
+            serde_json::to_string(&paths.drive).expect("quote the outer root"),
+            serde_json::to_string(&inner).expect("quote the inner root"),
+        ),
+    );
+    let trace = paths.directory.path().join("sustained-writes.trace");
+    let mut service = TonnageProcess::start(&mut support::traced(
+        &paths.command(&["serve"]),
+        &trace,
+        &[
+            "-e",
+            "trace=openat2,getdents64",
+            "-e",
+            "inject=getdents64:delay_exit=20ms",
+        ],
+    ));
+    support::within_response_limit("start reading the child", || {
+        let text = fs::read_to_string(&trace).ok()?;
+        (reads_of(&text, "last") > 0).then_some(())
+    });
+    fs::create_dir(&inner).expect("create the nested root during the first walk");
+    write(&inner.join("changing"), 8192);
+    let file = OpenOptions::new()
+        .write(true)
+        .open(inner.join("changing"))
+        .expect("open the file");
+    thread::scope(|scope| {
+        let (finish, running) = mpsc::channel::<()>();
+        let writer = scope.spawn(move || {
+            let mut byte = 0_u8;
+            while matches!(
+                running.recv_timeout(Duration::from_millis(3)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                byte ^= 1;
+                assert_eq!(
+                    file.write_at(&[byte], 0)
+                        .expect("write during the first walk"),
+                    1
+                );
+            }
+        });
+        // Wait for a completion read before requesting the rewalk.
+        support::within_response_limit("start a first-walk completion read", || {
+            let text = fs::read_to_string(&trace).ok()?;
+            (reads_of(&text, "last") >= 3).then_some(())
+        });
+        request_rewalk(&paths, &inner);
+        let settled = wait_for(&paths, &mut service, |report| {
+            drive(report, 0)["state"] == "ready" && drive(report, 1)["state"] == "ready"
+        });
+        assert!(!writer.is_finished(), "the writer must still be active");
+        assert!(sample(drive(&settled, 0), &inner).is_null());
+        assert_eq!(bytes(drive(&settled, 0), &paths.drive), du(&paths.drive));
+        drop(finish);
+    });
+}
+
+fn failed_containment_probe() {
+    let paths = ServicePaths::new();
+    let _mounted = namespace_filesystem(&paths);
+    let outer = paths.drive.join("outer");
+    let physical = outer.join("nested");
+    let alias = paths.drive.join("alias");
+    fs::create_dir_all(&physical).expect("create the nested root");
+    fs::create_dir(&alias).expect("create the bind point");
+    mount::mount_bind(&physical, &alias).expect("bind the nested root");
+    let _bound = Tmpfs(&alias);
+    settings(
+        &paths,
+        format!(
+            r#"[{{path = {}, depth = 1, follow = "measure"}}, {{path = {}, depth = 0, follow = "index"}}]"#,
+            serde_json::to_string(&outer).expect("quote the outer root"),
+            serde_json::to_string(&alias).expect("quote the bind mount"),
+        ),
+    );
+    let trace = paths.directory.path().join("placement.trace");
+    let (status, error) = support::exit_output(&mut support::traced(
+        &paths.command(&["serve"]),
+        &trace,
+        &[
+            "-e",
+            "trace=open_by_handle_at",
+            "-e",
+            "inject=open_by_handle_at:error=EIO:when=1",
+        ],
+    ));
+    assert_eq!(status.code(), Some(1), "{error}");
+    assert!(error.contains("cannot determine if"), "{error}");
+    assert!(error.contains(&outer.display().to_string()), "{error}");
+    assert!(error.contains(&alias.display().to_string()), "{error}");
+    assert!(error.contains("Input/output error"), "{error}");
+}
+
+fn worker_limits() {
+    for (interval, share, quiet, wakes) in [
+        ("0.16", "1.0", Duration::from_millis(70), true),
+        (
+            "0.000000001",
+            "0.000000001",
+            Duration::from_millis(120),
+            false,
+        ),
+    ] {
+        let paths = ServicePaths::new();
+        let _mounted = namespace_filesystem(&paths);
+        let mut config = paths.settings(0);
+        config[0].1 = config[0].1.replace(r#""index""#, r#""measure""#);
+        interval.clone_into(&mut config[1].1);
+        share.clone_into(&mut config[2].1);
+        "0.01".clone_into(&mut config[3].1);
+        paths.write_settings(&config);
+        let trace = paths.directory.path().join("limits.trace");
+        let mut service = TonnageProcess::start(&mut support::traced(
+            &paths.command(&["serve"]),
+            &trace,
+            &["-e", "trace=openat2,open_by_handle_at"],
+        ));
+        let initial = wait_for(&paths, &mut service, |report| {
+            drive(report, 0)["state"] == "ready"
+        });
+        assert_eq!(bytes(drive(&initial, 0), &paths.drive), du(&paths.drive));
+        let baseline = fs::read_to_string(&trace).expect("read the initial trace");
+        write(&paths.drive.join("file"), 8192);
+        let wanted = du(&paths.drive);
+        let changed = Instant::now();
+        support::within_response_limit("process the change without measuring early", || {
+            let text = fs::read_to_string(&trace).expect("read the trace after the change");
+            let added = &text[baseline.len()..];
+            assert_eq!(reads_of(added, "."), 0, "{interval} {share}: {added}");
+            (changed.elapsed() >= quiet && added.contains("open_by_handle_at(")).then_some(())
+        });
+        if wakes {
+            wait_for(&paths, &mut service, |report| {
+                bytes(drive(report, 0), &paths.drive) == wanted
+            });
+            let text =
+                fs::read_to_string(&trace).expect("read the trace after the scheduled measure");
+            assert_eq!(reads_of(&text[baseline.len()..], "."), 1, "{text}");
+        }
+    }
+}
+
+fn first_ready_includes_change() {
+    let paths = ServicePaths::new();
+    let _mounted = namespace_filesystem(&paths);
+    fs::create_dir(paths.drive.join("last")).expect("create the last folder");
+    let mut settings = paths.settings(1);
+    settings[0].1 = settings[0].1.replace(r#""index""#, r#""measure""#);
+    "2".clone_into(&mut settings[1].1);
+    "1.0".clone_into(&mut settings[2].1);
+    "0.02".clone_into(&mut settings[3].1);
+    paths.write_settings(&settings);
+    let trace = paths.directory.path().join("first-walk.trace");
+    let mut service = TonnageProcess::start(&mut support::traced(
+        &paths.command(&["serve"]),
+        &trace,
+        &[
+            "-e",
+            "trace=openat2,getdents64",
+            "-e",
+            "inject=getdents64:delay_exit=120ms:when=5+6",
+        ],
+    ));
+    // Discovery reads the root first. The next root read precedes this child read.
+    support::within_response_limit("start reading the child", || {
+        let text = fs::read_to_string(&trace).ok()?;
+        (reads_of(&text, "last") > 0).then_some(())
+    });
+    write(&paths.drive.join("during-walk"), 8192);
+    support::within_response_limit("start reading the child again during catch-up", || {
+        let text = fs::read_to_string(&trace).ok()?;
+        (reads_of(&text, "last") >= 3).then_some(())
+    });
+    write(&paths.drive.join("during-catch-up"), 16_384);
+    let wanted = du(&paths.drive);
+    wait_for(&paths, &mut service, |report| {
+        let root = drive(report, 0);
+        assert_ne!(root["state"], "error", "{report}");
+        if root["state"] == "ready" {
+            assert_eq!(bytes(root, &paths.drive), wanted, "{report}");
+            return true;
+        }
+        false
+    });
+}
+
+fn settings(paths: &ServicePaths, roots: String) {
+    let mut settings = paths.settings(1);
+    settings[0].1 = roots;
+    "0.04".clone_into(&mut settings[1].1);
+    "1.0".clone_into(&mut settings[2].1);
+    "0.02".clone_into(&mut settings[3].1);
+    paths.write_settings(&settings);
+}
+
+fn reads_of(trace: &str, relative: &str) -> usize {
+    let named = format!(r#", "{relative}", "#);
+    trace
+        .lines()
+        .filter(|line| {
+            line.contains("openat2(") && line.contains(&named) && !line.contains("O_PATH")
+        })
+        .count()
+}
+
+fn reading_worker<'a>(trace: &'a str, relative: &str) -> &'a str {
+    trace
+        .lines()
+        .find(|line| reads_of(line, relative) != 0)
+        .and_then(|line| line.split_ascii_whitespace().next())
+        .expect("find the thread that read the folder")
+}
+
+fn worker_reads(trace: &str, worker: &str, relative: &str) -> usize {
+    trace
+        .lines()
+        .filter(|line| line.split_ascii_whitespace().next() == Some(worker))
+        .map(|line| reads_of(line, relative))
+        .sum()
+}
+
+fn drive(report: &Value, slot: usize) -> &Value { &report["roots"][slot] }
+
+fn sample<'a>(drive: &'a Value, path: &Path) -> &'a Value {
+    &drive["folders"][path.to_str().expect("read the test path")]
+}
+
+fn bytes(drive: &Value, path: &Path) -> u64 {
+    sample(drive, path)["bytes"].as_u64().unwrap_or(u64::MAX)
+}
+
+fn sizes(
+    paths: &ServicePaths,
+    service: &mut TonnageProcess,
+    outer: &Path,
+    tracked: &Path,
+    inner: &Path,
+) -> Value {
+    let (outer_bytes, tracked_bytes, inner_bytes) = (du(outer), du(tracked), du(inner));
+    observe(paths, service, |report| {
+        bytes(drive(report, 0), outer) == outer_bytes
+            && bytes(drive(report, 0), tracked) == tracked_bytes
+            && bytes(drive(report, 1), inner) == inner_bytes
+    })
+}
+
+fn observe(
+    paths: &ServicePaths,
+    service: &mut TonnageProcess,
+    matches: impl Fn(&Value) -> bool,
+) -> Value {
+    wait_for(paths, service, |report| {
+        for slot in 0..2 {
+            assert_ne!(drive(report, slot)["state"], "error", "{report}");
+        }
+        matches(report)
+    })
+}
+
+fn wait_for(
+    paths: &ServicePaths,
+    service: &mut TonnageProcess,
+    accept: impl Fn(&Value) -> bool,
+) -> Value {
+    support::within_response_limit("publish the measured sizes", || {
+        let exited = service.exited();
+        assert!(exited.is_none(), "service exited: {}", service.stderr());
+        let report = paths.read_sizes()?;
+        accept(&report).then_some(report)
+    })
+}
+
+fn write(path: &Path, bytes: usize) {
+    fs::write(path, vec![1; bytes]).expect("write the test file");
+}
+
+fn du(path: &Path) -> u64 {
+    let result = Command::new("du")
+        .args(["-s", "-x", "-B1", "--"])
+        .arg(path)
+        .output()
+        .expect("run du");
+    assert!(result.status.success(), "{result:?}");
+    String::from_utf8(result.stdout)
+        .expect("read du output")
+        .split_ascii_whitespace()
+        .next()
+        .expect("read the du size")
+        .parse()
+        .expect("parse the du size")
+}
