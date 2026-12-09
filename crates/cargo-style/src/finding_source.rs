@@ -1,6 +1,7 @@
 //! Read the Git objects and line maps for finding proofs.
 
 use std::cell::OnceCell;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -28,6 +29,10 @@ use crate::constants::PROOF_SOURCE_BYTES;
 use crate::constants::RAW_BLOB_BYTES;
 use crate::constants::TREE_BYTES;
 use crate::declarations;
+use crate::declarations::DeclarationOwner;
+use crate::declarations::DeclaredFile;
+use crate::declarations::DeclaredItem;
+use crate::declarations::ImplMembership;
 use crate::error::ReaderError;
 use crate::fact_store::AnswerRow;
 use crate::fact_store::BlobCodeIdentity;
@@ -63,6 +68,7 @@ use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
 use crate::tip_view::WorkspaceReadFailure;
 use crate::tokenizer;
+use crate::tokenizer::Token;
 use crate::tree_changes::TreeChanges;
 
 struct ReadTree {
@@ -79,6 +85,7 @@ pub(crate) struct FindingSource<'a> {
     commits:       HashMap<String, CommitResolution>,
     trees:         RetainedReads<String, ReadTree>,
     sources:       RetainedReads<String, SourceText>,
+    syntax:        Option<Rc<DeclarationSyntax>>,
     tips:          RetainedReads<String, Rc<RepositoryTip>>,
     raw_blobs:     RetainedReads<String, Vec<u8>>,
     history:       HistoryReader,
@@ -296,6 +303,9 @@ impl<'a> FindingSource<'a> {
         let blob_reader = BlobReader::open(repo)?;
         let fact_cache = blob_reader.existing_fact_cache();
         let history = blob_reader.history_reader();
+        let syntax = blob_reader
+            .has_stable_objects()
+            .then(|| Rc::new(DeclarationSyntax::new()));
         Ok(Self {
             repo,
             blob_reader,
@@ -304,6 +314,7 @@ impl<'a> FindingSource<'a> {
             commits: HashMap::new(),
             trees: RetainedReads::new(TREE_BYTES),
             sources: RetainedReads::new(PROOF_SOURCE_BYTES),
+            syntax,
             tips: RetainedReads::new(TREE_BYTES),
             raw_blobs: RetainedReads::new(RAW_BLOB_BYTES),
             ancestors: HashMap::new(),
@@ -940,7 +951,12 @@ impl<'a> FindingSource<'a> {
             match self.blob_reader.source(blob)? {
                 BlobSource::Utf8(text) => {
                     let size = text.len();
-                    Ok((SourceText::Utf8(Rc::new(Utf8Source::new(text))), size))
+                    let mut source = Utf8Source::new(text);
+                    source.cached = self.syntax.as_ref().map(|cache| BlobSyntax {
+                        blob:  blob.clone(),
+                        cache: Rc::clone(cache),
+                    });
+                    Ok((SourceText::Utf8(Rc::new(source)), size))
                 },
                 BlobSource::NotUtf8(text) => {
                     let size = text.len();
@@ -1357,7 +1373,43 @@ pub(crate) enum SourceText {
 
 pub(crate) struct Utf8Source {
     pub(crate) lines: Rc<SourceLines>,
-    syntax:           OnceCell<StoredSyntax>,
+    syntax:           OnceCell<Rc<StoredSyntax>>,
+    cached:           Option<BlobSyntax>,
+}
+
+struct BlobSyntax {
+    blob:  String,
+    cache: Rc<DeclarationSyntax>,
+}
+
+/// Keep parsed syntax after `FindingSource::sources` evicts the source text.
+struct DeclarationSyntax {
+    retained: RefCell<RetainedReads<String, Rc<StoredSyntax>>>,
+}
+
+impl DeclarationSyntax {
+    const BUDGET_BYTES: usize = 256 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            retained: RefCell::new(RetainedReads::new(Self::BUDGET_BYTES)),
+        }
+    }
+
+    fn read(&self, blob: &str, parse: impl FnOnce() -> StoredSyntax) -> Rc<StoredSyntax> {
+        stage_times::during!(Stage::Cache, || {
+            let mut retained = self.retained.borrow_mut();
+            if let Some(syntax) = retained.get(blob) {
+                return Rc::clone(syntax);
+            }
+            let syntax = Rc::new(parse());
+            let bytes = retained_syntax_bytes(&syntax);
+            if bytes <= Self::BUDGET_BYTES {
+                let _ = retained.keep(blob.to_owned(), Rc::clone(&syntax), bytes);
+            }
+            syntax
+        })
+    }
 }
 
 impl Utf8Source {
@@ -1365,22 +1417,71 @@ impl Utf8Source {
         Self {
             lines:  Rc::new(text.into()),
             syntax: OnceCell::new(),
+            cached: None,
         }
     }
 
     pub(crate) fn parsed_syntax(&self) -> &StoredSyntax {
         self.syntax.get_or_init(|| {
-            stage_times::during!(Stage::Facts, || {
-                let characters = self.lines.text().chars().collect::<Vec<_>>();
-                let tokens = tokenizer::read_with_comments(&characters).tokens;
-                let declarations = Rc::new(declarations::read_tokens(&tokens));
-                StoredSyntax {
-                    tokens,
-                    declarations,
-                }
-            })
+            let parse = || self.parse_syntax();
+            self.cached.as_ref().map_or_else(
+                || Rc::new(parse()),
+                |source| source.cache.read(&source.blob, parse),
+            )
         })
     }
+
+    fn parse_syntax(&self) -> StoredSyntax {
+        stage_times::during!(Stage::Facts, || {
+            let characters = self.lines.text().chars().collect::<Vec<_>>();
+            let tokens = tokenizer::read_with_comments(&characters).tokens;
+            let declarations = Rc::new(declarations::read_tokens(&tokens));
+            StoredSyntax {
+                tokens,
+                declarations,
+            }
+        })
+    }
+}
+
+fn retained_syntax_bytes(syntax: &StoredSyntax) -> usize {
+    size_of::<StoredSyntax>()
+        + syntax.tokens.capacity() * size_of::<Token>()
+        + syntax
+            .tokens
+            .iter()
+            .map(|token| token.value.capacity())
+            .sum::<usize>()
+        + size_of::<DeclaredFile>()
+        + syntax.declarations.span_storage_bytes()
+        + syntax.declarations.items.capacity() * size_of::<DeclaredItem>()
+        + syntax
+            .declarations
+            .items
+            .iter()
+            .map(|item| {
+                let owner = match item.owner() {
+                    DeclarationOwner::Module => 0,
+                    DeclarationOwner::ImplOrTrait(name) => name.capacity(),
+                };
+                let membership = [item.implemented_type(), item.implemented_trait()]
+                    .into_iter()
+                    .map(|membership| match membership {
+                        ImplMembership::State(_) => 0,
+                        ImplMembership::Path(path) => {
+                            (path.path.capacity() + path.arguments.capacity()) * size_of::<String>()
+                                + path
+                                    .path
+                                    .iter()
+                                    .chain(&path.arguments)
+                                    .map(String::capacity)
+                                    .sum::<usize>()
+                        },
+                    })
+                    .sum::<usize>();
+                item.name.capacity() + item.keyword().len() + owner + membership
+            })
+            .sum::<usize>()
 }
 
 impl NamingMatches {
@@ -1519,6 +1620,28 @@ mod tests {
 
     use super::*;
     use crate::state_directory::STATE_DIRECTORY;
+
+    #[test]
+    fn reuses_parsed_syntax_after_source_eviction() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-retained-syntax-");
+        let repository = gix::init(directory.path())?;
+        let first = repository.write_blob(b"fn first() {}")?.to_string();
+        let second = repository.write_blob(b"fn second() {}")?.to_string();
+        let mut source = FindingSource::open(directory.path())?;
+        source.sources = RetainedReads::new(0);
+        let SourceText::Utf8(original) = source.source(&first)? else {
+            return Err("first test blob is not UTF-8".into());
+        };
+        let original = Rc::clone(original);
+        let syntax = original.parsed_syntax();
+        let _ = source.source(&second)?;
+        let SourceText::Utf8(reloaded) = source.source(&first)? else {
+            return Err("reloaded test blob is not UTF-8".into());
+        };
+        assert!(!Rc::ptr_eq(&original, reloaded));
+        assert!(std::ptr::eq(syntax, reloaded.parsed_syntax()));
+        Ok(())
+    }
 
     #[test]
     fn a_missing_commit_has_an_unresolved_state() -> Result<(), Box<dyn Error>> {
