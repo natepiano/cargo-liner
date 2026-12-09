@@ -99,7 +99,9 @@ pub(crate) const PUNCTUATION_SINGLES: &str = "{}()[];:,.<>!&|+*/%=-?#@'$^~";
 pub(crate) const UNTERMINATED_COMMENT: &str = "unterminated comment";
 
 // retained proof reads
-/// Source text bytes that each cache can keep. Parsed data derives from those bytes.
+/// Source text bytes for declaration files that share body data across proof searches.
+pub(crate) const DECLARATION_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// Source text bytes for the decoded source cache.
 pub(crate) const PROOF_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const RAW_BLOB_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const SITE_PROOF_BYTES: usize = 32 * 1024 * 1024;
