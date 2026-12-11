@@ -4,12 +4,14 @@ use std::io::Error;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::SendError;
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -26,31 +28,45 @@ use super::open_drive::OpenDrive;
 use super::open_drive::WatchInstaller;
 use super::open_drive::WatchState;
 use crate::constants::BINARY_NAME;
-use crate::folder_tree::FolderTree;
+use crate::follow::FilesystemWatches;
+use crate::measure::MeasureLimits;
+use crate::measure::MeasureWorker;
 use crate::output::DriveIndex;
 use crate::output::DriveReport;
 use crate::output::DriveState;
 use crate::output::FolderSizes;
 use crate::output::ReportUpdate;
 use crate::output::WalkHistory;
+use crate::roots::Depth;
+use crate::roots::FollowMode;
+use crate::roots::RootConfig;
 use crate::text;
 
 /// A request to the thread of a drive.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) enum DriveCommand {
     /// Walk the complete drive again.
-    Rewalk,
+    Rewalk {
+        decision: Arc<Mutex<RewalkDecision>>,
+        excluded: Vec<PathBuf>,
+    },
     /// The watch has changes or a reader failure.
     Changed,
+}
+
+/// Whether every worker received its part of the request.
+#[derive(Debug)]
+pub(crate) enum RewalkDecision {
+    Refused,
+    Accepted,
 }
 
 /// The settings of each drive thread.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WorkerSettings {
-    /// The size from which a folder is in a report.
-    pub(crate) keep_bytes: u64,
+    pub(crate) measure_limits: MeasureLimits,
     /// The time to collect changes before a scan.
-    pub(crate) settle:     Duration,
+    pub(crate) settle:         Duration,
 }
 
 /// The handle of the thread that measures one drive.
@@ -60,101 +76,184 @@ pub(crate) struct DriveWorker {
     commands: Arc<Sender<DriveCommand>>,
 }
 
+pub(crate) struct StartedDrive {
+    pub(crate) worker: DriveWorker,
+    pub(crate) first:  DriveReport,
+    pub(crate) thread: JoinHandle<()>,
+}
+
 impl DriveWorker {
+    #[cfg(test)]
+    pub(crate) fn from_channel(mount: PathBuf, commands: Sender<DriveCommand>) -> Self {
+        Self {
+            mount,
+            commands: Arc::new(commands),
+        }
+    }
+
     /// Open the drive at `mount` and start its thread, which walks the drive.
     /// Give the worker and the first report of the drive.
     pub(crate) fn start(
-        mount: PathBuf,
+        root: &RootConfig,
         index: DriveIndex,
         settings: WorkerSettings,
         reports: Sender<ReportUpdate>,
-    ) -> io::Result<(Self, DriveReport)> {
+        watches: FilesystemWatches,
+        excluded: Vec<PathBuf>,
+    ) -> io::Result<StartedDrive> {
+        let mount = root.path.clone();
         let reporter = Reporter {
+            attempt_id: 1,
             mount: mount.clone(),
             index,
-            keep_bytes: settings.keep_bytes,
+            depth: root.depth,
+            follow: root.follow,
             reports,
+            excluded,
             #[cfg(test)]
             diagnostics: mpsc::channel().0,
         };
         let (commands, received) = mpsc::channel();
         let commands = Arc::new(commands);
-        let mut installer = WatchInstaller::Kernel(Arc::downgrade(&commands));
-        let history = WalkHistory::NeverCompleted;
-        let (session, state) = match OpenDrive::open(&mount, &mut installer) {
-            Ok(opened) => {
-                let state = match &opened.watch {
-                    WatchState::Following(_) => DriveState::FirstWalk,
-                    WatchState::Failed(error) => DriveState::error(error, history),
+        let weak_commands = Arc::downgrade(&commands);
+        let thread = thread::Builder::new().name(format!("root {}", mount.display()));
+        let (first, thread) = match root.follow {
+            FollowMode::Index => {
+                let mut installer = WatchInstaller::Kernel {
+                    watches,
+                    commands: weak_commands,
                 };
-                (DriveSession::Open(opened), state)
+                let history = WalkHistory::NeverCompleted;
+                let (session, state) = match OpenDrive::open(
+                    &mount,
+                    reporter.excluded.clone(),
+                    reporter.depth,
+                    &mut installer,
+                ) {
+                    Ok(opened) => {
+                        let state = match &opened.watch {
+                            WatchState::Following(_) => DriveState::FirstWalk,
+                            WatchState::Failed(error) => DriveState::error(error, history),
+                        };
+                        (DriveSession::Open(opened), state)
+                    },
+                    Err(error) => (DriveSession::Closed, open_error(&error, history)),
+                };
+                let first = reporter.report(state, FolderSizes::unread_index(&mount));
+                let drive = DriveThread {
+                    reporter,
+                    commands: received,
+                    installer,
+                    settle: settings.settle,
+                    session,
+                    history,
+                };
+                (first, thread.spawn(move || drive.run())?)
             },
-            Err(error) => (DriveSession::Closed, open_error(&error, history)),
+            FollowMode::Measure => {
+                let first = reporter.report(DriveState::FirstWalk, FolderSizes::unread(&mount));
+                let worker = MeasureWorker::new(
+                    reporter,
+                    settings.measure_limits,
+                    settings.settle,
+                    root.depth,
+                    watches,
+                    weak_commands,
+                );
+                (first, thread.spawn(move || worker.run(&received))?)
+            },
         };
-        let first = DriveReport {
-            state,
-            folders: FolderSizes::unread(&mount),
-        };
-        let drive_thread = DriveThread {
-            reporter,
-            commands: received,
-            installer,
-            settle: settings.settle,
-            session,
-            history,
-        };
-        thread::Builder::new()
-            .name(format!("drive {}", mount.display()))
-            .spawn(move || drive_thread.run())?;
-        Ok((Self { mount, commands }, first))
+        Ok(StartedDrive {
+            worker: Self { mount, commands },
+            first,
+            thread,
+        })
     }
 
     pub(crate) fn mount(&self) -> &Path { &self.mount }
 
     /// Ask the thread to walk the drive again.
-    pub(crate) fn rewalk(&self) -> Result<(), SendError<DriveCommand>> {
-        self.commands.send(DriveCommand::Rewalk)
+    pub(crate) fn rewalk(&self, command: DriveCommand) -> Result<(), SendError<DriveCommand>> {
+        self.commands.send(command)
     }
 }
 
 /// Whether the worker has a drive to walk.
 enum DriveSession {
     Closed,
-    Open(OpenDrive),
+    Open(Box<OpenDrive>),
 }
 
 /// The drive thread cannot continue.
-pub(super) struct Stopped;
+pub(crate) struct Stopped;
 
 /// Sends the reports of one drive to the publisher.
-pub(super) struct Reporter {
-    pub(super) mount: PathBuf,
-    index:            DriveIndex,
-    keep_bytes:       u64,
-    reports:          Sender<ReportUpdate>,
+pub(crate) struct Reporter {
+    attempt_id:          u64,
+    pub(crate) mount:    PathBuf,
+    index:               DriveIndex,
+    pub(super) depth:    Depth,
+    follow:              FollowMode,
+    reports:             Sender<ReportUpdate>,
+    pub(crate) excluded: Vec<PathBuf>,
     #[cfg(test)]
-    diagnostics:      Sender<String>,
+    diagnostics:         Sender<String>,
 }
 
 impl Reporter {
-    fn send(&self, state: DriveState, folders: FolderSizes) -> Result<(), Stopped> {
+    #[cfg(test)]
+    pub(crate) fn measure_fixture(mount: PathBuf, depth: Depth) -> (Self, Receiver<ReportUpdate>) {
+        let (reports, received) = mpsc::channel();
+        let reporter = Self {
+            attempt_id: 1,
+            mount,
+            index: DriveIndex(0),
+            depth,
+            follow: FollowMode::Measure,
+            reports,
+            excluded: Vec::new(),
+            diagnostics: mpsc::channel().0,
+        };
+        (reporter, received)
+    }
+
+    pub(crate) const fn start_attempt(&mut self) -> Result<(), Stopped> {
+        let Some(next) = self.attempt_id.checked_add(1) else {
+            return Err(Stopped);
+        };
+        self.attempt_id = next;
+        Ok(())
+    }
+
+    const fn report(&self, state: DriveState, folders: FolderSizes) -> DriveReport {
+        DriveReport {
+            attempt_id: self.attempt_id,
+            depth: self.depth,
+            follow: self.follow,
+            state,
+            folders,
+        }
+    }
+
+    pub(crate) fn send(&self, state: DriveState, folders: FolderSizes) -> Result<(), Stopped> {
+        self.send_with_exclusions(state, folders, &self.excluded)
+    }
+
+    pub(super) fn send_with_exclusions(
+        &self,
+        state: DriveState,
+        folders: FolderSizes,
+        excluded: &[PathBuf],
+    ) -> Result<(), Stopped> {
         let update = ReportUpdate {
-            drive:  self.index,
-            report: DriveReport { state, folders },
+            drive:    self.index,
+            excluded: excluded.to_vec(),
+            report:   self.report(state, folders),
         };
         self.reports.send(update).map_err(|_| Stopped)
     }
 
-    pub(super) fn send_tree(&self, state: DriveState, tree: &FolderTree) -> Result<(), Stopped> {
-        let folders = FolderSizes::from_tree(&self.mount, tree.folders_of(self.keep_bytes))
-            .map_err(|error| {
-                self.diagnostic(&error);
-                Stopped
-            })?;
-        self.send(state, folders)
-    }
-
-    pub(super) fn diagnostic(&self, cause: &impl Display) {
+    pub(crate) fn diagnostic(&self, cause: &impl Display) {
         let line = text::one_line(&format_args!(
             "{BINARY_NAME}: {}: {cause}",
             self.mount.display()
@@ -165,7 +264,7 @@ impl Reporter {
     }
 }
 
-/// The thread of one drive. It alone has the tree, so the tree needs no lock.
+/// The thread that owns one root index.
 struct DriveThread {
     reporter:  Reporter,
     commands:  Receiver<DriveCommand>,
@@ -186,7 +285,7 @@ impl DriveThread {
         if let DriveSession::Open(opened) = &self.session
             && matches!(opened.watch, WatchState::Following(_))
         {
-            self.rewalk()?;
+            self.measure()?;
         }
         Ok(())
     }
@@ -194,31 +293,16 @@ impl DriveThread {
     fn step(&mut self) -> Result<(), Stopped> {
         match self.receive() {
             DriveWork::Closed => Err(Stopped),
-            DriveWork::Rewalk => self.rewalk(),
+            DriveWork::Rewalk { excluded } => {
+                self.reporter.excluded = excluded;
+                self.rewalk()
+            },
             DriveWork::CheckChanges => self.check_changes(Instant::now()),
         }
     }
 
     fn receive(&self) -> DriveWork {
-        let now = Instant::now();
-        let received = match self.next_wake(now) {
-            DriveWake::OnCommand => self
-                .commands
-                .recv()
-                .map_err(|_| RecvTimeoutError::Disconnected),
-            DriveWake::After(remaining) => self.commands.recv_timeout(remaining),
-        };
-        let mut work = match received {
-            Ok(DriveCommand::Rewalk) => DriveWork::Rewalk,
-            Ok(DriveCommand::Changed) | Err(RecvTimeoutError::Timeout) => DriveWork::CheckChanges,
-            Err(RecvTimeoutError::Disconnected) => return DriveWork::Closed,
-        };
-        for command in self.commands.try_iter() {
-            if matches!(command, DriveCommand::Rewalk) {
-                work = DriveWork::Rewalk;
-            }
-        }
-        work
+        DriveWork::receive(&self.commands, &self.next_wake(Instant::now()))
     }
 
     fn next_wake(&self, now: Instant) -> DriveWake {
@@ -233,7 +317,7 @@ impl DriveThread {
             && let DriveSession::Open(opened) = &mut self.session
         {
             opened.scan_changes(
-                &self.reporter,
+                &mut self.reporter,
                 &mut self.history,
                 self.settle,
                 now,
@@ -244,24 +328,31 @@ impl DriveThread {
     }
 
     fn rewalk(&mut self) -> Result<(), Stopped> {
-        if matches!(self.session, DriveSession::Closed) {
-            self.session = match OpenDrive::open(&self.reporter.mount, &mut self.installer) {
-                Ok(opened) => DriveSession::Open(opened),
-                Err(error) => {
-                    return self.reporter.send(
-                        open_error(&error, self.history),
-                        FolderSizes::unread(&self.reporter.mount),
-                    );
-                },
-            };
-        } else if let DriveSession::Open(opened) = &mut self.session
-            && matches!(opened.watch, WatchState::Failed(_))
-        {
-            opened.retry_watch(&mut self.installer);
+        self.reporter.start_attempt()?;
+        let opened = self.installer.open_root(&self.reporter);
+        let old = std::mem::replace(&mut self.session, DriveSession::Closed);
+        let reopened = opened.and_then(|drive| match old {
+            DriveSession::Open(opened) => {
+                opened.reopen(drive, self.reporter.depth, &mut self.installer)
+            },
+            DriveSession::Closed => OpenDrive::new(drive, self.reporter.depth, &mut self.installer),
+        });
+        match reopened {
+            Ok(opened) => self.session = DriveSession::Open(opened),
+            Err(error) => {
+                return self.reporter.send(
+                    open_error(&error, self.history),
+                    FolderSizes::unread_index(&self.reporter.mount),
+                );
+            },
         }
+        self.measure()
+    }
+
+    fn measure(&mut self) -> Result<(), Stopped> {
         if let DriveSession::Open(opened) = &mut self.session {
             opened.measure(
-                &self.reporter,
+                &mut self.reporter,
                 &mut self.history,
                 self.settle,
                 &mut self.installer,
@@ -271,10 +362,38 @@ impl DriveThread {
     }
 }
 
-enum DriveWork {
+pub(crate) enum DriveWork {
     Closed,
-    Rewalk,
+    Rewalk { excluded: Vec<PathBuf> },
     CheckChanges,
+}
+
+impl DriveWork {
+    pub(crate) fn receive(commands: &Receiver<DriveCommand>, wake: &DriveWake) -> Self {
+        let received = match wake {
+            DriveWake::OnCommand => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            DriveWake::After(remaining) => commands.recv_timeout(*remaining),
+        };
+        let first = match received {
+            Ok(command) => Some(command),
+            Err(RecvTimeoutError::Timeout) => None,
+            Err(RecvTimeoutError::Disconnected) => return Self::Closed,
+        };
+        let mut work = Self::CheckChanges;
+        for command in first.into_iter().chain(commands.try_iter()) {
+            if let DriveCommand::Rewalk { decision, excluded } = command
+                && matches!(
+                    *decision
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    RewalkDecision::Accepted
+                )
+            {
+                work = Self::Rewalk { excluded };
+            }
+        }
+        work
+    }
 }
 
 fn open_error(error: &Error, history: WalkHistory) -> DriveState {
@@ -289,16 +408,22 @@ fn open_error(error: &Error, history: WalkHistory) -> DriveState {
 mod tests {
     use std::fs;
     use std::fs::File;
+    use std::io;
     use std::os::fd::AsFd;
     use std::path::Path;
+    use std::path::PathBuf;
     use std::process::Command;
+    use std::sync::Arc;
+    use std::sync::Mutex;
     use std::sync::mpsc;
     use std::sync::mpsc::Receiver;
     use std::sync::mpsc::Sender;
     use std::thread;
     use std::time::Duration;
     use std::time::Instant;
+    use std::time::SystemTime;
 
+    use rustc_hash::FxHashSet;
     use serde_json::Value;
     use tempfile::TempDir;
 
@@ -308,9 +433,15 @@ mod tests {
     use super::DriveWake;
     use super::OpenDrive;
     use super::Reporter;
+    use super::RewalkDecision;
     use super::WatchInstaller;
     use super::WatchState;
     use crate::drive::Drive;
+    use crate::drive::index_root::IndexRoot;
+    use crate::drive::index_samples::IndexRead;
+    use crate::drive::index_samples::IndexSamples;
+    use crate::drive::index_walk::DirectoryRead;
+    use crate::drive::index_walk::IndexWalk;
     use crate::file_handle::FileHandle;
     use crate::follow::DriveWatch;
     use crate::follow::TestChange;
@@ -320,6 +451,8 @@ mod tests {
     use crate::output::ReportUpdate;
     use crate::output::UnixSeconds;
     use crate::output::WalkHistory;
+    use crate::roots::Depth;
+    use crate::roots::FollowMode;
 
     pub(in crate::drive) const SETTLE: Duration = Duration::from_millis(30);
 
@@ -357,18 +490,22 @@ mod tests {
             folder: TempDir,
             mut installer: WatchInstaller,
         ) -> Self {
-            let drive = Drive::folder(folder.path()).expect("open the drive folder");
-            let opened = OpenDrive::new(drive, &mut installer).expect("make the drive tree");
+            let drive = Drive::folder_fixture(folder.path()).expect("open the drive folder");
+            let opened = OpenDrive::new(drive, Depth::Grandchildren, &mut installer)
+                .expect("make the root index");
             let (send, commands) = mpsc::channel();
             let (updates, reports) = mpsc::channel();
             let (diagnostic, diagnostics) = mpsc::channel();
             let thread = DriveThread {
                 reporter: Reporter {
+                    attempt_id:  1,
                     mount:       folder.path().to_path_buf(),
                     index:       DriveIndex(0),
-                    keep_bytes:  0,
+                    depth:       Depth::Grandchildren,
+                    follow:      FollowMode::Index,
                     reports:     updates,
                     diagnostics: diagnostic,
+                    excluded:    Vec::new(),
                 },
                 commands,
                 installer,
@@ -413,6 +550,11 @@ mod tests {
             assert!(self.thread.rewalk().is_ok());
         }
 
+        pub(in crate::drive) fn rewalk_excluding(&mut self, excluded: Vec<PathBuf>) {
+            self.thread.reporter.excluded = excluded;
+            self.rewalk();
+        }
+
         pub(in crate::drive) fn complete_walk(&mut self) -> UnixSeconds {
             let expected = DriveState::walking(self.thread.history);
             self.rewalk();
@@ -444,7 +586,7 @@ mod tests {
             let record = serde_json::to_value(report).expect("serialize the report");
             let mount = self.folder.path();
             assert_eq!(
-                record["folders"][mount.to_string_lossy().as_ref()],
+                record["folders"][mount.to_string_lossy().as_ref()]["bytes"],
                 du_bytes(mount)
             );
             record
@@ -487,6 +629,160 @@ mod tests {
     }
 
     #[test]
+    fn equal_index_reads_get_their_own_sample_times() -> anyhow::Result<()> {
+        let worker = Worker::new();
+        let root = worker.folder.path();
+        fs::write(root.join("file"), vec![1; 4096])?;
+        let drive = Drive::folder(root)?;
+        let root_handle = drive.root_handle()?;
+        let mut index = IndexRoot::new(root_handle, Depth::Grandchildren)?;
+        let mut walk = IndexWalk::default();
+        let reporter = &worker.thread.reporter;
+        let path = root.to_string_lossy();
+        let mut samples = IndexSamples::new(rustix::fs::stat(root)?.st_dev);
+        let incomplete = FxHashSet::default();
+        let mut report = |index: &IndexRoot| {
+            let folders = samples.report(
+                reporter,
+                index,
+                IndexRead::Drained {
+                    incomplete: &incomplete,
+                },
+            );
+            assert!(reporter.send(DriveState::FirstWalk, folders).is_ok());
+            let value = serde_json::to_value(worker.next_report()).expect("serialize the report");
+            value["folders"].clone()
+        };
+        assert!(report(&index)[path.as_ref()]["measured_at"].is_null());
+
+        for time in [
+            SystemTime::UNIX_EPOCH,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+        ] {
+            let at = UnixSeconds::from(time);
+            let read = DirectoryRead {
+                path:   Path::new("").into(),
+                handle: root_handle,
+                parent: root_handle,
+            };
+            walk.read(&mut index, &drive, &read, at)?;
+            assert!(walk.pending.is_empty());
+            let sample = &report(&index)[path.as_ref()];
+            assert_eq!(sample["measured_at"], serde_json::to_value(at)?);
+            assert_eq!(sample["bytes"], du_bytes(root));
+        }
+
+        let charged = root.join("charged");
+        let sibling = root.join("sibling");
+        fs::create_dir(&charged)?;
+        fs::create_dir(&sibling)?;
+        fs::write(charged.join("file"), vec![1; 4096])?;
+        fs::hard_link(charged.join("file"), sibling.join("file"))?;
+        let mut index = IndexRoot::new(root_handle, Depth::Grandchildren)?;
+        let before = UnixSeconds::from(SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+        let after = UnixSeconds::from(SystemTime::UNIX_EPOCH + Duration::from_secs(20));
+        let mut walk = IndexWalk::default();
+        let read_root = DirectoryRead {
+            path:   Path::new("").into(),
+            handle: root_handle,
+            parent: root_handle,
+        };
+        walk.read(&mut index, &drive, &read_root, before)?;
+        walk.pending.sort_by(|one, two| one.path.cmp(&two.path));
+        let [charged_read, sibling_read] = walk.pending.as_slice() else {
+            anyhow::bail!("expected the two hard-link directories");
+        };
+        let charged_read = charged_read.clone();
+        let sibling_read = sibling_read.clone();
+        walk.pending.clear();
+        walk.read(&mut index, &drive, &charged_read, before)?;
+        walk.read(&mut index, &drive, &sibling_read, before)?;
+        let charged_path = charged.to_string_lossy();
+        let before_growth = report(&index);
+        fs::write(sibling.join("file"), vec![1; 8192])?;
+        walk.read(&mut index, &drive, &sibling_read, after)?;
+        let after_growth = report(&index);
+        assert_eq!(after_growth[path.as_ref()]["bytes"], du_bytes(root));
+        let sample = &after_growth[charged_path.as_ref()];
+        assert_ne!(
+            sample["bytes"],
+            before_growth[charged_path.as_ref()]["bytes"]
+        );
+        assert_eq!(sample["bytes"], du_bytes(&charged));
+        assert_eq!(sample["measured_at"], serde_json::to_value(after)?);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "walks the complete /build filesystem on natedev"]
+    fn the_build_index_fits_in_200_mb() -> anyhow::Result<()> {
+        fn memory(field: &str) -> io::Result<u64> {
+            let status = fs::read_to_string("/proc/self/status")?;
+            let value = status
+                .lines()
+                .find_map(|line| {
+                    let (name, size) = line.split_once(':')?;
+                    (name == field)
+                        .then(|| size.split_ascii_whitespace().next())
+                        .flatten()
+                })
+                .ok_or_else(|| io::Error::other(format!("missing {field}")))?;
+            let kibibytes = value.parse::<u64>().map_err(io::Error::other)?;
+            Ok(kibibytes * 1024)
+        }
+
+        const MEMORY_LIMIT_BYTES: u64 = 200_000_000;
+
+        let root = Path::new("/build");
+        let drive = Drive::folder(root)?;
+        let handle = drive.root_handle()?;
+        let reporter = Reporter {
+            attempt_id:  1,
+            mount:       root.to_path_buf(),
+            index:       DriveIndex(0),
+            depth:       Depth::Grandchildren,
+            follow:      FollowMode::Index,
+            reports:     mpsc::channel().0,
+            diagnostics: mpsc::channel().0,
+            excluded:    Vec::new(),
+        };
+        let before = memory("VmRSS")?;
+        let mut index = IndexRoot::new(handle, reporter.depth)?;
+        let mut samples = IndexSamples::new(rustix::fs::stat(root)?.st_dev);
+        for pass in ["walk", "rewalk"] {
+            let mut walk = IndexWalk::start(&mut index, handle)?;
+            walk.finish(&mut index, &drive);
+            let incomplete = walk.incomplete();
+            let report = samples.report(
+                &reporter,
+                &index,
+                IndexRead::Drained {
+                    incomplete: &incomplete,
+                },
+            );
+            index.print_memory();
+            walk.print_memory();
+            samples.print_memory();
+            let incomplete_bytes = crate::index::table_bytes::<PathBuf>(incomplete.capacity())
+                + incomplete.iter().map(PathBuf::capacity).sum::<usize>();
+            println!("incomplete_path_bytes={incomplete_bytes}");
+            let records = index.files.count();
+            let refused = walk.refused_count();
+            let steady = memory("VmRSS")?.saturating_sub(before);
+            let peak = memory("VmHWM")?;
+            let load = fs::read_to_string("/proc/loadavg")?;
+            println!(
+                "{pass} records={records} refused={refused} steady_bytes={steady} peak_bytes={peak} load={}",
+                load.trim()
+            );
+            assert!(steady < MEMORY_LIMIT_BYTES, "{pass} steady bytes: {steady}");
+            assert!(peak < MEMORY_LIMIT_BYTES, "{pass} peak bytes: {peak}");
+            let _ = std::hint::black_box(&report);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn queued_commands_give_one_rewalk() {
         let mut worker = Worker::new();
         assert!(worker.thread.first_walk().is_ok());
@@ -496,11 +792,15 @@ mod tests {
         let mount = worker.folder.path();
         fs::write(mount.join("file"), vec![1; 8192]).expect("write a file");
         worker.note_folder(mount, Instant::now());
+        let rewalk = || DriveCommand::Rewalk {
+            decision: Arc::new(Mutex::new(RewalkDecision::Accepted)),
+            excluded: Vec::new(),
+        };
         for command in [
             DriveCommand::Changed,
-            DriveCommand::Rewalk,
+            rewalk(),
             DriveCommand::Changed,
-            DriveCommand::Rewalk,
+            rewalk(),
         ] {
             worker.send.send(command).expect("queue a command");
         }
@@ -528,7 +828,7 @@ mod tests {
         assert_eq!(report.state, DriveState::Ready(rewalked));
         let record = serde_json::to_value(report).expect("serialize the report");
         assert_eq!(
-            record["folders"][mount.to_string_lossy().as_ref()],
+            record["folders"][mount.to_string_lossy().as_ref()]["bytes"],
             du_bytes(mount)
         );
     }

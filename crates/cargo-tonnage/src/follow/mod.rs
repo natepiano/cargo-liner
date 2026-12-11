@@ -2,6 +2,7 @@
 
 mod batch;
 mod fanotify;
+mod filesystems;
 mod reader;
 
 use std::io;
@@ -19,13 +20,21 @@ use thiserror::Error;
 
 use self::batch::Change;
 pub(crate) use self::batch::ChangeBatch;
+pub(crate) use self::batch::ChangedTargets;
+pub(crate) use self::batch::DirectoryChanges;
+pub(crate) use self::batch::EventName;
 pub(crate) use self::batch::LostChanges;
+pub(crate) use self::batch::Operation;
+pub(crate) use self::batch::TargetChange;
+pub(crate) use self::batch::TargetKind;
 use self::batch::WaitingChanges;
 #[cfg(test)]
 pub(crate) use self::fanotify::read_test_changes;
 #[cfg(test)]
 pub(crate) use self::fanotify::test_inode_watch;
+pub(crate) use self::filesystems::FilesystemWatches;
 use self::reader::KernelReader;
+use self::reader::Subscription;
 use crate::drive::DriveCommand;
 
 /// Why the watcher failed to start or stopped reading.
@@ -62,12 +71,12 @@ pub(crate) fn settle_remaining(start: Instant, now: Instant, settle: Duration) -
 
 /// The watch and reader for one drive.
 pub(crate) struct DriveWatch {
-    queue:  Arc<Mutex<WatchQueue>>,
-    source: WatchSource,
+    subscription: Arc<Subscription>,
+    source:       WatchSource,
 }
 
 enum WatchSource {
-    Kernel(KernelReader),
+    Kernel(Arc<KernelReader>),
     #[cfg(test)]
     Test(Mutex<Box<TestDrain>>),
 }
@@ -78,20 +87,26 @@ type TestDrain = dyn FnMut() -> Vec<Change> + Send;
 impl DriveWatch {
     pub(crate) fn install(
         drive: BorrowedFd<'_>,
+        watches: &FilesystemWatches,
         commands: Weak<Sender<DriveCommand>>,
     ) -> Result<Self, WatchFailure> {
-        let queue = Arc::new(Mutex::new(WatchQueue::Empty));
-        let reader = KernelReader::start(drive, &queue, commands)?;
+        let subscription = Arc::new(Subscription {
+            queue: Mutex::new(WatchQueue::Empty),
+            commands,
+        });
+        let reader = watches.subscribe(drive, &subscription)?;
         Ok(Self {
-            queue,
+            subscription,
             source: WatchSource::Kernel(reader),
         })
     }
 
-    pub(crate) fn arrival(&self) -> WatchArrival { lock(&self.queue).arrival() }
+    pub(crate) fn arrival(&self) -> WatchArrival { lock(&self.subscription.queue).arrival() }
 
     /// Take the buffered changes. The reader can start a new batch at once.
-    pub(crate) fn take(&self) -> Result<ChangeBatch, WatchFailure> { lock(&self.queue).take() }
+    pub(crate) fn take(&self) -> Result<ChangeBatch, WatchFailure> {
+        lock(&self.subscription.queue).take()
+    }
 
     /// Check the time and take the batch under the same lock.
     pub(crate) fn take_due(
@@ -99,7 +114,7 @@ impl DriveWatch {
         now: Instant,
         settle: Duration,
     ) -> Result<BatchDue, WatchFailure> {
-        let mut queue = lock(&self.queue);
+        let mut queue = lock(&self.subscription.queue);
         match queue.arrival() {
             WatchArrival::ChangedAt(first) if !settle_remaining(first, now, settle).is_zero() => {
                 Ok(BatchDue::AwaitingSettle)
@@ -110,24 +125,22 @@ impl DriveWatch {
 
     /// Read up to the same boundary as the reader before taking the changes.
     pub(crate) fn drain(&self) -> Result<ChangeBatch, WatchFailure> {
-        let mut queue = lock(&self.queue);
         match &self.source {
             WatchSource::Kernel(reader) => {
-                if !matches!(*queue, WatchQueue::Failed(_)) {
-                    reader.drain(&mut queue);
-                }
+                reader.drain();
             },
             #[cfg(test)]
             WatchSource::Test(drain) => {
                 let mut drain = drain
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut queue = lock(&self.subscription.queue);
                 for change in drain() {
                     queue.add(change, Instant::now());
                 }
             },
         }
-        queue.take()
+        self.take()
     }
 
     #[cfg(test)]
@@ -136,23 +149,28 @@ impl DriveWatch {
     #[cfg(test)]
     pub(crate) fn test_with_drain(drain: impl FnMut() -> Vec<Change> + Send + 'static) -> Self {
         Self {
-            queue:  Arc::new(Mutex::new(WatchQueue::Empty)),
-            source: WatchSource::Test(Mutex::new(Box::new(drain))),
+            subscription: Arc::new(Subscription {
+                queue:    Mutex::new(WatchQueue::Empty),
+                commands: Weak::new(),
+            }),
+            source:       WatchSource::Test(Mutex::new(Box::new(drain))),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn inject(&self, change: Change, at: Instant) { lock(&self.queue).add(change, at); }
+    pub(crate) fn inject(&self, change: Change, at: Instant) {
+        lock(&self.subscription.queue).add(change, at);
+    }
 
     #[cfg(test)]
     pub(crate) fn inject_buffer(&self, buffer: &[u8], at: Instant) {
-        let mut queue = lock(&self.queue);
+        let mut queue = lock(&self.subscription.queue);
         fanotify::changes(buffer, |change| queue.add(change, at));
     }
 
     #[cfg(test)]
     pub(crate) fn fail_reader(&self, error: io::Error) {
-        *lock(&self.queue) = WatchQueue::Failed(WatchFailure::Read(error));
+        *lock(&self.subscription.queue) = WatchQueue::Failed(WatchFailure::Read(error));
     }
 }
 
@@ -198,7 +216,7 @@ impl WatchQueue {
     }
 }
 
-fn lock(queue: &Mutex<WatchQueue>) -> MutexGuard<'_, WatchQueue> {
+fn lock<T>(queue: &Mutex<T>) -> MutexGuard<'_, T> {
     queue
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
