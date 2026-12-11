@@ -233,26 +233,19 @@ Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 202
 
 **Depends on:** Phase 6
 
-#### Work Order
+#### As-built
 
-**Goal:** No `bool` or bare `Option` stands for a state in the index drive code, per the plan invariant "A type makes an invalid state impossible".
-
-**Spec:**
-1. Replace `OpenDrive::needs_walk: bool` (`crates/cargo-tonnage/src/drive/open_drive.rs:41`) with an enum that names the two states (a walk is due; the last walk completed). Each assignment site (`open_drive.rs:68,129,133,190`) sets a named variant.
-2. Replace `IndexSamples::drained: Option<DrainedSamples>` (`crates/cargo-tonnage/src/drive/index_samples.rs:46`) with an enum that names "not drained yet" and "drained" with its samples.
-3. Behaviour stays the same. Keep every current test and assertion.
-
-**Constraints from prior phases:**
-- Phase 6 added `attempt_id` (`reporter.start_attempt()` at `open_drive.rs:191`) and per-folder refusals; do not change when an attempt starts or when a refusal clears.
+- `OpenDrive` (`src/drive/open_drive.rs`) holds `walk_need: WalkNeed`, with `WalkNeed::{Due, NotDue}`. `Due` makes the next change scan start an attempt and walk before it reads the watch batch. A drained walk sets `NotDue`; a failed read sets `Due`.
+- `IndexSamples` (`src/drive/index_samples.rs`) holds `drained: LastDrainedSamples`, with `LastDrainedSamples::{NotDrainedYet, Drained { folders, excluded }}`. A failed drain reports the drained samples when they exist, else unread index samples.
+- Behaviour, attempt starts and refusal clearing are as in Phase 6.
 
 **Files:**
-- `crates/cargo-tonnage/src/drive/open_drive.rs` — walk need state
-- `crates/cargo-tonnage/src/drive/index_samples.rs` — drained samples state
+- `crates/cargo-tonnage/src/drive/open_drive.rs` — the walk need state
+- `crates/cargo-tonnage/src/drive/index_samples.rs` — the last drained samples state
 
-**Workers:** 1 writer — two files, one owner.
-- `impl` — both files; hub: none
+**Gotchas:** one index follow test timed out once after a file delete and passed on the rerun.
 
-**Acceptance gate:** test and lint pass; no `bool` or `Option` field in the two types stands for a state.
+**Ruled out:** `LastWalkDrained` as the variant name — it stays set after a later drain fails.
 
 ### Phase 8 — Live acceptance on natedev  · status: blocked on nate's word
 
