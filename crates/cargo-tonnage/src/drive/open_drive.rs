@@ -31,6 +31,11 @@ use crate::output::UnixSeconds;
 use crate::output::WalkHistory;
 use crate::roots::Depth;
 
+enum WalkNeed {
+    Due,
+    NotDue,
+}
+
 /// The open drive, its folders and the watch over its filesystem.
 pub(super) struct OpenDrive {
     drive:            Drive,
@@ -38,7 +43,7 @@ pub(super) struct OpenDrive {
     pub(super) watch: WatchState,
     samples:          IndexSamples,
     walk:             IndexWalk,
-    needs_walk:       bool,
+    walk_need:        WalkNeed,
 }
 
 impl OpenDrive {
@@ -65,7 +70,7 @@ impl OpenDrive {
             watch,
             samples: IndexSamples::new(device),
             walk: IndexWalk::default(),
-            needs_walk: true,
+            walk_need: WalkNeed::Due,
         }))
     }
 
@@ -126,11 +131,11 @@ impl OpenDrive {
                         *history = WalkHistory::LastCompleted(time);
                         DriveState::Ready(time)
                     };
-                    self.needs_walk = false;
+                    self.walk_need = WalkNeed::NotDue;
                     return self.report_drained(reporter, state);
                 },
                 Err(WalkInterrupted::Read(cause)) => {
-                    self.needs_walk = true;
+                    self.walk_need = WalkNeed::Due;
                     return self.samples.report_failed_drain(
                         reporter,
                         DriveState::error(cause, *history),
@@ -187,7 +192,7 @@ impl OpenDrive {
         let WatchState::Following(watch) = &self.watch else {
             return Ok(());
         };
-        if self.needs_walk {
+        if matches!(self.walk_need, WalkNeed::Due) {
             reporter.start_attempt()?;
             return self.measure(reporter, history, settle, installer);
         }

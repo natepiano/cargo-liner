@@ -35,15 +35,18 @@ struct CompleteSize {
     excluded: Arc<[PathBuf]>,
 }
 
-struct DrainedSamples {
-    folders:  FolderSizes,
-    excluded: Arc<[PathBuf]>,
+enum LastDrainedSamples {
+    NotDrainedYet,
+    Drained {
+        folders:  FolderSizes,
+        excluded: Arc<[PathBuf]>,
+    },
 }
 
 pub(super) struct IndexSamples {
     device:   Dev,
     complete: FxHashMap<FileHandle, CompleteSize>,
-    drained:  Option<DrainedSamples>,
+    drained:  LastDrainedSamples,
 }
 
 impl IndexSamples {
@@ -51,17 +54,17 @@ impl IndexSamples {
         Self {
             device,
             complete: FxHashMap::default(),
-            drained: None,
+            drained: LastDrainedSamples::NotDrainedYet,
         }
     }
 
     #[cfg(test)]
     pub(super) fn print_memory(&self) {
         let complete = index::map_bytes(&self.complete);
-        if let Some(last) = &self.drained {
-            let exclusions = size_of_val(last.excluded.as_ref())
-                + last.excluded.iter().map(PathBuf::capacity).sum::<usize>();
-            let (paths, charges) = last.folders.memory_bytes();
+        if let LastDrainedSamples::Drained { folders, excluded } = &self.drained {
+            let exclusions = size_of_val(excluded.as_ref())
+                + excluded.iter().map(PathBuf::capacity).sum::<usize>();
+            let (paths, charges) = folders.memory_bytes();
             println!(
                 "complete_sample_table_bytes={complete} reporting_paths_min_bytes={paths} sample_link_tables_bytes={charges} sample_exclusions_bytes={exclusions}"
             );
@@ -75,14 +78,17 @@ impl IndexSamples {
         drive: &Drive,
         walk: &IndexWalk,
     ) -> Result<(), Stopped> {
-        if let Some(last) = &self.drained {
-            let mut folders = last.folders.clone();
-            walk.record_refusals(drive, &mut folders);
-            reporter.send_with_exclusions(state, folders, &last.excluded)
-        } else {
-            let mut folders = FolderSizes::unread_index(&reporter.mount);
-            walk.record_refusals(drive, &mut folders);
-            reporter.send(state, folders)
+        match &self.drained {
+            LastDrainedSamples::NotDrainedYet => {
+                let mut folders = FolderSizes::unread_index(&reporter.mount);
+                walk.record_refusals(drive, &mut folders);
+                reporter.send(state, folders)
+            },
+            LastDrainedSamples::Drained { folders, excluded } => {
+                let mut folders = folders.clone();
+                walk.record_refusals(drive, &mut folders);
+                reporter.send_with_exclusions(state, folders, excluded)
+            },
         }
     }
 
@@ -131,10 +137,10 @@ impl IndexSamples {
             folders.set_index(path, size, folder, IndexProgress::AwaitingCompletion);
         }
         if matches!(read, IndexRead::Drained { .. }) {
-            self.drained = Some(DrainedSamples {
+            self.drained = LastDrainedSamples::Drained {
                 folders:  folders.clone(),
                 excluded: boundaries,
-            });
+            };
         }
         folders
     }

@@ -229,7 +229,7 @@ Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 202
 
 **Ruled out:** parsing the service error text to attribute refusals — it cannot be exact.
 
-### Phase 7 — Named states for the walk need and the drained samples  · status: todo
+### Phase 7 — Named states for the walk need and the drained samples  · status: done
 
 **Depends on:** Phase 6
 
