@@ -15,11 +15,15 @@ mod file_handle;
 #[cfg(target_os = "linux")]
 mod folder_contents;
 #[cfg(target_os = "linux")]
-mod folder_tree;
-#[cfg(target_os = "linux")]
 mod follow;
 #[cfg(target_os = "linux")]
+mod index;
+#[cfg(target_os = "linux")]
+mod measure;
+#[cfg(target_os = "linux")]
 mod output;
+#[cfg(target_os = "linux")]
+mod roots;
 #[cfg(target_os = "linux")]
 mod service;
 #[cfg(target_os = "linux")]

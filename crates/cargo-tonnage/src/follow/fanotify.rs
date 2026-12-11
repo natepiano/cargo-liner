@@ -1,5 +1,6 @@
 //! The fanotify group and the records that it gives Linux callers.
 
+use std::ffi::CStr;
 use std::io;
 use std::io::ErrorKind;
 use std::mem;
@@ -11,11 +12,17 @@ use std::os::fd::BorrowedFd;
 use libc::FAN_EVENT_INFO_TYPE_DFID;
 use libc::FAN_EVENT_INFO_TYPE_DFID_NAME;
 use libc::FAN_EVENT_INFO_TYPE_FID;
+use libc::FAN_EVENT_INFO_TYPE_NEW_DFID_NAME;
+use libc::FAN_EVENT_INFO_TYPE_OLD_DFID_NAME;
 use libc::FAN_NOFD;
 use libc::FAN_ONDIR;
 use libc::FAN_Q_OVERFLOW;
+use libc::FAN_RENAME;
+use libc::FAN_REPORT_DFID_NAME;
+#[cfg(test)]
 use libc::FAN_REPORT_DIR_FID;
 use libc::FAN_REPORT_FID;
+use libc::FAN_REPORT_TARGET_FID;
 use libc::FANOTIFY_METADATA_VERSION;
 use libc::fanotify_event_info_header;
 use libc::fanotify_event_metadata;
@@ -29,7 +36,11 @@ use rustix::io::Errno;
 
 use super::WatchFailure;
 use super::batch::Change;
+use super::batch::EventName;
 use super::batch::LostChanges;
+use super::batch::Operation;
+use super::batch::TargetChange;
+use super::batch::TargetKind;
 use crate::file_handle::FileHandle;
 
 /// Enough room for many FID events in one read.
@@ -38,18 +49,19 @@ const METADATA_BYTES: usize = mem::size_of::<fanotify_event_metadata>();
 const INFO_HEADER_BYTES: usize = mem::size_of::<fanotify_event_info_header>();
 
 pub(super) fn group() -> Result<Fanotify, WatchFailure> {
-    // nix 0.29 does not name the two FID init flags.
+    open_group(FAN_REPORT_DFID_NAME | FAN_REPORT_FID | FAN_REPORT_TARGET_FID)
+}
+
+fn open_group(reports: u32) -> Result<Fanotify, WatchFailure> {
     let flags = InitFlags::FAN_CLASS_NOTIF
         | InitFlags::FAN_CLOEXEC
         | InitFlags::FAN_NONBLOCK
-        | InitFlags::from_bits_retain(FAN_REPORT_FID | FAN_REPORT_DIR_FID);
+        | InitFlags::from_bits_retain(reports);
     Fanotify::init(flags, EventFFlags::O_RDONLY).map_err(|error| WatchFailure::Init(error.into()))
 }
 
 const WATCH_MASK: MaskFlags = MaskFlags::FAN_CREATE
     .union(MaskFlags::FAN_DELETE)
-    .union(MaskFlags::FAN_MOVED_FROM)
-    .union(MaskFlags::FAN_MOVED_TO)
     .union(MaskFlags::FAN_MODIFY)
     .union(MaskFlags::FAN_CLOSE_WRITE)
     .union(MaskFlags::FAN_ATTRIB)
@@ -60,7 +72,7 @@ pub(super) fn mark(group: &Fanotify, drive: BorrowedFd<'_>) -> Result<(), WatchF
     group
         .mark(
             MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_FILESYSTEM,
-            WATCH_MASK,
+            WATCH_MASK | MaskFlags::from_bits_retain(FAN_RENAME),
             Some(drive.as_raw_fd()),
             Some(c"."),
         )
@@ -134,6 +146,9 @@ fn parse_handles(
 ) -> Result<(), String> {
     let mut folder = None;
     let mut file = None;
+    let mut name = EventName::Unnamed;
+    let mut old_name = None;
+    let mut new_name = None;
     while !info.is_empty() {
         let (header, _) = info
             .split_at_checked(INFO_HEADER_BYTES)
@@ -147,21 +162,72 @@ fn parse_handles(
             .get(INFO_HEADER_BYTES..)
             .ok_or("short information record")?;
         match kind {
-            FAN_EVENT_INFO_TYPE_DFID | FAN_EVENT_INFO_TYPE_DFID_NAME => {
-                folder = Some(parse_handle(payload)?);
+            FAN_EVENT_INFO_TYPE_DFID => folder = Some(parse_handle(payload)?.0),
+            FAN_EVENT_INFO_TYPE_DFID_NAME => {
+                let (parent, entry) = parse_name(payload)?;
+                folder = Some(parent);
+                name = entry;
             },
-            FAN_EVENT_INFO_TYPE_FID => file = Some(parse_handle(payload)?),
+            FAN_EVENT_INFO_TYPE_OLD_DFID_NAME => old_name = Some(parse_name(payload)?),
+            FAN_EVENT_INFO_TYPE_NEW_DFID_NAME => new_name = Some(parse_name(payload)?),
+            FAN_EVENT_INFO_TYPE_FID => file = Some(parse_handle(payload)?.0),
             _ => {},
         }
         info = next;
     }
+    let kind = if mask & FAN_ONDIR == 0 {
+        TargetKind::File
+    } else {
+        TargetKind::Directory
+    };
+    if mask & FAN_RENAME != 0 {
+        if old_name.is_none() && new_name.is_none() {
+            return Err("rename has no usable location".into());
+        }
+        rename_changes(old_name, new_name, file, kind, change);
+        return Ok(());
+    }
     if folder.is_none() && file.is_none() {
         return Err("event has no usable handle".into());
+    }
+    if let (Some(parent), Some(target)) = (folder, file)
+        && (kind == TargetKind::File || matches!(name, EventName::Named(_)))
+    {
+        let operation = if mask & MaskFlags::FAN_CREATE.bits() != 0 {
+            Operation::Create
+        } else if mask & MaskFlags::FAN_DELETE.bits() != 0 {
+            Operation::Delete
+        } else if mask & MaskFlags::FAN_MOVED_FROM.bits() != 0 {
+            Operation::MoveFrom
+        } else if mask & MaskFlags::FAN_MOVED_TO.bits() != 0 {
+            Operation::MoveTo
+        } else {
+            Operation::Change
+        };
+        change(Change::Target(
+            target,
+            TargetChange {
+                operation,
+                parent,
+                name,
+                kind,
+            },
+        ));
+        return Ok(());
     }
     if mask & FAN_ONDIR != 0 {
         // A directory can have only its own FID, for example the root of a filesystem.
         if let Some(handle) = folder.or(file) {
-            change(Change::Folder(handle));
+            let changes_path = (MaskFlags::FAN_CREATE
+                | MaskFlags::FAN_DELETE
+                | MaskFlags::FAN_MOVED_FROM
+                | MaskFlags::FAN_MOVED_TO)
+                .bits();
+            if mask & changes_path != 0 {
+                change(Change::DirectoryEntry(handle));
+            } else {
+                change(Change::Folder(handle));
+            }
         }
     } else {
         if let Some(handle) = folder {
@@ -174,7 +240,54 @@ fn parse_handles(
     Ok(())
 }
 
-fn parse_handle(payload: &[u8]) -> Result<FileHandle, String> {
+type NamedParent = (FileHandle, EventName);
+
+fn rename_changes(
+    old_name: Option<NamedParent>,
+    new_name: Option<NamedParent>,
+    file: Option<FileHandle>,
+    kind: TargetKind,
+    change: &mut impl FnMut(Change),
+) {
+    for (location, operation) in [
+        (old_name, Operation::MoveFrom),
+        (new_name, Operation::MoveTo),
+    ] {
+        if let Some((parent, name)) = location {
+            if let Some(target) = file {
+                change(Change::Target(
+                    target,
+                    TargetChange {
+                        operation,
+                        parent,
+                        name,
+                        kind,
+                    },
+                ));
+            } else if kind == TargetKind::Directory {
+                change(Change::DirectoryEntry(parent));
+            } else {
+                change(Change::Folder(parent));
+            }
+        }
+    }
+}
+
+fn parse_name(payload: &[u8]) -> Result<NamedParent, String> {
+    let (parent, tail) = parse_handle(payload)?;
+    let entry = CStr::from_bytes_until_nul(tail).map_err(|_| "unterminated event name")?;
+    if entry == c".." || entry.is_empty() || entry.to_bytes().contains(&b'/') {
+        return Err("invalid event name".into());
+    }
+    let name = if entry == c"." {
+        EventName::Unnamed
+    } else {
+        EventName::Named(entry.to_owned())
+    };
+    Ok((parent, name))
+}
+
+fn parse_handle(payload: &[u8]) -> Result<(FileHandle, &[u8]), String> {
     const FS_ID_BYTES: usize = 8;
     let handle = payload.get(FS_ID_BYTES..).ok_or("short filesystem ID")?;
     let (header, bytes) = handle
@@ -182,10 +295,12 @@ fn parse_handle(payload: &[u8]) -> Result<FileHandle, String> {
         .ok_or("short file handle header")?;
     let length = field::<4>(header, offset_of!(file_handle, handle_bytes))?;
     let kind = field::<4>(header, offset_of!(file_handle, handle_type))?;
-    let bytes = bytes
-        .get(..u32::from_ne_bytes(length) as usize)
+    let (bytes, tail) = bytes
+        .split_at_checked(u32::from_ne_bytes(length) as usize)
         .ok_or("file handle extends past the information record")?;
-    FileHandle::from_event(i32::from_ne_bytes(kind), bytes).map_err(|error| error.to_string())
+    let handle = FileHandle::from_event(i32::from_ne_bytes(kind), bytes)
+        .map_err(|error| error.to_string())?;
+    Ok((handle, tail))
 }
 
 fn field<const N: usize>(buffer: &[u8], offset: usize) -> Result<[u8; N], &'static str> {
@@ -197,11 +312,23 @@ fn field<const N: usize>(buffer: &[u8], offset: usize) -> Result<[u8; N], &'stat
 
 #[cfg(test)]
 pub(crate) fn test_inode_watch(folder: BorrowedFd<'_>) -> Result<Fanotify, WatchFailure> {
-    let group = group()?;
+    inode_mark(
+        open_group(FAN_REPORT_FID | FAN_REPORT_DIR_FID)?,
+        folder,
+        WATCH_MASK,
+    )
+}
+
+#[cfg(test)]
+fn inode_mark(
+    group: Fanotify,
+    folder: BorrowedFd<'_>,
+    mask: MaskFlags,
+) -> Result<Fanotify, WatchFailure> {
     group
         .mark(
             MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_INODE,
-            WATCH_MASK | MaskFlags::FAN_EVENT_ON_CHILD,
+            mask | MaskFlags::FAN_EVENT_ON_CHILD,
             Some(folder.as_raw_fd()),
             Some(c"."),
         )
@@ -227,6 +354,7 @@ mod tests {
     use std::fs::File;
     use std::os::fd::AsFd;
 
+    use super::WATCH_MASK;
     #[cfg(target_endian = "little")]
     use super::parse;
     use super::read_test_changes;
@@ -234,24 +362,29 @@ mod tests {
     use crate::drive;
     use crate::file_handle::FileHandle;
     use crate::follow::batch::Change;
+    use crate::follow::batch::EventName;
     #[cfg(target_endian = "little")]
     use crate::follow::batch::LostChanges;
+    use crate::follow::batch::Operation;
+    use crate::follow::batch::TargetChange;
+    use crate::follow::batch::TargetKind;
+
+    #[cfg(target_endian = "little")]
+    fn captured(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let digits = std::str::from_utf8(pair).expect("read the capture");
+                u8::from_str_radix(digits, 16).expect("read a byte")
+            })
+            .collect()
+    }
 
     #[cfg(target_endian = "little")]
     #[test]
     fn recorded_events_give_the_changed_handles() {
-        fn captured(hex: &str) -> Vec<u8> {
-            hex.as_bytes()
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| {
-                    let digits = std::str::from_utf8(pair).expect("read the capture");
-                    u8::from_str_radix(digits, 16).expect("read a byte")
-                })
-                .collect()
-        }
-
         let first = FileHandle::from_event(1, &captured("aba337073074945c"))
             .expect("read the first ext4 folder handle");
         let second = FileHandle::from_event(1, &captured("aca337071bf05eb7"))
@@ -296,7 +429,15 @@ mod tests {
                     "03001c00826b914a260f94670800000001000000aba337073074945c",
                     "01001c00826b914a260f94670800000001000000aea33707c7e5069e"
                 ),
-                vec![Change::Folder(first), Change::LinkedFile(modified)],
+                vec![Change::Target(
+                    modified,
+                    TargetChange {
+                        operation: Operation::Change,
+                        parent:    first,
+                        name:      EventName::Unnamed,
+                        kind:      TargetKind::File,
+                    },
+                )],
             ),
             (
                 concat!(
@@ -328,6 +469,24 @@ mod tests {
         assert_eq!(changes, expected);
 
         check_malformed_records(&buffer);
+
+        check_rename_records(first);
+    }
+
+    #[cfg(target_endian = "little")]
+    fn check_rename_records(first: FileHandle) {
+        let mut rename = captured("18000000030018000000001000000000ffffffff00000000");
+        assert_eq!(
+            parse(&rename, &mut drop),
+            Err("rename has no usable location".into())
+        );
+        rename[0] = 56;
+        rename.extend(captured(
+            "0c002000826b914a260f94670800000001000000aba337073074945c61000000",
+        ));
+        let mut one_sided = Vec::new();
+        parse(&rename, &mut |change| one_sided.push(change)).expect("parse a one-sided rename");
+        assert_eq!(one_sided, [Change::Folder(first)]);
     }
 
     #[cfg(target_endian = "little")]
@@ -354,6 +513,37 @@ mod tests {
     }
 
     #[test]
+    fn ext4_rename_delivers_the_parent_name_and_target_handle() -> anyhow::Result<()> {
+        let path = tempfile::tempdir()?;
+        let folder = File::open(path.path())?;
+        let file_system = rustix::fs::fstatfs(&folder)?;
+        if file_system.f_type != libc::EXT4_SUPER_MAGIC {
+            eprintln!("Skip the target FID test. The test folder is not on ext4.");
+            return Ok(());
+        }
+        let mask = WATCH_MASK | super::MaskFlags::from_bits_retain(super::FAN_RENAME);
+        let group = super::inode_mark(super::group()?, folder.as_fd(), mask)?;
+        let original = path.path().join("source");
+        fs::write(&original, [1; 8192])?;
+        let expected = FileHandle::of(folder.as_fd(), c"source")?;
+        let parent = FileHandle::of_open(folder.as_fd())?;
+        fs::rename(original, path.path().join("target"))?;
+        let changes = read_test_changes(&group)?;
+        for (operation, name) in [
+            (super::Operation::Create, c"source"),
+            (super::Operation::MoveFrom, c"source"),
+            (super::Operation::MoveTo, c"target"),
+        ] {
+            assert!(changes.iter().any(|change| matches!(
+                change,
+                Change::Target(target, record) if *target == expected && record.parent == parent
+                    && record.operation == operation && record.name == super::EventName::Named(name.to_owned())
+            )), "{changes:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_child_event_gives_the_handle_of_the_marked_folder() {
         let path = tempfile::tempdir().expect("make a folder");
         let folder = File::open(path.path()).expect("open the marked folder");
@@ -365,22 +555,29 @@ mod tests {
         let linked = FileHandle::of(folder.as_fd(), c"file").expect("read the file handle");
         let created = read_test_changes(&group).expect("read the kernel events");
         assert!(created.contains(&Change::Folder(expected)), "{created:?}");
-        assert!(
-            created.iter().all(|change| {
-                *change == Change::Folder(expected) || *change == Change::LinkedFile(linked)
-            }),
-            "{created:?}"
-        );
 
         let status = drive::write_shared_mapping(&file).expect("write through a mapping and close");
         assert!(status.success());
         let closed = read_test_changes(&group).expect("read the close event");
-        assert!(closed.contains(&Change::Folder(expected)), "{closed:?}");
-        assert!(
-            closed.iter().all(|change| {
-                *change == Change::Folder(expected) || *change == Change::LinkedFile(linked)
-            }),
-            "{closed:?}"
+        let unnamed = Change::Target(
+            linked,
+            TargetChange {
+                operation: Operation::Change,
+                parent:    expected,
+                name:      EventName::Unnamed,
+                kind:      TargetKind::File,
+            },
         );
+        for changes in [&created, &closed] {
+            assert!(changes.contains(&unnamed), "{changes:?}");
+            assert!(
+                changes
+                    .iter()
+                    .all(|change| *change == Change::Folder(expected)
+                        || *change == Change::LinkedFile(linked)
+                        || *change == unnamed),
+                "{changes:?}"
+            );
+        }
     }
 }

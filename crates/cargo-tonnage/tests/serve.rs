@@ -25,9 +25,9 @@ use std::time::SystemTime;
 use serde_json::Value;
 
 use self::support::BINARY;
-use self::support::KEEP_BYTES;
 use self::support::RESPONSE_LIMIT;
 use self::support::ServicePaths;
+use self::support::TRACKED_DEPTH;
 use self::support::TonnageProcess;
 use self::support::exit_output;
 use self::support::parse_sizes;
@@ -62,33 +62,50 @@ fn ordered_fields(object: &Value) -> Vec<&str> {
         .collect()
 }
 
-fn drive_record<'a>(sizes: &'a Value, paths: &ServicePaths, keep_bytes: u64) -> &'a Value {
+fn drive_record<'a>(sizes: &'a Value, paths: &ServicePaths, depth: u8) -> &'a Value {
     assert_eq!(
         ordered_fields(sizes),
-        ["version", "host", "updated_at", "keep_bytes", "drives"]
+        ["version", "host", "updated_at", "roots"]
     );
-    assert_eq!(sizes["version"], 1);
+    assert_eq!(sizes["version"], 2);
     let hostname =
         fs::read_to_string("/proc/sys/kernel/hostname").expect("read the kernel hostname");
     assert_eq!(sizes["host"], hostname.trim_end_matches('\n'));
     let now = SystemTime::UNIX_EPOCH.elapsed().expect("get the Unix time");
     let updated_at = sizes["updated_at"].as_u64().expect("get the update time");
     assert!((now.as_secs().saturating_sub(2)..=now.as_secs()).contains(&updated_at));
-    assert_eq!(sizes["keep_bytes"], keep_bytes);
     let drive = support::single_drive(sizes, &paths.drive);
     assert_eq!(
         ordered_fields(drive),
-        ["mount", "state", "walked_at", "error", "folders"]
+        [
+            "path",
+            "depth",
+            "follow",
+            "state",
+            "walked_at",
+            "error",
+            "folders",
+            "folder_samples",
+            "refusals",
+            "attempt_id",
+        ]
     );
     let mount = paths.drive.to_str().expect("get the UTF-8 drive path");
-    assert!(drive["folders"][mount].is_u64(), "{drive}");
+    assert_eq!(drive["depth"], depth);
+    assert_eq!(drive["follow"], "index");
+    assert_eq!(
+        ordered_fields(&drive["folders"][mount]),
+        ["bytes", "measured_at"]
+    );
+    assert!(drive["folders"][mount]["bytes"].is_u64(), "{drive}");
+    assert!(drive["refusals"].as_array().is_some_and(Vec::is_empty));
     drive
 }
 
 #[test]
 fn invalid_settings_name_the_key_for_each_command() {
     let paths = ServicePaths::new();
-    let settings = paths.settings(KEEP_BYTES);
+    let settings = paths.settings(TRACKED_DEPTH);
     let mut cases = Vec::new();
     for (key, _) in &settings {
         let mut missing = settings.to_vec();
@@ -99,9 +116,15 @@ fn invalid_settings_name_the_key_for_each_command() {
     let mut unknown = settings.to_vec();
     unknown.push(("unexpected_key", "1".to_owned()));
     cases.push(("unexpected_key", unknown));
+    let mut legacy = settings.to_vec();
+    legacy.push(("measure_interval_seconds", "10".to_owned()));
+    cases.push(("unknown field `measure_interval_seconds`", legacy));
     for (key, value) in [
-        ("drives", "[]"),
-        ("drives", r#"["relative"]"#),
+        ("roots", "[]"),
+        (
+            "roots",
+            r#"[{path = "relative", depth = 1, follow = "measure"}]"#,
+        ),
         ("settle_seconds", "0"),
         ("refresh_seconds", "0"),
     ] {
@@ -143,13 +166,13 @@ fn rewalk_accepts_all_drives_or_a_known_mount() {
     let (status, stderr) = exit_output(
         paths
             .command(&["tonnage", "rewalk"])
-            .arg("--drive")
+            .arg("--root")
             .arg(&paths.drive),
     );
     assert!(status.success(), "{stderr}");
-    let (status, stderr) = exit_output(paths.command(&["rewalk"]).args(["--drive", "/unknown"]));
+    let (status, stderr) = exit_output(paths.command(&["rewalk"]).args(["--root", "/unknown"]));
     one_error_line(status, &stderr);
-    assert!(stderr.contains("unknown drive /unknown"), "{stderr}");
+    assert!(stderr.contains("unknown root /unknown"), "{stderr}");
 }
 
 #[test]
@@ -210,7 +233,7 @@ fn a_partial_line_does_not_block_the_next_request() {
 
 #[test]
 fn restart_replaces_the_stale_socket_and_publishes_a_whole_file() {
-    const REPLACEMENT_KEEP_BYTES: u64 = 2;
+    const REPLACEMENT_DEPTH: u8 = 1;
 
     let paths = ServicePaths::new();
     let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
@@ -222,14 +245,14 @@ fn restart_replaces_the_stale_socket_and_publishes_a_whole_file() {
         UnixStream::connect(paths.socket_path()).expect_err("the old socket has no listener");
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
 
-    paths.write_settings(&paths.settings(REPLACEMENT_KEEP_BYTES));
+    paths.write_settings(&paths.settings(REPLACEMENT_DEPTH));
     let mut replacement = TonnageProcess::start(&mut paths.command(&["serve"]));
     let next = within_response_limit("read the replacement sizes file", || {
         let bytes = fs::read(&file).expect("the path stays readable during replacement");
         let sizes = parse_sizes(&bytes);
         (sizes != previous).then_some(sizes)
     });
-    drive_record(&next, &paths, REPLACEMENT_KEEP_BYTES);
+    drive_record(&next, &paths, REPLACEMENT_DEPTH);
 
     let mut old_bytes = Vec::new();
     previous_reader
@@ -295,6 +318,9 @@ fn count_open_attempts(trace_path: &Path) -> usize {
 #[test]
 fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     let paths = ServicePaths::new();
+    let mut settings = paths.settings(TRACKED_DEPTH);
+    "0.02".clone_into(&mut settings[3].1);
+    paths.write_settings(&settings);
     let mut command = service_without_admin(&paths);
     let trace_path = paths.directory.path().join("open-tree.trace");
     let probe = Command::new("strace")
@@ -308,8 +334,9 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     }
     let mut service = TonnageProcess::start(&mut command);
     let sizes = paths.first_sizes(&mut service);
-    let drive = drive_record(&sizes, &paths, KEEP_BYTES);
+    let drive = drive_record(&sizes, &paths, TRACKED_DEPTH);
     assert_eq!(drive["state"], "error", "{sizes}");
+    assert_eq!(drive["attempt_id"], 1);
     assert!(drive["walked_at"].is_null(), "{drive}");
     let error = drive["error"].as_str().expect("get the open error");
     assert!(error.starts_with("cannot open the drive"), "{error}");
@@ -319,7 +346,7 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     );
     assert!(!error.contains(['\n', '\r']), "{error}");
     let mount = paths.drive.to_str().expect("get the UTF-8 mount path");
-    assert_eq!(drive["folders"][mount], 0);
+    assert_eq!(drive["folders"][mount]["bytes"], 0);
 
     for (path, mode) in [
         (paths.runtime.clone(), 0o755),
@@ -337,13 +364,21 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
             "expected one failed open at startup"
         );
     }
-    let (status, stderr) = exit_output(paths.command(&["rewalk"]).arg("--drive").arg(&paths.drive));
+    let (status, stderr) = exit_output(paths.command(&["rewalk"]).arg("--root").arg(&paths.drive));
     assert!(status.success(), "{stderr}");
     if trace_available {
         within_response_limit("retry the failed drive open", || {
             (count_open_attempts(&trace_path) == 2).then_some(())
         });
     }
+    let retried = within_response_limit("publish the failed rewalk", || {
+        let sizes = paths.read_sizes()?;
+        let root = support::single_drive(&sizes, &paths.drive);
+        (root["attempt_id"] == 2).then_some(sizes)
+    });
+    let root = support::single_drive(&retried, &paths.drive);
+    assert_eq!(root["state"], "error");
+    assert_eq!(root["error"], error);
 }
 
 #[test]
@@ -365,7 +400,7 @@ fn a_first_walk_reports_its_mount_and_null_history() {
         .arg(paths.config_path());
     let mut service = TonnageProcess::start(&mut support::user_mount_namespace(&command));
     let sizes = paths.first_sizes(&mut service);
-    let drive = drive_record(&sizes, &paths, KEEP_BYTES);
+    let drive = drive_record(&sizes, &paths, TRACKED_DEPTH);
     if drive["state"] == "error"
         && drive["error"]
             .as_str()
@@ -378,6 +413,7 @@ fn a_first_walk_reports_its_mount_and_null_history() {
         return;
     }
     assert_eq!(drive["state"], "walking", "{sizes}");
+    assert_eq!(drive["attempt_id"], 1);
     assert!(drive["walked_at"].is_null(), "{drive}");
     assert!(drive["error"].is_null(), "{drive}");
 }

@@ -1,0 +1,480 @@
+//! Runs the measures of one configured root.
+
+use std::path::PathBuf;
+use std::sync::Weak;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+use std::time::Instant;
+
+use anyhow::Context;
+
+use super::MeasureLimits;
+use super::tracked::MeasurePass;
+use super::tracked::TrackedFolders;
+use crate::drive::Drive;
+use crate::drive::DriveCommand;
+use crate::drive::DriveWake;
+use crate::drive::DriveWork;
+use crate::drive::Reporter;
+use crate::drive::Stopped;
+use crate::follow;
+use crate::follow::BatchDue;
+use crate::follow::ChangeBatch;
+use crate::follow::DirectoryChanges;
+use crate::follow::DriveWatch;
+use crate::follow::FilesystemWatches;
+use crate::follow::WatchArrival;
+use crate::follow::WatchFailure;
+use crate::output::DriveState;
+use crate::output::UnixSeconds;
+use crate::output::WalkHistory;
+use crate::roots::Depth;
+
+/// Whether the root has finished a walk and which work it can do.
+enum MeasureSession {
+    Closed {
+        history: WalkHistory,
+        folders: TrackedFolders,
+    },
+    Open {
+        root:     OpenMeasure,
+        progress: MeasureProgress,
+    },
+}
+
+/// The view and the samples of an open root.
+struct OpenMeasure {
+    drive:   Drive,
+    watch:   DriveWatch,
+    folders: TrackedFolders,
+}
+
+#[derive(Clone, Copy)]
+enum MeasureProgress {
+    FirstWalk { completion_passes: u8 },
+    Rewalking(UnixSeconds),
+    Following(UnixSeconds),
+}
+
+impl MeasureProgress {
+    const fn history(self) -> WalkHistory {
+        match self {
+            Self::FirstWalk { .. } => WalkHistory::NeverCompleted,
+            Self::Rewalking(time) | Self::Following(time) => WalkHistory::LastCompleted(time),
+        }
+    }
+
+    const fn state(self) -> DriveState {
+        match self {
+            Self::Following(time) => DriveState::Ready(time),
+            _ => DriveState::walking(self.history()),
+        }
+    }
+}
+
+/// The worker of a root with measure mode.
+pub(crate) struct MeasureWorker {
+    reporter: Reporter,
+    limits:   MeasureLimits,
+    settle:   Duration,
+    depth:    Depth,
+    watches:  FilesystemWatches,
+    commands: Weak<Sender<DriveCommand>>,
+    session:  MeasureSession,
+}
+
+enum MeasureStep {
+    Continue,
+    CompleteFirstWalk,
+    Reopen,
+}
+
+impl MeasureWorker {
+    pub(crate) fn new(
+        reporter: Reporter,
+        limits: MeasureLimits,
+        settle: Duration,
+        depth: Depth,
+        watches: FilesystemWatches,
+        commands: Weak<Sender<DriveCommand>>,
+    ) -> Self {
+        Self {
+            reporter,
+            limits,
+            settle,
+            depth,
+            watches,
+            commands,
+            session: MeasureSession::Closed {
+                history: WalkHistory::NeverCompleted,
+                folders: TrackedFolders::default(),
+            },
+        }
+    }
+
+    pub(crate) fn run(mut self, received: &Receiver<DriveCommand>) {
+        let mut result = self.walk();
+        loop {
+            let (wake, pass) = match result {
+                Err(Stopped) => return,
+                Ok(MeasureStep::Reopen) => {
+                    result = self.rewalk();
+                    continue;
+                },
+                Ok(MeasureStep::Continue) => {
+                    let wake = match &self.session {
+                        MeasureSession::Closed { .. } => DriveWake::OnCommand,
+                        MeasureSession::Open { root, .. } => {
+                            root.next_wake(self.settle, Instant::now())
+                        },
+                    };
+                    (wake, MeasurePass::Scheduled)
+                },
+                Ok(MeasureStep::CompleteFirstWalk) => (
+                    DriveWake::After(Duration::ZERO),
+                    MeasurePass::FirstWalkCompletion,
+                ),
+            };
+            result = match DriveWork::receive(received, &wake) {
+                DriveWork::Closed => return,
+                DriveWork::Rewalk { excluded } => {
+                    self.set_exclusions(excluded);
+                    self.rewalk()
+                },
+                DriveWork::CheckChanges => self.step(pass),
+            };
+        }
+    }
+
+    fn set_exclusions(&mut self, excluded: Vec<PathBuf>) {
+        let folders = match &mut self.session {
+            MeasureSession::Closed { folders, .. }
+            | MeasureSession::Open {
+                root: OpenMeasure { folders, .. },
+                ..
+            } => folders,
+        };
+        folders.invalidate_boundaries(&self.reporter.mount, &self.reporter.excluded, &excluded);
+        self.reporter.excluded = excluded;
+    }
+
+    fn open(&self) -> anyhow::Result<(Drive, DriveWatch)> {
+        let drive = Drive::open_root(&self.reporter.mount, self.reporter.excluded.clone())
+            .context("cannot open the drive")?;
+        let watch = drive.watch_filesystem(&self.watches, self.commands.clone())?;
+        Ok((drive, watch))
+    }
+
+    fn rewalk(&mut self) -> Result<MeasureStep, Stopped> {
+        self.reporter.start_attempt()?;
+        self.walk()
+    }
+
+    fn walk(&mut self) -> Result<MeasureStep, Stopped> {
+        // Subscribe the new view before dropping the old subscription.
+        let opened = self.open();
+        let old = std::mem::replace(
+            &mut self.session,
+            MeasureSession::Closed {
+                history: WalkHistory::NeverCompleted,
+                folders: TrackedFolders::default(),
+            },
+        );
+        let (history, mut folders) = match old {
+            MeasureSession::Closed { history, folders } => (history, folders),
+            MeasureSession::Open { root, progress } => (progress.history(), root.folders),
+        };
+        match opened.and_then(|(drive, watch)| {
+            folders.discover(&drive, self.depth)?;
+            Ok((drive, watch))
+        }) {
+            Ok((drive, watch)) => {
+                folders.dirty_all();
+                let progress = match history {
+                    // Allow bounded catch-up for changes during the initial reads.
+                    WalkHistory::NeverCompleted => MeasureProgress::FirstWalk {
+                        completion_passes: 2,
+                    },
+                    WalkHistory::LastCompleted(time) => MeasureProgress::Rewalking(time),
+                };
+                self.reporter
+                    .send(progress.state(), folders.sizes(&self.reporter.mount))?;
+                self.session = MeasureSession::Open {
+                    root: OpenMeasure {
+                        drive,
+                        watch,
+                        folders,
+                    },
+                    progress,
+                };
+                self.step(MeasurePass::Scheduled)
+            },
+            Err(error) => {
+                self.reporter.send(
+                    DriveState::error(format_args!("{error:#}"), history),
+                    folders.sizes(&self.reporter.mount),
+                )?;
+                self.session = MeasureSession::Closed { history, folders };
+                Ok(MeasureStep::Continue)
+            },
+        }
+    }
+
+    fn step(&mut self, pass: MeasurePass) -> Result<MeasureStep, Stopped> {
+        let MeasureSession::Open { root, progress } = &mut self.session else {
+            return Ok(MeasureStep::Continue);
+        };
+        match root.watch.take_due(Instant::now(), self.settle) {
+            Ok(BatchDue::AwaitingSettle) => (),
+            Ok(BatchDue::Ready(batch)) => {
+                match root.note_changes(&self.reporter, self.depth, batch) {
+                    Ok(Changes::Applied) => (),
+                    Ok(Changes::Lost) => return Ok(MeasureStep::Reopen),
+                    Err(error) => {
+                        return publish_failure(
+                            &self.reporter,
+                            &root.folders,
+                            progress.history(),
+                            &error,
+                        );
+                    },
+                }
+            },
+            Err(error) => return Ok(reader_failed(&self.reporter, &error)),
+        }
+        if let Err(error) = root
+            .folders
+            .scan_due(&root.drive, self.depth, self.limits, pass)
+        {
+            return publish_failure(&self.reporter, &root.folders, progress.history(), &error);
+        }
+        if !matches!(progress, MeasureProgress::Following(_))
+            && matches!(root.folders.next_wake(Instant::now()), DriveWake::OnCommand)
+        {
+            let batch = match root.watch.drain() {
+                Ok(batch) => batch,
+                Err(error) => return Ok(reader_failed(&self.reporter, &error)),
+            };
+            match root.note_changes(&self.reporter, self.depth, batch) {
+                Ok(Changes::Applied) => (),
+                Ok(Changes::Lost) => return Ok(MeasureStep::Reopen),
+                Err(error) => {
+                    return publish_failure(
+                        &self.reporter,
+                        &root.folders,
+                        progress.history(),
+                        &error,
+                    );
+                },
+            }
+            if matches!(root.folders.next_wake(Instant::now()), DriveWake::OnCommand) {
+                if root.folders.refusal().is_none() {
+                    *progress = MeasureProgress::Following(UnixSeconds::now());
+                }
+            } else if let MeasureProgress::FirstWalk { completion_passes } = progress
+                && *completion_passes > 0
+            {
+                *completion_passes -= 1;
+                return Ok(MeasureStep::CompleteFirstWalk);
+            }
+        }
+        let state = root.folders.refusal().map_or_else(
+            || progress.state(),
+            |error| DriveState::error(error, progress.history()),
+        );
+        self.reporter
+            .send(state, root.folders.sizes(&self.reporter.mount))?;
+        Ok(MeasureStep::Continue)
+    }
+}
+
+enum Changes {
+    Applied,
+    Lost,
+}
+
+fn reader_failed(reporter: &Reporter, error: &WatchFailure) -> MeasureStep {
+    reporter.diagnostic(error);
+    MeasureStep::Reopen
+}
+
+fn publish_failure(
+    reporter: &Reporter,
+    folders: &TrackedFolders,
+    history: WalkHistory,
+    error: &impl std::fmt::Display,
+) -> Result<MeasureStep, Stopped> {
+    reporter.send(
+        DriveState::error(error, history),
+        folders.sizes(&reporter.mount),
+    )?;
+    Ok(MeasureStep::Continue)
+}
+
+impl OpenMeasure {
+    fn next_wake(&self, settle: Duration, now: Instant) -> DriveWake {
+        let measure = self.folders.next_wake(now);
+        match self.watch.arrival() {
+            WatchArrival::Idle => measure,
+            WatchArrival::ChangedAt(first) => {
+                measure.earlier(follow::settle_remaining(first, now, settle))
+            },
+            WatchArrival::ReaderFailed => DriveWake::After(Duration::ZERO),
+        }
+    }
+
+    fn note_changes(
+        &mut self,
+        reporter: &Reporter,
+        depth: Depth,
+        batch: ChangeBatch,
+    ) -> std::io::Result<Changes> {
+        match batch {
+            ChangeBatch::Pending {
+                folders,
+                links,
+                directories,
+                ..
+            } => {
+                if let DirectoryChanges::Entries(parents) = directories {
+                    self.folders.note_topology(&self.drive, depth, parents)?;
+                }
+                self.folders.dirty_directories(&self.drive, folders)?;
+                self.folders.dirty_link_holders(&links);
+            },
+            ChangeBatch::Lost(cause) => {
+                reporter.diagnostic(&cause);
+                return Ok(Changes::Lost);
+            },
+            ChangeBatch::Empty => (),
+        }
+        Ok(Changes::Applied)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::Weak;
+    use std::time::Duration;
+    use std::time::SystemTime;
+
+    use serde_json::Value;
+
+    use super::MeasureProgress;
+    use super::MeasureSession;
+    use super::MeasureWorker;
+    use super::OpenMeasure;
+    use crate::drive::Drive;
+    use crate::drive::Reporter;
+    use crate::follow::DriveWatch;
+    use crate::follow::FilesystemWatches;
+    use crate::measure::MeasureLimits;
+    use crate::measure::tracked::MeasurePass;
+    use crate::measure::tracked::TrackedFolders;
+    use crate::output::UnixSeconds;
+    use crate::roots::Depth;
+
+    #[test]
+    fn a_child_retry_keeps_the_parent_refusal_until_the_parent_measures() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = directory.path();
+        let child = parent.join("child");
+        let depth = Depth::Children;
+        let limits = MeasureLimits::new(Duration::from_nanos(1), 1.0)?;
+        let pass = MeasurePass::FirstWalkCompletion;
+        fs::create_dir(&child)?;
+        let drive = Drive::folder(parent)?;
+        let mut folders = TrackedFolders::default();
+        folders.discover(&drive, depth)?;
+        folders.scan_due(&drive, depth, limits, pass)?;
+        let last_walk = UnixSeconds::from(SystemTime::UNIX_EPOCH);
+        let (reporter, reports) = Reporter::measure_fixture(parent.to_path_buf(), depth);
+        let mut worker = MeasureWorker::new(
+            reporter,
+            limits,
+            Duration::ZERO,
+            depth,
+            FilesystemWatches::default(),
+            Weak::new(),
+        );
+        let (parent_name, child_name) = (parent.to_string_lossy(), child.to_string_lossy());
+        let next_report =
+            || -> anyhow::Result<Value> { Ok(serde_json::to_value(reports.try_recv()?.report)?) };
+        let initial = serde_json::to_value(folders.sizes(parent))?;
+
+        fs::write(child.join("file"), [1; 8192])?;
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o000))?;
+        folders.dirty_all();
+        worker.session = MeasureSession::Open {
+            root:     OpenMeasure {
+                drive,
+                watch: DriveWatch::test(),
+                folders,
+            },
+            progress: MeasureProgress::Rewalking(last_walk),
+        };
+        let result = worker.step(pass);
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700))?;
+        assert!(result.is_ok());
+        let refused = next_report()?;
+        assert_eq!(refused["state"], "error");
+        assert_eq!(refused["walked_at"], serde_json::to_value(last_walk)?);
+        let refusals = refused["refusals"].as_array().expect("read the refusals");
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0]["path"], child_name.as_ref());
+
+        retry(&mut worker, Path::new("child"), pass);
+        let child_recovered = next_report()?;
+        assert_eq!(child_recovered["state"], "error");
+        assert_eq!(child_recovered["walked_at"], refused["walked_at"]);
+        assert_eq!(child_recovered["refusals"], refused["refusals"]);
+        assert_eq!(
+            child_recovered["folders"][parent_name.as_ref()],
+            initial[parent_name.as_ref()]
+        );
+        assert_ne!(
+            child_recovered["folders"][child_name.as_ref()]["bytes"],
+            initial[child_name.as_ref()]["bytes"]
+        );
+
+        retry(&mut worker, Path::new(""), pass);
+        let parent_recovered = next_report()?;
+        assert_eq!(parent_recovered["state"], "ready");
+        assert_ne!(parent_recovered["walked_at"], refused["walked_at"]);
+        assert!(
+            parent_recovered["refusals"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        let new_parent = &parent_recovered["folders"][parent_name.as_ref()]["bytes"];
+        let old_parent = initial[parent_name.as_ref()]["bytes"]
+            .as_u64()
+            .expect("read the initial parent size");
+        let old_child = initial[child_name.as_ref()]["bytes"]
+            .as_u64()
+            .expect("read the initial child size");
+        let new_child = child_recovered["folders"][child_name.as_ref()]["bytes"]
+            .as_u64()
+            .expect("read the new child size");
+        assert_eq!(*new_parent, old_parent + new_child - old_child);
+        Ok(())
+    }
+
+    fn retry(worker: &mut MeasureWorker, path: &Path, pass: MeasurePass) {
+        let folders = match &mut worker.session {
+            MeasureSession::Open { root, .. } => Some(&mut root.folders),
+            MeasureSession::Closed { .. } => None,
+        }
+        .expect("the measure root is open");
+        assert!(folders.retry_folder(path));
+        assert!(worker.step(pass).is_ok());
+    }
+}

@@ -15,6 +15,8 @@ use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
@@ -28,6 +30,7 @@ use rustix::fs::open;
 use rustix::io::Errno;
 use rustix::net;
 use rustix::net::AddressFamily;
+use rustix::net::Shutdown;
 use rustix::net::SocketAddrUnix;
 use rustix::net::SocketFlags;
 use rustix::net::SocketType;
@@ -43,7 +46,13 @@ use crate::constants::CONTROL_CLIENT_TIMEOUT;
 use crate::constants::CONTROL_SOCKET_MODE;
 use crate::constants::CONTROL_SOCKET_NAME;
 use crate::constants::RUNTIME_DIRECTORY_MODE;
+use crate::drive::DriveCommand;
 use crate::drive::DriveWorker;
+use crate::drive::RewalkDecision;
+use crate::roots::LayoutError;
+use crate::roots::RootConfig;
+use crate::roots::RootLayout;
+use crate::roots::SharedLayout;
 use crate::text;
 
 /// Why the service has no control socket.
@@ -172,14 +181,31 @@ impl ControlSocket {
             .context("listen on the control socket")
     }
 
+    pub(crate) fn stop(&self) { let _ = net::shutdown(&self.listener, Shutdown::Read); }
+
+    #[cfg(test)]
+    pub(crate) fn listener_handle(&self) -> io::Result<OwnedFd> {
+        Ok(rustix::io::dup(&self.listener)?)
+    }
+
     /// Answer each request without waiting for other clients.
-    pub(crate) fn answer_each(&self, drives: &[DriveWorker]) {
+    pub(crate) fn answer_each(
+        &self,
+        drives: &[DriveWorker],
+        roots: &[RootConfig],
+        layout: &SharedLayout,
+    ) {
         thread::scope(|scope| {
             for client in self.listener.incoming() {
+                if let Err(error) = &client
+                    && error.kind() == ErrorKind::InvalidInput
+                {
+                    break;
+                }
                 let started = client.and_then(|client| {
                     let deadline = Instant::now() + CONTROL_CLIENT_TIMEOUT;
                     thread::Builder::new().spawn_scoped(scope, move || {
-                        if let Err(error) = answer(&client, drives, deadline) {
+                        if let Err(error) = answer(&client, drives, roots, layout, deadline) {
                             eprintln!("{BINARY_NAME}: control request: {error}");
                         }
                     })
@@ -253,32 +279,66 @@ fn remove_stale_socket(path: &Path) -> Result<(), BindError> {
 enum RequestError {
     #[error(transparent)]
     InvalidLine(#[from] InvalidRequestLineError),
-    #[error("unknown drive {}", .0.display())]
-    UnknownDrive(PathBuf),
-    #[error("the thread of drive {} stopped", .0.display())]
+    #[error(transparent)]
+    Layout(#[from] LayoutError),
+    #[error("unknown root {}", .0.display())]
+    UnknownRoot(PathBuf),
+    #[error("the thread of root {} stopped", .0.display())]
     Stopped(PathBuf),
 }
 
-fn apply(target: &RewalkTarget, drives: &[DriveWorker]) -> Result<(), RequestError> {
-    match target {
-        RewalkTarget::AllDrives => drives.iter().try_for_each(rewalk),
-        RewalkTarget::OneDrive(mount) => drives
-            .iter()
-            .find(|drive| drive.mount() == mount)
-            .ok_or_else(|| RequestError::UnknownDrive(mount.clone()))
-            .and_then(rewalk),
+fn apply(
+    target: &RewalkTarget,
+    drives: &[DriveWorker],
+    roots: &[RootConfig],
+    layout: &SharedLayout,
+) -> Result<(), RequestError> {
+    if let RewalkTarget::OneRoot(path) = target
+        && !drives.iter().any(|drive| drive.mount() == path)
+    {
+        return Err(RequestError::UnknownRoot(path.clone()));
     }
-}
-
-fn rewalk(drive: &DriveWorker) -> Result<(), RequestError> {
-    drive
-        .rewalk()
-        .map_err(|_| RequestError::Stopped(drive.mount().to_path_buf()))
+    let mut current = layout
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let next = RootLayout::read(roots)?;
+    let decision = Arc::new(Mutex::new(RewalkDecision::Refused));
+    // The workers wait for this decision before using their new exclusions.
+    let mut accepted = decision
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (index, drive) in drives.iter().enumerate() {
+        let selected = match target {
+            RewalkTarget::AllRoots => true,
+            RewalkTarget::OneRoot(path) => drive.mount() == path,
+        };
+        let excluded = next.exclusions(index);
+        if !selected && excluded == current.exclusions(index) {
+            continue;
+        }
+        drive
+            .rewalk(DriveCommand::Rewalk {
+                decision: Arc::clone(&decision),
+                excluded,
+            })
+            .map_err(|_| RequestError::Stopped(drive.mount().to_path_buf()))?;
+    }
+    *current = next;
+    *accepted = RewalkDecision::Accepted;
+    drop(accepted);
+    drop(current);
+    Ok(())
 }
 
 /// Read one request line from `client` and write the answer. A client that
 /// sends no line within [`CONTROL_CLIENT_TIMEOUT`] is closed.
-fn answer(mut client: &UnixStream, drives: &[DriveWorker], deadline: Instant) -> io::Result<()> {
+fn answer(
+    mut client: &UnixStream,
+    drives: &[DriveWorker],
+    roots: &[RootConfig],
+    layout: &SharedLayout,
+    deadline: Instant,
+) -> io::Result<()> {
     client.set_write_timeout(Some(CONTROL_CLIENT_TIMEOUT))?;
     let line = line::read_line(client, deadline)?;
     if line.is_empty() {
@@ -287,7 +347,7 @@ fn answer(mut client: &UnixStream, drives: &[DriveWorker], deadline: Instant) ->
     }
     let answer = match RewalkTarget::parse(&line)
         .map_err(RequestError::from)
-        .and_then(|target| apply(&target, drives))
+        .and_then(|target| apply(&target, drives, roots, layout))
     {
         Ok(()) => format!("{ANSWER_OK}\n"),
         Err(refusal) => format!("{ANSWER_ERROR_PREFIX}{}\n", text::one_line(&refusal)),
@@ -301,9 +361,69 @@ mod tests {
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::RwLock;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use super::BoundControlSocket;
+    use super::RequestError;
+    use super::RewalkTarget;
+    use super::apply;
     use crate::constants::CONTROL_SOCKET_MODE;
+    use crate::drive::DriveWake;
+    use crate::drive::DriveWork;
+    use crate::drive::DriveWorker;
+    use crate::roots::Depth;
+    use crate::roots::FollowMode;
+    use crate::roots::RootConfig;
+    use crate::roots::RootLayout;
+
+    #[test]
+    fn a_refused_rewalk_keeps_the_workers_on_the_current_layout() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let outer = directory.path().to_path_buf();
+        let inner = outer.join("inner");
+        let roots = [&outer, &inner].map(|path| RootConfig {
+            path:   path.clone(),
+            depth:  Depth::Root,
+            follow: FollowMode::Measure,
+        });
+        let layout = Arc::new(RwLock::new(RootLayout::read(&roots)?));
+        fs::create_dir(&inner)?;
+        let (outer_commands, outer_worker) = mpsc::channel();
+        let (inner_commands, inner_worker) = mpsc::channel();
+        drop(inner_worker);
+        let mut drives = [
+            DriveWorker::from_channel(outer, outer_commands),
+            DriveWorker::from_channel(inner.clone(), inner_commands),
+        ];
+        let refused = apply(&RewalkTarget::AllRoots, &drives, &roots, &layout);
+        assert!(matches!(refused, Err(RequestError::Stopped(path)) if path == inner));
+        let available = DriveWake::After(Duration::ZERO);
+        assert!(matches!(
+            DriveWork::receive(&outer_worker, &available),
+            DriveWork::CheckChanges
+        ));
+        let exclusions = || {
+            layout
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .exclusions(0)
+        };
+        assert_eq!(exclusions(), [] as [std::path::PathBuf; 0]);
+
+        let (inner_commands, inner_worker) = mpsc::channel();
+        drives[1] = DriveWorker::from_channel(inner, inner_commands);
+        apply(&RewalkTarget::AllRoots, &drives, &roots, &layout)?;
+        assert!(matches!(DriveWork::receive(&outer_worker, &available),
+            DriveWork::Rewalk { excluded } if excluded == exclusions() && excluded == [std::path::Path::new("inner")]));
+        assert!(matches!(
+            DriveWork::receive(&inner_worker, &available),
+            DriveWork::Rewalk { .. }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn the_control_socket_has_private_mode_before_listening() -> anyhow::Result<()> {
