@@ -34,7 +34,7 @@
 
 ## Output contract
 
-Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 2026-12-01 as version 1 (reader: the Disks page, List 1099). Version 2 replaces version 1 at the Phase 8 deploy.
+Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 2026-12-01 as version 1 (reader: the Disks page, List 1099). Version 2 replaces version 1 at the Phase 9 deploy.
 
 1. File `/run/cargo-tonnage/sizes.json`, mode 0644, in a folder of mode 0755, replaced by rename:
 
@@ -247,9 +247,36 @@ Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 202
 
 **Ruled out:** `LastWalkDrained` as the variant name — it stays set after a later drain fails.
 
-### Phase 8 — Live acceptance on natedev  · status: blocked on nate's word
+### Phase 8 — Index follow test deadline after a file delete  · status: done
 
 **Depends on:** Phase 7
+
+#### Work Order
+
+**Goal:** The index follow test that timed out once after a file delete meets its deadline on every run.
+
+**Spec:**
+1. Find the test. On 2026-12-11, one index follow test (tests/follow/) timed out after it deleted a file during a Linux `verify.sh test` run; the rerun passed. The Phase 7 change cannot cause it.
+2. Find the cause: the code (a delete event that is missed, merged late or published late) or the test (its wait, its deadline or its setup).
+3. Fix it where the cause is. Keep every current assertion and deadline unless the cause is the deadline itself; then state the measured value.
+4. Prove it: run the test at least 20 times with no timeout. Each run finishes in under 1 s at normal load.
+
+**Constraints from prior phases:**
+- Live deadline tests measure from the first event of a batch to the `sizes.json` rename on one monotonic clock. A reader that wakes late must not decide the deadline.
+- Do not change when an attempt starts or when a refusal clears.
+
+**Files:**
+- `crates/cargo-tonnage/tests/follow/` — the test
+- `crates/cargo-tonnage/src/` — only where the cause is
+
+**Workers:** 1 writer.
+- `impl` — the cause and the fix; hub: none
+
+**Acceptance gate:** test and lint pass; the repeated runs show no timeout; the reply names the cause with evidence.
+
+### Phase 9 — Live acceptance on natedev  · status: blocked on nate's word
+
+**Depends on:** Phase 8
 
 #### Work Order
 
@@ -273,7 +300,7 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 - Commands come from the unit session folder `phases/4/measure/RUN.md`: three runs of each timed sample, the first walk in a temporary unit, and paired small-write runs outside the cost hour. Wait two quiet settle periods before each timed probe and keep the later `/tmp` publication check.
 - Rehearse the tools first: generate the serializer reports with `TONNAGE_REFUSAL_FIXTURE` and `verify.sh ... --no-cache` (RUN.md:92–114) and pass them to `fixture_check.py --refusal-reports`.
 - `du_compare` lists service refusals, unread samples and `du` errors apart; the Disks page shows the root's one-line error and reads sizes from `folders`.
-- Package tests, the fixture rehearsal and the Phase 5 `/build` memory test already give their evidence; Phase 8 adds only the installed-service results.
+- Package tests, the fixture rehearsal and the Phase 5 `/build` memory test already give their evidence; Phase 9 adds only the installed-service results.
 
 **Files:**
 - `crates/cargo-tonnage/README.md` — the live results

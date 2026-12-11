@@ -26,6 +26,7 @@ pub(crate) use self::batch::EventName;
 pub(crate) use self::batch::LostChanges;
 pub(crate) use self::batch::Operation;
 pub(crate) use self::batch::TargetChange;
+pub(crate) use self::batch::TargetEvents;
 pub(crate) use self::batch::TargetKind;
 use self::batch::WaitingChanges;
 #[cfg(test)]

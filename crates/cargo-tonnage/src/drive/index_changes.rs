@@ -26,6 +26,7 @@ use crate::follow::ChangedTargets;
 use crate::follow::EventName;
 use crate::follow::Operation;
 use crate::follow::TargetChange;
+use crate::follow::TargetEvents;
 use crate::follow::TargetKind;
 use crate::index::DirectoryId;
 use crate::index::IndexLookup;
@@ -35,6 +36,46 @@ use crate::output::UnixSeconds;
 enum UpdateKind {
     Allocation,
     Topology,
+}
+
+enum TargetRead {
+    Found(IndexedEntry),
+    HandleOpenRefused(Error),
+}
+
+enum NameEvidence {
+    SurvivingName(IndexedEntry),
+    RemovalObserved,
+    Unconfirmed(Error),
+}
+
+impl NameEvidence {
+    fn from_refused_open(error: Error, indexed_links: u32, events: Option<&TargetEvents>) -> Self {
+        if indexed_links == 1
+            && events.is_some_and(|events| {
+                let operations = events
+                    .at_parent
+                    .iter()
+                    .map(|event| event.operation)
+                    .chain(events.without_parent.iter().copied());
+                let mut deleted = false;
+                for operation in operations {
+                    match operation {
+                        Operation::Delete => deleted = true,
+                        Operation::Change => (),
+                        Operation::Create | Operation::MoveFrom | Operation::MoveTo => {
+                            return false;
+                        },
+                    }
+                }
+                deleted
+            })
+        {
+            Self::RemovalObserved
+        } else {
+            Self::Unconfirmed(error)
+        }
+    }
 }
 
 impl UpdateKind {
@@ -61,6 +102,7 @@ pub(super) fn apply(
     let at = UnixSeconds::now();
     let mut directories = Vec::new();
     for (&target, events) in &targets {
+        let events = &events.at_parent;
         if events
             .iter()
             .any(|event| event.kind == TargetKind::Directory)
@@ -85,7 +127,7 @@ pub(super) fn apply(
         let events = targets.remove(&target);
         update_file(index, drive, target, events.as_ref(), at)?;
         if let Some(events) = events {
-            parents.extend(events.iter().filter_map(|event| {
+            parents.extend(events.at_parent.iter().filter_map(|event| {
                 (event.operation != Operation::Change).then_some(event.parent)
             }));
         }
@@ -176,20 +218,26 @@ fn update_directory(
     Ok(())
 }
 
-fn entry_by_handle(drive: &Drive, handle: FileHandle) -> io::Result<IndexedEntry> {
+fn entry_by_handle(drive: &Drive, handle: FileHandle) -> io::Result<TargetRead> {
     let mount = super::open_named_root(drive.path())?;
     if rustix::fs::fstat(&mount)?.st_dev != rustix::fs::fstat(&drive.folder)?.st_dev {
         return Err(io::Error::other("the index filesystem changed"));
     }
-    let file = handle.open_entry(mount.as_fd())?;
-    IndexedEntry::open(file.as_fd())
+    let file = match handle.open_entry(mount.as_fd()) {
+        Ok(file) => file,
+        Err(error) if Errno::from_io_error(&error) == Some(Errno::PERM) => {
+            return Ok(TargetRead::HandleOpenRefused(error));
+        },
+        Err(error) => return Err(error),
+    };
+    IndexedEntry::open(file.as_fd()).map(TargetRead::Found)
 }
 
 fn update_file(
     index: &mut IndexRoot,
     drive: &Drive,
     target: FileHandle,
-    events: Option<&FxHashSet<TargetChange>>,
+    events: Option<&TargetEvents>,
     at: UnixSeconds,
 ) -> io::Result<()> {
     let inode = target.inode()?;
@@ -197,9 +245,11 @@ fn update_file(
     let old = holders.clone();
     let mut named = FxHashSet::default();
     let mut entry = None;
-    let mut kind = events.map_or(UpdateKind::Allocation, UpdateKind::of);
+    let mut kind = events.map_or(UpdateKind::Allocation, |events| {
+        UpdateKind::of(&events.at_parent)
+    });
     if let Some(events) = events {
-        for event in events {
+        for event in &events.at_parent {
             if let EventName::Named(name) = &event.name
                 && let IndexLookup::Found(parent) = index.files.lookup_directory(event.parent)
             {
@@ -217,18 +267,30 @@ fn update_file(
     if entry.is_none() {
         #[cfg(test)]
         if drive.uses_fixture_paths() {
-            return keep_names(index, drive, inode, holders, at);
+            return keep_names(
+                index,
+                drive,
+                inode,
+                holders,
+                NameEvidence::RemovalObserved,
+                at,
+            );
         }
         match resolve_target(drive, target, events) {
-            Ok(found) if found.links == 0 => {
+            Ok(TargetRead::Found(found)) if found.links == 0 => {
                 index.files.remove(inode, at);
                 return Ok(());
             },
-            Ok(found) => {
+            Ok(TargetRead::Found(found)) => {
                 if index.files.link_count(inode) != found.links {
                     kind = UpdateKind::Topology;
                 }
                 entry = Some(found);
+            },
+            Ok(TargetRead::HandleOpenRefused(error)) => {
+                let evidence =
+                    NameEvidence::from_refused_open(error, index.files.link_count(inode), events);
+                return keep_names(index, drive, inode, holders, evidence, at);
             },
             Err(error) if index_walk::disappeared(&error) => {
                 index.files.remove(inode, at);
@@ -269,25 +331,24 @@ fn update_file(
 fn resolve_target(
     drive: &Drive,
     target: FileHandle,
-    events: Option<&FxHashSet<TargetChange>>,
-) -> io::Result<IndexedEntry> {
-    let error = match entry_by_handle(drive, target) {
-        Ok(entry) => return Ok(entry),
-        Err(error) if Errno::from_io_error(&error) == Some(Errno::PERM) => error,
-        Err(error) => return Err(error),
+    events: Option<&TargetEvents>,
+) -> io::Result<TargetRead> {
+    let refused = match entry_by_handle(drive, target)? {
+        found @ TargetRead::Found(_) => return Ok(found),
+        TargetRead::HandleOpenRefused(error) => error,
     };
     let device = rustix::fs::fstat(&drive.folder)?.st_dev;
-    for event in events.into_iter().flatten() {
+    for event in events.into_iter().flat_map(|events| &events.at_parent) {
         if let EventName::Named(name) = &event.name {
             match external_name(drive, event.parent, name, target, device) {
-                Ok(IndexLookup::Found(entry)) => return Ok(entry),
+                Ok(IndexLookup::Found(entry)) => return Ok(TargetRead::Found(entry)),
                 Ok(IndexLookup::Stale | IndexLookup::Outside) => (),
                 Err(error) if index_walk::disappeared(&error) => (),
                 Err(error) => return Err(error),
             }
         }
     }
-    Err(error)
+    Ok(TargetRead::HandleOpenRefused(refused))
 }
 
 fn external_name(
@@ -463,7 +524,14 @@ fn remove_name(
 ) -> io::Result<()> {
     let mut remaining = index.files.holders(inode);
     remaining.remove(&removed);
-    keep_names(index, drive, inode, remaining, at)
+    keep_names(
+        index,
+        drive,
+        inode,
+        remaining,
+        NameEvidence::RemovalObserved,
+        at,
+    )
 }
 
 fn keep_names(
@@ -471,27 +539,34 @@ fn keep_names(
     drive: &Drive,
     inode: InodeIdentity,
     remaining: FxHashSet<DirectoryId>,
+    mut evidence: NameEvidence,
     at: UnixSeconds,
 ) -> io::Result<()> {
-    let mut entry = None;
     let mut checked = FxHashSet::default();
     for parent in remaining {
         match index_walk::find_name(drive, index, parent, inode) {
             Ok(NameLookup::Found(found)) => {
-                entry = Some(found);
+                evidence = NameEvidence::SurvivingName(found);
                 checked.insert(parent);
             },
             Ok(NameLookup::StaleParent | NameLookup::OutsideParent | NameLookup::NotPresent) => (),
             Err(error) if index_walk::disappeared(&error) => (),
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(match evidence {
+                    NameEvidence::Unconfirmed(refused) => refused,
+                    _ => error,
+                });
+            },
         }
     }
-    if let Some(found) = entry {
-        index
-            .files
-            .reconcile_names(found.handle, found.blocks, found.links, checked, at)?;
-    } else {
-        index.files.remove(inode, at);
+    match evidence {
+        NameEvidence::SurvivingName(found) => {
+            index
+                .files
+                .reconcile_names(found.handle, found.blocks, found.links, checked, at)?;
+        },
+        NameEvidence::RemovalObserved => index.files.remove(inode, at),
+        NameEvidence::Unconfirmed(error) => return Err(error),
     }
     Ok(())
 }
@@ -527,7 +602,14 @@ fn remove_subtree(
     for inode in index.files.subtree_files(&retired) {
         let mut remaining = index.files.holders(inode);
         remaining.retain(|id| !retired.contains(id));
-        keep_names(index, drive, inode, remaining, at)?;
+        keep_names(
+            index,
+            drive,
+            inode,
+            remaining,
+            NameEvidence::RemovalObserved,
+            at,
+        )?;
     }
     let handles = dirs
         .iter()

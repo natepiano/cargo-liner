@@ -15,7 +15,7 @@ pub(crate) enum Change {
     Folder(FileHandle),
     DirectoryEntry(FileHandle),
     /// The folders with a name of this file may need a read.
-    LinkedFile(FileHandle),
+    LinkedFile(FileHandle, Operation),
     Target(FileHandle, TargetChange),
     Lost(LostChanges),
 }
@@ -50,7 +50,13 @@ pub(crate) enum TargetKind {
     Directory,
 }
 
-pub(crate) type ChangedTargets = FxHashMap<FileHandle, FxHashSet<TargetChange>>;
+#[derive(Debug, Default)]
+pub(crate) struct TargetEvents {
+    pub(crate) at_parent:      FxHashSet<TargetChange>,
+    pub(crate) without_parent: FxHashSet<Operation>,
+}
+
+pub(crate) type ChangedTargets = FxHashMap<FileHandle, TargetEvents>;
 
 /// Why the drive needs another walk.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -117,8 +123,16 @@ impl WaitingChanges {
                 handles.fallback.insert(handle);
                 handles.note_directory(handle);
             },
-            Change::LinkedFile(handle) => {
+            Change::LinkedFile(handle, operation) => {
                 handles.links.insert(handle);
+                if operation != Operation::Change {
+                    handles
+                        .targets
+                        .entry(handle)
+                        .or_default()
+                        .without_parent
+                        .insert(operation);
+                }
             },
             Change::Target(target, event) => {
                 handles.folders.insert(event.parent);
@@ -127,7 +141,12 @@ impl WaitingChanges {
                 } else if event.operation != Operation::Change {
                     handles.note_directory(event.parent);
                 }
-                handles.targets.entry(target).or_default().insert(event);
+                handles
+                    .targets
+                    .entry(target)
+                    .or_default()
+                    .at_parent
+                    .insert(event);
             },
             Change::Lost(cause) => *self = Self::Lost(cause),
         }
@@ -182,6 +201,7 @@ mod tests {
     use super::Change;
     use super::ChangeBatch;
     use super::LostChanges;
+    use super::Operation;
     use super::WaitingChanges;
     use crate::file_handle::FileHandle;
 
@@ -192,7 +212,7 @@ mod tests {
         let mut batch = WaitingChanges::from(Change::Folder(handle));
         for _ in 0..2 {
             batch.add(Change::Folder(handle));
-            batch.add(Change::LinkedFile(other));
+            batch.add(Change::LinkedFile(other, Operation::Change));
         }
         assert!(matches!(
             &batch,

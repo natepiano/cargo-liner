@@ -486,11 +486,21 @@ mod tests {
             self.thread.next_wake(now)
         }
 
-        pub(in crate::drive) fn with_installer(
-            folder: TempDir,
-            mut installer: WatchInstaller,
-        ) -> Self {
+        pub(in crate::drive) fn with_installer(folder: TempDir, installer: WatchInstaller) -> Self {
             let drive = Drive::folder_fixture(folder.path()).expect("open the drive folder");
+            Self::with_drive(folder, drive, installer)
+        }
+
+        pub(in crate::drive) fn with_kernel_paths(folder: TempDir) -> Self {
+            let drive = Drive::open_root(folder.path(), Vec::new()).expect("open the indexed root");
+            Self::with_drive(
+                folder,
+                drive,
+                WatchInstaller::Test(Box::new(|| Ok(DriveWatch::test()))),
+            )
+        }
+
+        fn with_drive(folder: TempDir, drive: Drive, mut installer: WatchInstaller) -> Self {
             let opened = OpenDrive::new(drive, Depth::Grandchildren, &mut installer)
                 .expect("make the root index");
             let (send, commands) = mpsc::channel();
@@ -544,6 +554,10 @@ mod tests {
 
         pub(in crate::drive) fn check(&mut self, now: Instant) {
             assert!(self.thread.check_changes(now).is_ok());
+        }
+
+        pub(in crate::drive) fn first_walk(&mut self) {
+            assert!(self.thread.first_walk().is_ok());
         }
 
         pub(in crate::drive) fn rewalk(&mut self) {

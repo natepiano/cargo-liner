@@ -4,9 +4,11 @@
     reason = "tests should panic on unexpected values"
 )]
 
+use std::ffi::CStr;
 use std::fs;
 use std::fs::File;
 use std::io::ErrorKind;
+use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::path::PathBuf;
@@ -26,6 +28,7 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::fs::inotify;
+use rustix::io::Errno;
 use rustix::net;
 use serde_json::Value;
 
@@ -45,6 +48,10 @@ use crate::drive::worker;
 use crate::drive::worker::Worker;
 use crate::file_handle::FileHandle;
 use crate::follow::DriveWatch;
+use crate::follow::EventName;
+use crate::follow::Operation;
+use crate::follow::TargetChange;
+use crate::follow::TargetKind;
 use crate::follow::TestChange;
 use crate::index::IndexLookup;
 use crate::output::DriveIndex;
@@ -324,6 +331,173 @@ fn check_name_lookup() {
 }
 
 #[test]
+fn a_refused_unnamed_update_rewalks_to_find_the_moved_file() {
+    let name = concat!(
+        module_path!(),
+        "::a_refused_unnamed_update_rewalks_to_find_the_moved_file"
+    );
+    let (_, name) = name.split_once("::").expect("remove the crate name");
+    namespace_test::in_namespace(name, || check_handle_recovery(RecoveryEvent::UnnamedUpdate));
+}
+
+#[test]
+fn a_refused_hard_link_delete_rewalks_to_find_the_moved_link() {
+    let name = concat!(
+        module_path!(),
+        "::a_refused_hard_link_delete_rewalks_to_find_the_moved_link"
+    );
+    let (_, name) = name.split_once("::").expect("remove the crate name");
+    namespace_test::in_namespace(name, || {
+        check_handle_recovery(RecoveryEvent::HardLinkDelete);
+    });
+}
+
+#[test]
+fn a_refused_create_and_delete_batch_rewalks_to_find_the_new_link() {
+    let name = concat!(
+        module_path!(),
+        "::a_refused_create_and_delete_batch_rewalks_to_find_the_new_link"
+    );
+    let (_, name) = name.split_once("::").expect("remove the crate name");
+    namespace_test::in_namespace(name, || {
+        check_handle_recovery(RecoveryEvent::CreateAndDelete);
+    });
+}
+
+#[test]
+fn a_refused_delete_with_an_unnamed_update_needs_no_rewalk() {
+    let name = concat!(
+        module_path!(),
+        "::a_refused_delete_with_an_unnamed_update_needs_no_rewalk"
+    );
+    let (_, name) = name.split_once("::").expect("remove the crate name");
+    namespace_test::in_namespace(name, || {
+        check_handle_recovery(RecoveryEvent::DeleteWithUnnamedUpdate);
+    });
+}
+
+#[test]
+fn a_refused_delete_of_the_last_link_needs_no_rewalk() {
+    let name = concat!(
+        module_path!(),
+        "::a_refused_delete_of_the_last_link_needs_no_rewalk"
+    );
+    let (_, name) = name.split_once("::").expect("remove the crate name");
+    namespace_test::in_namespace(name, || {
+        check_handle_recovery(RecoveryEvent::LastLinkDelete);
+    });
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryEvent {
+    UnnamedUpdate,
+    HardLinkDelete,
+    CreateAndDelete,
+    DeleteWithUnnamedUpdate,
+    LastLinkDelete,
+}
+
+fn check_handle_recovery(event: RecoveryEvent) {
+    let mount = tempfile::tempdir().expect("create the mount point");
+    let _mounted = Tmpfs::mount(mount.path());
+    let folder = tempfile::tempdir_in(mount.path()).expect("create the indexed root");
+    let source = folder.path().join("source");
+    let destination = folder.path().join("destination");
+    fs::create_dir(&source).expect("create the source folder");
+    fs::create_dir(&destination).expect("create the destination folder");
+    let file = source.join("file");
+    fs::write(&file, [1; 8192]).expect("write the indexed file");
+    let _opened = File::open(&file).expect("keep the indexed file open");
+    let handle = worker::handle(&file);
+    let link = source.join("link");
+    let links = if matches!(event, RecoveryEvent::HardLinkDelete) {
+        fs::hard_link(&file, &link).expect("add an indexed link");
+        2
+    } else {
+        1
+    };
+    let parent = worker::handle(&source);
+    let named = |operation, name: &CStr| {
+        TestChange::Target(
+            handle,
+            TargetChange {
+                operation,
+                parent,
+                name: EventName::Named(name.to_owned()),
+                kind: TargetKind::File,
+            },
+        )
+    };
+    let root = File::open(folder.path()).expect("open the indexed root");
+    let mut worker = Worker::with_kernel_paths(folder);
+    worker.first_walk();
+    assert_eq!(worker.next_report().state, DriveState::FirstWalk);
+    let first_ready = worker.next_report();
+    let first_attempt = first_ready.attempt_id;
+    let initial = worker.check_ready(first_ready);
+    let inode = handle.inode().expect("read the indexed inode");
+    assert_eq!(worker.opened().index.files.link_count(inode), links);
+
+    let changes = match event {
+        RecoveryEvent::UnnamedUpdate => {
+            fs::rename(file, destination.join("file")).expect("move the indexed file");
+            vec![TestChange::LinkedFile(handle, Operation::Change)]
+        },
+        RecoveryEvent::HardLinkDelete => {
+            fs::rename(file, destination.join("file")).expect("move the indexed file");
+            fs::remove_file(link).expect("delete the other indexed link");
+            vec![named(Operation::Delete, c"link")]
+        },
+        RecoveryEvent::CreateAndDelete => {
+            fs::hard_link(&file, &link).expect("create a link after the walk");
+            fs::remove_file(file).expect("delete the indexed name");
+            fs::rename(link, destination.join("file")).expect("move the new link");
+            vec![
+                named(Operation::Create, c"link"),
+                named(Operation::Delete, c"file"),
+            ]
+        },
+        RecoveryEvent::LastLinkDelete | RecoveryEvent::DeleteWithUnnamedUpdate => {
+            fs::remove_file(file).expect("delete the last link");
+            let mut changes = vec![named(Operation::Delete, c"file")];
+            if matches!(event, RecoveryEvent::DeleteWithUnnamedUpdate) {
+                changes.push(TestChange::LinkedFile(handle, Operation::Change));
+                changes.push(named(Operation::Change, c"file"));
+            }
+            changes
+        },
+    };
+    let refusal = handle
+        .open_entry(root.as_fd())
+        .expect_err("the namespace must refuse the file handle");
+    assert_eq!(Errno::from_io_error(&refusal), Some(Errno::PERM));
+
+    // Omit the move event. It can arrive in a later batch.
+    let now = Instant::now();
+    for change in changes {
+        worker.watch().inject(change, now);
+    }
+    worker.check(now + worker::SETTLE);
+    if matches!(
+        event,
+        RecoveryEvent::LastLinkDelete | RecoveryEvent::DeleteWithUnnamedUpdate
+    ) {
+        let ready = worker.next_report();
+        assert_eq!(ready.attempt_id, first_attempt);
+        assert_eq!(worker.check_ready(ready), initial);
+        assert!(worker.diagnostics.try_recv().is_err());
+        return;
+    }
+    worker.diagnostic(&refusal.to_string());
+    let walking = worker.next_report();
+    assert_eq!(walking.state, DriveState::Rewalking(initial));
+    assert_eq!(walking.attempt_id, first_attempt + 1);
+    let ready = worker.next_report();
+    assert_eq!(ready.attempt_id, walking.attempt_id);
+    worker.check_ready(ready);
+}
+
+#[test]
 fn a_failed_ownership_rewalk_keeps_the_du_total() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let runtime = directory.path();
@@ -344,7 +518,7 @@ fn a_failed_ownership_rewalk_keeps_the_du_total() -> anyhow::Result<()> {
         DriveWatch::test_with_drain(move || {
             drains += 1;
             if drains == 2 {
-                vec![TestChange::LinkedFile(invalid)]
+                vec![TestChange::LinkedFile(invalid, Operation::Change)]
             } else {
                 Vec::new()
             }

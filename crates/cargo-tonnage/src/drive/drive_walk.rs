@@ -118,6 +118,7 @@ mod tests {
     use crate::drive::worker::Worker;
     use crate::file_handle::FileHandle;
     use crate::follow::DriveWatch;
+    use crate::follow::Operation;
     use crate::follow::TestChange;
     use crate::index::IndexLookup;
 
@@ -131,7 +132,7 @@ mod tests {
         let watch = DriveWatch::test_with_drain(move || {
             drains += 1;
             if drains == 2 {
-                vec![TestChange::LinkedFile(invalid)]
+                vec![TestChange::LinkedFile(invalid, Operation::Change)]
             } else {
                 Vec::new()
             }

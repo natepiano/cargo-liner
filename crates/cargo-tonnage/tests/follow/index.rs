@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::fs::File;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::path::PathBuf;
@@ -66,6 +67,7 @@ fn updates() {
                 && absent.iter().all(|path| sample(report, path).is_null())
         });
         assert_eq!(report["walked_at"], *walked_at);
+        assert_eq!(report["attempt_id"], ready["attempt_id"], "{label}");
     };
     apply(
         "create a file",
@@ -87,12 +89,15 @@ fn updates() {
         &[],
         &[&right],
     );
+    // Keep the unlinked inode alive until the index reports the deletion.
+    let opened = File::open(&moved).expect("open the file before deletion");
     apply(
         "delete a file",
         &mut || fs::remove_file(&moved).expect("delete the file"),
         &[],
         &[&left, &right],
     );
+    drop(opened);
     apply(
         "create a folder",
         &mut || {

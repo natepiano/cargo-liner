@@ -190,20 +190,10 @@ fn parse_handles(
     if folder.is_none() && file.is_none() {
         return Err("event has no usable handle".into());
     }
+    let operation = target_operation(mask);
     if let (Some(parent), Some(target)) = (folder, file)
         && (kind == TargetKind::File || matches!(name, EventName::Named(_)))
     {
-        let operation = if mask & MaskFlags::FAN_CREATE.bits() != 0 {
-            Operation::Create
-        } else if mask & MaskFlags::FAN_DELETE.bits() != 0 {
-            Operation::Delete
-        } else if mask & MaskFlags::FAN_MOVED_FROM.bits() != 0 {
-            Operation::MoveFrom
-        } else if mask & MaskFlags::FAN_MOVED_TO.bits() != 0 {
-            Operation::MoveTo
-        } else {
-            Operation::Change
-        };
         change(Change::Target(
             target,
             TargetChange {
@@ -234,10 +224,25 @@ fn parse_handles(
             change(Change::Folder(handle));
         }
         if let Some(handle) = file {
-            change(Change::LinkedFile(handle));
+            change(Change::LinkedFile(handle, operation));
         }
     }
     Ok(())
+}
+
+// A merged event can report a delete and a name change together.
+const fn target_operation(mask: u64) -> Operation {
+    if mask & MaskFlags::FAN_CREATE.bits() != 0 {
+        Operation::Create
+    } else if mask & MaskFlags::FAN_MOVED_FROM.bits() != 0 {
+        Operation::MoveFrom
+    } else if mask & MaskFlags::FAN_MOVED_TO.bits() != 0 {
+        Operation::MoveTo
+    } else if mask & MaskFlags::FAN_DELETE.bits() != 0 {
+        Operation::Delete
+    } else {
+        Operation::Change
+    }
 }
 
 type NamedParent = (FileHandle, EventName);
@@ -451,7 +456,7 @@ mod tests {
                     "38000000030018000400000000000000ffffffff90bc3100",
                     "01002000148f180282d0d2400c00000001000000325f44330400000000000000"
                 ),
-                vec![Change::LinkedFile(file)],
+                vec![Change::LinkedFile(file, Operation::Change)],
             ),
             (
                 "18000000030018000040000000000000ffffffff00000000",
@@ -574,7 +579,7 @@ mod tests {
                 changes
                     .iter()
                     .all(|change| *change == Change::Folder(expected)
-                        || *change == Change::LinkedFile(linked)
+                        || *change == Change::LinkedFile(linked, Operation::Change)
                         || *change == unnamed),
                 "{changes:?}"
             );
