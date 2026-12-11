@@ -34,21 +34,27 @@
 
 ## Output contract
 
-Version 2, from Phase 4. Agreed with the report unit on 2026-12-01 as version 1 (reader: the Disks page, List 1099). Version 2 replaces version 1 at the Phase 6 deploy.
+Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 2026-12-01 as version 1 (reader: the Disks page, List 1099). Version 2 replaces version 1 at the Phase 8 deploy.
 
 1. File `/run/cargo-tonnage/sizes.json`, mode 0644, in a folder of mode 0755, replaced by rename:
 
    ```json
    {"version":2,"host":"natedev","updated_at":1796170000,
     "roots":[{"path":"/build","depth":2,"follow":"index","state":"ready","walked_at":1796169000,"error":null,
+              "attempt_id":3,
               "folders":{"/build":{"bytes":3100000000000,"measured_at":1796170000},
-                         "/build/hana":{"bytes":900000000000,"measured_at":1796170000}}}]}
+                         "/build/hana":{"bytes":900000000000,"measured_at":1796170000}},
+              "folder_samples":{"2f6275696c64":{"bytes":3100000000000,"measured_at":1796170000},
+                                "2f6275696c642f68616e61":{"bytes":900000000000,"measured_at":1796170000}},
+              "refusals":[]}]}
    ```
 
-2. `state` is `walking`, `ready` or `error`, for each root. `walked_at` is null until the first walk of the root is complete. `error` is one line in the `error` state and null in the others.
-3. `folders` holds each tracked folder of the root and no other folder. `measured_at` is the time of the newest size of that folder. It is null until the service reads the folder. Paths are absolute. A path that is not UTF-8 is written with replacement characters.
-4. A write occurs after a report changes, at most one time each `settle_seconds`, and at least one time each `refresh_seconds`.
-5. `cargo-tonnage rewalk [--root <path>]` exits 0 at once when the service accepts it. It exits 1 with one line on stderr when the service does not run or does not know the root. Sizes stay live during a rewalk.
+2. `state` is `walking`, `ready` or `error`, for each root. `walked_at` is null until the first walk of the root is complete. `error` is one line in the `error` state and null in the others; it can also describe a watch failure or a nested root error.
+3. `folders` holds each tracked folder of the root and no other folder, keyed by display path. `measured_at` is the time of the newest size of that folder. It is null until the service reads the folder. Paths are absolute. A path that is not UTF-8 is written with replacement characters. `folder_samples` holds the same samples keyed by the lowercase hexadecimal bytes of each path; use it when two display paths can be equal.
+4. `attempt_id` is an unsigned 64-bit integer for each root. It is 1 for the first walk of each service run and increases by one when each rewalk starts, for a success or a failure. A request refused before the walk starts (for example a failed containment probe) leaves it unchanged. A publication with no new walk keeps it.
+5. `refusals` lists the failed reads owned by the root, one `{path, path_bytes, cause}` entry for each failed path, also below the sample depth. An entry clears when the scan of that exact folder succeeds. A root read refusal uses the root path itself.
+6. A write occurs after a report changes, at most one time each `settle_seconds`, and at least one time each `refresh_seconds`.
+7. `cargo-tonnage rewalk [--root <path>]` exits 0 at once when the service accepts it. It exits 1 with one line on stderr when the service does not run, does not know the root, or refuses the request. Sizes stay live during a rewalk.
 
 ## Phases
 
@@ -200,35 +206,57 @@ Version 2, from Phase 4. Agreed with the report unit on 2026-12-01 as version 1 
 
 **Depends on:** Phase 5
 
-#### Work Order
+#### As-built
 
-**Goal:** The Disks page shows the tracked folders of each root from `sizes.json` version 2. The service text is ready for nate. The Phase 7 measure tools read version 2 and pass on a fixture.
-
-**Spec:**
-
-1. Disks page. The code is in `~/.claude/scripts/disks/`: `disks.html` (fetches `disks.json`), `disks_page.py` and their tests. Its Measure now button reaches the old measure through `~/.claude/scripts/review_links/serve.py`. A unit does not edit `~/.claude`, so the director sends the change to the showrunner:
-   - Read version 2. Show each root path, its state (`walking`, `ready` or `error`) and, for `error`, its one-line cause.
-   - Show each tracked folder with its size and the age of its sample. Show `measured_at: null` as "not measured yet", with no age. Show a measured zero with its age. Show no row for a folder absent from the report. During `walking`, keep the last complete sizes and their ages.
-   - Proposed, for the showrunner to settle: keep capacity from `disks.json`; Measure now runs `cargo-tonnage rewalk --root <path>`.
-   - Cut over the current actions: Measure now completes on a later version 2 report, not on a `disks.json` generation. Session sizes under `/session` read the version 2 tracked folders, not the old tree or bind-mount paths.
-   - Fixtures, as successive version 2 reports: a first walk, a rewalk with kept samples, an unread sample and a measured zero, an absent folder, a root without file handles beside a healthy root, and a session under `/session`.
-2. Errors. A failed containment probe at start stops the service before the first write; its cause is on stderr. A failed probe or a refused send during `rewalk` reaches the CLI and keeps the active layout. The README gives the diagnostic and the retry for each. Keep the refusal test in `src/control/server.rs`. Add a process test: a rewalk probe failure, with the last healthy report still in `sizes.json`.
-3. NixOS text for the nixos owner. Base it on `src/config.rs`, the crate README and the natedev roots below: `/etc/cargo-tonnage.toml` with `[measure]` and the six roots, and the service with `CAP_SYS_ADMIN` and `CAP_DAC_READ_SEARCH`, its user and its runtime folder `/run/cargo-tonnage`. Check the full configuration with the release binary. Send it; do not apply it.
-4. Measure tools. Port the unit session folder `phases/4/measure/`, outside the repository, (`RUN.md`, `common.py`, `as_root.sh`, `du_compare.py`, `update_time.py` and their callers) from `drives`, `keep_bytes` and `--drive` to version 2 and the configured roots. The `du` comparison covers each tracked folder of all six roots with the mount and ownership rules of the service (`/session` is a bind mount; `/tmp/claude` is a nested root). Make the transient service of the tools write the current TOML. Set the `service_cost.py` memory limit to 200 MB (now 1,500 MB). `update_time.py` measures one monotonic clock from the first event of a batch to the matching `sizes.json` rename, minus the configured settle; it does not stop when a reader sees the value. `du_compare.py` counts the `/session` bind alias one time, sums sibling groups that share hard links, and reports unread and refused folders apart, so a zero placeholder cannot pass. Rehearse each tool on a six-root version 2 fixture.
-5. README and CHANGELOG: the README already records both follow modes and the `/build` memory result (peak 177.06 MB, about 4.52 million records, the load). Check each README fact against the code: configuration, version 2, the measure limits and the limits of each mode. Remove the CHANGELOG line that still lists the folder tree.
+- `sizes.json` version 2 roots carry `attempt_id`, `refusals` and `folder_samples`. `attempt_id` is a u64: 1 for each service run, +1 at each walk start. `refusals` holds `{path, path_bytes, cause}` for each failed path; a folder's own successful scan clears its entry. `folder_samples` keys are lowercase hex path bytes.
+- `roots::join_relative` (`src/roots/mod.rs`) builds sample and refusal paths in both follow modes; an empty suffix returns the root path.
+- A failed containment probe at start stops the service before the first write, with the cause on stderr. A failed probe or a refused send during `rewalk` reaches the CLI (exit 1) and keeps the last healthy report.
+- The README gives the probe diagnostics and retries, the new fields and the sample states. The CHANGELOG has no folder tree line.
+- Outside the repository: the Disks page (`~/.claude`, ef66ddfc79) reads the integer `attempt_id`. The measure tools (unit session `phases/4/measure/`) read version 2 for the six roots; `du_compare` reads `refusals`; `update_time` keeps the first index latency and waits for the measure sample. The NixOS text is `phases/6/nixos_text.md`, held for live acceptance.
 
 **Files:**
-- `crates/cargo-tonnage/README.md`, `crates/cargo-tonnage/CHANGELOG.md`
-- `crates/cargo-tonnage/tests/` — the rewalk probe failure test
+- `crates/cargo-tonnage/src/drive/{index_walk,index_samples,open_drive,worker,drive_walk,mod}.rs` — refusals, attempt start, root paths
+- `crates/cargo-tonnage/src/measure/{tracked,scan,worker,mod}.rs` — per-folder scan failures
+- `crates/cargo-tonnage/src/output/{drive_report,folder_sizes,publisher,sizes_file}.rs` — the new report fields
+- `crates/cargo-tonnage/src/roots/mod.rs` — `join_relative`
+- `crates/cargo-tonnage/tests/follow/{refusal_report,measure,index_rewalk}.rs`, `tests/serve.rs` — tests, including the failed rewalk probe that keeps the healthy report
 
-**Workers:** 1 writer — the crate change is small. The director sends the page change to the showrunner and the NixOS text to the nixos owner.
-- `impl` — README, CHANGELOG, the process test and the measure tools; hub: none
+**Binds later work:** the live acceptance rehearsal uses `--refusal-reports` from the serializer test. The `du` comparison reads `refusals`. The rewalk-path check reads `attempt_id`.
 
-**Acceptance gate:** the showrunner confirms the Disks page change on the fixtures of Spec 1. Each measure tool passes its fixture rehearsal. Test and lint pass. The README matches the code.
+**Gotchas:**
+- A request refused before the walk (failed containment probe) leaves `attempt_id` unchanged; the CLI exits 1.
+- `attempt_id` restarts at 1 after a service restart.
 
-### Phase 7 — Live acceptance on natedev  · status: blocked on nate's word
+**Ruled out:** parsing the service error text to attribute refusals — it cannot be exact.
+
+### Phase 7 — Named states for the walk need and the drained samples  · status: todo
 
 **Depends on:** Phase 6
+
+#### Work Order
+
+**Goal:** No `bool` or bare `Option` stands for a state in the index drive code, per the plan invariant "A type makes an invalid state impossible".
+
+**Spec:**
+1. Replace `OpenDrive::needs_walk: bool` (`crates/cargo-tonnage/src/drive/open_drive.rs:41`) with an enum that names the two states (a walk is due; the last walk completed). Each assignment site (`open_drive.rs:68,129,133,190`) sets a named variant.
+2. Replace `IndexSamples::drained: Option<DrainedSamples>` (`crates/cargo-tonnage/src/drive/index_samples.rs:46`) with an enum that names "not drained yet" and "drained" with its samples.
+3. Behaviour stays the same. Keep every current test and assertion.
+
+**Constraints from prior phases:**
+- Phase 6 added `attempt_id` (`reporter.start_attempt()` at `open_drive.rs:191`) and per-folder refusals; do not change when an attempt starts or when a refusal clears.
+
+**Files:**
+- `crates/cargo-tonnage/src/drive/open_drive.rs` — walk need state
+- `crates/cargo-tonnage/src/drive/index_samples.rs` — drained samples state
+
+**Workers:** 1 writer — two files, one owner.
+- `impl` — both files; hub: none
+
+**Acceptance gate:** test and lint pass; no `bool` or `Option` field in the two types stands for a state.
+
+### Phase 8 — Live acceptance on natedev  · status: blocked on nate's word
+
+**Depends on:** Phase 7
 
 #### Work Order
 
@@ -241,12 +269,23 @@ Version 2, from Phase 4. Agreed with the report unit on 2026-12-01 as version 1 
 - 100,000 small writes: each folder matches `du` after the writes settle. Run this sample apart from the 1-hour sample, because it restarts the service.
 - `du` difference for each tracked folder of all six roots.
 
-Limits: total memory 200 MB; mean processor 5% of one core; for `/build`, a size less than 2 s after its settle time ends; each folder within 0.1% of `du -x -B1` beyond the changes during `du`.
+- Rewalk paths: after one accepted rewalk, each root's `attempt_id` advances by exactly 1, a completed report follows, and a refresh with no walk keeps the ID. A controlled containment probe refusal exits 1, shows its cause, and keeps the earlier IDs and samples.
+- Forced overflow runs apart from the 1-hour cost window: an isolated stimulus on one named root; pass when the journal line, an advanced `attempt_id`, a `ready` report and `du` agreement all follow.
+
+Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "2G"` is a separate guard); mean processor 5% of one core; for `/build`, a size less than 2 s after its settle time ends; each folder within 0.1% of `du -x -B1` between the two `du` captures, with disjoint hard-link groups for index roots. Record a failed capture and run again when folder membership changes between captures.
+
+**Constraints from prior phases:**
+- One cutover: checkpoint fff16deb1 (service), Disks page revision ef66ddfc79 or later (admin-console, deployed by the showrunner), and `phases/6/nixos_text.md` held by sdlc (restart, Nice 10, idle IO, MemoryMax 2G). After nate applies NixOS and the showrunner deploys the page, confirm six `ready` roots and one working Measure now.
+- Before sampling, verify the Nix-store binary, the service user and its capabilities, journal access, `/build` as its own ext4 filesystem, and the `/session` bind mount.
+- Commands come from the unit session folder `phases/4/measure/RUN.md`: three runs of each timed sample, the first walk in a temporary unit, and paired small-write runs outside the cost hour. Wait two quiet settle periods before each timed probe and keep the later `/tmp` publication check.
+- Rehearse the tools first: generate the serializer reports with `TONNAGE_REFUSAL_FIXTURE` and `verify.sh ... --no-cache` (RUN.md:92–114) and pass them to `fixture_check.py --refusal-reports`.
+- `du_compare` lists service refusals, unread samples and `du` errors apart; the Disks page shows the root's one-line error and reads sizes from `folders`.
+- Package tests, the fixture rehearsal and the Phase 5 `/build` memory test already give their evidence; Phase 8 adds only the installed-service results.
 
 **Files:**
 - `crates/cargo-tonnage/README.md` — the live results
 
-**Workers:** none — the director runs the tools after nate's word.
+**Workers:** none — the director runs the tools after nate's word. Handoffs: nate (second word, NixOS apply), sdlc (NixOS text), the showrunner (Disks page deploy), the director (measurements).
 
 **Acceptance gate:** each limit passes on natedev, and the README records the medians and spreads.
 
