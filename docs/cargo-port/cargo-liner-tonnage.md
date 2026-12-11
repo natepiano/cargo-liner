@@ -251,28 +251,20 @@ Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 202
 
 **Depends on:** Phase 7
 
-#### Work Order
+#### As-built
 
-**Goal:** The index follow test that timed out once after a file delete meets its deadline on every run.
-
-**Spec:**
-1. Find the test. On 2026-12-11, one index follow test (tests/follow/) timed out after it deleted a file during a Linux `verify.sh test` run; the rerun passed. The Phase 7 change cannot cause it.
-2. Find the cause: the code (a delete event that is missed, merged late or published late) or the test (its wait, its deadline or its setup).
-3. Fix it where the cause is. Keep every current assertion and deadline unless the cause is the deadline itself; then state the measured value.
-4. Prove it: run the test at least 20 times with no timeout. Each run finishes in under 1 s at normal load.
-
-**Constraints from prior phases:**
-- Live deadline tests measure from the first event of a batch to the `sizes.json` rename on one monotonic clock. A reader that wakes late must not decide the deadline.
-- Do not change when an attempt starts or when a refusal clears.
+- Cause: a plain unlink in an index root gives a target-only `FAN_ATTRIB` and a named `FAN_DELETE`. The handle open of the target returns `EPERM`, and the old code started a rewalk, which the test rejected.
+- `src/drive/index_changes.rs`: after `EPERM` from `handle.open_entry`, `NameEvidence::{SurvivingName, RemovalObserved, Unconfirmed}` decides the target. `RemovalObserved` needs one indexed link, a delete of the target in the batch, and only delete or change events for it. Any create or move keeps `EPERM` and starts the rewalk. Other lookup errors return as themselves.
+- `follow::TargetEvents` reports `at_parent` and `has_event_without_parent` for a target in a batch.
+- 20 repeats of the index follow test pass; the longest takes 0.552 s.
 
 **Files:**
-- `crates/cargo-tonnage/tests/follow/` — the test
-- `crates/cargo-tonnage/src/` — only where the cause is
+- `crates/cargo-tonnage/src/drive/index_changes.rs` — removal proof after `EPERM`
+- `crates/cargo-tonnage/src/follow/batch.rs`, `fanotify.rs`, `mod.rs` — target events of a batch
+- `crates/cargo-tonnage/tests/follow/index.rs` — holds the deleted file open; `attempt_id` stays 1
+- `crates/cargo-tonnage/tests/follow/index_rewalk.rs` — rewalk cases (unnamed move, hard-link delete, create plus delete); namespace tests require `EPERM`
 
-**Workers:** 1 writer.
-- `impl` — the cause and the fix; hub: none
-
-**Acceptance gate:** test and lint pass; the repeated runs show no timeout; the reply names the cause with evidence.
+**Ruled out:** a removal proof that allows no other event for the target — the live unlink carries `FAN_ATTRIB`, so it rewalked.
 
 ### Phase 9 — Live acceptance on natedev  · status: blocked on nate's word
 
@@ -295,11 +287,12 @@ Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 202
 Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "2G"` is a separate guard); mean processor 5% of one core; for `/build`, a size less than 2 s after its settle time ends; each folder within 0.1% of `du -x -B1` between the two `du` captures, with disjoint hard-link groups for index roots. Record a failed capture and run again when folder membership changes between captures.
 
 **Constraints from prior phases:**
-- One cutover: checkpoint fff16deb1 (service), Disks page revision ef66ddfc79 or later (admin-console, deployed by the showrunner), and `phases/6/nixos_text.md` held by sdlc (restart, Nice 10, idle IO, MemoryMax 2G). After nate applies NixOS and the showrunner deploys the page, confirm six `ready` roots and one working Measure now.
+- One cutover: checkpoint 739561e72 or later (service, with Phases 7 and 8), Disks page revision ef66ddfc79 or later (admin-console, deployed by the showrunner), and `phases/6/nixos_text.md` held by sdlc (restart, Nice 10, idle IO, MemoryMax 2G). After nate applies NixOS and the showrunner deploys the page, confirm six `ready` roots and one working Measure now.
 - Before sampling, verify the Nix-store binary, the service user and its capabilities, journal access, `/build` as its own ext4 filesystem, and the `/session` bind mount.
 - Commands come from the unit session folder `phases/4/measure/RUN.md`: three runs of each timed sample, the first walk in a temporary unit, and paired small-write runs outside the cost hour. Wait two quiet settle periods before each timed probe and keep the later `/tmp` publication check.
 - Rehearse the tools first: generate the serializer reports with `TONNAGE_REFUSAL_FIXTURE` and `verify.sh ... --no-cache` (RUN.md:92–114) and pass them to `fixture_check.py --refusal-reports`.
 - `du_compare` lists service refusals, unread samples and `du` errors apart; the Disks page shows the root's one-line error and reads sizes from `folders`.
+- A plain file delete in an index root does not start a rewalk; `attempt_id` stays. A create or move of the target in the same batch, or a file with more than one link, still starts a rewalk.
 - Package tests, the fixture rehearsal and the Phase 5 `/build` memory test already give their evidence; Phase 9 adds only the installed-service results.
 
 **Files:**
