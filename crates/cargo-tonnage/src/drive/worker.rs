@@ -103,6 +103,7 @@ impl DriveWorker {
     ) -> io::Result<StartedDrive> {
         let mount = root.path.clone();
         let reporter = Reporter {
+            attempt_id: 1,
             mount: mount.clone(),
             index,
             depth: root.depth,
@@ -188,6 +189,7 @@ pub(crate) struct Stopped;
 
 /// Sends the reports of one drive to the publisher.
 pub(crate) struct Reporter {
+    attempt_id:          u64,
     pub(crate) mount:    PathBuf,
     index:               DriveIndex,
     pub(super) depth:    Depth,
@@ -199,8 +201,33 @@ pub(crate) struct Reporter {
 }
 
 impl Reporter {
+    #[cfg(test)]
+    pub(crate) fn measure_fixture(mount: PathBuf, depth: Depth) -> (Self, Receiver<ReportUpdate>) {
+        let (reports, received) = mpsc::channel();
+        let reporter = Self {
+            attempt_id: 1,
+            mount,
+            index: DriveIndex(0),
+            depth,
+            follow: FollowMode::Measure,
+            reports,
+            excluded: Vec::new(),
+            diagnostics: mpsc::channel().0,
+        };
+        (reporter, received)
+    }
+
+    pub(crate) const fn start_attempt(&mut self) -> Result<(), Stopped> {
+        let Some(next) = self.attempt_id.checked_add(1) else {
+            return Err(Stopped);
+        };
+        self.attempt_id = next;
+        Ok(())
+    }
+
     const fn report(&self, state: DriveState, folders: FolderSizes) -> DriveReport {
         DriveReport {
+            attempt_id: self.attempt_id,
             depth: self.depth,
             follow: self.follow,
             state,
@@ -290,7 +317,7 @@ impl DriveThread {
             && let DriveSession::Open(opened) = &mut self.session
         {
             opened.scan_changes(
-                &self.reporter,
+                &mut self.reporter,
                 &mut self.history,
                 self.settle,
                 now,
@@ -301,6 +328,7 @@ impl DriveThread {
     }
 
     fn rewalk(&mut self) -> Result<(), Stopped> {
+        self.reporter.start_attempt()?;
         let opened = self.installer.open_root(&self.reporter);
         let old = std::mem::replace(&mut self.session, DriveSession::Closed);
         let reopened = opened.and_then(|drive| match old {
@@ -324,7 +352,7 @@ impl DriveThread {
     fn measure(&mut self) -> Result<(), Stopped> {
         if let DriveSession::Open(opened) = &mut self.session {
             opened.measure(
-                &self.reporter,
+                &mut self.reporter,
                 &mut self.history,
                 self.settle,
                 &mut self.installer,
@@ -470,6 +498,7 @@ mod tests {
             let (diagnostic, diagnostics) = mpsc::channel();
             let thread = DriveThread {
                 reporter: Reporter {
+                    attempt_id:  1,
                     mount:       folder.path().to_path_buf(),
                     index:       DriveIndex(0),
                     depth:       Depth::Grandchildren,
@@ -708,6 +737,7 @@ mod tests {
         let drive = Drive::folder(root)?;
         let handle = drive.root_handle()?;
         let reporter = Reporter {
+            attempt_id:  1,
             mount:       root.to_path_buf(),
             index:       DriveIndex(0),
             depth:       Depth::Grandchildren,

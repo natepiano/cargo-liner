@@ -84,7 +84,10 @@ fn drive_record<'a>(sizes: &'a Value, paths: &ServicePaths, depth: u8) -> &'a Va
             "state",
             "walked_at",
             "error",
-            "folders"
+            "folders",
+            "folder_samples",
+            "refusals",
+            "attempt_id",
         ]
     );
     let mount = paths.drive.to_str().expect("get the UTF-8 drive path");
@@ -95,6 +98,7 @@ fn drive_record<'a>(sizes: &'a Value, paths: &ServicePaths, depth: u8) -> &'a Va
         ["bytes", "measured_at"]
     );
     assert!(drive["folders"][mount]["bytes"].is_u64(), "{drive}");
+    assert!(drive["refusals"].as_array().is_some_and(Vec::is_empty));
     drive
 }
 
@@ -314,6 +318,9 @@ fn count_open_attempts(trace_path: &Path) -> usize {
 #[test]
 fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     let paths = ServicePaths::new();
+    let mut settings = paths.settings(TRACKED_DEPTH);
+    "0.02".clone_into(&mut settings[3].1);
+    paths.write_settings(&settings);
     let mut command = service_without_admin(&paths);
     let trace_path = paths.directory.path().join("open-tree.trace");
     let probe = Command::new("strace")
@@ -329,6 +336,7 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     let sizes = paths.first_sizes(&mut service);
     let drive = drive_record(&sizes, &paths, TRACKED_DEPTH);
     assert_eq!(drive["state"], "error", "{sizes}");
+    assert_eq!(drive["attempt_id"], 1);
     assert!(drive["walked_at"].is_null(), "{drive}");
     let error = drive["error"].as_str().expect("get the open error");
     assert!(error.starts_with("cannot open the drive"), "{error}");
@@ -363,6 +371,14 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
             (count_open_attempts(&trace_path) == 2).then_some(())
         });
     }
+    let retried = within_response_limit("publish the failed rewalk", || {
+        let sizes = paths.read_sizes()?;
+        let root = support::single_drive(&sizes, &paths.drive);
+        (root["attempt_id"] == 2).then_some(sizes)
+    });
+    let root = support::single_drive(&retried, &paths.drive);
+    assert_eq!(root["state"], "error");
+    assert_eq!(root["error"], error);
 }
 
 #[test]
@@ -397,6 +413,7 @@ fn a_first_walk_reports_its_mount_and_null_history() {
         return;
     }
     assert_eq!(drive["state"], "walking", "{sizes}");
+    assert_eq!(drive["attempt_id"], 1);
     assert!(drive["walked_at"].is_null(), "{drive}");
     assert!(drive["error"].is_null(), "{drive}");
 }

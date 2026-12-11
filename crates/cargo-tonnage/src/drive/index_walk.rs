@@ -23,9 +23,11 @@ use crate::folder_contents::IndexedEntry;
 use crate::index;
 use crate::index::DirectoryId;
 use crate::index::IndexLookup;
+use crate::output::FolderSizes;
 use crate::output::UnixSeconds;
+use crate::roots;
 
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub(super) struct DirectoryRead {
     pub(super) path:   PathBuf,
     pub(super) handle: FileHandle,
@@ -67,16 +69,22 @@ impl IndexWalk {
         );
     }
 
-    pub(super) fn start(index: &mut IndexRoot, root: FileHandle) -> io::Result<Self> {
+    pub(super) fn restart(&mut self, index: &mut IndexRoot, root: FileHandle) -> io::Result<()> {
         index.restart(root, UnixSeconds::now())?;
-        Ok(Self {
-            pending: vec![DirectoryRead {
-                path:   PathBuf::new(),
-                handle: root,
-                parent: root,
-            }],
-            failed:  FxHashMap::default(),
-        })
+        self.pending.clear();
+        self.pending.push(DirectoryRead {
+            path:   PathBuf::new(),
+            handle: root,
+            parent: root,
+        });
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn start(index: &mut IndexRoot, root: FileHandle) -> io::Result<Self> {
+        let mut walk = Self::default();
+        walk.restart(index, root)?;
+        Ok(walk)
     }
 
     pub(super) fn step(&mut self, index: &mut IndexRoot, drive: &Drive) -> bool {
@@ -169,14 +177,14 @@ impl IndexWalk {
     pub(super) fn retry_failures(&mut self) {
         let start = self.pending.len();
         self.pending
-            .extend(self.failed.drain().map(|(_, failure)| failure.read));
+            .extend(self.failed.values().map(|failure| failure.read.clone()));
         self.pending[start..].sort_unstable_by_key(|read| Reverse(read.path.components().count()));
     }
 
     pub(super) fn result(&self, drive: &Drive) -> Result<(), IndexReadError> {
         self.failed.values().next().map_or(Ok(()), |failure| {
             Err(IndexReadError {
-                path:   drive.path().join(&failure.read.path),
+                path:   roots::join_relative(drive.path(), &failure.read.path),
                 source: Error::new(failure.source.kind(), failure.source.to_string()),
             })
         })
@@ -190,6 +198,17 @@ impl IndexWalk {
             .values()
             .flat_map(|failure| failure.read.path.ancestors().map(Path::to_path_buf))
             .collect()
+    }
+
+    pub(super) fn record_refusals(&self, drive: &Drive, sizes: &mut FolderSizes) {
+        for failure in self.failed.values() {
+            if drive.owns(&failure.read.path) {
+                sizes.refuse(
+                    roots::join_relative(drive.path(), &failure.read.path),
+                    failure.source.to_string(),
+                );
+            }
+        }
     }
 }
 

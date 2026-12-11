@@ -21,6 +21,7 @@ use crate::drive::DriveWake;
 use crate::file_handle::FileHandle;
 use crate::output::FolderSizes;
 use crate::output::SizeSample;
+use crate::roots;
 use crate::roots::Depth;
 
 /// The tracked folders and the directory handles seen since the last move.
@@ -39,28 +40,23 @@ enum DirectoryOwner {
 }
 
 struct TrackedFolder {
-    handle: FileHandle,
-    window: MeasureWindow,
-    work:   FolderWork,
-    last:   SizeSample,
+    handle:   FileHandle,
+    window:   MeasureWindow,
+    work:     FolderWork,
+    last:     SizeSample,
+    refusals: Vec<MeasureReadError>,
 }
 
 enum FolderWork {
     Current,
     Due,
-    Refused(MeasureReadError),
-    Retry(MeasureReadError),
+    Refused,
 }
 
 impl FolderWork {
-    fn dirty(&mut self) {
-        *self = match mem::replace(self, Self::Due) {
-            Self::Refused(error) | Self::Retry(error) => Self::Retry(error),
-            Self::Current | Self::Due => Self::Due,
-        };
-    }
+    const fn dirty(&mut self) { *self = Self::Due; }
 
-    const fn needs_read(&self) -> bool { matches!(self, Self::Due | Self::Retry(_)) }
+    const fn needs_read(&self) -> bool { matches!(self, Self::Due) }
 }
 
 impl TrackedFolder {
@@ -68,6 +64,27 @@ impl TrackedFolder {
         self.work.needs_read()
             && (matches!(pass, MeasurePass::FirstWalkCompletion)
                 || self.window.remaining(now).is_zero())
+    }
+
+    fn record_measure(&mut self, measured: Result<SizeSample, Vec<MeasureReadError>>) {
+        match measured {
+            Ok(sample) => {
+                self.last = sample;
+                self.work = FolderWork::Current;
+                self.refusals.clear();
+            },
+            Err(errors) => {
+                self.work = FolderWork::Refused;
+                // Keep earlier refusals below a folder that this scan could not enter.
+                self.refusals.retain(|earlier| {
+                    errors.iter().any(|blocked| {
+                        earlier.path() != blocked.path()
+                            && earlier.path().starts_with(blocked.path())
+                    })
+                });
+                self.refusals.extend(errors);
+            },
+        }
     }
 }
 
@@ -102,13 +119,19 @@ impl TrackedFolders {
                         continue;
                     },
                     Err(error) => {
-                        let cause = MeasureReadError::new(drive.path().join(&path), error);
+                        let cause =
+                            MeasureReadError::new(roots::join_relative(drive.path(), &path), error);
                         unread_branches.insert(path.clone(), cause);
                     },
                 }
             }
-            let folder = if let Some((previous, folder)) = old.remove(&handle) {
+            let folder = if let Some((previous, mut folder)) = old.remove(&handle) {
                 if previous != path {
+                    let from = roots::join_relative(drive.path(), &previous);
+                    let to = roots::join_relative(drive.path(), &path);
+                    for error in &mut folder.refusals {
+                        error.move_with_folder(&from, &to);
+                    }
                     changed.extend([previous, path.clone()]);
                 }
                 folder
@@ -119,6 +142,7 @@ impl TrackedFolders {
                     window: self.absent_windows.remove(&handle).unwrap_or_default(),
                     work: FolderWork::Due,
                     last: SizeSample::Unread,
+                    refusals: Vec::new(),
                 }
             };
             self.folders.insert(path, folder);
@@ -159,7 +183,12 @@ impl TrackedFolders {
         }
     }
 
-    pub(super) fn invalidate_boundaries(&mut self, before: &[PathBuf], after: &[PathBuf]) {
+    pub(super) fn invalidate_boundaries(
+        &mut self,
+        root: &Path,
+        before: &[PathBuf],
+        after: &[PathBuf],
+    ) {
         if before == after {
             return;
         }
@@ -171,8 +200,15 @@ impl TrackedFolders {
                 }
                 return false;
             }
+            folder.refusals.retain(|error| {
+                error.path().strip_prefix(root).is_ok_and(|relative| {
+                    !after.iter().any(|excluded| relative.starts_with(excluded))
+                })
+            });
             true
         });
+        self.unread_branches
+            .retain(|path, _| !after.iter().any(|excluded| path.starts_with(excluded)));
         let changed = before
             .iter()
             .filter(|path| !after.contains(path))
@@ -253,6 +289,15 @@ impl TrackedFolders {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn retry_folder(&mut self, path: &Path) -> bool {
+        if let Some(folder) = self.folders.get_mut(path) {
+            folder.work.dirty();
+            return true;
+        }
+        false
+    }
+
     pub(super) fn next_wake(&self, now: Instant) -> DriveWake {
         self.folders
             .values()
@@ -285,35 +330,26 @@ impl TrackedFolders {
             let measured = scan::measure(drive, path);
             let cpu = schedule::processor_time()?.saturating_sub(start);
             folder.window.record(Instant::now(), cpu, limits);
-            folder.work = match measured {
-                Ok(sample) => {
-                    folder.last = sample;
-                    FolderWork::Current
-                },
-                Err(error) => FolderWork::Refused(error),
-            };
+            folder.record_measure(measured);
         }
         Ok(())
     }
 
-    pub(super) fn refusal(&self) -> Option<&MeasureReadError> {
-        self.unread_branches.values().next().or_else(|| {
-            self.folders.values().find_map(|folder| match &folder.work {
-                FolderWork::Refused(error) | FolderWork::Retry(error) => Some(error),
-                FolderWork::Due | FolderWork::Current => None,
-            })
-        })
+    fn refusals(&self) -> impl Iterator<Item = &MeasureReadError> {
+        self.unread_branches
+            .values()
+            .chain(self.folders.values().flat_map(|folder| &folder.refusals))
     }
+
+    pub(super) fn refusal(&self) -> Option<&MeasureReadError> { self.refusals().next() }
 
     pub(super) fn sizes(&self, root: &Path) -> FolderSizes {
         let mut sizes = FolderSizes::unread(root);
         for (path, folder) in &self.folders {
-            let absolute = if path.as_os_str().is_empty() {
-                root.to_path_buf()
-            } else {
-                root.join(path)
-            };
-            sizes.set(absolute, folder.last.clone());
+            sizes.set(roots::join_relative(root, path), folder.last.clone());
+        }
+        for error in self.refusals() {
+            error.record(&mut sizes);
         }
         sizes
     }
@@ -333,6 +369,7 @@ mod tests {
     use std::time::Instant;
 
     use super::MeasurePass;
+    use super::MeasureReadError;
     use super::TrackedFolders;
     use crate::drive::Drive;
     use crate::drive::DriveWake;
@@ -416,6 +453,42 @@ mod tests {
                 assert_eq!(recovered.get(&unseen), FolderSampleLookup::OutsideReport);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_measure_records_each_refusal_below_the_sample_depth() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let drive = Drive::folder(root.path())?;
+        let limits = MeasureLimits::new(Duration::from_nanos(1), 1.0)?;
+        let paths = ["one/blocked", "two/blocked"];
+        for name in paths {
+            let path = root.path().join(name);
+            fs::create_dir_all(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000))?;
+        }
+        let mut folders = TrackedFolders::default();
+        folders.discover(&drive, Depth::Root)?;
+        folders.scan_due(
+            &drive,
+            Depth::Root,
+            limits,
+            MeasurePass::FirstWalkCompletion,
+        )?;
+        for name in paths {
+            fs::set_permissions(root.path().join(name), fs::Permissions::from_mode(0o700))?;
+        }
+        let mut failures: Vec<_> = folders.refusals().map(MeasureReadError::path).collect();
+        failures.sort_unstable();
+        assert_eq!(failures, paths.map(|name| root.path().join(name)));
+        folders.dirty_all();
+        folders.scan_due(
+            &drive,
+            Depth::Root,
+            limits,
+            MeasurePass::FirstWalkCompletion,
+        )?;
+        assert!(folders.refusal().is_none());
         Ok(())
     }
 

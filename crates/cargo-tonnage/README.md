@@ -15,7 +15,9 @@ control socket has mode `0600`.
 
 ## Configuration
 
-Set each key. Use absolute paths and positive times in seconds. The time keys accept fractional seconds.
+Set each key. Use absolute paths and positive times in seconds. The time
+keys accept fractional seconds. Set `refresh_seconds` to at least
+`settle_seconds`.
 
 ```toml
 settle_seconds = 2
@@ -80,7 +82,13 @@ and at the refresh time. The settle time is the minimum time between writes.
       "folders": {
         "/build": {"bytes": 3100000000000, "measured_at": 1796170000},
         "/build/hana": {"bytes": 900000000000, "measured_at": 1796170000}
-      }
+      },
+      "folder_samples": {
+        "2f6275696c64": {"bytes": 3100000000000, "measured_at": 1796170000},
+        "2f6275696c642f68616e61": {"bytes": 900000000000, "measured_at": 1796170000}
+      },
+      "refusals": [],
+      "attempt_id": 1
     }
   ]
 }
@@ -88,9 +96,27 @@ and at the refresh time. The settle time is the minimum time between writes.
 
 Each root reports `walking`, `ready`, or `error`. The field `walked_at` gives
 the time of the last successful walk. It is null before the first success.
-Each folder has a size and a sample time. The sample time is null until the
-service reads the folder. Paths that contain invalid UTF-8 use replacement
+
+Each root has an unsigned 64-bit integer `attempt_id`. The first walk in each
+service run has ID 1. Each rewalk increases the ID by one when it starts.
+A failed walk keeps its ID in the error report. A request refused before the
+walk starts leaves the ID unchanged. A publication without a new walk keeps
+the same ID. A service restart starts the sequence at 1 for each root.
+
+Each folder has a size and a sample time. An unread sample has zero bytes
+and a null sample time. A measured zero has a sample time. A folder outside
+the report has no entry. Paths that contain invalid UTF-8 use replacement
 characters.
+
+`folder_samples` uses lowercase hexadecimal path bytes as keys. Use these keys
+when display names can refer to more than one folder.
+`refusals` lists the failed reads owned by the root. Each entry has a display
+`path`, a hexadecimal `path_bytes` value, and a `cause`.
+A refusal can name a folder below the sample depth. Each scan keeps its own
+failures until it can read the affected paths. The report lists each failed
+path once, even if several scans fail on that path. A successful child scan
+cannot clear a refusal from a parent scan. The root's `error` can also describe
+a watch failure or a nested root error.
 
 ## Sizes and limits
 
@@ -112,7 +138,6 @@ changes. A successful parent read removes a missing folder from the report.
 A refused parent read keeps the last known children.
 During a change in root ownership, the service keeps the last published size
 until it has a sample for the new layout.
-A failed containment probe on the same filesystem reports an error.
 A root without file handles reports its own error when no other root shares
 its filesystem.
 A deleted open file can still take space. The service stops counting it after its last
@@ -153,6 +178,17 @@ A refused folder read gives the path. Other tracked folders continue to update
 in measure mode. The next change or rewalk retries the refused folder and checks
 for its tracked descendants. Run `cargo tonnage rewalk --root <path>` to retry
 after you correct the cause. A rewalk also retries a failed watch.
+
+A failed containment probe reports `cannot determine if <inner> is inside <outer>`
+and gives the cause. At startup, the service exits before it writes a sizes file.
+Correct the root paths, mount layout, or access in the diagnostic. Then start the
+service again.
+
+During a rewalk, the command prints the probe failure on stderr and exits 1.
+If a worker refuses the request, stderr gives `the thread of root <path> stopped`.
+The service keeps the active layout and its last samples after either failure.
+Correct the cause and retry the rewalk. Restart the service to replace a stopped
+worker.
 
 The first measure walk can do two immediate passes for changes that arrive during
 the walk. The worker accepts rewalks between those passes. Later measures wait

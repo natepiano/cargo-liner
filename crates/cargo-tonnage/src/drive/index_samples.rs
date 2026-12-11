@@ -7,7 +7,9 @@ use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use rustix::fs::Dev;
 
+use super::Drive;
 use super::index_root::IndexRoot;
+use super::index_walk::IndexWalk;
 use super::worker::Reporter;
 use super::worker::Stopped;
 use crate::file_handle::FileHandle;
@@ -20,6 +22,7 @@ use crate::output::FolderSizes;
 use crate::output::IndexFolder;
 use crate::output::IndexProgress;
 use crate::output::SizeSample;
+use crate::roots;
 
 #[derive(Clone, Copy)]
 pub(super) enum IndexRead<'a> {
@@ -69,12 +72,17 @@ impl IndexSamples {
         &self,
         reporter: &Reporter,
         state: DriveState,
+        drive: &Drive,
+        walk: &IndexWalk,
     ) -> Result<(), Stopped> {
-        match &self.drained {
-            Some(last) => {
-                reporter.send_with_exclusions(state, last.folders.clone(), &last.excluded)
-            },
-            None => reporter.send(state, FolderSizes::unread_index(&reporter.mount)),
+        if let Some(last) = &self.drained {
+            let mut folders = last.folders.clone();
+            walk.record_refusals(drive, &mut folders);
+            reporter.send_with_exclusions(state, folders, &last.excluded)
+        } else {
+            let mut folders = FolderSizes::unread_index(&reporter.mount);
+            walk.record_refusals(drive, &mut folders);
+            reporter.send(state, folders)
         }
     }
 
@@ -93,7 +101,7 @@ impl IndexSamples {
             if excluded.iter().any(|child| relative.starts_with(child)) {
                 continue;
             }
-            let path = reporter.mount.join(relative);
+            let path = roots::join_relative(&reporter.mount, relative);
             let folder = IndexFolder {
                 device: self.device,
                 handle: entry.handle,

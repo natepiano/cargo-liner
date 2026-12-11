@@ -36,6 +36,10 @@ use rustix::io::Errno;
 use rustix::mount::OpenTreeFlags;
 use rustix::mount::open_tree;
 
+#[cfg(test)]
+use self::index_root::IndexRoot;
+#[cfg(test)]
+use self::index_walk::IndexWalk;
 pub(crate) use self::open_drive::DriveWake;
 pub(crate) use self::worker::DriveCommand;
 pub(crate) use self::worker::DriveWork;
@@ -50,6 +54,10 @@ use crate::folder_contents::Subfolder;
 use crate::follow::DriveWatch;
 use crate::follow::FilesystemWatches;
 use crate::follow::WatchFailure;
+#[cfg(test)]
+use crate::output::FolderSizes;
+#[cfg(test)]
+use crate::roots::Depth;
 
 /// A drive, open at its root folder.
 pub(crate) struct Drive {
@@ -107,6 +115,13 @@ impl Drive {
     fn folder_fixture(path: &Path) -> io::Result<Self> {
         let mut drive = Self::folder(path)?;
         drive.path_source = PathSource::Fixture;
+        Ok(drive)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn folder_with_report_path(folder: &Path, root: &Path) -> io::Result<Self> {
+        let mut drive = Self::folder(folder)?;
+        drive.mount = root.to_path_buf();
         Ok(drive)
     }
 
@@ -238,6 +253,21 @@ impl Drive {
             resolve,
         )
     }
+}
+
+#[cfg(test)]
+pub(crate) fn read_refused_root(drive: &Drive, depth: Depth) -> io::Result<(FolderSizes, String)> {
+    let mut folders = FolderSizes::unread_index(drive.path());
+    let handle = drive.root_handle()?;
+    let mut index = IndexRoot::new(handle, depth)?;
+    let mut walk = IndexWalk::start(&mut index, handle)?;
+    walk.finish(&mut index, drive);
+    let error = walk
+        .result(drive)
+        .err()
+        .ok_or_else(|| Error::other("the index read did not fail"))?;
+    walk.record_refusals(drive, &mut folders);
+    Ok((folders, error.to_string()))
 }
 
 /// Open the configured directory without following symbolic links.

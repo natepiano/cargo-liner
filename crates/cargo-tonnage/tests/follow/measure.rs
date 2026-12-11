@@ -2,8 +2,10 @@
 
 use std::cell::Cell;
 use std::fs;
+use std::fs::File;
 use std::fs::OpenOptions;
 use std::os::unix::fs::FileExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -63,6 +65,14 @@ fn a_failed_containment_probe_reports_an_error() {
     namespace_test::in_namespace(
         "measure::a_failed_containment_probe_reports_an_error",
         failed_containment_probe,
+    );
+}
+
+#[test]
+fn a_failed_rewalk_probe_keeps_the_healthy_report() {
+    namespace_test::in_namespace(
+        "measure::a_failed_rewalk_probe_keeps_the_healthy_report",
+        failed_rewalk_probe,
     );
 }
 
@@ -246,7 +256,27 @@ fn rewalk_root(mode: &str) {
             .contains("symbolic link")
     );
 
-    for file_size in [4096, 16_384] {
+    let missing_root = drive(&initial, 1);
+    assert_eq!(missing_root["attempt_id"], 1);
+    for attempt in [2, 3] {
+        request_rewalk(&paths, &inner);
+        let refused = wait_for(&paths, &mut service, |report| {
+            drive(report, 1)["attempt_id"] == attempt
+        });
+        let root = drive(&refused, 1);
+        assert_eq!(root["state"], "error");
+        assert_eq!(root["error"], missing_root["error"]);
+        assert_eq!(
+            drive(&refused, 0)["attempt_id"],
+            drive(&initial, 0)["attempt_id"]
+        );
+        assert_eq!(
+            drive(&refused, 2)["attempt_id"],
+            drive(&initial, 2)["attempt_id"]
+        );
+    }
+
+    for (file_size, attempt) in [(4096, 4), (16_384, 5)] {
         fs::create_dir(&inner).expect("create the configured root");
         write(&inner.join("file"), file_size);
         request_rewalk(&paths, &inner);
@@ -255,6 +285,7 @@ fn rewalk_root(mode: &str) {
                 && drive(report, 1)["state"] == "ready"
                 && bytes(drive(report, 1), &inner) == file_size as u64
         });
+        assert_eq!(drive(&settled, 1)["attempt_id"], attempt);
         assert_eq!(bytes(drive(&settled, 0), &outer), du(&outer));
         assert!(sample(drive(&settled, 0), &inner).is_null());
         if file_size == 4096 {
@@ -520,6 +551,79 @@ fn failed_containment_probe() {
     assert!(error.contains(&outer.display().to_string()), "{error}");
     assert!(error.contains(&alias.display().to_string()), "{error}");
     assert!(error.contains("Input/output error"), "{error}");
+    assert!(!paths.sizes_path().exists());
+}
+
+fn failed_rewalk_probe() {
+    let paths = ServicePaths::new();
+    let _mounted = namespace_filesystem(&paths);
+    let outer = paths.drive.join("outer");
+    let physical = outer.join("nested");
+    let alias = paths.drive.join("alias");
+    fs::create_dir_all(&physical).expect("create the nested root");
+    fs::write(physical.join("data"), [1; 4096]).expect("allocate blocks in the nested root");
+    fs::create_dir(&alias).expect("create the bind point");
+    mount::mount_bind(&physical, &alias).expect("bind the nested root");
+    let _bound = Tmpfs(&alias);
+    let mut config = paths.settings(1);
+    config[0].1 = format!(
+        r#"[{{path = {}, depth = 1, follow = "measure"}}, {{path = {}, depth = 0, follow = "index"}}]"#,
+        serde_json::to_string(&outer).expect("quote the outer root"),
+        serde_json::to_string(&alias).expect("quote the bind mount"),
+    );
+    "0.04".clone_into(&mut config[1].1);
+    "1.0".clone_into(&mut config[2].1);
+    "0.04".clone_into(&mut config[3].1);
+    "0.04".clone_into(&mut config[4].1);
+    paths.write_settings(&config);
+    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let healthy = observe(&paths, &mut service, |report| {
+        drive(report, 0)["state"] == "ready" && drive(report, 1)["state"] == "ready"
+    });
+    assert_eq!(bytes(drive(&healthy, 0), &outer), du(&outer));
+    assert!(sample(drive(&healthy, 0), &physical).is_null());
+
+    // The bind alias still names the folder below the new mount.
+    let cover = Tmpfs::mount(&physical);
+    let (status, error) =
+        support::exit_output(paths.command(&["rewalk"]).arg("--root").arg(&outer));
+    assert_eq!(status.code(), Some(1), "{error}");
+    assert_eq!(error.lines().count(), 1, "{error}");
+    assert!(error.contains("cannot determine if"), "{error}");
+    assert!(error.contains(&outer.display().to_string()), "{error}");
+    assert!(error.contains(&alias.display().to_string()), "{error}");
+    assert!(error.contains("Invalid cross-device link"), "{error}");
+    let report = paths.read_sizes().expect("read the report after refusal");
+    assert_eq!(report["roots"], healthy["roots"]);
+    assert!(service.exited().is_none());
+    let old = File::open(paths.sizes_path()).expect("open the report after refusal");
+    let inode = old.metadata().expect("read the report inode").ino();
+    let later: Value = support::within_response_limit("publish again after the refusal", || {
+        assert!(service.exited().is_none());
+        let current = File::open(paths.sizes_path()).ok()?;
+        if current.metadata().ok()?.ino() == inode {
+            return None;
+        }
+        Some(serde_json::from_reader(current).expect("read the later report"))
+    });
+    assert_eq!(later["roots"], healthy["roots"]);
+
+    drop(cover);
+    let moved = outer.join("moved");
+    fs::rename(&physical, &moved).expect("move the folder that the alias names");
+    fs::create_dir(&physical).expect("create a folder at the old path");
+    fs::write(physical.join("new"), [2; 8192]).expect("allocate blocks in the new folder");
+    let wanted = du(&physical);
+    request_rewalk(&paths, &outer);
+    let restored = observe(&paths, &mut service, |report| {
+        drive(report, 0)["state"] == "ready"
+            && bytes(drive(report, 0), &physical) == wanted
+            && sample(drive(report, 0), &moved).is_null()
+            && drive(report, 1)["state"] == "ready"
+    });
+    assert!(sample(drive(&restored, 0), &moved).is_null());
+    assert_eq!(bytes(drive(&restored, 0), &outer), du(&outer));
+    assert_eq!(bytes(drive(&restored, 1), &alias), du(&moved));
 }
 
 fn worker_limits() {

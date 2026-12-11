@@ -14,7 +14,9 @@ use crate::file_handle::FileHandle;
 use crate::folder_contents::FolderContents;
 #[cfg(test)]
 use crate::index;
+use crate::output::FolderSizes;
 use crate::output::SizeSample;
+use crate::roots;
 
 /// A read that could not measure a folder.
 #[derive(Debug, thiserror::Error)]
@@ -26,6 +28,18 @@ pub(super) struct MeasureReadError {
 
 impl MeasureReadError {
     pub(super) const fn new(path: PathBuf, source: Error) -> Self { Self { path, source } }
+
+    pub(super) fn path(&self) -> &Path { &self.path }
+
+    pub(super) fn move_with_folder(&mut self, from: &Path, to: &Path) {
+        if let Ok(relative) = self.path.strip_prefix(from) {
+            self.path = roots::join_relative(to, relative);
+        }
+    }
+
+    pub(super) fn record(&self, sizes: &mut FolderSizes) {
+        sizes.refuse(self.path.clone(), self.source.to_string());
+    }
 
     pub(super) fn disappeared(&self) -> bool {
         matches!(
@@ -117,17 +131,21 @@ impl fmt::Debug for Allocation {
 fn read_folder(drive: &Drive, path: &Path) -> Result<FolderContents, MeasureReadError> {
     drive
         .read_size(path)
-        .map_err(|source| MeasureReadError::new(drive.path().join(path), source))
+        .map_err(|source| MeasureReadError::new(roots::join_relative(drive.path(), path), source))
 }
 
-pub(super) fn measure(drive: &Drive, path: &Path) -> Result<SizeSample, MeasureReadError> {
+pub(super) fn measure(drive: &Drive, path: &Path) -> Result<SizeSample, Vec<MeasureReadError>> {
     let mut allocation = Allocation::default();
+    let mut refusals = Vec::new();
     let mut pending = vec![path.to_path_buf()];
     while let Some(folder) = pending.pop() {
         let contents = match read_folder(drive, &folder) {
             Ok(contents) => contents,
             Err(error) if error.disappeared() && folder != path => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                refusals.push(error);
+                continue;
+            },
         };
         allocation.own += contents.own_bytes;
         allocation.linked.extend(
@@ -143,5 +161,32 @@ pub(super) fn measure(drive: &Drive, path: &Path) -> Result<SizeSample, MeasureR
                 .map(|child| folder.join(&*child.name)),
         );
     }
-    Ok(SizeSample::measured(allocation))
+    if refusals.is_empty() {
+        Ok(SizeSample::measured(allocation))
+    } else {
+        Err(refusals)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::io::Error;
+    use std::io::ErrorKind;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    use super::MeasureReadError;
+
+    #[test]
+    fn a_moved_refusal_keeps_the_exact_folder_path() {
+        let former = Path::new("/build/former");
+        let moved = Path::new(OsStr::from_bytes(b"/build/moved-\xff"));
+        let mut refusal = MeasureReadError::new(
+            former.to_path_buf(),
+            Error::from(ErrorKind::PermissionDenied),
+        );
+        refusal.move_with_folder(former, moved);
+        assert_eq!(refusal.path().as_os_str(), moved.as_os_str());
+    }
 }

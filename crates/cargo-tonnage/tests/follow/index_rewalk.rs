@@ -356,6 +356,7 @@ fn a_failed_ownership_rewalk_keeps_the_du_total() -> anyhow::Result<()> {
     assert!(matches!(complete.state, DriveState::Ready(_)));
     let at = UnixSeconds::now();
     let nested_report = |state, folders| DriveReport {
+        attempt_id: 1,
         state,
         folders,
         depth: Depth::Root,

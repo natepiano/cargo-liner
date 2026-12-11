@@ -7,6 +7,8 @@ use serde::Serializer;
 
 use super::FolderSizes;
 use super::UnixSeconds;
+use super::folder_sizes::ExactSamples;
+use super::folder_sizes::Refusals;
 use crate::roots::Depth;
 use crate::roots::FollowMode;
 use crate::text;
@@ -14,22 +16,26 @@ use crate::text;
 /// The report of one drive in the sizes file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DriveReport {
-    pub(crate) depth:   Depth,
-    pub(crate) follow:  FollowMode,
-    pub(crate) state:   DriveState,
-    pub(crate) folders: FolderSizes,
+    pub(crate) depth:      Depth,
+    pub(crate) follow:     FollowMode,
+    pub(crate) state:      DriveState,
+    pub(crate) folders:    FolderSizes,
+    pub(crate) attempt_id: u64,
 }
 
 /// A [`DriveReport`] in the field order of the sizes file.
 #[derive(Serialize)]
 struct DriveRecord<'a> {
-    path:      Cow<'a, str>,
-    depth:     Depth,
-    follow:    FollowMode,
-    state:     StateName,
-    walked_at: Option<UnixSeconds>,
-    error:     Option<&'a str>,
-    folders:   &'a FolderSizes,
+    path:           Cow<'a, str>,
+    depth:          Depth,
+    follow:         FollowMode,
+    state:          StateName,
+    walked_at:      Option<UnixSeconds>,
+    error:          Option<&'a str>,
+    folders:        &'a FolderSizes,
+    folder_samples: ExactSamples<'a>,
+    refusals:       Refusals<'a>,
+    attempt_id:     u64,
 }
 
 impl Serialize for DriveReport {
@@ -56,6 +62,9 @@ impl Serialize for DriveReport {
             walked_at,
             error,
             folders: &self.folders,
+            folder_samples: ExactSamples(&self.folders),
+            refusals: Refusals(&self.folders),
+            attempt_id: self.attempt_id,
         }
         .serialize(serializer)
     }
@@ -157,10 +166,11 @@ mod tests {
     fn the_root_is_reported_before_its_first_read() -> Result<(), Error> {
         let path = Path::new("/build");
         let report = DriveReport {
-            depth:   Depth::Root,
-            follow:  FollowMode::Index,
-            state:   DriveState::FirstWalk,
-            folders: FolderSizes::unread_index(path),
+            attempt_id: 1,
+            depth:      Depth::Root,
+            follow:     FollowMode::Index,
+            state:      DriveState::FirstWalk,
+            folders:    FolderSizes::unread_index(path),
         };
         let text = serde_json::to_string(&report)?;
         assert!(
@@ -210,10 +220,11 @@ mod tests {
     fn a_name_that_is_not_utf8_has_replacement_characters() -> Result<(), Error> {
         let mount = PathBuf::from(OsStr::from_bytes(b"/b\xffd"));
         let report = DriveReport {
-            depth:   Depth::Root,
-            follow:  FollowMode::Index,
-            folders: FolderSizes::unread(&mount),
-            state:   DriveState::FirstWalk,
+            attempt_id: 1,
+            depth:      Depth::Root,
+            follow:     FollowMode::Index,
+            folders:    FolderSizes::unread(&mount),
+            state:      DriveState::FirstWalk,
         };
         let text = serde_json::to_string(&report)?;
         assert!(text.contains("\"path\":\"/b\u{fffd}d\""), "{text}");

@@ -5,6 +5,10 @@ use serde::Serialize;
 use super::DriveReport;
 use crate::constants::SIZES_FILE_VERSION;
 
+#[cfg(test)]
+#[path = "../../tests/follow/refusal_report.rs"]
+mod refusal_report;
+
 /// The sizes file.
 #[derive(Serialize)]
 pub(super) struct SizesFile<'a> {
@@ -72,6 +76,7 @@ mod tests {
         folders.set(mount.join("hana"), SizeSample::indexed(900, measured_at));
         folders.set(mount, SizeSample::indexed(3_100, measured_at));
         DriveReport {
+            attempt_id: 1,
             depth: Depth::Children,
             follow: FollowMode::Index,
             state,
@@ -91,7 +96,10 @@ mod tests {
                 r#"{{"version":2,"host":"natedev","updated_at":1796170000,"#,
                 r#""roots":[{{"path":"/build","depth":1,"follow":"index",{}"#,
                 r#","folders":{{"/build":{{"bytes":3100,"measured_at":1796169500}},"#,
-                r#""/build/hana":{{"bytes":900,"measured_at":1796169500}}}}}}]}}"#,
+                r#""/build/hana":{{"bytes":900,"measured_at":1796169500}}}},"#,
+                r#""folder_samples":{{"2f6275696c64":{{"bytes":3100,"measured_at":1796169500}},"#,
+                r#""2f6275696c642f68616e61":{{"bytes":900,"measured_at":1796169500}}}},"#,
+                r#""refusals":[],"attempt_id":1}}]}}"#,
             ),
             drive
         )

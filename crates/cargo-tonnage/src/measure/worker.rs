@@ -114,7 +114,7 @@ impl MeasureWorker {
     }
 
     pub(crate) fn run(mut self, received: &Receiver<DriveCommand>) {
-        let mut result = self.rewalk();
+        let mut result = self.walk();
         loop {
             let (wake, pass) = match result {
                 Err(Stopped) => return,
@@ -155,7 +155,7 @@ impl MeasureWorker {
                 ..
             } => folders,
         };
-        folders.invalidate_boundaries(&self.reporter.excluded, &excluded);
+        folders.invalidate_boundaries(&self.reporter.mount, &self.reporter.excluded, &excluded);
         self.reporter.excluded = excluded;
     }
 
@@ -167,6 +167,11 @@ impl MeasureWorker {
     }
 
     fn rewalk(&mut self) -> Result<MeasureStep, Stopped> {
+        self.reporter.start_attempt()?;
+        self.walk()
+    }
+
+    fn walk(&mut self) -> Result<MeasureStep, Stopped> {
         // Subscribe the new view before dropping the old subscription.
         let opened = self.open();
         let old = std::mem::replace(
@@ -345,5 +350,131 @@ impl OpenMeasure {
             ChangeBatch::Empty => (),
         }
         Ok(Changes::Applied)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::Weak;
+    use std::time::Duration;
+    use std::time::SystemTime;
+
+    use serde_json::Value;
+
+    use super::MeasureProgress;
+    use super::MeasureSession;
+    use super::MeasureWorker;
+    use super::OpenMeasure;
+    use crate::drive::Drive;
+    use crate::drive::Reporter;
+    use crate::follow::DriveWatch;
+    use crate::follow::FilesystemWatches;
+    use crate::measure::MeasureLimits;
+    use crate::measure::tracked::MeasurePass;
+    use crate::measure::tracked::TrackedFolders;
+    use crate::output::UnixSeconds;
+    use crate::roots::Depth;
+
+    #[test]
+    fn a_child_retry_keeps_the_parent_refusal_until_the_parent_measures() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = directory.path();
+        let child = parent.join("child");
+        let depth = Depth::Children;
+        let limits = MeasureLimits::new(Duration::from_nanos(1), 1.0)?;
+        let pass = MeasurePass::FirstWalkCompletion;
+        fs::create_dir(&child)?;
+        let drive = Drive::folder(parent)?;
+        let mut folders = TrackedFolders::default();
+        folders.discover(&drive, depth)?;
+        folders.scan_due(&drive, depth, limits, pass)?;
+        let last_walk = UnixSeconds::from(SystemTime::UNIX_EPOCH);
+        let (reporter, reports) = Reporter::measure_fixture(parent.to_path_buf(), depth);
+        let mut worker = MeasureWorker::new(
+            reporter,
+            limits,
+            Duration::ZERO,
+            depth,
+            FilesystemWatches::default(),
+            Weak::new(),
+        );
+        let (parent_name, child_name) = (parent.to_string_lossy(), child.to_string_lossy());
+        let next_report =
+            || -> anyhow::Result<Value> { Ok(serde_json::to_value(reports.try_recv()?.report)?) };
+        let initial = serde_json::to_value(folders.sizes(parent))?;
+
+        fs::write(child.join("file"), [1; 8192])?;
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o000))?;
+        folders.dirty_all();
+        worker.session = MeasureSession::Open {
+            root:     OpenMeasure {
+                drive,
+                watch: DriveWatch::test(),
+                folders,
+            },
+            progress: MeasureProgress::Rewalking(last_walk),
+        };
+        let result = worker.step(pass);
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o700))?;
+        assert!(result.is_ok());
+        let refused = next_report()?;
+        assert_eq!(refused["state"], "error");
+        assert_eq!(refused["walked_at"], serde_json::to_value(last_walk)?);
+        let refusals = refused["refusals"].as_array().expect("read the refusals");
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0]["path"], child_name.as_ref());
+
+        retry(&mut worker, Path::new("child"), pass);
+        let child_recovered = next_report()?;
+        assert_eq!(child_recovered["state"], "error");
+        assert_eq!(child_recovered["walked_at"], refused["walked_at"]);
+        assert_eq!(child_recovered["refusals"], refused["refusals"]);
+        assert_eq!(
+            child_recovered["folders"][parent_name.as_ref()],
+            initial[parent_name.as_ref()]
+        );
+        assert_ne!(
+            child_recovered["folders"][child_name.as_ref()]["bytes"],
+            initial[child_name.as_ref()]["bytes"]
+        );
+
+        retry(&mut worker, Path::new(""), pass);
+        let parent_recovered = next_report()?;
+        assert_eq!(parent_recovered["state"], "ready");
+        assert_ne!(parent_recovered["walked_at"], refused["walked_at"]);
+        assert!(
+            parent_recovered["refusals"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
+        let new_parent = &parent_recovered["folders"][parent_name.as_ref()]["bytes"];
+        let old_parent = initial[parent_name.as_ref()]["bytes"]
+            .as_u64()
+            .expect("read the initial parent size");
+        let old_child = initial[child_name.as_ref()]["bytes"]
+            .as_u64()
+            .expect("read the initial child size");
+        let new_child = child_recovered["folders"][child_name.as_ref()]["bytes"]
+            .as_u64()
+            .expect("read the new child size");
+        assert_eq!(*new_parent, old_parent + new_child - old_child);
+        Ok(())
+    }
+
+    fn retry(worker: &mut MeasureWorker, path: &Path, pass: MeasurePass) {
+        let folders = match &mut worker.session {
+            MeasureSession::Open { root, .. } => Some(&mut root.folders),
+            MeasureSession::Closed { .. } => None,
+        }
+        .expect("the measure root is open");
+        assert!(folders.retry_folder(path));
+        assert!(worker.step(pass).is_ok());
     }
 }

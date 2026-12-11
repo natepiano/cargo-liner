@@ -11,10 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A compact inode index for roots with `follow = "index"`.
 - A memory test for the `/build` index and rewalk.
-
-- A folder tree and a fanotify watch that update allocated sizes after a walk.
 - Tracked roots with a configured depth and a choice of index or measure mode.
 - A time limit and a processor share limit for each tracked folder in measure mode.
+- Exact folder sample paths and a list of refused reads in `sizes.json`.
+- A per-root `attempt_id` in version 2 of `sizes.json`.
 
 ### Changed
 

@@ -124,13 +124,14 @@ impl Publisher {
                         .apply_index_layout(&self.excluded[index], &excluded);
                 },
                 FollowMode::Measure => {
-                    report.folders = FolderSizes::unread(report.folders.path());
+                    report.folders.clear_samples();
                 },
             }
             if !matches!(report.state, DriveState::Error { .. }) {
                 report.state = DriveState::walking(history);
             }
         }
+        report.folders.retain_owned_refusals(&excluded);
         for (child, relative) in layout.children(index) {
             let child = self.aggregate(layout, child);
             if let DriveState::Error { message, .. } = child.state
@@ -342,6 +343,7 @@ mod tests {
             let mut folders = FolderSizes::unread(path);
             folders.set(path.to_path_buf(), sample);
             DriveReport {
+                attempt_id: 1,
                 depth: Depth::Root,
                 follow: FollowMode::Measure,
                 state,
@@ -368,9 +370,19 @@ mod tests {
             DriveState::Rewalking(at)
         );
         publisher.drives[1].state = DriveState::error("read refused", WalkHistory::NeverCompleted);
+        publisher.drives[1]
+            .folders
+            .refuse(inner.join("denied"), "Permission denied".to_owned());
         let aggregate = publisher.aggregate(&layout, 0);
         assert!(matches!(aggregate.state, DriveState::Error { message, .. }
             if message.contains(&inner.display().to_string()) && message.contains("read refused")));
+        let parent = serde_json::to_value(publisher.aggregate(&layout, 0))?;
+        let child = serde_json::to_value(publisher.aggregate(&layout, 1))?;
+        assert!(parent["refusals"].as_array().is_some_and(Vec::is_empty));
+        assert_eq!(
+            child["refusals"][0]["path"],
+            inner.join("denied").to_string_lossy().as_ref()
+        );
         publisher.drives[1] = report(&inner, DriveState::Ready(at), SizeSample::indexed(8192, at));
         let aggregate = publisher.aggregate(&layout, 0);
         assert_eq!(aggregate.state, DriveState::Ready(at));
@@ -524,10 +536,11 @@ mod tests {
             samples.set(path, SizeSample::indexed(bytes, at));
         }
         vec![DriveReport {
-            depth:   Depth::Children,
-            follow:  FollowMode::Index,
-            state:   DriveState::FirstWalk,
-            folders: samples,
+            attempt_id: 1,
+            depth:      Depth::Children,
+            follow:     FollowMode::Index,
+            state:      DriveState::FirstWalk,
+            folders:    samples,
         }]
     }
 
@@ -624,6 +637,7 @@ mod tests {
             let (sender, updates) = mpsc::channel();
             scope.spawn(move || publisher.run(&updates));
             let (_, initial) = read_publication(&path, refresh, |_, _| true);
+            assert_eq!(initial["roots"][0]["attempt_id"], 1);
             assert_eq!(
                 initial["roots"][0]["folders"]["/build"]["bytes"],
                 1_u64 << 30
@@ -645,6 +659,7 @@ mod tests {
                 read_publication(&path, Duration::from_millis(150), |_, value| {
                     value["roots"][0]["folders"]["/build"]["bytes"] == 2_u64 << 30
                 });
+            assert_eq!(changed["roots"][0]["attempt_id"], 1);
             send_report();
             let changed_inode = changed_file
                 .metadata()
@@ -655,6 +670,7 @@ mod tests {
             });
             assert!(sent.elapsed() >= refresh);
             assert_eq!(refreshed["roots"], changed["roots"]);
+            assert_eq!(refreshed["roots"][0]["attempt_id"], 1);
             drop(sender);
             drop(changed_file);
         });

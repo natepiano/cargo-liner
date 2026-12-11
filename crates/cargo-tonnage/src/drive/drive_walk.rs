@@ -51,17 +51,17 @@ pub(super) struct DriveWalk<'a> {
 }
 
 impl DriveWalk<'_> {
-    pub(super) fn run(&mut self) -> Result<IndexWalk, WalkInterrupted> {
+    pub(super) fn run(&mut self, walk: &mut IndexWalk) -> Result<(), WalkInterrupted> {
         let root = self.drive.root_handle().map_err(WalkInterrupted::Read)?;
-        let mut walk = IndexWalk::start(self.index, root).map_err(WalkInterrupted::Read)?;
+        walk.restart(self.index, root)
+            .map_err(WalkInterrupted::Read)?;
         let mut last_report = Instant::now();
         #[cfg(test)]
         rewalk_test::pause(self.history, |pauses| &pauses.before_root);
-        self.scan(&mut walk, &mut last_report)?;
+        self.scan(walk, &mut last_report)?;
         walk.retry_failures();
-        self.scan(&mut walk, &mut last_report)?;
-        self.apply(&mut walk, self.watch.drain())?;
-        Ok(walk)
+        self.scan(walk, &mut last_report)?;
+        self.apply(walk, self.watch.drain())
     }
 
     fn scan(
@@ -72,9 +72,10 @@ impl DriveWalk<'_> {
         while walk.step(self.index, self.drive) {
             let now = Instant::now();
             if follow::settle_remaining(*last_report, now, self.settle).is_zero() {
-                let folders = self
-                    .samples
-                    .report(self.reporter, self.index, IndexRead::Walking);
+                let mut folders =
+                    self.samples
+                        .report(self.reporter, self.index, IndexRead::Walking);
+                walk.record_refusals(self.drive, &mut folders);
                 self.reporter
                     .send(DriveState::walking(self.history), folders)
                     .map_err(|Stopped| WalkInterrupted::Stopped)?;

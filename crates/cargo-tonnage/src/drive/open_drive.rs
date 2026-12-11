@@ -37,12 +37,8 @@ pub(super) struct OpenDrive {
     pub(super) index: IndexRoot,
     pub(super) watch: WatchState,
     samples:          IndexSamples,
-    follow:           IndexStatus,
-}
-
-enum IndexStatus {
-    NeedsWalk,
-    Drained(IndexWalk),
+    walk:             IndexWalk,
+    needs_walk:       bool,
 }
 
 impl OpenDrive {
@@ -68,7 +64,8 @@ impl OpenDrive {
             index,
             watch,
             samples: IndexSamples::new(device),
-            follow: IndexStatus::NeedsWalk,
+            walk: IndexWalk::default(),
+            needs_walk: true,
         }))
     }
 
@@ -90,7 +87,7 @@ impl OpenDrive {
 
     pub(super) fn measure(
         &mut self,
-        reporter: &Reporter,
+        reporter: &mut Reporter,
         history: &mut WalkHistory,
         settle: Duration,
         installer: &mut WatchInstaller,
@@ -99,15 +96,17 @@ impl OpenDrive {
             let watch = match &self.watch {
                 WatchState::Following(watch) => watch,
                 WatchState::Failed(error) => {
-                    let folders = self
-                        .samples
-                        .report(reporter, &self.index, IndexRead::Walking);
+                    let mut folders =
+                        self.samples
+                            .report(reporter, &self.index, IndexRead::Walking);
+                    self.walk.record_refusals(&self.drive, &mut folders);
                     return reporter.send(DriveState::error(error, *history), folders);
                 },
             };
-            let folders = self
+            let mut folders = self
                 .samples
                 .report(reporter, &self.index, IndexRead::Walking);
+            self.walk.record_refusals(&self.drive, &mut folders);
             reporter.send(DriveState::walking(*history), folders)?;
             let mut walk = DriveWalk {
                 drive: &self.drive,
@@ -118,26 +117,33 @@ impl OpenDrive {
                 history: *history,
                 settle,
             };
-            match walk.run() {
-                Ok(finished) => {
-                    let state = if let Err(error) = finished.result(&self.drive) {
+            match walk.run(&mut self.walk) {
+                Ok(()) => {
+                    let state = if let Err(error) = self.walk.result(&self.drive) {
                         DriveState::error(error, *history)
                     } else {
                         let time = UnixSeconds::now();
                         *history = WalkHistory::LastCompleted(time);
                         DriveState::Ready(time)
                     };
-                    self.follow = IndexStatus::Drained(finished);
+                    self.needs_walk = false;
                     return self.report_drained(reporter, state);
                 },
                 Err(WalkInterrupted::Read(cause)) => {
-                    self.follow = IndexStatus::NeedsWalk;
-                    return self
-                        .samples
-                        .report_failed_drain(reporter, DriveState::error(cause, *history));
+                    self.needs_walk = true;
+                    return self.samples.report_failed_drain(
+                        reporter,
+                        DriveState::error(cause, *history),
+                        &self.drive,
+                        &self.walk,
+                    );
                 },
-                Err(WalkInterrupted::Lost(cause)) => reporter.diagnostic(&cause),
+                Err(WalkInterrupted::Lost(cause)) => {
+                    reporter.diagnostic(&cause);
+                    reporter.start_attempt()?;
+                },
                 Err(WalkInterrupted::ReaderFailed(cause)) => {
+                    reporter.start_attempt()?;
                     self.replace_watch(cause, reporter, installer);
                 },
                 Err(WalkInterrupted::Stopped) => return Err(Stopped),
@@ -172,7 +178,7 @@ impl OpenDrive {
 
     pub(super) fn scan_changes(
         &mut self,
-        reporter: &Reporter,
+        reporter: &mut Reporter,
         history: &mut WalkHistory,
         settle: Duration,
         now: Instant,
@@ -181,9 +187,10 @@ impl OpenDrive {
         let WatchState::Following(watch) = &self.watch else {
             return Ok(());
         };
-        let IndexStatus::Drained(follow) = &mut self.follow else {
+        if self.needs_walk {
+            reporter.start_attempt()?;
             return self.measure(reporter, history, settle, installer);
-        };
+        }
         match watch.take_due(now, settle) {
             Ok(BatchDue::Ready(ChangeBatch::Pending {
                 targets,
@@ -194,30 +201,34 @@ impl OpenDrive {
                 if let Err(error) = index_changes::apply(
                     &mut self.index,
                     &self.drive,
-                    follow,
+                    &mut self.walk,
                     targets,
                     fallback,
                     links,
                 ) {
                     reporter.diagnostic(&error);
+                    reporter.start_attempt()?;
                     return self.measure(reporter, history, settle, installer);
                 }
             },
             Ok(BatchDue::Ready(ChangeBatch::Empty) | BatchDue::AwaitingSettle) => return Ok(()),
             Ok(BatchDue::Ready(ChangeBatch::Lost(cause))) => {
                 reporter.diagnostic(&cause);
+                reporter.start_attempt()?;
                 return self.measure(reporter, history, settle, installer);
             },
             Err(cause) => {
+                reporter.start_attempt()?;
                 self.replace_watch(cause, reporter, installer);
                 return self.measure(reporter, history, settle, installer);
             },
         }
-        let state = match follow.result(&self.drive) {
+        let state = match self.walk.result(&self.drive) {
             Err(error) => DriveState::error(error, *history),
             Ok(()) => match *history {
                 WalkHistory::LastCompleted(time) => DriveState::Ready(time),
                 WalkHistory::NeverCompleted => {
+                    reporter.start_attempt()?;
                     return self.measure(reporter, history, settle, installer);
                 },
             },
@@ -226,17 +237,15 @@ impl OpenDrive {
     }
 
     fn report_drained(&mut self, reporter: &Reporter, state: DriveState) -> Result<(), Stopped> {
-        let IndexStatus::Drained(walk) = &self.follow else {
-            return Err(Stopped);
-        };
-        let incomplete = walk.incomplete();
-        let folders = self.samples.report(
+        let incomplete = self.walk.incomplete();
+        let mut folders = self.samples.report(
             reporter,
             &self.index,
             IndexRead::Drained {
                 incomplete: &incomplete,
             },
         );
+        self.walk.record_refusals(&self.drive, &mut folders);
         reporter.send(state, folders)
     }
 }
@@ -372,8 +381,14 @@ mod tests {
         let now = Instant::now();
         worker.watch().inject(TestChange::Folder(folder), now);
         worker.check(now + SETTLE);
+        let reported = worker.next_report();
+        let record = serde_json::to_value(&reported)?;
         assert_eq!(
-            worker.next_report().state,
+            record["refusals"][0]["path"],
+            refused.to_string_lossy().as_ref()
+        );
+        assert_eq!(
+            reported.state,
             DriveState::Error {
                 message: message.clone(),
                 history: completed,
@@ -391,7 +406,23 @@ mod tests {
             }
         );
         assert_eq!(worker.history(), completed);
-        worker.complete_walk();
+        worker.rewalk();
+        let walking = worker.next_report();
+        assert_eq!(walking.state, DriveState::walking(completed));
+        assert_eq!(
+            serde_json::to_value(walking)?["refusals"]
+                .as_array()
+                .map(Vec::len),
+            Some(1)
+        );
+        let recovered = worker.next_report();
+        let time = worker.check_ready(recovered.clone());
+        assert_eq!(worker.history(), WalkHistory::LastCompleted(time));
+        assert!(
+            serde_json::to_value(recovered)?["refusals"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        );
         Ok(())
     }
 

@@ -76,3 +76,12 @@ pub(crate) struct RootConfig {
 pub(crate) fn absolute_root(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|part| part == Component::ParentDir)
 }
+
+/// Append a relative path without changing the base when the suffix is empty.
+pub(crate) fn join_relative(base: &Path, suffix: &Path) -> PathBuf {
+    if suffix.as_os_str().is_empty() {
+        base.to_path_buf()
+    } else {
+        base.join(suffix)
+    }
+}

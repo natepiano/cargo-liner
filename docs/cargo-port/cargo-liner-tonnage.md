@@ -196,7 +196,7 @@ Version 2, from Phase 4. Agreed with the report unit on 2026-12-01 as version 1 
 - `hand_made` runs cannot read `/build`. The memory test `the_build_index_fits_in_200_mb` runs as a copied release test binary through `detached_runs`.
 - Live deadline tests measure from the first event of a batch to the `sizes.json` rename on one monotonic clock (strace timestamps). A reader that wakes late must not decide the deadline. Plain `du` comparisons wait up to 5 s.
 
-### Phase 6 — Disks page, service text and measure tools  · status: todo
+### Phase 6 — Disks page, service text and measure tools  · status: done
 
 **Depends on:** Phase 5
 
