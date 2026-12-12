@@ -13,6 +13,14 @@ const PYTHON_LAUNCHER: &str = "scripts/lib/py";
 const CHECK_UNICODE_VERSION: &str = include_str!("parity_python.py");
 const PYTHON_OVERRIDE: &str = "CLAUDE_PYTHON";
 const TEMPORARY_ROOT: &str = "TMPDIR";
+/// The style source settings that make each Python read its own answer, so a parity test never
+/// compares the Rust code with itself.
+const PYTHON_SOURCES: [&str; 3] = [
+    "STYLE_TEST_READER_SOURCE",
+    "STYLE_TEST_SELECTION_SOURCE",
+    "STYLE_TEST_MEMBERSHIP_SOURCE",
+];
+const PYTHON_SOURCE: &str = "python";
 
 /// The explicit permission to read the Python checkout.
 pub(crate) enum ParityCheckout {
@@ -77,6 +85,7 @@ impl ParityPython {
         command
             .env(PYTHON_OVERRIDE, &self.interpreter)
             .env(TEMPORARY_ROOT, &self.scratch)
+            .envs(PYTHON_SOURCES.map(|name| (name, PYTHON_SOURCE)))
     }
 }
 

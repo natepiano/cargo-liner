@@ -498,12 +498,14 @@ def replay_refresh(fixture: Fixture, database: Path, effect: dict[str, str]) -> 
     state = json.loads((root / "state.json").read_text(encoding="utf-8"))
     holders = {unit: frozenset(paths) for unit, paths in state["unit_file_holders"].items()}
     repo = fixture.repo
+    owner = staff.StaffId(state["production_id"])
     with (style_ledger.Ledger(repo, database, access=style_ledger.LedgerAccess.READ_ONLY) as ledger,
           redirect_stdout(sys.stderr)):
         writer = style_proposals.DecisionWriter(
             ledger, replay / fixture.proposals.name, effect["parent"],
             {rule.rule_id: rule for rule in rules.load_rules(repo)}, holders, style_proposals.RuleLinker(repo),
-            repo.name, NoStyleProduction(repo, "sample-style"), staff.StaffId(state["production_id"]),
+            repo.name, NoStyleProduction(repo, "sample-style"), owner,
+            style_proposals.ProjectGoals(replay / fixture.proposals.name, owner),
         )
         writer.refresh(Issue(copy, style_proposals.frontmatter(copy)))
     return list(copy.read_bytes())
