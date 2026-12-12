@@ -6,9 +6,10 @@ use std::path::Path;
 use super::pruning;
 use super::pruning::ProtectedHistoryRun;
 use super::pruning::PruneStats;
-use crate::lint::artifacts;
-use crate::lint::artifacts::LatestLintRecord;
 use crate::lint::cache_size_index;
+use crate::lint::history_file;
+use crate::lint::latest_lint_record;
+use crate::lint::latest_lint_record::LatestLintRecord;
 use crate::lint::paths;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunStatus;
@@ -69,12 +70,12 @@ pub fn read_history(project_root: &Path) -> Vec<LintRun> {
 
 pub(in crate::lint) fn read_history_under(cache_root: &Path, project_root: &Path) -> Vec<LintRun> {
     let mut runs: Vec<LintRun> =
-        artifacts::read_history_file(&paths::history_path_under(cache_root, project_root))
+        history_file::read_history_file(&paths::history_path_under(cache_root, project_root))
             .into_iter()
             .filter(|run| !matches!(run.status, LintRunStatus::Running))
             .collect();
     if let LatestLintRecord::Readable(latest_run) =
-        artifacts::read_latest_file(&paths::latest_path_under(cache_root, project_root))
+        latest_lint_record::read_latest_file(&paths::latest_path_under(cache_root, project_root))
         && !matches!(latest_run.status, LintRunStatus::Running)
         && runs
             .last()

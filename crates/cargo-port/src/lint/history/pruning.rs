@@ -10,8 +10,8 @@ use tui_pane::file_size_or_zero;
 use tui_pane::total_bytes_under;
 
 use super::prunable_run;
-use crate::lint::artifacts;
 use crate::lint::cache_size_index;
+use crate::lint::history_file;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunTimestamp;
 use crate::project::AbsolutePath;
@@ -151,7 +151,7 @@ pub(super) fn prune_runs_under(
         // Subtract `file_before - file_after` after `rewrite_history_file` from
         // `total_bytes` to account for deleted history lines.
         let file_before = file_size_or_zero(history_path.as_path());
-        artifacts::rewrite_history_file(history_path, &kept)?;
+        history_file::rewrite_history_file(history_path, &kept)?;
         let file_after = file_size_or_zero(history_path.as_path());
         total_bytes = total_bytes.saturating_sub(file_before.saturating_sub(file_after));
     }

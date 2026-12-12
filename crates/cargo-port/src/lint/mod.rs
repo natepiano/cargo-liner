@@ -2,12 +2,13 @@
 
 mod constants;
 
-mod artifacts;
 mod cache_hydration;
 mod cache_size_index;
 mod cached_status;
 mod command;
 mod history;
+mod history_file;
+mod latest_lint_record;
 mod paths;
 mod persisted_pause;
 mod reclaim;
