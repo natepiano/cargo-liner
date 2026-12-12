@@ -1,6 +1,6 @@
-use super::gql_pull_request_node;
-use super::gql_pull_request_node::GqlPullRequestNode;
-use super::gql_pull_request_page;
+use super::gql_node;
+use super::gql_node::GqlPullRequestNode;
+use super::gql_page;
 use super::gql_viewer_response;
 use crate::ci::OwnerRepo;
 use crate::constants::DEFAULT_MAIN_BRANCH;
@@ -92,7 +92,7 @@ impl HttpClient {
                 .unwrap_or_else(|| Self::unavailable_reason_from_signal(signal));
             return (Some(Err(pull_request_unavailable_reason)), signal);
         };
-        let project_pr_info = gql_pull_request_node::build_project_pr_info(
+        let project_pr_info = gql_node::build_project_pr_info(
             owner_repo,
             viewer_login,
             default_branch,
@@ -118,7 +118,7 @@ impl HttpClient {
         let mut signal = None;
 
         for _ in 0..GITHUB_PR_PAGE_CAP {
-            let query = gql_pull_request_page::pull_requests_query(
+            let query = gql_page::pull_requests_query(
                 owner_repo.owner(),
                 owner_repo.repo(),
                 search_query,
@@ -132,7 +132,7 @@ impl HttpClient {
                     signal,
                 );
             };
-            let page = match gql_pull_request_page::decode_pull_request_page(&body) {
+            let page = match gql_page::decode_pull_request_page(&body) {
                 Ok(page) => page,
                 Err(reason) => return (Some(Err(reason)), signal),
             };
