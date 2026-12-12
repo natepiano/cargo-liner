@@ -2,10 +2,10 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::check_runs;
-use super::check_runs::GqlCheckRun;
-use super::repo_metadata;
-use super::repo_metadata::RepoMetadataAvailability;
+use super::gql_check_run;
+use super::gql_check_run::GqlCheckRun;
+use super::repo_metadata_availability;
+use super::repo_metadata_availability::RepoMetadataAvailability;
 use crate::http::client::HttpClient;
 use crate::http::client::HttpOutcome;
 use crate::http::client::workflow_runs::GhRun;
@@ -64,8 +64,8 @@ fn jobs_and_meta_query(owner: &str, repo: &str, runs: &[&GhRun]) -> String {
 fn parse_jobs_and_meta(body: &[u8]) -> Option<JobsAndMetaBatch> {
     let json: Value = serde_json::from_slice(body).ok()?;
     let data = json.get(GITHUB_GRAPHQL_DATA_KEY)?;
-    let metadata = repo_metadata::decode_repo_metadata(data);
-    let jobs = check_runs::decode_check_runs(data);
+    let metadata = repo_metadata_availability::decode_repo_metadata(data);
+    let jobs = gql_check_run::decode_check_runs(data);
 
     Some((jobs, metadata))
 }
