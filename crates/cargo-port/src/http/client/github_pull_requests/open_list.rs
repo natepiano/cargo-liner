@@ -1,7 +1,6 @@
 use super::gql_pull_request_node;
 use super::gql_pull_request_node::GqlPullRequestNode;
 use super::gql_pull_request_page;
-use super::gql_pull_request_status_response;
 use super::gql_viewer_response;
 use crate::ci::OwnerRepo;
 use crate::constants::DEFAULT_MAIN_BRANCH;
@@ -14,7 +13,6 @@ use crate::http::client::http_client::GithubViewerIdentity;
 use crate::http::constants::GITHUB_PR_PAGE_CAP;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
-use crate::project::PullRequestGoneReason;
 use crate::project::PullRequestUnavailableReason;
 
 impl HttpClient {
@@ -109,32 +107,6 @@ impl HttpClient {
         (Some(Ok(project_pr_info)), signal)
     }
 
-    pub(crate) async fn fetch_pull_request_gone_reason_async(
-        &self,
-        owner_repo: OwnerRepo,
-        number: u32,
-    ) -> HttpOutcome<PullRequestGoneReason> {
-        if matches!(
-            self.github_authentication(),
-            GithubAuthentication::Unauthenticated
-        ) {
-            return (Some(PullRequestGoneReason::Unknown), None);
-        }
-        let query = gql_pull_request_status_response::pull_request_status_query(
-            owner_repo.owner(),
-            owner_repo.repo(),
-            number,
-        );
-        let (body, signal) = self.github_graphql_async(&query).await;
-        let Some(body) = body else {
-            return (Some(PullRequestGoneReason::Unknown), signal);
-        };
-        (
-            Some(gql_pull_request_status_response::decode_pull_request_status(&body)),
-            signal,
-        )
-    }
-
     async fn fetch_pull_request_pages(
         &self,
         owner_repo: &OwnerRepo,
@@ -202,23 +174,12 @@ impl HttpClient {
             signal,
         )
     }
-}
 
-impl HttpClient {
     pub(crate) fn fetch_open_pull_requests(
         &self,
         owner_repo: OwnerRepo,
     ) -> HttpOutcome<Result<ProjectPrInfo, PullRequestUnavailableReason>> {
         self.handle
             .block_on(self.fetch_open_pull_requests_async(owner_repo))
-    }
-
-    pub(crate) fn fetch_pull_request_gone_reason(
-        &self,
-        owner_repo: OwnerRepo,
-        number: u32,
-    ) -> HttpOutcome<PullRequestGoneReason> {
-        self.handle
-            .block_on(self.fetch_pull_request_gone_reason_async(owner_repo, number))
     }
 }
