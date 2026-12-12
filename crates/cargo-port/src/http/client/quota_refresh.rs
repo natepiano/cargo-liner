@@ -75,9 +75,9 @@ mod tests {
     use tokio::runtime::Handle;
 
     use super::HttpClient;
-    use crate::http::client::GithubViewerIdentity;
     use crate::http::client::connection;
     use crate::http::client::connection::ProxyPolicy;
+    use crate::http::client::http_client::GithubViewerIdentity;
     use crate::http::github_auth::GithubAuth;
     use crate::http::rate_limit::GitHubRateLimit;
     use crate::http::rate_limit::RateLimitQuota;

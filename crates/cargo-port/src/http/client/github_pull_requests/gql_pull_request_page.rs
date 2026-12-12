@@ -8,15 +8,15 @@ use crate::project::PullRequestUnavailableReason;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::http::client) struct GqlPageInfo {
-    pub(in crate::http::client) has_next_page: bool,
-    pub(in crate::http::client) end_cursor:    Option<String>,
+pub(super) struct GqlPageInfo {
+    pub(super) has_next_page: bool,
+    pub(super) end_cursor:    Option<String>,
 }
 
-pub(in crate::http::client) struct GqlPullRequestPage {
-    pub(in crate::http::client) default_branch: Option<String>,
-    pub(in crate::http::client) page_info:      GqlPageInfo,
-    pub(in crate::http::client) nodes:          Vec<Option<GqlPullRequestNode>>,
+pub(super) struct GqlPullRequestPage {
+    pub(super) default_branch: Option<String>,
+    pub(super) page_info:      GqlPageInfo,
+    pub(super) nodes:          Vec<Option<GqlPullRequestNode>>,
 }
 
 #[derive(Deserialize)]
@@ -49,7 +49,7 @@ struct GqlPullRequestsResponse {
     errors: Option<Vec<Value>>,
 }
 
-pub(in crate::http::client) fn decode_pull_request_page(
+pub(super) fn decode_pull_request_page(
     body: &[u8],
 ) -> Result<GqlPullRequestPage, PullRequestUnavailableReason> {
     let gql_pull_requests_response: GqlPullRequestsResponse =
@@ -77,7 +77,7 @@ pub(in crate::http::client) fn decode_pull_request_page(
     })
 }
 
-pub(in crate::http::client) fn pull_requests_query(
+pub(super) fn pull_requests_query(
     owner: &str,
     repo: &str,
     search_query: &str,
