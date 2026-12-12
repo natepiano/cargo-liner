@@ -13,7 +13,6 @@ from scripts.style import rules, style_ledger, style_rules
 from scripts.style.approved_renames import FileRename
 from scripts.style.ledger_test_support import style_staff_fixture, ticket_owner_id
 from scripts.style.style_ledger import ReservationRole, ReservedPath, TicketReservation
-from scripts.style.style_reader_test_support import oracle_reader
 
 
 SOURCE_PATH = "crates/alpha/src/lib.rs"
@@ -88,9 +87,12 @@ def write_ledger(destination: Path, root: Path) -> None:
         **fixture_git_environment(root), **config_environment(root / "config"),
         "SHUTDOWN_STATE_DIR": str(root / "shutdown"),
         "STYLE_HISTORY_NATE_STYLE_DIR": str(rule_root),
+        # The Python ledger reads every style input itself.
+        **{name: "python" for name in ("STYLE_TEST_READER_SOURCE", "STYLE_TEST_SELECTION_SOURCE",
+                                       "STYLE_TEST_MEMBERSHIP_SOURCE")},
     }
     with (patch.dict(os.environ, environment, clear=True),
-          patch.object(style_rules, "NATE_STYLE_DIR", rule_root), oracle_reader()):
+          patch.object(style_rules, "NATE_STYLE_DIR", rule_root)):
         _ = subprocess.run(["git", "init", "-q", "--initial-branch=main", "--object-format=sha1"],
                            cwd=repo, check=True, capture_output=True)
         tip = commit_repository(repo, "Write reservation fixture")
