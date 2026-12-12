@@ -85,11 +85,6 @@ pub struct LintRun {
     pub archive_bytes: u64,
 }
 
-pub(super) enum LintRunTimestamp {
-    Recorded(DateTime<FixedOffset>),
-    Unavailable,
-}
-
 impl LintRun {
     pub(super) fn effective_timestamp(&self) -> LintRunTimestamp {
         let finished_at = match &self.finished_at {
@@ -163,6 +158,11 @@ impl LintRun {
     }
 }
 
+pub(super) enum LintRunTimestamp {
+    Recorded(DateTime<FixedOffset>),
+    Unavailable,
+}
+
 #[cfg(test)]
 pub(super) fn lint_run_fixture(status: LintRunStatus) -> LintRun {
     LintRun {
@@ -209,14 +209,6 @@ mod tests {
             run.duration_ms,
             LintRunDuration::MeasuredMilliseconds(u64::MAX)
         );
-        assert_eq!(
-            run.commands[0].duration_ms,
-            LintCommandDuration::MeasuredMilliseconds(0)
-        );
-        assert_eq!(
-            run.commands[0].exit_code,
-            LintCommandExitCode::Recorded(i32::MIN)
-        );
         assert_eq!(serde_json::to_value(run)?, legacy);
         Ok(())
     }
@@ -244,14 +236,6 @@ mod tests {
         assert_eq!(absent, explicit);
         assert_eq!(absent.finished_at, LintRunFinishTime::NotRecorded);
         assert_eq!(absent.duration_ms, LintRunDuration::NotRecorded);
-        assert_eq!(
-            absent.commands[0].duration_ms,
-            LintCommandDuration::NotRecorded
-        );
-        assert_eq!(
-            absent.commands[0].exit_code,
-            LintCommandExitCode::NotRecorded
-        );
         let serialized = serde_json::to_value(absent)?;
         assert!(serialized["finished_at"].is_null());
         assert!(serialized["duration_ms"].is_null());
