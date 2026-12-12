@@ -19,7 +19,7 @@ struct GqlPullRequestHeadRepository {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(in crate::http::client) struct GqlPullRequestNode {
+pub(super) struct GqlPullRequestNode {
     number:             u32,
     title:              String,
     url:                String,
@@ -31,7 +31,7 @@ pub(in crate::http::client) struct GqlPullRequestNode {
     head_repository:    Option<GqlPullRequestHeadRepository>,
 }
 
-pub(in crate::http::client) fn build_project_pr_info(
+pub(super) fn build_project_pr_info(
     owner_repo: OwnerRepo,
     viewer_login: String,
     default_branch: String,

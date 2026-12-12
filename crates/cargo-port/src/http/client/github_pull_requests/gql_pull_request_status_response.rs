@@ -29,7 +29,7 @@ struct GqlPullRequestStatusResponse {
     errors: Option<Vec<Value>>,
 }
 
-pub(in crate::http::client) fn decode_pull_request_status(body: &[u8]) -> PullRequestGoneReason {
+pub(super) fn decode_pull_request_status(body: &[u8]) -> PullRequestGoneReason {
     let Ok(gql_pull_request_status_response) =
         serde_json::from_slice::<GqlPullRequestStatusResponse>(body)
     else {
@@ -58,11 +58,7 @@ pub(in crate::http::client) fn decode_pull_request_status(body: &[u8]) -> PullRe
     )
 }
 
-pub(in crate::http::client) fn pull_request_status_query(
-    owner: &str,
-    repo: &str,
-    number: u32,
-) -> String {
+pub(super) fn pull_request_status_query(owner: &str, repo: &str, number: u32) -> String {
     let owner = support::graphql_string(owner);
     let repo = support::graphql_string(repo);
     format!(
