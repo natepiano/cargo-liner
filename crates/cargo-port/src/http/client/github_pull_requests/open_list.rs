@@ -9,7 +9,6 @@ use crate::http::client::HttpClient;
 use crate::http::client::HttpOutcome;
 use crate::http::client::ServiceKind;
 use crate::http::client::ServiceSignal;
-use crate::http::client::http_client::GithubViewerIdentity;
 use crate::http::constants::GITHUB_PR_PAGE_CAP;
 use crate::project::ProjectPrInfo;
 use crate::project::PullRequestCompleteness;
@@ -33,10 +32,8 @@ impl HttpClient {
     async fn github_viewer_login_async(
         &self,
     ) -> HttpOutcome<Result<String, PullRequestUnavailableReason>> {
-        if let Ok(cache) = self.github_viewer_login.lock()
-            && let GithubViewerIdentity::Known(login) = &*cache
-        {
-            return (Some(Ok(login.clone())), None);
+        if let Some(login) = self.cached_github_viewer_login() {
+            return (Some(Ok(login)), None);
         }
         let (body, signal) = self.github_graphql_async("{ viewer { login } }").await;
         let Some(body) = body else {
@@ -49,9 +46,7 @@ impl HttpClient {
             Ok(login) => login,
             Err(reason) => return (Some(Err(reason)), signal),
         };
-        if let Ok(mut cache) = self.github_viewer_login.lock() {
-            *cache = GithubViewerIdentity::Known(login.clone());
-        }
+        self.store_github_viewer_login(&login);
         (Some(Ok(login)), signal)
     }
 
