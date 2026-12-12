@@ -90,7 +90,7 @@ fn crates_io_info_from_crate(krate: &Value) -> Option<CratesIoRelease> {
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
 )]
-mod crates_io_tests {
+mod tests {
     use serde_json::Value;
 
     use super::crates_io_info_from_crate;
