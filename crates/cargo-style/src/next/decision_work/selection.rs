@@ -1125,7 +1125,8 @@ impl DecisionSelection<'_, '_> {
                             !matches!(self.busy.availability(file), FileAvailability::Free)
                         })
                         .map(|file| format!("edits {file}, busy"))
-                });
+                })
+                .map_or_else(|| self.single_rename_refusal(id), |reason| Ok(Some(reason)))?;
             if let Some(reason) = reason {
                 *waits.entry((path.to_owned(), reason)).or_insert(0) += 1;
             } else {
@@ -1134,6 +1135,16 @@ impl DecisionSelection<'_, '_> {
             }
         }
         Ok(result)
+    }
+
+    /// The refusal of one finding's own file renames, as Python `ticket_file_renames` of one
+    /// finding.
+    fn single_rename_refusal(&self, id: &str) -> Result<Option<String>, QueueError> {
+        match self.queued_rename_plan(&BTreeSet::from([id.to_owned()])) {
+            QueuedRenamePlan::Valid => Ok(None),
+            QueuedRenamePlan::Refused { reason } => Ok(Some(reason)),
+            QueuedRenamePlan::ReadFailure(error) => Err(error),
+        }
     }
 
     fn decision_ticket_wait(

@@ -638,6 +638,11 @@ fn next_refuses_invalid_rename_plans_during_selection_and_cleanup() -> TestResul
 }
 
 #[test]
+fn next_skips_an_unparsed_rename_when_it_forms_new_work() -> TestResult<()> {
+    compare_group("new-proposal-skips-unparsed-rename")
+}
+
+#[test]
 fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
     compare_group("waiver-releases-rank")
 }
