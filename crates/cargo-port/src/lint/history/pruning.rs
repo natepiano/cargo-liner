@@ -16,16 +16,6 @@ use crate::lint::run::LintRun;
 use crate::lint::run::LintRunTimestamp;
 use crate::project::AbsolutePath;
 
-/// The byte budget for retained lint artifacts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(in crate::lint) enum CacheRetentionPolicy {
-    #[default]
-    Unlimited,
-    Limited {
-        bytes: u64,
-    },
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct ProtectedHistoryRun<'a> {
     pub(super) history_path: &'a Path,
@@ -179,6 +169,7 @@ mod tests {
     use super::*;
     use crate::lint::history::archive;
     use crate::lint::history::records;
+    use crate::lint::history::records::CacheRetentionPolicy;
     use crate::lint::paths;
 
     fn archive_run_with_logs(
