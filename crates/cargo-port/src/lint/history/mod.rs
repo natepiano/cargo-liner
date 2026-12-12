@@ -5,7 +5,7 @@ mod records;
 mod usage;
 
 pub(super) use archive::archive_run_output;
-pub(super) use pruning::CacheRetentionPolicy;
+pub(super) use records::CacheRetentionPolicy;
 pub(super) use records::append_history_under;
 pub use records::read_history;
 #[cfg(test)]

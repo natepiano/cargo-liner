@@ -4,7 +4,6 @@ use std::io::Write;
 use std::path::Path;
 
 use super::pruning;
-use super::pruning::CacheRetentionPolicy;
 use super::pruning::ProtectedHistoryRun;
 use super::pruning::PruneStats;
 use crate::lint::artifacts;
@@ -13,6 +12,16 @@ use crate::lint::cache_size_index;
 use crate::lint::paths;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunStatus;
+
+/// The byte budget for retained lint artifacts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(in crate::lint) enum CacheRetentionPolicy {
+    #[default]
+    Unlimited,
+    Limited {
+        bytes: u64,
+    },
+}
 
 pub(in crate::lint) fn append_history_under(
     cache_root: &Path,
