@@ -2,10 +2,14 @@
 
 use std::env;
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 
 use tempfile::TempDir;
 
 use crate::repository_template;
+
+/// Only the owner can read, write or enter a private fixture directory.
+const PRIVATE_MODE: u32 = 0o700;
 
 /// Create a private directory under the test scratch root.
 ///
@@ -28,6 +32,7 @@ pub fn fixture_tempdir(prefix: &str) -> TempDir {
     fs::create_dir_all(&parent).expect("private fixture parent should exist");
     tempfile::Builder::new()
         .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(PRIVATE_MODE))
         .tempdir_in(parent)
         .expect("private fixture directory should exist under its scratch parent")
 }
