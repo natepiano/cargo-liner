@@ -85,10 +85,6 @@ impl CachedLintStatus {
     }
 }
 
-/// A `Running` lint run has no terminal outcome to cache.
-#[derive(Debug)]
-pub struct NotTerminalLintRun;
-
 impl TryFrom<&LintRun> for CachedLintStatus {
     type Error = NotTerminalLintRun;
 
@@ -121,6 +117,10 @@ impl TryFrom<&LintRun> for CachedLintStatus {
         ))
     }
 }
+
+/// A `Running` lint run has no terminal outcome to cache.
+#[derive(Debug)]
+pub struct NotTerminalLintRun;
 
 #[cfg(test)]
 #[allow(
