@@ -46,9 +46,9 @@ use super::Sender;
 use super::StdReceiver;
 use super::StdSender;
 use super::SupervisorMsg;
-use super::artifacts;
 use super::handle::DispatchedTrigger;
 use super::handle::LintChildOwnership;
+use super::latest_lint_record;
 use super::mpsc;
 use super::paths;
 use super::publish_status;
@@ -952,7 +952,7 @@ fn covering_status(
     requested_at: DateTime<FixedOffset>,
 ) -> ForeignLintCoverage {
     let LatestLintRecord::Readable(run) =
-        artifacts::read_latest_file(&paths::latest_path_under(cache_root, project_root))
+        latest_lint_record::read_latest_file(&paths::latest_path_under(cache_root, project_root))
     else {
         return ForeignLintCoverage::DoesNotCoverRequest;
     };

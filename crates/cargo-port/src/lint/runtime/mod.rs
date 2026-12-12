@@ -50,8 +50,6 @@ use supervisor::WorkerStart;
 use supervisor::project_still_runnable;
 pub use supervisor::spawn;
 
-use super::artifacts;
-use super::artifacts::LatestLintRecord;
 use super::cache_size_index;
 use super::cached_status::CachedLintStatus;
 use super::command::LintCommand;
@@ -63,6 +61,8 @@ use super::constants::FILE_LOCK_WAIT_MARKER;
 use super::constants::LINT_DEBOUNCE;
 use super::constants::STOP_POLL;
 use super::history;
+use super::latest_lint_record;
+use super::latest_lint_record::LatestLintRecord;
 use super::paths;
 use super::run::LintRun;
 use super::run::LintRunStatus;
