@@ -46,12 +46,12 @@ mod tests {
 
     use super::read_status_from_disk;
     use crate::constants::LINTS_RUN_LOCK;
+    use crate::lint::artifacts;
     use crate::lint::history;
     use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::paths;
     use crate::lint::run;
     use crate::lint::run::LintRunStatus;
-    use crate::lint::runtime;
     use crate::lint::status::LintStatus;
 
     #[test]
@@ -64,11 +64,8 @@ mod tests {
         std::fs::create_dir_all(lock_dir)?;
         let foreign_lock = File::create(lock_path)?;
         foreign_lock.try_lock()?;
-        runtime::write_latest_under(
-            cache_dir.path(),
-            project_dir.path(),
-            &run::lint_run_fixture(LintRunStatus::Running),
-        )?;
+        let json = serde_json::to_vec_pretty(&run::lint_run_fixture(LintRunStatus::Running))?;
+        artifacts::write_latest_bytes_under(cache_dir.path(), project_dir.path(), &json)?;
 
         let _ = read_status_from_disk(cache_dir.path(), project_dir.path());
 
@@ -89,11 +86,8 @@ mod tests {
             &run::lint_run_fixture(LintRunStatus::Failed),
             CacheRetentionPolicy::Unlimited,
         )?;
-        runtime::write_latest_under(
-            cache_dir.path(),
-            project_dir.path(),
-            &run::lint_run_fixture(LintRunStatus::Running),
-        )?;
+        let json = serde_json::to_vec_pretty(&run::lint_run_fixture(LintRunStatus::Running))?;
+        artifacts::write_latest_bytes_under(cache_dir.path(), project_dir.path(), &json)?;
 
         let status = read_status_from_disk(cache_dir.path(), project_dir.path());
 
