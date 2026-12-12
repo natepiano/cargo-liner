@@ -10,12 +10,14 @@ use super::connection::ProxyPolicy;
 use super::github_quota_state::GithubQuotaState;
 use crate::config;
 use crate::config::GitHubRateLimitMode;
+#[cfg(test)]
+use crate::config::HttpConfig;
 use crate::http::GitHubRateLimit;
 use crate::http::GithubAuthentication;
 use crate::http::github_auth::GithubAuth;
 use crate::http::github_auth::GithubAuthGap;
 
-pub(super) enum GithubViewerIdentity {
+enum GithubViewerIdentity {
     Unresolved,
     Known(String),
 }
@@ -26,15 +28,15 @@ pub(super) enum GithubViewerIdentity {
 /// dispatch async work via `block_on`.
 #[derive(Clone)]
 pub(crate) struct HttpClient {
-    pub(super) client:              Client,
-    pub(super) github_auth:         GithubAuth,
-    pub(super) github_viewer_login: Arc<Mutex<GithubViewerIdentity>>,
+    pub(super) client:             Client,
+    pub(super) github_auth:        GithubAuth,
+    github_viewer_login:           Arc<Mutex<GithubViewerIdentity>>,
     /// `GithubQuotaMode::Synthetic` refuses GitHub REST and GraphQL requests.
     /// `github_recovery_after_quota_async` requires a retry in that mode.
     /// `fetch_rate_limit_async` still fetches live quotas for the display.
-    pub(super) github_quota_state:  Arc<GithubQuotaState>,
-    pub(crate) handle:              Handle,
-    pub(super) retry_timeout:       Duration,
+    pub(super) github_quota_state: Arc<GithubQuotaState>,
+    pub(crate) handle:             Handle,
+    pub(super) retry_timeout:      Duration,
 }
 
 impl HttpClient {
@@ -57,8 +59,15 @@ impl HttpClient {
 
     #[cfg(test)]
     pub(crate) fn new_without_github_auth_for_test(handle: Handle) -> Option<Self> {
-        let http_config = config::active_config().http;
-        let client = connection::build_client(ProxyPolicy::Disabled, &http_config).ok()?;
+        Self::new_without_github_auth_with_config_for_test(handle, &config::active_config().http)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_without_github_auth_with_config_for_test(
+        handle: Handle,
+        http_config: &HttpConfig,
+    ) -> Option<Self> {
+        let client = connection::build_client(ProxyPolicy::Disabled, http_config).ok()?;
         Some(Self {
             client,
             github_auth: GithubAuth::Unauthenticated,
@@ -67,6 +76,20 @@ impl HttpClient {
             handle,
             retry_timeout: http_config.retry(),
         })
+    }
+
+    pub(super) fn cached_github_viewer_login(&self) -> Option<String> {
+        let cache = self.github_viewer_login.lock().ok()?;
+        match &*cache {
+            GithubViewerIdentity::Unresolved => None,
+            GithubViewerIdentity::Known(login) => Some(login.clone()),
+        }
+    }
+
+    pub(super) fn store_github_viewer_login(&self, login: &str) {
+        if let Ok(mut cache) = self.github_viewer_login.lock() {
+            *cache = GithubViewerIdentity::Known(login.to_owned());
+        }
     }
 
     /// Report whether `HttpClient` received a GitHub token at construction.
