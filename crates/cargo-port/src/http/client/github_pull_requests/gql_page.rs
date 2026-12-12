@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::gql_pull_request_node::GqlPullRequestNode;
+use super::gql_node::GqlPullRequestNode;
 use super::support;
 use crate::http::constants::GITHUB_PR_PAGE_SIZE;
 use crate::project::PullRequestUnavailableReason;
