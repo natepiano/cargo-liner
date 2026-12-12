@@ -26,9 +26,11 @@ pub(super) const END_OF_RENAME: &str = concat!(
 );
 pub(super) const REFERENCE_NAME: &str = r"[A-Za-zİıſK_][A-Za-zİıſK0-9_]*";
 pub(super) const REFERENCE_TARGET: &str = concat!(
-    r"(?:the\s+|all\s+)?(?:module declarat[iİı]ons?|mod(?: declarat[iİı]ons?| l[iİı]nes?)?|",
-    r"use/pub use paths?|pub use(?: l[iİı]nes?)?|[iİı]mports?|path attr[iİı]butes?|tests?|",
-    r"documentat[iİı]on references?|`{file}`|{file}|(?:{name}::)+{name}\s+paths?)(?=\z|\s|[;,]|\.(?:\s|\z))",
+    r"(?:the\s+|all\s+|any\s+|[iİı]ts\s+|both\s+)?(?:(?:parent\s+)?(?:module declarat[iİı]ons?|",
+    r"mod(?: declarat[iİı]ons?| l[iİı]nes?)?|declarat[iİı]ons?)|use/pub use paths?|pub use(?: l[iİı]nes?| paths?)?|",
+    r"(?:caller\s+)?[iİı]mports?|(?:(?:two|three|four|f[iİı]ve)\s+)?(?:{name}\s+)?re-?export paths?|re-?exports?|",
+    r"path attr[iİı]butes?|tests?|match[iİı]ng test paths?|documentat[iİı]on references?|(?:module\s+)?path references?|",
+    r"`{file}`|{file}|(?:{name}::)+{name}\s+paths?)(?=\z|\s|[;,]|\.(?:\s|\z))",
 );
 pub(super) const REFERENCE_SEPARATOR: &str = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+)";
 

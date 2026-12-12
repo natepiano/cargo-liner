@@ -28,6 +28,10 @@ use crate::ledger_read::FindingEdit;
 use crate::ledger_read::FindingKind;
 use crate::tokenizer;
 
+#[cfg(test)]
+#[path = "file_rename_tests.rs"]
+mod tests;
+
 /// The complete list of moves in instruction order.
 pub(crate) struct FileRenamePlan {
     pub(crate) first:      FileRename,
@@ -169,7 +173,7 @@ impl InstructionPatterns {
             ))?,
             description: regex(&format!("(?i){RENAME_DESCRIPTION}"))?,
             reference:   regex(&format!(
-                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*(?:\s+crate-w[iİı]de)?"
+                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*(?:\s+[iİı]n\s+(?:\x60{CASE_INSENSITIVE_RUST_FILE}\x60|{CASE_INSENSITIVE_RUST_FILE}))?(?:\s+crate-w[iİı]de)?"
             ))?,
             end:         regex(&format!("(?i){END_OF_RENAME}"))?,
             file_verb:   regex(&format!("(?i){FILE_INSTRUCTION_VERB}"))?,
