@@ -13,7 +13,6 @@ use serde_json::Value;
 use wal::read_wal;
 
 use crate::support;
-use crate::support::ParityCheckout;
 use crate::support::ParityPython;
 use crate::support::TestResult;
 
@@ -91,7 +90,6 @@ fn oracle_cases(
             .env("HOME", home)
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
             .env("PYTHONPATH", helpers)
             .env("PYTHONDONTWRITEBYTECODE", "1")
@@ -110,9 +108,7 @@ fn oracle_cases(
 }
 
 pub(super) fn run_sites_parity(oracle: &[u8], directory_prefix: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = support::parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = support::parity_checkout()?;
     let directory = fixture_tempdir(directory_prefix);
     let root = directory.path();
     let mut mismatches = Vec::new();

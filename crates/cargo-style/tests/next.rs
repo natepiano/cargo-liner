@@ -30,7 +30,6 @@ use serde_json::Value;
 use serde_json::json;
 use stage_times_constants::STAGE_TIMES_ENV;
 use stage_times_constants::STAGE_TIMES_SCHEMA;
-use support::ParityCheckout;
 use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
@@ -334,9 +333,7 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
         &["request", "reply"],
     )?;
 
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let cases = oracle_cases(&checkout, root, "selected")?;
     let selected = cases
         .iter()
@@ -772,9 +769,7 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-decision-stores-");
     let root = fixture.path();
     for case in oracle_cases(&checkout, root, "decision-stores")? {
@@ -858,9 +853,7 @@ fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> 
 
 #[test]
 fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-decision-work-tree-");
     let root = fixture.path();
     for case in oracle_cases(&checkout, root, "relative-decision-store")? {
@@ -910,9 +903,7 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 
 #[test]
 fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(&checkout, root, "selected")?
@@ -1675,9 +1666,7 @@ fn with_follow_memo_case(
     group: &str,
     check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-follow-memo-");
     let root = fixture.path();
     let case = oracle_cases(&checkout, root, group)?
@@ -2090,9 +2079,7 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-next-");
     let root = fixture.path();
     for case in oracle_cases(&checkout, root, group)? {
@@ -2134,7 +2121,6 @@ fn oracle_command(checkout: &ParityPython, root: &Path) -> TestResult<FixtureCom
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("CONF_DIR", root.join("config"))
         .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-        .env("STYLE_TEST_READER_SOURCE", "python")
         .env("PYTHONPATH", helpers)
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .env("GIT_CONFIG_NOSYSTEM", "1")

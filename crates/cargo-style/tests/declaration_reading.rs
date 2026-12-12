@@ -10,7 +10,6 @@ use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use serde::Deserialize;
 use serde_json::Value;
-use support::ParityCheckout;
 use support::ParityPython;
 use support::TestResult;
 use support::git;
@@ -33,9 +32,7 @@ struct ReadingCase {
 
 #[test]
 fn declaration_reading_matches_python() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let temporary = fixture_tempdir("cargo-style-declaration-reading-");
     let root = temporary.path();
     let oracle = oracle_replies(&checkout, root)?;
@@ -155,7 +152,6 @@ fn oracle_replies(
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
             .env("PYTHONPATH", root)
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
