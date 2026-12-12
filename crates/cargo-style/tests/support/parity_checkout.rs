@@ -7,10 +7,12 @@ use std::path;
 use std::path::PathBuf;
 
 use cargo_berth_test_support::FixtureCommand;
+use cargo_berth_test_support::fixture_tempdir;
 
 const PYTHON_LAUNCHER: &str = "scripts/lib/py";
 const CHECK_UNICODE_VERSION: &str = include_str!("parity_python.py");
 const PYTHON_OVERRIDE: &str = "CLAUDE_PYTHON";
+const TEMPORARY_ROOT: &str = "TMPDIR";
 
 /// The explicit permission to read the Python checkout.
 pub(crate) enum ParityCheckout {
@@ -22,6 +24,9 @@ pub(crate) enum ParityCheckout {
 pub(crate) struct ParityPython {
     checkout:    PathBuf,
     interpreter: PathBuf,
+    /// The parent of each private fixture directory. Python fixture checks accept a
+    /// configuration folder only under a temporary root, so Python reads this one as its own.
+    scratch:     PathBuf,
 }
 
 impl ParityPython {
@@ -46,9 +51,16 @@ impl ParityPython {
                 "Parity Python did not return an absolute executable path.",
             ));
         }
+        let probe = fixture_tempdir("cargo-style-parity-scratch-");
+        let scratch = probe
+            .path()
+            .parent()
+            .ok_or_else(|| io::Error::other("The private fixture directory has no parent."))?
+            .to_path_buf();
         Ok(Self {
             checkout,
             interpreter,
+            scratch,
         })
     }
 
@@ -62,7 +74,9 @@ impl ParityPython {
         &self,
         command: &'a mut FixtureCommand,
     ) -> &'a mut FixtureCommand {
-        command.env(PYTHON_OVERRIDE, &self.interpreter)
+        command
+            .env(PYTHON_OVERRIDE, &self.interpreter)
+            .env(TEMPORARY_ROOT, &self.scratch)
     }
 }
 
