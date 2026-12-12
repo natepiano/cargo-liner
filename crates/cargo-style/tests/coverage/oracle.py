@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from contextlib import closing
-from copy import deepcopy
-from dataclasses import asdict, dataclass, field, replace
-from enum import Enum
+from dataclasses import dataclass, replace
 from functools import cache
-import gzip
 from hashlib import sha256
 import json
 import os
@@ -18,11 +15,8 @@ import signal
 import sqlite3
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
-from time import monotonic
 from tomllib import TOMLDecodeError
-from typing import Literal, NotRequired, TypeGuard, TypedDict
-import unicodedata
+from typing import Literal, NotRequired, TypedDict
 
 from scripts.style import rules
 from scripts.style.git_process import GitReadFailed, LedgerError
@@ -61,10 +55,6 @@ MATCHING_SOURCE = ALPHA + "lib.rs"
 NOTES = "notes.md"
 UNCLASSIFIED = "global:rust/guide.md"
 UNCLASSIFIED_GENERATOR = "global:rust/affixes.md"
-REFRESH_COMMAND = (
-    'env -C "$STYLE_PARITY_CHECKOUT" ./scripts/lib/py -B -s '
-    '"$PWD/crates/cargo-style/tests/coverage/oracle.py" --refresh'
-)
 # The slowest live group took 38.541 seconds.
 LIVE_GROUP_DEADLINE = 160
 JUDGMENT_INSERT = (
@@ -74,96 +64,6 @@ JUDGMENT_INSERT = (
 )
 
 type SqlParameter = str | int
-
-
-type ReadKey = tuple[str | None, ...]
-
-
-@dataclass(frozen=True)
-class CoverageAnswer:
-    key: ReadKey
-    answer: AvailableCoverage
-    kind: Literal["coverage"] = "coverage"
-
-
-@dataclass(frozen=True)
-class SiteAnswer:
-    key: ReadKey
-    answer: list[SiteReading]
-    kind: Literal["sites"] = "sites"
-
-
-@dataclass(frozen=True)
-class VerifiedRefusal:
-    key: ReadKey
-    kind: Literal["refusal"] = "refusal"
-
-
-type OracleRead = CoverageAnswer | SiteAnswer | VerifiedRefusal
-
-
-class LiveOracleReads:
-    def read[T: OracleRead](self, key: ReadKey, kind: type[T], read_live: Callable[[], T]) -> T:
-        answer = read_live()
-        assert answer.key == key and isinstance(answer, kind)
-        return answer
-
-
-@dataclass
-class RecordOracleReads(LiveOracleReads):
-    reads: list[OracleRead] = field(default_factory=list)
-
-    def read[T: OracleRead](self, key: ReadKey, kind: type[T], read_live: Callable[[], T]) -> T:
-        answer = super().read(key, kind, read_live)
-        self.reads.append(deepcopy(answer))
-        return answer
-
-
-@dataclass
-class ReplayOracleReads:
-    reads: Iterator[OracleRead]
-
-    def read[T: OracleRead](self, key: ReadKey, kind: type[T], read_live: Callable[[], T]) -> T:
-        answer = next(self.reads, None)
-        if not isinstance(answer, kind) or answer.key != key:
-            raise SnapshotError(f"expected {key}, found {answer.key if answer else 'end of snapshot'}")
-        return answer
-
-
-class SnapshotError(ValueError):
-    """The snapshot cannot supply verified oracle answers."""
-
-
-class OracleMode(Enum):
-    REPLAY = "replay"
-    RECORD = "record"
-
-
-@dataclass(frozen=True)
-class CommittedInputs:
-    oracle_fixture: str
-    sources: dict[str, str]
-
-
-class RuntimeInputs(TypedDict):
-    python: list[int]
-    implementation: str
-    sqlite: str
-    unicode: str
-    git: str
-    ripgrep: str
-
-
-@dataclass(frozen=True)
-class RuntimeMismatch:
-    differences: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class OracleSnapshot:
-    committed: CommittedInputs
-    runtime: RuntimeInputs
-    reads: list[OracleRead]
 
 
 @dataclass(frozen=True)
@@ -283,7 +183,6 @@ class Fixture:
     definitions: Catalog
     revisions: Revisions
     checkout: Path
-    oracle: LiveOracleReads | ReplayOracleReads
 
 
 def git(repo: Path, *arguments: str) -> str:
@@ -546,9 +445,7 @@ def family_rows(counts: list[RuleCountRow], definitions: Catalog) -> list[Family
 
 
 def coverage(fixture: Fixture, database: Path, crate: str | None = None, rule: str | None = None) -> AvailableCoverage:
-    key = ("coverage", database.name, fixture.checkout.name, crate, rule)
-    return fixture.oracle.read(key, CoverageAnswer,
-                               lambda: CoverageAnswer(key, read_coverage(fixture, database, crate, rule))).answer
+    return read_coverage(fixture, database, crate, rule)
 
 
 def read_coverage(fixture: Fixture, database: Path, crate: str | None, rule: str | None) -> AvailableCoverage:
@@ -829,20 +726,14 @@ def cached_catalog_without_generators_case(fixture: Fixture) -> CoverageCase:
                  database, RULES_CATALOG, [CELLS, RULE, rule, "--checkout", str(checkout)], tip, answer)
 
 
-def require_refusal[T: Exception](fixture: Fixture, key: ReadKey, exception: type[T],
-                                  read_live: Callable[[], object], check: Callable[[T], bool]) -> None:
-    refusal_key = (*key, exception.__qualname__)
-
-    def verify() -> VerifiedRefusal:
-        try:
-            _ = read_live()
-        except exception as error:
-            assert check(error), str(error)
-        else:
-            raise AssertionError(f"Python accepted {key} with {fixture.checkout}")
-        return VerifiedRefusal(refusal_key)
-
-    _ = fixture.oracle.read(refusal_key, VerifiedRefusal, verify)
+def require_refusal[T: Exception](fixture: Fixture, key: tuple[str | None, ...], exception: type[T],
+                                  read: Callable[[], object], check: Callable[[T], bool]) -> None:
+    try:
+        _ = read()
+    except exception as error:
+        assert check(error), str(error)
+    else:
+        raise AssertionError(f"Python accepted {key} with {fixture.checkout}")
 
 
 def coverage_refusal[T: Exception](fixture: Fixture, database: Path, rule: str | None,
@@ -857,8 +748,7 @@ def python_refuses_coverage(fixture: Fixture, database: Path, rule: str | None,
 
 
 def python_sites(fixture: Fixture, database: Path, rule: str) -> list[SiteReading]:
-    key = ("sites", database.name, fixture.checkout.name, rule)
-    return fixture.oracle.read(key, SiteAnswer, lambda: SiteAnswer(key, read_sites(fixture, database, rule))).answer
+    return read_sites(fixture, database, rule)
 
 
 def read_sites(fixture: Fixture, database: Path, rule: str) -> list[SiteReading]:
@@ -1104,142 +994,10 @@ def refresh_cases(fixture: Fixture) -> list[CoverageCase]:
     ]
 
 
-def file_digest(path: Path) -> str:
-    return sha256(path.read_bytes()).hexdigest()
-
-
-def python_source_paths(checkout: Path) -> set[str]:
-    """Find the checkout files that Python loaded."""
-    sources = {"scripts/lib/py"}
-    for module in tuple(sys.modules.values()):
-        if filename := getattr(module, "__file__", None):
-            path = Path(filename).resolve()
-            if path.is_relative_to(checkout):
-                sources.add(path.relative_to(checkout).as_posix())
-    return sources
-
-
-def tool_version(name: str) -> str:
-    return subprocess.check_output((name, "--version"), text=True).splitlines()[0]
-
-
-def runtime_inputs() -> RuntimeInputs:
-    return RuntimeInputs(
-        python=list(sys.version_info[:3]),
-        implementation=sys.implementation.name,
-        sqlite=sqlite3.sqlite_version,
-        unicode=unicodedata.unidata_version,
-        git=tool_version("git"),
-        ripgrep=tool_version("rg"),
-    )
-
-
-def rows_match(value: object, fields: dict[str, type | tuple[type, ...]]) -> bool:
-    return isinstance(value, list) and all(
-        isinstance(row, dict) and row.keys() == fields.keys()
-        and all(type(row[key]) in expected if isinstance(expected, tuple) else type(row[key]) is expected
-                for key, expected in fields.items())
-        for row in value
-    )
-
-
-def coverage_answer(value: object) -> TypeGuard[AvailableCoverage]:
-    nullable_text = (str, type(None))
-    counts: dict[str, type | tuple[type, ...]] = dict.fromkeys(
-        ("current", "stale", "open", "awaiting_merge", "held"), int)
-    return (
-        isinstance(value, dict) and value.keys() == {"status", "cells", "rules", "families"}
-        and value["status"] == "available"
-        and rows_match(value["cells"], dict(rule=str, path=str, crate=str, tier=str, family=nullable_text, state=str))
-        and rows_match(value["rules"], dict(counts, rule_id=str, tier=str, input_scope=str))
-        and rows_match(value["families"], dict(counts, family=nullable_text))
-    )
-
-
-def sites_answer(value: object) -> TypeGuard[list[SiteReading]]:
-    return rows_match(value, dict(path=str, line=int, text=str))
-
-
-def read_key(value: object) -> ReadKey:
-    patterns = {
-        "coverage": (str, str, str, (str, type(None)), (str, type(None))),
-        "sites": (str, str, str, str),
-        "coverage refusal": (str, str, str, (str, type(None)), str),
-        "sites refusal": (str, str, str, str, str),
-    }
-    if isinstance(value, list) and value and isinstance(value[0], str):
-        types = patterns.get(value[0], ())
-        if len(types) == len(value) and all(isinstance(item, expected) for item, expected in zip(value, types)):
-            return tuple(value)
-    raise SnapshotError("invalid oracle read key")
-
-
-def decode_read(value: object) -> OracleRead:
-    if not isinstance(value, dict) or not {"key", "kind"} <= value.keys():
-        raise SnapshotError("invalid oracle read record")
-    key = read_key(value["key"])
-    kind = value["kind"]
-    if kind == "refusal" and key[0] in {"coverage refusal", "sites refusal"} and value.keys() == {"key", "kind"}:
-        return VerifiedRefusal(key)
-    if value.keys() == {"key", "kind", "answer"}:
-        answer = value["answer"]
-        if kind == key[0] == "coverage" and coverage_answer(answer):
-            return CoverageAnswer(key, answer)
-        if kind == key[0] == "sites" and sites_answer(answer):
-            return SiteAnswer(key, answer)
-    raise SnapshotError(f"invalid oracle read record for {key}")
-
-
-def validate_committed_inputs(value: object, checkout: Path, oracle_fixture: str) -> None:
-    if not isinstance(value, dict) or value.keys() != {"oracle_fixture", "sources"}:
-        raise SnapshotError("invalid committed inputs")
-    if value["oracle_fixture"] != oracle_fixture:
-        raise SnapshotError("the oracle script or fixture changed")
-    sources = value["sources"]
-    if not isinstance(sources, dict) or not sources:
-        raise SnapshotError("invalid Python source list")
-    for source, digest in sources.items():
-        if (not isinstance(source, str) or not source.startswith("scripts/")
-                or ".." in Path(source).parts or not isinstance(digest, str)):
-            raise SnapshotError("invalid Python source entry")
-        if file_digest(checkout / source) != digest:
-            raise SnapshotError(f"the Python checkout changed {source}")
-
-
-def runtime_differences(recorded: object, current: RuntimeInputs) -> tuple[str, ...]:
-    if not isinstance(recorded, dict) or recorded.keys() != current.keys():
-        raise SnapshotError("invalid runtime inputs")
-    python = recorded["python"]
-    if not isinstance(python, list) or len(python) != 3 or any(type(part) is not int for part in python):
-        raise SnapshotError("invalid Python version")
-    differences = []
-    for name, version in current.items():
-        previous = recorded[name]
-        if type(previous) is not type(version):
-            raise SnapshotError(f"invalid runtime input {name}")
-        if previous != version:
-            differences.append(f"{name} ({previous!r} to {version!r})")
-    return tuple(differences)
-
-
-def replay_reads(checkout: Path, snapshot_path: Path, oracle_fixture: str) -> ReplayOracleReads | RuntimeMismatch:
-    snapshot: object = json.loads(gzip.decompress(snapshot_path.read_bytes()))
-    if not isinstance(snapshot, dict) or snapshot.keys() != {"committed", "runtime", "reads"}:
-        raise SnapshotError("invalid snapshot format")
-    validate_committed_inputs(snapshot["committed"], checkout, oracle_fixture)
-    if not isinstance(snapshot["reads"], list):
-        raise SnapshotError("invalid snapshot reads")
-    reads = [decode_read(read) for read in snapshot["reads"]]
-    differences = runtime_differences(snapshot["runtime"], runtime_inputs())
-    if differences:
-        return RuntimeMismatch(differences)
-    return ReplayOracleReads(iter(reads))
-
-
 GROUPS = {"judgments": judgment_cases, "membership": membership_cases, "refresh": refresh_cases}
 
 
-def run_oracle(root: Path, group: str, snapshot_path: Path, mode: OracleMode) -> None:
+def run_oracle(root: Path, group: str) -> None:
     os.environ["RIPGREP_CONFIG_PATH"] = os.devnull
     os.environ["GIT_AUTHOR_DATE"] = STAMP
     os.environ["GIT_COMMITTER_DATE"] = STAMP
@@ -1247,111 +1005,33 @@ def run_oracle(root: Path, group: str, snapshot_path: Path, mode: OracleMode) ->
     checkout = Path.cwd().resolve()
     ledger_source = Path(sys.modules[Ledger.__module__].__file__).resolve()
     assert ledger_source == checkout / "scripts/style/style_ledger.py", ledger_source
-    oracle_fixture = file_digest(Path(__file__))
-    if mode is OracleMode.RECORD:
-        runtime = runtime_inputs()
-        recording = RecordOracleReads()
-        read_cases(root, group, recording)
-        sources = {source: file_digest(checkout / source) for source in python_source_paths(checkout)}
-        snapshot = OracleSnapshot(CommittedInputs(oracle_fixture, sources), runtime, recording.reads)
-        serialized = json.dumps(asdict(snapshot), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-        _ = snapshot_path.write_bytes(gzip.compress(serialized, mtime=0))
-        return
-
+    _ = signal.alarm(LIVE_GROUP_DEADLINE)
     try:
-        replay = replay_reads(checkout, snapshot_path, oracle_fixture)
-    except (OSError, EOFError, ValueError) as error:
-        raise SnapshotError(str(error)) from error
-    if isinstance(replay, RuntimeMismatch):
-        differences = ", ".join(replay.differences)
-        print(f"Coverage oracle {group} runs live because runtime inputs changed ({differences}).",
-              file=sys.stderr, flush=True)
-        cases = read_live_cases(root, group)
-    else:
-        cases = read_cases(root, group, replay)
-        if next(replay.reads, None) is not None:
-            raise SnapshotError(f"{group} did not use every stored answer")
+        cases = read_cases(root, group)
+    finally:
+        _ = signal.alarm(0)
     print(json.dumps(cases, ensure_ascii=False, sort_keys=True))
 
 
-def read_live_cases(root: Path, group: str) -> list[CoverageCase]:
-    signal.alarm(LIVE_GROUP_DEADLINE)
-    try:
-        return read_cases(root, group, LiveOracleReads())
-    finally:
-        signal.alarm(0)
-
-
-def read_cases(root: Path, group: str, oracle: LiveOracleReads | ReplayOracleReads) -> list[CoverageCase]:
+def read_cases(root: Path, group: str) -> list[CoverageCase]:
     repo, revisions = repository(root)
     write(root / "global-rules", "rust/guide.md", "# Unclassified fixture rule\n")
     write(root / "global-rules", "rust/affixes.md", "---\ncandidates:\n  kind: field_affixes\n---\n\n# Field affixes\n")
     latest = max(MIGRATIONS)
     database = root / f"schema-{latest}.sqlite"
     build_ledger(repo, database, revisions, latest)
-    fixture = Fixture(root, repo, database, catalog(repo, revisions), revisions, repo, oracle)
+    fixture = Fixture(root, repo, database, catalog(repo, revisions), revisions, repo)
     write_catalog(root, RULES_CATALOG, fixture.definitions)
     return GROUPS[group](fixture)
 
 
-def record_group(script: Path, root: Path, group: str, snapshot: Path) -> None:
-    (root / "home").mkdir(parents=True)
-    environment = {
-        "PATH": os.environ["PATH"],
-        "HOME": str(root / "home"),
-        "STYLE_LEDGER_STATE_DIR": str(root / "python-state"),
-        "XDG_CACHE_HOME": str(root / "python-cache"),
-        "XDG_CONFIG_HOME": str(root / "xdg-config"),
-        "CONF_DIR": str(root / "config"),
-        "STYLE_HISTORY_NATE_STYLE_DIR": str(root / "global-rules"),
-        "STYLE_TEST_READER_SOURCE": "python",
-        "STYLE_TEST_SELECTION_SOURCE": "python",
-        "STYLE_TEST_MEMBERSHIP_SOURCE": "python",
-        "PYTHONHASHSEED": "0",
-        "PYTHONUTF8": "1",
-        "LC_ALL": "C",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-    }
-    command = ("./scripts/lib/py", "-B", "-s", str(script), str(root), group, str(snapshot), "--record")
-    started = monotonic()
-    with subprocess.Popen(command, env=environment, stdin=subprocess.DEVNULL, start_new_session=True) as child:
-        try:
-            status = child.wait(timeout=LIVE_GROUP_DEADLINE)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt):
-            os.killpg(child.pid, signal.SIGKILL)
-            raise
-    if status != 0:
-        raise subprocess.CalledProcessError(status, command)
-    print(f"{group} live {monotonic() - started:.3f} s", flush=True)
-
-
-def refresh_snapshots() -> None:
-    script = Path(__file__).resolve()
-    with TemporaryDirectory(prefix="cargo-style-coverage-refresh-") as path:
-        root = Path(path)
-        for group in GROUPS:
-            record_group(script, root / group, group, root / f"{group}.json.gz")
-        for group in GROUPS:
-            name = f"{group}.json.gz"
-            _ = script.with_name(name).write_bytes((root / name).read_bytes())
-
-
 def main(arguments: list[str]) -> None:
     match arguments:
-        case ["--refresh"]:
-            refresh_snapshots()
-        case [root, group, snapshot, "--record"]:
-            run_oracle(Path(root), group, Path(snapshot), OracleMode.RECORD)
-        case [root, group, snapshot]:
-            run_oracle(Path(root), group, Path(snapshot), OracleMode.REPLAY)
+        case [root, group]:
+            run_oracle(Path(root), group)
         case _:
-            sys.exit(f"From the cargo-liner root, run:\n{REFRESH_COMMAND}")
+            sys.exit("usage: oracle.py ROOT GROUP")
 
 
 if __name__ == "__main__":
-    try:
-        main(sys.argv[1:])
-    except SnapshotError as error:
-        sys.exit(f"Coverage oracle snapshot is stale or invalid. {error}.\n"
-                 f"From the cargo-liner root, run:\n{REFRESH_COMMAND}")
+    main(sys.argv[1:])

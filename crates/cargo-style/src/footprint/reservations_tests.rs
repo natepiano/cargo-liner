@@ -9,7 +9,6 @@ use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
 
-use self::parity_checkout::ParityCheckout;
 use super::PathAttributes;
 use super::ReservationBase;
 use super::ReservationRole;
@@ -32,9 +31,7 @@ const PYTHON_LEDGER: &str = include_str!("../../tests/ledger_read/oracle.py");
 #[test]
 fn reads_each_python_ticket_state_and_round_trips_the_full_reservation()
 -> Result<(), Box<dyn Error>> {
-    let ParityCheckout::Enabled(python) = parity_checkout::parity_checkout()? else {
-        return Ok(());
-    };
+    let python = parity_checkout::parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-ticket-reservation-");
     let database = fixture.path().join("ledger.sqlite");
     let output = python

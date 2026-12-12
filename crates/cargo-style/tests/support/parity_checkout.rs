@@ -12,6 +12,7 @@ use cargo_berth_test_support::fixture_tempdir;
 const PYTHON_LAUNCHER: &str = "scripts/lib/py";
 const CHECK_UNICODE_VERSION: &str = include_str!("parity_python.py");
 const PYTHON_OVERRIDE: &str = "CLAUDE_PYTHON";
+const PARITY_CHECKOUT: &str = "STYLE_PARITY_CHECKOUT";
 const TEMPORARY_ROOT: &str = "TMPDIR";
 /// The style source settings that make each Python read its own answer, so a parity test never
 /// compares the Rust code with itself.
@@ -21,12 +22,10 @@ const PYTHON_SOURCES: [&str; 3] = [
     "STYLE_TEST_MEMBERSHIP_SOURCE",
 ];
 const PYTHON_SOURCE: &str = "python";
-
-/// The explicit permission to read the Python checkout.
-pub(crate) enum ParityCheckout {
-    Enabled(ParityPython),
-    Disabled,
-}
+/// Python finds cargo-style through this setting. Parity Python gets a path that does not exist,
+/// so a Python answer read from cargo-style fails the test.
+const READER_BINARY: &str = "STYLE_READER_BINARY";
+const NO_READER: &str = "parity-python-reads-no-cargo-style";
 
 /// The checkout and interpreter with the required Unicode version.
 pub(crate) struct ParityPython {
@@ -86,16 +85,17 @@ impl ParityPython {
             .env(PYTHON_OVERRIDE, &self.interpreter)
             .env(TEMPORARY_ROOT, &self.scratch)
             .envs(PYTHON_SOURCES.map(|name| (name, PYTHON_SOURCE)))
+            .env(READER_BINARY, self.scratch.join(NO_READER))
     }
 }
 
-/// Read the checkout setting before a parity test creates its fixtures.
-pub(crate) fn parity_checkout() -> io::Result<ParityCheckout> {
-    std::env::var_os("STYLE_PARITY_CHECKOUT").map_or_else(
-        || {
-            eprintln!("Parity test skipped: set STYLE_PARITY_CHECKOUT to the Python checkout.");
-            Ok(ParityCheckout::Disabled)
-        },
-        |path| ParityPython::read(path.into()).map(ParityCheckout::Enabled),
-    )
+/// Read the checkout setting before a parity test creates its fixtures. A parity test without
+/// a checkout fails: a test that did not run must not count as a pass.
+pub(crate) fn parity_checkout() -> io::Result<ParityPython> {
+    let checkout = std::env::var_os(PARITY_CHECKOUT).ok_or_else(|| {
+        io::Error::other(format!(
+            "Set {PARITY_CHECKOUT} to a ~/.claude checkout. A parity test that cannot run fails."
+        ))
+    })?;
+    ParityPython::read(checkout.into())
 }

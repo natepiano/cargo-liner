@@ -11,7 +11,6 @@ use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
-pub(crate) use parity_checkout::ParityCheckout;
 pub(crate) use parity_checkout::ParityPython;
 pub(crate) use parity_checkout::parity_checkout;
 pub(crate) use process::TestResult;

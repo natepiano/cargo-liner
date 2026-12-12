@@ -16,7 +16,6 @@ use serde_json::Value;
 
 mod support;
 
-use support::ParityCheckout;
 use support::ParityPython;
 use support::TestResult;
 use support::git;
@@ -28,6 +27,7 @@ use support::parity_checkout;
 
 const ORACLE_SOURCE: &[u8] = include_bytes!("sites/oracle.py");
 const RIPGREP_CONFIG: &str = "RIPGREP_CONFIG_PATH";
+const READER_CHECK: &str = "from scripts.style import style_reader\nstyle_reader.reader_binary()\n";
 
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -75,7 +75,6 @@ fn oracle_cases(checkout: &ParityPython, root: &Path) -> TestResult<Vec<SitesCas
             .env("HOME", home)
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -163,11 +162,24 @@ impl SitesCase {
     }
 }
 
+/// Parity Python must read every answer itself. A Python read of cargo-style fails, so a parity
+/// test can never compare the Rust code with itself.
+#[test]
+fn parity_python_cannot_read_cargo_style() -> TestResult<()> {
+    let checkout = parity_checkout()?;
+    let output = output_with_input(checkout.command().arg("-"), READER_CHECK.as_bytes())?;
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "parity Python found cargo-style");
+    assert!(
+        diagnostic.contains("parity-python-reads-no-cargo-style"),
+        "{diagnostic}"
+    );
+    Ok(())
+}
+
 #[test]
 fn regex_sites_match_the_python_ledger() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let directory = fixture_tempdir("cargo-style-sites-");
     let root = directory.path();
     let state = root.join("state");

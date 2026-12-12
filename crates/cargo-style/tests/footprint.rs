@@ -16,7 +16,6 @@ mod ledger_revision;
 mod support;
 
 use ledger_revision::observed_revision;
-use support::ParityCheckout;
 use support::ParityPython;
 use support::TestResult;
 use support::git;
@@ -102,7 +101,6 @@ impl FootprintFixture {
                 .env("XDG_CACHE_HOME", root.join("python-cache"))
                 .env("CONF_DIR", root.join("config"))
                 .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("rules"))
-                .env("STYLE_TEST_READER_SOURCE", "python")
                 .env("PYTHONDONTWRITEBYTECODE", "1")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -225,9 +223,7 @@ impl FootprintFixture {
 
 #[test]
 fn finding_footprints_match_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = FootprintFixture::create(&checkout)?;
     fixture.assert_review_rows()?;
     let oracle = &fixture.oracle;

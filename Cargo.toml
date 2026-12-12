@@ -8,6 +8,12 @@ edition    = "2024"
 license    = "MIT OR Apache-2.0"
 repository = "https://github.com/natepiano/cargo-liner"
 
+# verify.sh sets this variable to a ~/.claude checkout for the cargo-style tests. The parity
+# tests read their Python side from it, and a parity test without it fails.
+[workspace.metadata.dev.claude_checkout]
+packages = ["cargo-style"]
+variable = "STYLE_PARITY_CHECKOUT"
+
 [workspace.dependencies]
 ansi-to-tui = "8.0.1"
 anyhow = "1"
