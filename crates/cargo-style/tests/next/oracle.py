@@ -1634,6 +1634,30 @@ def refused_queued_rename_cases(root: Path, unit: str) -> list[dict[str, object]
     return replies
 
 
+def new_proposal_skips_unparsed_rename_case(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "new-proposal-skips-unparsed-rename", source="mod gauge;\nmod probe;\n")
+    gauge, probe = source_path(ALPHA, "gauge"), source_path(ALPHA, "probe")
+    case.fixture.write(gauge, SOURCE)
+    case.fixture.write(probe, SOURCE)
+    tip = case.start()
+    malformed = FindingInput(probe, 1, SOURCE.strip(), "rename", "module",
+                             "Rename probe.rs to frame_log.rs and rename its tests too.")
+    parsed = FindingInput(gauge, 1, SOURCE.strip(), "rename", "module", "Rename gauge.rs to meter.rs.")
+    _, findings = write_decision(case, rule, tip, (parsed, malformed))
+    built, skipped = (next(finding for finding in findings if finding.path == path) for path in (gauge, probe))
+
+    reply = select(case, "selected", decision=DecisionRun())
+    reason = f"{skipped.finding_id}: cannot parse all file renames in {probe}"
+    assert any((note["kind"], note.get("path"), note.get("count"), note.get("reason"))
+               == ("finding_wait", probe, 1, reason) for note in reply["notes"]), reply
+    ticket = reply["outcome"]["ticket"]
+    assert (ticket["origin"], ticket["files"], ticket["finding_ids"]) == ("new", [gauge], [built.finding_id]), ticket
+    assert effect_kinds(reply) == list(NEW_PROPOSAL), reply
+    parked = reply["after"]["findings"][skipped.finding_id]
+    assert (parked["state"], parked["build_ticket"]) == ("filed", ""), reply
+    return [reply]
+
+
 REUSED_FILE_RENAME = "Rename old.rs to fresh.rs and fresh.rs to helper.rs."
 
 
@@ -3210,6 +3234,7 @@ def main(root: Path, group: str) -> None:
                  "refused-queued-renames": refused_queued_rename_cases,
                  "queued-rename-reused-path": queued_rename_reused_path_case,
                  "queued-rename-cleanup": queued_rename_cleanup_case,
+                 "new-proposal-skips-unparsed-rename": new_proposal_skips_unparsed_rename_case,
                  "queued-proposal-blocked-need": queued_proposal_blocked_need_case,
                  "waiver-releases-rank": waiver_releases_rank_case,
                  "reserved-split-destination": reserved_split_destination_case,
