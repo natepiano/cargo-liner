@@ -49,6 +49,30 @@ impl FileRenamePlan {
         patterns.read(path, edit).unwrap_or(FileMoveParse::Invalid)
     }
 
+    pub(crate) fn missing_source(
+        path: &str,
+        edit: &FindingEdit,
+        mut exists: impl FnMut(&str) -> bool,
+    ) -> Option<String> {
+        if let FileMoveParse::Parsed(plan) = Self::read(path, edit) {
+            return std::iter::once(plan.first)
+                .chain(plan.companions)
+                .find_map(|moved| (!exists(&moved.old)).then_some(moved.old));
+        }
+        let before = edit.before.trim_matches(tokenizer::python_space);
+        let patterns = INSTRUCTIONS.as_ref().ok()?;
+        if !patterns.file_side.is_match(before).unwrap_or(false) {
+            return None;
+        }
+        let name = before.trim_matches('`');
+        let source = if file_prefix(path, name).is_some() {
+            path.to_owned()
+        } else {
+            parent(path).join(name).to_string_lossy().into_owned()
+        };
+        (!exists(&source)).then_some(source)
+    }
+
     pub(crate) fn moves(&self) -> impl Iterator<Item = &FileRename> {
         std::iter::once(&self.first).chain(&self.companions)
     }
