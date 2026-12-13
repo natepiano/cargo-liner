@@ -1,3 +1,5 @@
+mod cache_retention_policy;
+
 use std::borrow::Borrow;
 #[cfg(test)]
 use std::cell::RefCell;
@@ -26,6 +28,9 @@ pub(crate) use tui_pane::ScrollInversion as ScrollDirection;
 use tui_pane::SettingsFileSpec;
 use tui_pane::VimMode;
 
+pub(crate) use self::cache_retention_policy::CacheRetentionLimit;
+pub(crate) use self::cache_retention_policy::CacheRetentionPolicy;
+pub(crate) use self::cache_retention_policy::parse_cache_size;
 use super::constants::APP_NAME;
 use super::constants::CARGO_COMMAND_NAME;
 use super::constants::CLIPPY_LINT_COMMAND_NAME;
@@ -33,9 +38,6 @@ use super::constants::CONFIG_FILE;
 use super::constants::CONFIG_ROOT_OVERRIDE_ENV;
 use super::constants::DEFAULT_CLIPPY_LINT_COMMAND;
 use super::constants::MIN_CPU_POLL_MS;
-use crate::constants::BYTES_PER_GIB;
-use crate::constants::BYTES_PER_KIB;
-use crate::constants::BYTES_PER_MIB;
 use crate::constants::DEFAULT_APPEARANCE_MODE;
 use crate::constants::DEFAULT_CI_RUN_COUNT;
 use crate::constants::DEFAULT_CPU_POLL_MS;
@@ -270,12 +272,12 @@ impl LintConfig {
         commands
     }
 
-    pub(crate) fn cache_size_bytes(&self) -> Result<Option<u64>, String> {
-        parse_cache_size(&self.cache_size).map(|parsed| parsed.bytes)
+    pub(crate) fn cache_retention_limit(&self) -> Result<CacheRetentionLimit, String> {
+        parse_cache_size(&self.cache_size).map(CacheRetentionPolicy::into_limit)
     }
 
     fn normalized_cache_size(&self) -> Result<String, String> {
-        parse_cache_size(&self.cache_size).map(|parsed| parsed.normalized)
+        parse_cache_size(&self.cache_size).map(CacheRetentionPolicy::into_normalized)
     }
 }
 
@@ -297,16 +299,12 @@ impl StorageFreeSpaceThreshold {
 impl<'de> Deserialize<'de> for StorageFreeSpaceThreshold {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = String::deserialize(deserializer)?;
-        let parsed = parse_cache_size(&value).map_err(serde::de::Error::custom)?;
-        let bytes = parsed.bytes.ok_or_else(|| {
-            serde::de::Error::custom(
+        match parse_cache_size(&value).map_err(serde::de::Error::custom)? {
+            CacheRetentionPolicy::Limited { bytes, normalized } => Ok(Self { bytes, normalized }),
+            CacheRetentionPolicy::Unlimited { .. } => Err(serde::de::Error::custom(
                 "storage free-space thresholds must be finite sizes with units",
-            )
-        })?;
-        Ok(Self {
-            bytes,
-            normalized: parsed.normalized,
-        })
+            )),
+        }
     }
 }
 
@@ -663,19 +661,6 @@ enum LintCommandResolution {
     Command(LintCommandConfig),
 }
 
-pub(crate) struct ParsedCacheSize {
-    pub bytes:      Option<u64>,
-    pub normalized: String,
-}
-
-enum CacheSizeUnitResolution {
-    Supported {
-        canonical_label: &'static str,
-        bytes_per_unit:  u64,
-    },
-    Unsupported,
-}
-
 /// The filesystem root Cargo Port uses for its user-owned configuration.
 ///
 /// An explicit empty `CARGO_PORT_CONFIG_DIR` is not equivalent to an unset
@@ -864,167 +849,6 @@ pub(crate) fn normalize_lint_commands(commands: &[LintCommandConfig]) -> Vec<Lin
             LintCommandResolution::Command(command) => Some(command),
         })
         .collect()
-}
-
-fn normalize_cache_size_number(number: &str) -> Result<String, String> {
-    let (whole_raw, fraction_raw) = number
-        .split_once('.')
-        .map_or((number, None), |(whole, fraction)| (whole, Some(fraction)));
-
-    if whole_raw.is_empty() && fraction_raw.is_none() {
-        return Err(format!("Invalid cache size quantity `{number}`"));
-    }
-    if !whole_raw.is_empty() && !whole_raw.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err(format!("Invalid cache size quantity `{number}`"));
-    }
-
-    let whole = if whole_raw.is_empty() {
-        "0"
-    } else {
-        whole_raw.trim_start_matches('0')
-    };
-    let whole = if whole.is_empty() { "0" } else { whole };
-
-    let Some(fraction_raw) = fraction_raw else {
-        return Ok(whole.to_string());
-    };
-    if !fraction_raw.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err(format!("Invalid cache size quantity `{number}`"));
-    }
-
-    let fraction = fraction_raw.trim_end_matches('0');
-    if fraction.is_empty() {
-        Ok(whole.to_string())
-    } else {
-        Ok(format!("{whole}.{fraction}"))
-    }
-}
-
-fn parse_cache_size_bytes(number: &str, multiplier: u64) -> Result<Option<u64>, String> {
-    let (whole_raw, fraction_raw) = number
-        .split_once('.')
-        .map_or((number, None), |(whole, fraction)| (whole, Some(fraction)));
-    if whole_raw.is_empty() && fraction_raw.is_none() {
-        return Err(format!("Invalid cache size quantity `{number}`"));
-    }
-
-    let whole = if whole_raw.is_empty() {
-        0_u128
-    } else {
-        whole_raw
-            .parse::<u128>()
-            .map_err(|_| format!("Invalid cache size quantity `{number}`"))?
-    };
-    let multiplier = u128::from(multiplier);
-    let whole_bytes = whole
-        .checked_mul(multiplier)
-        .ok_or_else(|| "Cache size is too large".to_string())?;
-
-    let Some(fraction_raw) = fraction_raw else {
-        return u64::try_from(whole_bytes)
-            .map(Some)
-            .map_err(|_| "Cache size is too large".to_string());
-    };
-    if !fraction_raw.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err(format!("Invalid cache size quantity `{number}`"));
-    }
-    if fraction_raw.is_empty() {
-        return u64::try_from(whole_bytes)
-            .map(Some)
-            .map_err(|_| "Cache size is too large".to_string());
-    }
-
-    let fraction = fraction_raw
-        .parse::<u128>()
-        .map_err(|_| format!("Invalid cache size quantity `{number}`"))?;
-    let scale = 10_u128
-        .checked_pow(u32::try_from(fraction_raw.len()).unwrap_or(u32::MAX))
-        .ok_or_else(|| "Cache size is too large".to_string())?;
-    let fraction_bytes = fraction
-        .checked_mul(multiplier)
-        .ok_or_else(|| "Cache size is too large".to_string())?
-        .div_ceil(scale);
-    let total = whole_bytes
-        .checked_add(fraction_bytes)
-        .ok_or_else(|| "Cache size is too large".to_string())?;
-
-    if total == 0 {
-        Ok(None)
-    } else {
-        u64::try_from(total)
-            .map(Some)
-            .map_err(|_| "Cache size is too large".to_string())
-    }
-}
-
-fn canonical_cache_size_unit(unit: &str) -> CacheSizeUnitResolution {
-    match unit.trim().to_ascii_lowercase().as_str() {
-        "b" | "byte" | "bytes" => CacheSizeUnitResolution::Supported {
-            canonical_label: "B",
-            bytes_per_unit:  1,
-        },
-        "kib" | "kb" => CacheSizeUnitResolution::Supported {
-            canonical_label: "KiB",
-            bytes_per_unit:  BYTES_PER_KIB,
-        },
-        "mib" | "mb" => CacheSizeUnitResolution::Supported {
-            canonical_label: "MiB",
-            bytes_per_unit:  BYTES_PER_MIB,
-        },
-        "gib" | "gb" => CacheSizeUnitResolution::Supported {
-            canonical_label: "GiB",
-            bytes_per_unit:  BYTES_PER_GIB,
-        },
-        _ => CacheSizeUnitResolution::Unsupported,
-    }
-}
-
-pub(crate) fn parse_cache_size(value: &str) -> Result<ParsedCacheSize, String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err("Cache size cannot be empty".to_string());
-    }
-    if trimmed.eq_ignore_ascii_case("unlimited") {
-        return Ok(ParsedCacheSize {
-            bytes:      None,
-            normalized: "unlimited".to_string(),
-        });
-    }
-    if trimmed == "0" {
-        return Ok(ParsedCacheSize {
-            bytes:      None,
-            normalized: "0".to_string(),
-        });
-    }
-
-    let split_at = trimmed
-        .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
-        .unwrap_or(trimmed.len());
-    let number = trimmed[..split_at].trim();
-    let unit = trimmed[split_at..].trim();
-
-    if number.is_empty() || unit.is_empty() {
-        return Err(
-            "Cache size must include a number and unit like `512 MiB` or `1.5 GiB`".to_string(),
-        );
-    }
-
-    let CacheSizeUnitResolution::Supported {
-        canonical_label,
-        bytes_per_unit,
-    } = canonical_cache_size_unit(unit)
-    else {
-        return Err(format!("Unsupported cache size unit `{unit}`"));
-    };
-    let normalized = format!(
-        "{} {}",
-        normalize_cache_size_number(number)?,
-        canonical_label
-    );
-    Ok(ParsedCacheSize {
-        bytes: parse_cache_size_bytes(number, bytes_per_unit)?,
-        normalized,
-    })
 }
 
 fn normalize_config(mut cargo_port_config: CargoPortConfig) -> Result<CargoPortConfig, String> {
@@ -1383,7 +1207,7 @@ mod tests {
     // Keep the historical assertions pinned to the checked-in public template,
     // independently of the Rust Default implementation and without duplicate literals.
     fn lint_defaults_from_golden_file() -> LintConfig {
-        let explicit_defaults = include_str!("../tests/assets/default-config.toml")
+        let explicit_defaults = include_str!("../../tests/assets/default-config.toml")
             .lines()
             .map(|line| {
                 line.strip_prefix('#')
@@ -1827,22 +1651,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_cache_size_accepts_decimal_binary_units() {
-        let parsed = parse_cache_size("1.5 GiB").expect("parse cache size");
-        assert_eq!(parsed.normalized, "1.5 GiB");
-        assert_eq!(parsed.bytes, Some(1_610_612_736));
-    }
-
-    #[test]
-    fn parse_cache_size_accepts_unlimited_aliases() {
-        assert_eq!(
-            parse_cache_size("unlimited").expect("unlimited").bytes,
-            None
-        );
-        assert_eq!(parse_cache_size("0").expect("zero").bytes, None);
-    }
-
-    #[test]
     fn normalize_config_normalizes_cache_size_units() {
         let cargo_port_config = normalize_config(CargoPortConfig {
             lint: LintConfig {
@@ -2063,17 +1871,18 @@ mod tests {
         );
         table["scan"]["storage_ample_free"] = Value::String(configured.clone());
         let loaded = CargoPortConfig::from_table(&table).expect("shared unit grammar");
+        let normalized = configured.replace("mib", "MiB");
         assert_eq!(
-            loaded.scan.storage_ample_free.bytes(),
-            parse_cache_size(&configured)
-                .expect("cache grammar")
-                .bytes
-                .expect("finite")
+            parse_cache_size(&configured).expect("cache grammar"),
+            CacheRetentionPolicy::Limited {
+                bytes:      loaded.scan.storage_ample_free.bytes(),
+                normalized: normalized.clone(),
+            }
         );
         assert_eq!(
             toml::Value::try_from(&loaded.scan).expect("serialize scan")["storage_ample_free"]
                 .as_str(),
-            Some(configured.replace("mib", "MiB").as_str())
+            Some(normalized.as_str())
         );
         for invalid in ["unlimited", "0", "not a size"] {
             table["scan"]["storage_ample_free"] = Value::String(invalid.to_string());
@@ -2085,7 +1894,7 @@ mod tests {
     fn default_config_template_matches_golden_file() {
         let template =
             confique::toml::template::<CargoPortConfig>(confique::toml::FormatOptions::default());
-        let expected = include_str!("../tests/assets/default-config.toml");
+        let expected = include_str!("../../tests/assets/default-config.toml");
 
         assert_eq!(
             test_support::normalize_line_endings(&template),

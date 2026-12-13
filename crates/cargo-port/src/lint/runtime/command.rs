@@ -50,6 +50,7 @@ use super::project_still_runnable;
 use super::run_origin::LintRunOrigin;
 use super::status;
 use super::thread;
+use crate::config::CacheRetentionLimit;
 #[cfg(all(test, not(windows)))]
 use crate::constants::ENVRC;
 use crate::lint;
@@ -61,12 +62,11 @@ use crate::lint::LintRunFinishTime;
 use crate::lint::constants::ENV_PROBE_COMMAND;
 #[cfg(not(windows))]
 use crate::lint::constants::ENV_PROBE_NAME;
-use crate::lint::history::CacheRetentionPolicy;
 
 pub(super) struct RunCommandsConfig<'a> {
     pub(super) cache_root:      &'a Path,
     pub(super) commands:        &'a [LintCommandConfig],
-    pub(super) cache_retention: CacheRetentionPolicy,
+    pub(super) cache_retention: CacheRetentionLimit,
     /// Checked between commands so a global or project pause kills the run
     /// mid-flight and leaves no terminal record.
     pub(super) pause_state:     &'a PauseState,
@@ -507,7 +507,7 @@ fn write_terminal_run(
     cache_root: &Path,
     project_root: &Path,
     mut run: LintRun,
-    cache_retention: CacheRetentionPolicy,
+    cache_retention: CacheRetentionLimit,
     background_tx: &Sender<BackgroundMsg>,
 ) -> io::Result<()> {
     match history::archive_run_output(cache_root, project_root, &run) {
@@ -886,7 +886,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root:      cache_root.as_path(),
                 commands:        &commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -947,7 +947,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root,
                 commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state: &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1157,7 +1157,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root:      cache_root.as_path(),
                 commands:        &commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1210,7 +1210,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root:      cache_root.as_path(),
                 commands:        &commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1280,7 +1280,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root:      cache_dir.path(),
                 commands:        &commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),

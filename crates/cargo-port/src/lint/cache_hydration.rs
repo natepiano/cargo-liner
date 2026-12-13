@@ -47,9 +47,9 @@ mod tests {
     use anyhow::Context;
 
     use super::read_status_from_disk;
+    use crate::config::CacheRetentionLimit;
     use crate::constants::LINTS_RUN_LOCK;
     use crate::lint::history;
-    use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::latest_lint_record;
     use crate::lint::paths;
     use crate::lint::run;
@@ -86,7 +86,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &run::lint_run_fixture(LintRunStatus::Failed),
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )?;
         let json = serde_json::to_vec_pretty(&run::lint_run_fixture(LintRunStatus::Running))?;
         latest_lint_record::write_latest_bytes_under(cache_dir.path(), project_dir.path(), &json)?;
