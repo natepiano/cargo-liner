@@ -160,17 +160,18 @@ impl FollowInputs<'_> {
         ids: Vec<String>,
     ) -> Result<FollowRun, QueueError> {
         let spool = Rc::new(FollowSpool::open()?);
-        let followed = self.read(connection, source, pins, tip, ids, &spool)?;
+        let mut followed = self.read(connection, source, pins, tip, ids, &spool)?;
         let mut run = FollowRun::default();
         self.check_decisions(&followed, &mut run);
+        followed.retain(|item| {
+            !run.skipped
+                .contains(&self.rows.findings[item.index].proposal)
+        });
         let writes = followed.iter().any(|item| item.writes);
         let mut sites = writes.then(|| SiteRows::prepare(connection)).transpose()?;
         let mut outcomes = Vec::new();
         for RecordedFollow { index, span, .. } in followed {
             let row = &mut self.rows.findings[index];
-            if writes && run.skipped.contains(&row.proposal) {
-                continue;
-            }
             let item: FollowResult = serde_json::from_slice(&spool.read(span)?)?;
             if !matches!(
                 item.answer.declaration,
