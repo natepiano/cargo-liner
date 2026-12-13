@@ -1,8 +1,9 @@
 use std::path::Path;
 
-use super::artifacts;
-use super::artifacts::LatestLintRecord;
 use super::cached_status::CachedLintStatus;
+use super::history_file;
+use super::latest_lint_record;
+use super::latest_lint_record::LatestLintRecord;
 use super::paths;
 use super::run::LintRunStatus;
 use super::run_lock;
@@ -18,18 +19,19 @@ use crate::constants::LINTS_LATEST_JSON;
 /// A held lock identifies a run in another cargo-port instance, so the `Running` record stays.
 pub(crate) fn read_status_from_disk(cache_root: &Path, project_root: &Path) -> CachedLintStatus {
     let project_dir = paths::project_dir_under(cache_root, project_root);
-    let terminal_latest = match artifacts::read_latest_file(&project_dir.join(LINTS_LATEST_JSON)) {
-        LatestLintRecord::Readable(run) if matches!(run.status, LintRunStatus::Running) => {
-            if !run_lock::is_held(cache_root, project_root) {
-                let _ = artifacts::clear_latest_under(cache_root, project_root);
-            }
-            None
-        },
-        LatestLintRecord::Readable(run) => Some(run),
-        LatestLintRecord::Unavailable => None,
-    };
+    let terminal_latest =
+        match latest_lint_record::read_latest_file(&project_dir.join(LINTS_LATEST_JSON)) {
+            LatestLintRecord::Readable(run) if matches!(run.status, LintRunStatus::Running) => {
+                if !run_lock::is_held(cache_root, project_root) {
+                    let _ = latest_lint_record::clear_latest_under(cache_root, project_root);
+                }
+                None
+            },
+            LatestLintRecord::Readable(run) => Some(run),
+            LatestLintRecord::Unavailable => None,
+        };
     let run = terminal_latest.or_else(|| {
-        artifacts::read_history_file(&project_dir.join(LINTS_HISTORY_JSONL))
+        history_file::read_history_file(&project_dir.join(LINTS_HISTORY_JSONL))
             .into_iter()
             .rev()
             .find(|r| !matches!(r.status, LintRunStatus::Running))
@@ -45,13 +47,13 @@ mod tests {
     use anyhow::Context;
 
     use super::read_status_from_disk;
+    use crate::config::CacheRetentionLimit;
     use crate::constants::LINTS_RUN_LOCK;
     use crate::lint::history;
-    use crate::lint::history::CacheRetentionPolicy;
+    use crate::lint::latest_lint_record;
     use crate::lint::paths;
     use crate::lint::run;
     use crate::lint::run::LintRunStatus;
-    use crate::lint::runtime;
     use crate::lint::status::LintStatus;
 
     #[test]
@@ -64,11 +66,8 @@ mod tests {
         std::fs::create_dir_all(lock_dir)?;
         let foreign_lock = File::create(lock_path)?;
         foreign_lock.try_lock()?;
-        runtime::write_latest_under(
-            cache_dir.path(),
-            project_dir.path(),
-            &run::lint_run_fixture(LintRunStatus::Running),
-        )?;
+        let json = serde_json::to_vec_pretty(&run::lint_run_fixture(LintRunStatus::Running))?;
+        latest_lint_record::write_latest_bytes_under(cache_dir.path(), project_dir.path(), &json)?;
 
         let _ = read_status_from_disk(cache_dir.path(), project_dir.path());
 
@@ -87,13 +86,10 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &run::lint_run_fixture(LintRunStatus::Failed),
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )?;
-        runtime::write_latest_under(
-            cache_dir.path(),
-            project_dir.path(),
-            &run::lint_run_fixture(LintRunStatus::Running),
-        )?;
+        let json = serde_json::to_vec_pretty(&run::lint_run_fixture(LintRunStatus::Running))?;
+        latest_lint_record::write_latest_bytes_under(cache_dir.path(), project_dir.path(), &json)?;
 
         let status = read_status_from_disk(cache_dir.path(), project_dir.path());
 

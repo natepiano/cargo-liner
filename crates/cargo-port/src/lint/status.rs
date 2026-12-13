@@ -5,8 +5,8 @@ use chrono::DateTime;
 use chrono::FixedOffset;
 use chrono::Utc;
 
-use super::artifacts;
-use super::artifacts::LatestLintRecord;
+use super::latest_lint_record;
+use super::latest_lint_record::LatestLintRecord;
 use super::paths;
 use super::run::LintRun;
 #[cfg(test)]
@@ -133,7 +133,7 @@ pub fn read_status_under(cache_root: &Path, project_root: &Path) -> LintStatus {
 }
 
 fn read_status_from_path(path: &Path) -> LintStatus {
-    match artifacts::read_latest_file(path) {
+    match latest_lint_record::read_latest_file(path) {
         LatestLintRecord::Readable(run) => parse_run(&run),
         LatestLintRecord::Unavailable => LintStatus::NoLog,
     }
@@ -176,8 +176,8 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
+    use crate::config::CacheRetentionLimit;
     use crate::lint::history;
-    use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::runtime;
 
     fn run(status: LintRunStatus) -> LintRun {
@@ -316,7 +316,7 @@ mod tests {
             cache_dir.path(),
             dir.path(),
             &run(LintRunStatus::Failed),
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
         write_latest(cache_dir.path(), dir.path(), &run(LintRunStatus::Passed));

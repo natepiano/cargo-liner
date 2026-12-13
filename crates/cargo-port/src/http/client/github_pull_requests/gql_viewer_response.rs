@@ -19,9 +19,7 @@ struct GqlViewerResponse {
     errors: Option<Vec<Value>>,
 }
 
-pub(in crate::http::client) fn decode_viewer_login(
-    body: &[u8],
-) -> Result<String, PullRequestUnavailableReason> {
+pub(super) fn decode_viewer_login(body: &[u8]) -> Result<String, PullRequestUnavailableReason> {
     let Ok(gql_viewer_response) = serde_json::from_slice::<GqlViewerResponse>(body) else {
         return Err(PullRequestUnavailableReason::GraphQlError);
     };

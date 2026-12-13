@@ -10,21 +10,11 @@ use tui_pane::file_size_or_zero;
 use tui_pane::total_bytes_under;
 
 use super::prunable_run;
-use crate::lint::artifacts;
 use crate::lint::cache_size_index;
+use crate::lint::history_file;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunTimestamp;
 use crate::project::AbsolutePath;
-
-/// The byte budget for retained lint artifacts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(in crate::lint) enum CacheRetentionPolicy {
-    #[default]
-    Unlimited,
-    Limited {
-        bytes: u64,
-    },
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct ProtectedHistoryRun<'a> {
@@ -161,7 +151,7 @@ pub(super) fn prune_runs_under(
         // Subtract `file_before - file_after` after `rewrite_history_file` from
         // `total_bytes` to account for deleted history lines.
         let file_before = file_size_or_zero(history_path.as_path());
-        artifacts::rewrite_history_file(history_path, &kept)?;
+        history_file::rewrite_history_file(history_path, &kept)?;
         let file_after = file_size_or_zero(history_path.as_path());
         total_bytes = total_bytes.saturating_sub(file_before.saturating_sub(file_after));
     }
@@ -177,6 +167,7 @@ pub(super) fn prune_runs_under(
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
     use super::*;
+    use crate::config::CacheRetentionLimit;
     use crate::lint::history::archive;
     use crate::lint::history::records;
     use crate::lint::paths;
@@ -197,7 +188,7 @@ mod tests {
         cache_root: &Path,
         project_root: &Path,
         run: &LintRun,
-        cache_retention: CacheRetentionPolicy,
+        cache_retention: CacheRetentionLimit,
     ) -> PruneStats {
         records::append_history_under(cache_root, project_root, run, cache_retention)
             .expect("append run")
@@ -219,7 +210,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &older,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         );
 
         let newer = archive_run_with_logs(
@@ -242,7 +233,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &newer,
-            CacheRetentionPolicy::Limited { bytes: cache_size },
+            CacheRetentionLimit::Bytes(cache_size),
         );
 
         // `read_history_under` returns only the `newer` run after pruning.
@@ -281,7 +272,7 @@ mod tests {
             cache_dir.path(),
             project_a.path(),
             &old_a,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         );
 
         let new_b = archive_run_with_logs(
@@ -302,7 +293,7 @@ mod tests {
             cache_dir.path(),
             project_b.path(),
             &new_b,
-            CacheRetentionPolicy::Limited { bytes: cache_size },
+            CacheRetentionLimit::Bytes(cache_size),
         );
 
         // `read_history_under` for `project_a` yields empty `runs_a` after pruning
@@ -342,9 +333,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &completed,
-            CacheRetentionPolicy::Limited {
-                bytes: 10 * 1024 * 1024,
-            },
+            CacheRetentionLimit::Bytes(10 * 1024 * 1024),
         );
 
         let runs = records::read_history_under(cache_dir.path(), project_dir.path());
@@ -371,7 +360,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &older,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         );
 
         let newer = archive_run_with_logs(
@@ -390,7 +379,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &newer,
-            CacheRetentionPolicy::Limited { bytes: cache_size },
+            CacheRetentionLimit::Bytes(cache_size),
         );
 
         assert_eq!(stats.runs_evicted, 1);
@@ -413,7 +402,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &older,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         );
 
         // `huge_content` makes the `newer` run's archived logs exceed the cache budget.
@@ -433,7 +422,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &newer,
-            CacheRetentionPolicy::Limited { bytes: 500 },
+            CacheRetentionLimit::Bytes(500),
         );
 
         let runs = records::read_history_under(cache_dir.path(), project_dir.path());
@@ -469,9 +458,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &completed,
-            CacheRetentionPolicy::Limited {
-                bytes: 10 * 1024 * 1024,
-            },
+            CacheRetentionLimit::Bytes(10 * 1024 * 1024),
         );
 
         assert_eq!(stats.runs_evicted, 0);
