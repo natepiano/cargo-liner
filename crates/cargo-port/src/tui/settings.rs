@@ -58,6 +58,7 @@ use super::render_context::PaneRenderCtx;
 use super::theme_roles;
 use crate::cache_paths;
 use crate::config;
+use crate::config::CacheRetentionPolicy;
 use crate::config::CargoPortConfig;
 use crate::config::CargoPortConfigurationPathResolution;
 use crate::config::CratesIoReleaseGroupConfig;
@@ -1475,7 +1476,7 @@ fn parse_lint_commands(value: &str) -> Vec<LintCommandConfig> {
 }
 
 fn parse_lint_cache_size(value: &str) -> Result<String, String> {
-    config::parse_cache_size(value).map(|parsed| parsed.normalized)
+    config::parse_cache_size(value).map(CacheRetentionPolicy::into_normalized)
 }
 
 fn toggle_vim_mode(app: &mut App) {

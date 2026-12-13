@@ -6,6 +6,7 @@ use std::path::Path;
 use super::pruning;
 use super::pruning::ProtectedHistoryRun;
 use super::pruning::PruneStats;
+use crate::config::CacheRetentionLimit;
 use crate::lint::cache_size_index;
 use crate::lint::history_file;
 use crate::lint::latest_lint_record;
@@ -14,21 +15,11 @@ use crate::lint::paths;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunStatus;
 
-/// The byte budget for retained lint artifacts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(in crate::lint) enum CacheRetentionPolicy {
-    #[default]
-    Unlimited,
-    Limited {
-        bytes: u64,
-    },
-}
-
 pub(in crate::lint) fn append_history_under(
     cache_root: &Path,
     project_root: &Path,
     run: &LintRun,
-    cache_retention: CacheRetentionPolicy,
+    cache_retention: CacheRetentionLimit,
 ) -> io::Result<PruneStats> {
     #[cfg(test)]
     paths::assert_not_default_user_cache_root(cache_root);
@@ -52,8 +43,8 @@ pub(in crate::lint) fn append_history_under(
     let line_bytes = u64::try_from(json.len().saturating_add(1)).unwrap_or(u64::MAX);
     cache_size_index::adjust(cache_root, i64::try_from(line_bytes).unwrap_or(i64::MAX));
     match cache_retention {
-        CacheRetentionPolicy::Unlimited => Ok(PruneStats::default()),
-        CacheRetentionPolicy::Limited { bytes } => pruning::prune_runs_under(
+        CacheRetentionLimit::Unlimited => Ok(PruneStats::default()),
+        CacheRetentionLimit::Bytes(bytes) => pruning::prune_runs_under(
             cache_root,
             bytes,
             ProtectedHistoryRun {
@@ -124,14 +115,14 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &completed,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
         append_history_under(
             cache_dir.path(),
             project_dir.path(),
             &running,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append running history");
         runtime::write_latest_under(cache_dir.path(), project_dir.path(), &running)
@@ -160,7 +151,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &completed,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
         runtime::write_latest_under(cache_dir.path(), project_dir.path(), &completed)
@@ -182,7 +173,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &completed,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append");
 

@@ -32,10 +32,10 @@ fn project_dir_bytes(project_dir: &Path) -> u64 { tui_pane::total_bytes_under(pr
 )]
 mod tests {
     use super::reclaim_project_cache_under;
+    use crate::config::CacheRetentionLimit;
     use crate::lint::LintRunDuration;
     use crate::lint::LintRunFinishTime;
     use crate::lint::history;
-    use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::paths;
     use crate::lint::run::LintRun;
     use crate::lint::run::LintRunStatus;
@@ -61,7 +61,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &run(LintRunStatus::Passed),
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
         let project_cache = paths::project_dir_under(cache_dir.path(), project_dir.path());
