@@ -1,9 +1,9 @@
 mod cache_retention_policy;
 mod cargo_port_config;
-mod cargo_port_configuration_path_resolution;
 mod configuration_defaults;
 mod crates_io;
 mod lint;
+mod path_resolution;
 
 pub(crate) use tui_pane::BackgroundTransparency as Transparency;
 pub(crate) use tui_pane::FocusedPaneTint;
@@ -23,13 +23,6 @@ pub(crate) use self::cargo_port_config::active_config;
 pub(crate) use self::cargo_port_config::normalize_branch_list;
 pub(crate) use self::cargo_port_config::normalize_branch_name;
 pub(crate) use self::cargo_port_config::set_active_config;
-pub(crate) use self::cargo_port_configuration_path_resolution::CargoPortConfigurationPathResolution;
-#[cfg(test)]
-pub(crate) use self::cargo_port_configuration_path_resolution::ConfigPathOverrideGuard;
-pub(crate) use self::cargo_port_configuration_path_resolution::cargo_port_configuration_root;
-pub(crate) use self::cargo_port_configuration_path_resolution::config_path;
-#[cfg(test)]
-pub(crate) use self::cargo_port_configuration_path_resolution::override_config_path_for_test;
 pub use self::crates_io::CratesIoReleaseGroupConfig;
 pub use self::crates_io::WorkspaceMemberInclusion;
 pub use self::lint::DiscoveryLint;
@@ -39,3 +32,10 @@ pub use self::lint::LintIndicator;
 #[cfg(test)]
 pub(crate) use self::lint::default_clippy_lint_command;
 pub(crate) use self::lint::normalize_lint_commands;
+pub(crate) use self::path_resolution::CargoPortConfigurationPathResolution;
+#[cfg(test)]
+pub(crate) use self::path_resolution::ConfigPathOverrideGuard;
+pub(crate) use self::path_resolution::cargo_port_configuration_root;
+pub(crate) use self::path_resolution::config_path;
+#[cfg(test)]
+pub(crate) use self::path_resolution::override_config_path_for_test;
