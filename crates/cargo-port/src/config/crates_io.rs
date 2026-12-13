@@ -24,8 +24,11 @@ impl From<bool> for WorkspaceMemberInclusion {
 }
 
 impl From<WorkspaceMemberInclusion> for bool {
-    fn from(inclusion: WorkspaceMemberInclusion) -> Self {
-        matches!(inclusion, WorkspaceMemberInclusion::Include)
+    fn from(workspace_member_inclusion: WorkspaceMemberInclusion) -> Self {
+        matches!(
+            workspace_member_inclusion,
+            WorkspaceMemberInclusion::Include
+        )
     }
 }
 
@@ -68,31 +71,38 @@ pub struct CratesIoConfig {
 }
 
 pub(super) fn normalize_crates_io_release_groups(
-    release_groups: &mut [CratesIoReleaseGroupConfig],
+    crates_io_release_group_configs: &mut [CratesIoReleaseGroupConfig],
 ) -> Result<(), String> {
     let mut configured_crates = HashSet::new();
 
-    for (group_index, release_group) in release_groups.iter_mut().enumerate() {
+    for (group_index, crates_io_release_group_config) in
+        crates_io_release_group_configs.iter_mut().enumerate()
+    {
         let group_field = format!("crates_io.release_groups[{group_index}]");
-        release_group.representative = normalize_crate_name(
-            &release_group.representative,
+        crates_io_release_group_config.representative = normalize_crate_name(
+            &crates_io_release_group_config.representative,
             &format!("{group_field}.representative"),
         )?;
-        if !configured_crates.insert(release_group.representative.clone()) {
+        if !configured_crates.insert(crates_io_release_group_config.representative.clone()) {
             return Err(format!(
                 "{}.representative duplicates crate `{}` from another release group",
-                group_field, release_group.representative
+                group_field, crates_io_release_group_config.representative
             ));
         }
 
-        release_group.label = release_group.label.trim().to_string();
-        if release_group.label.is_empty() {
-            release_group
+        crates_io_release_group_config.label =
+            crates_io_release_group_config.label.trim().to_string();
+        if crates_io_release_group_config.label.is_empty() {
+            crates_io_release_group_config
                 .label
-                .clone_from(&release_group.representative);
+                .clone_from(&crates_io_release_group_config.representative);
         }
 
-        for (member_index, member) in release_group.members.iter_mut().enumerate() {
+        for (member_index, member) in crates_io_release_group_config
+            .members
+            .iter_mut()
+            .enumerate()
+        {
             *member =
                 normalize_crate_name(member, &format!("{group_field}.members[{member_index}]"))?;
             if !configured_crates.insert(member.clone()) {
@@ -102,8 +112,8 @@ pub(super) fn normalize_crates_io_release_groups(
             }
         }
 
-        if release_group.workspace_members == WorkspaceMemberInclusion::Exclude
-            && release_group.members.is_empty()
+        if crates_io_release_group_config.workspace_members == WorkspaceMemberInclusion::Exclude
+            && crates_io_release_group_config.members.is_empty()
         {
             return Err(format!(
                 "{group_field} must enable workspace_members or list at least one member"
