@@ -13,8 +13,8 @@ use toml::Table;
 use toml::Value;
 
 pub use self::appearance_config::AppearanceConfig;
-pub use self::cache_config::CacheConfig;
-pub use self::debug_config::DebugConfig;
+use self::cache_config::CacheConfig;
+use self::debug_config::DebugConfig;
 pub use self::debug_config::GitHubRateLimitMode;
 pub use self::mouse_config::MouseConfig;
 use super::CpuConfig;
