@@ -4,6 +4,7 @@ mod configuration_defaults;
 mod crates_io;
 mod lint;
 mod path_resolution;
+mod tui_config;
 
 pub(crate) use tui_pane::BackgroundTransparency as Transparency;
 pub(crate) use tui_pane::FocusedPaneTint;
@@ -16,12 +17,9 @@ pub use self::cargo_port_config::CargoPortConfig;
 pub use self::cargo_port_config::CpuConfig;
 pub use self::cargo_port_config::GitHubRateLimitMode;
 pub use self::cargo_port_config::HttpConfig;
-pub use self::cargo_port_config::NonRustInclusion;
 pub use self::cargo_port_config::ScanConfig;
 pub use self::cargo_port_config::WatcherConfig;
 pub(crate) use self::cargo_port_config::active_config;
-pub(crate) use self::cargo_port_config::normalize_branch_list;
-pub(crate) use self::cargo_port_config::normalize_branch_name;
 pub(crate) use self::cargo_port_config::set_active_config;
 pub use self::crates_io::CratesIoReleaseGroupConfig;
 pub use self::crates_io::WorkspaceMemberInclusion;
@@ -39,3 +37,6 @@ pub(crate) use self::path_resolution::cargo_port_configuration_root;
 pub(crate) use self::path_resolution::config_path;
 #[cfg(test)]
 pub(crate) use self::path_resolution::override_config_path_for_test;
+pub use self::tui_config::NonRustInclusion;
+pub(crate) use self::tui_config::normalize_branch_list;
+pub(crate) use self::tui_config::normalize_branch_name;
