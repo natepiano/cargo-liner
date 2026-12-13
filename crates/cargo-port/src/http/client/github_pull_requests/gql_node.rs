@@ -1,8 +1,5 @@
 use serde::Deserialize;
 
-use crate::ci::OwnerRepo;
-use crate::project::ProjectPrInfo;
-use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestInfo;
 use crate::project::PullRequestState;
 
@@ -31,26 +28,7 @@ pub(super) struct GqlPullRequestNode {
     head_repository:    Option<GqlPullRequestHeadRepository>,
 }
 
-pub(super) fn build_project_pr_info(
-    owner_repo: OwnerRepo,
-    viewer_login: String,
-    default_branch: String,
-    gql_pull_request_nodes: Vec<GqlPullRequestNode>,
-    pull_request_completeness: PullRequestCompleteness,
-) -> ProjectPrInfo {
-    ProjectPrInfo::new(
-        gql_pull_request_nodes
-            .into_iter()
-            .map(pull_request_info_from_node)
-            .collect(),
-        default_branch,
-        pull_request_completeness,
-        viewer_login,
-        owner_repo,
-    )
-}
-
-fn pull_request_info_from_node(node: GqlPullRequestNode) -> PullRequestInfo {
+pub(super) fn pull_request_info_from_node(node: GqlPullRequestNode) -> PullRequestInfo {
     let pull_request_state = PullRequestState::from_github_status(
         node.is_draft,
         node.review_decision.as_deref(),
