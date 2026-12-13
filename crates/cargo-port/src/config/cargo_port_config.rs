@@ -1,12 +1,6 @@
 use std::borrow::Borrow;
-#[cfg(test)]
-use std::cell::RefCell;
-use std::collections::HashSet;
-use std::ffi::OsString;
 use std::num::NonZeroU64;
 use std::num::NonZeroUsize;
-use std::path::Path;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -20,23 +14,20 @@ use serde::Serializer;
 use toml::Table;
 use toml::Value;
 use tui_pane::EdgeScroll;
-use tui_pane::SettingsFileSpec;
 use tui_pane::VimMode;
 
-use super::CacheRetentionLimit;
 use super::CacheRetentionPolicy;
 use super::FocusedPaneTint;
 use super::ScrollDirection;
 use super::Transparency;
+use super::configuration_defaults;
+use super::crates_io;
+use super::crates_io::CratesIoConfig;
+use super::lint;
+use super::lint::LintConfig;
 use super::parse_cache_size;
-use crate::constants::APP_NAME;
-use crate::constants::CARGO_COMMAND_NAME;
-use crate::constants::CLIPPY_LINT_COMMAND_NAME;
-use crate::constants::CONFIG_FILE;
-use crate::constants::CONFIG_ROOT_OVERRIDE_ENV;
 use crate::constants::DEFAULT_APPEARANCE_MODE;
 use crate::constants::DEFAULT_CI_RUN_COUNT;
-use crate::constants::DEFAULT_CLIPPY_LINT_COMMAND;
 use crate::constants::DEFAULT_CPU_POLL_MS;
 use crate::constants::DEFAULT_DARK_THEME;
 use crate::constants::DEFAULT_DISCOVERY_SHIMMER_SECS;
@@ -66,49 +57,6 @@ impl From<NonRustInclusion> for bool {
     fn from(val: NonRustInclusion) -> Self { matches!(val, NonRustInclusion::Include) }
 }
 
-/// Whether newly discovered projects trigger an immediate lint run or wait
-/// for a real file-system change event.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum DiscoveryLint {
-    /// Run lints immediately when a new project appears after the initial scan.
-    Immediate,
-    /// Wait for an actual disk event before running lints on new projects.
-    #[default]
-    Deferred,
-}
-
-impl From<bool> for DiscoveryLint {
-    fn from(b: bool) -> Self { if b { Self::Immediate } else { Self::Deferred } }
-}
-
-impl From<DiscoveryLint> for bool {
-    fn from(val: DiscoveryLint) -> Self { matches!(val, DiscoveryLint::Immediate) }
-}
-
-/// Whether lint status indicators render for projects.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum LintIndicator {
-    Enabled,
-    #[default]
-    Disabled,
-}
-
-impl From<bool> for LintIndicator {
-    fn from(enabled: bool) -> Self {
-        if enabled {
-            Self::Enabled
-        } else {
-            Self::Disabled
-        }
-    }
-}
-
-impl From<LintIndicator> for bool {
-    fn from(value: LintIndicator) -> Self { matches!(value, LintIndicator::Enabled) }
-}
-
 /// Whether GitHub HTTP calls synthesize rate-limit responses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "bool", into = "bool")]
@@ -126,161 +74,12 @@ impl From<GitHubRateLimitMode> for bool {
     fn from(value: GitHubRateLimitMode) -> Self { matches!(value, GitHubRateLimitMode::Forced) }
 }
 
-/// Whether a crates.io release group includes every publishable member of the
-/// representative crate's root workspace.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum WorkspaceMemberInclusion {
-    Include,
-    #[default]
-    Exclude,
-}
-
-impl From<bool> for WorkspaceMemberInclusion {
-    fn from(include: bool) -> Self {
-        if include {
-            Self::Include
-        } else {
-            Self::Exclude
-        }
-    }
-}
-
-impl From<WorkspaceMemberInclusion> for bool {
-    fn from(inclusion: WorkspaceMemberInclusion) -> Self {
-        matches!(inclusion, WorkspaceMemberInclusion::Include)
-    }
-}
-
-/// Crates that publish one coordinated release represented by a single crate.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CratesIoReleaseGroupConfig {
-    /// Crate whose version change produces the release toast.
-    #[serde(default)]
-    pub representative:    String,
-    /// Toast label. Empty uses `representative`.
-    #[serde(default)]
-    pub label:             String,
-    /// Include publishable members of a root workspace package named by
-    /// `representative`.
-    #[serde(default)]
-    pub workspace_members: WorkspaceMemberInclusion,
-    /// Exact additional crate names whose individual release toasts are
-    /// represented by `representative`.
-    #[serde(default)]
-    pub members:           Vec<String>,
-}
-
-impl CratesIoReleaseGroupConfig {
-    pub(crate) fn toast_label(&self) -> &str {
-        if self.label.is_empty() {
-            &self.representative
-        } else {
-            &self.label
-        }
-    }
-}
-
-/// crates.io release-notification settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, confique::Config, Serialize)]
-pub struct CratesIoConfig {
-    /// Groups of crates that publish together. Each group emits one release
-    /// toast through its representative crate.
-    #[config(default = [])]
-    pub release_groups: Vec<CratesIoReleaseGroupConfig>,
-}
-
 /// Cache storage settings shared by CI and lint-history data.
 #[derive(Clone, Debug, Default, PartialEq, Eq, confique::Config, Serialize)]
 pub struct CacheConfig {
     /// Override the app cache root. Empty uses the system cache directory.
     #[config(default = "")]
     pub root: String,
-}
-
-/// Lint status indicator settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LintCommandConfig {
-    #[serde(default)]
-    pub name:    String,
-    #[serde(default)]
-    pub command: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
-pub struct LintConfig {
-    /// Show a lint status indicator per project by reading cache-rooted
-    /// lint JSON artifacts.
-    #[config(default = false)]
-    pub enabled: LintIndicator,
-
-    /// Allow-list lint execution to projects whose display or absolute path
-    /// starts with one of these prefixes. Empty means no projects are eligible.
-    #[config(default = [])]
-    pub include: Vec<String>,
-
-    /// Skip lint execution for projects whose display or absolute path starts
-    /// with one of these prefixes.
-    #[config(default = [])]
-    pub exclude: Vec<String>,
-
-    /// Commands to run when a watched project changes. Empty falls back to the
-    /// built-in clippy command.
-    #[config(default = [])]
-    pub commands: Vec<LintCommandConfig>,
-
-    /// Maximum retained size for lint run artifacts. `0` and `unlimited`
-    /// disable pruning.
-    #[config(default = "512 MiB")]
-    pub cache_size: String,
-
-    /// Run lints immediately when a new project appears (`true`), or wait
-    /// for an actual file change before linting (`false`). When `false`,
-    /// startup and new-project discovery only set up file watchers — lints
-    /// run only after you edit code.
-    #[config(default = false)]
-    pub on_discovery: DiscoveryLint,
-
-    /// Seconds a project's files must go unchanged before a file change
-    /// starts a lint run. Each new change restarts the wait, so a lint runs
-    /// once editing stops. `0` lints after the short built-in debounce
-    /// instead.
-    #[config(default = 120)]
-    pub idle_before_lint_secs: u64,
-
-    /// A running lint older than this many minutes is considered stale.
-    #[config(default = 30)]
-    pub(crate) stale_timeout_mins: NonZeroU64,
-}
-
-impl LintConfig {
-    pub(crate) const fn stale_timeout(&self) -> Duration {
-        Duration::from_secs(
-            self.stale_timeout_mins
-                .get()
-                .saturating_mul(crate::constants::SECONDS_PER_MINUTE),
-        )
-    }
-
-    pub(crate) fn resolved_commands(&self) -> Vec<LintCommandConfig> {
-        let commands = normalize_lint_commands(&self.commands);
-        if commands.is_empty() {
-            return vec![default_clippy_lint_command()];
-        }
-        commands
-    }
-
-    pub(crate) fn cache_retention_limit(&self) -> Result<CacheRetentionLimit, String> {
-        parse_cache_size(&self.cache_size).map(CacheRetentionPolicy::into_limit)
-    }
-
-    fn normalized_cache_size(&self) -> Result<String, String> {
-        parse_cache_size(&self.cache_size).map(CacheRetentionPolicy::into_normalized)
-    }
-}
-
-impl Default for LintConfig {
-    fn default() -> Self { configuration_defaults() }
 }
 
 /// A finite storage threshold, parsed with the shared cache-size grammar.
@@ -339,7 +138,7 @@ impl ScanConfig {
 }
 
 impl Default for ScanConfig {
-    fn default() -> Self { configuration_defaults() }
+    fn default() -> Self { configuration_defaults::load() }
 }
 
 /// File watcher scheduling and worker limits. All values must be positive.
@@ -381,7 +180,7 @@ impl WatcherConfig {
 }
 
 impl Default for WatcherConfig {
-    fn default() -> Self { configuration_defaults() }
+    fn default() -> Self { configuration_defaults::load() }
 }
 
 /// HTTP request timing and recovery probes. All values must be positive.
@@ -411,7 +210,7 @@ impl HttpConfig {
 }
 
 impl Default for HttpConfig {
-    fn default() -> Self { configuration_defaults() }
+    fn default() -> Self { configuration_defaults::load() }
 }
 
 /// Theme selection and OS appearance tracking.
@@ -654,124 +453,6 @@ impl CargoPortConfig {
     }
 }
 
-enum LintCommandResolution {
-    UnrecognizedBuiltin,
-    Command(LintCommandConfig),
-}
-
-/// The filesystem root Cargo Port uses for its user-owned configuration.
-///
-/// An explicit empty `CARGO_PORT_CONFIG_DIR` is not equivalent to an unset
-/// override. Keeping that state distinct prevents startup from reading or
-/// writing the user's normal configuration after a malformed override.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum CargoPortConfigurationPathResolution {
-    /// A configuration root or one of its fixed children is available.
-    Resolved(PathBuf),
-    /// The operating system did not expose a configuration directory.
-    PlatformDirectoryUnavailable,
-    /// `CARGO_PORT_CONFIG_DIR` was present but contained no path.
-    InvalidEmptyOverride,
-}
-
-impl CargoPortConfigurationPathResolution {
-    /// Resolve one fixed configuration child without collapsing failure states.
-    pub(crate) fn child(&self, child_name: &str) -> Self {
-        match self {
-            Self::Resolved(root) => Self::Resolved(root.join(child_name)),
-            Self::PlatformDirectoryUnavailable => Self::PlatformDirectoryUnavailable,
-            Self::InvalidEmptyOverride => Self::InvalidEmptyOverride,
-        }
-    }
-
-    /// Convert at an API boundary that only accepts an optional filesystem
-    /// path. Cargo Port keeps the richer state until that boundary so an
-    /// invalid override cannot be mistaken for a platform lookup failure.
-    pub(crate) fn into_external_path(self) -> Option<PathBuf> {
-        match self {
-            Self::Resolved(path) => Some(path),
-            Self::PlatformDirectoryUnavailable | Self::InvalidEmptyOverride => None,
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-enum ConfigPathOverrideState {
-    Ambient,
-    Installed(PathBuf),
-}
-
-#[cfg(test)]
-thread_local! {
-    static CONFIG_PATH_OVERRIDE: RefCell<ConfigPathOverrideState> = const {
-        RefCell::new(ConfigPathOverrideState::Ambient)
-    };
-}
-
-#[cfg(test)]
-pub(crate) struct ConfigPathOverrideGuard {
-    previous: ConfigPathOverrideState,
-}
-
-#[cfg(test)]
-impl Drop for ConfigPathOverrideGuard {
-    fn drop(&mut self) {
-        let previous = std::mem::replace(&mut self.previous, ConfigPathOverrideState::Ambient);
-        CONFIG_PATH_OVERRIDE.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
-/// Resolve the one supported Cargo Port configuration root.
-pub(crate) fn cargo_port_configuration_root() -> CargoPortConfigurationPathResolution {
-    resolve_configuration_root(
-        std::env::var_os(CONFIG_ROOT_OVERRIDE_ENV),
-        dirs::config_dir(),
-    )
-}
-
-#[cfg(test)]
-fn resolve_configuration_child_path(
-    test_path_override: ConfigPathOverrideState,
-    configuration_root_override: Option<OsString>,
-    platform_configuration_directory: Option<PathBuf>,
-    child_name: &str,
-) -> CargoPortConfigurationPathResolution {
-    match test_path_override {
-        ConfigPathOverrideState::Ambient => resolve_configuration_root(
-            configuration_root_override,
-            platform_configuration_directory,
-        )
-        .child(child_name),
-        ConfigPathOverrideState::Installed(path) => {
-            CargoPortConfigurationPathResolution::Resolved(path)
-        },
-    }
-}
-
-fn resolve_configuration_root(
-    configuration_root_override: Option<OsString>,
-    platform_configuration_directory: Option<PathBuf>,
-) -> CargoPortConfigurationPathResolution {
-    match configuration_root_override {
-        Some(configuration_root_override) if configuration_root_override.is_empty() => {
-            CargoPortConfigurationPathResolution::InvalidEmptyOverride
-        },
-        Some(configuration_root_override) => CargoPortConfigurationPathResolution::Resolved(
-            PathBuf::from(configuration_root_override),
-        ),
-        None => platform_configuration_directory.map_or(
-            CargoPortConfigurationPathResolution::PlatformDirectoryUnavailable,
-            |platform_configuration_directory| {
-                CargoPortConfigurationPathResolution::Resolved(SettingsFileSpec::app_directory(
-                    &platform_configuration_directory,
-                    APP_NAME,
-                ))
-            },
-        ),
-    }
-}
-
 fn deserialize_navigation_keys<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<VimMode, D::Error> {
@@ -785,78 +466,15 @@ fn serialize_navigation_keys<S: Serializer>(
     serializer.serialize_bool(bool::from(*mode.borrow()))
 }
 
-pub(crate) fn default_clippy_lint_command() -> LintCommandConfig {
-    LintCommandConfig {
-        name:    CLIPPY_LINT_COMMAND_NAME.to_string(),
-        command: DEFAULT_CLIPPY_LINT_COMMAND.to_string(),
-    }
-}
-
-fn builtin_lint_command(name: &str) -> LintCommandResolution {
-    match name.trim().to_ascii_lowercase().as_str() {
-        CLIPPY_LINT_COMMAND_NAME => LintCommandResolution::Command(default_clippy_lint_command()),
-        _ => LintCommandResolution::UnrecognizedBuiltin,
-    }
-}
-
-fn infer_lint_command_name(command: &str) -> String {
-    let mut parts = command.split_whitespace();
-    let Some(first) = parts.next() else {
-        return String::new();
-    };
-
-    if first == CARGO_COMMAND_NAME {
-        if let Some(second) = parts.next()
-            && !second.starts_with('-')
-        {
-            return second.to_string();
-        }
-        return CARGO_COMMAND_NAME.to_string();
-    }
-
-    Path::new(first)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(first)
-        .to_string()
-}
-
-fn normalize_lint_command(command: &LintCommandConfig) -> LintCommandResolution {
-    let name = command.name.trim();
-    let command_str = command.command.trim();
-
-    if command_str.is_empty() {
-        return builtin_lint_command(name);
-    }
-
-    LintCommandResolution::Command(LintCommandConfig {
-        name:    if name.is_empty() {
-            infer_lint_command_name(command_str)
-        } else {
-            name.to_string()
-        },
-        command: command_str.to_string(),
-    })
-}
-
-pub(crate) fn normalize_lint_commands(commands: &[LintCommandConfig]) -> Vec<LintCommandConfig> {
-    commands
-        .iter()
-        .filter_map(|command| match normalize_lint_command(command) {
-            LintCommandResolution::UnrecognizedBuiltin => None,
-            LintCommandResolution::Command(command) => Some(command),
-        })
-        .collect()
-}
-
 fn normalize_config(mut cargo_port_config: CargoPortConfig) -> Result<CargoPortConfig, String> {
     if cargo_port_config.scan.storage_low_free.bytes
         >= cargo_port_config.scan.storage_ample_free.bytes
     {
         return Err("scan.storage_low_free must be below scan.storage_ample_free".to_string());
     }
-    normalize_crates_io_release_groups(&mut cargo_port_config.crates_io.release_groups)?;
-    cargo_port_config.lint.commands = normalize_lint_commands(&cargo_port_config.lint.commands);
+    crates_io::normalize_crates_io_release_groups(&mut cargo_port_config.crates_io.release_groups)?;
+    cargo_port_config.lint.commands =
+        lint::normalize_lint_commands(&cargo_port_config.lint.commands);
     cargo_port_config.lint.cache_size = cargo_port_config.lint.normalized_cache_size()?;
     cargo_port_config.cpu.poll_ms = cargo_port_config.cpu.poll_ms.max(MIN_CPU_POLL_MS);
     cargo_port_config.cpu.low_utilization_max_percent =
@@ -875,67 +493,6 @@ fn normalize_config(mut cargo_port_config: CargoPortConfig) -> Result<CargoPortC
     cargo_port_config.tui.discovery_shimmer_secs =
         normalize_non_negative_secs(cargo_port_config.tui.discovery_shimmer_secs);
     Ok(cargo_port_config)
-}
-
-fn normalize_crates_io_release_groups(
-    release_groups: &mut [CratesIoReleaseGroupConfig],
-) -> Result<(), String> {
-    let mut configured_crates = HashSet::new();
-
-    for (group_index, release_group) in release_groups.iter_mut().enumerate() {
-        let group_field = format!("crates_io.release_groups[{group_index}]");
-        release_group.representative = normalize_crate_name(
-            &release_group.representative,
-            &format!("{group_field}.representative"),
-        )?;
-        if !configured_crates.insert(release_group.representative.clone()) {
-            return Err(format!(
-                "{}.representative duplicates crate `{}` from another release group",
-                group_field, release_group.representative
-            ));
-        }
-
-        release_group.label = release_group.label.trim().to_string();
-        if release_group.label.is_empty() {
-            release_group
-                .label
-                .clone_from(&release_group.representative);
-        }
-
-        for (member_index, member) in release_group.members.iter_mut().enumerate() {
-            *member =
-                normalize_crate_name(member, &format!("{group_field}.members[{member_index}]"))?;
-            if !configured_crates.insert(member.clone()) {
-                return Err(format!(
-                    "{group_field}.members[{member_index}] duplicates crate `{member}` from a release group"
-                ));
-            }
-        }
-
-        if release_group.workspace_members == WorkspaceMemberInclusion::Exclude
-            && release_group.members.is_empty()
-        {
-            return Err(format!(
-                "{group_field} must enable workspace_members or list at least one member"
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-fn normalize_crate_name(value: &str, field: &str) -> Result<String, String> {
-    let name = value.trim();
-    if name.is_empty() {
-        return Err(format!("{field} must not be empty"));
-    }
-    if !name
-        .chars()
-        .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
-    {
-        return Err(format!("{field} must be a valid Cargo package name"));
-    }
-    Ok(name.to_string())
 }
 
 pub(crate) fn normalize_branch_name(value: &str, field: &str) -> Result<String, String> {
@@ -1008,43 +565,6 @@ fn normalize_non_negative_secs(secs: f64) -> f64 {
     }
 }
 
-/// Load Rust defaults from the same declarations used by config files and templates.
-#[expect(
-    clippy::expect_used,
-    reason = "all fields have valid confique defaults; a missing default is a programming error"
-)]
-fn configuration_defaults<T: confique::Config>() -> T {
-    T::builder()
-        .load()
-        .expect("complete built-in configuration defaults")
-}
-
-/// Resolve Cargo Port's `config.toml` without treating an invalid override as
-/// the normal per-user configuration directory.
-pub(crate) fn config_path() -> CargoPortConfigurationPathResolution {
-    #[cfg(test)]
-    {
-        let test_path_override = CONFIG_PATH_OVERRIDE.with(|slot| slot.borrow().clone());
-        resolve_configuration_child_path(
-            test_path_override,
-            std::env::var_os(CONFIG_ROOT_OVERRIDE_ENV),
-            dirs::config_dir(),
-            CONFIG_FILE,
-        )
-    }
-    #[cfg(not(test))]
-    {
-        cargo_port_configuration_root().child(CONFIG_FILE)
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn override_config_path_for_test(path: PathBuf) -> ConfigPathOverrideGuard {
-    let previous =
-        CONFIG_PATH_OVERRIDE.with(|slot| slot.replace(ConfigPathOverrideState::Installed(path)));
-    ConfigPathOverrideGuard { previous }
-}
-
 fn active_config_cell() -> &'static RwLock<CargoPortConfig> {
     static ACTIVE_CONFIG: OnceLock<RwLock<CargoPortConfig>> = OnceLock::new();
     ACTIVE_CONFIG.get_or_init(|| RwLock::new(CargoPortConfig::default()))
@@ -1070,137 +590,11 @@ pub(crate) fn set_active_config(cargo_port_config: &CargoPortConfig) {
 )]
 mod tests {
     use super::*;
-    use crate::constants::KEYMAP_FILE;
+    use crate::config::LintCommandConfig;
+    use crate::config::LintIndicator;
+    use crate::config::WorkspaceMemberInclusion;
+    use crate::constants::CONFIG_FILE;
     use crate::test_support;
-
-    #[test]
-    fn configuration_root_uses_the_explicit_override_directly() {
-        let resolution = resolve_configuration_root(
-            Some(OsString::from("/disposable/cargo-port")),
-            Some(PathBuf::from("/user/config")),
-        );
-        assert_eq!(
-            resolution,
-            CargoPortConfigurationPathResolution::Resolved(PathBuf::from("/disposable/cargo-port"))
-        );
-        assert_eq!(
-            resolution.child(CONFIG_FILE),
-            CargoPortConfigurationPathResolution::Resolved(PathBuf::from(
-                "/disposable/cargo-port/config.toml"
-            ))
-        );
-    }
-
-    #[test]
-    fn empty_configuration_root_override_does_not_use_the_platform_directory() {
-        assert_eq!(
-            resolve_configuration_root(Some(OsString::new()), Some(PathBuf::from("/user/config"))),
-            CargoPortConfigurationPathResolution::InvalidEmptyOverride
-        );
-    }
-
-    #[test]
-    fn absent_configuration_root_override_preserves_the_platform_root() {
-        assert_eq!(
-            resolve_configuration_root(None, Some(PathBuf::from("/user/config"))),
-            CargoPortConfigurationPathResolution::Resolved(PathBuf::from(
-                "/user/config/cargo-port"
-            ))
-        );
-        assert_eq!(
-            resolve_configuration_root(None, None),
-            CargoPortConfigurationPathResolution::PlatformDirectoryUnavailable
-        );
-    }
-
-    #[test]
-    fn configuration_path_family_keeps_one_explicit_root_and_fails_closed() {
-        let explicit_root = Some(OsString::from("/disposable/cargo-port"));
-        let platform_root = Some(PathBuf::from("/user/config"));
-        let config = resolve_configuration_child_path(
-            ConfigPathOverrideState::Ambient,
-            explicit_root.clone(),
-            platform_root.clone(),
-            CONFIG_FILE,
-        );
-        let keymap = resolve_configuration_child_path(
-            ConfigPathOverrideState::Ambient,
-            explicit_root.clone(),
-            platform_root.clone(),
-            KEYMAP_FILE,
-        );
-        let themes = resolve_configuration_child_path(
-            ConfigPathOverrideState::Ambient,
-            explicit_root,
-            platform_root,
-            "themes",
-        );
-        assert_eq!(
-            config,
-            CargoPortConfigurationPathResolution::Resolved(PathBuf::from(
-                "/disposable/cargo-port/config.toml"
-            ))
-        );
-        assert_eq!(
-            keymap,
-            CargoPortConfigurationPathResolution::Resolved(PathBuf::from(
-                "/disposable/cargo-port/keymap.toml"
-            ))
-        );
-        assert_eq!(
-            themes,
-            CargoPortConfigurationPathResolution::Resolved(PathBuf::from(
-                "/disposable/cargo-port/themes"
-            ))
-        );
-
-        for child_name in [CONFIG_FILE, KEYMAP_FILE, "themes"] {
-            assert_eq!(
-                resolve_configuration_child_path(
-                    ConfigPathOverrideState::Ambient,
-                    Some(OsString::new()),
-                    Some(PathBuf::from("/user/config")),
-                    child_name,
-                ),
-                CargoPortConfigurationPathResolution::InvalidEmptyOverride
-            );
-        }
-    }
-
-    #[test]
-    fn test_configuration_path_override_precedes_an_ambient_explicit_root() {
-        assert_eq!(
-            resolve_configuration_child_path(
-                ConfigPathOverrideState::Installed(PathBuf::from("/test-fixture/config.toml")),
-                Some(OsString::from("/ambient/cargo-port")),
-                Some(PathBuf::from("/user/config")),
-                CONFIG_FILE,
-            ),
-            CargoPortConfigurationPathResolution::Resolved(PathBuf::from(
-                "/test-fixture/config.toml"
-            ))
-        );
-    }
-
-    #[test]
-    fn nested_configuration_path_overrides_restore_previous_paths() {
-        let ambient_path = config_path();
-        let outer_path = PathBuf::from("/test-fixture/outer.toml");
-        let inner_path = PathBuf::from("/test-fixture/inner.toml");
-        let outer_override = override_config_path_for_test(outer_path.clone());
-        let inner_override = override_config_path_for_test(inner_path.clone());
-        assert_eq!(
-            config_path(),
-            CargoPortConfigurationPathResolution::Resolved(inner_path)
-        );
-        drop(inner_override);
-        assert_eq!(
-            config_path(),
-            CargoPortConfigurationPathResolution::Resolved(outer_path)
-        );
-        drop(outer_override);
-        assert_eq!(config_path(), ambient_path);
-    }
 
     // Keep the historical assertions pinned to the checked-in public template,
     // independently of the Rust Default implementation and without duplicate literals.
