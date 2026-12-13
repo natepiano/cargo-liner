@@ -1,4 +1,5 @@
 use super::gql_node;
+use super::gql_node::GqlPullRequestNode;
 use super::gql_viewer_response;
 use super::support;
 use crate::ci::OwnerRepo;
@@ -8,6 +9,7 @@ use crate::http::client::HttpOutcome;
 use crate::http::client::ServiceKind;
 use crate::http::client::ServiceSignal;
 use crate::project::ProjectPrInfo;
+use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestUnavailableReason;
 
 impl HttpClient {
@@ -74,7 +76,7 @@ impl HttpClient {
                 .unwrap_or_else(|| support::unavailable_reason_from_signal(signal));
             return (Some(Err(pull_request_unavailable_reason)), signal);
         };
-        let project_pr_info = gql_node::build_project_pr_info(
+        let project_pr_info = build_project_pr_info(
             owner_repo,
             viewer_login,
             default_branch,
@@ -91,4 +93,23 @@ impl HttpClient {
         self.handle
             .block_on(self.fetch_open_pull_requests_async(owner_repo))
     }
+}
+
+fn build_project_pr_info(
+    owner_repo: OwnerRepo,
+    viewer_login: String,
+    default_branch: String,
+    gql_pull_request_nodes: Vec<GqlPullRequestNode>,
+    pull_request_completeness: PullRequestCompleteness,
+) -> ProjectPrInfo {
+    ProjectPrInfo::new(
+        gql_pull_request_nodes
+            .into_iter()
+            .map(gql_node::pull_request_info_from_node)
+            .collect(),
+        default_branch,
+        pull_request_completeness,
+        viewer_login,
+        owner_repo,
+    )
 }
