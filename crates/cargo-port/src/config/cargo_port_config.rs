@@ -15,6 +15,7 @@ use super::CacheRetentionPolicy;
 use super::FocusedPaneTint;
 use super::ScrollDirection;
 use super::Transparency;
+use super::branch_names;
 use super::configuration_defaults;
 use super::crates_io;
 use super::crates_io::CratesIoConfig;
@@ -348,8 +349,8 @@ fn normalize_config(mut cargo_port_config: CargoPortConfig) -> Result<CargoPortC
         .max(cargo_port_config.cpu.low_utilization_max_percent)
         .min(100);
     cargo_port_config.tui.main_branch =
-        tui_config::normalize_branch_name(&cargo_port_config.tui.main_branch, "tui.main_branch")?;
-    cargo_port_config.tui.other_primary_branches = tui_config::normalize_branch_list(
+        branch_names::normalize_branch_name(&cargo_port_config.tui.main_branch, "tui.main_branch")?;
+    cargo_port_config.tui.other_primary_branches = branch_names::normalize_branch_list(
         &cargo_port_config.tui.other_primary_branches,
         "tui.other_primary_branches",
     )?;
