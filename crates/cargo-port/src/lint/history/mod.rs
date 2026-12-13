@@ -5,6 +5,7 @@ mod records;
 mod usage;
 
 pub(super) use archive::archive_run_output;
+pub(crate) use records::CacheRetentionLimit;
 pub(super) use records::append_history_under;
 pub use records::read_history;
 #[cfg(test)]

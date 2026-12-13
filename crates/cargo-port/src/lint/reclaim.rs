@@ -32,7 +32,7 @@ fn project_dir_bytes(project_dir: &Path) -> u64 { tui_pane::total_bytes_under(pr
 )]
 mod tests {
     use super::reclaim_project_cache_under;
-    use crate::config::CacheRetentionLimit;
+    use crate::lint::CacheRetentionLimit;
     use crate::lint::LintRunDuration;
     use crate::lint::LintRunFinishTime;
     use crate::lint::history;

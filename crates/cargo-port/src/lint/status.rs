@@ -176,7 +176,7 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
-    use crate::config::CacheRetentionLimit;
+    use crate::lint::CacheRetentionLimit;
     use crate::lint::history;
     use crate::lint::runtime;
 

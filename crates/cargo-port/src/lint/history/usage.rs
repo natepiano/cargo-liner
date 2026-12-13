@@ -29,7 +29,7 @@ fn retained_cache_usage_under(cache_root: &Path) -> CacheUsage {
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
     use super::retained_cache_usage_under;
-    use crate::config::CacheRetentionLimit;
+    use crate::lint::CacheRetentionLimit;
     use crate::lint::history::records;
     use crate::lint::run::LintRun;
     use crate::lint::run::LintRunDuration;
