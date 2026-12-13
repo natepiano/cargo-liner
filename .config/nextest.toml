@@ -2,6 +2,10 @@ nextest-version = { required = "0.9.138" }
 
 experimental = ["setup-scripts", "wrapper-scripts"]
 
+[profile.ci]
+# GitHub CI has no Python checkout for these tests.
+default-filter = 'not (package(cargo-style) & test(/(^|::)parity_[^:]*$/))'
+
 [scripts.wrapper.cargo-berth-scratch]
 command = { command-line = "crates/cargo-berth/tests/check-test-scratch.sh", relative-to = "workspace-root" }
 

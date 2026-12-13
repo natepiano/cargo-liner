@@ -10,18 +10,18 @@ use support::TestResult;
 const ORACLE_SOURCE: &str = include_str!("sites/prefilter_oracle.py");
 
 #[test]
-fn prefilter_sites_match_the_python_ledger() -> TestResult<()> {
+fn parity_prefilter_sites_match_the_python_ledger() -> TestResult<()> {
     compare_with_oracle("listed_sites_cases")?;
     compare_with_oracle("malformed_manifest_cases")
 }
 
 #[test]
-fn invalid_prefilter_pattern_matches_the_python_refusal() -> TestResult<()> {
+fn parity_invalid_prefilter_pattern_matches_the_python_refusal() -> TestResult<()> {
     compare_with_oracle("invalid_pattern_cases")
 }
 
 #[test]
-fn failing_generator_refuses_the_prefilter_request() -> TestResult<()> {
+fn parity_failing_generator_refuses_the_prefilter_request() -> TestResult<()> {
     compare_with_oracle("invalid_generator_cases")
 }
 

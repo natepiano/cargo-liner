@@ -33,7 +33,7 @@ struct ReadingCase {
 }
 
 #[test]
-fn declaration_reading_matches_python() -> TestResult<()> {
+fn parity_declaration_reading_matches_python() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let temporary = fixture_tempdir("cargo-style-declaration-reading-");
     let root = temporary.path();

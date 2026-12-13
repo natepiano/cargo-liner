@@ -222,7 +222,7 @@ impl FootprintFixture {
 }
 
 #[test]
-fn finding_footprints_match_python_in_request_order() -> TestResult<()> {
+fn parity_finding_footprints_match_python_in_request_order() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = FootprintFixture::create(&checkout)?;
     fixture.assert_review_rows()?;

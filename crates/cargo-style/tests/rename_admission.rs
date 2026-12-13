@@ -73,7 +73,7 @@ struct OracleAnswers {
 }
 
 #[test]
-fn rename_admission_matches_python_in_request_order() -> TestResult<()> {
+fn parity_rename_admission_matches_python_in_request_order() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let directory = fixture_tempdir("cargo-style-rename-admission-");
     let root = directory.path();

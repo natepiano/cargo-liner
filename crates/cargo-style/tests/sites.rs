@@ -178,7 +178,7 @@ fn parity_python_cannot_read_cargo_style() -> TestResult<()> {
 }
 
 #[test]
-fn regex_sites_match_the_python_ledger() -> TestResult<()> {
+fn parity_regex_sites_match_the_python_ledger() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let directory = fixture_tempdir("cargo-style-sites-");
     let root = directory.path();

@@ -49,7 +49,7 @@ struct OracleReplies {
 }
 
 #[test]
-fn outside_rename_matches_python_in_request_order() -> TestResult<()> {
+fn parity_outside_rename_matches_python_in_request_order() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let temporary = fixture_tempdir("cargo-style-outside-rename-");
     let root = temporary.path();

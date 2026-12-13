@@ -55,7 +55,7 @@ struct OracleAnswers {
 }
 
 #[test]
-fn original_site_matches_python_in_request_order() -> TestResult<()> {
+fn parity_original_site_matches_python_in_request_order() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let directory = fixture_tempdir("cargo-style-original-site-");
     let root = directory.path();

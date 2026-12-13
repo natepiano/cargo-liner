@@ -100,7 +100,7 @@ struct ProofTargetCase {
 }
 
 #[test]
-fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
+fn parity_rename_applied_matches_python_in_request_order() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let directory = fixture_tempdir("cargo-style-rename-applied-");
     let root = directory.path();

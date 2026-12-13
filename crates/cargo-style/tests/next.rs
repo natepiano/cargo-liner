@@ -311,10 +311,12 @@ enum Entry {
 }
 
 #[test]
-fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
+fn parity_next_selects_new_retained_and_structure_tickets() -> TestResult<()> {
+    compare_group("selected")
+}
 
 #[test]
-fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
+fn parity_next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
     let fixture = fixture_tempdir("cargo-style-next-timing-");
     let root = fixture.path();
     let reports = root.join("reports");
@@ -491,31 +493,33 @@ fn check_stage_report(
 }
 
 #[test]
-fn next_reads_read_windows_and_crate_targets() -> TestResult<()> { compare_group("phase-read") }
+fn parity_next_reads_read_windows_and_crate_targets() -> TestResult<()> {
+    compare_group("phase-read")
+}
 
 #[test]
-fn next_reads_structure_held_and_waived_findings() -> TestResult<()> {
+fn parity_next_reads_structure_held_and_waived_findings() -> TestResult<()> {
     compare_group("phase-structure")
 }
 
 #[test]
-fn next_reads_proposal_cells_scope_needs_and_widened_paths() -> TestResult<()> {
+fn parity_next_reads_proposal_cells_scope_needs_and_widened_paths() -> TestResult<()> {
     compare_group("phase-proposal")
 }
 
 #[test]
-fn next_drops_or_keeps_queued_tickets() -> TestResult<()> { compare_group("queued") }
+fn parity_next_drops_or_keeps_queued_tickets() -> TestResult<()> { compare_group("queued") }
 
 #[test]
-fn next_resumes_assigned_tickets_at_capacity() -> TestResult<()> {
+fn parity_next_resumes_assigned_tickets_at_capacity() -> TestResult<()> {
     compare_groups(["resume-capacity", "resume-pending-sync"])
 }
 
 #[test]
-fn next_waits_for_checkpoint_footprints() -> TestResult<()> { compare_group("merge") }
+fn parity_next_waits_for_checkpoint_footprints() -> TestResult<()> { compare_group("merge") }
 
 #[test]
-fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
+fn parity_next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
     compare_groups([
         "sync-tip-state",
         "sync-main-changes",
@@ -525,7 +529,7 @@ fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
 }
 
 #[test]
-fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
+fn parity_next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
     compare_groups([
         "idle-structure",
         "idle-style-branch",
@@ -534,7 +538,7 @@ fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
 }
 
 #[test]
-fn next_builds_approved_decisions() -> TestResult<()> {
+fn parity_next_builds_approved_decisions() -> TestResult<()> {
     compare_groups([
         "approved-decision-build",
         "queued-proposal-build",
@@ -544,7 +548,7 @@ fn next_builds_approved_decisions() -> TestResult<()> {
 }
 
 #[test]
-fn next_fills_decision_batches_to_their_limits() -> TestResult<()> {
+fn parity_next_fills_decision_batches_to_their_limits() -> TestResult<()> {
     compare_groups([
         "decision-batch-files",
         "decision-batch-lines",
@@ -553,17 +557,17 @@ fn next_fills_decision_batches_to_their_limits() -> TestResult<()> {
 }
 
 #[test]
-fn next_drops_extra_tickets_for_a_queued_proposal() -> TestResult<()> {
+fn parity_next_drops_extra_tickets_for_a_queued_proposal() -> TestResult<()> {
     compare_group("queued-proposal-drops-extras")
 }
 
 #[test]
-fn next_keeps_waits_and_queued_structure_on_a_build_turn() -> TestResult<()> {
+fn parity_next_keeps_waits_and_queued_structure_on_a_build_turn() -> TestResult<()> {
     compare_groups(["build-turn-saved-waits", "build-turn-queued-structure"])
 }
 
 #[test]
-fn next_selects_only_eligible_decisions() -> TestResult<()> {
+fn parity_next_selects_only_eligible_decisions() -> TestResult<()> {
     compare_groups([
         "decision-owner-and-family",
         "decision-former-store",
@@ -572,7 +576,7 @@ fn next_selects_only_eligible_decisions() -> TestResult<()> {
 }
 
 #[test]
-fn next_reports_and_applies_declaration_follow_effects() -> TestResult<()> {
+fn parity_next_reports_and_applies_declaration_follow_effects() -> TestResult<()> {
     compare_groups([
         "follow-moved-declaration",
         "follow-withdrawals",
@@ -582,7 +586,7 @@ fn next_reports_and_applies_declaration_follow_effects() -> TestResult<()> {
 }
 
 #[test]
-fn next_keeps_unresolved_declarations_filed() -> TestResult<()> {
+fn parity_next_keeps_unresolved_declarations_filed() -> TestResult<()> {
     compare_groups([
         "left-several-files",
         "left-another-crate",
@@ -591,7 +595,7 @@ fn next_keeps_unresolved_declarations_filed() -> TestResult<()> {
 }
 
 #[test]
-fn next_waives_only_settled_decision_findings() -> TestResult<()> {
+fn parity_next_waives_only_settled_decision_findings() -> TestResult<()> {
     compare_groups([
         "decision-waive-absent-sites",
         "decision-waive-later-judgment",
@@ -600,7 +604,7 @@ fn next_waives_only_settled_decision_findings() -> TestResult<()> {
 }
 
 #[test]
-fn next_checks_scope_rank_and_footprint_for_decisions() -> TestResult<()> {
+fn parity_next_checks_scope_rank_and_footprint_for_decisions() -> TestResult<()> {
     compare_groups([
         "decision-scope-and-rank",
         "decision-rank-exemption",
@@ -610,102 +614,102 @@ fn next_checks_scope_rank_and_footprint_for_decisions() -> TestResult<()> {
 }
 
 #[test]
-fn next_returns_decision_checkpoint_and_sync_waits() -> TestResult<()> {
+fn parity_next_returns_decision_checkpoint_and_sync_waits() -> TestResult<()> {
     compare_group("decision-wait")
 }
 
 #[test]
-fn next_checks_queued_structure_with_an_approved_finding() -> TestResult<()> {
+fn parity_next_checks_queued_structure_with_an_approved_finding() -> TestResult<()> {
     compare_group("queued-structure-decision")
 }
 
 #[test]
-fn next_waits_for_a_queued_proposal_reference_added_on_main() -> TestResult<()> {
+fn parity_next_waits_for_a_queued_proposal_reference_added_on_main() -> TestResult<()> {
     compare_group("queued-proposal-main-reference")
 }
 
 #[test]
-fn refused_queued_renames_do_not_block_on_checkpoint_or_sync() -> TestResult<()> {
+fn parity_refused_queued_renames_do_not_block_on_checkpoint_or_sync() -> TestResult<()> {
     compare_group("refused-queued-renames")
 }
 
 #[test]
-fn next_refuses_invalid_rename_plans_during_selection_and_cleanup() -> TestResult<()> {
+fn parity_next_refuses_invalid_rename_plans_during_selection_and_cleanup() -> TestResult<()> {
     compare_groups(["queued-rename-reused-path", "queued-rename-cleanup"])
 }
 
 #[test]
-fn next_skips_an_unparsed_rename_when_it_forms_new_work() -> TestResult<()> {
+fn parity_next_skips_an_unparsed_rename_when_it_forms_new_work() -> TestResult<()> {
     compare_group("new-proposal-skips-unparsed-rename")
 }
 
 #[test]
-fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
+fn parity_next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
     compare_group("waiver-releases-rank")
 }
 
 #[test]
-fn next_waits_for_a_reserved_split_destination_named_in_the_finding() -> TestResult<()> {
+fn parity_next_waits_for_a_reserved_split_destination_named_in_the_finding() -> TestResult<()> {
     compare_group("reserved-split-destination")
 }
 
 #[test]
-fn next_waits_for_structure_at_crate_source_relative_split_destinations() -> TestResult<()> {
+fn parity_next_waits_for_structure_at_crate_source_relative_split_destinations() -> TestResult<()> {
     compare_group("split-destinations-structure")
 }
 
 #[test]
-fn next_keeps_a_followed_finding_after_its_queued_proposal_drops() -> TestResult<()> {
+fn parity_next_keeps_a_followed_finding_after_its_queued_proposal_drops() -> TestResult<()> {
     compare_group("drop-keeps-followed-finding")
 }
 
 #[test]
-fn next_follows_a_released_finding_on_the_second_board_read() -> TestResult<()> {
+fn parity_next_follows_a_released_finding_on_the_second_board_read() -> TestResult<()> {
     compare_group("follow-after-queue-drop")
 }
 
 #[test]
-fn next_rechecks_site_evidence_after_dropping_a_lower_rank_ticket() -> TestResult<()> {
+fn parity_next_rechecks_site_evidence_after_dropping_a_lower_rank_ticket() -> TestResult<()> {
     compare_group("site-after-queue-drop")
 }
 
 #[test]
-fn next_checks_the_followed_site_before_taking_a_queued_proposal() -> TestResult<()> {
+fn parity_next_checks_the_followed_site_before_taking_a_queued_proposal() -> TestResult<()> {
     compare_group("queued-rank-after-follow")
 }
 
 #[test]
-fn next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult<()> {
+fn parity_next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult<()> {
     compare_group("queued-proposal-blocked-need")
 }
 
 #[test]
-fn next_reports_rank_waits_at_a_followed_path() -> TestResult<()> {
+fn parity_next_reports_rank_waits_at_a_followed_path() -> TestResult<()> {
     compare_group("rank-notes-after-follow")
 }
 
 #[test]
-fn next_selects_coverage_on_a_path_released_by_follow() -> TestResult<()> {
+fn parity_next_selects_coverage_on_a_path_released_by_follow() -> TestResult<()> {
     compare_group("coverage-after-follow")
 }
 
 #[test]
-fn next_selects_a_decision_candidate_at_a_free_followed_path() -> TestResult<()> {
+fn parity_next_selects_a_decision_candidate_at_a_free_followed_path() -> TestResult<()> {
     compare_group("candidates-after-follow")
 }
 
 #[test]
-fn next_admits_a_decision_when_follow_holds_the_stale_structure_cell() -> TestResult<()> {
+fn parity_next_admits_a_decision_when_follow_holds_the_stale_structure_cell() -> TestResult<()> {
     compare_group("stale-structure-after-follow")
 }
 
 #[test]
-fn next_checks_removal_history_at_a_followed_destination() -> TestResult<()> {
+fn parity_next_checks_removal_history_at_a_followed_destination() -> TestResult<()> {
     compare_group("followed-site-removals")
 }
 
 #[test]
-fn next_checks_a_stored_finding_against_its_commit_history() -> TestResult<()> {
+fn parity_next_checks_a_stored_finding_against_its_commit_history() -> TestResult<()> {
     compare_groups([
         "stored-site-divergent-history",
         "stored-site-removal-and-legacy-history",
@@ -713,7 +717,7 @@ fn next_checks_a_stored_finding_against_its_commit_history() -> TestResult<()> {
 }
 
 #[test]
-fn next_checks_the_holding_judgment_for_a_stored_finding() -> TestResult<()> {
+fn parity_next_checks_the_holding_judgment_for_a_stored_finding() -> TestResult<()> {
     compare_groups([
         "stored-site-holder-pin-and-fingerprint",
         "stored-site-holder-ancestry",
@@ -725,37 +729,37 @@ fn next_checks_the_holding_judgment_for_a_stored_finding() -> TestResult<()> {
 }
 
 #[test]
-fn next_checks_rule_pins_and_generations_for_a_stored_finding() -> TestResult<()> {
+fn parity_next_checks_rule_pins_and_generations_for_a_stored_finding() -> TestResult<()> {
     compare_group("stored-site-pins")
 }
 
 #[test]
-fn next_reports_rank_for_a_released_finding_without_a_pending_cell() -> TestResult<()> {
+fn parity_next_reports_rank_for_a_released_finding_without_a_pending_cell() -> TestResult<()> {
     compare_group("rank-after-queue-drop")
 }
 
 #[test]
-fn next_keeps_the_values_exemption_in_a_spaced_test_attribute() -> TestResult<()> {
+fn parity_next_keeps_the_values_exemption_in_a_spaced_test_attribute() -> TestResult<()> {
     compare_group("spaced-test-attribute")
 }
 
 #[test]
-fn next_uses_rank_order_for_decision_rank_notes() -> TestResult<()> {
+fn parity_next_uses_rank_order_for_decision_rank_notes() -> TestResult<()> {
     compare_group("decision-rank-order")
 }
 
 #[test]
-fn next_skips_a_decision_when_the_rule_link_cannot_be_read() -> TestResult<()> {
+fn parity_next_skips_a_decision_when_the_rule_link_cannot_be_read() -> TestResult<()> {
     compare_group("refresh-without-origin")
 }
 
 #[test]
-fn next_uses_the_original_finding_path_for_rank_when_the_queue_is_empty() -> TestResult<()> {
+fn parity_next_uses_the_original_finding_path_for_rank_when_the_queue_is_empty() -> TestResult<()> {
     compare_group("rank-before-unqueued-follow")
 }
 
 #[test]
-fn next_replays_build_fields_for_a_renamed_declaration() -> TestResult<()> {
+fn parity_next_replays_build_fields_for_a_renamed_declaration() -> TestResult<()> {
     compare_groups([
         "followed-rename-new-build-time",
         "followed-rename-saved-build-time",
@@ -763,12 +767,12 @@ fn next_replays_build_fields_for_a_renamed_declaration() -> TestResult<()> {
 }
 
 #[test]
-fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
+fn parity_next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
     compare_group("missing-branch")
 }
 
 #[test]
-fn next_checks_decision_store_ownership() -> TestResult<()> {
+fn parity_next_checks_decision_store_ownership() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-decision-stores-");
     let root = fixture.path();
@@ -822,37 +826,37 @@ fn check_document_history_without_temp(
 }
 
 #[test]
-fn next_checks_legacy_decision_store_ownership() -> TestResult<()> {
+fn parity_next_checks_legacy_decision_store_ownership() -> TestResult<()> {
     compare_group("legacy-decision-stores")
 }
 
 #[test]
-fn next_reads_former_decision_store_without_production_document() -> TestResult<()> {
+fn parity_next_reads_former_decision_store_without_production_document() -> TestResult<()> {
     compare_group("former-decision-store-without-document")
 }
 
 #[test]
-fn next_reads_queued_decision_outside_the_stores() -> TestResult<()> {
+fn parity_next_reads_queued_decision_outside_the_stores() -> TestResult<()> {
     compare_group("queued-decision-outside-stores")
 }
 
 #[test]
-fn next_scans_queued_decision_named_dot_md() -> TestResult<()> {
+fn parity_next_scans_queued_decision_named_dot_md() -> TestResult<()> {
     compare_group("queued-decision-named-dot-md")
 }
 
 #[test]
-fn next_skips_symlinked_archive_subdirectories() -> TestResult<()> {
+fn parity_next_skips_symlinked_archive_subdirectories() -> TestResult<()> {
     compare_group("linked-decision-archive")
 }
 
 #[test]
-fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> {
+fn parity_next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> {
     compare_group("relative-decision-store")
 }
 
 #[test]
-fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
+fn parity_next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-decision-work-tree-");
     let root = fixture.path();
@@ -864,45 +868,47 @@ fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()>
 }
 
 #[test]
-fn next_keeps_legacy_decisions_when_staff_has_a_visitor() -> TestResult<()> {
+fn parity_next_keeps_legacy_decisions_when_staff_has_a_visitor() -> TestResult<()> {
     compare_group("visitor-staff")
 }
 
 #[test]
-fn next_reads_staff_from_the_remote_authority() -> TestResult<()> { compare_group("remote-staff") }
+fn parity_next_reads_staff_from_the_remote_authority() -> TestResult<()> {
+    compare_group("remote-staff")
+}
 
 #[test]
-fn next_refuses_an_unsupported_staff_schema() -> TestResult<()> {
+fn parity_next_refuses_an_unsupported_staff_schema() -> TestResult<()> {
     compare_group("unsupported-staff-schema")
 }
 
 #[test]
-fn next_checks_the_merged_predecessors_footprint() -> TestResult<()> {
+fn parity_next_checks_the_merged_predecessors_footprint() -> TestResult<()> {
     compare_group("merged-predecessor")
 }
 
 #[test]
-fn next_expands_a_merged_predecessors_reference_paths() -> TestResult<()> {
+fn parity_next_expands_a_merged_predecessors_reference_paths() -> TestResult<()> {
     compare_group("merged-predecessor-reference")
 }
 
 #[test]
-fn next_checks_the_reservation_for_an_empty_structure_ticket() -> TestResult<()> {
+fn parity_next_checks_the_reservation_for_an_empty_structure_ticket() -> TestResult<()> {
     compare_group("crate-reservation")
 }
 
 #[test]
-fn next_preserves_all_rules_of_a_retained_listed_ticket() -> TestResult<()> {
+fn parity_next_preserves_all_rules_of_a_retained_listed_ticket() -> TestResult<()> {
     compare_group("retained-listed")
 }
 
 #[test]
-fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
+fn parity_next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
     compare_group("ticket-counter")
 }
 
 #[test]
-fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
+fn parity_next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-next-");
     let root = fixture.path();
@@ -988,7 +994,7 @@ enum FollowMemoResult {
 }
 
 #[test]
-fn follow_memo_reuses_unaffected_synced_tip_reads() -> TestResult<()> {
+fn parity_follow_memo_reuses_unaffected_synced_tip_reads() -> TestResult<()> {
     with_follow_memo(|answers| {
         let old_tip = answers.memo_tip()?;
         let tip = answers.commit_after(
@@ -1012,7 +1018,7 @@ fn follow_memo_reuses_unaffected_synced_tip_reads() -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
+fn parity_follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
     with_follow_memo(|answers| {
         let changed_path = answers.memo_path()?;
         let source = answers.directory.join("repo").join(&changed_path);
@@ -1149,7 +1155,7 @@ fn check_replayed_rename_reads(answers: &StoredAnswers<'_>) -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_rejects_unproved_tip_history() -> TestResult<()> {
+fn parity_follow_memo_rejects_unproved_tip_history() -> TestResult<()> {
     with_follow_memo(|answers| {
         let baseline = answers.memo_tip()?;
         let repo = answers.directory.join("repo");
@@ -1202,7 +1208,7 @@ fn follow_memo_rejects_unproved_tip_history() -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_checks_fixed_inputs() -> TestResult<()> {
+fn parity_follow_memo_checks_fixed_inputs() -> TestResult<()> {
     with_follow_memo(|answers| {
         let tip = answers.memo_tip()?;
         let repo = answers.directory.join("repo");
@@ -1272,7 +1278,7 @@ fn follow_memo_checks_fixed_inputs() -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_checks_same_tip_ancestry() -> TestResult<()> {
+fn parity_follow_memo_checks_same_tip_ancestry() -> TestResult<()> {
     with_follow_memo(|answers| {
         let repo = answers.directory.join("repo");
         let tip = answers.memo_tip()?;
@@ -1297,7 +1303,7 @@ fn follow_memo_checks_same_tip_ancestry() -> TestResult<()> {
 }
 
 #[test]
-fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
+fn parity_follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
     with_follow_memo(|answers| {
         let repo = answers.directory.join("repo");
         let tip = answers.memo_tip()?;
@@ -1345,7 +1351,7 @@ fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
 }
 
 #[test]
-fn document_history_rechecks_its_inputs() -> TestResult<()> {
+fn parity_document_history_rechecks_its_inputs() -> TestResult<()> {
     with_follow_memo(|answers| {
         let doc = answers.root.join("production.md");
         let current = fs::read_to_string(&doc)?;
@@ -1512,7 +1518,7 @@ exec git "$@"
 }
 
 #[test]
-fn document_history_reads_the_pinned_commits_during_a_ref_race() -> TestResult<()> {
+fn parity_document_history_reads_the_pinned_commits_during_a_ref_race() -> TestResult<()> {
     with_follow_memo(|answers| {
         let head = answers.commit_document_baseline()?;
         let other = answers.commit_document_path("intervening-store")?;
@@ -1534,7 +1540,7 @@ fn document_history_reads_the_pinned_commits_during_a_ref_race() -> TestResult<(
 }
 
 #[test]
-fn document_history_rechecks_patch_inputs() -> TestResult<()> {
+fn parity_document_history_rechecks_patch_inputs() -> TestResult<()> {
     with_follow_memo(|answers| {
         let head = answers.commit_document_baseline()?;
         let former = answers.commit_document_path("historic-store")?;
@@ -1601,7 +1607,7 @@ impl StoredAnswers<'_> {
 }
 
 #[test]
-fn follow_memo_keeps_outside_refusal_evidence() -> TestResult<()> {
+fn parity_follow_memo_keeps_outside_refusal_evidence() -> TestResult<()> {
     with_follow_memo_case("left-missing-declaration", |answers| {
         let reply: Value = serde_json::from_slice(&answers.next_without_store()?.stdout)?;
         let notes = reply["notes"].as_array().ok_or("no follow notes")?;

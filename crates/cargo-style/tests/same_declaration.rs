@@ -48,7 +48,7 @@ struct OracleReplies {
 }
 
 #[test]
-fn same_declaration_matches_python_in_request_order() -> TestResult<()> {
+fn parity_same_declaration_matches_python_in_request_order() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let directory = fixture_tempdir("cargo-style-same-declaration-");
     let root = directory.path();

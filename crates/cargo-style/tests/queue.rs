@@ -56,43 +56,47 @@ enum FixtureEntry {
 }
 
 #[test]
-fn queue_orders_structure_read_and_listed_tickets() -> TestResult<()> { compare_group("ordering") }
+fn parity_queue_orders_structure_read_and_listed_tickets() -> TestResult<()> {
+    compare_group("ordering")
+}
 
 #[test]
-fn queue_preserves_slices_and_checks_the_unit_base() -> TestResult<()> { compare_group("slices") }
+fn parity_queue_preserves_slices_and_checks_the_unit_base() -> TestResult<()> {
+    compare_group("slices")
+}
 
 #[test]
-fn queue_explains_each_excluded_cell() -> TestResult<()> { compare_group("exclusions") }
+fn parity_queue_explains_each_excluded_cell() -> TestResult<()> { compare_group("exclusions") }
 
 #[test]
-fn queue_respects_busy_holders_and_empty_states() -> TestResult<()> {
+fn parity_queue_respects_busy_holders_and_empty_states() -> TestResult<()> {
     compare_group("busy-and-empty")
 }
 
 #[test]
-fn queue_opens_the_relative_proposal_path_from_the_ledger() -> TestResult<()> {
+fn parity_queue_opens_the_relative_proposal_path_from_the_ledger() -> TestResult<()> {
     compare_group("relative-proposal")
 }
 
 #[test]
-fn queue_keeps_a_site_held_when_status_uses_a_compact_list() -> TestResult<()> {
+fn parity_queue_keeps_a_site_held_when_status_uses_a_compact_list() -> TestResult<()> {
     compare_group("compact-status-list")
 }
 
 #[test]
-fn queue_observes_the_pushed_production_branch_point() -> TestResult<()> {
+fn parity_queue_observes_the_pushed_production_branch_point() -> TestResult<()> {
     compare_group("branch-point")
 }
 
 #[test]
-fn queue_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
+fn parity_queue_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
     compare_group("missing-pushed-branch")
 }
 
 /// The cell projection is stored, served on a hit and replaced when it is damaged or an input
 /// changes.
 #[test]
-fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
+fn parity_queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-queue-summary-");
     let root = fixture.path();

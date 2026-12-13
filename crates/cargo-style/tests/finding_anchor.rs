@@ -220,7 +220,7 @@ impl AnchorCase {
 }
 
 #[test]
-fn finding_rejects_a_path_outside_the_repository() -> TestResult<()> {
+fn parity_finding_rejects_a_path_outside_the_repository() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = AnchorFixture::new(&checkout)?;
     let diagnostic = fixture.failure("invalid-path.sqlite")?;
@@ -243,7 +243,7 @@ fn directory_bytes(directory: &Path) -> TestResult<BTreeMap<OsString, Vec<u8>>> 
 }
 
 #[test]
-fn finding_leaves_both_wal_ledger_directories_unchanged() -> TestResult<()> {
+fn parity_finding_leaves_both_wal_ledger_directories_unchanged() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = AnchorFixture::new(&checkout)?;
     assert_wal_ledger_directories(&fixture)?;
@@ -341,7 +341,7 @@ fn assert_finding_leaves_store_unchanged(fixture: &AnchorFixture) -> TestResult<
 }
 
 #[test]
-fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()> {
+fn parity_finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = AnchorFixture::new(&checkout)?;
     fixture.assert_reply(
@@ -355,7 +355,7 @@ fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()>
 }
 
 #[test]
-fn ledger_failures_report_one_diagnostic_and_no_reply() -> TestResult<()> {
+fn parity_ledger_failures_report_one_diagnostic_and_no_reply() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = AnchorFixture::new(&checkout)?;
     let missing = fixture.failure("missing.sqlite")?;

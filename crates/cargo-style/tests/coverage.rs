@@ -86,17 +86,19 @@ enum ExpectedCoverage {
 }
 
 #[test]
-fn coverage_matches_python_cells_and_rule_counts() -> TestResult<()> {
+fn parity_coverage_matches_python_cells_and_rule_counts() -> TestResult<()> {
     compare_group(CoverageGroup::Judgments)
 }
 
 #[test]
-fn coverage_membership_matches_python() -> TestResult<()> {
+fn parity_coverage_membership_matches_python() -> TestResult<()> {
     compare_group(CoverageGroup::Membership)
 }
 
 #[test]
-fn coverage_refresh_matches_python() -> TestResult<()> { compare_group(CoverageGroup::Refresh) }
+fn parity_coverage_refresh_matches_python() -> TestResult<()> {
+    compare_group(CoverageGroup::Refresh)
+}
 
 fn compare_group(group: CoverageGroup) -> TestResult<()> {
     let checkout = parity_checkout()?;
@@ -114,7 +116,7 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
 /// A stored reply is served on a hit and replaced when it is damaged or an input changes. A
 /// ledger without `ledger_revision` stores no reply.
 #[test]
-fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
+fn parity_coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-coverage-summary-");
     let root = fixture.path();
@@ -209,12 +211,12 @@ fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
 }
 
 #[test]
-fn code_identity_checks_blob_availability() -> TestResult<()> {
+fn parity_code_identity_checks_blob_availability() -> TestResult<()> {
     check_comparison_blob_availability(ComparisonCache::CodeIdentity)
 }
 
 #[test]
-fn cell_summary_checks_historical_blob_availability() -> TestResult<()> {
+fn parity_cell_summary_checks_historical_blob_availability() -> TestResult<()> {
     check_comparison_blob_availability(ComparisonCache::CellSummary)
 }
 
@@ -313,7 +315,7 @@ fn comparison_history(repo: &Path) -> TestResult<(String, String, String)> {
 }
 
 #[test]
-fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
+fn parity_cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
     let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-cell-commits-");
     let root = fixture.path();

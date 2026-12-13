@@ -92,6 +92,13 @@ impl ParityPython {
 /// Read the checkout setting before a parity test creates its fixtures. A parity test without
 /// a checkout fails: a test that did not run must not count as a pass.
 pub(crate) fn parity_checkout() -> io::Result<ParityPython> {
+    let thread = std::thread::current();
+    let name = thread.name().unwrap_or_default();
+    let test = name.rsplit("::").next().unwrap_or(name);
+    assert!(
+        test.starts_with("parity_"),
+        "The test {name} needs the parity_ prefix so the nextest ci profile excludes it."
+    );
     let checkout = std::env::var_os(PARITY_CHECKOUT).ok_or_else(|| {
         io::Error::other(format!(
             "Set {PARITY_CHECKOUT} to a ~/.claude checkout. A parity test that cannot run fails."

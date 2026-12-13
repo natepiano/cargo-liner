@@ -10,6 +10,6 @@ use support::TestResult;
 const ORACLE_SOURCE: &[u8] = include_bytes!("sites/types_oracle.py");
 
 #[test]
-fn type_and_trait_sites_match_the_python_ledger() -> TestResult<()> {
+fn parity_type_and_trait_sites_match_the_python_ledger() -> TestResult<()> {
     run_sites_parity(ORACLE_SOURCE, "cargo-style-type-sites-")
 }
