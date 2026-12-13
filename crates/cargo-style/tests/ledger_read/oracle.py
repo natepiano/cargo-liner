@@ -103,6 +103,5 @@ def write_ledger(destination: Path, root: Path) -> None:
 
 
 if __name__ == "__main__":
-    # Keep the staff fixture outside the managed workspace when the gate puts TMPDIR there.
-    with TemporaryDirectory(prefix="style-ticket-fixture-", dir="/tmp") as directory:
+    with TemporaryDirectory(prefix="style-ticket-fixture-") as directory:
         write_ledger(Path(sys.argv[1]), Path(directory))

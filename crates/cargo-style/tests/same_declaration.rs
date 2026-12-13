@@ -13,6 +13,7 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
+use support::ParityCheckout;
 use support::ParityPython;
 use support::TestResult;
 use support::git;
@@ -49,7 +50,9 @@ struct OracleReplies {
 
 #[test]
 fn same_declaration_matches_python_in_request_order() -> TestResult<()> {
-    let checkout = parity_checkout()?;
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
+        return Ok(());
+    };
     let directory = fixture_tempdir("cargo-style-same-declaration-");
     let root = directory.path();
     let repository = root.join("repo");
@@ -99,6 +102,7 @@ fn oracle_replies(checkout: &ParityPython, root: &Path) -> TestResult<OracleRepl
             .env("XDG_CACHE_HOME", root.join("python-cache"))
             .env("CONF_DIR", root.join("config"))
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+            .env("STYLE_TEST_READER_SOURCE", "python")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

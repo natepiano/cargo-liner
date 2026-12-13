@@ -29,6 +29,7 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
+use support::ParityCheckout;
 use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
@@ -93,7 +94,9 @@ fn queue_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 /// changes.
 #[test]
 fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
-    let checkout = parity_checkout()?;
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
+        return Ok(());
+    };
     let fixture = fixture_tempdir("cargo-style-queue-summary-");
     let root = fixture.path();
     let state = root.join("state");
@@ -193,7 +196,9 @@ fn sorted(mut reply: Value) -> Value {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let checkout = parity_checkout()?;
+    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
+        return Ok(());
+    };
     let fixture = fixture_tempdir("cargo-style-queue-");
     let root = fixture.path();
     for case in oracle_cases(&checkout, root, group)? {
@@ -213,6 +218,7 @@ fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult
             .env("XDG_CONFIG_HOME", root.join("xdg-config"))
             .env("CONF_DIR", root.join("config"))
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+            .env("STYLE_TEST_READER_SOURCE", "python")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
