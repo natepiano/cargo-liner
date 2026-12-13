@@ -31,7 +31,7 @@ pub(crate) enum DeclarationOutcome {
     },
     #[serde(rename = "declaration_removed")]
     Removed {
-        declaration: Declaration,
+        declaration: RemovedDeclaration,
         evidence:    OutsideEvidence,
     },
     #[serde(rename = "declared_in_several_files")]
@@ -77,6 +77,14 @@ pub(crate) enum DeclarationOutcome {
     ApprovalUnobserved {
         path: String,
     },
+}
+
+/// The declaration or rename source that is gone at the synced tip.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum RemovedDeclaration {
+    Item(Declaration),
+    File(String),
 }
 
 /// Whether an outcome rests on the outside-rename refusal in the same reply.

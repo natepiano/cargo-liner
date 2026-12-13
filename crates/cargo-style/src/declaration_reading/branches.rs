@@ -19,6 +19,7 @@ use super::built_renames::BuiltRenameResolution;
 use super::built_renames::BuiltRenames;
 use super::outcome::DeclarationOutcome;
 use super::outcome::OutsideEvidence;
+use super::outcome::RemovedDeclaration;
 use crate::declaration_source::DeclarationFile;
 use crate::declaration_source::SourceLocation;
 use crate::declarations::DeclaredItem;
@@ -571,7 +572,7 @@ fn removed(
     match file {
         FiledFile::Kept => gone(declaration, evidence),
         FiledFile::NotKept => DeclarationOutcome::Removed {
-            declaration: declaration.clone(),
+            declaration: RemovedDeclaration::Item(declaration.clone()),
             evidence,
         },
     }

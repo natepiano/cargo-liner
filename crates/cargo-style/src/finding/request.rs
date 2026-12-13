@@ -55,6 +55,7 @@ use crate::original_site::SiteReader;
 use crate::outside_rename::OutsideReader;
 use crate::outside_rename::OutsideRename;
 use crate::outside_rename::OutsideSourceFailure;
+use crate::relocation_ledger::LinkedBuild;
 use crate::rename_admission;
 use crate::rename_admission::AdmissionError;
 use crate::rename_admission::PolicyInput;
@@ -65,6 +66,7 @@ use crate::rename_applied::AppliedReading;
 use crate::rename_applied::RenameApplied;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::rule_snapshot::RuleSnapshotFailure;
+use crate::same_declaration::NotReadCause;
 use crate::same_declaration::RelocationFailure;
 use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
@@ -557,20 +559,35 @@ impl RuleFindingReader {
             FindingAnchor::Anchored(anchor) => anchor.commit.as_str(),
             FindingAnchor::NeedsJudgment { .. } => tip,
         };
-        let same_declaration = self
-            .relocation
-            .prove(source, tip, finding, &anchor, &held.relocation)
-            .map_err(|source| FindingFailure::Relocation {
-                path:       finding.path.clone(),
-                commit:     read.to_owned(),
-                synced_tip: tip.to_owned(),
-                source:     Box::new(source),
-            })?;
+        let mut removed_file = DeclarationReader::missing_rename_source(source, tip, held)
+            .map_err(RelocationFailure::from)
+            .map_err(relocation_failure(finding, read, tip))?;
+        let same_declaration = if removed_file.is_some() {
+            match &held.relocation.build {
+                LinkedBuild::NoOpenBuild => Ok(SameDeclaration::NotRead {
+                    cause: NotReadCause::Unread,
+                }),
+                LinkedBuild::Open { ticket } => {
+                    removed_file = None;
+                    Ok(SameDeclaration::OpenBuild {
+                        ticket: ticket.clone(),
+                    })
+                },
+                LinkedBuild::Missing { ticket } => {
+                    Err(RelocationFailure::UnknownBuild(ticket.clone()))
+                },
+            }
+        } else {
+            self.relocation
+                .prove(source, tip, finding, &anchor, &held.relocation)
+        }
+        .map_err(relocation_failure(finding, read, tip))?;
         let input = DeclarationInput {
             held,
             anchor: &anchor,
             original_site: &original_site,
             same: &same_declaration,
+            removed_file,
         };
         let (outside_rename, declaration) = self
             .declarations
@@ -599,6 +616,19 @@ impl RuleFindingReader {
             declaration,
         };
         Ok((anchor, answers))
+    }
+}
+
+fn relocation_failure<'a>(
+    finding: &'a HeldAnchor,
+    read: &'a str,
+    tip: &'a str,
+) -> impl FnOnce(RelocationFailure) -> FindingFailure + 'a {
+    move |source| FindingFailure::Relocation {
+        path:       finding.path.clone(),
+        commit:     read.to_owned(),
+        synced_tip: tip.to_owned(),
+        source:     Box::new(source),
     }
 }
 
