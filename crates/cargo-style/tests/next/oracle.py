@@ -422,6 +422,8 @@ class DecisionRun:
             effects.values.append({"kind": "renumber"})
 
         # Keep the site evidence for this parity test.
+        # The oracle disables follow_outcomes, so parity tests use the full Python read.
+        # The compact read has no parity test here.
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "follow_outcomes", return_value=nullcontext()))
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "declaration_reading", read))
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "follow_declarations", follow))
