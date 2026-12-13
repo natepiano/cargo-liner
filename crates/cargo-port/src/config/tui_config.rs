@@ -24,7 +24,9 @@ impl From<bool> for NonRustInclusion {
 }
 
 impl From<NonRustInclusion> for bool {
-    fn from(val: NonRustInclusion) -> Self { matches!(val, NonRustInclusion::Include) }
+    fn from(non_rust_inclusion: NonRustInclusion) -> Self {
+        matches!(non_rust_inclusion, NonRustInclusion::Include)
+    }
 }
 
 /// TUI display and behaviour settings.
