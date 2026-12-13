@@ -1,8 +1,5 @@
-use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 use std::sync::RwLock;
-use std::time::Duration;
 
 use confique::Config as _;
 use confique::Layer as _;
@@ -11,26 +8,23 @@ use serde::Serialize;
 use toml::Table;
 use toml::Value;
 
-use super::CacheRetentionPolicy;
+use super::CpuConfig;
 use super::FocusedPaneTint;
+use super::HttpConfig;
+use super::ScanConfig;
 use super::ScrollDirection;
 use super::Transparency;
+use super::WatcherConfig;
 use super::branch_names;
-use super::configuration_defaults;
 use super::crates_io;
 use super::crates_io::CratesIoConfig;
 use super::lint;
 use super::lint::LintConfig;
-use super::parse_cache_size;
 use super::tui_config;
 use super::tui_config::TuiConfig;
 use crate::constants::DEFAULT_APPEARANCE_MODE;
-use crate::constants::DEFAULT_CPU_POLL_MS;
 use crate::constants::DEFAULT_DARK_THEME;
 use crate::constants::DEFAULT_LIGHT_THEME;
-use crate::constants::DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT;
-use crate::constants::DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT;
-use crate::constants::MIN_CPU_POLL_MS;
 
 /// Whether GitHub HTTP calls synthesize rate-limit responses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,137 +49,6 @@ pub struct CacheConfig {
     /// Override the app cache root. Empty uses the system cache directory.
     #[config(default = "")]
     pub root: String,
-}
-
-/// A finite storage threshold, parsed with the shared cache-size grammar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StorageFreeSpaceThreshold {
-    bytes:      u64,
-    normalized: String,
-}
-
-impl StorageFreeSpaceThreshold {
-    pub(crate) const fn bytes(&self) -> u64 { self.bytes }
-}
-
-impl<'de> Deserialize<'de> for StorageFreeSpaceThreshold {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = String::deserialize(deserializer)?;
-        match parse_cache_size(&value).map_err(serde::de::Error::custom)? {
-            CacheRetentionPolicy::Limited { bytes, normalized } => Ok(Self { bytes, normalized }),
-            CacheRetentionPolicy::Unlimited { .. } => Err(serde::de::Error::custom(
-                "storage free-space thresholds must be finite sizes with units",
-            )),
-        }
-    }
-}
-
-impl Serialize for StorageFreeSpaceThreshold {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.normalized)
-    }
-}
-
-/// Scan worker limits, metadata timing and storage headroom policy.
-#[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
-pub struct ScanConfig {
-    /// Maximum simultaneous scan disk walks. Must be positive.
-    #[config(default = 6)]
-    pub(crate) disk_concurrency:     NonZeroUsize,
-    /// Maximum simultaneous cargo metadata jobs. Must be positive.
-    #[config(default = 4)]
-    pub(crate) metadata_concurrency: NonZeroUsize,
-    /// Wall-clock timeout for cargo metadata, in seconds. Must be positive.
-    #[config(default = 10)]
-    metadata_timeout_secs:           NonZeroU64,
-    /// Free space above which storage headroom is ample. Finite size with units.
-    #[config(default = "100 GiB")]
-    pub(crate) storage_ample_free:   StorageFreeSpaceThreshold,
-    /// Free space below which storage headroom is critical. Must be below `storage_ample_free`.
-    #[config(default = "50 GiB")]
-    pub(crate) storage_low_free:     StorageFreeSpaceThreshold,
-}
-
-impl ScanConfig {
-    pub(crate) const fn metadata_timeout(&self) -> Duration {
-        Duration::from_secs(self.metadata_timeout_secs.get())
-    }
-}
-
-impl Default for ScanConfig {
-    fn default() -> Self { configuration_defaults::load() }
-}
-
-/// File watcher scheduling and worker limits. All values must be positive.
-#[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
-pub struct WatcherConfig {
-    /// Quiet time before recalculating after filesystem changes, in milliseconds.
-    #[config(default = 500)]
-    pub(crate) debounce_ms:      NonZeroU64,
-    /// Maximum delay before recalculating during continuous changes, in milliseconds.
-    #[config(default = 1000)]
-    pub(crate) max_wait_ms:      NonZeroU64,
-    /// Settling time for new project directories, in milliseconds.
-    #[config(default = 2000)]
-    new_project_debounce_ms:     NonZeroU64,
-    /// Interval between watcher timer checks, in milliseconds.
-    #[config(default = 500)]
-    poll_interval_ms:            NonZeroU64,
-    /// Maximum simultaneous watcher disk walks.
-    #[config(default = 2)]
-    pub(crate) disk_concurrency: NonZeroUsize,
-    /// Maximum simultaneous watcher Git probes.
-    #[config(default = 2)]
-    pub(crate) git_concurrency:  NonZeroUsize,
-}
-
-impl WatcherConfig {
-    pub(crate) const fn debounce(&self) -> Duration {
-        Duration::from_millis(self.debounce_ms.get())
-    }
-    pub(crate) const fn max_wait(&self) -> Duration {
-        Duration::from_millis(self.max_wait_ms.get())
-    }
-    pub(crate) const fn new_project_debounce(&self) -> Duration {
-        Duration::from_millis(self.new_project_debounce_ms.get())
-    }
-    pub(crate) const fn poll_interval(&self) -> Duration {
-        Duration::from_millis(self.poll_interval_ms.get())
-    }
-}
-
-impl Default for WatcherConfig {
-    fn default() -> Self { configuration_defaults::load() }
-}
-
-/// HTTP request timing and recovery probes. All values must be positive.
-#[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "raw numeric unit suffixes mirror stable file keys (avoid-repeated-field-affixes exceptions)"
-)]
-pub struct HttpConfig {
-    /// Request timeout, in seconds.
-    #[config(default = 5)]
-    timeout_secs:           NonZeroU64,
-    /// Recovery probe timeout and interval between retries, in seconds.
-    #[config(default = 1)]
-    retry_secs:             NonZeroU64,
-    /// Delay before confirming an unreachable service, in seconds.
-    #[config(default = 3)]
-    unavailable_grace_secs: NonZeroU64,
-}
-
-impl HttpConfig {
-    pub(crate) const fn timeout(&self) -> Duration { Duration::from_secs(self.timeout_secs.get()) }
-    pub(crate) const fn retry(&self) -> Duration { Duration::from_secs(self.retry_secs.get()) }
-    pub(crate) const fn unavailable_grace(&self) -> Duration {
-        Duration::from_secs(self.unavailable_grace_secs.get())
-    }
-}
-
-impl Default for HttpConfig {
-    fn default() -> Self { configuration_defaults::load() }
 }
 
 /// Theme selection and OS appearance tracking.
@@ -249,32 +112,6 @@ pub struct DebugConfig {
     pub force_github_rate_limit: GitHubRateLimitMode,
 }
 
-/// CPU meter settings for the TUI host metrics pane.
-#[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
-pub struct CpuConfig {
-    /// How often to refresh CPU utilization values in milliseconds.
-    #[config(default = 1000)]
-    pub poll_ms: u64,
-
-    /// Upper bound for the low CPU utilization band.
-    #[config(default = 60)]
-    pub low_utilization_max_percent: u8,
-
-    /// Upper bound for the medium CPU utilization band.
-    #[config(default = 85)]
-    pub medium_utilization_max_percent: u8,
-}
-
-impl Default for CpuConfig {
-    fn default() -> Self {
-        Self {
-            poll_ms:                        DEFAULT_CPU_POLL_MS,
-            low_utilization_max_percent:    DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT,
-            medium_utilization_max_percent: DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT,
-        }
-    }
-}
-
 /// Mouse input settings.
 #[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
 pub struct MouseConfig {
@@ -331,23 +168,12 @@ impl CargoPortConfig {
 }
 
 fn normalize_config(mut cargo_port_config: CargoPortConfig) -> Result<CargoPortConfig, String> {
-    if cargo_port_config.scan.storage_low_free.bytes
-        >= cargo_port_config.scan.storage_ample_free.bytes
-    {
-        return Err("scan.storage_low_free must be below scan.storage_ample_free".to_string());
-    }
+    cargo_port_config.scan.validate_storage_thresholds()?;
     crates_io::normalize_crates_io_release_groups(&mut cargo_port_config.crates_io.release_groups)?;
     cargo_port_config.lint.commands =
         lint::normalize_lint_commands(&cargo_port_config.lint.commands);
     cargo_port_config.lint.cache_size = cargo_port_config.lint.normalized_cache_size()?;
-    cargo_port_config.cpu.poll_ms = cargo_port_config.cpu.poll_ms.max(MIN_CPU_POLL_MS);
-    cargo_port_config.cpu.low_utilization_max_percent =
-        cargo_port_config.cpu.low_utilization_max_percent.min(100);
-    cargo_port_config.cpu.medium_utilization_max_percent = cargo_port_config
-        .cpu
-        .medium_utilization_max_percent
-        .max(cargo_port_config.cpu.low_utilization_max_percent)
-        .min(100);
+    cargo_port_config.cpu.normalize();
     cargo_port_config.tui.main_branch =
         branch_names::normalize_branch_name(&cargo_port_config.tui.main_branch, "tui.main_branch")?;
     cargo_port_config.tui.other_primary_branches = branch_names::normalize_branch_list(
@@ -383,20 +209,27 @@ pub(crate) fn set_active_config(cargo_port_config: &CargoPortConfig) {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::time::Duration;
+
     use tui_pane::EdgeScroll;
     use tui_pane::VimMode;
 
     use super::*;
+    use crate::config::CacheRetentionPolicy;
     use crate::config::LintCommandConfig;
     use crate::config::LintIndicator;
     use crate::config::NonRustInclusion;
     use crate::config::WorkspaceMemberInclusion;
+    use crate::config::parse_cache_size;
     use crate::constants::CONFIG_FILE;
     use crate::constants::DEFAULT_CI_RUN_COUNT;
+    use crate::constants::DEFAULT_CPU_POLL_MS;
     use crate::constants::DEFAULT_DISCOVERY_SHIMMER_SECS;
     use crate::constants::DEFAULT_EDITOR;
     use crate::constants::DEFAULT_INLINE_DIR;
+    use crate::constants::DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT;
     use crate::constants::DEFAULT_MAIN_BRANCH;
+    use crate::constants::DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT;
     use crate::test_support;
 
     // Keep the historical assertions pinned to the checked-in public template,
