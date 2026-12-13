@@ -1,3 +1,5 @@
+use ratatui::style::Style;
+use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
 /// Measure the width of text in terminal cells.
@@ -28,6 +30,36 @@ pub fn pad_center(text: &str, target: usize) -> String {
     let left = total_pad / 2;
     let right = total_pad - left;
     format!("{}{text}{}", " ".repeat(left), " ".repeat(right))
+}
+
+/// Apply the strike style outside exempt spans and surrounding whitespace.
+#[must_use]
+pub fn cross_out_text(
+    spans: Vec<Span<'static>>,
+    exempt_indices: &[usize],
+    strike: Style,
+) -> Vec<Span<'static>> {
+    spans
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, span)| {
+            if exempt_indices.contains(&index) {
+                return vec![span];
+            }
+            let text = span.content.as_ref();
+            let content = text.trim();
+            if content.is_empty() {
+                return vec![span];
+            }
+            let start = text.len() - text.trim_start().len();
+            let end = start + content.len();
+            vec![
+                Span::styled(text[..start].to_string(), span.style),
+                Span::styled(content.to_string(), span.style.patch(strike)),
+                Span::styled(text[end..].to_string(), span.style),
+            ]
+        })
+        .collect()
 }
 
 #[cfg(test)]

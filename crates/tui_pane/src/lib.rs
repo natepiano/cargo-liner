@@ -580,6 +580,7 @@ pub use table_cell::StyledSegment;
 pub use table_footer_layout::TableFooterLayout;
 pub use table_footer_layout::TableFooterPlacement;
 pub use table_viewport::render_viewport_table;
+pub use text_alignment::cross_out_text;
 pub use text_alignment::display_width;
 pub use text_alignment::pad_center;
 pub use text_alignment::pad_left;

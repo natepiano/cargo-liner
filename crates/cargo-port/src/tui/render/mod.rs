@@ -58,7 +58,6 @@ use super::app::App;
 use super::app::ConfirmAction;
 use super::app::ConfirmationModalState;
 use super::app::OverlayRenderInputs;
-use super::columns::ProjectColumnLayout;
 use super::constants::AFFECTED_EXTRAS_VISIBLE_CAP;
 use super::constants::CONFIRM_DIALOG_HEIGHT;
 use super::constants::CUT_TRAILING_SEPARATORS;
@@ -74,6 +73,7 @@ use super::panes::EmptyDescriptionBehavior;
 use super::panes::OutputPaneVisibility;
 use super::panes::PackageContent;
 use super::panes::PaneId;
+use super::panes::ProjectColumnLayout;
 use super::panes::SyncedDescriptionHeight;
 use super::panes::TargetsContent;
 use super::render_context::PaneRenderCtx;
@@ -976,11 +976,11 @@ mod tests {
     use super::cut_path_from_left;
     use crate::config::LintIndicator;
     use crate::tui::columns::LintColumnStatus;
-    use crate::tui::columns::ProjectColumnLayout;
     use crate::tui::panes;
     use crate::tui::panes::BottomRow;
     use crate::tui::panes::CPU_PANE_WIDTH;
     use crate::tui::panes::PaneId;
+    use crate::tui::panes::ProjectColumnLayout;
     use crate::tui::test_support;
 
     #[test]
