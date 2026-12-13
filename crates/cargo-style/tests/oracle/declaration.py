@@ -334,11 +334,10 @@ def renames(root: Path) -> list[dict[str, object]]:
     return read_answers(repo, root, held)
 
 
-def main(root: Path) -> None:
+def main(root: Path, fixture: str) -> None:
     fixtures = {"relocation": relocation, "outside": outside, "renames": renames}
-    replies = {name: read(root / name) for name, read in fixtures.items()}
-    print(json.dumps(replies, sort_keys=True))
+    print(json.dumps(fixtures[fixture](root / fixture), sort_keys=True))
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), sys.argv[2])

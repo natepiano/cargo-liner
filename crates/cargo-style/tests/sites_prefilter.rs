@@ -10,8 +10,12 @@ use support::TestResult;
 const ORACLE_SOURCE: &str = include_str!("sites/prefilter_oracle.py");
 
 #[test]
-fn parity_prefilter_sites_match_the_python_ledger() -> TestResult<()> {
-    compare_with_oracle("listed_sites_cases")?;
+fn parity_listed_prefilter_sites_match_the_python_ledger() -> TestResult<()> {
+    compare_with_oracle("listed_sites_cases")
+}
+
+#[test]
+fn parity_prefilter_rejects_a_malformed_committed_manifest() -> TestResult<()> {
     compare_with_oracle("malformed_manifest_cases")
 }
 

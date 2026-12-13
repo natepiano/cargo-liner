@@ -2,7 +2,6 @@
 
 mod support;
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Output;
 
@@ -22,8 +21,6 @@ const ORACLE: &[u8] = include_bytes!("oracle/declaration.py");
 const RELOCATION_ORACLE: &[u8] = include_bytes!("oracle/same_declaration.py");
 const OUTSIDE_ORACLE: &[u8] = include_bytes!("oracle/outside_rename.py");
 const READING_FIELDS: [&str; 3] = ["declaration", "site_evidence", "approvals"];
-/// The oracle's fixtures, in the order a sorted map holds them.
-const FIXTURES: [&str; 3] = ["outside", "relocation", "renames"];
 
 #[derive(Deserialize)]
 struct ReadingCase {
@@ -33,35 +30,45 @@ struct ReadingCase {
 }
 
 #[test]
-fn parity_declaration_reading_matches_python() -> TestResult<()> {
+fn parity_declaration_reading_matches_python_for_outside_renames() -> TestResult<()> {
+    compare_with_oracle("outside")
+}
+
+#[test]
+fn parity_declaration_reading_matches_python_for_relocations() -> TestResult<()> {
+    compare_with_oracle("relocation")
+}
+
+#[test]
+fn parity_declaration_reading_matches_python_for_rename_approvals() -> TestResult<()> {
+    compare_with_oracle("renames")
+}
+
+fn compare_with_oracle(fixture: &str) -> TestResult<()> {
     let checkout = parity_checkout()?;
     let temporary = fixture_tempdir("cargo-style-declaration-reading-");
     let root = temporary.path();
-    let oracle = oracle_replies(&checkout, root)?;
+    let cases = oracle_replies(&checkout, root, fixture)?;
+    let fixture_root = root.join(fixture);
+    let ledger = fixture_root.join("ledger.sqlite");
+    let saved = std::fs::read(&ledger)?;
+    let repository = repository_state(&fixture_root)?;
+    let mismatches = reading_mismatches(&fixture_root, &cases)?;
     assert_eq!(
-        oracle.keys().map(String::as_str).collect::<Vec<_>>(),
-        FIXTURES
+        std::fs::read(ledger)?,
+        saved,
+        "{fixture}: the ledger bytes changed"
     );
-    let mut mismatches = Vec::new();
-    for (fixture, cases) in &oracle {
-        let fixture_root = root.join(fixture);
-        let ledger = fixture_root.join("ledger.sqlite");
-        let saved = std::fs::read(&ledger)?;
-        let repository = repository_state(&fixture_root)?;
-        mismatches.extend(reading_mismatches(&fixture_root, cases)?);
-        assert_eq!(
-            std::fs::read(ledger)?,
-            saved,
-            "{fixture}: the ledger bytes changed"
-        );
-        assert_eq!(
-            repository_state(&fixture_root)?,
-            repository,
-            "{fixture}: the repository changed"
-        );
-    }
+    assert_eq!(
+        repository_state(&fixture_root)?,
+        repository,
+        "{fixture}: the repository changed"
+    );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-    approval_questions_without_file(&root.join("renames"), &oracle["renames"])
+    if fixture == "renames" {
+        approval_questions_without_file(&fixture_root, &cases)?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -243,7 +250,8 @@ fn approvals_need_rules() -> TestResult<()> {
 fn oracle_replies(
     checkout: &ParityPython,
     root: &Path,
-) -> TestResult<BTreeMap<String, Vec<ReadingCase>>> {
+    fixture: &str,
+) -> TestResult<Vec<ReadingCase>> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
     std::fs::write(root.join("same_declaration.py"), RELOCATION_ORACLE)?;
@@ -260,12 +268,13 @@ fn oracle_replies(
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg("-")
-            .arg(root),
+            .arg(root)
+            .arg(fixture),
         ORACLE,
     )?;
     assert!(
         output.status.success(),
-        "The Python declaration oracle failed: {}",
+        "The Python declaration oracle failed for {fixture}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(serde_json::from_slice(&output.stdout)?)

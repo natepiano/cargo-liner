@@ -512,48 +512,85 @@ fn parity_next_drops_or_keeps_queued_tickets() -> TestResult<()> { compare_group
 
 #[test]
 fn parity_next_resumes_assigned_tickets_at_capacity() -> TestResult<()> {
-    compare_groups(["resume-capacity", "resume-pending-sync"])
+    compare_group("resume-capacity")
+}
+
+#[test]
+fn parity_next_resumes_assigned_tickets_with_pending_sync() -> TestResult<()> {
+    compare_group("resume-pending-sync")
 }
 
 #[test]
 fn parity_next_waits_for_checkpoint_footprints() -> TestResult<()> { compare_group("merge") }
 
 #[test]
-fn parity_next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
-    compare_groups([
-        "sync-tip-state",
-        "sync-main-changes",
-        "sync-unit-file",
-        "sync-second-board",
-    ])
+fn parity_next_waits_when_the_synced_tip_is_missing_or_outside_main() -> TestResult<()> {
+    compare_group("sync-tip-state")
 }
 
 #[test]
-fn parity_next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
-    compare_groups([
-        "idle-structure",
-        "idle-style-branch",
-        "idle-family-and-board",
-    ])
+fn parity_next_waits_when_main_moves_or_changes_a_ticket_file() -> TestResult<()> {
+    compare_group("sync-main-changes")
 }
 
 #[test]
-fn parity_next_builds_approved_decisions() -> TestResult<()> {
-    compare_groups([
-        "approved-decision-build",
-        "queued-proposal-build",
-        "build-turn-structure-wait",
-        "queued-reads-with-decisions",
-    ])
+fn parity_next_reports_an_unsynced_change_to_a_unit_file() -> TestResult<()> {
+    compare_group("sync-unit-file")
 }
 
 #[test]
-fn parity_next_fills_decision_batches_to_their_limits() -> TestResult<()> {
-    compare_groups([
-        "decision-batch-files",
-        "decision-batch-lines",
-        "decision-batch-secondary-rule",
-    ])
+fn parity_next_rechecks_the_board_after_a_sync_wait() -> TestResult<()> {
+    compare_group("sync-second-board")
+}
+
+#[test]
+fn parity_next_waits_for_structure_when_no_work_is_ready() -> TestResult<()> {
+    compare_group("idle-structure")
+}
+
+#[test]
+fn parity_next_reports_when_the_style_branch_or_unit_needs_sync() -> TestResult<()> {
+    compare_group("idle-style-branch")
+}
+
+#[test]
+fn parity_next_reports_idle_families_and_an_unavailable_board() -> TestResult<()> {
+    compare_group("idle-family-and-board")
+}
+
+#[test]
+fn parity_next_builds_an_approved_decision() -> TestResult<()> {
+    compare_group("approved-decision-build")
+}
+
+#[test]
+fn parity_next_builds_a_queued_proposal() -> TestResult<()> {
+    compare_group("queued-proposal-build")
+}
+
+#[test]
+fn parity_next_waits_for_structure_on_a_build_turn() -> TestResult<()> {
+    compare_group("build-turn-structure-wait")
+}
+
+#[test]
+fn parity_next_checks_queued_reads_and_legacy_proposals_during_decision_build() -> TestResult<()> {
+    compare_group("queued-reads-with-decisions")
+}
+
+#[test]
+fn parity_next_limits_the_number_of_structure_files_in_a_decision_batch() -> TestResult<()> {
+    compare_group("decision-batch-files")
+}
+
+#[test]
+fn parity_next_limits_read_lines_in_a_decision_batch() -> TestResult<()> {
+    compare_group("decision-batch-lines")
+}
+
+#[test]
+fn parity_next_includes_the_secondary_rule_in_a_decision_batch() -> TestResult<()> {
+    compare_group("decision-batch-secondary-rule")
 }
 
 #[test]
@@ -562,55 +599,98 @@ fn parity_next_drops_extra_tickets_for_a_queued_proposal() -> TestResult<()> {
 }
 
 #[test]
-fn parity_next_keeps_waits_and_queued_structure_on_a_build_turn() -> TestResult<()> {
-    compare_groups(["build-turn-saved-waits", "build-turn-queued-structure"])
+fn parity_next_saves_a_sync_wait_on_a_build_turn() -> TestResult<()> {
+    compare_group("build-turn-saved-waits")
 }
 
 #[test]
-fn parity_next_selects_only_eligible_decisions() -> TestResult<()> {
-    compare_groups([
-        "decision-owner-and-family",
-        "decision-former-store",
-        "decision-approval-and-pin",
-    ])
+fn parity_next_keeps_queued_structure_on_a_build_turn() -> TestResult<()> {
+    compare_group("build-turn-queued-structure")
 }
 
 #[test]
-fn parity_next_reports_and_applies_declaration_follow_effects() -> TestResult<()> {
-    compare_groups([
-        "follow-moved-declaration",
-        "follow-withdrawals",
-        "follow-missing-body",
-        "follow-unapproved-rename",
-    ])
+fn parity_next_checks_the_decision_owner_and_rule_family() -> TestResult<()> {
+    compare_group("decision-owner-and-family")
 }
 
 #[test]
-fn parity_next_keeps_unresolved_declarations_filed() -> TestResult<()> {
-    compare_groups([
-        "left-several-files",
-        "left-another-crate",
-        "left-missing-declaration",
-    ])
+fn parity_next_checks_decision_ownership_in_a_former_store() -> TestResult<()> {
+    compare_group("decision-former-store")
 }
 
 #[test]
-fn parity_next_waives_only_settled_decision_findings() -> TestResult<()> {
-    compare_groups([
-        "decision-waive-absent-sites",
-        "decision-waive-later-judgment",
-        "decision-waive-held-judgment",
-    ])
+fn parity_next_checks_decision_approval_and_the_finding_pin() -> TestResult<()> {
+    compare_group("decision-approval-and-pin")
 }
 
 #[test]
-fn parity_next_checks_scope_rank_and_footprint_for_decisions() -> TestResult<()> {
-    compare_groups([
-        "decision-scope-and-rank",
-        "decision-rank-exemption",
-        "decision-structure-and-busy",
-        "decision-unsynced-and-footprint",
-    ])
+fn parity_next_follows_a_moved_declaration() -> TestResult<()> {
+    compare_group("follow-moved-declaration")
+}
+
+#[test]
+fn parity_next_applies_withdrawals_during_declaration_follow() -> TestResult<()> {
+    compare_group("follow-withdrawals")
+}
+
+#[test]
+fn parity_next_handles_a_missing_decision_body_during_declaration_follow() -> TestResult<()> {
+    compare_group("follow-missing-body")
+}
+
+#[test]
+fn parity_next_waits_for_approval_before_following_a_rename() -> TestResult<()> {
+    compare_group("follow-unapproved-rename")
+}
+
+#[test]
+fn parity_next_keeps_a_declaration_filed_when_several_files_match() -> TestResult<()> {
+    compare_group("left-several-files")
+}
+
+#[test]
+fn parity_next_keeps_a_declaration_filed_when_it_moves_to_another_crate() -> TestResult<()> {
+    compare_group("left-another-crate")
+}
+
+#[test]
+fn parity_next_keeps_a_finding_filed_when_its_declaration_is_missing() -> TestResult<()> {
+    compare_group("left-missing-declaration")
+}
+
+#[test]
+fn parity_next_checks_waivers_for_removed_and_moved_sites() -> TestResult<()> {
+    compare_group("decision-waive-absent-sites")
+}
+
+#[test]
+fn parity_next_checks_waivers_against_a_later_judgment() -> TestResult<()> {
+    compare_group("decision-waive-later-judgment")
+}
+
+#[test]
+fn parity_next_waives_the_newest_held_judgment() -> TestResult<()> {
+    compare_group("decision-waive-held-judgment")
+}
+
+#[test]
+fn parity_next_checks_decision_scope_and_rank() -> TestResult<()> {
+    compare_group("decision-scope-and-rank")
+}
+
+#[test]
+fn parity_next_checks_decision_rank_exemptions() -> TestResult<()> {
+    compare_group("decision-rank-exemption")
+}
+
+#[test]
+fn parity_next_waits_for_pending_structure_and_busy_files() -> TestResult<()> {
+    compare_group("decision-structure-and-busy")
+}
+
+#[test]
+fn parity_next_checks_unsynced_files_and_busy_footprints_for_decisions() -> TestResult<()> {
+    compare_group("decision-unsynced-and-footprint")
 }
 
 #[test]
@@ -634,8 +714,13 @@ fn parity_refused_queued_renames_do_not_block_on_checkpoint_or_sync() -> TestRes
 }
 
 #[test]
-fn parity_next_refuses_invalid_rename_plans_during_selection_and_cleanup() -> TestResult<()> {
-    compare_groups(["queued-rename-reused-path", "queued-rename-cleanup"])
+fn parity_next_refuses_a_queued_rename_that_reuses_a_path() -> TestResult<()> {
+    compare_group("queued-rename-reused-path")
+}
+
+#[test]
+fn parity_next_cleans_up_an_invalid_queued_rename() -> TestResult<()> {
+    compare_group("queued-rename-cleanup")
 }
 
 #[test]
@@ -709,11 +794,13 @@ fn parity_next_checks_removal_history_at_a_followed_destination() -> TestResult<
 }
 
 #[test]
-fn parity_next_checks_a_stored_finding_against_its_commit_history() -> TestResult<()> {
-    compare_groups([
-        "stored-site-divergent-history",
-        "stored-site-removal-and-legacy-history",
-    ])
+fn parity_next_checks_a_stored_finding_against_divergent_history() -> TestResult<()> {
+    compare_group("stored-site-divergent-history")
+}
+
+#[test]
+fn parity_next_checks_removal_and_legacy_history_for_a_stored_finding() -> TestResult<()> {
+    compare_group("stored-site-removal-and-legacy-history")
 }
 
 #[test]
@@ -777,11 +864,13 @@ fn parity_next_uses_the_original_finding_path_for_rank_when_the_queue_is_empty()
 }
 
 #[test]
-fn parity_next_replays_build_fields_for_a_renamed_declaration() -> TestResult<()> {
-    compare_groups([
-        "followed-rename-new-build-time",
-        "followed-rename-saved-build-time",
-    ])
+fn parity_next_sets_the_build_time_for_a_followed_rename() -> TestResult<()> {
+    compare_group("followed-rename-new-build-time")
+}
+
+#[test]
+fn parity_next_keeps_the_saved_build_time_for_a_followed_rename() -> TestResult<()> {
+    compare_group("followed-rename-saved-build-time")
 }
 
 #[test]
@@ -2096,10 +2185,6 @@ fn git(repository: &Path, arguments: &[&str]) -> TestResult<String> {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-}
-
-fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
-    groups.into_iter().try_for_each(compare_group)
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
