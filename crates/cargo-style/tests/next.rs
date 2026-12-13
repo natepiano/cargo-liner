@@ -717,15 +717,33 @@ fn parity_next_checks_a_stored_finding_against_its_commit_history() -> TestResul
 }
 
 #[test]
-fn parity_next_checks_the_holding_judgment_for_a_stored_finding() -> TestResult<()> {
-    compare_groups([
-        "stored-site-holder-pin-and-fingerprint",
-        "stored-site-holder-ancestry",
-        "stored-site-holder-removal",
-        "stored-site-manifest-inputs",
-        "stored-site-explicit-inputs",
-        "stored-site-file-scope",
-    ])
+fn parity_next_checks_the_holder_pin_and_fingerprint_for_a_stored_finding() -> TestResult<()> {
+    compare_group("stored-site-holder-pin-and-fingerprint")
+}
+
+#[test]
+fn parity_next_checks_the_holder_ancestry_for_a_stored_finding() -> TestResult<()> {
+    compare_group("stored-site-holder-ancestry")
+}
+
+#[test]
+fn parity_next_checks_if_the_holder_predates_removal_of_a_stored_finding_site() -> TestResult<()> {
+    compare_group("stored-site-holder-removal")
+}
+
+#[test]
+fn parity_next_checks_manifest_inputs_for_a_stored_finding() -> TestResult<()> {
+    compare_group("stored-site-manifest-inputs")
+}
+
+#[test]
+fn parity_next_checks_explicit_inputs_for_a_stored_finding() -> TestResult<()> {
+    compare_group("stored-site-explicit-inputs")
+}
+
+#[test]
+fn parity_next_checks_the_holder_file_scope_for_a_stored_finding() -> TestResult<()> {
+    compare_group("stored-site-file-scope")
 }
 
 #[test]
