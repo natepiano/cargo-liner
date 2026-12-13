@@ -1267,8 +1267,7 @@ def follow_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str
         else:
             assert_note(reply, "missing generated decision body")
             assert (row["state"], row["path"]) == ("filed", KEEP), reply
-            reading = reply["effects"][0]
-            assert reading["kind"] == "follow_declarations" and not reading["finding_ids"] and not reading["outcomes"]
+            assert "follow_declarations" not in effect_kinds(reply), reply
         if name in ("moved-declaration", "withdrawal-refreshes"):
             assert after["decision_files"][str(issue)] != reply["before"]["decision_files"][str(issue)], reply
         cases.append(reply)
