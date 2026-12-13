@@ -1,19 +1,25 @@
+mod appearance_config;
+mod cache_config;
+mod debug_config;
+mod mouse_config;
+
 use std::sync::OnceLock;
 use std::sync::RwLock;
 
 use confique::Config as _;
 use confique::Layer as _;
-use serde::Deserialize;
 use serde::Serialize;
 use toml::Table;
 use toml::Value;
 
+pub use self::appearance_config::AppearanceConfig;
+pub use self::cache_config::CacheConfig;
+pub use self::debug_config::DebugConfig;
+pub use self::debug_config::GitHubRateLimitMode;
+pub use self::mouse_config::MouseConfig;
 use super::CpuConfig;
-use super::FocusedPaneTint;
 use super::HttpConfig;
 use super::ScanConfig;
-use super::ScrollDirection;
-use super::Transparency;
 use super::WatcherConfig;
 use super::branch_names;
 use super::crates_io;
@@ -22,111 +28,6 @@ use super::lint::LintConfig;
 use super::lint_command;
 use super::tui_config;
 use super::tui_config::TuiConfig;
-use crate::constants::DEFAULT_APPEARANCE_MODE;
-use crate::constants::DEFAULT_DARK_THEME;
-use crate::constants::DEFAULT_LIGHT_THEME;
-
-/// Whether GitHub HTTP calls synthesize rate-limit responses.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum GitHubRateLimitMode {
-    Forced,
-    #[default]
-    Normal,
-}
-
-impl From<bool> for GitHubRateLimitMode {
-    fn from(forced: bool) -> Self { if forced { Self::Forced } else { Self::Normal } }
-}
-
-impl From<GitHubRateLimitMode> for bool {
-    fn from(value: GitHubRateLimitMode) -> Self { matches!(value, GitHubRateLimitMode::Forced) }
-}
-
-/// Cache storage settings shared by CI and lint-history data.
-#[derive(Clone, Debug, Default, PartialEq, Eq, confique::Config, Serialize)]
-pub struct CacheConfig {
-    /// Override the app cache root. Empty uses the system cache directory.
-    #[config(default = "")]
-    pub root: String,
-}
-
-/// Theme selection and OS appearance tracking.
-///
-/// `mode` selects between three resolution strategies:
-/// - `"auto"`: follow the OS light/dark setting (Phase 5 plugs OS state in; until then `auto`
-///   behaves identically to `"dark"`).
-/// - `"light"`: always use `light_theme` regardless of OS state.
-/// - `"dark"`: always use `dark_theme` regardless of OS state.
-///
-/// `light_theme` and `dark_theme` are theme ids (display names) looked up
-/// in [`tui_pane::ThemeRegistry`]. Unknown names fall back to the
-/// compiled-in built-ins with a toast naming the missing id.
-#[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
-pub struct AppearanceConfig {
-    /// Theme appearance mode: `"auto"`, `"light"`, or `"dark"`.
-    #[config(default = "dark")]
-    pub mode:              String,
-    /// Theme name to use when the resolved appearance is light.
-    #[config(default = "Default Light")]
-    pub light_theme:       String,
-    /// Theme name to use when the resolved appearance is dark.
-    #[config(default = "Default Dark")]
-    pub dark_theme:        String,
-    /// Controls whether the focused pane gets a subtle background tint so it
-    /// lifts away from neighbouring panes. Disabling it keeps every pane drawn
-    /// against the terminal's native background (preserves iTerm2 /
-    /// window-level transparency).
-    #[config(default = true)]
-    pub focused_pane_tint: FocusedPaneTint,
-    /// Leaves the main screen transparent: nothing paints a background
-    /// under it, the focused-pane tint included, so a transparent
-    /// terminal window shows the desktop behind every cell. `false`
-    /// paints it solid in the theme's ground.
-    #[config(default = true)]
-    pub transparent:       Transparency,
-}
-
-impl Default for AppearanceConfig {
-    fn default() -> Self {
-        Self {
-            mode:              DEFAULT_APPEARANCE_MODE.to_string(),
-            light_theme:       DEFAULT_LIGHT_THEME.to_string(),
-            dark_theme:        DEFAULT_DARK_THEME.to_string(),
-            focused_pane_tint: FocusedPaneTint::Enabled,
-            transparent:       Transparency::Transparent,
-        }
-    }
-}
-
-/// Developer / testing affordances. Intentionally narrow — anything here
-/// exists only to exercise code paths that are hard to reproduce
-/// organically (e.g. GitHub rate-limit behaviour).
-#[derive(Clone, Debug, Default, PartialEq, Eq, confique::Config, Serialize)]
-pub struct DebugConfig {
-    /// When true, all GitHub HTTP requests short-circuit to a synthetic
-    /// rate-limited response without hitting the network. Lets the
-    /// rate-limit toast, `/rate_limit` display, and recovery probe be
-    /// verified deterministically. Default false.
-    #[config(default = false)]
-    pub force_github_rate_limit: GitHubRateLimitMode,
-}
-
-/// Mouse input settings.
-#[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
-pub struct MouseConfig {
-    /// Whether to invert mouse scroll direction.
-    #[config(default = true)]
-    pub invert_scroll: ScrollDirection,
-}
-
-impl Default for MouseConfig {
-    fn default() -> Self {
-        Self {
-            invert_scroll: ScrollDirection::Inverted,
-        }
-    }
-}
 
 /// Top-level application configuration.
 #[derive(Clone, Debug, Default, PartialEq, confique::Config, Serialize)]
@@ -216,9 +117,11 @@ mod tests {
 
     use super::*;
     use crate::config::CacheRetentionPolicy;
+    use crate::config::FocusedPaneTint;
     use crate::config::LintCommandConfig;
     use crate::config::LintIndicator;
     use crate::config::NonRustInclusion;
+    use crate::config::ScrollDirection;
     use crate::config::WorkspaceMemberInclusion;
     use crate::config::parse_cache_size;
     use crate::constants::CONFIG_FILE;
@@ -235,7 +138,7 @@ mod tests {
     // Keep the historical assertions pinned to the checked-in public template,
     // independently of the Rust Default implementation and without duplicate literals.
     fn lint_defaults_from_golden_file() -> LintConfig {
-        let explicit_defaults = include_str!("../../tests/assets/default-config.toml")
+        let explicit_defaults = include_str!("../../../tests/assets/default-config.toml")
             .lines()
             .map(|line| {
                 line.strip_prefix('#')
@@ -909,7 +812,7 @@ mod tests {
     fn default_config_template_matches_golden_file() {
         let template =
             confique::toml::template::<CargoPortConfig>(confique::toml::FormatOptions::default());
-        let expected = include_str!("../../tests/assets/default-config.toml");
+        let expected = include_str!("../../../tests/assets/default-config.toml");
 
         assert_eq!(
             test_support::normalize_line_endings(&template),
