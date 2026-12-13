@@ -1,4 +1,4 @@
-// Byte-unit constants for `crate::config::canonical_cache_size_unit`.
+// `crate::config::cache_retention_policy::canonical_cache_size_unit` uses these byte units.
 pub(crate) use tui_pane::BYTES_PER_GIB;
 pub(crate) use tui_pane::BYTES_PER_KIB;
 pub(crate) use tui_pane::BYTES_PER_MIB;
