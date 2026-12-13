@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack, closing, redirect_stdout
+from contextlib import ExitStack, closing, nullcontext, redirect_stdout
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -357,10 +357,10 @@ class DecisionRun:
                 return result
 
             reading = original_read(ledger, finding_ids, observe)
-            evidence = [evidence_fields(ledger._follow_evidence[(outcome.finding, reading.tip)])
-                        for outcome in reading.outcomes]
-            for outcome, site in zip(reading.outcomes, evidence, strict=True):
+            evidence = ledger.finding_sites((outcome.finding for outcome in reading.outcomes), reading.tip)
+            for outcome in reading.outcomes:
                 finding = outcome.finding
+                site = evidence_fields(evidence[finding.finding_id])
                 anchor = ledger.finding_anchor(finding)
                 serialized_anchor = ({"status": "anchored", **asdict(anchor)} if isinstance(anchor, style_ledger.FindingAnchor)
                                      else {"status": "needs_judgment", "reason": anchor.reason})
@@ -378,16 +378,17 @@ class DecisionRun:
             return reading
 
         def follow(ledger: style_ledger.Ledger, finding_ids: Iterable[str], tip: str,
-                   approved: Callable[[Path], bool]) -> style_ledger.DeclarationReading:
+                   approved: Callable[[Path], bool], *,
+                   reading: style_ledger.DeclarationReading | None = None) -> style_ledger.DeclarationReading:
             identities = tuple(finding_ids)
             with patch.object(style_ledger, "_now", return_value=finding_effect_stamp(len(effects.values))):
-                reading = original_follow(ledger, identities, tip, approved)
-            outcomes = [planned[outcome.finding.finding_id] for outcome in reading.outcomes]
+                applied = original_follow(ledger, identities, tip, approved, reading=reading)
+            outcomes = [planned[outcome.finding.finding_id] for outcome in applied.outcomes]
             assert all(row["declaration"] == outcome_fields(outcome)
-                       for row, outcome in zip(outcomes, reading.outcomes, strict=True))
+                       for row, outcome in zip(outcomes, applied.outcomes, strict=True))
             effects.values.append({"kind": "follow_declarations", "finding_ids": identities,
                                    "tip": tip, "outcomes": outcomes})
-            return reading
+            return applied
 
         def decline(ledger: style_ledger.Ledger, finding_ids: Iterable[str], reason: str,
                     actor: style_ledger.DeclineActor) -> dict[str, style_ledger.DeclineOutcome]:
@@ -420,6 +421,8 @@ class DecisionRun:
             self.commands.append(["renumber"])
             effects.values.append({"kind": "renumber"})
 
+        # Keep the site evidence for this parity test.
+        _ = stack.enter_context(patch.object(style_ledger.Ledger, "follow_outcomes", return_value=nullcontext()))
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "declaration_reading", read))
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "follow_declarations", follow))
         _ = stack.enter_context(patch.object(style_ledger.Ledger, "decline_findings", decline))
@@ -1264,8 +1267,7 @@ def follow_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str
         else:
             assert_note(reply, "missing generated decision body")
             assert (row["state"], row["path"]) == ("filed", KEEP), reply
-            reading = reply["effects"][0]
-            assert reading["kind"] == "follow_declarations" and not reading["finding_ids"] and not reading["outcomes"]
+            assert "follow_declarations" not in effect_kinds(reply), reply
         if name in ("moved-declaration", "withdrawal-refreshes"):
             assert after["decision_files"][str(issue)] != reply["before"]["decision_files"][str(issue)], reply
         cases.append(reply)
