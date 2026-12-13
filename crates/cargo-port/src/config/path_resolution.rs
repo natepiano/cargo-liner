@@ -45,58 +45,12 @@ impl CargoPortConfigurationPathResolution {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone)]
-enum ConfigPathOverrideState {
-    Ambient,
-    Installed(PathBuf),
-}
-
-#[cfg(test)]
-thread_local! {
-    static CONFIG_PATH_OVERRIDE: RefCell<ConfigPathOverrideState> = const {
-        RefCell::new(ConfigPathOverrideState::Ambient)
-    };
-}
-
-#[cfg(test)]
-pub(crate) struct ConfigPathOverrideGuard {
-    previous: ConfigPathOverrideState,
-}
-
-#[cfg(test)]
-impl Drop for ConfigPathOverrideGuard {
-    fn drop(&mut self) {
-        let previous = std::mem::replace(&mut self.previous, ConfigPathOverrideState::Ambient);
-        CONFIG_PATH_OVERRIDE.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
 /// Resolve the one supported Cargo Port configuration root.
 pub(crate) fn cargo_port_configuration_root() -> CargoPortConfigurationPathResolution {
     resolve_configuration_root(
         std::env::var_os(CONFIG_ROOT_OVERRIDE_ENV),
         dirs::config_dir(),
     )
-}
-
-#[cfg(test)]
-fn resolve_configuration_child_path(
-    test_path_override: ConfigPathOverrideState,
-    configuration_root_override: Option<OsString>,
-    platform_configuration_directory: Option<PathBuf>,
-    child_name: &str,
-) -> CargoPortConfigurationPathResolution {
-    match test_path_override {
-        ConfigPathOverrideState::Ambient => resolve_configuration_root(
-            configuration_root_override,
-            platform_configuration_directory,
-        )
-        .child(child_name),
-        ConfigPathOverrideState::Installed(path) => {
-            CargoPortConfigurationPathResolution::Resolved(path)
-        },
-    }
 }
 
 fn resolve_configuration_root(
@@ -138,6 +92,52 @@ pub(crate) fn config_path() -> CargoPortConfigurationPathResolution {
     #[cfg(not(test))]
     {
         cargo_port_configuration_root().child(CONFIG_FILE)
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+enum ConfigPathOverrideState {
+    Ambient,
+    Installed(PathBuf),
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONFIG_PATH_OVERRIDE: RefCell<ConfigPathOverrideState> = const {
+        RefCell::new(ConfigPathOverrideState::Ambient)
+    };
+}
+
+#[cfg(test)]
+pub(crate) struct ConfigPathOverrideGuard {
+    previous: ConfigPathOverrideState,
+}
+
+#[cfg(test)]
+impl Drop for ConfigPathOverrideGuard {
+    fn drop(&mut self) {
+        let previous = std::mem::replace(&mut self.previous, ConfigPathOverrideState::Ambient);
+        CONFIG_PATH_OVERRIDE.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+#[cfg(test)]
+fn resolve_configuration_child_path(
+    test_path_override: ConfigPathOverrideState,
+    configuration_root_override: Option<OsString>,
+    platform_configuration_directory: Option<PathBuf>,
+    child_name: &str,
+) -> CargoPortConfigurationPathResolution {
+    match test_path_override {
+        ConfigPathOverrideState::Ambient => resolve_configuration_root(
+            configuration_root_override,
+            platform_configuration_directory,
+        )
+        .child(child_name),
+        ConfigPathOverrideState::Installed(path) => {
+            CargoPortConfigurationPathResolution::Resolved(path)
+        },
     }
 }
 
