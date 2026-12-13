@@ -15,20 +15,6 @@ impl CacheRetentionPolicy {
             Self::Unlimited { normalized } | Self::Limited { normalized, .. } => normalized,
         }
     }
-
-    pub(super) fn into_limit(self) -> CacheRetentionLimit {
-        match self {
-            Self::Unlimited { .. } => CacheRetentionLimit::Unlimited,
-            Self::Limited { bytes, .. } => CacheRetentionLimit::Bytes(bytes),
-        }
-    }
-}
-
-/// The byte limit for retained lint artifacts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CacheRetentionLimit {
-    Unlimited,
-    Bytes(u64),
 }
 
 enum CacheSizeUnitResolution {
@@ -73,7 +59,11 @@ fn normalize_cache_size_number(number: &str) -> Result<String, String> {
     }
 }
 
-fn parse_cache_size_limit(number: &str, multiplier: u64) -> Result<CacheRetentionLimit, String> {
+fn parse_cache_size_quantity(
+    number: &str,
+    multiplier: u64,
+    normalized: String,
+) -> Result<CacheRetentionPolicy, String> {
     let (whole_raw, fraction_raw) = number
         .split_once('.')
         .map_or((number, None), |(whole, fraction)| (whole, Some(fraction)));
@@ -93,41 +83,36 @@ fn parse_cache_size_limit(number: &str, multiplier: u64) -> Result<CacheRetentio
         .checked_mul(multiplier)
         .ok_or_else(|| "Cache size is too large".to_string())?;
 
-    let Some(fraction_raw) = fraction_raw else {
-        return u64::try_from(whole_bytes)
-            .map(CacheRetentionLimit::Bytes)
-            .map_err(|_| "Cache size is too large".to_string());
-    };
-    if !fraction_raw.chars().all(|ch| ch.is_ascii_digit()) {
-        return Err(format!("Invalid cache size quantity `{number}`"));
-    }
-    if fraction_raw.is_empty() {
-        return u64::try_from(whole_bytes)
-            .map(CacheRetentionLimit::Bytes)
-            .map_err(|_| "Cache size is too large".to_string());
-    }
+    let total = if let Some(fraction_raw) = fraction_raw.filter(|fraction| !fraction.is_empty()) {
+        if !fraction_raw.chars().all(|ch| ch.is_ascii_digit()) {
+            return Err(format!("Invalid cache size quantity `{number}`"));
+        }
 
-    let fraction = fraction_raw
-        .parse::<u128>()
-        .map_err(|_| format!("Invalid cache size quantity `{number}`"))?;
-    let scale = 10_u128
-        .checked_pow(u32::try_from(fraction_raw.len()).unwrap_or(u32::MAX))
-        .ok_or_else(|| "Cache size is too large".to_string())?;
-    let fraction_bytes = fraction
-        .checked_mul(multiplier)
-        .ok_or_else(|| "Cache size is too large".to_string())?
-        .div_ceil(scale);
-    let total = whole_bytes
-        .checked_add(fraction_bytes)
-        .ok_or_else(|| "Cache size is too large".to_string())?;
+        let fraction = fraction_raw
+            .parse::<u128>()
+            .map_err(|_| format!("Invalid cache size quantity `{number}`"))?;
+        let scale = 10_u128
+            .checked_pow(u32::try_from(fraction_raw.len()).unwrap_or(u32::MAX))
+            .ok_or_else(|| "Cache size is too large".to_string())?;
+        let fraction_bytes = fraction
+            .checked_mul(multiplier)
+            .ok_or_else(|| "Cache size is too large".to_string())?
+            .div_ceil(scale);
+        let total = whole_bytes
+            .checked_add(fraction_bytes)
+            .ok_or_else(|| "Cache size is too large".to_string())?;
 
-    if total == 0 {
-        Ok(CacheRetentionLimit::Unlimited)
+        if total == 0 {
+            return Ok(CacheRetentionPolicy::Unlimited { normalized });
+        }
+        total
     } else {
-        u64::try_from(total)
-            .map(CacheRetentionLimit::Bytes)
-            .map_err(|_| "Cache size is too large".to_string())
-    }
+        whole_bytes
+    };
+
+    u64::try_from(total)
+        .map(|bytes| CacheRetentionPolicy::Limited { bytes, normalized })
+        .map_err(|_| "Cache size is too large".to_string())
 }
 
 fn canonical_cache_size_unit(unit: &str) -> CacheSizeUnitResolution {
@@ -192,12 +177,7 @@ pub(crate) fn parse_cache_size(value: &str) -> Result<CacheRetentionPolicy, Stri
         normalize_cache_size_number(number)?,
         canonical_label
     );
-    match parse_cache_size_limit(number, bytes_per_unit)? {
-        CacheRetentionLimit::Unlimited => Ok(CacheRetentionPolicy::Unlimited { normalized }),
-        CacheRetentionLimit::Bytes(bytes) => {
-            Ok(CacheRetentionPolicy::Limited { bytes, normalized })
-        },
-    }
+    parse_cache_size_quantity(number, bytes_per_unit, normalized)
 }
 
 #[cfg(test)]

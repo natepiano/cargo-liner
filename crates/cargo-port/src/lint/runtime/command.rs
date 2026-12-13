@@ -50,10 +50,10 @@ use super::project_still_runnable;
 use super::run_origin::LintRunOrigin;
 use super::status;
 use super::thread;
-use crate::config::CacheRetentionLimit;
 #[cfg(all(test, not(windows)))]
 use crate::constants::ENVRC;
 use crate::lint;
+use crate::lint::CacheRetentionLimit;
 use crate::lint::LintCommandDuration;
 use crate::lint::LintCommandExitCode;
 use crate::lint::LintRunDuration;

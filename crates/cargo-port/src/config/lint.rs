@@ -5,7 +5,6 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::CacheRetentionLimit;
 use super::CacheRetentionPolicy;
 use super::configuration_defaults;
 use super::parse_cache_size;
@@ -131,10 +130,6 @@ impl LintConfig {
             return vec![default_clippy_lint_command()];
         }
         commands
-    }
-
-    pub(crate) fn cache_retention_limit(&self) -> Result<CacheRetentionLimit, String> {
-        parse_cache_size(&self.cache_size).map(CacheRetentionPolicy::into_limit)
     }
 
     pub(super) fn normalized_cache_size(&self) -> Result<String, String> {

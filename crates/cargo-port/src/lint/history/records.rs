@@ -6,7 +6,6 @@ use std::path::Path;
 use super::pruning;
 use super::pruning::ProtectedHistoryRun;
 use super::pruning::PruneStats;
-use crate::config::CacheRetentionLimit;
 use crate::lint::cache_size_index;
 use crate::lint::history_file;
 use crate::lint::latest_lint_record;
@@ -14,6 +13,13 @@ use crate::lint::latest_lint_record::LatestLintRecord;
 use crate::lint::paths;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunStatus;
+
+/// The byte limit for retained lint artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheRetentionLimit {
+    Unlimited,
+    Bytes(u64),
+}
 
 pub(in crate::lint) fn append_history_under(
     cache_root: &Path,

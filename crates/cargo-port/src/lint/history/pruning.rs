@@ -167,7 +167,7 @@ pub(super) fn prune_runs_under(
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
     use super::*;
-    use crate::config::CacheRetentionLimit;
+    use crate::lint::CacheRetentionLimit;
     use crate::lint::history::archive;
     use crate::lint::history::records;
     use crate::lint::paths;

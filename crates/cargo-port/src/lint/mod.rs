@@ -30,6 +30,7 @@ pub use command::LintCommandDuration;
 pub use command::LintCommandExitCode;
 #[cfg(test)]
 pub use command::LintCommandStatus;
+pub(crate) use history::CacheRetentionLimit;
 pub use history::CacheUsage;
 pub use history::read_history;
 pub use history::retained_cache_usage;

@@ -47,8 +47,8 @@ mod tests {
     use anyhow::Context;
 
     use super::read_status_from_disk;
-    use crate::config::CacheRetentionLimit;
     use crate::constants::LINTS_RUN_LOCK;
+    use crate::lint::CacheRetentionLimit;
     use crate::lint::history;
     use crate::lint::latest_lint_record;
     use crate::lint::paths;

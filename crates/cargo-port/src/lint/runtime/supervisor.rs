@@ -58,8 +58,10 @@ use super::run_origin;
 use super::run_origin::LintRunOrigin;
 use super::status;
 use super::thread;
-use crate::config::CacheRetentionLimit;
+use crate::config;
+use crate::config::CacheRetentionPolicy;
 use crate::lint;
+use crate::lint::CacheRetentionLimit;
 #[cfg(test)]
 use crate::lint::LintRunDuration;
 #[cfg(test)]
@@ -510,10 +512,10 @@ pub(super) fn spawn_with_timing(
     }
 
     let cache_root = paths::lint_runs_root_for(cargo_port_config);
-    let cache_retention = cargo_port_config
-        .lint
-        .cache_retention_limit()
-        .unwrap_or(CacheRetentionLimit::Unlimited);
+    let cache_retention = match config::parse_cache_size(&cargo_port_config.lint.cache_size) {
+        Ok(CacheRetentionPolicy::Limited { bytes, .. }) => CacheRetentionLimit::Bytes(bytes),
+        Ok(CacheRetentionPolicy::Unlimited { .. }) | Err(_) => CacheRetentionLimit::Unlimited,
+    };
     let lint = cargo_port_config.lint.clone();
     let (supervisor_sender, supervisor_receiver) = mpsc::channel();
     let pause_state = Arc::new(PauseState::default());
