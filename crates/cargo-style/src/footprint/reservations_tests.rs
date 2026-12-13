@@ -4,6 +4,7 @@
 mod parity_checkout;
 
 use std::error::Error;
+use std::fs;
 
 use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
@@ -34,8 +35,12 @@ fn reads_each_python_ticket_state_and_round_trips_the_full_reservation()
     let python = parity_checkout::parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-ticket-reservation-");
     let database = fixture.path().join("ledger.sqlite");
+    // Python recognizes fixture directories under a test-runs parent on the build disk.
+    let test_runs = fixture.path().join("test-runs");
+    fs::create_dir(&test_runs)?;
     let output = python
         .command()
+        .env("TMPDIR", &test_runs)
         .args(["-B", "-s", "-c", PYTHON_LEDGER])
         .arg(&database)
         .output()?;
