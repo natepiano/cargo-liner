@@ -23,5 +23,6 @@ pub(super) const LINT_PROJECT_HEADER_RESERVE: u16 = 2;
 pub(super) const MAIN_COMPARISON_VALUE_RESERVE: usize = 5;
 /// Reduce names before columns when the window has little room.
 pub(super) const NARROW_PROJECT_WINDOWS: RangeInclusive<u16> = 60..=80;
+pub(in crate::tui) const PROJECTS_HEADER: &str = "   Projects";
 /// Keep both detail titles whole beside the Projects frame.
 pub(super) const WHOLE_DETAIL_TITLES_WIDTH: u16 = 35;

@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use ratatui::style::Style;
+use ratatui::text::Span;
 
 use crate::layout::Align;
 
@@ -11,6 +12,46 @@ pub struct StyledSegment {
     pub text:  String,
     /// The style for the text.
     pub style: Style,
+}
+
+impl StyledSegment {
+    /// Return the style at the byte offset in the combined text.
+    /// Use the fallback style when the offset is outside the text.
+    #[must_use]
+    pub fn style_at(segments: &[Self], offset: usize, fallback: Style) -> Style {
+        segments
+            .iter()
+            .scan(0, |end, segment| {
+                *end += segment.text.len();
+                Some((*end, segment.style))
+            })
+            .find_map(|(end, style)| (end > offset).then_some(style))
+            .unwrap_or(fallback)
+    }
+
+    /// Return styled spans from the byte offset in the combined text.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the offset is inside a UTF-8 character.
+    pub fn spans_from(
+        segments: &[Self],
+        offset: usize,
+    ) -> impl Iterator<Item = Span<'static>> + '_ {
+        let mut byte_offset = 0;
+        segments.iter().filter_map(move |segment| {
+            let start = offset.saturating_sub(byte_offset).min(segment.text.len());
+            byte_offset += segment.text.len();
+            if start < segment.text.len() {
+                Some(Span::styled(
+                    segment.text[start..].to_string(),
+                    segment.style,
+                ))
+            } else {
+                None
+            }
+        })
+    }
 }
 
 /// The text that a cell displays.

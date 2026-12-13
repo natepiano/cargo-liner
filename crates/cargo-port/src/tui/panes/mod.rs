@@ -54,6 +54,7 @@ pub(super) use lang::LangPane;
 pub(super) use lang::selected_language_stats;
 pub(super) use layout::BottomRow;
 pub(super) use layout::MiddlePaneNeeds;
+pub(super) use layout::ProjectColumnLayout;
 #[cfg(test)]
 pub(super) use layout::cpu_required_pane_height;
 pub(super) use layout::resolve_layout;

@@ -1,3 +1,4 @@
+use super::ColumnSpec;
 use crate::text_alignment;
 
 /// The rule for sizing a column.
@@ -90,6 +91,16 @@ impl ColumnDef {
         }
     }
 
+    /// Get the width with the leading gap. A hidden column uses no cells.
+    #[must_use]
+    pub const fn rendered_width(&self, width: usize) -> usize {
+        if width == 0 {
+            0
+        } else {
+            width.saturating_add(self.gap)
+        }
+    }
+
     /// Format a heading in its column, including its leading gap.
     #[must_use]
     pub fn header_text(&self, slot_width: usize) -> String {
@@ -102,6 +113,16 @@ impl ColumnDef {
                 format!("{}{padded}", " ".repeat(gap))
             },
             HeaderMode::Hidden => " ".repeat(slot_width),
+        }
+    }
+}
+
+impl From<&ColumnDef> for ColumnSpec {
+    fn from(definition: &ColumnDef) -> Self {
+        let seed = u16::try_from(definition.seed_width()).unwrap_or(u16::MAX);
+        match definition.width {
+            ColumnWidth::Fixed(_) => Self::fixed(seed),
+            ColumnWidth::Fit { .. } => Self::fit(seed),
         }
     }
 }

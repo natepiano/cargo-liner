@@ -15,6 +15,7 @@ use tui_pane::ColumnWidth;
 use tui_pane::ColumnWidths;
 use tui_pane::HeaderMode;
 use tui_pane::StyledSegment;
+use tui_pane::cross_out_text;
 use tui_pane::display_width;
 use tui_pane::error_color;
 use tui_pane::label_color;
@@ -40,6 +41,7 @@ use super::constants::LINT_PROJECT_HEADER_RESERVE;
 use super::constants::MAIN_COMPARISON_VALUE_RESERVE;
 use super::constants::NARROW_PROJECT_WINDOWS;
 use super::constants::NUM_COLS;
+use super::constants::PROJECTS_HEADER;
 use super::constants::WHOLE_DETAIL_TITLES_WIDTH;
 use crate::ci::CiStatus;
 use crate::config::LintIndicator;
@@ -51,20 +53,7 @@ use crate::tui::panes;
 use crate::tui::render;
 use crate::tui::theme_roles;
 
-pub(in crate::tui) const PROJECTS_HEADER: &str = "   Projects";
-
 // Imported `COL_*` constants index the `ColumnDef` array returned by `column_defs`.
-
-/// Set the Projects width and preserve space for the Lint column.
-#[derive(Clone, Copy)]
-pub(in crate::tui) struct ProjectColumnLayout {
-    pub preferred_width: u16,
-    pub minimum_width:   u16,
-    /// The width that draws every name on screen whole. Other panes take
-    /// cells from the list only down to this width.
-    pub shown_width:     u16,
-    pub lint_column:     LintColumnStatus,
-}
 
 /// Resolved Lint column cell — bundles the icon glyph and its style so the
 /// two cannot drift. Production code constructs one via `App::lint_cell`
@@ -306,8 +295,7 @@ impl ProjectListWidths {
         widths
             .iter()
             .zip(defs)
-            .filter(|(width, _)| **width > 0)
-            .map(|(width, def)| width + def.gap)
+            .map(|(&width, def)| def.rendered_width(width))
             .sum()
     }
 
@@ -515,13 +503,7 @@ fn name_heading_floor(defs: &[ColumnDef; NUM_COLS]) -> usize { defs[COL_NAME].se
 fn project_list_specs(lint_column: LintColumnStatus) -> Vec<ColumnSpec> {
     column_defs(lint_column)
         .iter()
-        .map(|def| {
-            let seed = u16::try_from(def.seed_width()).unwrap_or(u16::MAX);
-            match def.width {
-                ColumnWidth::Fixed(_) => ColumnSpec::fixed(seed),
-                ColumnWidth::Fit { .. } => ColumnSpec::fit(seed),
-            }
-        })
+        .map(ColumnSpec::from)
         .collect()
 }
 
@@ -553,23 +535,6 @@ fn two_letter_cut_width(name: &str) -> usize {
         .map(|grapheme| display_width(grapheme.symbol))
         .sum::<usize>()
         + 1
-}
-
-/// Keep the mark styles when the complete mark fits.
-fn append_name_mark(spans: &mut Vec<Span<'static>>, segments: &[StyledSegment], mark_start: usize) {
-    let mut byte_offset = 0;
-    for segment in segments {
-        let start = mark_start
-            .saturating_sub(byte_offset)
-            .min(segment.text.len());
-        if start < segment.text.len() {
-            spans.push(Span::styled(
-                segment.text[start..].to_string(),
-                segment.style,
-            ));
-        }
-        byte_offset += segment.text.len();
-    }
 }
 
 /// Find the bytes a member name shares with its workspace root name, up to the
@@ -644,17 +609,6 @@ fn without_shared_prefix(
     MemberName::WithoutSharedPrefix(shortened)
 }
 
-fn name_segment_style(segments: &[StyledSegment], offset: usize, base: Style) -> Style {
-    segments
-        .iter()
-        .scan(0, |end, segment| {
-            *end += segment.text.len();
-            Some((*end, segment.style))
-        })
-        .find_map(|(end, style)| (end > offset).then_some(style))
-        .unwrap_or(base)
-}
-
 /// Keep the prefix and the worktree mark outside the shortened name.
 fn name_cell_spans(
     cell: &CellContent,
@@ -723,7 +677,7 @@ fn name_cell_spans(
         let separator = if label.is_empty() { "" } else { " " };
         let padding = available
             .saturating_sub(display_width(&label) + separator.len() + display_width(&suffix));
-        let suffix_style = name_segment_style(segments, bracket, cell.style);
+        let suffix_style = StyledSegment::style_at(segments, bracket, cell.style);
         return vec![
             Span::styled(prefix, cell.style),
             Span::styled(format!("{label}{separator}"), cell.style),
@@ -747,7 +701,7 @@ fn name_cell_spans(
         spans.push(Span::styled("…", cell.style));
     }
     if mark == original_mark {
-        append_name_mark(&mut spans, segments, mark_start);
+        spans.extend(StyledSegment::spans_from(segments, mark_start));
     } else {
         spans.push(Span::styled(mark.to_string(), cell.style));
     }
@@ -826,7 +780,10 @@ pub(in crate::tui) fn row_to_line(row: &RowCells, widths: &ProjectListWidths) ->
 
     match row.lifecycle {
         RowLifecycle::Deleted => {
-            spans = cross_out_text(spans, &suffix_indices);
+            let strike = Style::default()
+                .fg(label_color())
+                .add_modifier(Modifier::CROSSED_OUT);
+            spans = cross_out_text(spans, &suffix_indices, strike);
         },
         RowLifecycle::Present => match row.worktree_health {
             WorktreeHealth::Normal => {},
@@ -842,33 +799,6 @@ pub(in crate::tui) fn row_to_line(row: &RowCells, widths: &ProjectListWidths) ->
     Line::from(spans)
 }
 
-fn cross_out_text(spans: Vec<Span<'static>>, suffix_indices: &[usize]) -> Vec<Span<'static>> {
-    let strike = Style::default()
-        .fg(label_color())
-        .add_modifier(Modifier::CROSSED_OUT);
-    spans
-        .into_iter()
-        .enumerate()
-        .flat_map(|(index, span)| {
-            if suffix_indices.contains(&index) {
-                return vec![span];
-            }
-            let text = span.content.as_ref();
-            let content = text.trim();
-            if content.is_empty() {
-                return vec![span];
-            }
-            let start = text.len() - text.trim_start().len();
-            let end = start + content.len();
-            vec![
-                Span::styled(text[..start].to_string(), span.style),
-                Span::styled(content.to_string(), span.style.patch(strike)),
-                Span::styled(text[end..].to_string(), span.style),
-            ]
-        })
-        .collect()
-}
-
 /// Build the header `Line` from column definitions and resolved widths.
 /// `name_text` is the dynamic header for the Name column (e.g. "~/rust (42)").
 pub(in crate::tui) fn header_line(widths: &ProjectListWidths, name_text: &str) -> Line<'static> {
@@ -879,16 +809,8 @@ pub(in crate::tui) fn header_line(widths: &ProjectListWidths, name_text: &str) -
 
     let mut spans = Vec::with_capacity(NUM_COLS);
     // Each heading takes only the cells of its own column, so it sits over its values.
-    let slot_widths = std::array::from_fn::<usize, NUM_COLS, _>(|i| {
-        if widths.get(i) == 0 {
-            0
-        } else {
-            defs[i].gap + widths.get(i)
-        }
-    });
-
     for (i, def) in defs.iter().enumerate() {
-        let slot_width = slot_widths[i];
+        let slot_width = def.rendered_width(widths.get(i));
 
         let content = if slot_width == 0 {
             String::new()
@@ -1154,12 +1076,12 @@ pub(in crate::tui) fn build_available_line(
     let defs = column_defs(widths.lint_column_status());
     let sigma_col = summary_label_col(widths);
     let sigma_end = (0..=sigma_col)
-        .map(|col| rendered_column_width(widths, &defs, col))
+        .map(|col| defs[col].rendered_width(widths.get(col)))
         .sum();
     let label = render::truncate_with_ellipsis("Available", sigma_end, "…");
     let mut spans = vec![Span::styled(pad_left(&label, sigma_end), style)];
-    for col in sigma_col.saturating_add(1)..COL_DISK {
-        let width = rendered_column_width(widths, &defs, col);
+    for (col, def) in defs.iter().enumerate().take(COL_DISK).skip(sigma_col + 1) {
+        let width = def.rendered_width(widths.get(col));
         if width > 0 {
             spans.push(Span::raw(" ".repeat(width)));
         }
@@ -1179,21 +1101,6 @@ pub(in crate::tui) fn build_available_line(
     }
 
     Line::from(spans)
-}
-
-fn rendered_column_width(
-    widths: &ProjectListWidths,
-    defs: &[ColumnDef; NUM_COLS],
-    col: usize,
-) -> usize {
-    let width = widths.get(col);
-    if width == 0 {
-        0
-    } else if col == COL_NAME {
-        width
-    } else {
-        defs[col].gap.saturating_add(width)
-    }
 }
 
 #[cfg(test)]
