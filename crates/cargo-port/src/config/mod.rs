@@ -1,3 +1,4 @@
+mod branch_names;
 mod cache_retention_policy;
 mod cargo_port_config;
 mod configuration_defaults;
@@ -10,6 +11,8 @@ pub(crate) use tui_pane::BackgroundTransparency as Transparency;
 pub(crate) use tui_pane::FocusedPaneTint;
 pub(crate) use tui_pane::ScrollInversion as ScrollDirection;
 
+pub(crate) use self::branch_names::normalize_branch_list;
+pub(crate) use self::branch_names::normalize_branch_name;
 pub(crate) use self::cache_retention_policy::CacheRetentionLimit;
 pub(crate) use self::cache_retention_policy::CacheRetentionPolicy;
 pub(crate) use self::cache_retention_policy::parse_cache_size;
@@ -38,5 +41,3 @@ pub(crate) use self::path_resolution::config_path;
 #[cfg(test)]
 pub(crate) use self::path_resolution::override_config_path_for_test;
 pub use self::tui_config::NonRustInclusion;
-pub(crate) use self::tui_config::normalize_branch_list;
-pub(crate) use self::tui_config::normalize_branch_name;
