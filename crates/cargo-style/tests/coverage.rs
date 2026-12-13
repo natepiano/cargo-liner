@@ -28,7 +28,6 @@ use cell_summary::set_commits;
 use cell_summary::set_ledger_revision;
 use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
-use parity_checkout::ParityCheckout;
 use parity_checkout::ParityPython;
 use parity_checkout::parity_checkout;
 use rusqlite::Connection;
@@ -56,14 +55,6 @@ impl CoverageGroup {
             Self::Judgments => "judgments",
             Self::Membership => "membership",
             Self::Refresh => "refresh",
-        }
-    }
-
-    const fn snapshot(self) -> &'static [u8] {
-        match self {
-            Self::Judgments => include_bytes!("coverage/judgments.json.gz"),
-            Self::Membership => include_bytes!("coverage/membership.json.gz"),
-            Self::Refresh => include_bytes!("coverage/refresh.json.gz"),
         }
     }
 }
@@ -108,9 +99,7 @@ fn coverage_membership_matches_python() -> TestResult<()> {
 fn coverage_refresh_matches_python() -> TestResult<()> { compare_group(CoverageGroup::Refresh) }
 
 fn compare_group(group: CoverageGroup) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-coverage-");
     let home = fixture.path().join("home");
     fs::create_dir(&home)?;
@@ -126,9 +115,7 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
 /// ledger without `ledger_revision` stores no reply.
 #[test]
 fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-coverage-summary-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
@@ -238,9 +225,7 @@ enum ComparisonCache {
 }
 
 fn check_comparison_blob_availability(cache: ComparisonCache) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-identity-availability-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
@@ -329,9 +314,7 @@ fn comparison_history(repo: &Path) -> TestResult<(String, String, String)> {
 
 #[test]
 fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
+    let checkout = parity_checkout()?;
     let fixture = fixture_tempdir("cargo-style-cell-commits-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
@@ -433,7 +416,7 @@ fn oracle_cases(
     root: &Path,
     group: CoverageGroup,
 ) -> TestResult<Vec<CoverageCase>> {
-    // Use the same deadline as the Python oracle and snapshot refresh.
+    // Use the same deadline as the Python oracle.
     let python_oracle_deadline = ORACLE
         .lines()
         .find_map(|line| line.strip_prefix("LIVE_GROUP_DEADLINE = "))
@@ -441,9 +424,7 @@ fn oracle_cases(
         .map(Duration::from_secs)
         .ok_or("invalid or missing LIVE_GROUP_DEADLINE in coverage/oracle.py")?;
     let oracle = root.join("oracle.py");
-    let snapshot = root.join("oracle.json.gz");
     fs::write(&oracle, ORACLE)?;
-    fs::write(&snapshot, group.snapshot())?;
     let name = group.name();
     let mut python = checkout.command();
     let output = fixture_output_with_deadline(
@@ -456,7 +437,6 @@ fn oracle_cases(
             .env("XDG_CONFIG_HOME", root.join("xdg-config"))
             .env("CONF_DIR", root.join("config"))
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
             .env("PYTHONHASHSEED", "0")
             .env("PYTHONUTF8", "1")
             .env("LC_ALL", "C")
@@ -465,8 +445,7 @@ fn oracle_cases(
             .args(["-B", "-s"])
             .arg(oracle)
             .arg(root)
-            .arg(name)
-            .arg(snapshot),
+            .arg(name),
         python_oracle_deadline,
     )?;
     assert!(
