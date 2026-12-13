@@ -6,6 +6,7 @@ mod cpu_config;
 mod crates_io;
 mod http_config;
 mod lint;
+mod lint_command;
 mod path_resolution;
 mod scan_config;
 mod tui_config;
@@ -28,12 +29,12 @@ pub use self::crates_io::CratesIoReleaseGroupConfig;
 pub use self::crates_io::WorkspaceMemberInclusion;
 pub use self::http_config::HttpConfig;
 pub use self::lint::DiscoveryLint;
-pub use self::lint::LintCommandConfig;
 pub use self::lint::LintConfig;
 pub use self::lint::LintIndicator;
+pub use self::lint_command::LintCommandConfig;
 #[cfg(test)]
-pub(crate) use self::lint::default_clippy_lint_command;
-pub(crate) use self::lint::normalize_lint_commands;
+pub(crate) use self::lint_command::default_clippy_lint_command;
+pub(crate) use self::lint_command::normalize_lint_commands;
 pub(crate) use self::path_resolution::CargoPortConfigurationPathResolution;
 #[cfg(test)]
 pub(crate) use self::path_resolution::ConfigPathOverrideGuard;

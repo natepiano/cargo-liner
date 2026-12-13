@@ -18,8 +18,8 @@ use super::WatcherConfig;
 use super::branch_names;
 use super::crates_io;
 use super::crates_io::CratesIoConfig;
-use super::lint;
 use super::lint::LintConfig;
+use super::lint_command;
 use super::tui_config;
 use super::tui_config::TuiConfig;
 use crate::constants::DEFAULT_APPEARANCE_MODE;
@@ -171,7 +171,7 @@ fn normalize_config(mut cargo_port_config: CargoPortConfig) -> Result<CargoPortC
     cargo_port_config.scan.validate_storage_thresholds()?;
     crates_io::normalize_crates_io_release_groups(&mut cargo_port_config.crates_io.release_groups)?;
     cargo_port_config.lint.commands =
-        lint::normalize_lint_commands(&cargo_port_config.lint.commands);
+        lint_command::normalize_lint_commands(&cargo_port_config.lint.commands);
     cargo_port_config.lint.cache_size = cargo_port_config.lint.normalized_cache_size()?;
     cargo_port_config.cpu.normalize();
     cargo_port_config.tui.main_branch =
