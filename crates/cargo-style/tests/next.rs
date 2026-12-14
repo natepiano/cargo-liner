@@ -537,6 +537,16 @@ fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
 }
 
 #[test]
+fn next_assigns_stale_structure_after_the_modules_unit_merges_style() -> TestResult<()> {
+    compare_group("modules-style-merge")
+}
+
+#[test]
+fn next_skips_decisions_with_paths_held_by_peer_tickets() -> TestResult<()> {
+    compare_group("decision-peer-reservation-paths")
+}
+
+#[test]
 fn next_assigns_stale_names_after_the_unit_merges_style_and_syncs() -> TestResult<()> {
     compare_group("names-style-merge-then-sync")
 }

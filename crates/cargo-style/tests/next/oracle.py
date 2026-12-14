@@ -1046,6 +1046,36 @@ def sync_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, 
     return cases
 
 
+def modules_style_merge(root: Path, unit: str) -> list[dict[str, object]]:
+    cases = []
+    for merged in (False, True):
+        case = Case(fixture(root, f"modules-style-merge-{merged}"), unit)
+        case.use("modules")
+        rule = case.fixture.rule("structure", "tier: D\nfamily: modules\ninput_scope: file")
+        for path in (KEEP, OTHER):
+            case.fixture.write(path, SOURCE)
+        unit_tip = case.start()
+        for path in (KEEP, OTHER):
+            case.fixture.judgment(rule, path, unit_tip)
+        synced = case.main_change()
+        _ = git(case.repo, "branch", "-f", STYLE, synced)
+        case.sync(synced)
+        if merged:
+            _ = git(case.repo, "merge", "--ff-only", STYLE)
+            reply = select(case, "selected")
+            ticket = reply["outcome"]["ticket"]
+            assert (ticket["kind"], ticket["base"], ticket["files"], ticket["cells"]) == (
+                "structure", synced, [KEEP, OTHER], [[rule, KEEP], [rule, OTHER]],
+            ), reply
+        else:
+            reply = select(case, "unit_needs_synced_tip")
+            outcome = reply["outcome"]
+            assert (outcome["unit_tip"], outcome["synced_tip"]) == (unit_tip, synced), reply
+            assert not reply["after"]["tickets"], reply
+        cases.append(reply)
+    return cases
+
+
 def names_style_merge_then_sync(root: Path, unit: str) -> list[dict[str, object]]:
     replies = []
     for stage in ("before-merge", "after-merge", "after-sync"):
@@ -1542,6 +1572,29 @@ def waiver_updates_newest_held_judgment(root: Path, unit: str) -> list[dict[str,
     assert after == {**before, newest.judgment_id: {**before[newest.judgment_id], "verdict": "waived",
                                                    "verdict_detail": reason, "recorded_at": finding_effect_stamp(0)}}, reply
     return [reply]
+
+
+def decision_peer_reservation_paths(root: Path, unit: str) -> list[dict[str, object]]:
+    replies = []
+    for role in ("widened path", "reference update"):
+        case, rule = decision_case(root, unit, "decision-peer-" + role.replace(" ", "-"), members=("alpha", "beta"),
+                                   source=DECLARATION)
+        case.fixture.write(OTHER, SOURCE)
+        case.fixture.write(BETA_FILE, SOURCE)
+        tip = case.start()
+        _, (finding,) = write_decision(case, rule, tip, (FindingInput(KEEP, 2, "old: u32,"),),
+                                       anchored=True, judge_clean=True)
+        peer = fixture_unit_location(production_owner(unit), "peer", case.fixture.root / "peer-checkout")
+        save_open_ticket(case.fixture, str(peer.id), "8", rule, ALPHA, OTHER, extra_paths=((KEEP, role),))
+        case.set_rule_link_origin()
+        reply = select(case, "selected", decision=DecisionRun())
+        assert_note(reply, f"{KEEP} busy")
+        ticket = reply["outcome"]["ticket"]
+        assert (ticket["kind"], ticket["files"]) == ("read", [BETA_FILE]), reply
+        assert reply["after"]["findings"][finding.finding_id]["build_ticket"] == "", reply
+        assert reply["after"]["tickets"]["8"] == reply["before"]["tickets"]["8"], reply
+        replies.append(reply)
+    return replies
 
 
 def blocked_decision_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, object]]:
@@ -3232,6 +3285,7 @@ SPLIT_ORACLE_GROUPS = {
     "sync-main-changes": partial(sync_cases, names=("main-moved", "ticket-file-changed")),
     "sync-unit-file": partial(sync_cases, names=("unsynced-unit-file",)),
     "sync-second-board": partial(sync_cases, names=("second-board",)),
+    "modules-style-merge": modules_style_merge,
     "names-style-merge-then-sync": names_style_merge_then_sync,
     "names-sync-without-style-branch": names_sync_without_style_branch,
     "idle-structure": partial(idle_cases, names=("structure-wait",)),
@@ -3264,6 +3318,7 @@ SPLIT_ORACLE_GROUPS = {
                                                                                  "rank-moved-binding")),
     "decision-structure-and-busy": partial(blocked_decision_cases, names=("pending-structure", "busy-file")),
     "decision-unsynced-and-footprint": partial(blocked_decision_cases, names=("unsynced-file", "busy-footprint")),
+    "decision-peer-reservation-paths": decision_peer_reservation_paths,
     "stored-site-holder-pin-and-fingerprint": partial(
         stored_site_context_cases, names=("holder-pin-changed", "holder-fingerprint-invalid"),
     ),
