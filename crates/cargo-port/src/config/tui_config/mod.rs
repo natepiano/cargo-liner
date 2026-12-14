@@ -1,33 +1,15 @@
-use serde::Deserialize;
+mod git_settings;
+mod project_selection;
+
 use serde::Serialize;
 use tui_pane::EdgeScroll;
 use tui_pane::VimMode;
 
+pub use self::project_selection::NonRustInclusion;
 use crate::constants::DEFAULT_CI_RUN_COUNT;
 use crate::constants::DEFAULT_DISCOVERY_SHIMMER_SECS;
 use crate::constants::DEFAULT_EDITOR;
 use crate::constants::DEFAULT_INLINE_DIR;
-use crate::constants::DEFAULT_MAIN_BRANCH;
-use crate::constants::DEFAULT_REMOTE_HOST_URL;
-
-/// Whether non-Rust projects (git repos without `Cargo.toml`) are included in scans.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "bool", into = "bool")]
-pub enum NonRustInclusion {
-    Include,
-    #[default]
-    Exclude,
-}
-
-impl From<bool> for NonRustInclusion {
-    fn from(b: bool) -> Self { if b { Self::Include } else { Self::Exclude } }
-}
-
-impl From<NonRustInclusion> for bool {
-    fn from(non_rust_inclusion: NonRustInclusion) -> Self {
-        matches!(non_rust_inclusion, NonRustInclusion::Include)
-    }
-}
 
 /// TUI display and behaviour settings.
 #[derive(Clone, Debug, PartialEq, confique::Config, Serialize)]
@@ -118,9 +100,9 @@ impl Default for TuiConfig {
             include_non_rust:        NonRustInclusion::Exclude,
             editor:                  DEFAULT_EDITOR.to_string(),
             terminal_command:        String::new(),
-            main_branch:             DEFAULT_MAIN_BRANCH.to_string(),
+            main_branch:             git_settings::default_main_branch(),
             other_primary_branches:  Vec::new(),
-            default_remote_host_url: DEFAULT_REMOTE_HOST_URL.to_string(),
+            default_remote_host_url: git_settings::default_remote_host_url(),
             discovery_shimmer_secs:  DEFAULT_DISCOVERY_SHIMMER_SECS,
         }
     }
