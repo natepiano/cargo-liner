@@ -545,7 +545,7 @@ fn record_merge_paths(
             return Err(CheckpointEvidenceStep::MergeConflicts.refusal(
                 commit,
                 format_args!(
-                    "the inherited merge alone conflicts at path {:?}",
+                    "the inherited merge alone conflicts at path {}",
                     path.escape_ascii(),
                 ),
             ));
@@ -650,7 +650,7 @@ fn merge_conflict_paths<'reply>(
             return Err(step.refusal(
                 subject,
                 format_args!(
-                    "git merge-tree reported {:?} without a matching conflict path",
+                    "git merge-tree reported {} without a matching conflict path",
                     message.kind.escape_ascii(),
                 ),
             ));
@@ -1164,4 +1164,81 @@ pub(crate) struct IncursionPathLogInvocation {
     pub(crate) arguments:           Vec<String>,
     /// Whether that invocation left a process output available.
     pub(crate) output_availability: GitCommandOutputAvailability,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CheckpointPathOwnership;
+    use super::CheckpointRefusal;
+    use super::merge_conflict_paths;
+    use super::unlanded_commit_paths_fit;
+    use crate::git::fixture::FixtureResult;
+    use crate::git::fixture::PRIMARY_PATH;
+    use crate::git::fixture::PatchEquivalenceFixture;
+    use crate::git::reachability::MergeTreeMessage;
+    use crate::git::reachability::MergeTreeReply;
+    use crate::git::reachability::MergeTreeStatus;
+    use crate::git::refs;
+    use crate::ids::ReservationScopePath;
+
+    #[test]
+    fn inherited_merge_conflict_names_the_path() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.git(&["switch", "--quiet", "-c", "lane"])?;
+        fixture.write(PRIMARY_PATH, "inherited lane work\n")?;
+        let start = fixture.commit("prepare lane")?;
+        fixture.git(&[
+            "checkout",
+            &fixture.phase_start_head.to_string(),
+            "--",
+            PRIMARY_PATH,
+        ])?;
+        fixture.commit("restore the original path content")?;
+
+        fixture.git(&["switch", "--quiet", "main"])?;
+        fixture.write(PRIMARY_PATH, "independent trunk work\n")?;
+        let trunk = fixture.commit("advance trunk")?;
+        fixture.git(&["switch", "--quiet", "lane"])?;
+        fixture.git(&["merge", "--quiet", "--no-ff", "--no-edit", "main"])?;
+        let merge = refs::head_object_id(fixture.root())?;
+
+        let path: ReservationScopePath = PRIMARY_PATH.parse()?;
+        let assessment =
+            unlanded_commit_paths_fit(fixture.root(), &start, &merge, &[&trunk], |_| {
+                Ok(CheckpointPathOwnership::OutsideGroup(path.clone()))
+            });
+        let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = assessment else {
+            return Err("expected a refusal for the inherited conflict".into());
+        };
+        assert_eq!(evidence.subject, merge.to_string());
+        assert_eq!(
+            evidence.diagnostic,
+            "the inherited merge alone conflicts at path src/primary.rs"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unmatched_conflict_message_shows_the_escaped_kind() -> FixtureResult {
+        let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?;
+        let reply = MergeTreeReply {
+            tree:           "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse()?,
+            status:         MergeTreeStatus::Conflicted,
+            conflict_paths: vec![b"staged.rs".to_vec()],
+            messages:       vec![MergeTreeMessage {
+                paths: vec![b"unstaged.rs".to_vec()],
+                kind:  b"CONFLICT (fixture \xff)".to_vec(),
+            }],
+        };
+        let Err(CheckpointRefusal::UnavailableEvidence(evidence)) =
+            merge_conflict_paths(&commit, &reply)
+        else {
+            return Err("expected a refusal for the unmatched conflict message".into());
+        };
+        assert_eq!(
+            evidence.diagnostic,
+            "git merge-tree reported CONFLICT (fixture \\xff) without a matching conflict path"
+        );
+        Ok(())
+    }
 }

@@ -586,24 +586,7 @@ fn without_shared_prefix(
     let shortened = match text {
         CellText::Plain(_) => CellText::Plain(source[drop..].to_string()),
         CellText::Styled(segments) => {
-            let mut skipped = 0;
-            CellText::Styled(
-                segments
-                    .iter()
-                    .filter_map(|segment| {
-                        let start = drop.saturating_sub(skipped).min(segment.text.len());
-                        skipped += segment.text.len();
-                        segment
-                            .text
-                            .get(start..)
-                            .filter(|text| !text.is_empty())
-                            .map(|text| StyledSegment {
-                                text:  text.to_string(),
-                                style: segment.style,
-                            })
-                    })
-                    .collect(),
-            )
+            CellText::Styled(StyledSegment::suffix_segments(segments, drop).collect())
         },
     };
     MemberName::WithoutSharedPrefix(shortened)
@@ -687,16 +670,9 @@ fn name_cell_spans(
         ];
     }
     let cut = display_width(name) > available;
-    let mut remaining = available.saturating_sub(usize::from(cut));
+    let remaining = available.saturating_sub(usize::from(cut));
     let mut spans = vec![Span::styled(prefix, cell.style)];
-    let mut byte_offset = 0;
-    for segment in segments {
-        let end = (mark_start.saturating_sub(byte_offset)).min(segment.text.len());
-        let shown = render::truncate_with_ellipsis(&segment.text[..end], remaining, "");
-        remaining = remaining.saturating_sub(display_width(&shown));
-        spans.push(Span::styled(shown, segment.style));
-        byte_offset += segment.text.len();
-    }
+    spans.extend(StyledSegment::prefix_spans(segments, mark_start, remaining));
     if cut && available > 0 {
         spans.push(Span::styled("…", cell.style));
     }

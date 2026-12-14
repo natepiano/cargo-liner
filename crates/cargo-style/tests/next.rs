@@ -547,6 +547,16 @@ fn next_skips_decisions_with_paths_held_by_peer_tickets() -> TestResult<()> {
 }
 
 #[test]
+fn next_assigns_stale_names_after_the_unit_merges_style_and_syncs() -> TestResult<()> {
+    compare_group("names-style-merge-then-sync")
+}
+
+#[test]
+fn next_waits_for_sync_without_a_stored_style_branch() -> TestResult<()> {
+    compare_group("names-sync-without-style-branch")
+}
+
+#[test]
 fn next_builds_approved_decisions() -> TestResult<()> {
     compare_groups([
         "approved-decision-build",
