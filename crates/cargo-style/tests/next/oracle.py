@@ -1046,6 +1046,69 @@ def sync_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, 
     return cases
 
 
+def names_style_merge_then_sync(root: Path, unit: str) -> list[dict[str, object]]:
+    replies = []
+    for stage in ("before-merge", "after-merge", "after-sync"):
+        case = Case(fixture(root, f"names-merge-{stage}"), unit)
+        rule = case.fixture.read_rule(scope="crate")
+        for path in (KEEP, OTHER):
+            case.fixture.write(path, SOURCE)
+        base = case.start()
+        case.fixture.judgment(rule, OTHER, base)
+        case.fixture.write(KEEP, "pub fn judged_in_unit() {}\n")
+        unit_tip = case.fixture.commit("Judge the cell at the unit tip")
+        case.fixture.judgment(rule, KEEP, unit_tip)
+        _ = git(case.repo, "switch", "-q", STYLE)
+        _ = git(case.repo, "merge", "-q", "--ff-only", BRANCH)
+        case.fixture.write(OTHER, "pub fn changed_on_style() {}\n")
+        style_tip = case.fixture.commit("Change the inputs on style")
+        _ = git(case.repo, "switch", "-q", BRANCH)
+        case.wait_for_sync()
+
+        if stage == "before-merge":
+            reply = select(case, "merge_style_branch_first")
+            assert reply["outcome"]["cell_count"] == 1, reply
+            assert not reply["after"]["sync_waits"], reply
+        else:
+            _ = git(case.repo, "merge", "-q", "--ff-only", STYLE)
+            if stage == "after-merge":
+                reply = select(case, "sync_wait")
+                assert any(note["kind"] == "unsynced_change" and note["path"] == KEEP
+                           for note in reply["notes"]), reply
+                assert reply["after"]["sync_waits"] == [unit], reply
+            else:
+                _ = git(case.repo, "branch", "-f", "main", style_tip)
+                case.sync(style_tip)
+                reply = select(case, "selected")
+                ticket = reply["outcome"]["ticket"]
+                assert (ticket["kind"], ticket["base"], ticket["files"], ticket["rules"]) == (
+                    "read", style_tip, [KEEP, OTHER], [rule],
+                ), reply
+        if stage != "after-sync":
+            assert not reply["after"]["tickets"], reply
+        replies.append(reply)
+    return replies
+
+
+def names_sync_without_style_branch(root: Path, unit: str) -> list[dict[str, object]]:
+    case = Case(fixture(root, "names-sync-without-style-branch"), unit)
+    rule = case.fixture.read_rule(scope="crate")
+    for path in (KEEP, OTHER):
+        case.fixture.write(path, SOURCE)
+    base = case.start()
+    for path in (KEEP, OTHER):
+        case.fixture.judgment(rule, path, base)
+    synced = case.main_change(OTHER)
+    case.sync(synced)
+    with closing(sqlite3.connect(case.fixture.database)) as connection, connection:
+        _ = connection.execute("UPDATE sync SET style_branch = ''")
+    reply = select(case, "sync_wait")
+    assert reply["observed"]["synced_tip"] == synced, reply
+    assert reply["after"]["sync_waits"] == [unit], reply
+    assert not reply["after"]["tickets"], reply
+    return [reply]
+
+
 def idle_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[dict[str, object]]:
     cases = []
     for name in names:
@@ -3169,6 +3232,8 @@ SPLIT_ORACLE_GROUPS = {
     "sync-main-changes": partial(sync_cases, names=("main-moved", "ticket-file-changed")),
     "sync-unit-file": partial(sync_cases, names=("unsynced-unit-file",)),
     "sync-second-board": partial(sync_cases, names=("second-board",)),
+    "names-style-merge-then-sync": names_style_merge_then_sync,
+    "names-sync-without-style-branch": names_sync_without_style_branch,
     "idle-structure": partial(idle_cases, names=("structure-wait",)),
     "idle-style-branch": partial(idle_cases, names=("merge-style", "unit-needs-tip")),
     "idle-family-and-board": partial(idle_cases, names=("board-unavailable", "family-idle")),
