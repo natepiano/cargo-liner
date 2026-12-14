@@ -511,10 +511,11 @@ def out_of_scope(root: Path) -> QueueCase:
 
 
 def save_open_ticket(fixture: Fixture, unit: str, number: str, rule: str, crate: str, path: str,
-                     roots: tuple[str, ...] = ()) -> None:
+                     roots: tuple[str, ...] = (), *, extra_paths: tuple[tuple[str, str], ...] = ()) -> None:
     base = git(fixture.repo, "rev-parse", "HEAD")
     pin = git(fixture.repo, "rev-parse", f"{base}:{rule.removeprefix('local:')}")
-    plan = {"base": base, "paths": [[path, "source"]], "moves": [], "names": [], "attributes": False, "roots": roots}
+    plan = {"base": base, "paths": [(path, "source"), *extra_paths], "moves": [], "names": [], "attributes": False,
+            "roots": roots}
     with closing(sqlite3.connect(fixture.database)) as connection, connection:
         _ = connection.execute(
             "INSERT INTO tickets (id, unit, kind, family, rule, crate, files, sites, rules, rule_blobs, state, "
@@ -1216,6 +1217,136 @@ def held_judgment_rule_change(root: Path) -> list[QueueCase]:
     return cases
 
 
+def waived_inputs(root: Path) -> list[QueueCase]:
+    cases: list[QueueCase] = []
+    for changed in ("unrelated", "file", "rule"):
+        fixture_data = fixture(root, f"waived-inputs-{changed}")
+        names = fixture_data.read_rule(scope="crate")
+        path = source_path(ALPHA)
+        fixture_data.write(path, SOURCE)
+        tip = fixture_data.start()
+        pin = git(fixture_data.repo, "rev-parse", f"{tip}:{names.removeprefix('local:')}")
+        with style_ledger.Ledger(fixture_data.repo, fixture_data.database) as ledger:
+            finding = ledger.hold(names, path, 1, SOURCE.strip(), "type", "before", "after", pin, "outside")
+            ledger.waive_held(finding.finding_id, style_ledger.WaiveByPerson("fixture"))
+            ledger.record(names, path, tip, pin, "waived", ticket="outside", worker="fixture")
+        match changed:
+            case "unrelated":
+                fixture_data.write("README.md", "Change an unrelated file.\n")
+            case "file":
+                fixture_data.write(path, "fn changed() {}\n")
+            case "rule":
+                rule_path = names.removeprefix("local:")
+                body = (fixture_data.repo / rule_path).read_text(encoding="utf-8")
+                fixture_data.write(rule_path, body + "\nChange the rule body.\n")
+        _ = fixture_data.advance()
+        selection = Selection()
+        tickets, cells = python_queue(fixture_data, selection)
+        assert ticket_cells(tickets) == (set() if changed == "unrelated" else {(names, path)}), tickets
+        cases.append(queue_case(fixture_data, selection, tickets, cells, []))
+    return cases
+
+
+def named_reads(root: Path) -> list[QueueCase]:
+    cases: list[QueueCase] = []
+    for changed in ("none", "unrelated", "named"):
+        fixture_data = fixture(root, f"named-reads-{changed}")
+        names = fixture_data.read_rule(scope="crate")
+        legacy = fixture_data.read_rule("legacy", scope="crate")
+        path, named, unrelated = (source_path(ALPHA, stem) for stem in ("lib", "named", "unrelated"))
+        for source in (path, named, unrelated):
+            fixture_data.write(source, SOURCE)
+        tip = fixture_data.start()
+        pin = git(fixture_data.repo, "rev-parse", f"{tip}:{names.removeprefix('local:')}")
+        with style_ledger.Ledger(fixture_data.repo, fixture_data.database) as ledger:
+            ledger.record(names, path, tip, pin, "clean", worker="fixture",
+                          input_scope=style_ledger.DeclaredInputScope.RULE, reads=(named,))
+        fixture_data.judgment(legacy, path, tip)
+        if changed != "none":
+            fixture_data.write(named if changed == "named" else unrelated, "fn changed() {}\n")
+            tip = fixture_data.advance()
+        for rule in (names, legacy):
+            for source in (named, unrelated):
+                fixture_data.judgment(rule, source, tip)
+        selection = Selection()
+        tickets, cells = python_queue(fixture_data, selection)
+        expected = {"none": set(), "unrelated": {(legacy, path)}, "named": {(names, path), (legacy, path)}}
+        assert ticket_cells(tickets) == expected[changed], tickets
+        cases.append(queue_case(fixture_data, selection, tickets, cells, []))
+    return cases
+
+
+def latest_clean(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "latest-clean")
+    names = fixture_data.read_rule(scope="crate")
+    held, sibling = source_path(ALPHA), source_path(ALPHA, "sibling")
+    for path in (held, sibling):
+        fixture_data.write(path, SOURCE)
+    tip = fixture_data.start()
+    proposal = file_finding(fixture_data, names, held, "open", held_commit=tip)
+    fixture_data.write(sibling, "fn first_change() {}\n")
+    fixture_data.judgment(names, held, fixture_data.advance())
+    fixture_data.write(sibling, "fn second_change() {}\n")
+    fixture_data.judgment(names, sibling, fixture_data.advance())
+    assert "status: open" in proposal.read_text(encoding="utf-8")
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert ticket_cells(tickets) == {(names, held)}, tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def final_findings(root: Path, *, only_final: bool) -> list[QueueCase]:
+    cases: list[QueueCase] = []
+    stages = ("all-final",) if only_final else ("waived", "unfiled")
+    for stage in stages:
+        fixture_data = fixture(root, f"final-findings-{stage}")
+        names = fixture_data.read_rule(scope="crate")
+        held, sibling = source_path(ALPHA), source_path(ALPHA, "sibling")
+        for path in (held, sibling):
+            fixture_data.write(path, SOURCE)
+        tip = fixture_data.start()
+        _ = file_finding(fixture_data, names, held, "open", held_commit=tip)
+        pin = git(fixture_data.repo, "rev-parse", f"{tip}:{names.removeprefix('local:')}")
+        with style_ledger.Ledger(fixture_data.repo, fixture_data.database) as ledger:
+            waived = ledger.hold(names, held, 2, SOURCE.strip(), "type", "before", "waived", pin, "outside")
+            ledger.waive_held(waived.finding_id, style_ledger.WaiveByPerson("fixture"))
+            if stage != "waived":
+                _ = ledger.hold(names, held, 3, SOURCE.strip(), "type", "before", "other", pin, "outside")
+        if stage == "all-final":
+            with closing(sqlite3.connect(fixture_data.database)) as connection, connection:
+                _ = connection.execute("UPDATE held_findings SET state='built' WHERE state='filed'")
+                _ = connection.execute("UPDATE held_findings SET state='withdrawn' WHERE state='unfiled'")
+        fixture_data.write(sibling, "fn changed() {}\n")
+        fixture_data.judgment(names, sibling, fixture_data.advance())
+        selection = Selection()
+        tickets, cells = python_queue(fixture_data, selection)
+        assert ticket_cells(tickets) == (set() if stage == "waived" else {(names, held)}), tickets
+        exclusions = [excluded(names, held, "held_unchanged_site")] if stage == "waived" else []
+        cases.append(queue_case(fixture_data, selection, tickets, cells, exclusions))
+    return cases
+
+
+def widened_and_reference_paths(root: Path) -> list[QueueCase]:
+    cases: list[QueueCase] = []
+    for owner in (PEER, UNIT):
+        fixture_data = fixture(root, f"widened-and-reference-paths-{owner}")
+        names = fixture_data.read_rule()
+        source, widened, reference, free = (source_path(ALPHA, stem) for stem in ("lib", "widened", "reference", "free"))
+        for path in (source, widened, reference, free):
+            fixture_data.write(path, SOURCE)
+        _ = fixture_data.start()
+        save_open_ticket(fixture_data, owner, "1", names, ALPHA, source,
+                         extra_paths=((widened, "widened path"), (reference, "reference update")))
+        selection = Selection()
+        tickets, cells = python_queue(fixture_data, selection)
+        blocked = (source, widened, reference) if owner == PEER else ()
+        expected = {(names, path) for path in (source, widened, reference, free) if path not in blocked}
+        assert ticket_cells(tickets) == expected, tickets
+        exclusions = [excluded(names, path, "busy", holder="open_ticket") for path in blocked]
+        cases.append(queue_case(fixture_data, selection, tickets, cells, exclusions))
+    return cases
+
+
 def main(root: Path, group: str) -> None:
     if group in {"checkpoint-owned-edits", "checkpoint-outside-edit", "restored-rule-body", "held-judgment-rule-change"}:
         os.environ.update(copies_environment(root))
@@ -1291,6 +1422,18 @@ def main(root: Path, group: str) -> None:
             cases = [checkpoint_outside_edit(root)]
         case "held-judgment-rule-change":
             cases = held_judgment_rule_change(root)
+        case "waived-inputs":
+            cases = waived_inputs(root)
+        case "named-reads":
+            cases = named_reads(root)
+        case "latest-clean":
+            cases = [latest_clean(root)]
+        case "waived-and-filed":
+            cases = final_findings(root, only_final=False)
+        case "only-final-findings":
+            cases = final_findings(root, only_final=True)
+        case "widened-and-reference-paths":
+            cases = widened_and_reference_paths(root)
         case _:
             raise ValueError(f"unknown queue case group {group}")
     print(json.dumps(cases, ensure_ascii=False, sort_keys=True))
