@@ -1715,6 +1715,117 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn touched_paths_come_from_history_without_reading_the_workspace() -> Result<(), Box<dyn Error>>
+    {
+        let directory = fixture_tempdir("cargo-style-history-");
+        let repo = directory.path();
+        let synced = initialize_history(repo)?;
+        fs::write(repo.join("README.md"), "Change in main.\n")?;
+        let pushed = commit_history(repo)?;
+        fs::write(repo.join("Cargo.toml"), "invalid workspace manifest = [\n")?;
+        fs::write(repo.join("source.rs"), "fn staged() {}\n")?;
+        let _ = history_git(repo, ["add", "source.rs"])?;
+
+        let source = FindingSource::open(repo)?;
+        assert_eq!(
+            source.touched_since(&synced, &pushed)?,
+            BTreeSet::from(["README.md".to_owned()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn touched_paths_include_only_the_destination_of_a_weak_copy() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-history-copy-");
+        let repo = directory.path();
+        let synced = initialize_history(repo)?;
+        let mut copied = fs::read_to_string(repo.join("source.rs"))?;
+        for index in 0..8 {
+            use std::fmt::Write as _;
+            writeln!(copied, "pub fn added_{index:02}() {{}}")?;
+        }
+        fs::write(repo.join("copied.rs"), copied)?;
+        let pushed = commit_history(repo)?;
+
+        let range = format!("{synced}..{pushed}");
+        let detected = history_git(
+            repo,
+            [
+                "log",
+                "--format=",
+                "--name-status",
+                "-C",
+                "--find-copies-harder",
+                &range,
+            ],
+        )?;
+        let fields: Vec<_> = detected.split('\t').collect();
+        assert!(
+            matches!(fields.as_slice(), [status, "source.rs", "copied.rs"]
+            if status.starts_with('C') && status[1..].parse::<u8>().is_ok_and(|score| (50..70).contains(&score))),
+            "{detected}"
+        );
+        let source = FindingSource::open(repo)?;
+        assert_eq!(
+            source.touched_since(&synced, &pushed)?,
+            BTreeSet::from(["copied.rs".to_owned()])
+        );
+        Ok(())
+    }
+
+
+
+    fn initialize_history(repo: &Path) -> Result<String, Box<dyn Error>> {
+        use std::fmt::Write as _;
+
+        let _ = history_git(repo, ["init", "-q", "--initial-branch=main"])?;
+        let mut content = String::new();
+        for index in 0..10 {
+            writeln!(content, "pub fn shared_{index:02}() {{}}")?;
+        }
+        fs::write(repo.join("source.rs"), content)?;
+        commit_history(repo)
+    }
+
+    fn commit_history(repo: &Path) -> Result<String, Box<dyn Error>> {
+        let _ = history_git(repo, ["add", "--all"])?;
+        let _ = history_git(
+            repo,
+            [
+                "-c",
+                "user.name=History fixture",
+                "-c",
+                "user.email=history@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Update fixture history",
+            ],
+        )?;
+        history_git(repo, ["rev-parse", "HEAD"])
+    }
+
+    fn history_git<const N: usize>(repo: &Path, args: [&str; N]) -> Result<String, Box<dyn Error>> {
+        let output = FixtureCommand::new("git")
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
     #[derive(Debug, thiserror::Error)]
     enum SnapshotTestFailure {
         #[error(transparent)]
