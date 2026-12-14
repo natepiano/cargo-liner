@@ -1,0 +1,111 @@
+//! The evidence a checkpoint could not use.
+
+use std::fmt::Display;
+use std::io;
+use std::process::ExitStatus;
+use std::process::Output;
+
+use super::paths::CheckpointRefusal;
+
+/// The checkpoint operation that could not use its input.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CheckpointEvidenceStep {
+    Ancestry,
+    ClaimBoundary,
+    CommitPaths,
+    GitVersion,
+    HolderHead,
+    InheritedCommit,
+    InheritedTree,
+    KeptCommit,
+    MergeBases,
+    MergeConflicts,
+    MergeHistory,
+    MergeReplay,
+    PathCase,
+    PathScope,
+    RecoveryCommand,
+    TargetBranch,
+    TreeChanges,
+    UnlandedCommit,
+    WorktreeRegistry,
+}
+
+/// The failed operation, its input, and the reason it failed.
+#[derive(Debug)]
+pub(crate) struct CheckpointEvidence {
+    pub(crate) step:       CheckpointEvidenceStep,
+    pub(crate) subject:    String,
+    pub(crate) diagnostic: String,
+}
+
+impl CheckpointEvidenceStep {
+    pub(crate) const fn action(self) -> &'static str {
+        match self {
+            Self::Ancestry => "verify the ancestry of",
+            Self::ClaimBoundary => "select a claim boundary from",
+            Self::CommitPaths => "read the changed paths in",
+            Self::GitVersion => "read the Git version in",
+            Self::HolderHead => "read the holder HEAD at",
+            Self::InheritedCommit => "write an inherited commit for",
+            Self::InheritedTree => "read the inherited tree of",
+            Self::KeptCommit => "read the kept commit",
+            Self::MergeBases => "read the merge bases of",
+            Self::MergeConflicts => "verify merge conflict paths for",
+            Self::MergeHistory => "read the merge history of",
+            Self::MergeReplay => "replay merge",
+            Self::PathCase => "read the path case policy in",
+            Self::PathScope => "read the reservation scope for path",
+            Self::RecoveryCommand => "render the recovery command for path",
+            Self::TargetBranch => "verify the checkpoint against target branch",
+            Self::TreeChanges => "read the tree changes between",
+            Self::UnlandedCommit => "read a shared unlanded commit in",
+            Self::WorktreeRegistry => "read the worktree registry in",
+        }
+    }
+
+    pub(crate) fn refusal(
+        self,
+        subject: impl Display,
+        diagnostic: impl Display,
+    ) -> CheckpointRefusal {
+        CheckpointRefusal::UnavailableEvidence(CheckpointEvidence {
+            step:       self,
+            subject:    subject.to_string(),
+            diagnostic: diagnostic.to_string(),
+        })
+    }
+
+    pub(super) fn git_output(
+        self,
+        subject: impl Display,
+        command: &str,
+        output: io::Result<Output>,
+    ) -> Result<Output, CheckpointRefusal> {
+        match output {
+            Ok(output) if output.status.success() => Ok(output),
+            Ok(output) => Err(self.refusal(
+                subject,
+                git_exit_diagnostic(command, output.status, &output.stderr),
+            )),
+            Err(error) => Err(self.refusal(
+                subject,
+                format_args!("could not run git {command}: {error}"),
+            )),
+        }
+    }
+}
+
+fn git_exit_diagnostic(command: &str, status: ExitStatus, stderr: &[u8]) -> String {
+    let exit = status.code().map_or_else(
+        || format!("stopped with {status}"),
+        |code| format!("exited {code}"),
+    );
+    let stderr = String::from_utf8_lossy(stderr);
+    let stderr = stderr.trim();
+    if stderr.is_empty() {
+        format!("git {command} {exit}")
+    } else {
+        format!("git {command} {exit}: {stderr}")
+    }
+}

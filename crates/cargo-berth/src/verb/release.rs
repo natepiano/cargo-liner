@@ -16,6 +16,7 @@ use crate::edge::OrderingGraph;
 use crate::edge::RepositoryReservationEvidence;
 use crate::exit::BerthExit;
 use crate::git;
+use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
 use crate::git::GitError;
@@ -289,20 +290,32 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                             reservation_id,
                             finding.check,
                             &finding.path,
-                        )?;
-                        Some(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
+                        )
+                        .ok_or_else(|| {
+                            CheckpointEvidenceStep::RecoveryCommand.refusal(
+                                &finding.path,
+                                format_args!(
+                                    "the path in commit {} cannot be rendered as a shell argument",
+                                    finding.commit
+                                ),
+                            )
+                        })?;
+                        Ok(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
                             path: finding.path,
                             commit: finding.commit,
                             check: finding.check,
                             command,
                         }))
                     })
-                    .collect::<Option<Vec<_>>>();
-                let Some(paths) = paths else {
-                    return release_error_output(ReleaseError::Checkpoint {
-                        reservation_id,
-                        refusal: CheckpointRefusal::UnavailableEvidence,
-                    });
+                    .collect::<Result<Vec<_>, _>>();
+                let paths = match paths {
+                    Ok(paths) => paths,
+                    Err(refusal) => {
+                        return release_error_output(ReleaseError::Checkpoint {
+                            reservation_id,
+                            refusal,
+                        });
+                    },
                 };
                 return output.with_checkpoint_ownership(
                     paths
@@ -760,7 +773,13 @@ fn checkpoint_operation(
         )
     {
         return Err(ReleaseRejection::Checkpoint(
-            CheckpointRefusal::UnavailableEvidence,
+            CheckpointEvidenceStep::TargetBranch.refusal(
+                reservation
+                    .target()
+                    .or_trunk(release_repository_context.repository_trunk)
+                    .reference(),
+                format_args!("the branch is missing and the checkpoint ends at {tip} before HEAD"),
+            ),
         ));
     }
     let reservation_id = reservation.id();
@@ -1591,9 +1610,12 @@ impl Display for ReleaseError {
                     formatter,
                     "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
                 ),
-                CheckpointRefusal::UnavailableEvidence => write!(
+                CheckpointRefusal::UnavailableEvidence(evidence) => write!(
                     formatter,
-                    "Cannot read the evidence needed to prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
+                    "Cannot {} {} for reservation {reservation_id}: {}. The reservation remains active.",
+                    evidence.step.action(),
+                    evidence.subject,
+                    evidence.diagnostic,
                 ),
                 CheckpointRefusal::UnsupportedGit { version } => write!(
                     formatter,
@@ -1637,11 +1659,13 @@ mod tests {
 
     use serde_json::Value;
 
+    use super::ReleaseError;
     use super::ReleasePayloadSeed;
     use super::ReleasePendingPaths;
     use super::ReleaseRetentionPlan;
     use super::integrated_release_operation;
     use super::revalidate_integrated_evidence;
+    use crate::git::CheckpointEvidenceStep;
     use crate::git::Reachability;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
@@ -1657,6 +1681,160 @@ mod tests {
     use crate::reservation::ReleaseDisposition;
     use crate::reservation::RewrittenIntegrationTrunkCommit;
     use crate::session::SessionIdentityMappingPublication;
+
+    macro_rules! checkpoint_evidence_message {
+        ($test:ident, $step:ident, $subject:literal, $diagnostic:literal, $opening:literal) => {
+            #[test]
+            fn $test() {
+                let reservation_id = ReservationId::new();
+                let failure = ReleaseError::Checkpoint {
+                    reservation_id,
+                    refusal: CheckpointEvidenceStep::$step.refusal($subject, $diagnostic),
+                };
+                assert_eq!(
+                    failure.to_string(),
+                    format!(
+                        "{} for reservation {reservation_id}: {}. The reservation remains active.",
+                        $opening, $diagnostic,
+                    ),
+                );
+            }
+        };
+    }
+
+    checkpoint_evidence_message!(
+        checkpoint_ancestry_message,
+        Ancestry,
+        "tip from base",
+        "git merge-base --is-ancestor exited 128",
+        "Cannot verify the ancestry of tip from base"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_claim_boundary_message,
+        ClaimBoundary,
+        "base",
+        "reservations A and B also start at this commit",
+        "Cannot select a claim boundary from base"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_commit_paths_message,
+        CommitPaths,
+        "base..tip",
+        "git log exited 128",
+        "Cannot read the changed paths in base..tip"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_git_version_message,
+        GitVersion,
+        "/repo",
+        "git --version returned no version",
+        "Cannot read the Git version in /repo"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_holder_head_message,
+        HolderHead,
+        "/repo/holder",
+        "the worktree registry has no resolved HEAD",
+        "Cannot read the holder HEAD at /repo/holder"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_inherited_commit_message,
+        InheritedCommit,
+        "parent A and tree B",
+        "git hash-object exited 128",
+        "Cannot write an inherited commit for parent A and tree B"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_inherited_tree_message,
+        InheritedTree,
+        "base^{tree}",
+        "git rev-parse exited 128",
+        "Cannot read the inherited tree of base^{tree}"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_kept_commit_message,
+        KeptCommit,
+        "tip",
+        "git commit expression \"tip\" does not resolve",
+        "Cannot read the kept commit tip"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_merge_bases_message,
+        MergeBases,
+        "A and B",
+        "git merge-base exited 128",
+        "Cannot read the merge bases of A and B"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_merge_conflicts_message,
+        MergeConflicts,
+        "merge and replay tree A",
+        "git merge-tree omitted conflict messages",
+        "Cannot verify merge conflict paths for merge and replay tree A"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_merge_history_message,
+        MergeHistory,
+        "tip ^base",
+        "git rev-list exited 128",
+        "Cannot read the merge history of tip ^base"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_merge_replay_message,
+        MergeReplay,
+        "tip with parents A and B",
+        "git merge-tree failed: missing object",
+        "Cannot replay merge tip with parents A and B"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_path_case_message,
+        PathCase,
+        "/repo/.git/config",
+        "invalid core.ignoreCase Boolean value: unknown",
+        "Cannot read the path case policy in /repo/.git/config"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_path_scope_message,
+        PathScope,
+        "\"bad\\xff.rs\"",
+        "invalid utf-8 sequence of 1 bytes from index 3",
+        "Cannot read the reservation scope for path \"bad\\xff.rs\""
+    );
+    checkpoint_evidence_message!(
+        checkpoint_recovery_command_message,
+        RecoveryCommand,
+        "file.rs",
+        "the path in commit tip cannot be rendered as a shell argument",
+        "Cannot render the recovery command for path file.rs"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_target_branch_message,
+        TargetBranch,
+        "refs/heads/integration",
+        "the branch is missing and the checkpoint ends at tip before HEAD",
+        "Cannot verify the checkpoint against target branch refs/heads/integration"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_tree_changes_message,
+        TreeChanges,
+        "A and B",
+        "git diff-tree exited 128",
+        "Cannot read the tree changes between A and B"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_unlanded_commit_message,
+        UnlandedCommit,
+        "tip ^base",
+        "git rev-list exited 128",
+        "Cannot read a shared unlanded commit in tip ^base"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_worktree_registry_message,
+        WorktreeRegistry,
+        "/repo",
+        "git worktree failed: missing worktree",
+        "Cannot read the worktree registry in /repo"
+    );
 
     #[test]
     fn checkpoint_paths_distinguish_fresh_observations_from_unavailable_extents()

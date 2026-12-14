@@ -7,6 +7,7 @@
 //! pending worktree operations.
 //! This root declares them and re-exports the names the rest of the crate uses.
 
+mod checkpoint_evidence;
 mod child;
 mod command;
 mod conflict;
@@ -33,6 +34,7 @@ mod worktree_operation;
 #[cfg(test)]
 mod fixture;
 
+pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
 pub(crate) use command::GitCommandOutputAvailability;
 pub(crate) use command::git_execution as execute_read_only_git;
 pub(crate) use command::with_spawn_lock;
@@ -62,6 +64,7 @@ pub(crate) use paths::first_parent_commit_paths;
 pub(crate) use paths::incursion_path_log;
 pub(crate) use paths::marked_log_records;
 pub(crate) use paths::phase_committed_path_diffs;
+pub(crate) use paths::require_checkpoint_ancestry;
 pub(crate) use paths::unlanded_commit_paths_fit;
 pub(crate) use reachability::AheadBehind;
 pub(crate) use reachability::CandidateHeadReachability;

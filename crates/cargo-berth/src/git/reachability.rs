@@ -15,6 +15,7 @@ use std::io::BufReader;
 use std::io::ErrorKind;
 use std::io::Write as _;
 use std::path::Path;
+use std::process::Output;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -765,6 +766,7 @@ pub(super) struct MergeTreeProcess {
     requests:    Sender<String>,
     responses:   Receiver<io::Result<MergeTreeRecords>>,
     diagnostics: Receiver<io::Result<Vec<u8>>>,
+    messages:    MergeTreeMessages,
 }
 
 impl MergeTreeProcess {
@@ -814,6 +816,7 @@ impl MergeTreeProcess {
             requests,
             responses,
             diagnostics: child::drain(Some(diagnostics))?,
+            messages,
         })
     }
 
@@ -840,12 +843,20 @@ impl MergeTreeProcess {
                     io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
                 ) =>
             {
-                self.child.wait(child::GIT_COMMAND_DEADLINE)?;
+                let status = self.child.wait(child::GIT_COMMAND_DEADLINE)?;
                 self.child.stop();
                 let diagnostics = self.diagnostics.recv().map_err(io::Error::other)??;
+                let stderr = String::from_utf8_lossy(&diagnostics);
+                let stderr = stderr.trim();
                 return Err(GitError::CommandFailed {
                     command: GIT_MERGE_TREE_COMMAND,
-                    stderr:  String::from_utf8_lossy(&diagnostics).trim().to_owned(),
+                    stderr:  if stderr.is_empty()
+                        && matches!(self.messages, MergeTreeMessages::Include)
+                    {
+                        status.to_string()
+                    } else {
+                        stderr.to_owned()
+                    },
                 });
             },
             Err(error) => {
@@ -869,35 +880,6 @@ impl MergeTreeProcess {
             messages: records.messages,
         })
     }
-}
-
-/// Whether Git can replay merge pairs with NUL-delimited conflict records.
-pub(super) enum CheckpointMergeSupport {
-    Available,
-    Unsupported { version: String },
-}
-
-pub(super) fn checkpoint_merge_support(root: &Path) -> io::Result<CheckpointMergeSupport> {
-    let output = command::git_output(root, ["--version"])?;
-    let version = str::from_utf8(&output.stdout)
-        .ok()
-        .and_then(|line| line.trim().strip_prefix("git version "))
-        .filter(|_| output.status.success())
-        .ok_or_else(|| io::Error::other("cannot read Git version"))?;
-    let mut components = version.split('.');
-    let (Some(major), Some(minor)) = (components.next(), components.next()) else {
-        return Err(io::Error::other("invalid Git version"));
-    };
-    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
-        return Err(io::Error::other("invalid Git version"));
-    };
-    // Git 2.39 added merge-tree --stdin. Both checkpoint replays use that protocol.
-    if (major, minor) < (2, 39) {
-        return Ok(CheckpointMergeSupport::Unsupported {
-            version: version.to_owned(),
-        });
-    }
-    Ok(CheckpointMergeSupport::Available)
 }
 
 /// Read the `merge-tree --stdin` header, path section, and optional message section.
@@ -1071,16 +1053,10 @@ pub(crate) fn reachability(
     if ancestor == descendant {
         return Ok(Reachability::Ancestor);
     }
-    let ancestor = ancestor.to_string();
-    let descendant = descendant.to_string();
-    let output = command::git_output(
+    let output = ancestry_output(
         repository_root,
-        [
-            GIT_MERGE_BASE_COMMAND,
-            GIT_IS_ANCESTOR_ARG,
-            &ancestor,
-            &descendant,
-        ],
+        &ancestor.to_string(),
+        &descendant.to_string(),
     )?;
     if output.status.success() {
         Ok(Reachability::Ancestor)
@@ -1089,6 +1065,22 @@ pub(crate) fn reachability(
     } else {
         Ok(Reachability::ObjectUnknown)
     }
+}
+
+pub(super) fn ancestry_output(
+    repository_root: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> io::Result<Output> {
+    command::git_output(
+        repository_root,
+        [
+            GIT_MERGE_BASE_COMMAND,
+            GIT_IS_ANCESTOR_ARG,
+            ancestor,
+            descendant,
+        ],
+    )
 }
 
 /// Why one target expression named no commit for candidates to be classified against.

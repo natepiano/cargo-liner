@@ -5727,16 +5727,84 @@ mod merge_extent {
     }
 
     #[test]
-    fn first_release_reports_unavailable_evidence_when_the_recorded_work_check_fails() {
-        let (repo, id, _) = checkpoint_fixture(ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT);
+    fn first_release_reports_a_failed_shared_commit_read() {
+        let (repo, id, kept_tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT);
+        let root = repo.root();
+        let trunk = repo.git_stdout(root, &["rev-parse", "main"]);
+        let later_start = repo.git_stdout(root, &["rev-parse", &format!("{kept_tip}^")]);
+        let events_before = events(root).len();
+        let release = checkpoint_release_with_git_fixture(
+            &repo,
+            &id,
+            "*' rev-list --max-count=1 '*",
+            "printf '%s\\n' 'fatal: fixture revision walk failed' >&2; exit 128",
+        );
+        assert_unavailable_checkpoint_evidence(
+            &release,
+            &format!(
+                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list exited 128: fatal: fixture revision walk failed. The reservation remains active."
+            ),
+        );
+        assert_no_checkpoint_or_release_after(root, events_before);
+    }
+
+    #[test]
+    fn first_release_reports_a_failed_merge_history_read_without_stderr() {
+        let (repo, id, tip) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+        let root = repo.root();
+        let start = repo.git_stdout(root, &["rev-parse", &format!("{tip}^")]);
+        let trunk = repo.git_stdout(root, &["rev-parse", "main"]);
+        let events_before = events(root).len();
+        let release = checkpoint_release_with_git_fixture(
+            &repo,
+            &id,
+            "*' rev-list --topo-order --reverse --no-commit-header '*",
+            "exit 128",
+        );
+        assert_unavailable_checkpoint_evidence(
+            &release,
+            &format!(
+                "Cannot read the merge history of {tip} ^{start} ^{trunk} for reservation {id}: git rev-list exited 128. The reservation remains active."
+            ),
+        );
+        assert_no_checkpoint_or_release_after(root, events_before);
+    }
+
+    #[test]
+    fn first_release_reports_an_unreadable_path_from_git_log() {
+        let (repo, id, tip) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
+        let root = repo.root();
+        let parent = repo.git_stdout(root, &["rev-parse", &format!("{tip}^")]);
+        let events_before = events(root).len();
+        let release = checkpoint_release_with_git_fixture(
+            &repo,
+            &id,
+            "*' log '*' --first-parent '*",
+            &format!(
+                "printf '\\000cargo-berth-range-commit\\000{tip}\\000{parent}\\000\\nbad\\377.rs\\000'; exit 0"
+            ),
+        );
+        assert_unavailable_checkpoint_evidence(
+            &release,
+            &format!(
+                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: invalid utf-8 sequence of 1 bytes from index 3. The reservation remains active."
+            ),
+        );
+        assert_no_checkpoint_or_release_after(root, events_before);
+    }
+
+    fn checkpoint_release_with_git_fixture(
+        repo: &IntegrationRepository,
+        id: &str,
+        pattern: &str,
+        script: &str,
+    ) -> Output {
         let wrapper = tempdir().expect("the Git wrapper directory should exist");
         let executable = wrapper.path().join("git");
         fs::write(
             &executable,
-            concat!(
-                "#!/bin/sh\n",
-                "case \" $* \" in *' rev-list --max-count=1 '*) exit 128 ;; esac\n",
-                "exec \"$CARGO_BERTH_TEST_REAL_GIT\" \"$@\"\n",
+            format!(
+                "#!/bin/sh\ncase \" $* \" in {pattern}) {script} ;; esac\nexec \"$CARGO_BERTH_TEST_REAL_GIT\" \"$@\"\n"
             ),
         )
         .expect("the Git wrapper should write");
@@ -5747,9 +5815,8 @@ mod merge_extent {
             std::iter::once(wrapper.path().to_owned()).chain(std::env::split_paths(&original_path)),
         )
         .expect("the test PATH should join");
-        let event_count = events(repo.root()).len();
-        let release = berth_command(BERTH)
-            .args(["release", &id, "--json"])
+        berth_command(BERTH)
+            .args(["release", id, "--json"])
             .current_dir(repo.recorded_lane(CHECKPOINT_LANE))
             .env("PATH", path)
             .env("CARGO_BERTH_TEST_REAL_GIT", real_git())
@@ -5757,20 +5824,18 @@ mod merge_extent {
             .env_remove("CARGO_BERTH_SESSION_ID")
             .env_remove("CARGO_BERTH_BYPASS")
             .output()
-            .expect("cargo-berth should run");
-        let response = json(&release);
+            .expect("cargo-berth should run")
+    }
+
+    #[track_caller]
+    fn assert_unavailable_checkpoint_evidence(release: &Output, message: &str) {
+        let response = json(release);
         assert_eq!(release.status.code(), Some(5), "{response}");
-        assert_eq!(
-            response["message"],
-            format!(
-                "Cannot read the evidence needed to prove a separate checkpoint for reservation {id}. The reservation remains active."
-            )
-        );
+        assert_eq!(response["message"], message);
         assert!(
             response["payload"]["checkpoint_ownership"].is_null(),
             "{response}"
         );
-        assert_no_checkpoint_or_release_after(repo.root(), event_count);
     }
 
     #[test]
@@ -5843,7 +5908,15 @@ mod merge_extent {
                 .status
                 .success()
         );
-        assert_first_release_stays_active(&repo, &id);
+        let events_before = events(repo.root()).len();
+        let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_unavailable_checkpoint_evidence(
+            &release,
+            &format!(
+                "Cannot read the kept commit {kept_tip} for reservation {id}: git commit expression \"{kept_tip}\" does not resolve. The reservation remains active."
+            ),
+        );
+        assert_no_checkpoint_or_release_after(repo.root(), events_before);
     }
 
     #[test]
