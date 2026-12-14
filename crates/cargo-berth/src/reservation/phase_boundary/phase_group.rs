@@ -60,21 +60,33 @@ impl<'claim> PhaseGroup<'claim> {
         if checkout_claims.is_empty() {
             return group;
         }
-        let selections = coordination_events
+        let worktree_events = coordination_events
             .iter()
             .rev()
-            .filter(|event| event.actor.worktree == reservation.actor().worktree)
-            .filter_map(reservation_session);
+            .filter(|event| event.actor.worktree == reservation.actor().worktree);
+        let claimed_units: HashMap<_, _> = worktree_events
+            .clone()
+            .filter(|event| matches!(event.operation, JournalOperation::Claim { .. }))
+            .filter_map(reservation_session)
+            .map(|(id, session)| (id, session::unit_part(session.as_str())))
+            .collect();
+        let selections = worktree_events.filter_map(reservation_session);
         let Some(session) = selections
             .clone()
             .find_map(|(id, session)| (id == reservation.id()).then_some(session))
         else {
             return group;
         };
-        let unit = session::unit_part(session.as_str());
+        let units = [
+            Some(session::unit_part(session.as_str())),
+            claimed_units.get(&reservation.id()).copied(),
+        ];
         for (reservation_id, claim_session) in selections {
+            let selected_unit = session::unit_part(claim_session.as_str());
+            let claimed_unit = claimed_units.get(&reservation_id).copied();
             if let Some(claim) = checkout_claims.remove(&reservation_id)
-                && session::unit_part(claim_session.as_str()) == unit
+                && (units.contains(&Some(selected_unit))
+                    || claimed_unit.is_some_and(|unit| units.contains(&Some(unit))))
             {
                 group.members.push(claim);
                 // Activity can resume an earlier active claim in the same session.
