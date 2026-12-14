@@ -16,6 +16,10 @@ use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::tickets::StoredTicket;
 use crate::queue::reply::TicketKind;
 
+#[cfg(test)]
+#[path = "sync_tests.rs"]
+mod tests;
+
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum MainChanges {
