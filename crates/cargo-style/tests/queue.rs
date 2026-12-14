@@ -220,6 +220,36 @@ fn queue_releases_an_old_held_verdict_for_a_new_rule_body() -> TestResult<()> {
     compare_group("held-judgment-rule-change")
 }
 
+#[test]
+fn queue_reissues_waived_cells_when_their_file_or_rule_changes() -> TestResult<()> {
+    compare_group("waived-inputs")
+}
+
+#[test]
+fn queue_reissues_a_judgment_when_its_named_read_changes() -> TestResult<()> {
+    compare_group("named-reads")
+}
+
+#[test]
+fn queue_uses_the_latest_clean_judgment_after_an_older_hold() -> TestResult<()> {
+    compare_group("latest-clean")
+}
+
+#[test]
+fn queue_ignores_waived_findings_beside_open_proposals() -> TestResult<()> {
+    compare_group("waived-and-filed")
+}
+
+#[test]
+fn queue_reissues_a_held_cell_with_only_final_findings() -> TestResult<()> {
+    compare_group("only-final-findings")
+}
+
+#[test]
+fn queue_excludes_widened_paths_and_rename_references_held_by_peers() -> TestResult<()> {
+    compare_group("widened-and-reference-paths")
+}
+
 /// The cell projection is stored, served on a hit and replaced when it is damaged or an input
 /// changes.
 #[test]
