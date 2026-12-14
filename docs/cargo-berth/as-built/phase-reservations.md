@@ -96,10 +96,9 @@ A full checkpoint drift for phase B can see phase A's last commit inside B's pha
 
 ### Release beside an active sibling
 
-`PhaseGroup` (`src/reservation/phase_boundary/phase_group.rs`) groups claims
-in one worktree by `unit_part`. It uses each reservation's latest claim or
-explicit session selection in that worktree. A director's selected reservation
-can join the group.
+`PhaseGroup` (`src/reservation/phase_boundary/phase_group.rs`) groups claims in one worktree when they share a unit part.
+For each claim, it uses the session recorded at the claim and the session from its latest explicit selection, if present.
+A director's selection can add a shared unit part.
 
 `first_checkpoint_tip` (`src/reservation/phase_boundary/checkpoint.rs`) selects the tip that a first release protects. `same_checkout_checkpoint_tip` uses claim heads to select the range. It skips group members when it selects a boundary or checks for pending work. Each group member records its own checkpoint and can record the same protected tip as another member.
 
