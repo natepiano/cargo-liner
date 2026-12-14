@@ -624,7 +624,8 @@ def state_value(case: Case) -> None:
     _ = state_path.write_text(json.dumps(state), encoding="utf-8")
 
 
-def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun | None = None) -> dict[str, object]:
+def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun | None = None,
+           check_resume: bool = False) -> dict[str, object]:
     state_value(case)
     reference = case.fixture.root / "reference"
     repo = reference / "repo"
@@ -690,6 +691,14 @@ def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun
             outcome = outcome_value(result, repo, database, before, phases)
         finally:
             sys.setprofile(previous)
+        if check_resume:
+            saved_plan = plan.read_bytes()
+            saved_projection = run_projection(repo, database, decision)
+            with patch.object(berth_board, "read_board", return_value=case.selection.board):
+                resumed = style_plan._next_phase(UNIT_NAME, plan, repo, style_plan.NoWorkerDispatch())
+            assert isinstance(resumed, style_plan.Resumed) and resumed.ticket_id == outcome["ticket"]["id"], resumed
+            assert plan.read_bytes() == saved_plan, plan
+            assert run_projection(repo, database, decision) == saved_projection, resumed
     after = run_projection(repo, database, decision)
     notes = effects.notes(repo, output.getvalue(), decision)
     assert outcome["status"] == expected, (case.fixture.root.name, outcome, effects.values, notes)
@@ -1118,6 +1127,118 @@ def names_style_merge_then_sync(root: Path, unit: str) -> list[dict[str, object]
             assert not reply["after"]["tickets"], reply
         replies.append(reply)
     return replies
+
+
+def judged_names_case(root: Path, unit: str, name: str) -> tuple[Case, str, str]:
+    case = Case(fixture(root, name), unit)
+    rule = case.fixture.read_rule(scope="crate")
+    for path in (KEEP, OTHER):
+        case.fixture.write(path, SOURCE)
+    base = case.start()
+    return case, rule, base
+
+
+def assert_names_read(reply: dict[str, object], rule: str, base: str, files: list[str]) -> None:
+    ticket = reply["outcome"]["ticket"]
+    assert (ticket["kind"], ticket["base"], ticket["files"], ticket["rules"]) == ("read", base, files, [rule]), reply
+
+
+def names_wait_for_style_and_unit_sync(root: Path, unit: str) -> list[dict[str, object]]:
+    replies = []
+    for stage in ("style-behind", "style-only", "unit-synced"):
+        case, rule, base = judged_names_case(root, unit, f"names-style-catchup-{stage}")
+        for path in (KEEP, OTHER):
+            case.fixture.judgment(rule, path, base)
+        synced = case.main_change(OTHER)
+        case.sync(synced)
+        if stage != "style-behind":
+            _ = git(case.repo, "branch", "-f", STYLE, synced)
+        if stage == "unit-synced":
+            _ = git(case.repo, "merge", "-q", "--ff-only", STYLE)
+            reply = select(case, "selected")
+            assert_names_read(reply, rule, synced, [KEEP, OTHER])
+        elif stage == "style-only":
+            case.wait_for_sync()
+            reply = select(case, "unit_needs_synced_tip")
+            assert reply["outcome"]["synced_tip"] == synced, reply
+            assert not reply["after"]["sync_waits"] and not reply["after"]["tickets"], reply
+        else:
+            _ = git(case.repo, "merge", "-q", "--ff-only", STYLE)
+            assert git(case.repo, "rev-parse", "HEAD") == base
+            reply = select(case, "sync_wait")
+            assert reply["after"]["sync_waits"] == [unit] and not reply["after"]["tickets"], reply
+        replies.append(reply)
+    return replies
+
+
+def names_require_synced_tip_when_branches_diverge(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule, base = judged_names_case(root, unit, "names-diverged")
+    for path in (KEEP, OTHER):
+        case.fixture.judgment(rule, path, base)
+    case.fixture.write("notes.txt", "A change on the unit branch.\n")
+    unit_tip = case.fixture.commit("Change the unit branch")
+    synced = case.main_change(OTHER)
+    _ = git(case.repo, "branch", "-f", STYLE, synced)
+    assert git(case.repo, "merge-base", unit_tip, synced) == base
+    case.sync(synced)
+    reply = select(case, "unit_needs_synced_tip")
+    assert (reply["outcome"]["unit_tip"], reply["outcome"]["synced_tip"]) == (unit_tip, synced), reply
+    assert not reply["after"]["tickets"], reply
+    return [reply]
+
+
+def names_reissue_after_crate_inputs_change_at_the_unit_tip(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule, base = judged_names_case(root, unit, "names-unit-inputs-changed")
+    case.fixture.judgment(rule, OTHER, base)
+    notes = "crates/alpha/README.md"
+    case.fixture.write(notes, "Read by the crate judgment.\n")
+    judged = case.fixture.commit("Record the inputs before judgment")
+    case.fixture.judgment(rule, KEEP, judged)
+    _ = git(case.repo, "switch", "-q", STYLE)
+    _ = git(case.repo, "merge", "-q", "--ff-only", BRANCH)
+    case.fixture.write(OTHER, "fn changed_on_style() {}\n")
+    _ = case.fixture.commit("Change another input on style")
+    _ = git(case.repo, "switch", "-q", BRANCH)
+    case.fixture.write(notes, "The unit changed an input after the judgment.\n")
+    unit_tip = case.fixture.commit("Change the judged crate input")
+
+    reply = select(case, "selected")
+    assert_names_read(reply, rule, unit_tip, [KEEP])
+    return [reply]
+
+
+def names_reissue_judgment_outside_unit_tip(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule, base = judged_names_case(root, unit, "names-judgment-outside-unit")
+    case.fixture.judgment(rule, OTHER, base)
+    _ = git(case.repo, "switch", "-q", STYLE)
+    case.fixture.write("notes.txt", "Only the style branch has these notes.\n")
+    judged = case.fixture.commit("Change an input outside the crate on style")
+    case.fixture.judgment(rule, KEEP, judged)
+    case.fixture.write(OTHER, "fn changed_after_judgment() {}\n")
+    _ = case.fixture.commit("Make the style judgment stale")
+    _ = git(case.repo, "switch", "-q", BRANCH)
+    assert git(case.repo, "merge-base", judged, BRANCH) == base
+
+    reply = select(case, "selected")
+    assert_names_read(reply, rule, base, [KEEP])
+    return [reply]
+
+
+def names_reissue_judgment_outside_style_tip(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule, _ = judged_names_case(root, unit, "names-judgment-outside-style")
+    synced = case.main_change(OTHER)
+    _ = git(case.repo, "branch", "-f", STYLE, synced)
+    _ = git(case.repo, "merge", "-q", "--ff-only", STYLE)
+    case.sync(synced)
+    case.fixture.judgment(rule, OTHER, synced)
+    case.fixture.write("notes.txt", "Only the unit branch has these notes.\n")
+    judged = case.fixture.commit("Change an input outside the crate in the unit")
+    case.fixture.judgment(rule, KEEP, judged)
+    assert git(case.repo, "merge-base", judged, STYLE) == synced
+
+    reply = select(case, "selected")
+    assert_names_read(reply, rule, judged, [KEEP])
+    return [reply]
 
 
 def names_sync_without_style_branch(root: Path, unit: str) -> list[dict[str, object]]:
@@ -1689,6 +1810,186 @@ def queued_structure_decision_case(root: Path, unit: str) -> list[dict[str, obje
     assert reply["outcome"]["ticket"]["kind"] == "structure", reply
     assert_effects(reply, "ticket_assign")
     assert reply["after"]["findings"][finding.finding_id]["state"] == "filed", reply
+    return [reply]
+
+
+def unreadable_candidate_keeps_checkpoint_wait(root: Path, unit: str) -> list[dict[str, object]]:
+    case = Case(fixture(root, "unreadable-candidate-for-checkpoint"), unit)
+    case.limit = 2
+    rule = case.fixture.read_rule()
+    outside = "tools/unowned.rs"
+    case.fixture.write(KEEP, SOURCE)
+    case.fixture.write(outside, "fn tool() {}\n")
+    _ = case.start()
+    checkpoint = case.checkpoint("1", KEEP, rule)
+    case.queue("2", outside, rule)
+    reply = select(case, "merge_wait", reason=f"unknown crate for {outside}")
+    assert reply["outcome"]["checkpoint"] == checkpoint, reply
+    assert reply["outcome"]["ticket"] == "1", reply
+    assert reply["after"]["tickets"] == reply["before"]["tickets"], reply
+    assert reply["after"]["tickets"]["2"]["state"] == "queued", reply
+    return [reply]
+
+
+def build_turn_reads_after_a_sync_wait(root: Path, unit: str) -> list[dict[str, object]]:
+    replies = []
+    for later_busy in (False, True):
+        case = Case(fixture(root, f"build-turn-after-sync-{later_busy}", ("alpha", "beta")), unit)
+        case.use("modules")
+        structure = case.fixture.rule("structure", "tier: D\nfamily: modules\ninput_scope: file")
+        rule = case.fixture.read_rule("read", "modules")
+        for path in (KEEP, OTHER, BETA_FILE):
+            case.fixture.write(path, SOURCE)
+        tip = case.start()
+        for path in (KEEP, OTHER, BETA_FILE):
+            case.fixture.judgment(structure, path, tip)
+        _, (finding,) = write_decision(case, rule, tip, (FindingInput(OTHER, 1, SOURCE.strip()),))
+        with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+            ledger.ticket_add("7", unit, "structure", "modules", ALPHA, [KEEP], [structure],
+                              cells=((structure, KEEP),))
+            ledger.ticket_assign("7", BRANCH)
+            ledger.ticket_drop("7")
+        _ = case.main_change(KEEP)
+        case.selection = replace(case.selection, board=case.board(OTHER, BETA_FILE) if later_busy else case.board(OTHER))
+        if later_busy:
+            reply = select(case, "sync_wait", reason=f"main touched {KEEP}", decision=DecisionRun())
+            assert reply["after"]["tickets"] == reply["before"]["tickets"], reply
+        else:
+            reply = select(case, "selected", decision=DecisionRun())
+            ticket = reply["outcome"]["ticket"]
+            assert (ticket["kind"], ticket["files"]) == ("read", [BETA_FILE]), reply
+        assert reply["after"]["findings"][finding.finding_id]["build_ticket"] == "", reply
+        replies.append(reply)
+    return replies
+
+
+def structure_ignores_unsynced_source_changes(root: Path, unit: str) -> list[dict[str, object]]:
+    case = Case(fixture(root, "blocking-structure-with-unsynced-source", ("alpha", "beta")), unit)
+    case.use("modules")
+    case.selection = replace(case.selection, family_scopes={"modules": AllCrates(), "values": AllCrates()})
+    structure = case.fixture.rule("structure", "tier: D\nfamily: modules\ninput_scope: file")
+    values = case.fixture.read_rule("values", "values")
+    for path in (KEEP, OTHER, BETA_FILE):
+        case.fixture.write(path, SOURCE)
+    tip = case.start()
+    _ = write_decision(case, structure, tip, (FindingInput(BETA_FILE, 1, SOURCE.strip()),))
+    for path in (OTHER, BETA_FILE):
+        case.fixture.judgment(values, path, tip)
+        case.fixture.judgment(structure, path, tip)
+    _ = case.main_change(KEEP)
+    case.fixture.write(KEEP, "fn changed_in_unit() {}\n")
+    _ = case.fixture.commit("Change the same source in the unit")
+
+    reply = select(case, "selected", decision=DecisionRun())
+    ticket = reply["outcome"]["ticket"]
+    assert (ticket["kind"], ticket["family"], ticket["files"], ticket["cells"]) == (
+        "structure", "modules", [KEEP], [[structure, KEEP]],
+    ), reply
+    assert reply["before"]["findings"] == reply["after"]["findings"], reply
+    return [reply]
+
+
+def reserved_structure_refills_once(root: Path, unit: str) -> list[dict[str, object]]:
+    case = Case(fixture(root, "reserved-structure-replacement"), unit)
+    case.use("names", "modules", scope=PilotCrates(frozenset({ALPHA})))
+    structure = case.fixture.rule("structure", "tier: D\nfamily: modules\ninput_scope: file")
+    _ = case.fixture.read_rule()
+    for path in (KEEP, OTHER):
+        case.fixture.write(path, SOURCE)
+    _ = case.start()
+    case.selection = replace(case.selection, board=case.board(KEEP))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("1", unit, "structure", "modules", ALPHA, [KEEP], [structure],
+                          cells=((structure, KEEP),))
+    first = select(case, "selected", check_resume=True)
+    ticket = first["outcome"]["ticket"]
+    assert (ticket["kind"], ticket["family"], ticket["files"]) == ("structure", "modules", [OTHER]), first
+    assert first["after"]["tickets"]["1"]["state"] == "dropped", first
+    assert first["after"]["tickets"][ticket["id"]]["state"] == "assigned", first
+
+    resumed = Case(fixture(root, "reserved-structure-resume"), unit)
+    resumed.use("names", "modules", scope=PilotCrates(frozenset({ALPHA})))
+    resumed.selection = replace(resumed.selection, board=resumed.board(KEEP))
+    _ = shutil.copytree(case.repo, resumed.repo, dirs_exist_ok=True)
+    reference = case.fixture.root / "reference"
+    with (closing(sqlite3.connect(reference / "state/repo/ledger.sqlite")) as source,
+          closing(sqlite3.connect(resumed.fixture.database)) as destination):
+        source.backup(destination)
+    second = select(resumed, "resume")
+    assert second["outcome"]["ticket"] == ticket["id"], second
+    assert second["before"] == second["after"], second
+    assert effect_kinds(second) == ["clear_sync_wait"], second
+    return [first, second]
+
+
+def queue_file_move(case: Case, identity: str, rule: str, tip: str, family: str) -> str:
+    probe = source_path(ALPHA, "probe")
+    info = FindingInput(probe, 1, SOURCE.strip(), "rename", "module", "Rename probe.rs to frame_log.rs.")
+    issue, (finding,) = write_decision(case, rule, tip, (info,))
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add(identity, case.unit, "proposal", family, ALPHA, [probe], [rule],
+                          proposal=str(issue), finding_ids=(finding.finding_id,))
+    return finding.finding_id
+
+
+def queued_proposal_waits_for_unreadable_main(root: Path, unit: str) -> list[dict[str, object]]:
+    case, rule = decision_case(root, unit, "queued-proposal-unreadable-main", source="mod probe;\n")
+    case.fixture.write(source_path(ALPHA, "probe"), SOURCE)
+    case.fixture.write(OTHER, "fn unchanged_before_main() {}\n")
+    tip = case.start()
+    _ = queue_file_move(case, "7", rule, tip, "names")
+    main = case.main_change(OTHER)
+    blob = git(case.repo, "rev-parse", f"{main}:{OTHER}")
+    (case.repo / ".git/objects" / blob[:2] / blob[2:]).unlink()
+    state_value(case)
+    return [{
+        "name": case.fixture.root.name, "unit": unit, "expectation": "sync_wait",
+        "reason_prefix": f"proposal {ALPHA}: touched set unknown: cannot read selected footprint at main: ",
+    }]
+
+
+def uncertain_queued_proposal_allows_structure(root: Path, unit: str) -> list[dict[str, object]]:
+    case = Case(fixture(root, "structure-with-uncertain-queued-proposal", ("alpha", "beta")), unit)
+    case.use("modules")
+    case.limit = 2
+    rule = case.fixture.read_rule("build", "modules")
+    structure = case.fixture.regex_rule("structure", "D", "modules", "structure_marker")
+    probe = source_path(ALPHA, "probe")
+    checkpoint_path = source_path(BETA, "checkpoint")
+    case.fixture.write(KEEP, "mod probe;\n")
+    case.fixture.write(probe, SOURCE)
+    case.fixture.write(checkpoint_path, "fn checkpointed() {}\n")
+    case.fixture.write(BETA_FILE, "fn structure_marker() {}\n")
+    tip = case.start()
+    for path in (KEEP, probe):
+        case.fixture.judgment(structure, path, tip)
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        ledger.ticket_add("1", unit, "structure", "modules", BETA, [checkpoint_path], [structure],
+                          cells=((structure, checkpoint_path),))
+        ledger.ticket_assign("1", BRANCH)
+        _ = ledger.ticket_base("1")
+        pin = ledger.ticket_get("1")["rule_blobs"][structure]
+        ledger.record(structure, checkpoint_path, tip, pin, "clean", ticket="1", worker="fixture",
+                      input_scope=style_ledger.DeclaredInputScope.RULE)
+        ledger.ticket_checkpoint("1", tip)
+    finding_id = queue_file_move(case, "2", rule, tip, "modules")
+    _ = git(case.repo, "switch", "-q", "main")
+    case.fixture.write(KEEP, '#[path = r"probe.rs"] mod probe;\n')
+    main = case.fixture.commit("Change the module path attribute on main")
+    _ = git(case.repo, "switch", "-q", BRANCH)
+    with style_ledger.Ledger(case.repo, case.fixture.database) as ledger:
+        finding, = ledger.named_held((finding_id,))
+        unit_edits = style_plan.EditedFiles(case.repo, ledger, style_plan.UnitBranchTip(tip))
+        main_edits = style_plan.EditedFiles(case.repo, ledger, style_plan.UnitBranchTip(main), style_plan.FootprintRole.MAIN)
+        assert unit_edits.uncertain(finding) == ()
+        assert main_edits.uncertain(finding) == (KEEP,)
+    reply = select(case, "selected", decision=DecisionRun())
+    ticket = reply["outcome"]["ticket"]
+    assert (ticket["kind"], ticket["files"]) == ("structure", [BETA_FILE]), reply
+    assert reply["after"]["tickets"]["2"] == reply["before"]["tickets"]["2"], reply
+    assert reply["after"]["findings"][finding_id] == reply["before"]["findings"][finding_id], reply
+    assert "start" not in effect_kinds(reply), reply
+    assert reply["after"]["tickets"]["1"] == reply["before"]["tickets"]["1"], reply
     return [reply]
 
 
@@ -2646,6 +2947,55 @@ def decision_batch_cases(root: Path, unit: str, names: tuple[str, ...]) -> list[
     return replies
 
 
+def fills_one_rule_across_decisions(root: Path, unit: str) -> list[dict[str, object]]:
+    case = Case(fixture(root, "same-rule-batch-with-exclusions"), unit)
+    rule = case.fixture.read_rule()
+    _ = case.fixture.regex_rule("types", "B", "types", "Ranked")
+    case.selection = replace(case.selection, family_scopes={"names": AllCrates(), "types": AllCrates()})
+    sources = {
+        "first": "First", "ready": "Ready", "judged": "Judged", "unsynced": "Unsynced",
+        "ranked": "Ranked", "busy": "Busy", "gone": "Gone",
+    }
+    paths = {name: source_path(ALPHA, name) for name in sources}
+    for name, declaration in sources.items():
+        case.fixture.write(paths[name], DECLARATION.replace("Parent", declaration))
+    tip = case.start()
+    findings = {}
+    issues = {}
+    for name in sources:
+        issue, (finding,) = write_decision(case, rule, tip, (FindingInput(paths[name], 2, "old: u32,"),),
+                                           name="00-first" if name == "first" else name)
+        findings[name] = finding.finding_id
+        issues[name] = issue
+    judged = paths["judged"]
+    synced = advance_tip(case, {judged: "// The declaration was read again.\n" + DECLARATION.replace("Parent", "Judged")},
+                         (paths["gone"],))
+    case.fixture.judgment(rule, judged, synced)
+    case.fixture.write(paths["unsynced"], DECLARATION.replace("Parent", "ChangedInUnit"))
+    _ = case.fixture.commit("Change a decision file in the unit only")
+    case.selection = replace(case.selection, board=case.board(paths["busy"]))
+    case.set_rule_link_origin()
+
+    reply = select(case, "selected", decision=DecisionRun())
+    ticket = reply["outcome"]["ticket"]
+    kept = ("first", "ready", "judged")
+    assert (ticket["kind"], ticket["proposal"], ticket["files"], ticket["finding_ids"]) == (
+        "proposal", str(issues["first"]), sorted(paths[name] for name in kept),
+        sorted(findings[name] for name in kept),
+    ), reply
+    assert_effects(reply, "waive", "close")
+    assert_note(reply, f"{paths['busy']} busy")
+    assert_note(reply, "not in the synced tip")
+    assert {"kind": "rank_wait", "path": paths["ranked"], "higher_family": "types"} in reply["notes"], reply
+    for name in ("busy", "ranked", "unsynced"):
+        row = reply["after"]["findings"][findings[name]]
+        assert (row["state"], row["build_ticket"]) == ("filed", ""), reply
+    assert reply["after"]["findings"][findings["gone"]]["state"] == "waived", reply
+    assert effect_kinds(reply).count("ticket_assign") == 1, reply
+    assert effect_kinds(reply).count("start") == len(kept), reply
+    return [reply]
+
+
 def secondary_rule_case(root: Path, unit: str) -> list[dict[str, object]]:
     case, primary = decision_case(root, unit, "secondary-rule-on-primary-file")
     case.fixture.write(OTHER, SOURCE)
@@ -3287,6 +3637,18 @@ SPLIT_ORACLE_GROUPS = {
     "sync-second-board": partial(sync_cases, names=("second-board",)),
     "modules-style-merge": modules_style_merge,
     "names-style-merge-then-sync": names_style_merge_then_sync,
+    "names-wait-for-style-and-unit-sync": names_wait_for_style_and_unit_sync,
+    "names-synced-tip-with-diverged-branches": names_require_synced_tip_when_branches_diverge,
+    "names-reissue-after-unit-crate-inputs-change": names_reissue_after_crate_inputs_change_at_the_unit_tip,
+    "names-reissue-judgment-outside-unit": names_reissue_judgment_outside_unit_tip,
+    "names-reissue-judgment-outside-style": names_reissue_judgment_outside_style_tip,
+    "unreadable-candidate-checkpoint": unreadable_candidate_keeps_checkpoint_wait,
+    "build-turn-read-after-sync": build_turn_reads_after_a_sync_wait,
+    "blocking-structure-unsynced": structure_ignores_unsynced_source_changes,
+    "reserved-structure-refill-once": reserved_structure_refills_once,
+    "queued-proposal-unreadable-main": queued_proposal_waits_for_unreadable_main,
+    "structure-after-uncertain-queued-proposal": uncertain_queued_proposal_allows_structure,
+    "same-rule-batch-exclusions": fills_one_rule_across_decisions,
     "names-sync-without-style-branch": names_sync_without_style_branch,
     "idle-structure": partial(idle_cases, names=("structure-wait",)),
     "idle-style-branch": partial(idle_cases, names=("merge-style", "unit-needs-tip")),
