@@ -145,6 +145,81 @@ fn queue_ignores_current_cells_of_another_family_in_structure_ranking() -> TestR
     compare_group("current-other-family")
 }
 
+#[test]
+fn queue_blocks_a_read_for_a_filed_higher_rank_finding() -> TestResult<()> {
+    compare_group("rank-after-judgment")
+}
+
+#[test]
+fn queue_blocks_names_with_structure_judged_at_the_unit_tip() -> TestResult<()> {
+    compare_group("stale-structure-at-base")
+}
+
+#[test]
+fn queue_keeps_only_pending_structure_pairs_after_manifest_judgment() -> TestResult<()> {
+    compare_group("pending-structure-pairs")
+}
+
+#[test]
+fn queue_reissues_a_held_cell_after_its_rule_is_restored() -> TestResult<()> {
+    compare_group("restored-rule-body")
+}
+
+#[test]
+fn queue_leaves_names_eligible_beside_unchanged_held_structure() -> TestResult<()> {
+    compare_group("held-structure")
+}
+
+#[test]
+fn queue_releases_a_held_cell_when_its_file_changes() -> TestResult<()> {
+    compare_group("edited-held-file")
+}
+
+#[test]
+fn queue_holds_a_cell_only_if_every_finding_has_an_open_proposal() -> TestResult<()> {
+    compare_group("all-findings-filed")
+}
+
+#[test]
+fn queue_retains_partial_structure_sites_then_allows_family_reads() -> TestResult<()> {
+    compare_group("partial-structure")
+}
+
+#[test]
+fn queue_keeps_pending_structure_pairs_after_a_names_assignment() -> TestResult<()> {
+    compare_group("names-assigned")
+}
+
+#[test]
+fn queue_counts_only_names_cells_in_the_names_pilot_scope() -> TestResult<()> {
+    compare_group("structure-pilot")
+}
+
+#[test]
+fn queue_ignores_structure_pressure_from_a_family_without_a_unit() -> TestResult<()> {
+    compare_group("missing-family")
+}
+
+#[test]
+fn queue_keeps_stale_read_order_after_excluding_structure() -> TestResult<()> {
+    compare_group("ordinary-order-after-structure")
+}
+
+#[test]
+fn queue_skips_a_cell_after_its_ticket_checkpoint_restamps_the_verdict() -> TestResult<()> {
+    compare_group("checkpoint-owned-edits")
+}
+
+#[test]
+fn queue_reissues_a_cell_after_an_outside_change_before_checkpoint() -> TestResult<()> {
+    compare_group("checkpoint-outside-edit")
+}
+
+#[test]
+fn queue_releases_an_old_held_verdict_for_a_new_rule_body() -> TestResult<()> {
+    compare_group("held-judgment-rule-change")
+}
+
 /// The cell projection is stored, served on a hit and replaced when it is damaged or an input
 /// changes.
 #[test]
