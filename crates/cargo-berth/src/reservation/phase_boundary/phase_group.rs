@@ -7,7 +7,6 @@ use super::checkpoint;
 use crate::git;
 use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRefusal;
-use crate::git::Reachability;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::JournalEvent;
@@ -125,15 +124,9 @@ impl<'claim> PhaseGroup<'claim> {
         if range.start == range.tip {
             return Ok(());
         }
-        match git::reachability(repository_root, range.start, range.tip) {
-            Ok(Reachability::Ancestor) => {},
-            Ok(Reachability::NotAncestor | Reachability::ObjectUnknown) | Err(_) => {
-                return Err(CheckpointRefusal::UnavailableEvidence);
-            },
-        }
+        git::require_checkpoint_ancestry(repository_root, range.start, range.tip)?;
         let assess = |path: &[u8]| {
-            let scope =
-                checkpoint::file_scope(path).ok_or(CheckpointRefusal::UnavailableEvidence)?;
+            let scope = checkpoint::file_scope(path)?;
             if matches!(proof, CheckpointScopeProof::RequireOwnership { .. })
                 && !self.owns_scope(&scope, path_case)
             {
