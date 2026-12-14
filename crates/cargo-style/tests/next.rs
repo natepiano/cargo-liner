@@ -119,6 +119,9 @@ enum ExpectedResult {
     OutcomeOnly {
         outcome: Value,
     },
+    SyncWait {
+        reason_prefix: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -539,6 +542,66 @@ fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
 #[test]
 fn next_assigns_stale_names_after_the_unit_merges_style_and_syncs() -> TestResult<()> {
     compare_group("names-style-merge-then-sync")
+}
+
+#[test]
+fn next_fault_wait_for_style_and_unit_sync() -> TestResult<()> {
+    compare_group("names-wait-for-style-and-unit-sync")
+}
+
+#[test]
+fn next_fault_require_synced_tip_when_branches_diverge() -> TestResult<()> {
+    compare_group("names-synced-tip-with-diverged-branches")
+}
+
+#[test]
+fn next_fault_reissue_after_crate_inputs_change_at_the_unit_tip() -> TestResult<()> {
+    compare_group("names-reissue-after-unit-crate-inputs-change")
+}
+
+#[test]
+fn next_fault_reissue_judgment_outside_unit_tip() -> TestResult<()> {
+    compare_group("names-reissue-judgment-outside-unit")
+}
+
+#[test]
+fn next_fault_reissue_judgment_outside_style_tip() -> TestResult<()> {
+    compare_group("names-reissue-judgment-outside-style")
+}
+
+#[test]
+fn next_fault_unreadable_candidate_keeps_checkpoint_wait() -> TestResult<()> {
+    compare_group("unreadable-candidate-checkpoint")
+}
+
+#[test]
+fn next_fault_build_turn_reads_after_a_sync_wait() -> TestResult<()> {
+    compare_group("build-turn-read-after-sync")
+}
+
+#[test]
+fn next_fault_structure_ignores_unsynced_source_changes() -> TestResult<()> {
+    compare_group("blocking-structure-unsynced")
+}
+
+#[test]
+fn next_fault_reserved_structure_refills_once() -> TestResult<()> {
+    compare_group("reserved-structure-refill-once")
+}
+
+#[test]
+fn next_fault_fills_one_rule_across_decisions() -> TestResult<()> {
+    compare_group("same-rule-batch-exclusions")
+}
+
+#[test]
+fn next_fault_queued_proposal_waits_for_unreadable_main() -> TestResult<()> {
+    compare_group("queued-proposal-unreadable-main")
+}
+
+#[test]
+fn next_fault_uncertain_queued_proposal_allows_structure() -> TestResult<()> {
+    compare_group("structure-after-uncertain-queued-proposal")
 }
 
 #[test]
@@ -2255,8 +2318,31 @@ fn compare_case_with_work_tree(
             assert_eq!(Value::Object(reply), outcome, "{name} outcome");
             assert_eq!(effects, json!([]), "{name} effects");
         },
+        ExpectedResult::SyncWait { reason_prefix } => {
+            check_sync_wait(&name, &unit, &reply, &effects, &reason_prefix)?;
+        },
         ExpectedResult::Refusal { .. } => return Err("a refusal cannot return a reply".into()),
     }
+    Ok(())
+}
+
+fn check_sync_wait(
+    name: &str,
+    unit: &str,
+    reply: &Map<String, Value>,
+    effects: &Value,
+    reason_prefix: &str,
+) -> TestResult<()> {
+    assert_eq!(reply["status"], "sync_wait", "{name}: {reply:?}");
+    let reason = reply["reason"]
+        .as_str()
+        .ok_or("expected a sync wait reason")?;
+    assert!(reason.starts_with(reason_prefix), "{name}: {reason}");
+    assert_eq!(
+        effects,
+        &json!([{"kind": "wait_for_sync", "unit": unit}]),
+        "{name}"
+    );
     Ok(())
 }
 
