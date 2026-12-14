@@ -1613,7 +1613,9 @@ pub(crate) fn git_text<'a>(
 mod tests {
     use std::env;
     use std::error::Error;
+    use std::ffi::OsStr;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt as _;
 
     use cargo_berth_test_support::FixtureCommand;
     use cargo_berth_test_support::fixture_tempdir;
@@ -1774,7 +1776,40 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn touched_paths_include_both_rename_endpoints() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-history-rename-");
+        let repo = directory.path();
+        let synced = initialize_history(repo)?;
+        let _ = history_git(repo, ["mv", "source.rs", "moved.rs"])?;
+        let pushed = commit_history(repo)?;
 
+        let source = FindingSource::open(repo)?;
+        assert_eq!(
+            source.touched_since(&synced, &pushed)?,
+            BTreeSet::from(["moved.rs".to_owned(), "source.rs".to_owned()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn touched_paths_reject_non_utf8_history() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-history-text-");
+        let repo = directory.path();
+        let synced = initialize_history(repo)?;
+        fs::write(
+            repo.join(OsStr::from_bytes(b"non_utf8_\xff.rs")),
+            "fn new_file() {}\n",
+        )?;
+        let pushed = commit_history(repo)?;
+
+        let source = FindingSource::open(repo)?;
+        assert!(matches!(
+            source.touched_since(&synced, &pushed),
+            Err(FindingSourceFailure::GitText { command: "log", .. })
+        ));
+        Ok(())
+    }
 
     fn initialize_history(repo: &Path) -> Result<String, Box<dyn Error>> {
         use std::fmt::Write as _;
