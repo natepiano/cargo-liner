@@ -1,5 +1,6 @@
 use crossterm::event::KeyCode;
 
+use super::Action;
 use super::Bindings;
 use super::KeyBind;
 use super::constants::EXPANSION_VIM_EXTRAS;
@@ -44,6 +45,14 @@ impl ExpansionAction {
     /// Return row arrows' optional Vim letter bindings.
     #[must_use]
     pub const fn vim_extras() -> &'static [(Self, KeyBind)] { EXPANSION_VIM_EXTRAS }
+
+    /// Return whether the TOML action and key match a generated Vim binding.
+    #[must_use]
+    pub fn is_generated_vim_extra(action_key: &str, key_bind: KeyBind) -> bool {
+        Self::vim_extras()
+            .iter()
+            .any(|&(action, extra)| action.toml_key() == action_key && extra == key_bind)
+    }
 }
 
 #[cfg(test)]

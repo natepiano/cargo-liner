@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use tui_pane::ExpansionAction;
 use tui_pane::KeyBind;
 use tui_pane::KeySequence;
 use tui_pane::KeymapEditContext;
@@ -16,7 +17,6 @@ use super::PaneId;
 use super::VimMode;
 use super::input;
 use crate::tui::keymap;
-use crate::tui::keymap_ui;
 use crate::tui::state::KeymapFilePath;
 
 /// Stable identifier for every app-side pane the framework keys its
@@ -215,8 +215,20 @@ impl KeymapEditContext for App {
         key_sequence: &KeySequence,
     ) -> bool {
         self.config.navigation_keys() == VimMode::Enabled
-            && keymap_ui::is_generated_vim_extra(scope, action_key, key_sequence)
+            && is_generated_vim_extra(scope, action_key, key_sequence)
     }
+}
+
+/// Identify the Vim aliases that the keymap generates.
+/// The writer omits these aliases because the keymap only generates them in Vim mode.
+fn is_generated_vim_extra(scope: &str, action_key: &str, key_sequence: &KeySequence) -> bool {
+    if scope == "navigation" {
+        return tui_pane::is_navigation_generated_vim_extra(action_key, key_sequence);
+    }
+    scope == "project_list"
+        && key_sequence
+            .single_key()
+            .is_some_and(|key_bind| ExpansionAction::is_generated_vim_extra(action_key, key_bind))
 }
 
 #[cfg(test)]

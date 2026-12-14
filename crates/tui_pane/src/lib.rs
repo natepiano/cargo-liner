@@ -466,6 +466,7 @@ pub use overlays::keymap_toml;
 pub use overlays::render_toasts;
 pub use overlays::render_toasts_over_grid;
 pub use overlays::save_keymap_to_disk;
+pub use overlays::write_keymap_toml_section;
 pub use pane::FocusedPane;
 pub use pane::FrameworkFocusId;
 pub use pane::FrameworkOverlayId;
