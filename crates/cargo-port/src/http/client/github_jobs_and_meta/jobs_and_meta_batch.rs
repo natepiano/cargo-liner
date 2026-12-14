@@ -2,8 +2,6 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use super::gql_check_run;
-use super::gql_check_run::GqlCheckRun;
 use super::repo_metadata_availability;
 use super::repo_metadata_availability::RepoMetadataAvailability;
 use crate::http::client::HttpClient;
@@ -11,6 +9,8 @@ use crate::http::client::HttpOutcome;
 use crate::http::client::workflow_runs::GhRun;
 use crate::http::constants::GITHUB_GRAPHQL_DATA_KEY;
 use crate::http::constants::GITHUB_PR_PAGE_SIZE;
+use crate::http::github_actions;
+use crate::http::github_actions::GqlCheckRun;
 
 pub(crate) type JobsAndMetaBatch = (HashMap<u64, Vec<GqlCheckRun>>, RepoMetadataAvailability);
 
@@ -65,7 +65,7 @@ fn parse_jobs_and_meta(body: &[u8]) -> Option<JobsAndMetaBatch> {
     let json: Value = serde_json::from_slice(body).ok()?;
     let data = json.get(GITHUB_GRAPHQL_DATA_KEY)?;
     let metadata = repo_metadata_availability::decode_repo_metadata(data);
-    let jobs = gql_check_run::decode_check_runs(data);
+    let jobs = github_actions::decode_check_runs(data);
 
     Some((jobs, metadata))
 }
