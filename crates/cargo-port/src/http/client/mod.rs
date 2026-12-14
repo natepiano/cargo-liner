@@ -17,5 +17,4 @@ pub(super) use self::service_signal::HttpOutcome;
 pub(crate) use self::service_signal::ServiceKind;
 pub(crate) use self::service_signal::ServiceSignal;
 pub(super) use self::service_signal::classify_network_error;
-pub(crate) use self::workflow_runs::GhRun;
 pub(crate) use self::workflow_runs::WorkflowRunWindow;

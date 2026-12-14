@@ -6,10 +6,10 @@ use super::repo_metadata_availability;
 use super::repo_metadata_availability::RepoMetadataAvailability;
 use crate::http::client::HttpClient;
 use crate::http::client::HttpOutcome;
-use crate::http::client::workflow_runs::GhRun;
 use crate::http::constants::GITHUB_GRAPHQL_DATA_KEY;
 use crate::http::constants::GITHUB_PR_PAGE_SIZE;
 use crate::http::github_actions;
+use crate::http::github_actions::GhRun;
 use crate::http::github_actions::GqlCheckRun;
 
 pub(crate) type JobsAndMetaBatch = (HashMap<u64, Vec<GqlCheckRun>>, RepoMetadataAvailability);
