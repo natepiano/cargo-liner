@@ -1,7 +1,7 @@
-mod appearance_config;
-mod cache_config;
-mod debug_config;
-mod mouse_config;
+mod appearance;
+mod cache;
+mod debug;
+mod mouse;
 
 use std::sync::OnceLock;
 use std::sync::RwLock;
@@ -12,11 +12,11 @@ use serde::Serialize;
 use toml::Table;
 use toml::Value;
 
-pub use self::appearance_config::AppearanceConfig;
-use self::cache_config::CacheConfig;
-use self::debug_config::DebugConfig;
-pub use self::debug_config::GitHubRateLimitMode;
-pub use self::mouse_config::MouseConfig;
+pub use self::appearance::AppearanceConfig;
+use self::cache::CacheConfig;
+use self::debug::DebugConfig;
+pub use self::debug::GitHubRateLimitMode;
+pub use self::mouse::MouseConfig;
 use super::CpuConfig;
 use super::HttpConfig;
 use super::ScanConfig;
