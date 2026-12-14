@@ -2,15 +2,12 @@ use ratatui::Frame;
 use ratatui::layout::Position;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
-use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
 use ratatui::text::Text;
 use ratatui::widgets::Paragraph;
 use tui_pane::ColorMode;
-#[cfg(target_os = "macos")]
-use tui_pane::CoreCluster;
 use tui_pane::CpuUsage;
 use tui_pane::Hittable;
 use tui_pane::PaneFocusState;
@@ -18,116 +15,31 @@ use tui_pane::PaneFrameChrome;
 use tui_pane::RenderFocus;
 use tui_pane::Renderable;
 use tui_pane::Viewport;
-use tui_pane::ViewportOverflow;
 use tui_pane::accent_color;
 use tui_pane::error_color;
 use tui_pane::label_color;
 use tui_pane::text_default;
 use tui_pane::warning_color;
 
-use super::monitor_slot::CpuMonitorSlot;
-use super::monitor_slot::CpuSamplePhase;
-use super::panel_layout::CpuPanelLayout;
-use super::panel_layout::GpuRows;
+use super::core_usage_bar;
+#[cfg(target_os = "macos")]
+use super::core_usage_bar::CoreClusterLabel;
+use super::gpu_metric;
+use super::value_span_line;
 use crate::channel::Receiver;
 use crate::config::CpuConfig;
 use crate::tui::hit_test::HoverTarget;
 use crate::tui::panes::PaneId;
-use crate::tui::panes::constants::CPU_BAR_WIDTH;
 use crate::tui::panes::constants::CPU_BREAKDOWN_ROWS;
 use crate::tui::panes::constants::CPU_PINNED_HEAD_ROWS;
+use crate::tui::panes::cpu::monitor_slot::CpuMonitorSlot;
+use crate::tui::panes::cpu::monitor_slot::CpuSamplePhase;
+use crate::tui::panes::cpu::panel_layout;
+use crate::tui::panes::cpu::panel_layout::CpuPanelLayout;
+use crate::tui::panes::cpu::panel_layout::GpuRows;
 use crate::tui::render_context::PaneRenderCtx;
 use crate::tui::startup_services::StartupServices;
 use crate::tui::theme_roles;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CpuSelectableRow {
-    CoreCount,
-    Total,
-    Core(usize),
-    System,
-    User,
-    Idle,
-    #[cfg(target_os = "macos")]
-    GpuCores,
-    #[cfg(target_os = "macos")]
-    GpuDevice,
-    #[cfg(target_os = "macos")]
-    GpuRenderer,
-    #[cfg(target_os = "macos")]
-    GpuTiler,
-    Gpu,
-}
-
-impl CpuSelectableRow {
-    const fn logical_index(self, core_count: usize) -> usize {
-        match self {
-            Self::CoreCount => 0,
-            Self::Total => 1,
-            Self::Core(index) => index + 2,
-            Self::System => core_count + 2,
-            Self::User => core_count + 3,
-            Self::Idle => core_count + 4,
-            #[cfg(target_os = "macos")]
-            Self::GpuCores => core_count + 5,
-            #[cfg(target_os = "macos")]
-            Self::GpuDevice => core_count + 6,
-            #[cfg(target_os = "macos")]
-            Self::GpuRenderer => core_count + 7,
-            #[cfg(target_os = "macos")]
-            Self::GpuTiler => core_count + 8,
-            Self::Gpu => core_count + 5,
-        }
-    }
-}
-
-/// Availability of one metric reported by the GPU monitor.
-enum GpuMetric<T> {
-    Available(T),
-    Missing,
-}
-
-impl<T> From<Option<T>> for GpuMetric<T> {
-    fn from(value: Option<T>) -> Self { value.map_or_else(|| Self::Missing, Self::Available) }
-}
-
-#[derive(Clone, Copy)]
-struct BreakdownRowSpec<'a> {
-    area:        Rect,
-    logical_row: usize,
-    label:       &'a str,
-    percent:     u8,
-    color:       Color,
-}
-
-struct CpuRowSelection<'a> {
-    viewport:   &'a Viewport,
-    focus:      PaneFocusState,
-    color_mode: ColorMode,
-}
-
-impl CpuRowSelection<'_> {
-    fn paint(&self, frame: &mut Frame, area: Rect, logical_row: usize) {
-        theme_roles::paint_selection(
-            frame,
-            area,
-            tui_pane::selection_state(self.viewport, logical_row, self.focus),
-            self.color_mode,
-        );
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[derive(Clone, Copy)]
-enum CoreClusterLabel {
-    Unmapped,
-    Mapped(CoreCluster),
-}
-
-#[cfg(target_os = "macos")]
-impl From<Option<CoreCluster>> for CoreClusterLabel {
-    fn from(cluster: Option<CoreCluster>) -> Self { cluster.map_or(Self::Unmapped, Self::Mapped) }
-}
 
 // `CpuPane` owns CPU samples, focus, viewport and per-row hit-test rectangles.
 pub struct CpuPane {
@@ -228,112 +140,71 @@ impl Hittable<HoverTarget> for CpuPane {
     }
 }
 
-/// One scrolling core row: the usage bar with the 1-based core number
-/// embedded in the bar's leftmost cells, right-aligned to `number_width` and
-/// followed by a one-cell margin before the block glyphs. Digits render in
-/// the default text color; the fill behind the number and margin is drawn as
-/// background shading, so the bar still spans its full width.
-///
-/// On macOS a `P` / `E` cluster marker follows the core number. The cluster
-/// map is all-or-nothing, so either every row carries a marker or none do and
-/// the number field keeps one width across the pane.
-fn cpu_bar_line(
-    core_number: usize,
-    number_width: usize,
-    percent: u8,
-    #[cfg(target_os = "macos")] core_cluster_label: CoreClusterLabel,
-    cpu_cfg: &CpuConfig,
-) -> Line<'static> {
-    let filled = tui_pane::cpu_filled_cells(percent);
-    let severity = tui_pane::cpu_severity(
-        percent,
-        cpu_cfg.low_utilization_max_percent,
-        cpu_cfg.medium_utilization_max_percent,
-    )
-    .color();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuSelectableRow {
+    CoreCount,
+    Total,
+    Core(usize),
+    System,
+    User,
+    Idle,
     #[cfg(target_os = "macos")]
-    let number_text = match core_cluster_label {
-        CoreClusterLabel::Unmapped => format!("{core_number:>number_width$} "),
-        CoreClusterLabel::Mapped(core_cluster) => {
-            let marker = match core_cluster {
-                CoreCluster::Performance => "P",
-                CoreCluster::Efficiency => "E",
-            };
-            format!("{core_number:>number_width$} {marker} ")
-        },
-    };
-    #[cfg(not(target_os = "macos"))]
-    let number_text = format!("{core_number:>number_width$} ");
-    // The embedded label consumes bar cells. Positive usage must still leave
-    // at least one visible block after it, even when rounding falls in the label.
-    let filled = match percent {
-        0 => 0,
-        _ => filled.max(number_text.len() + 1).min(CPU_BAR_WIDTH),
-    };
-    let (number_on_filled, number_past_fill) = number_text.split_at(filled.min(number_text.len()));
-    let number_filled_span = Span::styled(
-        number_on_filled.to_string(),
-        Style::default()
-            .fg(theme_roles::cpu_bar_label_color())
-            .bg(severity),
-    );
-    let number_empty_span = Span::styled(
-        number_past_fill.to_string(),
-        Style::default().fg(text_default()),
-    );
-    let filled_span = Span::styled(
-        "█".repeat(filled.saturating_sub(number_text.len())),
-        Style::default().fg(severity).bg(severity),
-    );
-    let empty_span = Span::styled(
-        " ".repeat(CPU_BAR_WIDTH.saturating_sub(filled.max(number_text.len()))),
-        Style::default().fg(tui_pane::cpu_blank_bar_color()),
-    );
-    let percent_span = Span::raw(format!("{percent:>3}%"));
-    Line::from(vec![
-        Span::raw(" "),
-        number_filled_span,
-        number_empty_span,
-        filled_span,
-        empty_span,
-        Span::raw(" "),
-        percent_span,
-        Span::raw(" "),
-    ])
+    GpuCores,
+    #[cfg(target_os = "macos")]
+    GpuDevice,
+    #[cfg(target_os = "macos")]
+    GpuRenderer,
+    #[cfg(target_os = "macos")]
+    GpuTiler,
+    Gpu,
 }
 
-/// Single-line GPU percent row. Missing metrics keep their label and show
-/// a dim en dash in the value column.
-fn gpu_metric_line(
-    label: &str,
-    percent: Option<u8>,
-    cpu_cfg: &CpuConfig,
-    width: u16,
-) -> Line<'static> {
-    let value = match GpuMetric::from(percent) {
-        GpuMetric::Missing => Span::styled("–", Style::default().add_modifier(Modifier::DIM)),
-        GpuMetric::Available(percent) => {
-            let severity = tui_pane::cpu_severity(
-                percent,
-                cpu_cfg.low_utilization_max_percent,
-                cpu_cfg.medium_utilization_max_percent,
-            )
-            .color();
-            Span::styled(format!("{percent:>3}%"), Style::default().fg(severity))
-        },
-    };
-    value_span_line(label, value, width)
+impl CpuSelectableRow {
+    const fn logical_index(self, core_count: usize) -> usize {
+        match self {
+            Self::CoreCount => 0,
+            Self::Total => 1,
+            Self::Core(index) => index + 2,
+            Self::System => core_count + 2,
+            Self::User => core_count + 3,
+            Self::Idle => core_count + 4,
+            #[cfg(target_os = "macos")]
+            Self::GpuCores => core_count + 5,
+            #[cfg(target_os = "macos")]
+            Self::GpuDevice => core_count + 6,
+            #[cfg(target_os = "macos")]
+            Self::GpuRenderer => core_count + 7,
+            #[cfg(target_os = "macos")]
+            Self::GpuTiler => core_count + 8,
+            Self::Gpu => core_count + 5,
+        }
+    }
 }
 
-#[cfg(target_os = "macos")]
-fn gpu_core_count_line(core_count: Option<u16>, width: u16) -> Line<'static> {
-    let value = match GpuMetric::from(core_count) {
-        GpuMetric::Missing => Span::styled("–", Style::default().add_modifier(Modifier::DIM)),
-        GpuMetric::Available(core_count) => {
-            Span::styled(core_count.to_string(), Style::default().fg(text_default()))
-        },
-    };
-    value_span_line("GPU cores", value, width)
+#[derive(Clone, Copy)]
+struct BreakdownRowSpec<'a> {
+    area:        Rect,
+    logical_row: usize,
+    label:       &'a str,
+    percent:     u8,
+    color:       Color,
+}
+
+struct CpuRowSelection<'a> {
+    viewport:   &'a Viewport,
+    focus:      PaneFocusState,
+    color_mode: ColorMode,
+}
+
+impl CpuRowSelection<'_> {
+    fn paint(&self, frame: &mut Frame, area: Rect, logical_row: usize) {
+        theme_roles::paint_selection(
+            frame,
+            area,
+            tui_pane::selection_state(self.viewport, logical_row, self.focus),
+            self.color_mode,
+        );
+    }
 }
 
 /// Pinned `CPU cores` head row: the live CPU core count.
@@ -354,18 +225,6 @@ fn value_line(label: &str, value_text: String, value_color: Color, width: u16) -
         Span::styled(value_text, Style::default().fg(value_color)),
         width,
     )
-}
-
-fn value_span_line(label: &str, value: Span<'static>, width: u16) -> Line<'static> {
-    let space_count = usize::from(width)
-        .saturating_sub(label.len().saturating_add(value.width()).saturating_add(2));
-    Line::from(vec![
-        Span::raw(" "),
-        Span::styled(label.to_string(), Style::default().fg(label_color())),
-        Span::raw(" ".repeat(space_count)),
-        value,
-        Span::raw(" "),
-    ])
 }
 
 /// System / user / idle breakdown row: a label in label color with the
@@ -467,7 +326,7 @@ fn render_core_rows(
             row_rects,
             area,
             logical_row,
-            Paragraph::new(cpu_bar_line(
+            Paragraph::new(core_usage_bar::cpu_bar_line(
                 core_index + 1,
                 number_width,
                 cpu_core_usage.percent,
@@ -556,22 +415,22 @@ fn render_gpu_metrics(
     render(
         CpuSelectableRow::GpuCores,
         gpu_row(0),
-        gpu_core_count_line(gpu.core_count, layout.gpu.width),
+        gpu_metric::gpu_core_count_line(gpu.core_count, layout.gpu.width),
     );
     render(
         CpuSelectableRow::GpuDevice,
         gpu_row(1),
-        gpu_metric_line("Device", gpu.device_percent, cpu_cfg, layout.gpu.width),
+        gpu_metric::gpu_metric_line("Device", gpu.device_percent, cpu_cfg, layout.gpu.width),
     );
     render(
         CpuSelectableRow::GpuRenderer,
         gpu_row(2),
-        gpu_metric_line("Renderer", gpu.renderer_percent, cpu_cfg, layout.gpu.width),
+        gpu_metric::gpu_metric_line("Renderer", gpu.renderer_percent, cpu_cfg, layout.gpu.width),
     );
     render(
         CpuSelectableRow::GpuTiler,
         gpu_row(3),
-        gpu_metric_line("Tiler", gpu.tiler_percent, cpu_cfg, layout.gpu.width),
+        gpu_metric::gpu_metric_line("Tiler", gpu.tiler_percent, cpu_cfg, layout.gpu.width),
     );
 }
 
@@ -592,7 +451,7 @@ fn render_gpu_metrics(
         row_rects,
         layout.gpu,
         CpuSelectableRow::Gpu.logical_index(layout.core_count),
-        Paragraph::new(gpu_metric_line(
+        Paragraph::new(gpu_metric::gpu_metric_line(
             "GPU",
             usage.gpu.device_percent,
             cpu_cfg,
@@ -739,7 +598,7 @@ fn render_cpu_sample_phase(
     render_cpu_metric_rows(frame, &selection, &mut row_rects, cpu_cfg, usage, &layout);
     if let Some(label) = tui_pane::overflow_affordance_label(
         area,
-        cores_overflow(&layout, cursor_pos),
+        panel_layout::cores_overflow(&layout, cursor_pos),
         Style::default().fg(label_color()),
     ) {
         chrome.labels.push(label);
@@ -762,21 +621,6 @@ fn render_cpu_status(
     );
 }
 
-/// Keep the core cursor as the pager anchor when it is inside the core band.
-/// Use the band offset when the cursor is on a pinned row.
-fn cores_overflow(layout: &CpuPanelLayout, cursor_pos: usize) -> ViewportOverflow {
-    let band_cursor = cursor_pos
-        .checked_sub(CPU_PINNED_HEAD_ROWS)
-        .filter(|local| *local < layout.core_count)
-        .unwrap_or(layout.band_offset);
-    ViewportOverflow::new(
-        layout.core_count,
-        layout.band_offset,
-        layout.band_visible().max(1),
-        band_cursor,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -787,10 +631,7 @@ mod tests {
     use ratatui::buffer::Buffer;
     use ratatui::layout::Position;
     use ratatui::layout::Rect;
-    use ratatui::text::Line;
     use tui_pane::ColorMode;
-    #[cfg(target_os = "macos")]
-    use tui_pane::CoreCluster;
     use tui_pane::CpuBreakdown;
     use tui_pane::CpuCoreUsage;
     use tui_pane::CpuMonitor;
@@ -800,115 +641,22 @@ mod tests {
     use tui_pane::PaneBorders;
     use tui_pane::PaneFocusState;
     use tui_pane::PaneFrameChrome;
-    use tui_pane::text_default;
 
-    #[cfg(target_os = "macos")]
-    use super::CoreClusterLabel;
     use super::CpuMonitorSlot;
     use super::CpuPane;
     use super::CpuSamplePhase;
-    use super::cpu_bar_line;
-    #[cfg(target_os = "macos")]
-    use super::gpu_core_count_line;
-    use super::gpu_metric_line;
     use super::render_cpu_sample_phase;
     use crate::channel;
     use crate::config::CpuConfig;
     use crate::tui::panes::PaneId;
-    use crate::tui::panes::constants::CPU_CONTENT_WIDTH;
     use crate::tui::panes::constants::CPU_PANE_WIDTH;
-    use crate::tui::startup_services::StartupServices;
-
-    const CPU_AWAITING_SHOT: &str = r"|┌ CPU / GPU ──────┐|
-|│ CPU cores    16 │|
-|│ Sampling…       │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|└─────────────────┘|
-";
-
-    const CPU_SAMPLED_SHOT: &str = r"|┌ CPU / GPU ──────┐|
-|│ CPU cores     8 │|
-|│ Total       37% │|
-|│ 1 ███       42% │|
-|│ 2 █         17% │|
-|│ 3 ███████   88% │|
-|│ 4            0% │|
-|│ 5 ████████ 100% │|
-|│ 6 █          1% │|
-|├─────────────────┤|
-|│ System      12% │|
-|│ User        25% │|
-|│ Idle        63% │|
-|├─────────────────┤|
-|│ GPU unavailable │|
-|└────1 of 2 ▼─────┘|
-";
-
+    use crate::tui::panes::cpu::pane::constants::CPU_AWAITING_SHOT;
     #[cfg(target_os = "macos")]
-    const CPU_PARTIAL_GPU_SHOT: &str = r"|┌ CPU / GPU ──────┐|
-|│ CPU cores     1 │|
-|│ Total       37% │|
-|│ 1 ███       42% │|
-|│                 │|
-|│                 │|
-|├─────────────────┤|
-|│ System      12% │|
-|│ User        25% │|
-|│ Idle        63% │|
-|├─────────────────┤|
-|│ GPU cores     – │|
-|│ Device      73% │|
-|│ Renderer      – │|
-|│ Tiler         – │|
-|└─────────────────┘|
-";
-
-    const CPU_SUPPRESSED_SHOT: &str = r"|┌ CPU / GPU ──────┐|
-|│ Monitoring off  │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|└─────────────────┘|
-";
-
-    const CPU_UNAVAILABLE_SHOT: &str = r"|┌ CPU / GPU ──────┐|
-|│ Unavailable     │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|│                 │|
-|└─────────────────┘|
-";
+    use crate::tui::panes::cpu::pane::constants::CPU_PARTIAL_GPU_SHOT;
+    use crate::tui::panes::cpu::pane::constants::CPU_SAMPLED_SHOT;
+    use crate::tui::panes::cpu::pane::constants::CPU_SUPPRESSED_SHOT;
+    use crate::tui::panes::cpu::pane::constants::CPU_UNAVAILABLE_SHOT;
+    use crate::tui::startup_services::StartupServices;
 
     fn quiet_pane() -> CpuPane {
         CpuPane::new(&CpuConfig::default(), StartupServices::quiet_unit_test())
@@ -1622,165 +1370,5 @@ mod tests {
         pane.tick();
         assert!(matches!(pane.sample_phase(), CpuSamplePhase::Sampled(_)));
         assert_eq!(pane.core_count(), previous);
-    }
-
-    /// Use the default config for `cpu_bar_line`.
-    /// Pass `CoreClusterLabel::Unmapped` on macOS so both platforms use the same bar assertions.
-    fn bar_line_for_test(core_number: usize, number_width: usize, percent: u8) -> Line<'static> {
-        cpu_bar_line(
-            core_number,
-            number_width,
-            percent,
-            #[cfg(target_os = "macos")]
-            CoreClusterLabel::Unmapped,
-            &CpuConfig::default(),
-        )
-    }
-
-    #[test]
-    fn cpu_filled_cells_use_background_and_readable_number_ink() -> anyhow::Result<()> {
-        let _theme = crate::tui::test_support::ThemeOverride::install(
-            crate::tui::test_support::shipped_dark_theme()?,
-        );
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(30, 3))?;
-        terminal.draw(|frame| {
-            for (y, percent) in [(0, 40), (1, 100), (2, 10)] {
-                frame.render_widget(
-                    ratatui::widgets::Paragraph::new(bar_line_for_test(
-                        usize::from(y) + 1,
-                        1,
-                        percent,
-                    )),
-                    Rect::new(0, y, 30, 1),
-                );
-            }
-        })?;
-        let buffer = terminal.backend().buffer();
-        for y in 0..3 {
-            let label = &buffer[(1, y)];
-            let fill = &buffer[(3, y)];
-            assert_eq!(
-                fill.bg, label.bg,
-                "bar fill must have a continuous background"
-            );
-            assert_ne!(fill.bg, ratatui::style::Color::Reset);
-            assert_ne!(
-                label.fg,
-                tui_pane::text_default(),
-                "bar labels need contrasting ink"
-            );
-        }
-        let failures =
-            crate::tui::test_support::contrast_failures(buffer, &["1", "2", "3"], "CPU labels");
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-        Ok(())
-    }
-
-    // cpu_bar_line spans: [space, number-on-filled, number-past-fill,
-    // filled bar, empty bar, space, percent, space]. The number text
-    // carries a one-cell margin before the bar's block glyphs.
-
-    #[test]
-    fn core_number_renders_as_text_on_the_filled_bar() {
-        // `bar_line_for_test(12, 2, 35)` fills 4 of 10 cells: the two-column number and margin fit
-        // entirely on shaded fill, leaving one block glyph in `line.spans[3]`.
-        let line = bar_line_for_test(12, 2, 35);
-        assert_eq!(line.spans[1].content, "12 ");
-        assert_eq!(
-            line.spans[1].style.fg,
-            Some(crate::tui::theme_roles::cpu_bar_label_color())
-        );
-        assert!(line.spans[1].style.bg.is_some());
-        assert_eq!(line.spans[2].content, "");
-        assert_eq!(line.spans[3].content, "█");
-    }
-
-    #[test]
-    fn low_usage_still_fills_beyond_the_core_number() {
-        // Low usage fills the embedded number and its margin, plus one
-        // visible block. It must not disappear behind the number.
-        let line = bar_line_for_test(12, 2, 10);
-        assert_eq!(line.spans[1].content, "12 ");
-        assert_eq!(line.spans[2].content, "");
-        assert_eq!(line.spans[2].style.fg, Some(text_default()));
-        assert_eq!(line.spans[2].style.bg, None);
-        assert_eq!(line.spans[3].content, "█");
-    }
-
-    #[test]
-    fn single_digit_core_number_is_right_aligned() {
-        let line = bar_line_for_test(3, 2, 0);
-        assert_eq!(line.spans[1].content, "");
-        assert_eq!(line.spans[2].content, " 3 ");
-    }
-
-    #[test]
-    fn embedded_core_number_keeps_the_content_width() {
-        for percent in [0, 10, 35, 100] {
-            let line = bar_line_for_test(12, 2, percent);
-            assert_eq!(line.width(), usize::from(CPU_CONTENT_WIDTH));
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn cluster_marker_follows_the_core_number() {
-        let config = CpuConfig::default();
-        let row = |core_cluster| {
-            cpu_bar_line(12, 2, 35, core_cluster, &config)
-                .spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        };
-        assert!(row(CoreClusterLabel::Mapped(CoreCluster::Performance)).starts_with(" 12 P "));
-        assert!(row(CoreClusterLabel::Mapped(CoreCluster::Efficiency)).starts_with(" 12 E "));
-        // `CoreClusterLabel::Unmapped` keeps the one-cell margin before the bar glyphs.
-        assert!(row(CoreClusterLabel::Unmapped).starts_with(" 12 █"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn cluster_marker_keeps_the_content_width() {
-        let config = CpuConfig::default();
-        for core_cluster_label in [
-            CoreClusterLabel::Mapped(CoreCluster::Performance),
-            CoreClusterLabel::Mapped(CoreCluster::Efficiency),
-            CoreClusterLabel::Unmapped,
-        ] {
-            let line = cpu_bar_line(12, 2, 35, core_cluster_label, &config);
-            assert_eq!(line.width(), usize::from(CPU_CONTENT_WIDTH));
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn gpu_rows_keep_the_content_width() {
-        let config = CpuConfig::default();
-        let rows = [
-            gpu_core_count_line(Some(38), CPU_CONTENT_WIDTH),
-            gpu_core_count_line(None, CPU_CONTENT_WIDTH),
-            gpu_metric_line("Device", Some(100), &config, CPU_CONTENT_WIDTH),
-            gpu_metric_line("Renderer", None, &config, CPU_CONTENT_WIDTH),
-            gpu_metric_line("Tiler", Some(7), &config, CPU_CONTENT_WIDTH),
-        ];
-
-        for row in rows {
-            assert_eq!(row.width(), usize::from(CPU_CONTENT_WIDTH));
-        }
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn gpu_rows_keep_the_content_width() {
-        let config = CpuConfig::default();
-        let rows = [
-            gpu_metric_line("GPU", Some(100), &config, CPU_CONTENT_WIDTH),
-            gpu_metric_line("GPU", None, &config, CPU_CONTENT_WIDTH),
-        ];
-
-        for row in rows {
-            assert_eq!(row.width(), usize::from(CPU_CONTENT_WIDTH));
-        }
     }
 }
