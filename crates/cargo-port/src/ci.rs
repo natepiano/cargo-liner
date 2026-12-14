@@ -74,19 +74,6 @@ pub struct CiRun {
     pub fetched:         FetchStatus,
 }
 
-pub(crate) fn run_conclusion(jobs: &[CiJob]) -> CiStatus {
-    if jobs.iter().any(|j| j.ci_status.is_failure()) {
-        return CiStatus::Failed;
-    }
-    if jobs.iter().any(|j| j.ci_status == CiStatus::Cancelled) {
-        return CiStatus::Cancelled;
-    }
-    if jobs.iter().any(|j| j.ci_status.is_success()) {
-        return CiStatus::Passed;
-    }
-    CiStatus::Skipped
-}
-
 #[derive(Clone, PartialEq, Eq)]
 pub enum CiJobTiming {
     Measured(u64),
@@ -108,6 +95,19 @@ pub struct CiJob {
     pub name:      String,
     pub ci_status: CiStatus,
     pub timing:    CiJobTiming,
+}
+
+pub(crate) fn run_conclusion(jobs: &[CiJob]) -> CiStatus {
+    if jobs.iter().any(|j| j.ci_status.is_failure()) {
+        return CiStatus::Failed;
+    }
+    if jobs.iter().any(|j| j.ci_status == CiStatus::Cancelled) {
+        return CiStatus::Cancelled;
+    }
+    if jobs.iter().any(|j| j.ci_status.is_success()) {
+        return CiStatus::Passed;
+    }
+    CiStatus::Skipped
 }
 
 /// Extract `owner/repo` from a GitHub URL like `https://github.com/owner/repo`.
