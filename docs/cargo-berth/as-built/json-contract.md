@@ -751,41 +751,27 @@ alternatives are:
   `["cargo-berth", "identity", "clear-session", "--json"]` and whose `cwd` is
   `issuing_root`. After it succeeds, the caller starts a separate harness
   session, claims work in that checkout, and reruns the rejected command.
-- `claim_under_phase_identity`, whose command is `["env",
-  "CARGO_BERTH_SESSION_ID=<session>.phase-<label>"]` followed by the edit
-  hook's check argv, and whose `cwd` is `issuing_root`. It claims the edited
-  path under that phase identity of the session.
 
-A stale session mapping has only `clear_session_mapping`; a stale marker has
-only `reconcile_and_sweep_marker`; a worktree held by another run has only
-`release_incumbent_reservation`, which checkpoints the incumbent out of `Active`
-and so ends the occupancy the refusal names, and when the incumbent is still
-working the remedy is a separate checkout, which the message states and no argv
-performs; and a worktree mismatch has both `rerun_from_holding_worktree` and
-`claim_separately_here`, in that order. A
-consumer executes the supplied argv in the supplied cwd without adding flags or
-paths. A managed reference-transaction hook cannot replay Git's stdin-backed
-private command. Its mismatch response therefore supplies only
-`clear_session_mapping`; after the repair succeeds, the user retries the
-original Git command. If the original process argv contains an argument that is
-not text, `rerun_from_holding_worktree` is omitted and the mismatch response
-supplies only the always-runnable `claim_separately_here` action.
+A stale session mapping offers `clear_session_mapping`.
+A stale marker offers `reconcile_and_sweep_marker`.
+A worktree held by another run offers `release_incumbent_reservation`.
+This action checkpoints the incumbent and ends its occupancy.
+If the incumbent is still working, use a separate checkout.
 
-An edit hook's mismatch response has only `claim_under_phase_identity`
-actions. The edited path is in the issuing worktree, so a rerun in the holding
-worktree checks another file, and clearing the session mapping strands the
-session's other phase. When the session's mapped reservation is not active in
-the issuing worktree (active in another worktree, released or absent), the edit
-hook first looks for the phase identities `<session>.phase-<label>` of the same
-session that map to a reservation active in the issuing worktree. With exactly
-one, or with exactly one whose reservation scope holds every edited path, the
-edit runs under that identity and records against its reservation. With
-several and none or several holding the paths, the response has one
-`claim_under_phase_identity` action for each of them, in session order. With
-none, the response has one action, under
-`<session>.phase-<issuing-worktree-id>`. When that recovery check finds the
-paths already held by a reservation of its run in the issuing worktree, it maps
-the identity to that reservation, so the next edit adopts it.
+A `session_worktree_mismatch` offers `rerun_from_holding_worktree` followed by
+`claim_separately_here`. This applies to ordinary commands and edit hooks.
+For the native edit hook, the rerun command is
+`cargo-berth check --json --path <scope>`.
+The rerun resolves the path in the holding worktree.
+If an argument contains non-text bytes, the response offers only
+`claim_separately_here`. Run each action with its supplied `argv` and `cwd`.
+
+A managed reference-transaction hook offers only `clear_session_mapping`.
+Run the original Git command after the repair. Git supplies the transaction
+records on standard input.
+
+For phase work, the caller supplies the stored work name with
+`CARGO_BERTH_SESSION_ID`.
 
 `cargo-berth identity clear-session --json` returns `verb = "identity"` and
 `payload.kind = "identity"`. A removed or already-absent mapping returns
@@ -799,43 +785,6 @@ no usable session is selected, the repair did not run: the response has
 `payload.data.status = "current_session_unavailable"`. A removal appends
 `clear_session_selection` for the selected session. The reservation and its
 ownership stay the same.
-
-## Rebind a phase session
-
-Run the rebind from the target checkout as the phase director's harness session.
-Hold the phase lock while you run the command.
-If the director claimed the source under its bare session, first record the
-assignment from the source checkout when the phase accepts the acquisition.
-`identity delegate-phase --source ID --phase-record PATH --json` records the
-assignment. It reports `phase_delegation_recorded` with
-`payload.data.status = "delegated"` and `payload.data.delegation`.
-
-```sh
-cargo-berth identity rebind --operation-id "$operation" --source "$source" \
-  --target "$target" --phase-record "$phase_record" --json
-cargo-berth identity rebind-receipt --operation-id "$operation" --json
-```
-
-The operation ID is a UUID. The phase record is the absolute path to
-`delegated_phase_reservation_state.json`. Its directory contains `phase_baseline`
-and `files`. A path that ends with `/` requires a tree scope.
-
-Both commands return `verb = "identity"` and `payload.kind = "identity"`.
-
-| Envelope status | Payload status | Exit code | Meaning |
-| --- | --- | --- | --- |
-| `session_rebind_uncommitted` | `uncommitted` | 0 | The journal has no receipt for the ID. |
-| `session_rebind_committed` | `committed` | 0 | The immutable receipt exists and its binding is current. |
-| `session_rebind_superseded` | `superseded` | 5 | The immutable receipt exists and its binding has ended or changed. |
-
-The two receipt states include `payload.data.receipt`. It contains
-`operation_id`, `caller`, `session_id`, `phase_record`, `source`, `target`,
-`run`, `worktree_id`, `checkout`, `baseline`, and `scopes`.
-Reusing an operation ID with different arguments returns `invalid_input`.
-The receipt query confirms journal durability and checks the current target.
-A retry of the move also publishes the session index.
-A failed publication can leave a durable receipt. Query the operation ID
-before you apply any admission checks for a new move.
 
 ## Ambiguous first-touch reservation selection
 
@@ -1243,8 +1192,8 @@ The operation union is:
 | `relocate_worktree` | `reservation_id`, `worktree_id`, `previous_root`, `current_root` |
 | `select_session_reservation` | `session_id`, `reservation_id` |
 | `clear_session_selection` | `session_id` |
-| `rebind_session_reservation` | `receipt` |
-| `delegate_phase_reservation` | `delegation` |
+| `rebind_session_reservation` (legacy) | `receipt` |
+| `delegate_phase_reservation` (legacy) | `delegation` |
 
 These operation fields use the following tagged values:
 

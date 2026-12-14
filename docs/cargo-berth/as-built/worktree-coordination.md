@@ -147,9 +147,6 @@ A reservation scope is a set of repo-relative paths. `scope/` validates them pur
 | `retarget` | Replaces an unreleased reservation's recorded target and resets its integration evidence. |
 | `hook` | Answers one harness hook event — `pre-tool-use`, `post-tool-use`, `session-start` — from a raw payload on standard input. |
 | `identity clear-session` | Clears the current harness session's selection. |
-| `identity delegate-phase` | Records the director's assignment of a source reservation to a phase. |
-| `identity rebind` | Selects a target reservation for a phase and records a receipt. |
-| `identity rebind-receipt` | Returns the receipt and checks whether its binding is current. |
 
 There is no `reserve` verb. `claim` is what creates a reservation; `check` is what creates one on first touch.
 
@@ -409,7 +406,14 @@ One `validate_coordination_identity` serves the git gate and every ordinary verb
 
 **The occupancy refusal claims acquisition alone.** Its message once closed on a blanket statement that no reservation or edit decision changed. That holds on the pre-edit path, which refuses before deciding anything, and is false on post-commit drift, which observes and classifies first and refuses only the acquisition step — so the same invocation can report an incursion beside the refusal. One `Display` serves both call sites and neither can tell it which one it is rendering for, so it states only what holds on both: no reservation was taken and none was widened, and whatever else the invocation reported it observed and recorded regardless. The parts that survived unchanged are the ones that repair the situation — the incumbent's reservation id, the `release` action, and the separate-checkout remedy for an incumbent still working.
 
-Every published recovery `argv` is a `RunnableRecoveryCommandLine`, produced only through a fallible conversion from the lossless `RecoveryCommandLine(Vec<OsString>)`. A command that cannot be represented as text is omitted from the action set rather than published in degraded form; `RerunFromHoldingWorktree` is the only omittable action and `ClaimSeparatelyHere` always remains, so the set is never empty and every member is directly executable. An edit hook's mismatch offers only `ClaimUnderPhaseIdentity` actions: one for each phase identity of the session that holds the issuing worktree when the edited paths choose none of them, else one under `CARGO_BERTH_SESSION_ID=<session>.phase-<issuing worktree id>`; a check argv that is not text, or a process with no harness session, keeps the ordinary pair. A recovery command is built from `std::env::args_os()`, so whether it is representable depends on how the process was invoked rather than on anything the ledger holds. A front end renders these actions; it does not parse `message`.
+Every recovery `argv` is a `RunnableRecoveryCommandLine`.
+The conversion from `RecoveryCommandLine(Vec<OsString>)` requires text arguments.
+A session and worktree mismatch can offer `RerunFromHoldingWorktree` and
+`ClaimSeparatelyHere` for ordinary commands and edit hooks.
+The first action runs the command in the holding worktree.
+The second clears the selected session mapping in the issuing worktree.
+If an argument contains non-text bytes, the response includes only
+`ClaimSeparatelyHere`. Front ends render the actions from `recovery_actions`.
 
 The `reference-transaction` hook exports `CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY=$PWD` before it changes directory to the policy worktree, and the binary reads it as the issuing directory. There is no fallback to the process's own working directory. A hook that does not export it is refused with `GateError::HookReportedNoIssuingDirectory` before any worktree is resolved; the refusal exits 5 and names both repairs — rerun `cargo-berth init`, or set `CARGO_BERTH_BYPASS=1` to proceed now. A managed hook that old also predates the template fingerprint, so the refused run has already replaced it and a plain retry passes too.
 

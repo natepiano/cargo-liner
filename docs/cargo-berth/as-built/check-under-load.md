@@ -21,11 +21,17 @@ The problem was measured on natedev in `hana_catalyst-inspectors` (17 worktrees,
 
 ### Two callers, one engine
 
-- **Claude Code.** `hook/pre_tool_use.rs::execute` resolves the edit target, `set_current_dir`s to the repository root, selects the payload's harness session id, and builds a `CheckRequest` with `CheckReservationSelection::SessionMappingOrSingleActive`. It calls `check::execute`. `render_pre_tool_use_answer` maps the exit code to a hook result:
+- **Native Claude Code hook.** `hook/pre_tool_use.rs::execute` resolves the edit
+  target and enters the worktree root. It selects the session name in the
+  payload and calls `check::execute` with `CheckReservationSelection::EditHook`.
+  `render_pre_tool_use_answer` maps the exit code to a hook result:
   - `Clear` allows the edit.
   - `LedgerUnreadable` (4) fails open: the edit is allowed with a notice.
   - `BlockedByOverlap`, `BlockedByOrdering`, `UsageError`, `BlockedByContention` (6) and `TerminalViewFailed` refuse. The hook writes the engine's rendered blocks to stderr and exits 2.
-- **Codex seats.** The Codex pre-edit hook (`~/.claude/scripts/hooks/pre-tool-use-berth.py`) runs `~/.claude/scripts/direct/phase_reservation.py`, which runs `cargo-berth check <scopes> --json` from the repository root with `CARGO_BERTH_SESSION_ID=<director session>.phase-<n>` and `CHECK_TIMEOUT_SECONDS = 25`. The CLI parses a bare check to `SessionMappingOrNew` and `--reservation <id>` to `Explicit(id)`.
+- **Phase edit caller.** The Python hook calls `cargo-berth check <scopes> --json`
+  in the worktree with the stored work name in `CARGO_BERTH_SESSION_ID`.
+  The CLI parses a bare check to `SessionMappingOrNew` and
+  `--reservation <id>` to `Explicit(id)`.
 
 Both callers reach `verb/check.rs`:
 
@@ -86,7 +92,7 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
 
 | Selection | Identity | Result |
 | --- | --- | --- |
-| `SessionMappingOrSingleActive` / `SessionMappingOrNew` | `EditAuthorization::Session { reservation_id, .. }` | the mapped reservation |
+| `EditHook` / `SessionMappingOrSingleActive` / `SessionMappingOrNew` | `EditAuthorization::Session { reservation_id, .. }` | the mapped reservation |
 | same | anything else (unmapped session, `CARGO_BERTH_RUN`, marker) | `NeedsLockedDecision` |
 | `Explicit(id)` | `Session { reservation_id }` with `reservation_id == id` | `id` |
 | `Explicit(id)` | harness session `Unavailable` | `id` |

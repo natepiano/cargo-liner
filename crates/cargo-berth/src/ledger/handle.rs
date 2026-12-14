@@ -85,14 +85,9 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::session;
 use crate::session::CurrentSessionMappingRemoval;
-use crate::session::DelegationDecision;
-use crate::session::PhaseDelegation;
 use crate::session::PreparedCurrentSessionRemoval;
 use crate::session::PreparedSessionMappingPublication;
 use crate::session::PreparedSessionSelection;
-use crate::session::RebindDecision;
-use crate::session::RebindError;
-use crate::session::RebindStatus;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionMappingVersion;
 
@@ -766,75 +761,6 @@ impl Ledger {
         })
     }
 
-    /// Commit or resume a rebind under the ledger lock.
-    pub(crate) fn apply_session_rebind(
-        &self,
-        decide: impl FnOnce(ReplayedLedgerState<'_>) -> Result<RebindDecision, RebindError>,
-    ) -> Result<RebindStatus, RebindError> {
-        let transaction = self.prepare_locked_session_operation()?;
-        self.conclude(transaction, |transaction| {
-            match decide(transaction.replayed_state(&OnceCell::new()))? {
-                RebindDecision::Append(receipt) => {
-                    self.append_locked_session_operation(
-                        transaction,
-                        receipt.worktree(),
-                        receipt.run(),
-                        receipt.operation(),
-                    )?;
-                    Ok(RebindStatus::Committed { receipt })
-                },
-                RebindDecision::Report(status) => {
-                    transaction.journal.sync().map_err(LedgerError::from)?;
-                    if matches!(status, RebindStatus::Committed { .. }) {
-                        transaction.publish_if_rebuild_required(&self.paths)?;
-                        let publication =
-                            PreparedSessionMappingPublication::recover_index(&self.paths.directory)
-                                .map_err(LedgerError::SessionIdentityStore)?;
-                        require_session_publication(publication.publish(&self.paths.directory))?;
-                    }
-                    Ok(status)
-                },
-            }
-        })
-    }
-
-    /// Read the receipt and lifecycle under the same lock and confirm the journal sync.
-    pub(crate) fn inspect_session_rebind(
-        &self,
-        inspect: impl FnOnce(ReplayedLedgerState<'_>) -> Result<RebindStatus, RebindError>,
-    ) -> Result<RebindStatus, RebindError> {
-        let transaction = self.prepare_locked_session_operation()?;
-        let status = inspect(transaction.replayed_state(&OnceCell::new()))?;
-        transaction.journal.sync().map_err(LedgerError::from)?;
-        Ok(status)
-    }
-
-    fn prepare_locked_session_operation(
-        &self,
-    ) -> Result<LedgerTransaction, LedgerTransactionError> {
-        self.prepare_mutation(MUTATING_VERB_CONTENTION_TOLERANCE, |_| ())
-            .map(|(transaction, ())| transaction)
-            .map_err(LedgerTransactionError::from)
-    }
-
-    fn append_locked_session_operation(
-        &self,
-        transaction: &mut LedgerTransaction,
-        worktree: WorktreeId,
-        run: CoordinationRunId,
-        operation: JournalOperation,
-    ) -> Result<(), LedgerTransactionError> {
-        let ordering_graph = OnceCell::new();
-        let state = transaction.replayed_state(&ordering_graph);
-        let admitted = CycleFreeOrderingOperation::check(&state, operation)
-            .map_err(ordering_declaration_transaction_error)?;
-        let operation = CycleFreeSessionOperation::prepare(&self.paths.directory, run, admitted);
-        let appended = transaction.append(worktree, run, operation)?;
-        transaction.publish(&self.paths)?;
-        require_session_publication(appended.session_mapping_publication)?;
-        Ok(())
-    }
-
     fn commit_session_selection(
         &self,
         transaction: &mut LedgerTransaction,
@@ -864,33 +790,6 @@ impl Ledger {
                 ))
             },
         }
-    }
-
-    /// Record verified director delegation under the ledger lock.
-    pub(crate) fn record_phase_delegation(
-        &self,
-        verify: impl FnOnce(ReplayedLedgerState<'_>) -> Result<DelegationDecision, RebindError>,
-    ) -> Result<PhaseDelegation, RebindError> {
-        let transaction = self.prepare_locked_session_operation()?;
-        self.conclude(transaction, |transaction| {
-            match verify(transaction.replayed_state(&OnceCell::new()))? {
-                DelegationDecision::Append {
-                    delegation,
-                    worktree,
-                    run,
-                } => {
-                    let operation = JournalOperation::DelegatePhaseReservation {
-                        delegation: Box::new(delegation.clone()),
-                    };
-                    self.append_locked_session_operation(transaction, worktree, run, operation)?;
-                    Ok(delegation)
-                },
-                DelegationDecision::Existing(delegation) => {
-                    transaction.journal.sync().map_err(LedgerError::from)?;
-                    Ok(delegation)
-                },
-            }
-        })
     }
 
     /// Defer compaction until an ordinary command mutates the ledger.
@@ -1983,12 +1882,8 @@ impl LedgerTransaction {
         &self,
         prepared: PreparedOperationSessionChange,
     ) -> Result<CycleFreeSessionOperation, LedgerTransactionError> {
-        let state = ReplayedLedgerState {
-            coordination_events: &self.replay.coordination_events,
-            ordering_graph:      &OnceCell::new(),
-            reservations:        &self.replay.reservations,
-            position:            (&self.replay).into(),
-        };
+        let ordering_graph = OnceCell::new();
+        let state = self.replayed_state(&ordering_graph);
         let operation = CycleFreeOrderingOperation::check(&state, prepared.operation)
             .map_err(ordering_declaration_transaction_error)?;
         Ok(CycleFreeSessionOperation {
@@ -2460,7 +2355,7 @@ mod tests {
     use crate::session::PreparedSessionMappingPublication;
 
     #[test]
-    fn rebind_syncs_the_journal_before_it_publishes_the_index()
+    fn legacy_rebind_syncs_the_journal_before_it_publishes_the_index()
     -> Result<(), Box<dyn std::error::Error>> {
         let repository = test_support::scratch_repository();
         Ledger::initialize(repository.path())?;
@@ -2485,7 +2380,8 @@ mod tests {
         let observe_sync = Arc::clone(&synced);
         let index = ledger.paths.directory.join("session-identities.json");
         let prior_index = index.clone();
-        let mut transaction = ledger.prepare_locked_session_operation()?;
+        let (mut transaction, ()) =
+            ledger.prepare_mutation(super::MUTATING_VERB_CONTENTION_TOLERANCE, |_| ())?;
         transaction
             .journal
             .set_append_sync_for_test(move |journal| {
@@ -2494,7 +2390,16 @@ mod tests {
                 observe_sync.store(result.is_ok(), Ordering::Relaxed);
                 result
             });
-        ledger.append_locked_session_operation(&mut transaction, worktree, run, operation)?;
+        let operation = transaction.admit(super::PreparedOperationSessionChange {
+            publication: PreparedSessionMappingPublication::prepare_sequence(
+                &ledger.paths.directory,
+                run,
+                std::slice::from_ref(&operation),
+            )
+            .remove(0),
+            operation,
+        })?;
+        transaction.append(worktree, run, operation)?;
         assert!(synced.load(Ordering::Relaxed));
         let published: Value = serde_json::from_slice(&fs::read(index)?)?;
         assert_eq!(

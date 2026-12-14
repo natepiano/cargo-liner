@@ -2624,21 +2624,12 @@ fn append_unheld_first_touch_scopes(
             context.path_case,
         ) {
             FirstTouchProtectedScopeOwnership::AlreadyHeld(holder) => {
-                // The edit refusal's recovery identity joins the holder, so the next edit adopts
-                // it. Another fresh phase identity stays unmapped until it opens its own phase.
-                let session_mapping = if session::runs_under_worktree_recovery_session(
-                    &context.worktree_id.to_string(),
-                ) {
-                    AlreadyHeldSessionMapping::PublishSelectedReservation
-                } else {
-                    AlreadyHeldSessionMapping::PreserveUnmappedSession
-                };
                 return already_held_first_touch(
                     holder,
                     repository_trunk,
                     protected_scopes,
                     conflicts,
-                    session_mapping,
+                    AlreadyHeldSessionMapping::PreserveUnmappedSession,
                 );
             },
             FirstTouchProtectedScopeOwnership::Residual(scopes) => scopes,
@@ -2816,7 +2807,7 @@ fn widen_first_touch_reservation(
 }
 
 /// Whether `reservation` declares every scope of `scopes`.
-pub(in crate::verb) fn declares_scopes(
+fn declares_scopes(
     reservation: &Reservation,
     scopes: &ReservationScopeSet,
     path_case: PathCase,

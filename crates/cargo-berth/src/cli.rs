@@ -27,7 +27,6 @@ use clap::Error;
 use clap::Parser;
 use clap::Subcommand;
 use clap::error::ErrorKind;
-use uuid::Uuid;
 
 use crate::answer::DeferAnswerRequest;
 use crate::answer::OrderingReplacement;
@@ -115,8 +114,6 @@ use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::DeclaredReservationScopeSetError;
 use crate::session;
 use crate::session::HookHarnessSessionSelection;
-use crate::session::RebindError;
-use crate::session::RebindRequest;
 use crate::verb::board;
 use crate::verb::board::BoardDisplayOutcome;
 use crate::verb::board::BoardOutputSelection;
@@ -340,35 +337,6 @@ enum IdentityCommand {
     /// Remove only the mapping of the current `CARGO_BERTH_SESSION_ID`, or of
     /// `CLAUDE_CODE_SESSION_ID` when the first is unset.
     ClearSession(JsonOutput),
-    /// Assign the director's source reservation to the recorded phase.
-    DelegatePhase {
-        #[arg(long)]
-        source:       ReservationId,
-        #[arg(long)]
-        phase_record: PathBuf,
-        #[command(flatten)]
-        json_output:  JsonOutput,
-    },
-    /// Rebind a phase session to an active reservation in this checkout.
-    Rebind {
-        #[arg(long)]
-        operation_id: Uuid,
-        #[arg(long)]
-        source:       ReservationId,
-        #[arg(long)]
-        target:       ReservationId,
-        #[arg(long)]
-        phase_record: PathBuf,
-        #[command(flatten)]
-        json_output:  JsonOutput,
-    },
-    /// Read the rebind receipt and current status.
-    RebindReceipt {
-        #[arg(long)]
-        operation_id: Uuid,
-        #[command(flatten)]
-        json_output:  JsonOutput,
-    },
 }
 
 /// Initialization arguments including explicit projection-only recovery.
@@ -1003,9 +971,7 @@ impl Command {
             Self::Retarget(arguments) => {
                 retarget::execute(arguments.reservation_id, &arguments.target)
             },
-            Self::Identity(identity_arguments) => {
-                execute_identity_command(&identity_arguments.command)
-            },
+            Self::Identity(_) => execute_identity_command(),
             Self::ReferenceTransaction(_) | Self::RefreshManagedHookAfterTrunkDeletion(_) => {
                 OutputEnvelope::invalid_input(
                     CommandVerb::Integrate,
@@ -1032,10 +998,7 @@ impl Command {
             Self::Integrate(integrate_arguments) => integrate_arguments.json_output.output_format(),
             Self::Resolve(resolve_arguments) => resolve_arguments.json_output.output_format(),
             Self::Identity(identity_arguments) => match &identity_arguments.command {
-                IdentityCommand::ClearSession(json_output)
-                | IdentityCommand::DelegatePhase { json_output, .. }
-                | IdentityCommand::Rebind { json_output, .. }
-                | IdentityCommand::RebindReceipt { json_output, .. } => json_output.output_format(),
+                IdentityCommand::ClearSession(json_output) => json_output.output_format(),
             },
             Self::ReferenceTransaction(_) | Self::RefreshManagedHookAfterTrunkDeletion(_) => {
                 CliOutputFormat::Text
@@ -1115,15 +1078,6 @@ impl Command {
             Self::Identity(IdentityArguments {
                 command: IdentityCommand::ClearSession(_),
             }) => CommandLineRoute::IdentityClearSession,
-            Self::Identity(IdentityArguments {
-                command: IdentityCommand::DelegatePhase { .. },
-            }) => CommandLineRoute::IdentityDelegatePhase,
-            Self::Identity(IdentityArguments {
-                command: IdentityCommand::Rebind { .. },
-            }) => CommandLineRoute::IdentityRebind,
-            Self::Identity(IdentityArguments {
-                command: IdentityCommand::RebindReceipt { .. },
-            }) => CommandLineRoute::IdentityRebindReceipt,
             Self::ReferenceTransaction(_) => CommandLineRoute::ReferenceTransaction,
             Self::RefreshManagedHookAfterTrunkDeletion(_) => {
                 CommandLineRoute::RefreshManagedHookAfterTrunkDeletion
@@ -1183,12 +1137,6 @@ enum CommandLineRoute {
     Retarget,
     /// `identity clear-session` drops the process's disposable session mapping.
     IdentityClearSession,
-    /// `identity delegate-phase` records one assignment.
-    IdentityDelegatePhase,
-    /// `identity rebind` commits one rebind.
-    IdentityRebind,
-    /// `identity rebind-receipt` inspects one rebind.
-    IdentityRebindReceipt,
     /// The private dispatch git's installed `reference-transaction` hook invokes.
     ReferenceTransaction,
     /// The private worker scheduled after a committed trunk-ref deletion.
@@ -1816,7 +1764,7 @@ impl ResolveArguments {
     }
 }
 
-fn execute_identity_command(identity_command: &IdentityCommand) -> OutputEnvelope {
+fn execute_identity_command() -> OutputEnvelope {
     let invocation_directory = match env::current_dir() {
         Ok(directory) => directory,
         Err(error) => {
@@ -1831,50 +1779,10 @@ fn execute_identity_command(identity_command: &IdentityCommand) -> OutputEnvelop
         Ok(ledger) => ledger,
         Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
     };
-    let rebind = match identity_command {
-        IdentityCommand::ClearSession(_) => {
-            return ledger.remove_current_session_mapping().map_or_else(
-                identity_transaction_error,
-                OutputEnvelope::current_session_mapping_removed,
-            );
-        },
-        IdentityCommand::DelegatePhase {
-            source,
-            phase_record,
-            ..
-        } => {
-            return session::delegate_phase(&ledger, &worktree, phase_record, *source)
-                .map_or_else(identity_rebind_error, OutputEnvelope::phase_delegation);
-        },
-        IdentityCommand::Rebind {
-            operation_id,
-            source,
-            target,
-            phase_record,
-            ..
-        } => session::execute_rebind(
-            &ledger,
-            &worktree,
-            &RebindRequest {
-                operation_id: *operation_id,
-                source:       *source,
-                target:       *target,
-                phase_record: phase_record.clone(),
-            },
-        ),
-        IdentityCommand::RebindReceipt { operation_id, .. } => {
-            session::query_rebind(&ledger, &worktree, *operation_id)
-        },
-    };
-    rebind.map_or_else(identity_rebind_error, OutputEnvelope::session_rebind)
-}
-
-fn identity_rebind_error(error: RebindError) -> OutputEnvelope {
-    match error {
-        RebindError::Transaction(error) => identity_transaction_error(error),
-        RebindError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
-        error => OutputEnvelope::invalid_input(CommandVerb::Identity, &error.to_string()),
-    }
+    ledger.remove_current_session_mapping().map_or_else(
+        identity_transaction_error,
+        OutputEnvelope::current_session_mapping_removed,
+    )
 }
 
 fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
@@ -2828,7 +2736,7 @@ mod tests {
 
     impl CommandLineRoute {
         /// Every route the frozen interface publishes a result through, one row each.
-        const ALL: [Self; 20] = [
+        const ALL: [Self; 17] = [
             Self::Init,
             Self::Board,
             Self::Check,
@@ -2844,9 +2752,6 @@ mod tests {
             Self::Renew,
             Self::Retarget,
             Self::IdentityClearSession,
-            Self::IdentityDelegatePhase,
-            Self::IdentityRebind,
-            Self::IdentityRebindReceipt,
             Self::ReferenceTransaction,
             Self::RefreshManagedHookAfterTrunkDeletion,
         ];
@@ -2901,38 +2806,6 @@ mod tests {
                 Self::IdentityClearSession => {
                     vec![BINARY_NAME, "identity", "clear-session", "--json"]
                 },
-                Self::IdentityDelegatePhase => vec![
-                    BINARY_NAME,
-                    "identity",
-                    "delegate-phase",
-                    "--source",
-                    RESERVATION_ID,
-                    "--phase-record",
-                    "/phase/delegated_phase_reservation_state.json",
-                    "--json",
-                ],
-                Self::IdentityRebind => vec![
-                    BINARY_NAME,
-                    "identity",
-                    "rebind",
-                    "--operation-id",
-                    RESERVATION_ID,
-                    "--source",
-                    RESERVATION_ID,
-                    "--target",
-                    SECOND_RESERVATION_ID,
-                    "--phase-record",
-                    "/phase/delegated_phase_reservation_state.json",
-                    "--json",
-                ],
-                Self::IdentityRebindReceipt => vec![
-                    BINARY_NAME,
-                    "identity",
-                    "rebind-receipt",
-                    "--operation-id",
-                    RESERVATION_ID,
-                    "--json",
-                ],
                 Self::ReferenceTransaction => vec![
                     BINARY_NAME,
                     "__reference-transaction",
@@ -2971,10 +2844,7 @@ mod tests {
                 Self::Resolve => CommandResultReporting::Envelope(CommandVerb::Resolve),
                 Self::Renew => CommandResultReporting::Envelope(CommandVerb::Renew),
                 Self::Retarget => CommandResultReporting::Envelope(CommandVerb::Retarget),
-                Self::IdentityClearSession
-                | Self::IdentityDelegatePhase
-                | Self::IdentityRebind
-                | Self::IdentityRebindReceipt => {
+                Self::IdentityClearSession => {
                     CommandResultReporting::Envelope(CommandVerb::Identity)
                 },
                 Self::ReferenceTransaction | Self::RefreshManagedHookAfterTrunkDeletion => {

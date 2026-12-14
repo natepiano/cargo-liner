@@ -4976,6 +4976,82 @@ mod merge_extent {
     }
 
     #[test]
+    fn first_release_allows_sibling_work_under_the_same_old_name_base() {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        let first = session_claim(&holder, "file:first.rs", "harness-id.phase-one");
+        let sibling = session_claim(&holder, "file:sibling.rs", "harness-id.phase-two");
+        commit(&holder, "sibling.rs", "sibling phase work\n");
+        commit(&holder, "first.rs", "first phase work\n");
+        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        for id in [&first, &sibling] {
+            let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
+            assert_release_tip(&release, repo.root(), id, "checkpointed", &tip);
+        }
+
+        repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &tip]);
+        let settled = repo.board();
+        for id in [&first, &sibling] {
+            let lifecycle = &snapshot(&settled, id)["lifecycle"];
+            assert_eq!(lifecycle["stage"], "released", "{lifecycle}");
+            assert_eq!(
+                lifecycle["disposition"]["kind"], "integrated",
+                "{lifecycle}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_release_checkpoints_both_new_names_at_the_shared_commit() {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        let first = session_claim(&holder, "file:first.rs", "director.2026-12-14.12:13:07");
+        let sibling = session_claim(&holder, "file:sibling.rs", "director.2026-12-14.12:13:08");
+        write(&holder, "first.rs", "first phase work\n");
+        write(&holder, "sibling.rs", "sibling phase work\n");
+        repo.git(&holder, &["add", "--", "first.rs", "sibling.rs"]);
+        repo.git(&holder, &["commit", "--quiet", "-m", "Commit both phases"]);
+        let shared_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        for id in [&first, &sibling] {
+            let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
+            assert_release_tip(&release, repo.root(), id, "checkpointed", &shared_tip);
+        }
+
+        repo.git(
+            repo.root(),
+            &["merge", "--quiet", "--ff-only", CHECKPOINT_LANE],
+        );
+        let settled = repo.board();
+        for id in [&first, &sibling] {
+            let lifecycle = &snapshot(&settled, id)["lifecycle"];
+            assert_eq!(lifecycle["stage"], "released", "{lifecycle}");
+            assert_eq!(
+                lifecycle["disposition"]["kind"], "integrated",
+                "{lifecycle}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_release_checkpoints_old_and_new_names_with_different_unit_parts() {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        let old = session_claim(&holder, "file:old.rs", "harness-id.phase-one");
+        let new = session_claim(&holder, "file:new.rs", "director.2026-12-14.12:13:07");
+        commit(&holder, "old.rs", "old work\n");
+        let old_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        commit(&holder, "new.rs", "new work\n");
+        let new_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        for (id, tip) in [(&old, &old_tip), (&new, &new_tip)] {
+            let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
+            assert_release_tip(&release, repo.root(), id, "checkpointed", tip);
+        }
+    }
+
+    #[test]
     fn first_release_checkpoints_mixed_work_from_one_unsuffixed_session() {
         let (repo, id, checkpoint) = checkpoint_fixture(SAME_SESSION_MIXED_WORK);
         assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);

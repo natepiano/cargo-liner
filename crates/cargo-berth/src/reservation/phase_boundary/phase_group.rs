@@ -1,4 +1,4 @@
-//! Scope ownership for claims with the same base session.
+//! Scope ownership for claims with the same unit part.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,7 +19,7 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::HarnessSessionId;
 
-/// Claims in one worktree with the same base session.
+/// Claims in one worktree with the same unit part.
 pub(super) struct PhaseGroup<'claim> {
     pub(super) reservation: &'claim Reservation,
     members:                Vec<&'claim Reservation>,
@@ -71,10 +71,10 @@ impl<'claim> PhaseGroup<'claim> {
         else {
             return group;
         };
-        let base = session::phase_session_base(session.as_str());
+        let unit = session::unit_part(session.as_str());
         for (reservation_id, claim_session) in selections {
             if let Some(claim) = checkout_claims.remove(&reservation_id)
-                && session::phase_session_base(claim_session.as_str()) == base
+                && session::unit_part(claim_session.as_str()) == unit
             {
                 group.members.push(claim);
                 // Activity can resume an earlier active claim in the same session.
@@ -177,5 +177,75 @@ fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessS
             session_id,
         } => Some((*reservation_id, session_id)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use serde_json::Error as JsonError;
+    use serde_json::json;
+
+    use super::PhaseGroup;
+    use crate::ledger::JournalEvent;
+    use crate::reservation::RetainedReservationSet;
+
+    #[test]
+    fn groups_claims_by_unit_part_in_one_worktree() -> Result<(), Box<dyn Error>> {
+        let first = "editor.tools.2026-12-14.12:13:07";
+        for (second, grouped) in [
+            ("editor.tools.2026-12-14.12:13:08", true),
+            ("harness-id.phase-one", false),
+            ("builder.tools.2026-12-14.12:13:08", false),
+        ] {
+            let events = [
+                claim_event("01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b", first, "a.rs", 1)?,
+                claim_event("01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c", second, "b.rs", 2)?,
+            ];
+            let reservations = RetainedReservationSet::replay(&events)?;
+            for reservation in reservations.iter() {
+                let group = PhaseGroup::from_claims(&reservations, reservation, &events);
+                assert_eq!(
+                    group.members.len(),
+                    usize::from(grouped),
+                    "{first}, {second}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn claim_event(
+        id: &str,
+        name: &str,
+        path: &str,
+        generation: u64,
+    ) -> Result<JournalEvent, JsonError> {
+        let head = "1111111111111111111111111111111111111111";
+        serde_json::from_value(json!({
+            "schema_version": 2,
+            "event_id": id,
+            "actor": {
+                "repository": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d",
+                "worktree": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e",
+                "run": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f"
+            },
+            "at": "2026-12-14T12:13:08.000Z",
+            "projection_generation": generation,
+            "resolved_session": {"status": "available", "session_id": name},
+            "op": "claim",
+            "reservation_id": id,
+            "scopes": [{"path": path, "kind": "file"}],
+            "source": {"kind": "explicit"},
+            "purpose": {"kind": "not_provided_by_caller"},
+            "trunk_at_claim": head,
+            "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/unit", "head": head},
+            "phase_start_head": head,
+            "worktree_root": "/repo",
+            "worktree_administrative_locator": ".",
+            "authorization": {"kind": "no_conflict"},
+            "coordination_identity_provenance": "presented"
+        }))
     }
 }
