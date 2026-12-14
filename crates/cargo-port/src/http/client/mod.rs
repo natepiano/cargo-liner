@@ -10,7 +10,6 @@ mod service_recovery;
 mod service_signal;
 mod workflow_runs;
 
-pub(crate) use self::github_jobs_and_meta::GqlCheckRun;
 pub(crate) use self::github_jobs_and_meta::RepoMetadataAvailability;
 pub(crate) use self::http_client::HttpClient;
 pub(crate) use self::service_recovery::ServiceRecovery;
