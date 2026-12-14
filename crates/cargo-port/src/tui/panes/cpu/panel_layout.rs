@@ -2,6 +2,7 @@ use ratatui::layout::Rect;
 use tui_pane::GpuUsage;
 use tui_pane::Region;
 use tui_pane::Size;
+use tui_pane::ViewportOverflow;
 
 use crate::tui::panes::constants::CPU_BREAKDOWN_ROWS;
 use crate::tui::panes::constants::CPU_GPU_ROWS;
@@ -114,6 +115,21 @@ fn cpu_region(core_count: usize, gpu_rows: GpuRows) -> Region {
         Region::rows(CPU_BREAKDOWN_ROWS, Size::Fixed).rule(),
         Region::rows(gpu_rows.count(), Size::Fixed).rule(),
     ])
+}
+
+/// Keep the core cursor as the pager anchor when it is inside the core band.
+/// Use the band offset when the cursor is on a pinned row.
+pub(super) fn cores_overflow(layout: &CpuPanelLayout, cursor_pos: usize) -> ViewportOverflow {
+    let band_cursor = cursor_pos
+        .checked_sub(CPU_PINNED_HEAD_ROWS)
+        .filter(|local| *local < layout.core_count)
+        .unwrap_or(layout.band_offset);
+    ViewportOverflow::new(
+        layout.core_count,
+        layout.band_offset,
+        layout.band_visible().max(1),
+        band_cursor,
+    )
 }
 
 #[cfg(test)]
