@@ -7,6 +7,7 @@ use toml::Table;
 use toml::Value;
 use tui_pane::Appearance;
 use tui_pane::FrameworkOverlayId;
+use tui_pane::KeymapPane;
 use tui_pane::NavAction;
 use tui_pane::Navigation;
 use tui_pane::OverlayAction;
@@ -51,7 +52,6 @@ use super::app::App;
 use super::constants::SETTINGS_POPUP_WIDTH;
 use super::constants::TOGGLE_OFF;
 use super::constants::TOGGLE_ON;
-use super::keymap_ui;
 use super::overlays::PopupFrame;
 use super::render;
 use super::render_context::PaneRenderCtx;
@@ -1481,9 +1481,8 @@ fn parse_lint_cache_size(value: &str) -> Result<String, String> {
 
 fn toggle_vim_mode(app: &mut App) {
     if app.config.navigation_keys() == VimMode::Disabled {
-        // `keymap_ui::vim_mode_conflicts` checks h/j/k/l bindings before
-        // `toggle_vim_mode` enables Vim navigation.
-        let conflicts = keymap_ui::vim_mode_conflicts(app);
+        // `vim_mode_conflicts` checks the h/j/k/l bindings before Vim navigation starts.
+        let conflicts = vim_mode_conflicts(app);
         if !conflicts.is_empty() {
             let msg = format!(
                 "Cannot enable vim mode — these bindings use h/j/k/l:\n{}",
@@ -1495,6 +1494,11 @@ fn toggle_vim_mode(app: &mut App) {
     }
     let next = app.config.navigation_keys() == VimMode::Disabled;
     let _ = save_app_setting_with_toast(app, |table| set_navigation_keys(table, next));
+}
+
+/// List each current Vim motion binding as `scope.action` for the settings warning.
+fn vim_mode_conflicts(app: &App) -> Vec<String> {
+    tui_pane::vim_motion_conflicts(KeymapPane::ordered_help_rows(app, &app.framework_keymap))
 }
 
 /// The Settings data prepared for this render pass.

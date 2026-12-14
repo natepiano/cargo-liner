@@ -1,7 +1,6 @@
-use std::fmt::Write as _;
-
 use crossterm::event::KeyCode;
 use tui_pane::Action;
+use tui_pane::write_keymap_toml_section;
 
 use super::KeyBind;
 use super::ScopeMap;
@@ -63,26 +62,16 @@ impl ResolvedKeymap {
         actions: &[A],
         toml_key: fn(A) -> &'static str,
     ) {
-        let _ = writeln!(out, "[{header}]");
-        let mut entries: Vec<(&str, String)> = actions
+        let mut entries: Vec<_> = actions
             .iter()
             .map(|&action| {
                 let key_str = scope
                     .key_for(action)
                     .map_or_else(String::new, KeyBind::display);
-                (toml_key(action), key_str)
+                (toml_key(action), format!("\"{key_str}\""))
             })
             .collect();
-        entries.sort_by_key(|(name, _)| *name);
-        let max_len = entries
-            .iter()
-            .map(|(name, _)| name.len())
-            .max()
-            .unwrap_or(0);
-        for (name, value) in &entries {
-            let _ = writeln!(out, "{name:<max_len$} = \"{value}\"");
-        }
-        out.push('\n');
+        write_keymap_toml_section(out, header, &mut entries);
     }
 
     /// Generate the default TOML content for `keymap.toml`.

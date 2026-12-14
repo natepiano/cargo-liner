@@ -73,6 +73,7 @@ pub use keymap_edit::handle_keymap_capture_command;
 pub use keymap_edit::handle_keymap_navigation_key;
 pub use keymap_edit::keymap_toml;
 pub use keymap_edit::save_keymap_to_disk;
+pub use keymap_edit::write_keymap_toml_section;
 pub use keymap_ui::KeymapOverlayInputs;
 pub use keymap_ui::KeymapUiContext;
 pub use keymap_ui::draw_keymap_overlay;
