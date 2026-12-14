@@ -90,6 +90,61 @@ fn queue_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
     compare_group("missing-pushed-branch")
 }
 
+#[test]
+fn queue_prioritizes_first_files_over_stale_cells() -> TestResult<()> {
+    compare_group("first-files-before-stale")
+}
+
+#[test]
+fn queue_keeps_order_when_first_files_have_no_pending_cells() -> TestResult<()> {
+    compare_group("first-files-without-pending")
+}
+
+#[test]
+fn queue_keeps_same_stem_rules_separate_by_scope() -> TestResult<()> {
+    compare_group("same-stem-rules")
+}
+
+#[test]
+fn queue_lists_word_and_regex_matches_in_shell_files() -> TestResult<()> {
+    compare_group("shell-sites")
+}
+
+#[test]
+fn queue_keeps_oversized_listed_files_whole_after_judgment() -> TestResult<()> {
+    compare_group("whole-listed-files")
+}
+
+#[test]
+fn queue_separates_ordinary_name_bindings_by_pending_file() -> TestResult<()> {
+    compare_group("ordinary-name-bindings")
+}
+
+#[test]
+fn queue_groups_ordinary_rules_by_pending_file() -> TestResult<()> {
+    compare_group("grouped-read-rules")
+}
+
+#[test]
+fn queue_ranks_stale_reads_and_omits_current_rule_path_pairs() -> TestResult<()> {
+    compare_group("stale-read-order")
+}
+
+#[test]
+fn queue_releases_held_cells_for_each_non_open_proposal_status() -> TestResult<()> {
+    compare_group("non-open-proposals")
+}
+
+#[test]
+fn queue_selects_a_never_held_cell_after_a_sibling_changes() -> TestResult<()> {
+    compare_group("never-held-stale-cell")
+}
+
+#[test]
+fn queue_ignores_current_cells_of_another_family_in_structure_ranking() -> TestResult<()> {
+    compare_group("current-other-family")
+}
+
 /// The cell projection is stored, served on a hit and replaced when it is damaged or an input
 /// changes.
 #[test]

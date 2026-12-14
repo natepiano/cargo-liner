@@ -115,6 +115,12 @@ class Fixture:
         self.set_tip(tip)
         return tip
 
+    def advance(self) -> str:
+        tip = self.commit("Change the queue inputs")
+        _ = git(self.repo, "branch", "-f", BRANCH, tip)
+        self.set_tip(tip)
+        return tip
+
     def judgment(self, rule: str, path: str, commit: str) -> None:
         with style_ledger.Ledger(self.repo, self.database) as ledger:
             pin = next(item.blob for item in rules.load_rules(self.repo) if item.rule_id == rule)
@@ -643,6 +649,203 @@ def queue_case(fixture: Fixture, selection: Selection, tickets: Tickets, cells: 
     })
 
 
+def first_files_before_stale(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "first-files-before-stale", ("alpha", "beta"))
+    rule = fixture_data.read_rule()
+    stale = (source_path(ALPHA), source_path(ALPHA, "other"))
+    priority = source_path(BETA)
+    for path in (*stale, priority):
+        fixture_data.write(path, SOURCE)
+    old = fixture_data.start()
+    for path in stale:
+        fixture_data.judgment(rule, path, old)
+        fixture_data.write(path, "fn changed() {}\n")
+    _ = fixture_data.advance()
+    ordinary, _ = python_queue(fixture_data, Selection())
+    assert ordinary[0].files == stale, ordinary
+    selection = replace(Selection(), first_files=(priority,))
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [ticket.files for ticket in tickets] == [(priority,), stale], tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def first_files_without_pending(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "first-files-without-pending", ("alpha", "beta"))
+    rule = fixture_data.read_rule()
+    current = source_path(BETA, "current")
+    for path in (source_path(ALPHA), source_path(BETA), current):
+        fixture_data.write(path, SOURCE)
+    fixture_data.judgment(rule, current, fixture_data.start())
+    ordinary, _ = python_queue(fixture_data, Selection())
+    assert [ticket.files for ticket in ordinary] == [(source_path(ALPHA),), (source_path(BETA),)], ordinary
+    selection = replace(Selection(), first_files=(current, "missing.rs"))
+    tickets, cells = python_queue(fixture_data, selection)
+    assert tickets == ordinary, tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def same_stem_rules(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "same-stem-rules", ("alpha", "beta"))
+    global_rule = fixture_data.read_rule("same")
+    member_rule = fixture_data.read_rule("same", member="alpha")
+    for crate in (ALPHA, BETA):
+        fixture_data.write(source_path(crate), SOURCE)
+    _ = fixture_data.start()
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert {ticket.crate: set(ticket.rules) for ticket in tickets} == {
+        ALPHA: {global_rule, member_rule},
+        BETA: {global_rule},
+    }, tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def shell_sites(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "shell-sites")
+    path = "scripts/test.sh"
+    fixture_data.write(path, "#!/bin/sh\ncargo test -p sample # forbidden_marker\n")
+    word = fixture_data.rule("words", "tier: B\nfamily: names\npre_filter: forbidden_marker")
+    shell = fixture_data.rule("shell", "tier: B\nfamily: names\ncandidates:\n"
+                              + "  kind: regex\n  pattern: cargo test\n  globs: [scripts/*.sh]\n  surface: whole")
+    _ = fixture_data.start()
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert {(ticket.kind, ticket.rule, ticket.files) for ticket in tickets} == {
+        ("listed", word, (path,)), ("listed", shell, (path,)),
+    }, tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def whole_listed_files(root: Path) -> list[QueueCase]:
+    cases: list[QueueCase] = []
+    for judged in range(4):
+        fixture_data = fixture(root, f"whole-listed-files-{judged}", ("alpha", "beta"))
+        rule = fixture_data.rule("listed", "tier: B\nfamily: names\npre_filter: hit")
+        paths = (source_path(ALPHA), source_path(ALPHA, "other"), source_path(BETA))
+        lines = (100, 100, 151)
+        for path, count in zip(paths, lines, strict=True):
+            fixture_data.write(path, "pub fn hit() {}\n" * count)
+        fixture_data.write(source_path(BETA, "other"), SOURCE)
+        tip = fixture_data.start()
+        for path in paths[:judged]:
+            fixture_data.judgment(rule, path, tip)
+        selection = Selection()
+        tickets, cells = python_queue(fixture_data, selection)
+        assert [(ticket.files, len(ticket.sites)) for ticket in tickets] == [
+            ((path,), count) for path, count in zip(paths[judged:], lines[judged:], strict=True)
+        ], tickets
+        cases.append(queue_case(fixture_data, selection, tickets, cells, []))
+    return cases
+
+
+def ordinary_name_bindings(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "ordinary-name-bindings", ("alpha", "beta"))
+    bindings = fixture_data.read_rule("name-bindings-to-match-parameters")
+    names = fixture_data.read_rule("other-names")
+    alpha = (source_path(ALPHA), source_path(ALPHA, "other"))
+    beta = (source_path(BETA), source_path(BETA, "other"))
+    for path in (*alpha, *beta):
+        fixture_data.write(path, SOURCE)
+    tip = fixture_data.start()
+    fixture_data.judgment(bindings, beta[0], tip)
+    fixture_data.judgment(names, beta[1], tip)
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [(ticket.files, ticket.rules) for ticket in tickets] == [
+        (alpha, (bindings,)), (alpha, (names,)), (beta[1:], (bindings,)), (beta[:1], (names,)),
+    ], tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def grouped_read_rules(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "grouped-read-rules", ("alpha", "beta"))
+    first = fixture_data.read_rule("first-types", "types")
+    second = fixture_data.read_rule("second-types", "types")
+    alpha = (source_path(ALPHA), source_path(ALPHA, "other"))
+    beta = (source_path(BETA), source_path(BETA, "other"))
+    for path in (*alpha, *beta):
+        fixture_data.write(path, SOURCE)
+    fixture_data.judgment(second, alpha[0], fixture_data.start())
+    selection = selections("types")
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [(ticket.files, ticket.rules) for ticket in tickets] == [
+        (alpha[:1], (first,)), (alpha[1:], (first, second)), (beta, (first, second)),
+    ], tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def stale_read_order(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "stale-read-order", ("alpha", "beta"))
+    first = fixture_data.read_rule("first")
+    second = fixture_data.read_rule("second")
+    current = source_path(ALPHA)
+    stale = source_path(BETA)
+    for path in (current, stale, source_path(ALPHA, "other"), source_path(BETA, "other")):
+        fixture_data.write(path, SOURCE)
+    tip = fixture_data.start()
+    fixture_data.judgment(first, stale, tip)
+    fixture_data.judgment(second, current, tip)
+    fixture_data.write(stale, "fn changed() {}\n")
+    _ = fixture_data.advance()
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert tickets[0].crate == BETA, tickets
+    assert ticket_cells(tickets) == {(cell.rule, cell.path) for cell in cells if cell.state in ("open", "stale")}, tickets
+    assert (second, current) not in ticket_cells(tickets)
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def non_open_proposals(root: Path) -> list[QueueCase]:
+    cases: list[QueueCase] = []
+    for status in ("open", "closed", "approved", "declined"):
+        fixture_data = fixture(root, f"non-open-proposals-{status}")
+        proposal = fixture_data.proposals / "held.md"
+        original = held_site(fixture_data, proposal)
+        if status == "open":
+            cases.append(original)
+            continue
+        _ = proposal.write_text(f"---\nstatus: {status}\n---\n", encoding="utf-8")
+        selection = Selection()
+        tickets, cells = python_queue(fixture_data, selection)
+        assert [ticket.files for ticket in tickets] == [
+            (source_path(ALPHA, "held"), source_path(ALPHA, "keep")),
+        ], tickets
+        cases.append(queue_case(fixture_data, selection, tickets, cells, []))
+    return cases
+
+
+def never_held_stale_cell(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "never-held-stale-cell")
+    rule = fixture_data.read_rule(scope="crate")
+    stale, sibling = source_path(ALPHA), source_path(ALPHA, "other")
+    for path in (stale, sibling):
+        fixture_data.write(path, SOURCE)
+    fixture_data.judgment(rule, stale, fixture_data.start())
+    fixture_data.write(sibling, "fn changed() {}\n")
+    fixture_data.judgment(rule, sibling, fixture_data.advance())
+    selection = Selection()
+    tickets, cells = python_queue(fixture_data, selection)
+    assert style_ledger.Cell(rule, stale, ALPHA, "C", "names", "stale") in cells, cells
+    assert [(ticket.files, ticket.rules) for ticket in tickets] == [((stale,), (rule,))], tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
+def current_other_family(root: Path) -> QueueCase:
+    fixture_data = fixture(root, "current-other-family", ("alpha", "beta"))
+    names = fixture_data.read_rule()
+    _ = fixture_data.regex_rule("structure", "D", "modules", "structure_marker")
+    for crate in (ALPHA, BETA):
+        for stem in ("lib", "other"):
+            fixture_data.write(source_path(crate, stem), "// structure_marker\n" + SOURCE)
+    tip = fixture_data.start()
+    for stem in ("lib", "other"):
+        fixture_data.judgment(names, source_path(ALPHA, stem), tip)
+    selection = replace(selections("modules", "names"), families=("modules",))
+    tickets, cells = python_queue(fixture_data, selection)
+    assert [ticket.crate for ticket in tickets] == [BETA, ALPHA], tickets
+    return queue_case(fixture_data, selection, tickets, cells, [])
+
+
 def main(root: Path, group: str) -> None:
     match group:
         case "ordering":
@@ -664,6 +867,28 @@ def main(root: Path, group: str) -> None:
             cases = [release_branch_point(root)]
         case "missing-pushed-branch":
             cases = [missing_pushed_branch(root)]
+        case "first-files-before-stale":
+            cases = [first_files_before_stale(root)]
+        case "first-files-without-pending":
+            cases = [first_files_without_pending(root)]
+        case "same-stem-rules":
+            cases = [same_stem_rules(root)]
+        case "shell-sites":
+            cases = [shell_sites(root)]
+        case "whole-listed-files":
+            cases = whole_listed_files(root)
+        case "ordinary-name-bindings":
+            cases = [ordinary_name_bindings(root)]
+        case "grouped-read-rules":
+            cases = [grouped_read_rules(root)]
+        case "stale-read-order":
+            cases = [stale_read_order(root)]
+        case "non-open-proposals":
+            cases = non_open_proposals(root)
+        case "never-held-stale-cell":
+            cases = [never_held_stale_cell(root)]
+        case "current-other-family":
+            cases = [current_other_family(root)]
         case _:
             raise ValueError(f"unknown queue case group {group}")
     print(json.dumps(cases, ensure_ascii=False, sort_keys=True))
