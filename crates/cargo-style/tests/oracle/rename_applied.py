@@ -150,6 +150,11 @@ def binding_rows(cases: Cases) -> None:
     cases.binding("raw pair", before="r#old", expect="no_applied_check")
     parameter = "fn f(old: T, fresh: T) { consume(old); }\n"
     cases.binding("parameter collision", parameter, parameter.replace("old", "fresh"), line=1, expect="unproved")
+    compact = "fn normalize(old: &[Config]) -> usize {\n    old.len()\n}\n"
+    wrapped = "fn normalize(\n    fresh: &[Config],\n) -> usize {\n    fresh.len()\n}\n"
+    cases.binding("wrapped function parameter", compact, wrapped, line=1)
+    cases.binding("wrapped function parameter changed type", compact, wrapped.replace("Config", "Other"),
+                  line=1, expect="unproved")
     capture_collision = 'fn f() {\n    let old = input;\n    println!("{old} {fresh}");\n}\n'
     cases.binding("capture collision", capture_collision, capture_collision.replace("old", "fresh"),
                   expect="no_applied_check")

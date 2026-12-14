@@ -139,7 +139,7 @@ fn visible_positions(
         .iter()
         .cloned()
         .flatten()
-        .filter_map(|index| alignment.locations.get(index).copied())
+        .filter_map(|index| alignment.locations.get(index).copied().flatten())
         .chain(edited)
         .collect()
 }
