@@ -559,12 +559,14 @@ fn assert_board_retains_pending_phase(work: PendingPhaseWork) {
         assert_success(&claimed);
         reservation_id(&claimed)
     };
-    let first = &claim_phase("file:a.rs", "dir-sid.phase-1");
+    let first_name = "director.team.2026-12-14.12:13:07";
+    let first = &claim_phase("file:a.rs", first_name);
     fs::write(holder.join("a.rs"), "// first phase work\n").expect("first phase source");
     fs::write(holder.join("b.rs"), "// second phase work\n").expect("second phase source");
     git(&holder, &["add", "a.rs"]);
     GIT.run_without_hooks(&holder, ["commit", "--quiet", "-m", "first phase"]);
-    let second = &claim_phase("file:b.rs", "dir-sid.phase-2");
+    let second_name = "director.team.2026-12-14.12:13:08";
+    let second = &claim_phase("file:b.rs", second_name);
     for id in [first, second] {
         let checkpoint = run_berth(&holder, &["release", id, "--json"]);
         assert_success(&checkpoint);
@@ -602,6 +604,14 @@ fn assert_board_retains_pending_phase(work: PendingPhaseWork) {
     assert_eq!(report["merge_extent"]["scopes"], expected_paths);
     assert_eq!(presentation[MERGE_EXTENT_LABEL]["scopes"], expected_paths);
     let events = fs::read_to_string(trunk.join(JOURNAL_PATH)).expect("phase journal");
+    for (id, name) in [(first, first_name), (second, second_name)] {
+        assert!(events.lines().any(|line| {
+            let event: serde_json::Value = serde_json::from_str(line).expect("journal event");
+            event["op"] == "claim"
+                && event["reservation_id"] == *id
+                && event["resolved_session"]["session_id"] == name
+        }));
+    }
     assert!(
         !events.lines().any(|line| {
             let event: serde_json::Value = serde_json::from_str(line).expect("journal event");

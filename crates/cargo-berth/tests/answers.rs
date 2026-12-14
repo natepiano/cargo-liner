@@ -25,9 +25,6 @@ use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use cargo_berth_test_support::SECOND_RUN;
 
-#[path = "support/session_rebind.rs"]
-mod session_rebind;
-
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
 

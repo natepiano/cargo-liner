@@ -2,7 +2,11 @@
 
 ## What it is
 
-Two or more phase reservations (harness sessions `<sid>.phase-N` in one coordination run) can hold paths in the same worktree at once. Each one's merge extent and integration are judged on that reservation's own paths. A sibling receives only its share of the worktree's merge extent, not the whole surface. A phase cannot release as integrated through `protected_tip_ancestor` while its own paths are dirty or unmerged, even after a sibling's merge puts the shared checkpoint HEAD into trunk. After the merge, one `release` call answers `released`.
+Two or more phases in one coordination run can hold paths in the same worktree.
+Each phase has its own work name and reservation.
+Cargo-berth judges each reservation's merge extent and integration on its own paths.
+After a sibling merges the shared checkpoint, a phase stays outstanding while its own paths are dirty or unmerged.
+After the phase merges and its paths are clean, one `release` call returns `released`.
 
 ## How it works
 
@@ -109,12 +113,13 @@ On both checkpoint variants, `message_with_session_mapping_publication` appends 
 - `BoardReservationSnapshot` carries `session: BoardReservationSession` under `#[serde(skip)]`. The variants are `Mapped { primary: HarnessSessionId, aliases: Vec<HarnessSessionId> }`, `RunOnly(CoordinationRunId)` and `Unavailable` (the `Default`).
 - `board_reservation_sessions(repository_root, reservations) -> HashMap<ReservationId, BoardReservationSession>` reads `session::phase_reservation_sessions(ledger_directory, run)` once per coordination run and caches it per run. The first label is `primary` and the rest are `aliases`. In `board_reservation_snapshots`, a reservation without a mapping falls back to `RunOnly(actor.run)`. A failed `WorktreeContext::discover` or store read also ends at `RunOnly`.
 - `overview_cells() -> [String; 5]` fills ID, Session, Stage, Blocking and Race paths:
-  - ID and Session go through `overview_short_id`. Session is shown as `primary, aliases…`, as `run <short>`, or as `unavailable`.
+  - Session shows the full primary name and each full alias.
+    The fallback is `run <short>` or `unavailable`.
   - Stage is `active`, `outstanding` or `released`.
   - Blocking is `blocking` or `clear`.
   - Race paths are the `RaceExtent::Editing` scopes joined with ", ", or `(ended)`.
   - Session labels and paths are passed through `escape_debug`.
-- `overview_short_id` keeps the last `-`-separated group of the identity before any `.phase-` suffix, then appends the suffix. For example, `…-123.phase-2` becomes `123.phase-2`.
+- `overview_short_id` keeps the last group of a run or reservation UUID.
 - `overview_reservation_table(model)` collects rows from `ready_now`, `waiting` and `unconstrained_reservations`, drops `BoardReservationVisibility::ResolvedAudit` (terminal) rows, then sorts and dedups by id, so a waiting reservation with several holds appears once. Columns are padded by Unicode width under the title "Reservations". An empty table gets a "no reservations" row.
 - `BoardPaneDocuments::from_model` makes the Reservations table the entire Overview document. It removes `journal_position`, `recovered_bypasses_this_invocation`, `integration_order`, `targets`, and `git_cost` by name before assigning the remaining fields to panes, and removes each section's nested `journal_position`. Unassigned fields still fail document construction; `board --json` retains every field.
 - `event_loop` polls events until a monotonic one-second deadline and checks that deadline even under sustained input. `ReconciledBoardSource` owns the invocation directory; its position read uses `Ledger::current_journal_position` without reconciliation. Only a changed journal rebuilds through reconciliation and `BoardModel::build`. The application publishes documents and their position together after a successful rebuild, preserving pane selection and clamping each pane's scroll offsets when it is drawn. A failure keeps the last good board and position, displays the failure in the status line, and retries at the next check.
@@ -190,17 +195,6 @@ selection. Clearing it adds `clear_session_selection`. These operations leave
 ownership unchanged. Session index recovery uses journal facts and preserves
 valid legacy entries. It uses each record's session identity.
 
-`identity rebind` selects an active reservation for the phase session and
-appends a receipt. It leaves both reservations and their owners unchanged.
-The source needs a direct phase claim, a recorded director assignment, or an
-earlier receipt. Use `identity delegate-phase` to record a director assignment
-when the phase accepts the claim. A sibling phase's recorded or selected
-reservation cannot serve as the source or target.
-The target must belong to the source run and the invoking checkout.
-The reservation must cover every required path from the phase's `files`.
-
-The phase controller holds the phase lock across admission and completion.
-cargo-berth takes the ledger lock before the session publication lock.
-The durable rebind event commits the selection. The session index follows
-that event. The phase controller uses the receipt for its checkout and log
-publication. A later release supersedes the receipt's binding.
+Replay reads legacy `rebind_session_reservation` and
+`delegate_phase_reservation` records. A rebind receipt updates the session
+mapping during replay.

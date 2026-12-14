@@ -213,11 +213,7 @@ impl BoardReservationSnapshot {
         let session = match &self.session {
             BoardReservationSession::Mapped { primary, aliases } => std::iter::once(primary)
                 .chain(aliases)
-                .map(|session| {
-                    overview_short_id(session.as_str())
-                        .escape_debug()
-                        .to_string()
-                })
+                .map(|session| session.as_str().escape_debug().to_string())
                 .collect::<Vec<_>>()
                 .join(", "),
             BoardReservationSession::RunOnly(run) => {
@@ -244,7 +240,7 @@ impl BoardReservationSnapshot {
             RaceExtent::Ended => "(ended)".to_owned(),
         };
         [
-            overview_short_id(&self.reservation_id.to_string()),
+            overview_short_id(&self.reservation_id.to_string()).to_owned(),
             session,
             stage.to_owned(),
             blocking.to_owned(),
@@ -253,12 +249,8 @@ impl BoardReservationSnapshot {
     }
 }
 
-/// Keep an identity's final group and phase suffix readable in compact table columns.
-fn overview_short_id(id: &str) -> String {
-    let phase_start = id.find(session::PHASE_SESSION_INFIX).unwrap_or(id.len());
-    let (identity, phase) = id.split_at(phase_start);
-    format!("{}{phase}", identity.rsplit('-').next().unwrap_or(identity))
-}
+/// Keep the final group of a run or reservation ID.
+fn overview_short_id(id: &str) -> &str { id.rsplit('-').next().unwrap_or(id) }
 
 /// Whether human board presentations show reservation targets.
 #[derive(Clone, Copy)]
