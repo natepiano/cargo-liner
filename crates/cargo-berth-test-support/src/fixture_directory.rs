@@ -13,10 +13,9 @@ const PRIVATE_MODE: u32 = 0o700;
 
 /// Create a private directory under the test scratch root.
 ///
-/// Nextest's scratch wrapper uses executable memory storage when available.
-/// Outside that wrapper, this uses the cache's `private` directory.
-/// Cached executables use hard links on the same filesystem and copies across filesystems.
-/// The returned owner removes the directory on drop.
+/// Nextest's scratch wrapper provides a private root. Direct tests use the cache's `private`
+/// directory. Cached executables use hard links on the same filesystem and copies across
+/// filesystems. The returned owner removes the directory on drop.
 ///
 /// # Panics
 /// Panics if the executable, fixture parent or private directory cannot be resolved.

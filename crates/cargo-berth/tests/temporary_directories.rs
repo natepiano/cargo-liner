@@ -19,10 +19,12 @@ use std::time::Instant;
 
 use cargo_berth_test_support::CommandDeadlineExt as _;
 use cargo_berth_test_support::DirectorySnapshot;
+use cargo_berth_test_support::FIXTURE_CACHE_ROOT_ENV;
 use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::TestProcessGroup;
 use cargo_berth_test_support::copy_git_repository_seed;
+use cargo_berth_test_support::fixture_cache_root;
 use cargo_berth_test_support::fixture_git_command;
 
 const EXPECTED_SCRATCH_PARENT: &str = "CARGO_BERTH_SCRATCH_EXPECTED_PARENT";
@@ -49,10 +51,11 @@ fn scratch_wrapper_names_leaks_and_preserves_clean_panics() -> Result<(), Box<dy
         let executable = binaries.join("proof-test");
         symlink(env::current_exe()?, &executable)?;
         let proof_root = fs::canonicalize(proof.path())?;
+        let fixture_cache = proof_root.join("fixture-cache");
         let mut command = Command::new(&wrapper);
         let expected_parent = if mode == "tmp" {
             command.env_remove(SCRATCH_PARENT_OVERRIDE);
-            proof_root.join("tmp/cargo-berth-templates/private")
+            fixture_cache.join("private")
         } else {
             let override_parent = proof_root.join("override");
             command.env(SCRATCH_PARENT_OVERRIDE, &override_parent);
@@ -62,6 +65,7 @@ fn scratch_wrapper_names_leaks_and_preserves_clean_panics() -> Result<(), Box<dy
             .arg(executable)
             .args(["--exact", NAME, "--nocapture"])
             .env(CHILD_MODE, mode)
+            .env(FIXTURE_CACHE_ROOT_ENV, fixture_cache)
             .env("NEXTEST_TEST_NAME", format!("{NAME}::{mode}"))
             .env(EXPECTED_SCRATCH_PARENT, &expected_parent);
         let output = command.bounded_output()?;
@@ -154,7 +158,9 @@ fn run_scratch_proof_child(mode: &str) -> Result<(), Box<dyn std::error::Error>>
 #[test]
 fn shared_shell_scripts_use_the_repository_fixture_cache_root() {
     // This assertion checks hard links on the cache filesystem.
-    let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-berth-templates/private");
+    let executable = env::current_exe().expect("test executable should resolve");
+    let cache = fixture_cache_root(&executable);
+    let parent = cache.join("private");
     fs::create_dir_all(&parent).expect("cache fixture parent should exist");
     let temporary = tempfile::Builder::new()
         .prefix("shared-script-")
@@ -164,8 +170,7 @@ fn shared_shell_scripts_use_the_repository_fixture_cache_root() {
     DirectorySnapshot::write_shared_shell_script(&script, "#!/bin/sh\nprintf cache-root\n");
     let installed = fs::metadata(&script).expect("installed script should exist");
     let contents = fs::read(&script).expect("installed script should read");
-    let cache =
-        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-berth-templates/executables");
+    let cache = cache.join("executables");
     let cached = fs::read_dir(&cache)
         .expect("shared scripts should live beside the repository fixture caches")
         .map(|entry| entry.expect("cached executable entry should read").path())

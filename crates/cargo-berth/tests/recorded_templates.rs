@@ -20,6 +20,8 @@ use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
@@ -28,10 +30,14 @@ use absent_holder_templates::CLEAN_MERGED_HOLDER;
 use absent_holder_templates::LATER_UNMERGED_HOLDER;
 use absent_holder_templates::MERGED_ACTIVE_HOLDER;
 use absent_holder_templates::SWITCHED_BRANCH_HOLDER;
+use cargo_berth_test_support::FIXTURE_CACHE_ROOT_ENV;
 use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::LedgerFixture;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::RepositoryTemplate;
+use cargo_berth_test_support::fixture_cache_root;
 use cargo_berth_test_support::fixture_output_with_deadline;
+use cargo_berth_test_support::fixture_tempdir;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
 use integration_templates::ACTIVE_BEFORE_LATER_PHASE;
@@ -233,8 +239,28 @@ fn main() {
         require_template_progress(&receiver, &["stalled-fixture"], Duration::from_millis(25));
         return;
     }
-    let directory = template_cache_directory();
+    let mut arguments = env::args_os().skip(1);
+    if arguments
+        .next()
+        .is_some_and(|argument| argument == "--probe-failed-template")
+    {
+        let directory = PathBuf::from(arguments.next().expect("failure probe needs a directory"));
+        let template = LedgerTemplate {
+            repository: RepositoryTemplate {
+                name: "failed-fixture",
+                build: |_| panic!("deliberate fixture build failure"),
+                ..edges_templates::RECORDED_PROJECTION.repository
+            },
+            ..edges_templates::RECORDED_PROJECTION
+        };
+        prepare_template_builds(&[template], &directory);
+        return;
+    }
     if env::args().any(|argument| argument == "--list") {
+        let directory = env::var_os("CARGO_BERTH_TEMPLATE_CACHE").map_or_else(
+            || Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-berth-templates"),
+            PathBuf::from,
+        );
         fs::create_dir_all(&directory).expect("builder directory should exist");
         let link = directory.join("builder");
         let replacement = directory.join(format!("builder-{}", std::process::id()));
@@ -250,6 +276,7 @@ fn main() {
         }
         if !env::args().any(|argument| argument == "--ignored") {
             println!("cold_single_target_setup_builds_every_recorded_template: test");
+            println!("failed_template_build_names_the_template: test");
             println!("stalled_template_build_fails_with_a_clear_deadline: test");
         }
         return;
@@ -257,7 +284,9 @@ fn main() {
     if matches!(run_selected_setup_test(), SetupTestSelection::Completed) {
         return;
     }
-    let builds = if env::var_os(SINGLE_TARGET_SETUP_PROBE).is_some() {
+    let directory = template_cache_directory();
+    let cold_probe = env::var_os(SINGLE_TARGET_SETUP_PROBE).is_some();
+    let builds = if cold_probe {
         let templates = single_target_probe_templates();
         let builds = directory.join("before-run").join(
             templates[0]
@@ -274,15 +303,21 @@ fn main() {
         builds
     };
     if let Some(environment) = env::var_os("NEXTEST_ENV") {
+        let mut environment = OpenOptions::new()
+            .append(true)
+            .open(environment)
+            .expect("nextest environment should open");
         writeln!(
-            OpenOptions::new()
-                .append(true)
-                .open(environment)
-                .expect("nextest environment should open"),
+            environment,
             "CARGO_BERTH_PREBUILT_TEMPLATES={}",
             builds.display()
         )
         .expect("template directory should publish");
+        if !cold_probe {
+            let cache = fixture_cache_root(Path::new(BERTH_EXECUTABLE));
+            writeln!(environment, "{FIXTURE_CACHE_ROOT_ENV}={}", cache.display())
+                .expect("fixture cache root should publish");
+        }
     }
 }
 
@@ -356,6 +391,9 @@ enum SetupTestSelection {
 fn run_selected_setup_test() -> SetupTestSelection {
     for argument in env::args() {
         match argument.as_str() {
+            "failed_template_build_names_the_template" => {
+                assert_failed_template_name();
+            },
             "stalled_template_build_fails_with_a_clear_deadline" => {
                 assert_stalled_template_deadline();
             },
@@ -481,23 +519,50 @@ const fn recorded_populations() -> [LedgerTemplate; 37] {
 }
 
 /// Bound stalled setup rather than leave nextest waiting on a stuck fixture child.
-fn require_template_progress(progress: &mpsc::Receiver<&str>, names: &[&str], deadline: Duration) {
+fn require_template_progress(
+    progress: &mpsc::Receiver<Result<&str, &str>>,
+    names: &[&str],
+    deadline: Duration,
+) {
     let mut unfinished = names.to_vec();
     while !unfinished.is_empty() {
         match progress.recv_timeout(deadline) {
-            Ok(name) => {
+            Ok(Ok(name)) => {
                 unfinished.retain(|pending| *pending != name);
                 eprintln!("cargo-berth template complete: {name}");
             },
-            Err(error) => {
+            Ok(Err(name)) => eprintln!("cargo-berth template failed: {name}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
                 eprintln!(
-                    "cargo-berth template SETUP failed: no template completed within {deadline:?}; unfinished templates: {}: {error}",
+                    "cargo-berth template SETUP failed: no template completed within {deadline:?}; unfinished templates: {}",
+                    unfinished.join(", ")
+                );
+                std::process::exit(1);
+            },
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!(
+                    "cargo-berth template SETUP failed: workers stopped; unfinished templates: {}",
                     unfinished.join(", ")
                 );
                 std::process::exit(1);
             },
         }
     }
+}
+
+fn assert_failed_template_name() {
+    let directory = fixture_tempdir("failed-template-probe-");
+    let output = Command::new(env::current_exe().expect("builder should resolve"))
+        .arg("--probe-failed-template")
+        .arg(directory.path())
+        .output()
+        .expect("failed setup probe should run");
+    assert_eq!(output.status.code(), Some(1));
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(diagnostic.contains("deliberate fixture build failure"));
+    assert!(diagnostic.contains("template failed: failed-fixture"));
+    assert!(diagnostic.contains("workers stopped; unfinished templates: failed-fixture"));
+    assert!(!diagnostic.contains("no template completed within"));
 }
 
 fn assert_stalled_template_deadline() {
@@ -514,7 +579,7 @@ fn assert_stalled_template_deadline() {
 
 fn template_cache_directory() -> PathBuf {
     env::var_os("CARGO_BERTH_TEMPLATE_CACHE").map_or_else(
-        || Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-berth-templates"),
+        || fixture_cache_root(Path::new(BERTH_EXECUTABLE)),
         PathBuf::from,
     )
 }
@@ -740,6 +805,9 @@ const STARTING_REPOSITORIES: &[LedgerTemplate] = &[
     hook_repository::GIT_REPOSITORY,
     hook_repository::INITIALIZED_REPOSITORY,
     hook_repository::CONFIGURED_REPOSITORY,
+    hook_repository::UNBORN_REPOSITORY,
+    hook_repository::HELD_EDIT_REPOSITORY,
+    hook_repository::BUSY_EDIT_REPOSITORY,
     hook_evidence_templates::PENDING_SIBLING,
     hook_evidence_templates::TRANSFERRED_PLAN_HOLD,
     ledger_templates::SCRATCH_REPOSITORY,
@@ -765,19 +833,31 @@ const DRIFT_HELPER_HISTORIES: &[LedgerTemplate] = &[
 ];
 
 fn prepare_template_builds(templates: &[LedgerTemplate], builds: &Path) {
+    let failed = AtomicBool::new(false);
     std::thread::scope(|scope| {
         let (completed, progress) = mpsc::channel();
         for worker in 0..MAX_PARALLEL_TEMPLATE_BUILDS {
             let completed = completed.clone();
+            let failed = &failed;
             scope.spawn(move || {
                 for template in templates
                     .iter()
                     .skip(worker)
                     .step_by(MAX_PARALLEL_TEMPLATE_BUILDS)
                 {
-                    template.prepare_before_run(builds);
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let name = template.repository.name;
+                    if std::panic::catch_unwind(|| template.prepare_before_run(builds)).is_err() {
+                        failed.store(true, Ordering::Relaxed);
+                        completed
+                            .send(Err(name))
+                            .expect("setup failure should publish");
+                        break;
+                    }
                     completed
-                        .send(template.repository.name)
+                        .send(Ok(name))
                         .expect("setup progress should publish");
                 }
             });

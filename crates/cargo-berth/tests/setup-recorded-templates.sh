@@ -27,4 +27,24 @@ for line in sys.stdin:
     fi
 fi
 echo "cargo-berth template builder source: $source" >&2
+. "${BASH_SOURCE[0]%/*}/../../cargo-berth-test-support/src/fixture-storage.sh"
+builder_path=$(command -v -- "$builder")
+[[ $builder_path = /* ]] || builder_path=$PWD/$builder_path
+if [[ -L $builder_path ]]; then
+    destination=$(readlink "$builder_path")
+    case $destination in
+        /*) builder_path=$destination ;;
+        *) builder_path=${builder_path%/*}/$destination ;;
+    esac
+fi
+fixture_select_storage "$builder_path" setup
+if [[ $storage_place = memory ]]; then
+    printf 'cargo-berth fixtures use memory at %s\n' "$CARGO_BERTH_FIXTURE_ROOT" >&2
+else
+    printf 'cargo-berth fixtures use disk at %s (%s)\n' "$CARGO_BERTH_FIXTURE_ROOT" "$storage_reason" >&2
+fi
+mkdir -p -- "$CARGO_BERTH_FIXTURE_ROOT/private"
+TMPDIR=$(cd -P -- "$CARGO_BERTH_FIXTURE_ROOT/private" && pwd -P)
+TMP=$TMPDIR TEMP=$TMPDIR
+export CARGO_BERTH_FIXTURE_ROOT TMPDIR TMP TEMP
 exec "$builder"

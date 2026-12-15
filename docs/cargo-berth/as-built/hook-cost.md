@@ -112,7 +112,7 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
 
 `crates/cargo-berth-test-support`:
 
-- `RepositoryTemplate { target_directory, executable, name, build: fn(&Path) }` (`repository_template.rs`) builds a repository once per build of a test binary, under `CARGO_TARGET_TMPDIR/cargo-berth-templates`. `instantiate()` copies it into each test. The copy is relocated to the new root, and its repository and worktree identities are renewed.
+- `RepositoryTemplate` in `repository_template.rs` builds a repository in the fixture cache once per build of a test binary. `instantiate()` restores a private copy and renews its repository and worktree identities. [Fixture cache and scratch roots](test-git-and-discovery.md#fixture-cache-and-scratch-roots)
 - `IntegrationRepository::from_template(template: RepositoryTemplate) -> Self` (`integration_repository.rs`) prepares the integration pair once per template through `PreparedIntegrationPair`: the `integration` checkout and its first hooked commit. Each copy renews both checkout identities.
 - `DirectorySnapshot` (`directory_snapshot.rs`) holds a directory tree in memory. `capture`, `replace_text` and `restore` let a fixture built once start several cases with no processes.
 
