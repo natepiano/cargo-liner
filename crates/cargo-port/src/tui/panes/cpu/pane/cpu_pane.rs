@@ -598,7 +598,7 @@ fn render_cpu_sample_phase(
     render_cpu_metric_rows(frame, &selection, &mut row_rects, cpu_cfg, usage, &layout);
     if let Some(label) = tui_pane::overflow_affordance_label(
         area,
-        panel_layout::cores_overflow(&layout, cursor_pos),
+        panel_layout::cores_overflow(&layout),
         Style::default().fg(label_color()),
     ) {
         chrome.labels.push(label);
