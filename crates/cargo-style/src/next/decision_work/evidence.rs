@@ -139,7 +139,8 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         };
         Ok(match judgment {
             NewerJudgment::Settled(judgment) => FindingDisposition::Waive(format!(
-                "{path} judged again in judgment {judgment} without it"
+                "{path} judged again in judgment {} without it",
+                judgment.judgment_id
             )),
             NewerJudgment::NotJudgedAgain => {
                 FindingDisposition::Wait("changed since it was judged".to_owned())

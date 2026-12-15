@@ -23,6 +23,7 @@ use serde::Serialize;
 pub(crate) use self::selection::OpenFinding;
 pub(crate) use self::selection::OpenFindingState;
 pub(crate) use self::selection::SelectionRows;
+pub(crate) use self::selection::historical_pins;
 use crate::applied_tickets::AppliedTickets;
 use crate::applied_tickets::BuildComparison;
 use crate::binding;
