@@ -6,9 +6,9 @@ use std::path::Path;
 
 use super::RenameApplied;
 use super::constants::ITEM_KEYWORDS;
-use super::constants::NAME_MACROS;
 use super::constants::PARENT_KEYWORDS;
 use super::constants::STANDARD_DERIVES;
+use crate::constants::NAME_MACROS;
 use crate::declarations;
 use crate::finding_source::TreeFile;
 use crate::rename_classifiers::QualifiedRename;
