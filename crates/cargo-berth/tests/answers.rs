@@ -1421,6 +1421,33 @@ fn new_space_named_write_can_run_the_holding_worktree_recovery() {
 }
 
 #[test]
+fn mismatch_names_the_only_session_key_and_reserves_clear_session_for_the_user() {
+    let repository = initialized_repository();
+    let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing-check");
+    let session = "only-holder-key";
+    let reservation = reservation_id(&run_berth_with_session(
+        repository.path(),
+        &["claim", "held.rs", "--run", FIRST_RUN, "--json"],
+        session,
+    ));
+
+    let refused = run_edit_hook(&issuing_root, "held.rs", session);
+    let detail = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{detail}");
+    for expected in [
+        "session_worktree_mismatch",
+        &format!("Reservation {reservation} for coordination run"),
+        "Session key \"only-holder-key\" selects this reservation.",
+        "Set CARGO_BERTH_SESSION_ID to the stored work name.",
+        "Only the user can run `cargo-berth identity clear-session --json` in the issuing folder",
+    ] {
+        assert!(detail.contains(expected), "{detail}");
+    }
+    assert!(!detail.contains("also selects"), "{detail}");
+    assert!(detail.trim_end().ends_with("No state changed."), "{detail}");
+}
+
+#[test]
 fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation() {
     let repository = initialized_repository();
     let root = repository
@@ -1459,8 +1486,11 @@ fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation
         facts["recovery_actions"],
         original["payload"]["data"]["recovery_actions"],
     );
-    assert_eq!(mismatch["presentation"], original["presentation"]);
     let message = mismatch["message"].as_str().expect("read the refusal");
+    assert_eq!(
+        refusal_detail(&mismatch),
+        format!("COORDINATION IDENTITY: session_worktree_mismatch. {message}")
+    );
     for expected in [
         reservation.as_str(),
         root.to_str().expect("text holder folder"),
@@ -3875,6 +3905,37 @@ fn ordering_pair(holder: &serde_json::Value, edge_id: &serde_json::Value) -> (St
             .expect("an ordering edge should name its edge id")
             .to_owned(),
     )
+}
+
+#[test]
+fn a_default_answer_names_the_claim_that_acquires_with_every_holder() {
+    let repository = initialized_repository();
+    let (_second_directory, second_root) = foreign_worktree(&repository, "second");
+    let (_third_directory, third_root) = foreign_worktree(&repository, "third");
+    let holders = two_holders_of_the_library(repository.path(), &third_root);
+    set_default_answer(repository.path());
+
+    let answered = run_berth(
+        &second_root,
+        ["claim", "--path", "file:src/lib.rs", "--json"],
+    );
+    let envelope = json_output(&answered);
+    assert!(answered.status.success(), "{envelope}");
+    assert_eq!(envelope["status"], "answered");
+    let message = envelope["message"].as_str().expect("read the answer");
+    assert_eq!(holders.len(), 2, "{holders:?}");
+    let first = &holders[0];
+    let second = &holders[1];
+    let command = format!(
+        "`cargo-berth claim --head <phase start> --after {first} --after {second} --overlap-why \"<reason>\" --path <file> ... --json`."
+    );
+    assert!(
+        message.contains("this worktree may edit those paths"),
+        "{message}"
+    );
+    assert!(message.ends_with(&command), "{message}");
+    assert!(!message.contains("--defer"), "{message}");
+    assert_eq!(refusal_detail(&envelope), message);
 }
 
 #[test]

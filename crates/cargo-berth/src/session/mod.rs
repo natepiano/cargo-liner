@@ -542,19 +542,14 @@ pub(crate) struct InvalidHarnessSessionId;
 pub(crate) fn other_session_selecting(
     ledger_directory: &Path,
     reservation_id: ReservationId,
+    issuing_session: &HarnessSessionId,
 ) -> Option<HarnessSessionId> {
-    let HarnessSessionIdentity::Available {
-        harness_session_id, ..
-    } = HarnessSessionId::from_current_process()
-    else {
-        return None;
-    };
     let store = SessionIdentityStore::read_for_removal(
         &ledger_directory.join(SessionIdentityStore::FILE_NAME),
     )
     .ok()?;
     store.identities.into_iter().find_map(|(key, identity)| {
-        (key != harness_session_id && identity.reservation_id == reservation_id).then_some(key)
+        (&key != issuing_session && identity.reservation_id == reservation_id).then_some(key)
     })
 }
 
