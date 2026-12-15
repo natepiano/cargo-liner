@@ -5184,18 +5184,30 @@ mod merge_extent {
             .expect("the fixture should record the director reservation ID");
         let foreign = fs::read_to_string(repo.root().join(FOREIGN_RESERVATION_ID))
             .expect("the fixture should record the foreign reservation ID");
+        let foreign = foreign.trim();
         let foreign_tip = repo.git_stdout(repo.root(), &["rev-parse", "unlanded-cables"]);
         let event_count = events(repo.root()).len();
 
         let claims = [landing.as_str(), director.trim()];
         for id in claims {
+            let response = first_release_ownership_response(&repo, id);
             assert_eq!(
-                first_release_ownership_evidence(&repo, id),
-                [serde_json::json!({
+                response["message"],
+                format!(
+                    "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. \
+                     The checkpoint range shares unlanded commit {foreign_tip} with open reservation {foreign} \
+                     (tip {foreign_tip}). Create a new branch from `main` with only your own commits. \
+                     Abandon the old claims. For this claim, run \
+                     `cargo-berth release {id} --abandon --why 'Rebuilt on a new branch'`."
+                )
+            );
+            assert_eq!(
+                response["payload"]["checkpoint_ownership"],
+                serde_json::json!([{
                     "check": "foreign_work",
                     "commit": foreign_tip,
-                    "reservation_id": foreign.trim(),
-                })]
+                    "reservation_id": foreign,
+                }])
             );
         }
         assert_no_checkpoint_or_release_after(repo.root(), event_count);
@@ -5277,7 +5289,10 @@ mod merge_extent {
         );
         let foreign_id = fs::read_to_string(repo.root().join(SIBLING_PHASE_RESERVATION_ID))
             .expect("the fixture should record the foreign reservation ID");
-        let ownership = first_release_ownership_evidence(&repo, &id);
+        let mut response = first_release_ownership_response(&repo, &id);
+        let Value::Array(ownership) = response["payload"]["checkpoint_ownership"].take() else {
+            panic!("the refusal should report ownership evidence: {response}");
+        };
         assert_reported_checkpoint_paths(
             &ownership,
             &id,
@@ -5316,6 +5331,33 @@ mod merge_extent {
             panic!("the refusal should report ownership evidence: {response}");
         };
         ownership
+    }
+
+    #[track_caller]
+    fn first_release_ownership_response(repo: &IntegrationRepository, id: &str) -> Value {
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let event_count = events(repo.root()).len();
+
+        let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
+        let response = json(&release);
+        assert_eq!(release.status.code(), Some(5), "{response}");
+        assert_eq!(response["payload"]["kind"], "no_facts");
+        let opening = format!(
+            "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
+        );
+        assert!(
+            response["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with(&opening)),
+            "{response}"
+        );
+        assert!(events(repo.root()).iter().all(|event| {
+            event["reservation_id"] != id
+                || !matches!(event["op"].as_str(), Some("checkpoint" | "release"))
+        }));
+        assert_no_checkpoint_or_release_after(repo.root(), event_count);
+        assert_eq!(snapshot(&repo.board(), id)["lifecycle"]["stage"], "active");
+        response
     }
 
     #[track_caller]

@@ -150,6 +150,14 @@ pub(crate) struct UnownedCheckpointPath {
 pub(crate) struct ForeignCheckpointWork {
     pub(crate) reservation_id: ReservationId,
     pub(crate) commit:         GitObjectId,
+    pub(crate) open_owner:     Option<OpenCheckpointOwner>,
+}
+
+/// The tip and optional unit of an open reservation.
+#[derive(Debug)]
+pub(crate) struct OpenCheckpointOwner {
+    pub(crate) unit: Option<String>,
+    pub(crate) tip:  GitObjectId,
 }
 
 /// The scope proof for one repository path.
@@ -539,18 +547,13 @@ fn record_merge_paths(
             &expected.tree.to_string(),
         )?,
     )?;
-    // A conflict unique to the inherited replay can leave attribution unproved.
-    for path in merge_conflict_paths(commit, &inherited)?.difference(&real_conflicts) {
-        if !matches!((proof.assess)(path)?, CheckpointPathOwnership::Owned) {
-            return Err(CheckpointEvidenceStep::MergeConflicts.refusal(
-                commit,
-                format_args!(
-                    "the inherited merge alone conflicts at path {}",
-                    path.escape_ascii(),
-                ),
-            ));
-        }
-    }
+    proof.record(
+        commit,
+        CheckpointOwnershipCheck::MergeConflict,
+        merge_conflict_paths(commit, &inherited)?
+            .difference(&real_conflicts)
+            .copied(),
+    )?;
     Ok(inherited.tree)
 }
 
@@ -1168,6 +1171,7 @@ pub(crate) struct IncursionPathLogInvocation {
 
 #[cfg(test)]
 mod tests {
+    use super::CheckpointOwnershipCheck;
     use super::CheckpointPathOwnership;
     use super::CheckpointRefusal;
     use super::merge_conflict_paths;
@@ -1207,14 +1211,17 @@ mod tests {
             unlanded_commit_paths_fit(fixture.root(), &start, &merge, &[&trunk], |_| {
                 Ok(CheckpointPathOwnership::OutsideGroup(path.clone()))
             });
-        let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = assessment else {
-            return Err("expected a refusal for the inherited conflict".into());
+        let Err(CheckpointRefusal::Ownership { unowned_paths, .. }) = assessment else {
+            return Err("expected an ownership refusal for the inherited conflict".into());
         };
-        assert_eq!(evidence.subject, merge.to_string());
-        assert_eq!(
-            evidence.diagnostic,
-            "the inherited merge alone conflicts at path src/primary.rs"
-        );
+        assert!(unowned_paths.iter().any(|finding| {
+            finding.commit == merge
+                && finding.path == path
+                && finding.check == CheckpointOwnershipCheck::MergeConflict
+        }));
+        assert!(unowned_paths.iter().any(|finding| {
+            finding.path == path && finding.check == CheckpointOwnershipCheck::OrdinaryCommit
+        }));
         Ok(())
     }
 

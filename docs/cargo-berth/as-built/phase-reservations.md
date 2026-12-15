@@ -116,9 +116,9 @@ The proof also keeps an inherited tree for each parent. A parent reached by the 
 
 The proof compares the real replay with the inherited replay. Every path that depends on work inside the range must fit the scopes. This detects a trunk rename that carries a phase edit outside the scopes. A pre-start phase rename and edits from landed parents remain in the inherited trees. Release can accept the effects of those imports outside the scopes.
 
-Release refuses when Git cannot replay the merge, conflict evidence is incomplete, or a merge has more than two parents. A conflict outside the scopes in the inherited replay leaves attribution unproved. The proof uses merge messages only for conflict evidence. It writes temporary Git objects without changing refs or the index.
+Release refuses when Git cannot replay the merge, conflict evidence is incomplete, or a merge has more than two parents. Release reports a `merge_conflict` path entry for a conflict outside the scopes in the inherited replay. The proof uses merge messages only for conflict evidence. It writes temporary Git objects without changing refs or the index.
 
-`CheckpointRefusal` distinguishes `UnsupportedGit`, `UnavailableEvidence`, and `Ownership`. Each refusal leaves the reservation active. An ownership refusal reports all path findings in `payload.checkpoint_ownership`. Each path entry names the commit, the check, the path, and a recovery command. Different checks can report the same path. Other work can also add a `foreign_work` entry with its reservation ID and one shared unlanded commit.
+`CheckpointRefusal` distinguishes `UnsupportedGit`, `UnavailableEvidence`, and `Ownership`. Each refusal leaves the reservation active. An ownership refusal reports its findings in `payload.checkpoint_ownership`. Each path entry names the commit, the check, the path, and a recovery command. Different checks can report the same path. A `foreign_work` entry names the other reservation and one shared unlanded commit.
 
 A `protected_by_other_work` entry names the protecting reservation in `reservation_id`. Its command releases that reservation with `--keep-work`. The release clears the path protection and preserves the record of the work. Other path entries give a command to request scope under the normal overlap rules. A path that starts with a hyphen uses `--path=<path>`.
 
@@ -126,7 +126,9 @@ An ownership proof accepts a range of empty commits. An exclusion-only proof nee
 
 ### Release beside a claim in another worktree
 
-After it selects the tip, `first_checkpoint_tip` checks each active claim and each claim with pending work in another worktree. `foreign_checkpoint_work` checks for shared unlanded commits. For a Git-reported head, it skips commits that the target, local trunk, or trunk upstream reaches. For a recorded tip, it uses the target and any proved landed checkpoint. An outstanding checkpoint stays pending until its own target reaches it. A kept release can protect commits that reached trunk and still need to reach the target. Release refuses when the candidate range contains pending work from the other claim. The claim's tip comes from its worktree liveness.
+After it selects the tip, `first_checkpoint_tip` runs the scope proof. It then checks each active claim and each claim with pending work in another worktree. `foreign_checkpoint_work` checks for shared unlanded commits. For a Git-reported head, it skips commits that the target, local trunk, or trunk upstream reaches. For a recorded tip, it uses the target and any proved landed checkpoint. An outstanding checkpoint stays pending until its own target reaches it. A kept release can protect commits that reached trunk and still need to reach the target. Release refuses when the candidate range shares pending work with the other claim. The claim's tip comes from its worktree liveness.
+
+An ownership refusal reports any path findings from the scope proof together with the shared work findings. If the scope proof returns unavailable evidence, a shared commit with an open reservation can still cause an ownership refusal. The releasing reservation's target must not reach that commit.
 
 | Liveness | Tip |
 | --- | --- |
@@ -236,7 +238,7 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 | `src/drift/classification.rs`, `src/drift/observation.rs` | released-sibling checkpoint guard |
 | `src/reservation/phase_boundary/checkpoint.rs`, `src/git/paths.rs` | Select the release boundary, check which claim owns each path, and check for pending work in other worktrees. |
 | `src/reservation/phase_boundary/phase_group.rs` | `PhaseGroup`, `PhaseCheckpointRange`, and `CheckpointScopeProof`. |
-| `src/git/reachability.rs`, `src/verb/release.rs` | Replay merges, check the Git version, and render refusal messages and recovery commands. |
+| `src/git/reachability.rs`, `src/verb/release/mod.rs` | Replay merges, check the Git version, and render refusal messages and recovery commands. |
 | `src/reservation/merge_extent.rs` | `MergeExtent::last_observed_key` |
 | `src/edge/graph.rs` | `bind_claim_sequence` |
 | `src/output.rs` | `overlap_holder_description`, `selected_claim`, `check_reservation_limit_reached`, `blocked_claim_with_answer_recovery`, `ambiguous_active_run_reservations` |

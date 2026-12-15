@@ -15,6 +15,7 @@ use crate::git::CheckpointRangeIntersection;
 use crate::git::CheckpointRefusal;
 use crate::git::ForeignCheckpointWork;
 use crate::git::LocalTargetUpstream;
+use crate::git::OpenCheckpointOwner;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
@@ -22,6 +23,7 @@ use crate::ids::ReservationId;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
+use crate::ledger::JournalOperation;
 use crate::ledger::ReservationScope;
 use crate::ledger::ScopeKind;
 use crate::reservation;
@@ -41,8 +43,8 @@ use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
 
 #[derive(Clone, Copy)]
-enum CheckpointRange {
-    First,
+enum CheckpointRange<'events> {
+    First(&'events [JournalEvent]),
     Resnapshot,
 }
 
@@ -58,44 +60,14 @@ pub(crate) fn first_checkpoint_tip(
 ) -> Result<GitObjectId, CheckpointRefusal> {
     let group = PhaseGroup::from_claims(reservations, reservation, coordination_events);
     let history = CheckpointLandedHistory::read(repository, target, repository_trunk);
-    let SelectedCheckpoint {
-        tip,
-        scope_proof,
-        mut recorded_work,
-    } = same_checkout_checkpoint_tip(repository, reservations, head, &history, &group)?;
-    let unowned_paths = match scope_proof {
-        Ok(()) => Vec::new(),
-        Err(CheckpointRefusal::Ownership {
-            unowned_paths,
-            foreign_work,
-        }) => {
-            recorded_work.extend(foreign_work);
-            unowned_paths
-        },
-        Err(error) => return Err(error),
-    };
-    let foreign = reservations.iter().filter(|other| {
-        other.actor().worktree != reservation.actor().worktree
-            && (!matches!(other.lifecycle(), ReservationLifecycle::Released { .. })
-                || !matches!(PendingWork::from(*other), PendingWork::None))
-    });
-    recorded_work.extend(foreign_checkpoint_work(
+    prove_checkpoint_tip(
         repository,
-        reservation,
-        foreign,
-        observed_claim_head(reservation),
-        &tip,
+        reservations,
+        head,
         &history,
-        CheckpointRange::First,
-    )?);
-    CheckpointRefusal::check_ownership(unowned_paths, recorded_work)?;
-    Ok(tip)
-}
-
-struct SelectedCheckpoint {
-    tip:           GitObjectId,
-    scope_proof:   Result<(), CheckpointRefusal>,
-    recorded_work: Vec<ForeignCheckpointWork>,
+        &group,
+        coordination_events,
+    )
 }
 
 /// Commits that the target, local trunk, or trunk upstream reach.
@@ -137,13 +109,20 @@ impl<'target> CheckpointLandedHistory<'target> {
     }
 }
 
-fn same_checkout_checkpoint_tip(
+struct CheckoutCheckpointBoundaries<'claim> {
+    earlier:       Vec<EarlierCheckoutWork<'claim>>,
+    later:         Option<&'claim Reservation>,
+    shared_start:  Option<&'claim Reservation>,
+    recorded_work: Vec<(&'claim Reservation, RecordedWorkAtTarget<'claim>)>,
+}
+
+fn checkout_checkpoint_boundaries<'claim>(
     repository: &RepositorySnapshot,
-    reservations: &RetainedReservationSet,
+    reservations: &'claim RetainedReservationSet,
     head: &GitObjectId,
     history: &CheckpointLandedHistory<'_>,
-    group: &PhaseGroup<'_>,
-) -> Result<SelectedCheckpoint, CheckpointRefusal> {
+    group: &PhaseGroup<'claim>,
+) -> Result<CheckoutCheckpointBoundaries<'claim>, CheckpointRefusal> {
     let reservation = group.reservation;
     let start = observed_claim_head(reservation);
     let mut earlier = Vec::new();
@@ -205,40 +184,99 @@ fn same_checkout_checkpoint_tip(
             }
         }
     }
+    Ok(CheckoutCheckpointBoundaries {
+        earlier,
+        later,
+        shared_start,
+        recorded_work,
+    })
+}
+
+fn prove_checkpoint_tip(
+    repository: &RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    head: &GitObjectId,
+    history: &CheckpointLandedHistory<'_>,
+    group: &PhaseGroup<'_>,
+    coordination_events: &[JournalEvent],
+) -> Result<GitObjectId, CheckpointRefusal> {
+    let CheckoutCheckpointBoundaries {
+        earlier,
+        later,
+        shared_start,
+        recorded_work,
+    } = checkout_checkpoint_boundaries(repository, reservations, head, history, group)?;
+    let reservation = group.reservation;
     let repository_root = repository.repository_root();
+    let checkpoint_range = CheckpointRange::First(coordination_events);
     let (range_start, tip) =
         select_checkout_range(repository, group, shared_start, later, head, history.target)?;
     let range = PhaseCheckpointRange {
         start: &range_start,
         tip:   &tip,
     };
-    // The scope split already placed the shared-start claim's commits.
-    let mut shared_work = Vec::new();
-    for (claim, work) in recorded_work {
-        if range.start == range.tip || shared_start.is_some_and(|shared| shared.id() == claim.id())
-        {
-            continue;
-        }
-        if let CheckpointRangeIntersection::SharedUnlandedCommit(commit) =
-            work.shared_with(repository_root, claim, range, history.target)?
-        {
-            shared_work.push(ForeignCheckpointWork {
-                reservation_id: claim.id(),
-                commit,
-            });
-        }
-    }
     let scope_proof = if !group.is_empty() || !earlier.is_empty() || later.is_some() {
         let later = later.map_or(LaterCheckoutClaim::Absent, LaterCheckoutClaim::Present);
         prove_checkout_scopes(repository, head, history, group, &earlier, later, range)
     } else {
         Ok(())
     };
-    Ok(SelectedCheckpoint {
-        tip,
-        scope_proof,
-        recorded_work: shared_work,
-    })
+    let (unowned_paths, mut shared_work, unavailable_evidence) = match scope_proof {
+        Ok(()) => (Vec::new(), Vec::new(), None),
+        Err(CheckpointRefusal::Ownership {
+            unowned_paths,
+            foreign_work,
+        }) => (unowned_paths, foreign_work, None),
+        Err(error @ CheckpointRefusal::UnavailableEvidence(_)) => {
+            (Vec::new(), Vec::new(), Some(error))
+        },
+        Err(error) => return Err(error),
+    };
+    // The scope split already placed the shared-start claim's commits.
+    for (claim, work) in recorded_work {
+        if range.start == range.tip || shared_start.is_some_and(|shared| shared.id() == claim.id())
+        {
+            continue;
+        }
+        if let Some(shared) = work.shared_with(repository_root, claim, range, history.target)? {
+            shared_work.push(shared.finding(
+                claim,
+                checkpoint_range,
+                repository_root,
+                history.target,
+            ));
+        }
+    }
+    let foreign = reservations.iter().filter(|other| {
+        other.actor().worktree != reservation.actor().worktree
+            && (!matches!(other.lifecycle(), ReservationLifecycle::Released { .. })
+                || !matches!(PendingWork::from(*other), PendingWork::None))
+    });
+    let other_checkouts = foreign_checkpoint_work(
+        repository,
+        reservation,
+        foreign,
+        observed_claim_head(reservation),
+        &tip,
+        history,
+        checkpoint_range,
+    );
+    let pending_evidence = match other_checkouts {
+        Ok(findings) => {
+            shared_work.extend(findings);
+            None
+        },
+        Err(error) => Some(error),
+    };
+    if !shared_work
+        .iter()
+        .any(|finding| finding.open_owner.is_some())
+        && let Some(error) = unavailable_evidence.or(pending_evidence)
+    {
+        return Err(error);
+    }
+    CheckpointRefusal::check_ownership(unowned_paths, shared_work)?;
+    Ok(tip)
 }
 
 fn select_checkout_range(
@@ -465,6 +503,7 @@ fn split_shared_start(
             vec![ForeignCheckpointWork {
                 reservation_id: shared.id(),
                 commit:         blocked.id.clone(),
+                open_owner:     None,
             }],
         )?;
     }
@@ -626,7 +665,7 @@ fn foreign_checkpoint_work<'claim>(
     previous: &GitObjectId,
     candidate: &GitObjectId,
     history: &CheckpointLandedHistory<'_>,
-    checkpoint_range: CheckpointRange,
+    checkpoint_range: CheckpointRange<'_>,
 ) -> Result<Vec<ForeignCheckpointWork>, CheckpointRefusal> {
     let mut claims = claims.peekable();
     if previous == candidate || claims.peek().is_none() {
@@ -649,17 +688,16 @@ fn foreign_checkpoint_work<'claim>(
     };
     let mut conflicts = Vec::new();
     for claim in claims {
-        match comparison.intersection(claim)? {
-            CheckpointRangeIntersection::Disjoint => {},
-            CheckpointRangeIntersection::SharedUnlandedCommit(commit) => {
-                conflicts.push(ForeignCheckpointWork {
-                    reservation_id: claim.id(),
-                    commit,
-                });
-                if matches!(checkpoint_range, CheckpointRange::Resnapshot) {
-                    break;
-                }
-            },
+        if let Some(shared) = comparison.intersection(claim)? {
+            conflicts.push(shared.finding(
+                claim,
+                checkpoint_range,
+                repository.repository_root(),
+                history.target,
+            ));
+            if matches!(checkpoint_range, CheckpointRange::Resnapshot) {
+                break;
+            }
         }
     }
     Ok(conflicts)
@@ -672,14 +710,14 @@ struct ForeignCheckpointComparison<'review> {
     reservation:      &'review Reservation,
     range:            PhaseCheckpointRange<'review>,
     history:          &'review CheckpointLandedHistory<'review>,
-    checkpoint_range: CheckpointRange,
+    checkpoint_range: CheckpointRange<'review>,
 }
 
 impl ForeignCheckpointComparison<'_> {
     fn intersection(
         &self,
         claim: &Reservation,
-    ) -> Result<CheckpointRangeIntersection, CheckpointRefusal> {
+    ) -> Result<Option<SharedCheckpointWork>, CheckpointRefusal> {
         let root = self.repository.repository_root();
         let work = PendingWork::from(claim).at_target(
             self.repository,
@@ -687,7 +725,7 @@ impl ForeignCheckpointComparison<'_> {
             self.history.repository_trunk,
         )?;
         let recorded = work.shared_with(root, claim, self.range, self.history.target)?;
-        if !matches!(recorded, CheckpointRangeIntersection::Disjoint) {
+        if recorded.is_some() {
             return Ok(recorded);
         }
         if matches!(claim.lifecycle(), ReservationLifecycle::Released { .. }) {
@@ -701,7 +739,7 @@ impl ForeignCheckpointComparison<'_> {
                         &[self.history.target],
                     )
                 },
-                _ => Ok(CheckpointRangeIntersection::Disjoint),
+                _ => Ok(None),
             };
         }
         let common = self.repository.context().common_git_directory();
@@ -717,7 +755,7 @@ impl ForeignCheckpointComparison<'_> {
                 (recorded_claim_tip(claim), vec![self.history.target])
             },
             (WorktreeLiveness::Unknown, _)
-                if matches!(self.checkpoint_range, CheckpointRange::First)
+                if matches!(self.checkpoint_range, CheckpointRange::First(_))
                     && self
                         .registry
                         .proves_holder_registration_replaced(common, claim) =>
@@ -745,10 +783,8 @@ impl ForeignCheckpointComparison<'_> {
             landed.push(checkpoint);
         }
         let intersection = claim_work_intersection(root, claim, tip, self.range, &landed)?;
-        if matches!(
-            intersection,
-            CheckpointRangeIntersection::SharedUnlandedCommit(_)
-        ) && matches!(self.checkpoint_range, CheckpointRange::First)
+        if intersection.is_some()
+            && matches!(self.checkpoint_range, CheckpointRange::First(_))
             && git::checkout_imported_linear_candidate(
                 root,
                 self.range.start,
@@ -758,9 +794,57 @@ impl ForeignCheckpointComparison<'_> {
                 &pending_range_boundaries(claim, self.range.start, &landed),
             )
         {
-            return Ok(CheckpointRangeIntersection::Disjoint);
+            return Ok(None);
         }
         Ok(intersection)
+    }
+}
+
+struct SharedCheckpointWork {
+    commit: GitObjectId,
+    tip:    GitObjectId,
+}
+
+impl SharedCheckpointWork {
+    fn finding(
+        self,
+        claim: &Reservation,
+        range: CheckpointRange<'_>,
+        repository_root: &Path,
+        target: &GitObjectId,
+    ) -> ForeignCheckpointWork {
+        let open_owner = match range {
+            CheckpointRange::First(events)
+                if !matches!(claim.lifecycle(), ReservationLifecycle::Released { .. })
+                    && matches!(
+                        git::reachability(repository_root, &self.commit, target),
+                        Ok(Reachability::NotAncestor)
+                    ) =>
+            {
+                let unit = events
+                    .iter()
+                    .rev()
+                    .find_map(|event| match &event.operation {
+                        JournalOperation::Claim { reservation_id, .. }
+                            if *reservation_id == claim.id() =>
+                        {
+                            event.harness_session()
+                        },
+                        _ => None,
+                    })
+                    .map(|session| session::unit_part(session.as_str()).to_owned());
+                Some(OpenCheckpointOwner {
+                    unit,
+                    tip: self.tip,
+                })
+            },
+            _ => None,
+        };
+        ForeignCheckpointWork {
+            reservation_id: claim.id(),
+            commit: self.commit,
+            open_owner,
+        }
     }
 }
 
@@ -770,16 +854,23 @@ fn claim_work_intersection(
     claim_tip: &GitObjectId,
     range: PhaseCheckpointRange<'_>,
     landed: &[&GitObjectId],
-) -> Result<CheckpointRangeIntersection, CheckpointRefusal> {
+) -> Result<Option<SharedCheckpointWork>, CheckpointRefusal> {
     if claim_tip == observed_claim_head(claim) {
-        return Ok(CheckpointRangeIntersection::Disjoint);
+        return Ok(None);
     }
-    git::checkpoint_range_intersection(
+    let intersection = git::checkpoint_range_intersection(
         repository_root,
         range.tip,
         claim_tip,
         &pending_range_boundaries(claim, range.start, landed),
-    )
+    )?;
+    Ok(match intersection {
+        CheckpointRangeIntersection::Disjoint => None,
+        CheckpointRangeIntersection::SharedUnlandedCommit(commit) => Some(SharedCheckpointWork {
+            commit,
+            tip: claim_tip.clone(),
+        }),
+    })
 }
 
 fn pending_range_boundaries<'commit>(
@@ -861,9 +952,9 @@ impl RecordedWorkAtTarget<'_> {
         claim: &Reservation,
         range: PhaseCheckpointRange<'_>,
         candidate_target: &GitObjectId,
-    ) -> Result<CheckpointRangeIntersection, CheckpointRefusal> {
+    ) -> Result<Option<SharedCheckpointWork>, CheckpointRefusal> {
         match self {
-            Self::None | Self::LandedCheckpoint(_) => Ok(CheckpointRangeIntersection::Disjoint),
+            Self::None | Self::LandedCheckpoint(_) => Ok(None),
             Self::PendingCheckpoint { tip, target } => match target {
                 JudgedTargetTip::Resolved(target) => {
                     claim_work_intersection(repository_root, claim, tip, range, &[target])

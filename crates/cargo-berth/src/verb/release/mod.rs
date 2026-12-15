@@ -276,60 +276,11 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             let output = OutputEnvelope::invalid_input(CommandVerb::Release, &error.to_string());
             if let ReleaseError::Checkpoint {
                 reservation_id,
-                refusal:
-                    CheckpointRefusal::Ownership {
-                        unowned_paths,
-                        foreign_work,
-                    },
+                target,
+                refusal,
             } = error
             {
-                let paths = unowned_paths
-                    .into_iter()
-                    .map(|finding| {
-                        let command = checkpoint_recovery_command(
-                            reservation_id,
-                            finding.check,
-                            &finding.path,
-                        )
-                        .ok_or_else(|| {
-                            CheckpointEvidenceStep::RecoveryCommand.refusal(
-                                &finding.path,
-                                format_args!(
-                                    "the path in commit {} cannot be rendered as a shell argument",
-                                    finding.commit
-                                ),
-                            )
-                        })?;
-                        Ok(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
-                            path: finding.path,
-                            commit: finding.commit,
-                            check: finding.check,
-                            command,
-                        }))
-                    })
-                    .collect::<Result<Vec<_>, _>>();
-                let paths = match paths {
-                    Ok(paths) => paths,
-                    Err(refusal) => {
-                        return release_error_output(ReleaseError::Checkpoint {
-                            reservation_id,
-                            refusal,
-                        });
-                    },
-                };
-                return output.with_checkpoint_ownership(
-                    paths
-                        .into_iter()
-                        .chain(foreign_work.into_iter().map(|finding| {
-                            CheckpointOwnershipFinding::Foreign(
-                                CheckpointForeignWorkFinding::ForeignWork {
-                                    commit:         finding.commit,
-                                    reservation_id: finding.reservation_id,
-                                },
-                            )
-                        }))
-                        .collect(),
-                );
+                return checkpoint_ownership_output(output, reservation_id, target, refusal);
             }
             output
         },
@@ -356,6 +307,53 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
         },
         error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error.to_string()),
     }
+}
+
+fn checkpoint_ownership_output(
+    output: OutputEnvelope,
+    reservation_id: ReservationId,
+    target: IntegrationTarget,
+    refusal: CheckpointRefusal,
+) -> OutputEnvelope {
+    let CheckpointRefusal::Ownership {
+        unowned_paths,
+        foreign_work,
+    } = refusal
+    else {
+        return output;
+    };
+    let mut findings = Vec::with_capacity(unowned_paths.len() + foreign_work.len());
+    for finding in unowned_paths {
+        let Some(command) =
+            checkpoint_recovery_command(reservation_id, finding.check, &finding.path)
+        else {
+            let refusal = CheckpointEvidenceStep::RecoveryCommand.refusal(
+                &finding.path,
+                format_args!(
+                    "the path in commit {} cannot be rendered as a shell argument",
+                    finding.commit
+                ),
+            );
+            return release_error_output(ReleaseError::Checkpoint {
+                reservation_id,
+                target,
+                refusal,
+            });
+        };
+        findings.push(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
+            path: finding.path,
+            commit: finding.commit,
+            check: finding.check,
+            command,
+        }));
+    }
+    findings.extend(foreign_work.into_iter().map(|finding| {
+        CheckpointOwnershipFinding::Foreign(CheckpointForeignWorkFinding::ForeignWork {
+            commit:         finding.commit,
+            reservation_id: finding.reservation_id,
+        })
+    }));
+    output.with_checkpoint_ownership(findings)
 }
 
 fn checkpoint_recovery_command(
@@ -461,12 +459,14 @@ fn execute_release(
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::ForeignActiveReservation) => Err(
             ReleaseError::ForeignActiveReservation(release_request.reservation_id),
         ),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Checkpoint(refusal)) => {
-            Err(ReleaseError::Checkpoint {
-                reservation_id: release_request.reservation_id,
-                refusal,
-            })
-        },
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Checkpoint {
+            target,
+            refusal,
+        }) => Err(ReleaseError::Checkpoint {
+            reservation_id: release_request.reservation_id,
+            target,
+            refusal,
+        }),
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::RequiresReconcileFirst) => {
             Err(ReleaseError::RequiresReconcileFirst)
         },
@@ -756,6 +756,13 @@ fn checkpoint_operation(
     .map_err(ReleaseRejection::Git)?;
     let repository = release_repository_context.repository;
     let reservations = release_repository_context.reservations;
+    let target = reservation
+        .target()
+        .or_trunk(release_repository_context.repository_trunk);
+    let reject_checkpoint = |refusal| ReleaseRejection::Checkpoint {
+        target: target.clone(),
+        refusal,
+    };
     let tip = reservation::phase_boundary::first_checkpoint_tip(
         repository,
         reservations,
@@ -765,19 +772,16 @@ fn checkpoint_operation(
         release_repository_context.repository_trunk,
         release_repository_context.coordination_events,
     )
-    .map_err(ReleaseRejection::Checkpoint)?;
+    .map_err(reject_checkpoint)?;
     if tip != checkpoint_commits.protected_tip
         && matches!(
             release_repository_context.judging_branch,
             ReservationJudgingBranch::MissingTargetFallback(_)
         )
     {
-        return Err(ReleaseRejection::Checkpoint(
+        return Err(reject_checkpoint(
             CheckpointEvidenceStep::TargetBranch.refusal(
-                reservation
-                    .target()
-                    .or_trunk(release_repository_context.repository_trunk)
-                    .reference(),
+                target.reference(),
                 format_args!("the branch is missing and the checkpoint ends at {tip} before HEAD"),
             ),
         ));
@@ -1552,7 +1556,10 @@ enum ReleaseRejection {
     UnknownReservation,
     AlreadyReleased,
     ForeignActiveReservation,
-    Checkpoint(CheckpointRefusal),
+    Checkpoint {
+        target:  IntegrationTarget,
+        refusal: CheckpointRefusal,
+    },
     RequiresReconcileFirst,
     Replay(ReservationReplayError),
     Git(GitError),
@@ -1572,6 +1579,7 @@ enum ReleaseError {
     ForeignActiveReservation(ReservationId),
     Checkpoint {
         reservation_id: ReservationId,
+        target:         IntegrationTarget,
         refusal:        CheckpointRefusal,
     },
     RequiresReconcileFirst,
@@ -1604,12 +1612,40 @@ impl Display for ReleaseError {
             ),
             Self::Checkpoint {
                 reservation_id,
+                target,
                 refusal,
             } => match refusal {
-                CheckpointRefusal::Ownership { .. } => write!(
-                    formatter,
-                    "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
-                ),
+                CheckpointRefusal::Ownership { foreign_work, .. } => {
+                    write!(
+                        formatter,
+                        "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
+                    )?;
+                    let mut owners = foreign_work
+                        .iter()
+                        .filter_map(|finding| {
+                            finding.open_owner.as_ref().map(|owner| (finding, owner))
+                        })
+                        .peekable();
+                    if owners.peek().is_none() {
+                        return Ok(());
+                    }
+                    for (finding, owner) in owners {
+                        write!(
+                            formatter,
+                            " The checkpoint range shares unlanded commit {} with open reservation {} (",
+                            finding.commit, finding.reservation_id,
+                        )?;
+                        if let Some(unit) = &owner.unit {
+                            write!(formatter, "unit {unit}, ")?;
+                        }
+                        write!(formatter, "tip {}).", owner.tip)?;
+                    }
+                    write!(
+                        formatter,
+                        " Create a new branch from `{}` with only your own commits. Abandon the old claims. For this claim, run `cargo-berth release {reservation_id} --abandon --why 'Rebuilt on a new branch'`.",
+                        target.short_name(),
+                    )
+                },
                 CheckpointRefusal::UnavailableEvidence(evidence) => write!(
                     formatter,
                     "Cannot {} {} for reservation {reservation_id}: {}. The reservation remains active.",
@@ -1653,6 +1689,9 @@ impl From<LedgerTransactionError> for ReleaseError {
 }
 
 #[cfg(test)]
+mod checkpoint_ownership_tests;
+
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::error::Error;
@@ -1669,6 +1708,7 @@ mod tests {
     use crate::git::Reachability;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalOperation;
     use crate::ledger::ReleaseSource;
     use crate::output::CoordinationRunMarkerRetirement;
@@ -1685,10 +1725,11 @@ mod tests {
     macro_rules! checkpoint_evidence_message {
         ($test:ident, $step:ident, $subject:literal, $diagnostic:literal, $opening:literal) => {
             #[test]
-            fn $test() {
+            fn $test() -> Result<(), Box<dyn Error>> {
                 let reservation_id = ReservationId::new();
                 let failure = ReleaseError::Checkpoint {
                     reservation_id,
+                    target: IntegrationTarget::from_branch_argument("main")?,
                     refusal: CheckpointEvidenceStep::$step.refusal($subject, $diagnostic),
                 };
                 assert_eq!(
@@ -1698,6 +1739,7 @@ mod tests {
                         $opening, $diagnostic,
                     ),
                 );
+                Ok(())
             }
         };
     }
