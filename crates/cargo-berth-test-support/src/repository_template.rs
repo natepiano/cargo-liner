@@ -633,9 +633,12 @@ mod tests {
             ledger:       LedgerFixture::Empty,
             build_timing: TemplateBuildTiming::BeforeRun,
         };
-        let test_binary = env::current_exe().expect("test binary should resolve");
-        let builds = Path::new(template.repository.target_directory)
-            .join(TEMPLATES_DIRECTORY)
+        let test_binary =
+            fs::canonicalize(env::current_exe().expect("test binary path should resolve"))
+                .expect("test binary should canonicalize");
+        let builds = template
+            .repository
+            .cache_root()
             .join(
                 test_binary
                     .file_name()
