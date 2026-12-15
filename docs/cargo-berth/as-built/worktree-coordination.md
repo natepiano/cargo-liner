@@ -413,10 +413,11 @@ A session and worktree mismatch can offer `RerunFromHoldingWorktree` and
 The first action runs the command in the holding worktree.
 Only the user can run the second action to clear the session mapping in the issuing worktree.
 If an argument contains non-text bytes, the response offers only `ClaimSeparatelyHere`.
-The refusal message names the reservation, the holder folder, and the issuing folder.
+The refusal message names the reservation, the issuing session key, and both folders.
 If another session key selects the reservation, the message names that key.
 Agents run the command in the holder folder with `CARGO_BERTH_SESSION_ID` set to the stored work name.
-Front ends render the actions from `recovery_actions`.
+The edit hook and the post-Bash hook render the same refusal text.
+The wire payload carries the commands in `recovery_actions`.
 
 The `reference-transaction` hook exports `CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY=$PWD` before it changes directory to the policy worktree, and the binary reads it as the issuing directory. There is no fallback to the process's own working directory. A hook that does not export it is refused with `GateError::HookReportedNoIssuingDirectory` before any worktree is resolved; the refusal exits 5 and names both repairs — rerun `cargo-berth init`, or set `CARGO_BERTH_BYPASS=1` to proceed now. A managed hook that old also predates the template fingerprint, so the refused run has already replaced it and a plain retry passes too.
 

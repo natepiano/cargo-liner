@@ -668,6 +668,17 @@ Journal `claim.target` is absent only on records written before claims recorded 
 
 A clear first-touch `check` that the repository's `default_answer = "first_ready"` permitted carries `payload.data.answered`: the reservation ids of every holder the recorded answer authorized the edit against, with no integration order recorded. The field is absent when no foreign holder overlapped. A `claim` that the default answered reports status `answered` with the same payload shape as an explicit answer claim.
 
+When a new claim records only answers, its message says that this worktree may
+edit those paths. The message gives the command form that acquires a reservation.
+
+```text
+cargo-berth claim --head <phase start> --after <holder-id> --overlap-why "<reason>" --path <file> ... --json
+```
+
+The message fills in one `--after` argument for each holder ID.
+Use `--before` for each holder this work must precede.
+Supply the phase-start commit, the overlap reason, and the paths.
+
 ## Initialization enrollment report
 
 `cargo-berth init --json` returns `payload.kind = "init"`. Beside `ledger`,
@@ -765,8 +776,11 @@ For the native edit hook, the rerun command is
 `cargo-berth check --json --path <scope>`.
 The rerun resolves the path in the holding worktree.
 If an argument contains non-text bytes, the response offers only `claim_separately_here`.
-The message names the reservation and both folders. It names another session key if the index shows one.
-For agent recovery, set `CARGO_BERTH_SESSION_ID` to the stored work name and run the command in the holder folder.
+The message names the reservation, the issuing session key, and both folders.
+It also names another session key if the index shows one.
+The edit hook and the post-Bash hook use the same refusal text.
+Agents set `CARGO_BERTH_SESSION_ID` to the stored work name and rerun the command in the holder folder.
+Only the user can clear the session mapping in the issuing folder.
 
 A managed reference-transaction hook offers only `clear_session_mapping`.
 For a session and worktree mismatch, only the user runs `clear_session_mapping`.

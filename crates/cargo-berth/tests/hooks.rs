@@ -1333,19 +1333,15 @@ fn pre_tool_use_foreign_session_recovery(repository: &TempDir) -> TestResult {
     let refusal = String::from_utf8(output.stderr)?;
     assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
     let holding_root = fs::canonicalize(repository.path())?;
-    let issuing_root = fs::canonicalize(&issuing_root)?;
-    for action in [
-        format!(
-            "cd {} && cargo-berth check --json --path 'file:source file.rs'",
-            shell_quote(&holding_root.to_string_lossy())
-        ),
-        format!(
-            "cd {} && cargo-berth identity clear-session --json",
-            shell_quote(&issuing_root.to_string_lossy())
-        ),
-    ] {
-        assert!(refusal.contains(&format!("`{action}`")), "{refusal}");
-    }
+    let rerun = format!(
+        "Run `cd {} && cargo-berth check --json --path 'file:source file.rs'`.",
+        shell_quote(&holding_root.to_string_lossy())
+    );
+    assert!(refusal.contains(&rerun), "{refusal}");
+    assert!(
+        refusal.contains("Only the user can run `cargo-berth identity clear-session --json` in the issuing folder"),
+        "{refusal}"
+    );
     assert!(!refusal.contains("CARGO_BERTH_SESSION_ID="), "{refusal}");
     Ok(())
 }
@@ -4141,22 +4137,17 @@ fn assert_post_tool_use_foreign_session_recovery(repository: &TempDir) -> TestRe
             .contains("session_worktree_mismatch"),
         "{feedback:?}"
     );
-    let issuing_root = fs::canonicalize(&issuing_root)?;
-    for action in [
-        format!(
-            "cd {} && cargo-berth drift --json",
-            shell_quote(&repository_root.to_string_lossy())
+    let rerun = format!(
+        "Run `cd {} && cargo-berth drift --json`.",
+        shell_quote(&repository_root.to_string_lossy())
+    );
+    assert!(feedback.additional_context.contains(&rerun), "{feedback:?}");
+    assert!(
+        feedback.additional_context.contains(
+            "Only the user can run `cargo-berth identity clear-session --json` in the issuing folder"
         ),
-        format!(
-            "cd {} && cargo-berth identity clear-session --json",
-            shell_quote(&issuing_root.to_string_lossy())
-        ),
-    ] {
-        assert!(
-            feedback.additional_context.contains(&format!("`{action}`")),
-            "{feedback:?}"
-        );
-    }
+        "{feedback:?}"
+    );
     Ok(())
 }
 

@@ -24,6 +24,7 @@ use crate::reservation::ReservationFacts;
 use crate::reservation::WorktreeOccupancy;
 use crate::session;
 use crate::session::HarnessSessionId;
+use crate::session::HarnessSessionIdentity;
 
 /// Whether a caller presented the coordination identity a claim was recorded under.
 ///
@@ -579,6 +580,10 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     issuing_root:        CanonicalWorktreeRoot,
     /// The complete alternatives for continuing or claiming separately.
     recovery_actions:    CoordinationIdentityRecoveryActions,
+    /// The session key that selected the reservation for this command.
+    #[serde(skip)]
+    #[schemars(skip)]
+    issuing_session:     Option<HarnessSessionId>,
     /// Another key that selects the reservation, when the index provides one.
     #[serde(skip)]
     #[schemars(skip)]
@@ -721,6 +726,13 @@ impl Display for CoordinationIdentityRejection {
                     session_worktree_mismatch_rejection.issuing_root,
                     session_worktree_mismatch_rejection.issuing_worktree_id,
                 )?;
+                if let Some(session) = &session_worktree_mismatch_rejection.issuing_session {
+                    write!(
+                        formatter,
+                        "Session key {:?} selects this reservation. ",
+                        session.as_str(),
+                    )?;
+                }
                 if let Some(session) = &session_worktree_mismatch_rejection.other_session {
                     write!(
                         formatter,
@@ -903,6 +915,15 @@ fn validate_session_mapping(
     }
     let issuing_root = canonical_issuing_root(worktree_context)?;
     let holding_root = reservation.worktree_root().clone();
+    let issuing_session = match session::current_process_harness_session() {
+        HarnessSessionIdentity::Available {
+            harness_session_id, ..
+        } => Some(harness_session_id),
+        HarnessSessionIdentity::Unavailable => None,
+    };
+    let other_session = issuing_session.as_ref().and_then(|key| {
+        session::other_session_selecting(&worktree_context.ledger_directory(), reservation_id, key)
+    });
     let recovery_actions = match coordination_identity_recovery_commands {
         CoordinationIdentityRecoveryCommands::UserCommand(original_command) => {
             user_command_mismatch_recovery_actions(original_command, &holding_root, &issuing_root)
@@ -927,10 +948,8 @@ fn validate_session_mapping(
                 holding_root,
                 issuing_root,
                 recovery_actions,
-                other_session: session::other_session_selecting(
-                    &worktree_context.ledger_directory(),
-                    reservation_id,
-                ),
+                issuing_session,
+                other_session,
             },
         )),
     ))
@@ -1425,6 +1444,7 @@ mod tests {
                     holding_root: cwd.clone(),
                     issuing_root: cwd,
                     recovery_actions,
+                    issuing_session: None,
                     other_session: None,
                 },
             ));

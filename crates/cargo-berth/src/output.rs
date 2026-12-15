@@ -2489,27 +2489,27 @@ impl OutputEnvelope {
         answer_policy: ClaimAnswerPolicy,
     ) -> Self {
         let scope_count = scopes.as_slice().len();
-        let blocker_list = blockers
+        let blocker_ids = blockers
             .as_slice()
             .iter()
             .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let (message, summary) = match answer_policy {
+            .collect::<Vec<_>>();
+        let blocker_list = blocker_ids.join(", ");
+        let (mut message, summary) = match answer_policy {
             ClaimAnswerPolicy::CallerRequest(()) => {
                 let message = reservation_id.map_or_else(
                     || format!(
-                        "Deferred the integration order with {blocker_list} on {scope_count} reservation scope(s). No reservation was acquired: this worktree may edit those paths, and nothing is held at integration."
+                        "Deferred the integration order with {blocker_list} on {scope_count} reservation scope(s). The answer means this worktree may edit those paths. It acquired no reservation and holds no work at integration."
                     ),
                     |reservation_id| format!(
-                        "Deferred the integration order with {blocker_list} on {scope_count} reservation scope(s). No reservation was acquired: this worktree may edit those paths, and reservation {reservation_id} is held against each holder at integration until the order is sequenced."
+                        "Deferred the integration order with {blocker_list} on {scope_count} reservation scope(s). The answer means this worktree may edit those paths. It acquired no reservation. Reservation {reservation_id} waits at integration until you set its order with each holder."
                     ),
                 );
                 (message, "cargo-berth recorded a deferred overlap answer.")
             },
             ClaimAnswerPolicy::RepositoryDefault(default_answer) => {
                 let message = format!(
-                    "{} Authorized editing against {blocker_list} on {scope_count} reservation scope(s) with no integration order. No reservation was acquired: this worktree may edit those paths, nothing is held at integration, and whichever checkpoint is ready first merges first; the other lane merges that work in.",
+                    "{} The answer covers {blocker_list} on {scope_count} reservation scope(s). It acquired no reservation, and this worktree may edit those paths. The answer sets no hold at integration. The first ready checkpoint merges first. Each other worktree merges that checkpoint into its work.",
                     default_answer_preface(default_answer)
                 );
                 (
@@ -2518,6 +2518,13 @@ impl OutputEnvelope {
                 )
             },
         };
+        message.push_str(
+            " Use `--before` in place of `--after` for each holder this work must precede. To acquire a reservation, run `cargo-berth claim --head <phase start>",
+        );
+        for id in blocker_ids {
+            let _ = write!(message, " --after {id}");
+        }
+        message.push_str(" --overlap-why \"<reason>\" --path <file> ... --json`.");
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -3662,12 +3669,21 @@ impl OutputEnvelope {
                 }
             },
             OutputFacts::CoordinationIdentity(rejection) => {
-                let recovery_actions = rejection.rendered_recovery_actions();
-                let block = presentation::coordination_identity_block(
-                    self.coordination_identity_summary(),
-                    rejection.wire_kind(),
-                    &recovery_actions,
-                );
+                let summary = self.coordination_identity_summary();
+                let kind = rejection.wire_kind();
+                let block = match rejection {
+                    CoordinationIdentityRejection::SessionWorktreeMismatch(_) => {
+                        presentation::engine_message_block(
+                            summary,
+                            &format!("COORDINATION IDENTITY: {kind}. {}", self.message),
+                        )
+                    },
+                    _ => presentation::coordination_identity_block(
+                        summary,
+                        kind,
+                        &rejection.rendered_recovery_actions(),
+                    ),
+                };
                 PostToolUseRendering::Feedback {
                     summary: block.summary,
                     detail:  block.detail,
