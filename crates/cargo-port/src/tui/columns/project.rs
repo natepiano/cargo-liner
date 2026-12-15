@@ -288,15 +288,7 @@ impl ProjectListWidths {
     /// Total display width of all columns including gaps.
     pub(in crate::tui) fn total_width(&self) -> usize {
         let defs = column_defs(self.lint_column);
-        Self::columns_total(&std::array::from_fn(|index| self.get(index)), &defs)
-    }
-
-    fn columns_total(widths: &[usize; NUM_COLS], defs: &[ColumnDef; NUM_COLS]) -> usize {
-        widths
-            .iter()
-            .zip(defs)
-            .map(|(&width, def)| def.rendered_width(width))
-            .sum()
+        ColumnDef::total_rendered_width(&defs, &std::array::from_fn(|index| self.get(index)))
     }
 
     /// Record the name width of the widest row on screen.
@@ -312,7 +304,7 @@ impl ProjectListWidths {
             .shown_name
             .max(name_heading_floor(&defs))
             .min(widths[COL_NAME]);
-        Self::columns_total(&widths, &defs)
+        ColumnDef::total_rendered_width(&defs, &widths)
     }
 
     /// Keep every column with the name at its heading floor.
@@ -320,7 +312,7 @@ impl ProjectListWidths {
         let defs = column_defs(self.lint_column);
         let mut widths = std::array::from_fn(|index| self.get(index));
         widths[COL_NAME] = name_heading_floor(&defs);
-        Self::columns_total(&widths, &defs)
+        ColumnDef::total_rendered_width(&defs, &widths)
     }
 
     /// Keep complete headers while reserving space for the detail titles.
@@ -359,7 +351,7 @@ impl ProjectListWidths {
         if narrow {
             widths[COL_DISK] = widths[COL_DISK].min(COMPACT_DISK_MAX_WIDTH);
         }
-        let excess = Self::columns_total(&widths, &defs).saturating_sub(available);
+        let excess = ColumnDef::total_rendered_width(&defs, &widths).saturating_sub(available);
         let name_floor = if narrow && self.lint_column == LintColumnStatus::Enabled {
             CUT_PROJECT_NAME_MIN_WIDTH
         } else {
@@ -368,19 +360,20 @@ impl ProjectListWidths {
         widths[COL_NAME] = widths[COL_NAME].saturating_sub(excess).max(name_floor);
         if NARROW_PROJECT_WINDOWS.contains(&window_width) {
             for index in [COL_MAIN, COL_SYNC, COL_DISK] {
-                let excess = Self::columns_total(&widths, &defs).saturating_sub(available);
+                let excess =
+                    ColumnDef::total_rendered_width(&defs, &widths).saturating_sub(available);
                 let removable = widths[index].saturating_sub(defs[index].seed_width());
                 widths[index] -= excess.min(removable);
             }
         }
         for index in [COL_MAIN, COL_SYNC, COL_GIT_PATH, COL_LANG, COL_CI, COL_LINT] {
-            if Self::columns_total(&widths, &defs) <= available {
+            if ColumnDef::total_rendered_width(&defs, &widths) <= available {
                 break;
             }
             widths[index] = 0;
         }
         widths[COL_NAME] = 0;
-        let other_width = Self::columns_total(&widths, &defs) + defs[COL_NAME].gap;
+        let other_width = ColumnDef::total_rendered_width(&defs, &widths) + defs[COL_NAME].gap;
         widths[COL_NAME] = self
             .get(COL_NAME)
             .min(available.saturating_sub(other_width));
@@ -712,17 +705,15 @@ pub(in crate::tui) fn row_to_line(row: &RowCells, widths: &ProjectListWidths) ->
             continue;
         }
 
-        // Give `cell.suffix` its own span to preserve its style.
-        if let Some((suffix, suffix_style)) = cell.suffix.styled_text(cell.style) {
-            let text_w = col_width.saturating_sub(display_width(suffix));
-            let text_padded = pad_left(
-                &render::truncate_with_ellipsis(&cell.text.as_text(), text_w, "…"),
-                text_w,
-            );
-            let gap = " ".repeat(defs[i].gap);
-            spans.push(Span::styled(format!("{gap}{text_padded}"), cell.style));
+        if let Some((text, suffix)) =
+            cell.spans_with_suffix(col_width, defs[i].gap, |text, width| {
+                render::truncate_with_ellipsis(text, width, "…")
+            })
+        {
+            spans.push(text);
+            // Record the suffix span in `suffix_indices` to preserve its style in `cross_out_text`.
             suffix_indices.push(spans.len());
-            spans.push(Span::styled(suffix.to_string(), suffix_style));
+            spans.push(suffix);
             continue;
         }
 
@@ -810,12 +801,10 @@ pub(in crate::tui) fn header_line(widths: &ProjectListWidths, name_text: &str) -
     Line::from(spans)
 }
 
-/// Fit the name heading to its column: drop the name indent first, then cut the word.
+/// Fit the name heading to its column. Reduce indentation before truncating the name.
 fn name_heading_text(name_text: &str, width: usize) -> String {
-    let word = name_text.trim_start();
-    let indent = display_width(name_text) - display_width(word);
-    let kept_indent = indent.min(width.saturating_sub(display_width(word)));
-    render::truncate_with_ellipsis(&format!("{}{word}", " ".repeat(kept_indent)), width, "…")
+    let heading = tui_pane::fit_leading_indent(name_text, width);
+    render::truncate_with_ellipsis(&heading, width, "…")
 }
 
 // `build_row_cells`, `build_summary_cells` and `build_group_header_cells` construct table cells.
