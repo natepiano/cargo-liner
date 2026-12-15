@@ -212,7 +212,7 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
 - **Clippy.** `needless_collect` rejects the `map(spawn).collect()` form, so the spawn loop pushes handles into a `Vec` explicitly.
 - **Held-lock fixture.** The test process opens `.git/cargo-berth/mutation.lock`, takes it with `File::try_lock`, and runs `check` with `CARGO_BERTH_TEST_LOCK_CONTENTION_TOLERANCE_MS`. "Took the fast path" becomes a timing-free assertion: success while the lock is held.
   - The variable only shortens the deadline, and only in debug builds.
-  - `check_at_held_mutation_lock` (`tests/lifecycle.rs`) uses 50 ms with a 500 ms bound on the whole run; the hook test uses the same pair.
+  - `check_at_held_mutation_lock` (`tests/lifecycle.rs`) sets a 50 ms lock timeout and checks a 500 ms limit on the whole run.
   - `a_session_checks_its_held_path_without_waiting_for_the_mutation_lock` uses 100 ms, asserting the held path answers under 500 ms and the unheld path waits at least the deadline.
 - **Locked references.** A check with the lock free is not a locked reference, because the fast path answers first whenever it applies. A locked reference needs a state the fast path declines.
   - `fast_path_envelope_equals_the_locked_already_held_answer` gets its locked `already_held` from an explicit `--reservation` for a session not yet mapped, which must lock to publish the mapping.
@@ -221,9 +221,11 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
 - **Concurrency proof.** `merge_extent_observations_run_concurrently_in_holder_order` uses three holder keys plus a sibling sharing one key. The three observers meet at a `Barrier::new(3)` inside an injected observer, and the result is received with a 400 ms timeout; a serial run would deadlock at the barrier and fail at the timeout. It also checks sibling grouping, operation order and summed costs (3 status, 6 path).
 - **Equivalence proof.** `concurrent_merge_extents_match_serial_targets_and_unavailable_holder` builds a real Git fixture with `merge_extent_comparison_fixture` (two holders on one worktree with different targets, plus one unavailable holder) and compares the concurrent output with `serial_merge_extent_reference`, which calls the real `observe_merge_extent` serially. Operations JSON, observed holder extents, and costs all match.
 - **Hook tests.**
-  - `pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held` gives the session id through the hook payload, with environment ids removed.
-  - `pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder` asserts the refusal names neither the foreign reservation id, nor "Holder", nor "overlap".
-- **Test cost.** Each of these tests takes 0.02–0.27 s.
+  - The held-edit hook test supplies the session id in the payload. It checks for silent success and zero lock attempts while the test holds the lock.
+  - The reconciliation contention test checks one 5 ms wait each for `check` and the hook. It checks that the refusal omits the holder and overlap.
+  - `run_contended_hook` checks one 25 ms wait while the test holds the lock. Its callers check the response for each hook event.
+  - The tests read `CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH` and its `.acquisitions` sibling after the hook exits. The assertions use the recorded timeout and lock attempts.
+  - Nextest setup prepares the held edit, busy ledger, and unborn repository fixtures. The tests run the commands that produce the checked responses.
 
 ## Why
 

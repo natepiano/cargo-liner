@@ -60,6 +60,19 @@ impl MutationLock {
         match Self::request(lock_path, acquisition_timeout)? {
             MutationLockRequest::Granted(lock) => Ok(lock),
             MutationLockRequest::Queued(receiver) => {
+                if let Some(ready_path) = std::env::var_os(MUTATION_LOCK_READY_PATH_ENVIRONMENT) {
+                    let mut waits = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(ready_path)?;
+                    writeln!(waits, "{acquisition_timeout:?}")?;
+                }
+                if let Some(socket_address) =
+                    std::env::var_os("CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET")
+                {
+                    UdpSocket::bind("127.0.0.1:0")?
+                        .send_to(b"queued", socket_address.to_string_lossy().as_ref())?;
+                }
                 match receiver.recv_timeout(acquisition_timeout) {
                     Ok(acquired) => acquired.map_err(MutationLockError::Io),
                     Err(RecvTimeoutError::Timeout) => Err(MutationLockError::AcquisitionTimedOut),
@@ -114,15 +127,6 @@ impl MutationLock {
             })?;
         if let Some(notice) = MUTATION_LOCK_WAIT_NOTICE.get() {
             notice();
-        }
-        if let Some(ready_path) = std::env::var_os(MUTATION_LOCK_READY_PATH_ENVIRONMENT) {
-            std::fs::write(ready_path, b"ready")?;
-        }
-        if let Some(socket_address) =
-            std::env::var_os("CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET")
-        {
-            UdpSocket::bind("127.0.0.1:0")?
-                .send_to(b"queued", socket_address.to_string_lossy().as_ref())?;
         }
         Ok(MutationLockRequest::Queued(receiver))
     }
