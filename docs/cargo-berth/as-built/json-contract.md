@@ -1072,12 +1072,25 @@ contain both types of entry.
 - A path entry has `path`, `commit`, `check`, and `command`. The check is
   `ordinary_commit`, `merge_conflict`, `merge_resolution`, `merge_attribution`,
   `merge_first_parent`, `later_claim_suffix`, or `protected_by_other_work`.
+  The `merge_conflict` check also covers unowned paths that conflict in the
+  inherited replay.
   For `protected_by_other_work`, `reservation_id` names the protecting
   reservation and the command releases it with `--keep-work`. Other path
   entries give a command to request scope. Several entries can name the same
   path.
 - A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the
   blocking reservation, and `commit` for the shared unlanded commit.
+
+Release runs the scope proof before it checks for shared work. The ownership
+refusal includes the path findings from the proof and any shared work. If the
+scope proof returns unavailable evidence, sharing an unlanded commit with an
+open reservation still causes an ownership refusal. This case requires a shared
+commit that the releasing reservation's target does not reach.
+
+The message gives the other open reservation's ID and tip. It gives the unit if
+the claim records one. The tip can be later than the shared commit. The message
+tells the user to create a new branch from the releasing reservation's target
+with their own commits. It also gives the command to abandon the old claim.
 
 ## The journal record
 

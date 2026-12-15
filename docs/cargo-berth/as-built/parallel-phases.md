@@ -69,9 +69,9 @@ Callers:
   - `judge_live_integration` judges each `Outstanding` repository snapshot again against the planned extent, or the stored one if none is planned. It rewrites a non-orphan snapshot's `integration_status` so board and hook readers agree with the journal. It leaves an orphaned snapshot's `integration_status` untouched, so the protected-tip ancestry or scoped-work proof reaches the orphan alert through `OrphanIntegrationEvidence::from(&snapshot.evidence)`: an orphan whose work landed on trunk gets the `VerifyResolvedTrunk` suggestion, and one whose work did not land keeps the unproven alert. For every snapshot, orphans included, it then replaces any planned `ReconciledEvidence` for that id with the full judgment, adding one only when the result differs from the materialized status. The orphan's journal judgment against its unavailable extent therefore stays conservative, and the orphan cannot settle automatically.
   - `settlement_selection` returns `Release` only when all three hold: the lifecycle is `Outstanding`, the judgment is `Integrated`, and its `trunk_oid` equals the resolved actual target tip. A `ProtectedTipAncestor` proof becomes `Integrated`. `ScopedPatchEquivalent` and `RewrittenWitnessAncestor` become `RewrittenIntegration(witness.resolve(trunk))`. `append_settlement_operations` then appends `EvidenceRevalidated` and `Release` with source `Reconciliation`.
   - `append_merged_run_endings` handles an active run that did work, has an `Empty` extent, and has a head that is an ancestor of trunk. It appends `Checkpoint`, `EvidenceRevalidated` and `Release`, but only when `judge_integration` returns `Integrated`.
-- **`verb/release.rs`.** `outstanding_operation` calls it (see below).
+- **`verb/release/mod.rs`.** `outstanding_operation` calls it (see below).
 
-### One-call integrated release (`crates/cargo-berth/src/verb/release.rs`, `crates/cargo-berth/src/ledger/handle.rs`)
+### One-call integrated release (`crates/cargo-berth/src/verb/release/mod.rs`, `crates/cargo-berth/src/ledger/handle.rs`)
 
 `execute` runs `reconcile::reconcile` first, then `release_reconciled_request`, which checks in this order:
 
@@ -96,7 +96,7 @@ Callers:
 
 ### Pending paths in release answers (`crates/cargo-berth/src/output.rs`)
 
-`ReleasePendingPaths` (in `verb/release.rs`) is `Observed(Vec<ReservationScopePath>)` or `Unavailable`. `From<&MergeExtent>` maps `Protected` to `Observed(scopes)`, `Empty` to `Observed(vec![])`, and `NotDerived` or `Unavailable` to `Unavailable`. Both checkpoint and resnapshot seeds carry this type. `ReleasePayloadSeed::into_payload` turns `Observed` into `Checkpointed` or `Resnapshotted`, and `Unavailable` into `CheckpointedPendingPathsUnavailable` or `ResnapshottedPendingPathsUnavailable`. The private `release_message(&ReleasePayload)` in `output.rs` composes every release message; `OutputEnvelope::released` calls it and stays under clippy's line limit. No release message ends "pending paths: .".
+`ReleasePendingPaths` (in `verb/release/mod.rs`) is `Observed(Vec<ReservationScopePath>)` or `Unavailable`. `From<&MergeExtent>` maps `Protected` to `Observed(scopes)`, `Empty` to `Observed(vec![])`, and `NotDerived` or `Unavailable` to `Unavailable`. Both checkpoint and resnapshot seeds carry this type. `ReleasePayloadSeed::into_payload` turns `Observed` into `Checkpointed` or `Resnapshotted`, and `Unavailable` into `CheckpointedPendingPathsUnavailable` or `ResnapshottedPendingPathsUnavailable`. The private `release_message(&ReleasePayload)` in `output.rs` composes every release message; `OutputEnvelope::released` calls it and stays under clippy's line limit. No release message ends "pending paths: .".
 
 | `ReleasePayload` variant | `payload.data.status` | envelope `status` | `pending_paths` | message |
 |---|---|---|---|---|
