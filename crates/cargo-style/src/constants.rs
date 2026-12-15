@@ -57,6 +57,9 @@ pub(crate) const ITEMS: &[&str] = &[
 // import resolution
 pub(crate) const IMPORT_EXPANSION_LIMIT: usize = 32;
 
+/// Macro names that can hide a name from the rename proof.
+pub(crate) const NAME_MACROS: &[&str] = &["concat_idents", "include", "paste"];
+
 // ledger
 pub(crate) const LEDGER_SCHEMA_VERSIONS: [i64; 5] = [47, 51, 52, 53, 54];
 
