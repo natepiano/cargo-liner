@@ -195,6 +195,27 @@ pub struct CellContent {
     pub suffix:    CellSuffix,
 }
 
+impl CellContent {
+    /// Return separate spans for the right-aligned text and the styled suffix.
+    #[must_use]
+    pub fn spans_with_suffix(
+        &self,
+        width: usize,
+        gap: usize,
+        truncate: impl FnOnce(&str, usize) -> String,
+    ) -> Option<(Span<'static>, Span<'static>)> {
+        let (suffix, suffix_style) = self.suffix.styled_text(self.style)?;
+        let text_width = width.saturating_sub(text_alignment::display_width(suffix));
+        let text = truncate(&self.text.as_text(), text_width);
+        let padded = text_alignment::pad_left(&text, text_width);
+        let gap = " ".repeat(gap);
+        Some((
+            Span::styled(format!("{gap}{padded}"), self.style),
+            Span::styled(suffix.to_string(), suffix_style),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::style::Color;

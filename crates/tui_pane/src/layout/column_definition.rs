@@ -101,6 +101,16 @@ impl ColumnDef {
         }
     }
 
+    /// Sum the rendered widths of the columns, including their leading gaps.
+    #[must_use]
+    pub fn total_rendered_width<const N: usize>(columns: &[Self; N], widths: &[usize; N]) -> usize {
+        columns
+            .iter()
+            .zip(widths)
+            .map(|(column, &width)| column.rendered_width(width))
+            .sum()
+    }
+
     /// Format a heading in its column, including its leading gap.
     #[must_use]
     pub fn header_text(&self, slot_width: usize) -> String {

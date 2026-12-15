@@ -22,6 +22,16 @@ pub fn pad_left(text: &str, target: usize) -> String {
     format!("{}{text}", " ".repeat(pad))
 }
 
+/// Keep as much leading indentation as fits with the remaining text.
+#[must_use]
+pub fn fit_leading_indent(text: &str, width: usize) -> String {
+    let content = text.trim_start();
+    let content_width = display_width(content);
+    let indent = display_width(text) - content_width;
+    let kept_indent = indent.min(width.saturating_sub(content_width));
+    format!("{}{content}", " ".repeat(kept_indent))
+}
+
 /// Add spaces on both sides to center the text.
 #[must_use]
 pub fn pad_center(text: &str, target: usize) -> String {
