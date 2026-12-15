@@ -6,7 +6,9 @@ use std::path::Path;
 use std::process::Output;
 
 use cargo_berth_test_support::AmbientHarnessSession;
+use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use cargo_berth_test_support::GitDriver;
+use cargo_berth_test_support::LedgerFixture;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
@@ -16,6 +18,7 @@ use cargo_berth_test_support::spawn_hook_verb;
 use serde_json::Value;
 
 use super::git_configuration;
+use super::prepared_lock_tests::HOOK_WORKTREE;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -83,6 +86,82 @@ const CONFIGURED: RepositoryTemplate = RepositoryTemplate {
 pub(super) const GIT_REPOSITORY: LedgerTemplate = GIT_ONLY.before_run();
 pub(super) const INITIALIZED_REPOSITORY: LedgerTemplate = INITIALIZED.before_run();
 pub(super) const CONFIGURED_REPOSITORY: LedgerTemplate = CONFIGURED.before_run();
+
+/// An initialized repository with an unborn trunk.
+pub(super) const UNBORN_REPOSITORY: LedgerTemplate = RepositoryTemplate {
+    name: "hook-unborn",
+    build: |root| {
+        let built = (|| {
+            run_git(root, &["init", "--quiet", "--initial-branch", "main"])?;
+            require_success(&run_berth(root, &["init", "--json"])?, "cargo-berth init")
+        })();
+        assert!(built.is_ok(), "unborn hook repository failed: {built:?}");
+    },
+    ..GIT_ONLY
+}
+.before_run();
+
+pub(super) const HELD_EDIT_SESSION: &str = "locked-edit-session";
+
+/// A Claude Code session holds `held.rs` before the hook runs.
+pub(super) const HELD_EDIT_REPOSITORY: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "hook-held-edit",
+        build: |root| {
+            INITIALIZED_REPOSITORY.restore_into(root);
+            let built = (|| {
+                let claimed = run_berth_with_claude_code_session(
+                    root,
+                    &["check", "file:held.rs", "--json"],
+                    HELD_EDIT_SESSION,
+                )?;
+                require_success(&claimed, "claim the edit path")
+            })();
+            assert!(built.is_ok(), "held edit fixture failed: {built:?}");
+        },
+        ..INITIALIZED
+    },
+    ledger: LedgerFixture::Recorded,
+    ..INITIALIZED_REPOSITORY
+};
+
+pub(super) const BUSY_EDIT_SESSION: &str = "busy-edit-session";
+pub(super) const BUSY_EDIT_FOREIGN_ID_PATH: &str = ".git/hook-busy-edit-foreign-id";
+
+/// The acting session holds one path. A foreign checkout holds live work.
+pub(super) const BUSY_EDIT_REPOSITORY: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "hook-busy-edit",
+        build: |root| {
+            let built = build_busy_edit_repository(root);
+            assert!(built.is_ok(), "busy edit fixture failed: {built:?}");
+        },
+        ..HOOK_WORKTREE.repository
+    },
+    ..HOOK_WORKTREE
+};
+
+fn build_busy_edit_repository(root: &Path) -> TestResult {
+    HOOK_WORKTREE.restore_into(root);
+    let foreign_root = root.join(".git/fixture-worktrees/busy-ledger-holder");
+    let foreign = run_berth_with_session(
+        &foreign_root,
+        &["claim", "file:foreign.rs", "--json"],
+        "foreign-busy-session",
+    )?;
+    require_success(&foreign, "live foreign reservation requires reconciliation")?;
+    fs::write(foreign_root.join("foreign.rs"), "live foreign work\n")?;
+    fs::write(
+        root.join(BUSY_EDIT_FOREIGN_ID_PATH),
+        claimed_reservation_id(&foreign)?,
+    )?;
+    let held = run_berth_with_session(
+        root,
+        &["check", "file:held.rs", "--json"],
+        BUSY_EDIT_SESSION,
+    )?;
+    require_success(&held, "claim the acting session's first path")
+}
 
 pub(super) fn checkpoint_phase(holder: &Path, acquisition: &[&str]) -> TestResult {
     let finished_path = "finished.rs";
@@ -172,6 +251,21 @@ pub(super) fn run_berth_with_session(
         .current_dir(repository_root)
         .env_remove("CARGO_BERTH_RUN")
         .env("CARGO_BERTH_SESSION_ID", session_id)
+        .output()?)
+}
+
+/// Run `cargo-berth` with only `CLAUDE_CODE_SESSION_ID` set for session selection.
+pub(super) fn run_berth_with_claude_code_session(
+    repository_root: &Path,
+    arguments: &[&str],
+    session_id: &str,
+) -> TestResult<Output> {
+    Ok(berth_command(BERTH_EXECUTABLE)
+        .args(arguments)
+        .current_dir(repository_root)
+        .env_remove("CARGO_BERTH_RUN")
+        .env_remove("CARGO_BERTH_SESSION_ID")
+        .env(CLAUDE_CODE_SESSION_ENVIRONMENT, session_id)
         .output()?)
 }
 

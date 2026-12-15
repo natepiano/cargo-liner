@@ -40,6 +40,9 @@ mod overlap_refusal;
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
 
+#[path = "support/held_mutation_lock.rs"]
+mod held_mutation_lock;
+
 #[path = "support/timing.rs"]
 mod timing;
 
@@ -106,6 +109,8 @@ pub use edges_templates::legacy_negative_state;
 pub use edges_templates::legacy_negative_template;
 pub use edges_templates::retain_release;
 pub use edges_templates::successor_history_state;
+use held_mutation_lock::MUTATION_LOCK_READY_ENVIRONMENT;
+use held_mutation_lock::run_contended_berth;
 use lifecycle_templates::BERTH_EXECUTABLE;
 use lifecycle_templates::COMMITTED_POLICY_REPOSITORY;
 use lifecycle_templates::CONFIGURATION_PATH;
@@ -120,11 +125,10 @@ use tempfile::TempDir;
 use tempfile::tempdir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
-use timing::SCHEDULING_ALLOWANCE;
 
 const EXECUTABLE_PERMISSIONS: u32 = 0o755;
 const FAILED_REFERENCE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_FAILED_REFERENCE";
-const MUTATION_LOCK_READY_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
+const HELD_LOCK_TOLERANCE: Duration = Duration::from_millis(50);
 
 const GIT_UNSPAWNABLE_DIAGNOSTIC: &str = "The reservation ledger could not be read: could not run git: No such file or directory (os error 2)";
 const GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1461,58 +1465,40 @@ fn a_session_checks_its_held_path_without_waiting_for_the_mutation_lock() {
         acquisition["reservation_id"]
     );
 
-    let lock_file = fs::File::options()
-        .read(true)
-        .write(true)
-        .open(root.join(LOCK_PATH))
-        .expect("common git directory's mutation lock should open");
-    lock_file
-        .try_lock()
-        .expect("test should exclusively hold the mutation lock");
-    let lock_deadline = Duration::from_millis(100);
-    let check_while_locked = |scope| {
-        let started_at = Instant::now();
-        let output = berth_command(BERTH_EXECUTABLE)
-            .args(["check", scope, "--json"])
-            .current_dir(root)
-            .env_remove(RUN_ENVIRONMENT)
-            .env(SESSION_ENVIRONMENT, session)
-            .env(
-                LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
-                lock_deadline.as_millis().to_string(),
-            )
-            .output()
-            .expect("check should finish within the shortened lock deadline");
-        (output, started_at.elapsed())
-    };
-
-    let (held, elapsed) = check_while_locked("file:held.rs");
+    let held = check_at_held_mutation_lock(
+        root,
+        &["check", "file:held.rs", "--json"],
+        session,
+        HeldLockCheck::NoAttempt,
+    );
     assert_success(&held);
     assert_eq!(held.status.code(), expected.status.code());
     assert_eq!(
         held.stdout, expected.stdout,
         "held check preserves its envelope"
     );
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "an already-held path must answer well under one second: {elapsed:?}"
+    let unheld = check_at_held_mutation_lock(
+        root,
+        &["check", "file:unheld.rs", "--json"],
+        session,
+        HeldLockCheck::Wait(Duration::from_millis(100)),
     );
-
-    let (unheld, elapsed) = check_while_locked("file:unheld.rs");
     assert_check_contention(&unheld);
-    assert!(
-        elapsed >= lock_deadline,
-        "an unheld path must wait for the lock deadline: {elapsed:?}"
-    );
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "the shortened lock deadline must keep the proof under one second: {elapsed:?}"
-    );
-    std::mem::drop(lock_file);
 }
 
-/// Run a check while this process owns the lock; the short deadline also bounds regressions.
-fn check_at_held_mutation_lock(root: &Path, arguments: &[&str], session: &str) -> Output {
+#[derive(Clone, Copy)]
+enum HeldLockCheck {
+    NoAttempt,
+    Wait(Duration),
+}
+
+/// Run a check while the test holds the lock and verify the lock attempts.
+fn check_at_held_mutation_lock(
+    root: &Path,
+    arguments: &[&str],
+    session: &str,
+    expected_lock_use: HeldLockCheck,
+) -> Output {
     let lock = fs::File::options()
         .read(true)
         .write(true)
@@ -1520,16 +1506,33 @@ fn check_at_held_mutation_lock(root: &Path, arguments: &[&str], session: &str) -
         .expect("mutation lock should open");
     lock.try_lock()
         .expect("fixture should own the mutation lock");
-    let started = Instant::now();
-    let output = berth_command(BERTH_EXECUTABLE)
+    let mut command = berth_command(BERTH_EXECUTABLE);
+    command
         .args(arguments)
         .current_dir(root)
         .env_remove(RUN_ENVIRONMENT)
-        .env(SESSION_ENVIRONMENT, session)
-        .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "50")
+        .env(SESSION_ENVIRONMENT, session);
+    if let HeldLockCheck::Wait(timeout) = expected_lock_use {
+        return run_contended_berth(&mut command, timeout);
+    }
+
+    let records = tempdir().expect("lock record directory should exist");
+    let wait_path = records.path().join("wait");
+    let output = command
+        .env(
+            LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
+            HELD_LOCK_TOLERANCE.as_millis().to_string(),
+        )
+        .env(MUTATION_LOCK_READY_ENVIRONMENT, &wait_path)
         .output()
-        .expect("check should finish at its short deadline");
-    assert!(started.elapsed() < Duration::from_millis(500), "{output:?}");
+        .expect("check should finish");
+    assert!(
+        !wait_path
+            .with_extension("acquisitions")
+            .try_exists()
+            .expect("lock attempt record should be readable"),
+        "check should finish without a lock attempt: {output:?}"
+    );
     output
 }
 
@@ -1564,7 +1567,12 @@ fn fast_path_answers_sibling_coverage_as_the_locked_path_does() {
     assert_success(&mapped);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
     let journal = journal_events(root);
-    let fast = check_at_held_mutation_lock(root, &["check", "file:sibling.rs", "--json"], "newer");
+    let fast = check_at_held_mutation_lock(
+        root,
+        &["check", "file:sibling.rs", "--json"],
+        "newer",
+        HeldLockCheck::NoAttempt,
+    );
     assert_success(&fast);
     // The locked path's answer for a mapped session: its own reservation, mapping published.
     let acquisition = &json_output(&fast)["payload"]["data"]["acquisition"];
@@ -1591,8 +1599,12 @@ fn fast_path_declines_a_partially_covered_tree() {
         &["check", "file:src/held.rs", "--json"],
         "tree-session",
     ));
-    let contended =
-        check_at_held_mutation_lock(root, &["check", "tree:src", "--json"], "tree-session");
+    let contended = check_at_held_mutation_lock(
+        root,
+        &["check", "tree:src", "--json"],
+        "tree-session",
+        HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
+    );
     assert_check_contention(&contended);
     let checked = run_berth_with_session(root, &["check", "tree:src", "--json"], "tree-session");
     assert_success(&checked);
@@ -1647,8 +1659,12 @@ fn fast_path_declines_an_unmapped_session_with_one_active_reservation() {
         "incumbent",
     ));
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
-    let contended =
-        check_at_held_mutation_lock(root, &["check", "file:held.rs", "--json"], "unmapped");
+    let contended = check_at_held_mutation_lock(
+        root,
+        &["check", "file:held.rs", "--json"],
+        "unmapped",
+        HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
+    );
     assert_check_contention(&contended);
     let checked = run_berth_with_session(root, &["check", "file:held.rs", "--json"], "unmapped");
     assert_success(&checked);
@@ -1694,6 +1710,7 @@ fn fast_path_explicit_selection_reuses_its_mapping_but_locks_before_remapping() 
             "--json",
         ],
         "explicit-session",
+        HeldLockCheck::NoAttempt,
     );
     assert_success(&held);
     assert_eq!(
@@ -1710,6 +1727,7 @@ fn fast_path_explicit_selection_reuses_its_mapping_but_locks_before_remapping() 
             "--json",
         ],
         "explicit-session",
+        HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
     assert_check_contention(&contended);
     assert_eq!(
@@ -1758,6 +1776,7 @@ fn fast_path_declines_a_released_session_mapping() {
         root,
         &["check", "file:held.rs", "--json"],
         "released-session",
+        HeldLockCheck::NoAttempt,
     );
     // Identity validation rejects this stale mapping before any lock is attempted.
     let envelope = json_output(&checked);
@@ -1775,13 +1794,23 @@ fn fast_path_envelope_equals_the_locked_already_held_answer() {
     let id = reservation_id(&claimed);
     let arguments = ["check", "--reservation", &id, "file:held.rs", "--json"];
     // With no mapping, this explicit selection must lock to publish the comparison session.
-    let contended = check_at_held_mutation_lock(root, &arguments, "comparison-session");
+    let contended = check_at_held_mutation_lock(
+        root,
+        &arguments,
+        "comparison-session",
+        HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
+    );
     assert_check_contention(&contended);
     let locked = run_berth_with_session(root, &arguments, "comparison-session");
     assert_success(&locked);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
     let journal = journal_events(root);
-    let fast = check_at_held_mutation_lock(root, &arguments, "comparison-session");
+    let fast = check_at_held_mutation_lock(
+        root,
+        &arguments,
+        "comparison-session",
+        HeldLockCheck::NoAttempt,
+    );
     assert_success(&fast);
     let locked_json = json_output(&locked);
     let fast_json = json_output(&fast);
@@ -1814,14 +1843,13 @@ fn lock_contention_is_retryable_while_corrupt_journal_is_unreadable() {
         .expect("mutation lock should open");
     lock_file.lock().expect("mutation lock should lock");
 
-    let init_contention = run_contended_berth(repository.path(), &["init", "--json"]);
+    let init_contention = run_contended_verb(repository.path(), &["init", "--json"]);
     let init_contention_json = json_output(&init_contention);
     assert_eq!(init_contention.status.code(), Some(6));
     assert_eq!(init_contention_json["exit_code"], 6);
     assert_eq!(init_contention_json["status"], "contention");
 
-    let contention =
-        run_contended_berth(repository.path(), &["release", &reservation_id, "--json"]);
+    let contention = run_contended_verb(repository.path(), &["release", &reservation_id, "--json"]);
     let contention_json = json_output(&contention);
     assert_eq!(contention.status.code(), Some(6));
     assert_eq!(contention_json["exit_code"], 6);
@@ -2196,41 +2224,15 @@ fn commit_file(repository_root: &Path, path: &str, contents: &str, message: &str
     git(repository_root, &["commit", "--quiet", "-m", message]);
 }
 
-fn run_contended_berth(repository_root: &Path, arguments: &[&str]) -> Output {
-    // The parent already holds the lock, so no acquisition race needs scheduling time.
-    const HELD_LOCK_TOLERANCE: Duration = Duration::from_millis(50);
-    let ready_directory = tempdir().expect("lock readiness directory should exist");
-    let ready_path = ready_directory.path().join("ready");
-    // Include startup: observing readiness happens after the child's deadline starts.
-    let started_at = Instant::now();
-    let mut child = berth_command(BERTH_EXECUTABLE)
-        .args(arguments)
-        .current_dir(repository_root)
-        .env_remove(RUN_ENVIRONMENT)
-        .env_remove(SESSION_ENVIRONMENT)
-        .env(
-            LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
-            HELD_LOCK_TOLERANCE.as_millis().to_string(),
-        )
-        .env(MUTATION_LOCK_READY_ENVIRONMENT, &ready_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("contending cargo-berth should start");
-    wait_for_path(&ready_path, &mut child);
-    let output = child
-        .wait_with_output()
-        .expect("contending cargo-berth should finish");
-    let elapsed = started_at.elapsed();
-    assert!(
-        elapsed >= HELD_LOCK_TOLERANCE,
-        "contention returned too early: {elapsed:?}"
-    );
-    assert!(
-        elapsed < HELD_LOCK_TOLERANCE + SCHEDULING_ALLOWANCE,
-        "contention took too long: {elapsed:?}"
-    );
-    output
+fn run_contended_verb(repository_root: &Path, arguments: &[&str]) -> Output {
+    run_contended_berth(
+        berth_command(BERTH_EXECUTABLE)
+            .args(arguments)
+            .current_dir(repository_root)
+            .env_remove(RUN_ENVIRONMENT)
+            .env_remove(SESSION_ENVIRONMENT),
+        HELD_LOCK_TOLERANCE,
+    )
 }
 
 fn run_berth(repository_root: &Path, arguments: &[&str]) -> Output {
