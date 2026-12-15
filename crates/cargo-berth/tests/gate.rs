@@ -695,7 +695,9 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
     assert!(mismatch_diagnostic.contains("active in"));
     assert!(mismatch_diagnostic.contains("cd "));
     assert!(mismatch_diagnostic.contains("cargo-berth identity clear-session --json"));
-    assert!(mismatch_diagnostic.contains("retry the original git command"));
+    assert!(mismatch_diagnostic.contains("Only the user can run"));
+    assert!(mismatch_diagnostic.contains("Retry the original Git command"));
+    assert!(mismatch_diagnostic.contains("No state changed."));
     assert!(!mismatch_diagnostic.contains("__reference-transaction"));
     assert!(
         mismatch_diagnostic.contains(
@@ -4017,7 +4019,7 @@ fn a_trunk_fast_forward_under_only_the_claude_code_session_is_not_that_sessions_
         git_stdout(repository.path(), &["rev-parse", "refs/heads/main"]),
         fast_forward.lane_tip
     );
-    assert!(!diagnostic.contains("but this command ran in"));
+    assert!(!diagnostic.contains("This command ran in"));
 }
 
 /// A trunk fast-forward under `CARGO_BERTH_SESSION_ID` is still that session's command.
@@ -4043,10 +4045,7 @@ fn a_trunk_fast_forward_under_the_berth_session_still_reports_the_session_worktr
         "the gate permitted a fast-forward run outside the session's worktree"
     );
     assert!(diagnostic.contains("is active in"), "{diagnostic}");
-    assert!(
-        diagnostic.contains("but this command ran in"),
-        "{diagnostic}"
-    );
+    assert!(diagnostic.contains("This command ran in"), "{diagnostic}");
     assert_eq!(
         git_stdout(repository.path(), &["rev-parse", "refs/heads/main"]),
         fast_forward.trunk_before
@@ -4103,7 +4102,7 @@ fn a_managed_hook_that_does_not_report_its_issuing_directory_requires_reinitiali
     assert!(diagnostic.contains("cargo-berth init"));
     assert!(diagnostic.contains("CARGO_BERTH_BYPASS=1"));
     assert!(!diagnostic.contains("is active in"));
-    assert!(!diagnostic.contains("but this command ran in"));
+    assert!(!diagnostic.contains("This command ran in"));
 }
 
 #[test]

@@ -407,13 +407,16 @@ One `validate_coordination_identity` serves the git gate and every ordinary verb
 **The occupancy refusal claims acquisition alone.** Its message once closed on a blanket statement that no reservation or edit decision changed. That holds on the pre-edit path, which refuses before deciding anything, and is false on post-commit drift, which observes and classifies first and refuses only the acquisition step — so the same invocation can report an incursion beside the refusal. One `Display` serves both call sites and neither can tell it which one it is rendering for, so it states only what holds on both: no reservation was taken and none was widened, and whatever else the invocation reported it observed and recorded regardless. The parts that survived unchanged are the ones that repair the situation — the incumbent's reservation id, the `release` action, and the separate-checkout remedy for an incumbent still working.
 
 Every recovery `argv` is a `RunnableRecoveryCommandLine`.
-The conversion from `RecoveryCommandLine(Vec<OsString>)` requires text arguments.
+The conversion from `RecoveryCommandLine` requires text arguments.
 A session and worktree mismatch can offer `RerunFromHoldingWorktree` and
 `ClaimSeparatelyHere` for ordinary commands and edit hooks.
 The first action runs the command in the holding worktree.
-The second clears the selected session mapping in the issuing worktree.
-If an argument contains non-text bytes, the response includes only
-`ClaimSeparatelyHere`. Front ends render the actions from `recovery_actions`.
+Only the user can run the second action to clear the session mapping in the issuing worktree.
+If an argument contains non-text bytes, the response offers only `ClaimSeparatelyHere`.
+The refusal message names the reservation, the holder folder, and the issuing folder.
+If another session key selects the reservation, the message names that key.
+Agents run the command in the holder folder with `CARGO_BERTH_SESSION_ID` set to the stored work name.
+Front ends render the actions from `recovery_actions`.
 
 The `reference-transaction` hook exports `CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY=$PWD` before it changes directory to the policy worktree, and the binary reads it as the issuing directory. There is no fallback to the process's own working directory. A hook that does not export it is refused with `GateError::HookReportedNoIssuingDirectory` before any worktree is resolved; the refusal exits 5 and names both repairs — rerun `cargo-berth init`, or set `CARGO_BERTH_BYPASS=1` to proceed now. A managed hook that old also predates the template fingerprint, so the refused run has already replaced it and a plain retry passes too.
 

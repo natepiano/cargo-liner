@@ -22,6 +22,8 @@ use crate::ledger::ResolvedEditAuthorization;
 use crate::ledger::WorktreeContext;
 use crate::reservation::ReservationFacts;
 use crate::reservation::WorktreeOccupancy;
+use crate::session;
+use crate::session::HarnessSessionId;
 
 /// Whether a caller presented the coordination identity a claim was recorded under.
 ///
@@ -424,9 +426,11 @@ impl CoordinationIdentityRecoveryActions {
             .iter()
             .find_map(|coordination_identity_recovery_action| {
                 match coordination_identity_recovery_action {
-                    CoordinationIdentityRecoveryAction::RerunFromHoldingWorktree {
-                        argv, ..
-                    } => Some(OriginalCommandRecovery::Runnable(argv.render())),
+                    CoordinationIdentityRecoveryAction::RerunFromHoldingWorktree { .. } => {
+                        Some(OriginalCommandRecovery::Runnable(
+                            coordination_identity_recovery_action.to_string(),
+                        ))
+                    },
                     CoordinationIdentityRecoveryAction::ClaimSeparatelyHere { .. } => {
                         Some(OriginalCommandRecovery::ContainsNonTextArgument)
                     },
@@ -575,6 +579,10 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     issuing_root:        CanonicalWorktreeRoot,
     /// The complete alternatives for continuing or claiming separately.
     recovery_actions:    CoordinationIdentityRecoveryActions,
+    /// Another key that selects the reservation, when the index provides one.
+    #[serde(skip)]
+    #[schemars(skip)]
+    other_session:       Option<HarnessSessionId>,
 }
 
 impl CoordinationIdentityRejection {
@@ -705,7 +713,7 @@ impl Display for CoordinationIdentityRejection {
                     .original_command_recovery();
                 write!(
                     formatter,
-                    "Reservation {} for coordination run {} is active in {} ({}), but this command ran in {} ({}). ",
+                    "Reservation {} for coordination run {} is active in {} ({}). This command ran in {} ({}). ",
                     session_worktree_mismatch_rejection.reservation_id,
                     session_worktree_mismatch_rejection.coordination_run_id,
                     session_worktree_mismatch_rejection.holding_root,
@@ -713,30 +721,35 @@ impl Display for CoordinationIdentityRejection {
                     session_worktree_mismatch_rejection.issuing_root,
                     session_worktree_mismatch_rejection.issuing_worktree_id,
                 )?;
+                if let Some(session) = &session_worktree_mismatch_rejection.other_session {
+                    write!(
+                        formatter,
+                        "Session key {:?} also selects this reservation. ",
+                        session.as_str(),
+                    )?;
+                }
                 match original_command {
                     OriginalCommandRecovery::Runnable(original_command) => write!(
                         formatter,
-                        "Run {}. The claim-separately action clears this session mapping; after it succeeds, start a separate harness session, claim work in {}, and rerun `{original_command}` there. No state changed.",
-                        session_worktree_mismatch_rejection
-                            .recovery_actions
-                            .render(),
-                        session_worktree_mismatch_rejection.issuing_root,
+                        "Set CARGO_BERTH_SESSION_ID to the stored work name. Run `{original_command}`. Only the user can run `{}` in the issuing folder to clear the session mapping. ",
+                        RunnableRecoveryCommandLine::clear_session_mapping().render(),
                     ),
                     OriginalCommandRecovery::ContainsNonTextArgument => write!(
                         formatter,
-                        "The original command cannot be reproduced automatically because it contains an argument that is not text. Run {}. The offered action clears the misrouted session so work can start here instead. No state changed.",
+                        "The original command contains a non-text argument. Set CARGO_BERTH_SESSION_ID to the stored work name. Run the original command in the holder folder. Only the user can run {} to clear the session mapping. ",
                         session_worktree_mismatch_rejection
                             .recovery_actions
                             .render(),
                     ),
                     OriginalCommandRecovery::GitPrivateTransaction => write!(
                         formatter,
-                        "Run {}, then retry the original git command. No state changed.",
+                        "Set CARGO_BERTH_SESSION_ID to the stored work name for commands in the holder folder. Only the user can run {} to clear the session mapping. Retry the original Git command after the user clears the mapping. ",
                         session_worktree_mismatch_rejection
                             .recovery_actions
                             .render(),
                     ),
-                }
+                }?;
+                formatter.write_str("No state changed.")
             },
         }
     }
@@ -914,6 +927,10 @@ fn validate_session_mapping(
                 holding_root,
                 issuing_root,
                 recovery_actions,
+                other_session: session::other_session_selecting(
+                    &worktree_context.ledger_directory(),
+                    reservation_id,
+                ),
             },
         )),
     ))
@@ -1408,11 +1425,12 @@ mod tests {
                     holding_root: cwd.clone(),
                     issuing_root: cwd,
                     recovery_actions,
+                    other_session: None,
                 },
             ));
         let diagnostic = coordination_identity_rejection.to_string();
-        assert!(diagnostic.contains("cannot be reproduced automatically"));
-        assert!(diagnostic.contains("an argument that is not text"));
-        assert!(diagnostic.contains("clears the misrouted session"));
+        assert!(diagnostic.contains("a non-text argument"));
+        assert!(diagnostic.contains("Only the user can run"));
+        assert!(diagnostic.ends_with("No state changed."));
     }
 }

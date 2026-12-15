@@ -749,8 +749,9 @@ alternatives are:
   `cwd` is the occupied worktree;
 - `claim_separately_here`, whose command is
   `["cargo-berth", "identity", "clear-session", "--json"]` and whose `cwd` is
-  `issuing_root`. After it succeeds, the caller starts a separate harness
-  session, claims work in that checkout, and reruns the rejected command.
+  `issuing_root`. Only the user can run this action. After it succeeds, the
+  caller starts a separate harness session and claims work in that checkout.
+  Then the caller reruns the rejected command.
 
 A stale session mapping offers `clear_session_mapping`.
 A stale marker offers `reconcile_and_sweep_marker`.
@@ -763,12 +764,13 @@ A `session_worktree_mismatch` offers `rerun_from_holding_worktree` followed by
 For the native edit hook, the rerun command is
 `cargo-berth check --json --path <scope>`.
 The rerun resolves the path in the holding worktree.
-If an argument contains non-text bytes, the response offers only
-`claim_separately_here`. Run each action with its supplied `argv` and `cwd`.
+If an argument contains non-text bytes, the response offers only `claim_separately_here`.
+The message names the reservation and both folders. It names another session key if the index shows one.
+For agent recovery, set `CARGO_BERTH_SESSION_ID` to the stored work name and run the command in the holder folder.
 
 A managed reference-transaction hook offers only `clear_session_mapping`.
-Run the original Git command after the repair. Git supplies the transaction
-records on standard input.
+For a session and worktree mismatch, only the user runs `clear_session_mapping`.
+Run the original Git command after the repair. Git supplies the transaction records on standard input.
 
 For phase work, the caller supplies the stored work name with
 `CARGO_BERTH_SESSION_ID`.

@@ -1421,6 +1421,71 @@ fn new_space_named_write_can_run_the_holding_worktree_recovery() {
 }
 
 #[test]
+fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation() {
+    let repository = initialized_repository();
+    let root = repository
+        .path()
+        .canonicalize()
+        .expect("canonical holder folder");
+    let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing-check");
+    let issuing_root = issuing_root
+        .canonicalize()
+        .expect("canonical issuing folder");
+    let worker = "holder-worker";
+    let director = "holder-director";
+    let reservation = reservation_id(&run_berth_with_session(
+        &root,
+        &["claim", "held.rs", "--run", FIRST_RUN, "--json"],
+        worker,
+    ));
+    let arguments = ["check", "held.rs", "--json"];
+    let original = json_output(&run_berth_with_session(&issuing_root, &arguments, worker));
+    assert_coordination_identity_rejection(
+        &original,
+        "session_worktree_mismatch",
+        &["rerun_from_holding_worktree", "claim_separately_here"],
+    );
+
+    let selection = run_berth_with_session(
+        &root,
+        &["check", "--reservation", &reservation, "held.rs", "--json"],
+        director,
+    );
+    assert!(selection.status.success(), "{:#}", json_output(&selection));
+
+    let mismatch = json_output(&run_berth_with_session(&issuing_root, &arguments, worker));
+    let facts = &mismatch["payload"]["data"];
+    assert_eq!(
+        facts["recovery_actions"],
+        original["payload"]["data"]["recovery_actions"],
+    );
+    assert_eq!(mismatch["presentation"], original["presentation"]);
+    let message = mismatch["message"].as_str().expect("read the refusal");
+    for expected in [
+        reservation.as_str(),
+        root.to_str().expect("text holder folder"),
+        issuing_root.to_str().expect("text issuing folder"),
+        "Session key \"holder-director\" also selects this reservation.",
+        "Set CARGO_BERTH_SESSION_ID to the stored work name.",
+        "Only the user can run `cargo-berth identity clear-session --json` in the issuing folder",
+    ] {
+        assert!(message.contains(expected), "{message}");
+    }
+    assert!(message.ends_with("No state changed."), "{message}");
+
+    let rerun = &facts["recovery_actions"][0];
+    let argv: Vec<String> = serde_json::from_value(rerun["argv"].clone()).expect("read rerun argv");
+    let result = berth_command(&argv[0])
+        .args(&argv[1..])
+        .current_dir(rerun["cwd"].as_str().expect("read the holder folder"))
+        .env_remove(RUN_ENVIRONMENT)
+        .env(SESSION_ENVIRONMENT, worker)
+        .output()
+        .expect("execute the rerun from the holder folder");
+    assert!(result.status.success(), "{:#}", json_output(&result));
+}
+
+#[test]
 fn named_check_binds_the_session_and_edit_hooks_choose_the_path_owner() {
     let repository = initialized_repository();
     let root = repository.path();
