@@ -210,10 +210,12 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
 - **A lock deadline hides real conflicts.** A check whose lock-free snapshot showed a real conflict answers `contention` at the lock deadline, not `blocked_by_overlap`.
 - **Git failure fails open.** A reconcile git failure (missing git, broken marker) answers `ledger_unreadable`, exit 4, which the Claude Code hook renders as fail-open with a notice.
 - **Clippy.** `needless_collect` rejects the `map(spawn).collect()` form, so the spawn loop pushes handles into a `Vec` explicitly.
-- **Held-lock fixture.** The test process opens `.git/cargo-berth/mutation.lock`, takes it with `File::try_lock`, and runs `check` with `CARGO_BERTH_TEST_LOCK_CONTENTION_TOLERANCE_MS`. "Took the fast path" becomes a timing-free assertion: success while the lock is held.
-  - The variable only shortens the deadline, and only in debug builds.
-  - `check_at_held_mutation_lock` (`tests/lifecycle.rs`) sets a 50 ms lock timeout and checks a 500 ms limit on the whole run.
-  - `a_session_checks_its_held_path_without_waiting_for_the_mutation_lock` uses 100 ms, asserting the held path answers under 500 ms and the unheld path waits at least the deadline.
+- **Held-lock fixture.** The test holds `.git/cargo-berth/mutation.lock` until the command exits. In debug builds, `CARGO_BERTH_TEST_LOCK_CONTENTION_TOLERANCE_MS` can shorten the lock timeout.
+  - The tests check the response and read the lock records after the command exits. `CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH` records the timeout for each queued wait. Its `.acquisitions` sibling records each lock attempt.
+  - In `tests/lifecycle.rs`, fast checks and stale session mapping rejections must record zero lock attempts. The held-path check must also give the same response as the check with the lock free.
+  - Contended commands must record one lock attempt and one queued wait. Lifecycle uses 50 ms for `init`, `release`, and most contended checks. The unheld-path check uses 100 ms.
+  - In `tests/liveness.rs`, the competing `claim` and `identity clear-session` must report contention after one 300 ms wait.
+  - The contended tests also check that elapsed time reaches the configured timeout. Scheduling delays can only increase that time.
 - **Locked references.** A check with the lock free is not a locked reference, because the fast path answers first whenever it applies. A locked reference needs a state the fast path declines.
   - `fast_path_envelope_equals_the_locked_already_held_answer` gets its locked `already_held` from an explicit `--reservation` for a session not yet mapped, which must lock to publish the mapping.
   - The repeat under the held lock must equal it field for field, with journal and mappings unchanged.
