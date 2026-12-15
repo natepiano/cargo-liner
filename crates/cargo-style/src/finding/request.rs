@@ -14,6 +14,8 @@ use serde::Serialize;
 
 use super::constants::FINDING_LEDGER_FLAG;
 use super::constants::FINDING_REPO_FLAG;
+use super::withdrawal::FINDING_WITHDRAW_FLAG;
+use super::withdrawal::WithdrawalReply;
 use crate::binding::AppliedCompanions;
 use crate::constants::FINDING_APPROVALS_FLAG;
 use crate::constants::FINDING_BASE_FLAG;
@@ -23,6 +25,7 @@ use crate::constants::FINDING_RENAME_POLICY_FLAG;
 use crate::constants::FINDING_RENAME_TARGET_FLAG;
 use crate::constants::FINDING_REPLY_SCHEMA;
 use crate::constants::FINDING_RULES_FLAG;
+use crate::coverage::CoverageError;
 use crate::declaration_reading::ApprovalFailure;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::declaration_reading::DeclarationAnswer;
@@ -70,6 +73,7 @@ use crate::same_declaration::NotReadCause;
 use crate::same_declaration::RelocationFailure;
 use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
+use crate::sites::CatalogFailure;
 
 /// The repository, ledger, and ordered IDs requested by `cargo style finding`.
 pub(crate) struct FindingRequest {
@@ -83,6 +87,7 @@ pub(crate) struct FindingRequest {
 }
 
 enum FindingScope {
+    Withdraw,
     RenameOnly,
     Anchor,
     OriginalSite {
@@ -144,7 +149,7 @@ impl RequestedBase {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FindingFailure {
     #[error(
-        "usage: cargo style finding --repo <path> --ledger <ledger.sqlite> [--rules <rules.json> [--approvals <approvals.json>]] [--rename-policy <rename_policy.toml>] [--base <commit> | --rename-only] [--rename-target <commit>] <finding id>..."
+        "usage: cargo style finding --repo <path> --ledger <ledger.sqlite> {{ --withdraw | [--rules <rules.json> [--approvals <approvals.json>]] [--rename-policy <rename_policy.toml>] [--base <commit> | --rename-only] [--rename-target <commit>] <finding id>... }}"
     )]
     Usage,
     #[error("cannot resolve finding base {0:?} to a commit")]
@@ -157,6 +162,10 @@ pub(crate) enum FindingFailure {
     Source(#[from] FindingSourceFailure),
     #[error(transparent)]
     Rules(#[from] RuleSnapshotFailure),
+    #[error(transparent)]
+    Catalog(#[from] CatalogFailure),
+    #[error(transparent)]
+    SupersedingJudgment(#[from] CoverageError),
     #[error(transparent)]
     Site(#[from] SiteProofError),
     #[error(transparent)]
@@ -218,6 +227,7 @@ impl FindingRequest {
         let mut base = RequestedBase::SyncedOnly;
         let mut target = RequestedRenameTarget::SyncedTip;
         let mut rename_only = false;
+        let mut withdraw = false;
         let mut ids = Vec::new();
         while let Some(argument) = arguments.next() {
             match argument.to_str() {
@@ -256,6 +266,7 @@ impl FindingRequest {
                     base = RequestedBase::Revision(revision_argument(arguments.next())?);
                 },
                 Some(FINDING_RENAME_ONLY_FLAG) if !rename_only => rename_only = true,
+                Some(FINDING_WITHDRAW_FLAG) if !withdraw => withdraw = true,
                 Some(FINDING_RENAME_TARGET_FLAG)
                     if matches!(target, RequestedRenameTarget::SyncedTip) =>
                 {
@@ -265,19 +276,26 @@ impl FindingRequest {
                 _ => return Err(FindingFailure::Usage),
             }
         }
-        let scope = match (rename_only, rules, approvals) {
-            (true, None, None) if matches!(base, RequestedBase::SyncedOnly) => {
+        let scope = match (withdraw, rename_only, rules, approvals) {
+            (true, false, None, None)
+                if matches!(base, RequestedBase::SyncedOnly)
+                    && matches!(target, RequestedRenameTarget::SyncedTip)
+                    && matches!(policy, PolicyInput::ErrorOnMissingFlag) =>
+            {
+                FindingScope::Withdraw
+            },
+            (false, true, None, None) if matches!(base, RequestedBase::SyncedOnly) => {
                 FindingScope::RenameOnly
             },
-            (false, None, None) => FindingScope::Anchor,
-            (false, Some(rules), approvals) => FindingScope::OriginalSite {
+            (false, false, None, None) => FindingScope::Anchor,
+            (false, false, Some(rules), approvals) => FindingScope::OriginalSite {
                 rules,
                 approvals: approvals.map_or(ApprovalSource::NoFile, ApprovalSource::File),
             },
             _ => return Err(FindingFailure::Usage),
         };
         match (repo, ledger) {
-            (Some(repo), Some(ledger)) if !ids.is_empty() => Ok(Self {
+            (Some(repo), Some(ledger)) if ids.is_empty() == withdraw => Ok(Self {
                 repo,
                 ledger,
                 scope,
@@ -292,6 +310,9 @@ impl FindingRequest {
 
     pub(crate) fn answer(self) -> Result<(), FindingFailure> {
         let proof = match self.scope {
+            FindingScope::Withdraw => {
+                return write_reply(&WithdrawalReply::read(&self.repo, &self.ledger)?);
+            },
             FindingScope::RenameOnly => FindingProof::RenameOnly,
             FindingScope::Anchor => FindingProof::Anchor,
             FindingScope::OriginalSite { rules, approvals } => {
@@ -310,11 +331,15 @@ impl FindingRequest {
             self.base,
             self.target,
         )?;
-        let mut stdout = io::stdout().lock();
-        serde_json::to_writer(&mut stdout, &reply)?;
-        writeln!(stdout)?;
-        Ok(())
+        write_reply(&reply)
     }
+}
+
+fn write_reply(reply: &impl Serialize) -> Result<(), FindingFailure> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, reply)?;
+    writeln!(stdout)?;
+    Ok(())
 }
 
 fn revision_argument(argument: Option<OsString>) -> Result<String, FindingFailure> {
@@ -742,9 +767,9 @@ struct FindingReply {
 }
 
 #[derive(Serialize)]
-struct ObservedLedger {
-    synced_tip:      FindingSync,
-    ledger_revision: LedgerRevision,
+pub(super) struct ObservedLedger {
+    pub(super) synced_tip:      FindingSync,
+    pub(super) ledger_revision: LedgerRevision,
 }
 
 #[derive(Serialize)]

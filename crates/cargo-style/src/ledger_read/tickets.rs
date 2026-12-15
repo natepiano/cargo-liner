@@ -54,6 +54,17 @@ pub(crate) enum TicketState {
     Dropped,
 }
 
+impl TicketState {
+    pub(crate) fn read(connection: &Connection, id: &str) -> Result<Self, LedgerReadFailure> {
+        let mut statement = connection.prepare_cached("SELECT state FROM tickets WHERE id=?1")?;
+        let mut rows = statement.query([id])?;
+        let row = rows
+            .next()?
+            .ok_or_else(|| invalid_row("tickets", id, "id", &"unknown ticket"))?;
+        text_field(row, "state", id)
+    }
+}
+
 impl UnitTickets {
     pub(crate) fn read(connection: &Connection, unit: &str) -> Result<Self, LedgerReadFailure> {
         let mut statement = connection.prepare(&format!(

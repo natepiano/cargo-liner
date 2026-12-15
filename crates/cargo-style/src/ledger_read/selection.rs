@@ -102,7 +102,7 @@ fn latest_holds(
     Ok(holds)
 }
 
-fn historical_pins(
+pub(crate) fn historical_pins(
     connection: &Connection,
 ) -> Result<HashMap<String, Vec<String>>, LedgerReadFailure> {
     let mut statement = connection.prepare(
