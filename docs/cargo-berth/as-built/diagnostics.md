@@ -60,8 +60,8 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 
 General Git, checkpoint, and drift error messages limit Git stderr to 1,024 bytes, including the truncation marker.
 
-### Next change
+### Ledger and release failures
 
-- Add operation and path context to the generic ledger I/O error.
-- Carry a ledger path into generic unreadable-ledger output.
-- Keep the failed observation in the checkpoint and resnapshot results that report unavailable pending paths.
+- Ledger file errors name the operation and the path. The command reports the cause.
+- A current directory error names the current directory as `.` when the system cannot supply its absolute path.
+- Checkpoint and resnapshot messages name the worktree and explain why cargo-berth cannot list pending paths.

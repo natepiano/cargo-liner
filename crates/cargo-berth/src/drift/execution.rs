@@ -558,11 +558,11 @@ fn comparable_worktree(
     let worktree_id =
         match ledger::read_worktree_identity(worktree_context.administrative_directory()) {
             Ok(worktree_id) => worktree_id,
-            Err(LedgerError::Io { source: error, .. })
+            Err(LedgerError::Io(error))
                 if matches!(
                     request.reservation,
                     DriftReservationSelection::EveryActiveForPostCommit { .. }
-                ) && error.kind() == ErrorKind::NotFound =>
+                ) && error.source.kind() == ErrorKind::NotFound =>
             {
                 return Ok(WorktreeComparability::IdentityNotRecorded);
             },
@@ -1016,10 +1016,10 @@ mod tests {
             let error =
                 ledger::read_worktree_identity(self.worktree_context.administrative_directory())
                     .expect_err("worktree identity file should remain absent");
-            let LedgerError::Io { source: error, .. } = error else {
+            let LedgerError::Io(error) = error else {
                 panic!("missing worktree identity should report a filesystem error");
             };
-            assert_eq!(error.kind(), ErrorKind::NotFound);
+            assert_eq!(error.source.kind(), ErrorKind::NotFound);
         }
     }
 

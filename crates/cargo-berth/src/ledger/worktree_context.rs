@@ -370,10 +370,7 @@ impl WorktreeContext {
             &temporary_path,
             format!("{coordination_run_id}\n").as_bytes(),
         )
-        .map_err(LedgerError::io_at(
-            "publish the coordination-run marker",
-            &marker_path,
-        ))
+        .map_err(LedgerError::Io)
     }
 
     /// Read the marker that a newly created cover should join.

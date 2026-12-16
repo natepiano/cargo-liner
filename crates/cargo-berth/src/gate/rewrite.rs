@@ -1109,7 +1109,24 @@ mod tests {
         fixture.write_rebase_map("rebase-apply", "rewritten")?;
         // `fixture.branches[1]` still names its old tip, so its newest reflog entry cannot prove
         // the update.
-        assert_zero_previous_capture_failure(&fixture, 1, "does not end at the proposed tip")
+        let branch = &fixture.branches[1];
+        let error = capture_zero_previous_update(&fixture, 1)
+            .err()
+            .ok_or("capture accepted a mismatched reflog")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot verify the apply rebase branch reflog at {}: the reflog for {} does not end at proposed tip {}",
+                fixture.directory.path().canonicalize()?.display(),
+                branch.reference,
+                branch.proposed,
+            )
+        );
+        assert!(
+            super::permit::pending_branch_rewrite_markers(&fixture.directory.path().join(".git"))?
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]

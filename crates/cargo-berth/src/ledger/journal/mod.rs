@@ -2741,8 +2741,6 @@ impl PreparedJournalAppend {
 }
 
 impl Journal {
-    pub(super) fn path(&self) -> &Path { &self.path }
-
     /// Open the append-only journal, creating its empty file when initialization needs it.
     pub(super) fn open_or_create(path: &Path) -> Result<(Self, InitializationState), JournalError> {
         let initialization_state = if path.exists() {

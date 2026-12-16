@@ -664,6 +664,16 @@ impl From<ProjectionError> for JournalCompactionError {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refusal_reports_the_cause_and_journal_state() {
+        let error =
+            super::JournalCompactionError::Refused(super::CompactionRefusal::ReplayMismatch);
+        assert_eq!(
+            error.to_string(),
+            "journal compaction refused: the compacted journal replays differently from the original journal. The journal is unchanged."
+        );
+    }
+
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;

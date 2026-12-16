@@ -737,10 +737,7 @@ impl Ledger {
             PreparedCurrentSessionRemoval::AlreadyAbsent(publication) => {
                 transaction.journal.sync().map_err(LedgerError::from)?;
                 transaction.publish_if_rebuild_required(&self.paths)?;
-                require_session_publication(
-                    &self.paths.directory,
-                    publication.publish(&self.paths.directory),
-                )?;
+                require_session_publication(publication.publish(&self.paths.directory))?;
                 return Ok(CurrentSessionMappingRemoval::AlreadyAbsent);
             },
             PreparedCurrentSessionRemoval::Removal {
@@ -763,10 +760,7 @@ impl Ledger {
         self.conclude(transaction, |transaction| {
             let appended = transaction.append(worktree.id, run, operation)?;
             transaction.publish(&self.paths)?;
-            require_session_publication(
-                &self.paths.directory,
-                appended.session_mapping_publication,
-            )?;
+            require_session_publication(appended.session_mapping_publication)?;
             Ok(CurrentSessionMappingRemoval::Removed)
         })
     }
@@ -1989,28 +1983,38 @@ impl LedgerTransaction {
         };
         if let Some((reservation_id, tip)) = kept_work {
             git::write_kept_work_ref(&self.repository_root, reservation_id, tip)
-                .map_err(std::io::Error::other)
-                .map_err(LedgerError::io_at(
-                    "write the kept-work reference",
-                    &self.repository_root,
-                ))
+                .map_err(|error| {
+                    LedgerError::reference(
+                        "write the kept-work reference",
+                        &self.repository_root,
+                        git::kept_work_ref_name(reservation_id),
+                        error,
+                    )
+                })
                 .map_err(LedgerTransactionError::LedgerUnreadable)?;
         }
         let append = match self.journal.append_prepared(&records) {
             Ok(append) => append,
             Err(error) => {
-                if matches!(&error, JournalAppendError::Open(_))
-                    && let Some((reservation_id, tip)) = kept_work
-                    && let Err(cleanup_error) =
-                        git::delete_kept_work_ref(&self.repository_root, reservation_id, tip)
-                {
-                    return Err(LedgerTransactionError::LedgerUnreadable(LedgerError::io(
-                        "open the journal for a kept-work release",
-                        self.journal.path(),
-                        std::io::Error::other(format!(
-                            "{error}. Cannot remove the kept-work reference: {cleanup_error}"
-                        )),
-                    )));
+                if let JournalAppendError::Open(append) = error {
+                    if let Some((reservation_id, tip)) = kept_work
+                        && let Err(source) =
+                            git::delete_kept_work_ref(&self.repository_root, reservation_id, tip)
+                    {
+                        let cleanup = LedgerError::reference(
+                            "remove the kept-work reference",
+                            &self.repository_root,
+                            git::kept_work_ref_name(reservation_id),
+                            source,
+                        );
+                        return Err(LedgerTransactionError::LedgerUnreadable(
+                            LedgerError::KeptWorkCleanup {
+                                append:  Box::new(append),
+                                cleanup: Box::new(cleanup),
+                            },
+                        ));
+                    }
+                    return Err(LedgerTransactionError::LedgerUnreadable(append));
                 }
                 return Err(journal_append_transaction_error(error));
             },
@@ -2208,16 +2212,26 @@ impl LedgerTransaction {
     }
 }
 
+#[test]
+fn session_publication_keeps_the_original_operation() -> Result<(), Box<dyn std::error::Error>> {
+    let diagnostic =
+        "Cannot decode the session identity mapping at /repo/session.json: invalid JSON";
+    let error = require_session_publication(SessionIdentityMappingPublication::Unavailable {
+        diagnostic: diagnostic.to_owned(),
+    })
+    .err()
+    .ok_or("expected publication failure")?;
+    assert_eq!(error.to_string(), diagnostic);
+    Ok(())
+}
+
 fn require_session_publication(
-    ledger_directory: &Path,
     publication: SessionIdentityMappingPublication,
 ) -> Result<(), LedgerError> {
     match publication {
-        SessionIdentityMappingPublication::Unavailable { diagnostic } => Err(LedgerError::io(
-            "publish the session identity mapping",
-            &session::identity_mapping_path(ledger_directory),
-            std::io::Error::other(diagnostic),
-        )),
+        SessionIdentityMappingPublication::Unavailable { diagnostic } => {
+            Err(LedgerError::SessionPublication(diagnostic))
+        },
         _ => Ok(()),
     }
 }
@@ -2606,9 +2620,7 @@ mod tests {
         let result = transaction.append(worktree, run, operation);
         assert!(matches!(
             result,
-            Err(LedgerTransactionError::LedgerUnreadable(
-                LedgerError::Io { .. }
-            ))
+            Err(LedgerTransactionError::LedgerUnreadable(LedgerError::Io(_)))
         ));
         let reference = git::kept_work_ref_name(reservation_id);
         let expected = match failure {

@@ -56,7 +56,6 @@ use crate::output::CommandVerb;
 use crate::output::CoordinationRunMarkerRetirement;
 use crate::output::OutputEnvelope;
 use crate::output::PendingPathsUnavailableCause;
-use crate::output::ReleasePayload;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
@@ -123,7 +122,7 @@ enum ReleaseLifecycleAdmission {
 
 /// Execute the release lifecycle operation and map every failure to the public envelope.
 pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error);
@@ -164,12 +163,12 @@ fn release_reconciled_request(
             reconciliation_report
                 .alerts
                 .retain(|alert| alert.reservation_id() != release_request.reservation_id);
-            return OutputEnvelope::released(ReleasePayload::Released {
-                reservation_id:              release_request.reservation_id,
-                disposition:                 settlement.disposition.clone(),
-                marker:                      CoordinationRunMarkerRetirement::AlreadyAbsent,
-                session_mapping_publication: reconciliation_report.session_mapping_publication,
-            })
+            return OutputEnvelope::released(
+                release_request.reservation_id,
+                settlement.disposition.clone(),
+                CoordinationRunMarkerRetirement::AlreadyAbsent,
+                reconciliation_report.session_mapping_publication,
+            )
             .with_alerts(reconciliation_report.alerts);
         }
     }
@@ -202,10 +201,10 @@ fn release_reconciled_request(
         })
         && reconciliation_report.cover_is_missing(release_request.reservation_id)
     {
-        return OutputEnvelope::released(ReleasePayload::TargetUncovered {
-            reservation_id: release_request.reservation_id,
-            target:         target.clone(),
-        })
+        return OutputEnvelope::release_target_uncovered(
+            release_request.reservation_id,
+            target.clone(),
+        )
         .with_alerts(reconciliation_report.alerts);
     }
     // Already settled reservations still report a changed proof without another lifecycle edit.
@@ -223,11 +222,11 @@ fn release_reconciled_request(
             .iter()
             .find(|evidence| evidence.reservation_id == release_request.reservation_id)
     {
-        return OutputEnvelope::released(ReleasePayload::EvidenceRevalidated {
-            reservation_id: release_request.reservation_id,
-            evidence:       evidence.status.clone(),
-            marker:         CoordinationRunMarkerRetirement::AlreadyAbsent,
-        })
+        return OutputEnvelope::release_evidence_revalidated(
+            release_request.reservation_id,
+            evidence.status.clone(),
+            CoordinationRunMarkerRetirement::AlreadyAbsent,
+        )
         .with_alerts(reconciliation_report.alerts);
     }
     let release_result = match execute_release(
@@ -381,7 +380,7 @@ fn execute_release(
     release_request: &ReleaseRequest,
     lifecycle_admission: ReleaseLifecycleAdmission,
 ) -> Result<Enrollment<OutputEnvelope>, ReleaseError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let berth_config = match BerthConfig::read(&worktree_context.configuration_lookup())? {
         Enrollment::Enrolled(berth_config) => berth_config,
@@ -1461,43 +1460,39 @@ impl ReleasePayloadSeed {
         marker: CoordinationRunMarkerRetirement,
         session_mapping_publication: SessionIdentityMappingPublication,
     ) -> OutputEnvelope {
-        let payload = match self {
+        match self {
             Self::Outstanding {
                 reservation_id,
                 pending_paths,
-            } => ReleasePayload::Outstanding {
-                reservation_id,
-                pending_paths,
-                marker,
-            },
+            } => OutputEnvelope::release_outstanding(reservation_id, pending_paths, marker),
             Self::Checkpointed {
                 reservation_id,
                 protected_tip,
                 trunk_oid,
                 pending_paths,
             } => match pending_paths {
-                ReleasePendingPaths::Observed(pending_paths) => ReleasePayload::Checkpointed {
-                    reservation_id,
-                    protected_tip,
-                    trunk_oid,
-                    pending_paths,
-                    marker,
-                    session_mapping_publication,
-                },
-                ReleasePendingPaths::Unavailable {
-                    worktree_root,
-                    cause,
-                } => {
-                    return OutputEnvelope::checkpointed_without_pending_paths(
+                ReleasePendingPaths::Observed(pending_paths) => {
+                    OutputEnvelope::release_checkpointed(
+                        pending_paths,
                         reservation_id,
                         protected_tip,
                         trunk_oid,
                         marker,
                         session_mapping_publication,
-                        worktree_root,
-                        cause,
-                    );
+                    )
                 },
+                ReleasePendingPaths::Unavailable {
+                    worktree_root,
+                    cause,
+                } => OutputEnvelope::checkpointed_without_pending_paths(
+                    reservation_id,
+                    protected_tip,
+                    trunk_oid,
+                    marker,
+                    session_mapping_publication,
+                    worktree_root,
+                    cause,
+                ),
             },
             Self::Resnapshotted {
                 pending_paths,
@@ -1505,55 +1500,46 @@ impl ReleasePayloadSeed {
                 protected_tip,
                 trunk_oid,
             } => match pending_paths {
-                ReleasePendingPaths::Observed(pending_paths) => ReleasePayload::Resnapshotted {
-                    pending_paths,
-                    reservation_id,
-                    protected_tip,
-                    trunk_oid,
-                    marker,
-                },
-                ReleasePendingPaths::Unavailable {
-                    worktree_root,
-                    cause,
-                } => {
-                    return OutputEnvelope::resnapshotted_without_pending_paths(
+                ReleasePendingPaths::Observed(pending_paths) => {
+                    OutputEnvelope::release_resnapshotted(
+                        pending_paths,
                         reservation_id,
                         protected_tip,
                         trunk_oid,
                         marker,
-                        worktree_root,
-                        cause,
-                    );
+                    )
                 },
+                ReleasePendingPaths::Unavailable {
+                    worktree_root,
+                    cause,
+                } => OutputEnvelope::resnapshotted_without_pending_paths(
+                    reservation_id,
+                    protected_tip,
+                    trunk_oid,
+                    marker,
+                    worktree_root,
+                    cause,
+                ),
             },
             Self::EvidenceRevalidated {
                 reservation_id,
                 evidence,
-            } => ReleasePayload::EvidenceRevalidated {
-                reservation_id,
-                evidence,
-                marker,
-            },
+            } => OutputEnvelope::release_evidence_revalidated(reservation_id, evidence, marker),
             Self::AlreadySettled {
                 reservation_id,
                 disposition,
                 evidence,
-            } => ReleasePayload::AlreadySettled {
-                reservation_id,
-                disposition,
-                evidence,
-            },
+            } => OutputEnvelope::release_already_settled(reservation_id, disposition, evidence),
             Self::Released {
                 reservation_id,
                 disposition,
-            } => ReleasePayload::Released {
+            } => OutputEnvelope::released(
                 reservation_id,
                 disposition,
                 marker,
                 session_mapping_publication,
-            },
-        };
-        OutputEnvelope::released(payload)
+            ),
+        }
     }
 }
 
@@ -1611,7 +1597,6 @@ enum ReleaseRejection {
 
 #[derive(Debug)]
 enum ReleaseError {
-    Io(std::io::Error),
     Config(ConfigError),
     Git(GitError),
     Ledger(LedgerError),
@@ -1632,7 +1617,6 @@ enum ReleaseError {
 impl Display for ReleaseError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "release I/O failed: {error}"),
             Self::Config(error) => error.fmt(formatter),
             Self::Git(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
@@ -1733,10 +1717,6 @@ impl Display for ReleaseError {
 }
 
 impl std::error::Error for ReleaseError {}
-
-impl From<std::io::Error> for ReleaseError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
-}
 
 impl From<ConfigError> for ReleaseError {
     fn from(error: ConfigError) -> Self { Self::Config(error) }
@@ -2049,10 +2029,16 @@ mod tests {
                 );
             } else {
                 assert_eq!(data["status"], "checkpointed");
-                assert!(
-                    !envelope["message"]
-                        .as_str()
-                        .is_some_and(|message| message.contains("unavailable"))
+                let suffix = if expected_paths == serde_json::json!([]) {
+                    "."
+                } else {
+                    "; pending paths: pending.rs."
+                };
+                assert_eq!(
+                    envelope["message"],
+                    format!(
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix}"
+                    )
                 );
             }
         }

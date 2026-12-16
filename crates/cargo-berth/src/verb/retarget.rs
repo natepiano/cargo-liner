@@ -30,7 +30,7 @@ enum RetargetRejection {
 
 /// Reconcile and append a replacement target for one unreleased reservation.
 pub(crate) fn execute(reservation_id: ReservationId, target_argument: &str) -> OutputEnvelope {
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(directory) => directory,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error);
@@ -63,7 +63,7 @@ fn execute_after_reconciliation(
             return OutputEnvelope::invalid_input(CommandVerb::Retarget, &reason.to_string());
         },
     };
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(directory) => directory,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error);

@@ -149,10 +149,11 @@ fn execute_for_target(
     {
         return OutputEnvelope::ledger_unreadable(
             CommandVerb::Integrate,
-            &LedgerError::io(
+            &LedgerError::reference(
                 "update the validated integration branch",
                 repository_root,
-                std::io::Error::other(format!("{}: {error}", target.short_name())),
+                target.reference().to_string(),
+                error,
             ),
         )
         .with_alerts(result.alerts);
@@ -212,7 +213,7 @@ fn integration_target(
 
 /// Resolve the issuing directory and its repository without losing either identity.
 fn integration_directories() -> Result<(PathBuf, PathBuf), Box<OutputEnvelope>> {
-    let invocation_directory = std::env::current_dir().map_err(|error| {
+    let invocation_directory = crate::ledger::current_directory().map_err(|error| {
         Box::new(OutputEnvelope::ledger_unreadable(
             CommandVerb::Integrate,
             &error,

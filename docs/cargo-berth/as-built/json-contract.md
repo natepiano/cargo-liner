@@ -713,7 +713,7 @@ tagged by `status`:
   records the compacted journal holds. Byte counts include each record's newline.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
-a `message` that names the cause and ends `the journal is unchanged`. Lock
+a `message` that names the cause and ends with `The journal is unchanged.`. Lock
 contention and I/O failures report as they do for any other `init` request.
 
 ## Coordination identity rejections

@@ -1773,7 +1773,7 @@ impl ResolveArguments {
 }
 
 fn execute_identity_command() -> OutputEnvelope {
-    let invocation_directory = match env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(directory) => directory,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error);
@@ -1852,13 +1852,14 @@ impl TargetPinFailure {
 fn pin_unrecorded_targets(
     context: &WorktreeContext,
     config: &BerthConfig,
-) -> Result<TargetPinOutcome, TargetPinFailure> {
+    trunk_path: &std::path::Path,
+) -> Result<(TargetPinOutcome, IntegrationTarget), TargetPinFailure> {
     let ledger = Ledger::open_from_discovered_worktree(context)
         .map_err(|error| TargetPinFailure::Ledger(error.into()))?;
     let actor = ledger::resolve_identity(context)
         .map_err(|error| TargetPinFailure::Ledger(error.into()))?;
     let target = config
-        .repository_trunk()
+        .repository_trunk_at(trunk_path)
         .map_err(TargetPinFailure::Configuration)?;
     let mut pinned_ids = Vec::new();
     let outcome = ledger
@@ -1879,12 +1880,15 @@ fn pin_unrecorded_targets(
         })
         .map_err(TargetPinFailure::Ledger)?;
     match outcome {
-        LedgerTransactionOutcome::Appended { .. } => Ok(TargetPinOutcome::Pinned {
+        LedgerTransactionOutcome::Appended { .. } => Ok((
+            TargetPinOutcome::Pinned {
+                target:       target.clone(),
+                reservations: pinned_ids,
+            },
             target,
-            reservations: pinned_ids,
-        }),
+        )),
         LedgerTransactionOutcome::Rejected(TargetPinRejection::NothingToPin) => {
-            Ok(TargetPinOutcome::NothingToPin)
+            Ok((TargetPinOutcome::NothingToPin, target))
         },
         LedgerTransactionOutcome::Rejected(TargetPinRejection::Replay(error)) => Err(
             TargetPinFailure::Ledger(LedgerError::ReservationReplay(error).into()),
@@ -1893,7 +1897,7 @@ fn pin_unrecorded_targets(
 }
 
 fn initialize_ledger(initialization_request: InitializationRequest) -> OutputEnvelope {
-    match env::current_dir() {
+    match ledger::current_directory() {
         Ok(invocation_directory) => {
             match git::RepositorySnapshot::discover(&invocation_directory) {
                 Ok(repository) => {
@@ -1964,34 +1968,36 @@ fn initialize_new_ledger(repository: &RepositorySnapshot) -> OutputEnvelope {
             {
                 return initialization_error(LedgerError::Config(error));
             }
-            let berth_config = match BerthConfig::read(&worktree_context.configuration_lookup()) {
-                Ok(Enrollment::Enrolled(berth_config)) => berth_config,
-                Ok(Enrollment::Unconfigured {
-                    expected_configuration_path,
-                }) => {
-                    return OutputEnvelope::unconfigured(
-                        CommandVerb::Init,
-                        &expected_configuration_path,
-                    );
-                },
-                Err(error) => {
-                    return OutputEnvelope::ledger_error(
-                        CommandVerb::Init,
-                        &LedgerError::Config(error),
-                    );
-                },
-            };
-            let targets_pinned = match pin_unrecorded_targets(&worktree_context, &berth_config) {
-                Ok(targets_pinned) => targets_pinned,
-                Err(error) => return error.into_output(),
-            };
+            let (berth_config, trunk_path) =
+                match BerthConfig::read_with_trunk_path(&worktree_context.configuration_lookup()) {
+                    Ok(Enrollment::Enrolled(berth_config)) => berth_config,
+                    Ok(Enrollment::Unconfigured {
+                        expected_configuration_path,
+                    }) => {
+                        return OutputEnvelope::unconfigured(
+                            CommandVerb::Init,
+                            &expected_configuration_path,
+                        );
+                    },
+                    Err(error) => {
+                        return OutputEnvelope::ledger_error(
+                            CommandVerb::Init,
+                            &LedgerError::Config(error),
+                        );
+                    },
+                };
+            let (targets_pinned, repository_trunk) =
+                match pin_unrecorded_targets(&worktree_context, &berth_config, &trunk_path) {
+                    Ok(targets_pinned) => targets_pinned,
+                    Err(error) => return error.into_output(),
+                };
             let trunk_reference = format!("refs/heads/{}", berth_config.trunk);
             let hook_installations = gate::install::install_managed_hooks(
                 worktree_context.common_git_directory(),
                 worktree_context.repository_root(),
                 &trunk_reference,
             );
-            let enrollment = match worktree::enroll_worktrees(repository, &berth_config) {
+            let enrollment = match worktree::enroll_worktrees(repository, &repository_trunk) {
                 Ok(enrollment) => enrollment,
                 Err(error) => return initialization_error(error),
             };

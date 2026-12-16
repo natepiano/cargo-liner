@@ -20,6 +20,7 @@ use crate::ledger::ClaimHeadCommit;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimTarget;
 use crate::ledger::FullRefName;
+use crate::ledger::LedgerError;
 use crate::ledger::TargetSelectionRequest;
 use crate::ledger::TrunkObservationAtClaim;
 use crate::ledger::WorktreeContext;
@@ -158,11 +159,16 @@ fn select_target(
     .map_err(ClaimError::InvalidTarget)
 }
 
+fn read_claim_head(path: &Path) -> Result<String, LedgerError> {
+    fs::read_to_string(path).map_err(LedgerError::io_at("read the worktree HEAD", path))
+}
+
 fn read_head_snapshot_from_files(
     repository: &RepositorySnapshot,
 ) -> Result<(GitObjectId, ClaimHeadSnapshot), ClaimError> {
     let worktree_context = repository.context();
-    let head = fs::read_to_string(worktree_context.administrative_directory().join("HEAD"))?;
+    let path = worktree_context.administrative_directory().join("HEAD");
+    let head = read_claim_head(&path)?;
     let head = head.trim();
     if let Some(reference) = head.strip_prefix("ref: ") {
         let full_ref = reference
@@ -246,7 +252,8 @@ fn read_reference_from_files_at_depth(
     reference: &str,
     depth: SymbolicReferenceDepth,
 ) -> FilesystemReferenceResolution {
-    match fs::read_to_string(common_git_directory.join(reference)) {
+    let path = common_git_directory.join(reference);
+    match fs::read_to_string(&path) {
         Ok(value) => parse_reference_value(common_git_directory, reference, &value, depth),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             match read_packed_reference(common_git_directory, reference) {
@@ -271,7 +278,12 @@ fn read_reference_from_files_at_depth(
             }
         },
         Err(error) => FilesystemReferenceResolution::RequiresGitResolution {
-            rejection_if_git_reports_missing: ClaimError::Io(error),
+            rejection_if_git_reports_missing: LedgerError::io(
+                "read the Git reference",
+                &path,
+                error,
+            )
+            .into(),
         },
     }
 }
@@ -305,12 +317,15 @@ fn read_packed_reference(
     common_git_directory: &Path,
     reference: &str,
 ) -> Result<GitObjectId, ClaimError> {
-    let packed_references = match fs::read_to_string(common_git_directory.join("packed-refs")) {
+    let path = common_git_directory.join("packed-refs");
+    let packed_references = match fs::read_to_string(&path) {
         Ok(packed_references) => packed_references,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Err(ClaimError::MissingReference(reference.to_owned()));
         },
-        Err(error) => return Err(ClaimError::Io(error)),
+        Err(error) => {
+            return Err(LedgerError::io("read the packed Git references", &path, error).into());
+        },
     };
     let object_id = packed_references.lines().find_map(|line| {
         let (object_id, name) = line.split_once(' ')?;
@@ -324,4 +339,62 @@ fn read_packed_reference(
                 .map_err(|_| ClaimError::InvalidStoredReference(reference.to_owned()))
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+
+    use super::FilesystemReferenceResolution;
+    use super::read_claim_head;
+    use super::read_packed_reference;
+    use super::read_reference_from_files;
+
+    #[test]
+    fn claim_reads_name_the_git_file_and_operation() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let head = root.join("HEAD");
+        let missing = fs::read_to_string(&head).err().ok_or("HEAD is absent")?;
+        let failure = read_claim_head(&head).err().ok_or("HEAD is absent")?;
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot read the worktree HEAD at {}: {missing}",
+                head.display()
+            )
+        );
+        let reference = root.join("refs/heads/topic");
+        fs::create_dir_all(&reference)?;
+        let FilesystemReferenceResolution::RequiresGitResolution {
+            rejection_if_git_reports_missing,
+        } = read_reference_from_files(root, "refs/heads/topic")
+        else {
+            return Err("a directory cannot supply a reference".into());
+        };
+        let cause = fs::read_to_string(&reference)
+            .err()
+            .ok_or("the reference is a directory")?;
+        assert_eq!(
+            rejection_if_git_reports_missing.to_string(),
+            format!(
+                "Cannot read the Git reference at {}: {cause}",
+                reference.display()
+            )
+        );
+        let packed = root.join("packed-refs");
+        fs::create_dir(&packed)?;
+        let failure = read_packed_reference(root, "refs/heads/topic")
+            .err()
+            .ok_or("packed-refs is a directory")?;
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot read the packed Git references at {}: {cause}",
+                packed.display()
+            )
+        );
+        Ok(())
+    }
 }

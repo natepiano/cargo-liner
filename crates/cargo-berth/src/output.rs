@@ -3280,10 +3280,177 @@ impl OutputEnvelope {
         }
     }
 
-    /// Build a successful release lifecycle or evidence response.
-    pub(crate) fn released(release_payload: ReleasePayload) -> Self {
-        let message = release_message(&release_payload);
-        Self::released_with_message(release_payload, message)
+    pub(crate) fn release_outstanding(
+        reservation_id: ReservationId,
+        pending_paths: Vec<ReservationScopePath>,
+        marker: CoordinationRunMarkerRetirement,
+    ) -> Self {
+        let message = format!(
+            "Reservation {reservation_id} remains outstanding; pending paths: {}.",
+            pending_paths
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Self::released_with_message(
+            ReleasePayload::Outstanding {
+                reservation_id,
+                pending_paths,
+                marker,
+            },
+            message,
+        )
+    }
+
+    pub(crate) fn release_target_uncovered(
+        reservation_id: ReservationId,
+        target: IntegrationTarget,
+    ) -> Self {
+        let message = format!(
+            "Target {} is uncovered; reservation {reservation_id} remains outstanding.",
+            target.short_name()
+        );
+        Self::released_with_message(
+            ReleasePayload::TargetUncovered {
+                reservation_id,
+                target,
+            },
+            message,
+        )
+    }
+
+    pub(crate) fn release_checkpointed(
+        pending_paths: Vec<ReservationScopePath>,
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+        session_mapping_publication: SessionIdentityMappingPublication,
+    ) -> Self {
+        let message = checkpoint_release_message(
+            reservation_id,
+            &protected_tip,
+            &pending_paths,
+            &session_mapping_publication,
+        );
+        Self::released_with_message(
+            ReleasePayload::Checkpointed {
+                pending_paths,
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+                session_mapping_publication,
+            },
+            message,
+        )
+    }
+
+    pub(crate) fn release_resnapshotted(
+        pending_paths: Vec<ReservationScopePath>,
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+    ) -> Self {
+        let message = if pending_paths.is_empty() {
+            format!("Reservation {reservation_id} now retains protected tip {protected_tip}.")
+        } else {
+            format!(
+                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}.",
+                pending_paths
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        Self::released_with_message(
+            ReleasePayload::Resnapshotted {
+                pending_paths,
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+            },
+            message,
+        )
+    }
+
+    pub(crate) fn release_evidence_revalidated(
+        reservation_id: ReservationId,
+        evidence: IntegrationEvidenceStatus,
+        marker: CoordinationRunMarkerRetirement,
+    ) -> Self {
+        let message = match &evidence {
+            IntegrationEvidenceStatus::NotIntegrated => format!(
+                "Reservation {reservation_id} remains outstanding; its protected tip is not in its integration target."
+            ),
+            IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
+                "Reservation {reservation_id} has integration evidence in integration target commit {trunk_oid}."
+            ),
+            IntegrationEvidenceStatus::TrunkRewritten => format!(
+                "Reservation {reservation_id} is blocking again because its integration target no longer contains its verified evidence."
+            ),
+            IntegrationEvidenceStatus::ObjectUnknown => format!(
+                "Reservation {reservation_id} is blocking because git could not resolve its integration evidence."
+            ),
+        };
+        Self::released_with_message(
+            ReleasePayload::EvidenceRevalidated {
+                reservation_id,
+                evidence,
+                marker,
+            },
+            message,
+        )
+    }
+
+    pub(crate) fn release_already_settled(
+        reservation_id: ReservationId,
+        disposition: ReleaseDisposition,
+        evidence: IntegrationEvidenceStatus,
+    ) -> Self {
+        let message = match &evidence {
+            IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
+                "Reservation {reservation_id} was already released with disposition {disposition:?}; integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing."
+            ),
+            IntegrationEvidenceStatus::NotIntegrated
+            | IntegrationEvidenceStatus::TrunkRewritten
+            | IntegrationEvidenceStatus::ObjectUnknown => format!(
+                "Reservation {reservation_id} was already released with disposition {disposition:?}. This release changed nothing."
+            ),
+        };
+        Self::released_with_message(
+            ReleasePayload::AlreadySettled {
+                reservation_id,
+                disposition,
+                evidence,
+            },
+            message,
+        )
+    }
+
+    pub(crate) fn released(
+        reservation_id: ReservationId,
+        disposition: ReleaseDisposition,
+        marker: CoordinationRunMarkerRetirement,
+        session_mapping_publication: SessionIdentityMappingPublication,
+    ) -> Self {
+        let message = message_with_session_mapping_publication(
+            format!("Reservation {reservation_id} recorded disposition {disposition:?}."),
+            &session_mapping_publication,
+        );
+        Self::released_with_message(
+            ReleasePayload::Released {
+                reservation_id,
+                disposition,
+                marker,
+                session_mapping_publication,
+            },
+            message,
+        )
     }
 
     pub(crate) fn records_release(&self) -> bool {
@@ -4705,105 +4872,6 @@ fn overlap_holder_description(conflicts: &[ReservationConflict]) -> String {
     }
 }
 
-fn release_message(release_payload: &ReleasePayload) -> String {
-    let reservation_id = release_payload.reservation_id();
-    match release_payload {
-        ReleasePayload::Outstanding { pending_paths, .. } => format!(
-            "Reservation {reservation_id} remains outstanding; pending paths: {}.",
-            pending_paths
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        ReleasePayload::TargetUncovered { target, .. } => format!(
-            "Target {} is uncovered; reservation {reservation_id} remains outstanding.",
-            target.short_name()
-        ),
-        ReleasePayload::Checkpointed {
-            protected_tip,
-            pending_paths,
-            session_mapping_publication,
-            ..
-        } => checkpoint_release_message(
-            reservation_id,
-            protected_tip,
-            pending_paths,
-            session_mapping_publication,
-        ),
-        ReleasePayload::CheckpointedPendingPathsUnavailable {
-            protected_tip,
-            session_mapping_publication,
-            ..
-        } => checkpoint_release_message(
-            reservation_id,
-            protected_tip,
-            &[],
-            session_mapping_publication,
-        ),
-        ReleasePayload::ResnapshottedPendingPathsUnavailable { protected_tip, .. } => {
-            format!("Reservation {reservation_id} now retains protected tip {protected_tip}.")
-        },
-        ReleasePayload::Resnapshotted {
-            protected_tip,
-            pending_paths,
-            ..
-        } if pending_paths.is_empty() => {
-            format!("Reservation {reservation_id} now retains protected tip {protected_tip}.")
-        },
-        ReleasePayload::Resnapshotted {
-            protected_tip,
-            pending_paths,
-            ..
-        } => {
-            format!(
-                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}.",
-                pending_paths
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        },
-        ReleasePayload::EvidenceRevalidated { evidence, .. } => match evidence {
-            IntegrationEvidenceStatus::NotIntegrated => format!(
-                "Reservation {reservation_id} remains outstanding; its protected tip is not in its integration target."
-            ),
-            IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
-                "Reservation {reservation_id} has integration evidence in integration target commit {trunk_oid}."
-            ),
-            IntegrationEvidenceStatus::TrunkRewritten => format!(
-                "Reservation {reservation_id} is blocking again because its integration target no longer contains its verified evidence."
-            ),
-            IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} is blocking because git could not resolve its integration evidence."
-            ),
-        },
-        ReleasePayload::AlreadySettled {
-            disposition,
-            evidence,
-            ..
-        } => match evidence {
-            IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
-                "Reservation {reservation_id} was already released with disposition {disposition:?}; integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing."
-            ),
-            IntegrationEvidenceStatus::NotIntegrated
-            | IntegrationEvidenceStatus::TrunkRewritten
-            | IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} was already released with disposition {disposition:?}. This release changed nothing."
-            ),
-        },
-        ReleasePayload::Released {
-            disposition,
-            session_mapping_publication,
-            ..
-        } => message_with_session_mapping_publication(
-            format!("Reservation {reservation_id} recorded disposition {disposition:?}."),
-            session_mapping_publication,
-        ),
-    }
-}
-
 fn checkpoint_release_message(
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
@@ -5870,6 +5938,32 @@ mod tests {
             output_envelope
         );
         Ok(())
+    }
+
+    #[test]
+    fn current_directory_failure_names_the_command_operation_and_relative_path() {
+        let error = LedgerError::current_directory(std::io::Error::other("directory removed"));
+        for (verb, command) in [
+            (CommandVerb::Board, "board"),
+            (CommandVerb::Check, "check"),
+            (CommandVerb::Claim, "claim"),
+            (CommandVerb::Drift, "drift"),
+            (CommandVerb::Identity, "identity"),
+            (CommandVerb::Init, "init"),
+            (CommandVerb::Integrate, "integrate"),
+            (CommandVerb::Release, "release"),
+            (CommandVerb::Renew, "renew"),
+            (CommandVerb::Resolve, "resolve"),
+            (CommandVerb::Retarget, "retarget"),
+            (CommandVerb::Sequence, "sequence"),
+        ] {
+            assert_eq!(
+                OutputEnvelope::ledger_unreadable(verb, &error).message,
+                format!(
+                    "cargo-berth {command} failed. Cannot resolve the current directory at .: directory removed"
+                )
+            );
+        }
     }
 
     #[test]

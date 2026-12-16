@@ -65,7 +65,6 @@ pub(crate) enum ClaimError {
     CapacityRecovery(Box<ReconcileError>),
     InvalidTarget(TargetRefusal),
     InvalidRepositoryTrunk(String),
-    Io(std::io::Error),
     Git(GitError),
     Config(ConfigError),
     Ledger(LedgerError),
@@ -102,7 +101,6 @@ impl Display for ClaimError {
             Self::CapacityRecovery(error) => Display::fmt(error, formatter),
             Self::InvalidTarget(error) => formatter.write_str(&error.message()),
             Self::InvalidRepositoryTrunk(error) => formatter.write_str(error),
-            Self::Io(error) => write!(formatter, "claim I/O failed: {error}"),
             Self::Git(error) => error.fmt(formatter),
             Self::Config(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
@@ -207,10 +205,6 @@ impl ClaimError {
             error => OutputEnvelope::ledger_unreadable(command_verb, &error),
         }
     }
-}
-
-impl From<std::io::Error> for ClaimError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
 impl From<GitError> for ClaimError {

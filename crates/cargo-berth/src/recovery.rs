@@ -1,7 +1,6 @@
 //! User-confirmed orphan recovery, rewritten integration, retirement, and renewal.
 
 use std::convert::Infallible;
-use std::io::Error;
 use std::path::Path;
 
 use crate::config::BerthConfig;
@@ -141,7 +140,7 @@ pub(crate) fn resolve(resolve_request: ResolveRequest) -> OutputEnvelope {
 
 fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
     let resolved_reservation_id = resolve_request.reservation_id;
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Resolve, &error);
@@ -190,7 +189,7 @@ fn resolution_output(
 
 /// Append one activity renewal without changing scopes, edges, or lifecycle.
 pub(crate) fn renew(renew_request: RenewRequest) -> OutputEnvelope {
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Renew, &error);
@@ -257,7 +256,7 @@ fn execute_incursion_resolution(
 fn execute_every_incursion_resolution(
     reservation_id: ReservationId,
 ) -> Result<ResolvePayload, RecoveryError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
@@ -322,7 +321,7 @@ fn execute_one_incursion_resolution(
     reservation_id: ReservationId,
     incident_id: IncursionIncidentId,
 ) -> Result<ResolvePayload, RecoveryError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
@@ -417,7 +416,7 @@ fn execute_one_incursion_resolution(
 fn execute_reservation_resolution(
     resolve_request: &ReservationResolutionRequest,
 ) -> Result<Enrollment<ResolvePayload>, RecoveryError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
     let repository_root = worktree_context.repository_root();
@@ -557,7 +556,7 @@ fn recovery_retention_deletions(
 }
 
 fn execute_renewal(renew_request: RenewRequest) -> Result<(), RecoveryError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
@@ -1215,7 +1214,6 @@ enum IncursionResolutionNotAppended {
 
 #[derive(Debug)]
 enum RecoveryError {
-    Io(Error),
     Config(ConfigError),
     Git(GitError),
     Ledger(LedgerError),
@@ -1267,7 +1265,6 @@ impl RecoveryError {
             Self::Rejected(rejection) => {
                 OutputEnvelope::invalid_input(command_verb, &rejection.message(reservation_id))
             },
-            Self::Io(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
             Self::Config(error) => {
                 OutputEnvelope::ledger_error(command_verb, &LedgerError::Config(error))
             },
@@ -1366,10 +1363,6 @@ impl RecoveryRejection {
             Self::EdgeReplay(error) => error.to_string(),
         }
     }
-}
-
-impl From<Error> for RecoveryError {
-    fn from(error: Error) -> Self { Self::Io(error) }
 }
 
 impl From<ConfigError> for RecoveryError {

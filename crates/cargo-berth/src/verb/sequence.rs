@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::path::PathBuf;
 
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -51,7 +50,7 @@ pub(crate) fn execute(
     sequence_request: &SequenceRequest,
     recovery_command_line: &RecoveryCommandLine,
 ) -> OutputEnvelope {
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error);
@@ -139,7 +138,7 @@ fn execute_sequence(
     sequence_request: &SequenceRequest,
     recovery_command_line: &RecoveryCommandLine,
 ) -> Result<Enrollment<OrderingEdge>, SequenceError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let resolved_edit_authorization = ledger::resolve_identity(&worktree_context)?;
     let journal_mutation_actor = resolved_edit_authorization
@@ -182,7 +181,7 @@ fn execute_sequence(
                         SequenceRejection::CoordinationIdentity(rejection)
                     },
                     CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
-                        SequenceRejection::InvalidCanonicalWorktreeRoot(path)
+                        SequenceRejection::Ledger(LedgerError::InvalidCanonicalWorktreeRoot(path))
                     },
                 };
                 return TransactionValidation::Reject(rejection);
@@ -241,12 +240,11 @@ enum SequenceRejection {
     Declaration(EdgeDeclarationRejection),
     EdgeLimitReached(u32),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot(PathBuf),
+    Ledger(LedgerError),
 }
 
 #[derive(Debug)]
 enum SequenceError {
-    Io(std::io::Error),
     Config(ConfigError),
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
@@ -257,7 +255,6 @@ enum SequenceError {
 impl Display for SequenceError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "sequence I/O failed: {error}"),
             Self::Config(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
@@ -280,20 +277,12 @@ impl Display for SequenceRejection {
                 "the configured maximum of {maximum} ordering edges has been reached"
             ),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
-            Self::InvalidCanonicalWorktreeRoot(path) => write!(
-                formatter,
-                "Cannot verify the canonical worktree root at {}",
-                path.display()
-            ),
+            Self::Ledger(error) => error.fmt(formatter),
         }
     }
 }
 
 impl std::error::Error for SequenceError {}
-
-impl From<std::io::Error> for SequenceError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
-}
 
 impl From<ConfigError> for SequenceError {
     fn from(error: ConfigError) -> Self { Self::Config(error) }
@@ -305,4 +294,27 @@ impl From<LedgerError> for SequenceError {
 
 impl From<LedgerTransactionError> for SequenceError {
     fn from(error: LedgerTransactionError) -> Self { Self::Transaction(error) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::PathBuf;
+
+    use super::SequenceError;
+    use super::SequenceRejection;
+    use crate::ledger::LedgerError;
+
+    #[test]
+    fn sequence_names_the_invalid_root_and_the_path_requirements() {
+        let path = PathBuf::from(OsStr::from_bytes(b"/repo/w\xff"));
+        let error = SequenceError::Rejected(SequenceRejection::Ledger(
+            LedgerError::InvalidCanonicalWorktreeRoot(path),
+        ));
+        assert_eq!(
+            error.to_string(),
+            r"worktree root /repo/w\xff must be an absolute normalized UTF-8 path"
+        );
+    }
 }

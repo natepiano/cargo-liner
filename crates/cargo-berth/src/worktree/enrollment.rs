@@ -15,7 +15,6 @@ use super::liveness::WorktreeEnrollmentCandidate;
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ConflictAuthorization;
-use crate::config::BerthConfig;
 use crate::coordination_identity::CoordinationIdentityProvenance;
 use crate::drift;
 use crate::drift::WorkingTreeFingerprint;
@@ -54,6 +53,7 @@ use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::GIT_CONFIG_FILE_NAME;
 use crate::scope::PathCase;
+use crate::scope::PathCaseError;
 
 /// Reservations acquired and unresolved ordering decisions discovered by initialization.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -205,7 +205,7 @@ enum EnrollmentOutcome {
 /// Enroll never-reserved registered worktrees after configuration and hook installation.
 pub(crate) fn enroll_worktrees(
     snapshot: &RepositorySnapshot,
-    config: &BerthConfig,
+    repository_trunk: &IntegrationTarget,
 ) -> Result<WorktreeEnrollmentReport, LedgerError> {
     let context = snapshot.context();
     let ledger = Ledger::open_from_discovered_worktree(context)?;
@@ -223,20 +223,7 @@ pub(crate) fn enroll_worktrees(
             return Ok(report);
         },
     };
-    let path_case = PathCase::read(context.common_git_directory()).map_err(|error| {
-        LedgerError::io(
-            "read the Git path-case policy",
-            &context.common_git_directory().join(GIT_CONFIG_FILE_NAME),
-            std::io::Error::other(error),
-        )
-    })?;
-    let repository_trunk = config.repository_trunk().map_err(|error| {
-        LedgerError::io(
-            "read the configured trunk branch",
-            &context.repository_root().join(BerthConfig::relative_path()),
-            std::io::Error::other(error),
-        )
-    })?;
+    let path_case = enrollment_path_case(context.common_git_directory())?;
     let mut footprints = Vec::new();
     for candidate in registry.enrollment_candidates() {
         match candidate {
@@ -263,7 +250,8 @@ pub(crate) fn enroll_worktrees(
                     },
                 };
                 let history = reservation_history(&events, identity.id);
-                match observe_footprint(candidate_context, identity.id, config, path_case) {
+                match observe_footprint(candidate_context, identity.id, repository_trunk, path_case)
+                {
                     Ok(FootprintObservation::Work(footprint)) => footprints.push(*footprint),
                     Err(error) if matches!(history, ReservationHistory::NeverReserved) => {
                         report.failures.push(error);
@@ -286,7 +274,7 @@ pub(crate) fn enroll_worktrees(
             candidate,
             &footprints,
             path_case,
-            &repository_trunk,
+            repository_trunk,
         ) {
             Ok(EnrollmentOutcome::Enrolled(enrolled)) => report.enrolled.push(enrolled),
             Ok(EnrollmentOutcome::AlreadyReserved) => {},
@@ -313,7 +301,7 @@ fn reservation_history(events: &[JournalEvent], worktree_id: WorktreeId) -> Rese
 fn observe_footprint(
     context: WorktreeContext,
     worktree_id: WorktreeId,
-    config: &BerthConfig,
+    repository_trunk: &IntegrationTarget,
     path_case: PathCase,
 ) -> Result<FootprintObservation, WorktreeEnrollmentFailure> {
     let snapshot = git::RepositorySnapshot::new(context.clone());
@@ -329,7 +317,7 @@ fn observe_footprint(
             format!("git symbolic-ref HEAD: {error}"),
         )
     })?;
-    let (target, trunk) = read_enrollment_target(&snapshot, &attachment, config)?;
+    let (target, trunk) = read_enrollment_target(&snapshot, &attachment, repository_trunk)?;
     observe_target_footprint(
         &snapshot,
         context,
@@ -536,7 +524,7 @@ pub(crate) fn cover_claim(
 fn read_enrollment_target(
     repository: &RepositorySnapshot,
     attachment: &HeadAttachment,
-    config: &BerthConfig,
+    repository_trunk: &IntegrationTarget,
 ) -> Result<(ClaimTarget, GitObjectId), WorktreeEnrollmentFailure> {
     let context = repository.context();
     let root = repository.repository_root();
@@ -552,18 +540,11 @@ fn read_enrollment_target(
             diagnostic,
         )
     };
-    let repository_trunk = config.repository_trunk().map_err(|diagnostic| {
-        failure(
-            root,
-            WorktreeEnrollmentFailureReason::Configuration,
-            diagnostic,
-        )
-    })?;
     let target = ledger::resolve_claim_target(
         context.common_git_directory(),
         claimant_branch,
         TargetSelectionRequest::AutomaticAcquisition,
-        &repository_trunk,
+        repository_trunk,
         |target| git::branch_object_id(&objects, target.short_name()).is_ok(),
     )
     .map_err(|error| git_failure(error.message()))?;
@@ -869,6 +850,58 @@ fn unresolved_enrollment_overlaps(events: &[JournalEvent]) -> Vec<EnrollmentOver
         }
     }
     pending
+}
+
+fn enrollment_path_case(directory: &Path) -> Result<PathCase, LedgerError> {
+    PathCase::read(directory).map_err(|error| {
+        let path = directory.join(GIT_CONFIG_FILE_NAME);
+        match error {
+            PathCaseError::Io(source) => {
+                LedgerError::io("read the Git path-case policy", &path, source)
+            },
+            invalid @ PathCaseError::InvalidValue(_) => LedgerError::io(
+                "parse the Git path-case policy",
+                &path,
+                std::io::Error::other(invalid),
+            ),
+        }
+    })
+}
+
+#[test]
+fn path_case_errors_distinguish_read_and_parse() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join(GIT_CONFIG_FILE_NAME);
+    let cause = std::fs::read(&path)
+        .err()
+        .ok_or("expected missing config")?;
+    let read = enrollment_path_case(root.path())
+        .err()
+        .ok_or("expected read failure")?;
+    assert_eq!(
+        read.to_string(),
+        format!(
+            "Cannot read the Git path-case policy at {}: {cause}",
+            path.display()
+        )
+    );
+    std::fs::write(
+        &path,
+        "[core]
+ignoreCase = invalid
+",
+    )?;
+    let parse = enrollment_path_case(root.path())
+        .err()
+        .ok_or("expected parse failure")?;
+    assert_eq!(
+        parse.to_string(),
+        format!(
+            "Cannot parse the Git path-case policy at {}: invalid core.ignoreCase Boolean value: invalid",
+            path.display()
+        )
+    );
+    Ok(())
 }
 
 #[cfg(test)]
