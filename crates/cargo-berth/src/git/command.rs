@@ -24,7 +24,7 @@ use super::constants::RETENTION_REF_CONFIG;
 use super::spawn_lock;
 use crate::ledger::FileOperationError;
 
-fn command_error(command: &Command, source: io::Error) -> io::Error {
+fn command_error(command: &Command, source: Error) -> Error {
     let Some(directory) = command.get_current_dir() else {
         return source;
     };

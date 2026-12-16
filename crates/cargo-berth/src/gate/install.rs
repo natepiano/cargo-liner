@@ -1,6 +1,7 @@
 //! Idempotent installation of every git hook managed by this crate.
 
 use std::env;
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -827,7 +828,7 @@ impl Display for HookInstallationError {
     }
 }
 
-impl std::error::Error for HookInstallationError {}
+impl Error for HookInstallationError {}
 
 impl From<FileOperationError> for HookInstallationError {
     fn from(error: FileOperationError) -> Self { Self::Io(error) }

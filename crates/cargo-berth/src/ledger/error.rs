@@ -244,12 +244,7 @@ impl Display for LedgerError {
             Self::AdministrativeDirectoryOutsideCommonGitDirectory {
                 administrative,
                 common,
-            } => write!(
-                formatter,
-                "worktree administrative directory {} is outside common git directory {}",
-                administrative.display(),
-                common.display(),
-            ),
+            } => format_directory_mismatch(formatter, administrative, common),
             Self::NonUtf8GitPath(path) => {
                 write!(
                     formatter,
@@ -269,13 +264,13 @@ impl Display for LedgerError {
                 path.as_os_str().as_encoded_bytes().escape_ascii()
             ),
             Self::Git(error) => write!(formatter, "could not locate ledger: {error}"),
-            Self::Io(error) => error.fmt(formatter),
             Self::Reference(error) => error.fmt(formatter),
             Self::KeptWorkCleanup { append, cleanup } => write!(formatter, "{append}. {cleanup}"),
             Self::SessionPublication(diagnostic) => formatter.write_str(diagnostic),
             Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(formatter),
             Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
-            Self::Journal(JournalError::Io(error))
+            Self::Io(error)
+            | Self::Journal(JournalError::Io(error))
             | Self::Projection(ProjectionError::Io(error)) => error.fmt(formatter),
             Self::Journal(error) => write!(formatter, "journal replay failed: {error}"),
             Self::ReservationReplay(error) => {
@@ -470,6 +465,19 @@ impl Display for CorrectableTransactionInput {
 }
 
 impl Error for CorrectableTransactionInput {}
+
+fn format_directory_mismatch(
+    formatter: &mut Formatter<'_>,
+    administrative: &Path,
+    common: &Path,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "worktree administrative directory {} is outside common git directory {}",
+        administrative.display(),
+        common.display(),
+    )
+}
 
 #[cfg(test)]
 mod tests {
