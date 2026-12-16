@@ -3757,7 +3757,10 @@ fn assert_coordination_identity_rejection(
     expected_kind: &str,
     expected_action_kinds: &[&str],
 ) {
-    assert_eq!(envelope["payload"]["kind"], "coordination_identity");
+    assert_eq!(
+        envelope["payload"]["kind"], "coordination_identity",
+        "{envelope:#}"
+    );
     assert_eq!(envelope["payload"]["data"]["kind"], expected_kind);
     let actions = envelope["payload"]["data"]["recovery_actions"]
         .as_array()
