@@ -140,43 +140,50 @@ fn redact_git_stderr(stderr: &str) -> Cow<'_, str> {
     }) {
         let token_start = offset;
         offset += token.len();
-        let (prefix, address) = token
-            .split_once("://")
-            .filter(|(prefix, _)| !prefix.contains('@'))
-            .unwrap_or(("", token));
-        let scheme = prefix
-            .rsplit(|character: char| {
-                !character.is_ascii_alphanumeric() && !matches!(character, '+' | '-' | '.')
-            })
-            .next()
-            .unwrap_or_default();
-        let authority = address.split(['/', '?', '#']).next().unwrap_or_default();
-        let user_info = match scheme {
-            "" => authority.split_once('@'),
-            _ => authority.rsplit_once('@'),
-        };
-        let Some((user_info, host)) = user_info else {
-            continue;
-        };
-        let password_offset = || user_info.find(':').map(|colon| colon + 1);
-        let secret_offset = match scheme {
-            scheme
-                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
-            {
-                Some(0)
-            },
-            scheme if scheme.eq_ignore_ascii_case("ssh") => password_offset(),
-            "" if host.contains(':') => password_offset(),
-            _ => None,
-        };
-        let Some(secret_offset) = secret_offset else {
-            continue;
-        };
+        // A comma can separate URLs or occur inside user-info.
+        let urls = token.match_indices("://").map(|(index, separator)| {
+            let scheme = token[..index]
+                .rsplit(|character: char| {
+                    !character.is_ascii_alphanumeric() && !matches!(character, '+' | '-' | '.')
+                })
+                .next()
+                .unwrap_or_default();
+            (index + separator.len(), scheme)
+        });
+        // Check the start of the token for an SSH address without a scheme.
+        for (start, scheme) in std::iter::once((0, "")).chain(urls) {
+            let authority = token[start..]
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            let user_info = match scheme {
+                "" => authority.split_once('@'),
+                _ => authority.rsplit_once('@'),
+            };
+            let Some((user_info, host)) = user_info else {
+                continue;
+            };
+            let password_offset = || user_info.find(':').map(|colon| colon + 1);
+            let secret_offset = match scheme {
+                "" if host.contains(':') => password_offset(),
+                "" => None,
+                _ if ["ssh", "git+ssh", "ssh+git"]
+                    .iter()
+                    .any(|name| scheme.eq_ignore_ascii_case(name)) =>
+                {
+                    password_offset()
+                },
+                _ => Some(0),
+            };
+            let Some(secret_offset) = secret_offset else {
+                continue;
+            };
 
-        let user_info_start = token_start + token.len() - address.len();
-        redacted.push_str(&stderr[copied..user_info_start + secret_offset]);
-        redacted.push_str("***");
-        copied = user_info_start + user_info.len();
+            let user_info_start = token_start + start;
+            redacted.push_str(&stderr[copied..user_info_start + secret_offset]);
+            redacted.push_str("***");
+            copied = user_info_start + user_info.len();
+        }
     }
     if copied == 0 {
         return Cow::Borrowed(stderr);
@@ -548,6 +555,46 @@ mod tests {
                 "git fetch failed: ssh user@host ssh://user@host user@host:repo ",
                 "ssh://user:***@host user:***@host:repo"
             )
+        );
+    }
+
+    #[test]
+    fn command_failure_redacts_user_info_for_other_schemes() {
+        for scheme in ["ftp", "ftps", "custom"] {
+            let error = GitError::CommandFailed {
+                command: "fetch",
+                stderr:  format!("fatal: '{scheme}://user:token@host'"),
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("git fetch failed: fatal: '{scheme}://***@host'")
+            );
+        }
+    }
+
+    #[test]
+    fn command_failure_keeps_user_names_for_git_ssh_schemes() {
+        for scheme in ["git+ssh", "ssh+git"] {
+            let error = GitError::CommandFailed {
+                command: "fetch",
+                stderr:  format!("fatal: '{scheme}://user:token@host'"),
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("git fetch failed: fatal: '{scheme}://user:***@host'")
+            );
+        }
+    }
+
+    #[test]
+    fn command_failure_redacts_each_url_in_a_comma_separated_list() {
+        let error = GitError::CommandFailed {
+            command: "fetch",
+            stderr:  "fatal: https://one,two@host/repo,git+ssh://user:token@other/repo".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "git fetch failed: fatal: https://***@host/repo,git+ssh://user:***@other/repo"
         );
     }
 

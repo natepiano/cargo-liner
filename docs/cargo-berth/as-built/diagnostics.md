@@ -59,8 +59,9 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 | `worktree/liveness.rs` | The repository whose registry observer stopped or whose worktree list lacks a root. |
 
 Cargo-berth redacts URL credentials in Git stderr before it writes diagnostic text.
-For HTTP and HTTPS URLs, it replaces all user-info before `@` with `***`.
-For SSH URLs and `user@host:path` forms, it keeps the user name and replaces a password with `***`.
+It checks each URL, including each URL in a comma-separated list.
+For `ssh`, `git+ssh`, `ssh+git`, and `user@host:path`, it keeps the user name and replaces the password with `***`.
+For all other schemes, including HTTP, HTTPS, FTP, and FTPS, it replaces all user-info before `@` with `***`.
 It preserves plain URLs and limits the redacted stderr to 1,024 bytes, including the truncation marker.
 
 ### Ledger and release failures
