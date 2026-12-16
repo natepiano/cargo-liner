@@ -1695,7 +1695,9 @@ impl Display for ReleaseError {
                 },
                 CheckpointRefusal::UnavailableEvidence(evidence) => {
                     formatter.write_str(&evidence.opening)?;
-                    if let CheckpointEvidenceStep::MergeBases { holder } = evidence.step {
+                    if let CheckpointEvidenceStep::MergeBases { holder }
+                    | CheckpointEvidenceStep::MissingHolderCommit { holder } = evidence.step
+                    {
                         write!(
                             formatter,
                             " (holder reservation {holder}) for requesting reservation {reservation_id}"
@@ -1707,7 +1709,14 @@ impl Display for ReleaseError {
                         formatter,
                         ": {}. The reservation remains active.",
                         evidence.diagnostic,
-                    )
+                    )?;
+                    if let CheckpointEvidenceStep::MissingHolderCommit { holder } = evidence.step {
+                        write!(
+                            formatter,
+                            " If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+                        )?;
+                    }
+                    Ok(())
                 },
                 CheckpointRefusal::UnsupportedGit { version } => write!(
                     formatter,
@@ -1888,14 +1897,36 @@ mod tests {
     );
 
     #[test]
-    fn missing_holder_commit_names_both_reservations() -> Result<(), Box<dyn Error>> {
+    fn other_merge_base_failures_omit_the_retirement_command() -> Result<(), Box<dyn Error>> {
+        let requester = ReservationId::new();
+        let holder = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            reservation_id: requester,
+            target:         IntegrationTarget::from_branch_argument("main")?,
+            refusal:        CheckpointEvidenceStep::MergeBases { holder }.refusal(
+                "A and B",
+                "git merge-base exited 128: fatal: Not a valid commit name A",
+            ),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot read the merge bases of A and B (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name A. The reservation remains active."
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_holder_commit_names_both_reservations_and_the_owner_command()
+    -> Result<(), Box<dyn Error>> {
         let requester = ReservationId::new();
         let holder = ReservationId::new();
         let missing = "08e87b0bfb87f95bb0dca375ea28c0323b9ed8d5";
         let failure = ReleaseError::Checkpoint {
             reservation_id: requester,
             target:         IntegrationTarget::from_branch_argument("main")?,
-            refusal:        CheckpointEvidenceStep::MergeBases { holder }.refusal(
+            refusal:        CheckpointEvidenceStep::MissingHolderCommit { holder }.refusal(
                 format_args!("A and {missing}"),
                 format_args!("git merge-base exited 128: fatal: Not a valid commit name {missing}"),
             ),
@@ -1903,7 +1934,7 @@ mod tests {
         assert_eq!(
             failure.to_string(),
             format!(
-                "Cannot read the merge bases of A and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name {missing}. The reservation remains active."
+                "Cannot read the merge bases of A and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name {missing}. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
             ),
         );
         Ok(())
