@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use super::journal::JournalError;
 use super::lock::MutationLockError;
@@ -11,6 +12,8 @@ use crate::config::ConfigError;
 use crate::edge::EdgeReplayError;
 use crate::git::GitError;
 use crate::ids::InvalidUuidV7;
+use crate::ids::RepoInstanceId;
+use crate::ids::WorktreeId;
 use crate::reservation::ReservationReplayError;
 use crate::session::SessionIdentityStoreError;
 
@@ -20,19 +23,22 @@ pub(crate) enum LedgerError {
     /// The shared ledger has not been initialized for this repository.
     NotInitialized,
     /// No containing `.git` directory or file was found by filesystem traversal.
-    RepositoryNotFound,
+    RepositoryNotFound(PathBuf),
     /// A `.git` file did not contain a usable `gitdir:` locator.
-    InvalidGitDirectoryFile,
+    InvalidGitDirectoryFile(PathBuf),
     /// A linked-worktree administrative directory had no valid common-directory locator.
-    InvalidCommonDirectoryFile,
+    InvalidCommonDirectoryFile(PathBuf),
     /// A linked-worktree administrative directory was outside the common git directory.
-    AdministrativeDirectoryOutsideCommonGitDirectory,
+    AdministrativeDirectoryOutsideCommonGitDirectory {
+        administrative: PathBuf,
+        common:         PathBuf,
+    },
     /// A discovered administrative path was not UTF-8.
-    NonUtf8AdministrativePath,
+    NonUtf8GitPath(PathBuf),
     /// The derived administrative locator did not satisfy the journal contract.
     InvalidAdministrativeLocator(String),
     /// A canonical worktree root could not be reconstructed during identity validation.
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
     /// Git could not locate the common administrative directory.
     Git(GitError),
     /// Ordinary filesystem access failed.
@@ -59,16 +65,22 @@ pub(crate) enum LedgerError {
     InvalidRepoInstanceId(InvalidUuidV7),
     /// The stored worktree identity is not a UUID-v7 value.
     InvalidWorktreeId(InvalidUuidV7),
-    /// A registered administrative directory did not prove the recorded holder identity.
-    WorktreeIdentityMismatch,
+    /// The observed worktree ID differs from the recorded holder ID.
+    WorktreeIdentityMismatch {
+        observed_id: WorktreeId,
+        holder:      WorktreeId,
+    },
+    /// A registered checkout did not prove the recorded holder identity.
+    WorktreeHolderUnverified { path: PathBuf, holder: WorktreeId },
     /// A journal event names a repository identity different from its ledger.
-    RepositoryIdentityMismatch,
+    RepositoryIdentityMismatch {
+        recorded: RepoInstanceId,
+        expected: RepoInstanceId,
+    },
     /// The projection counter can no longer advance.
     ProjectionGenerationExhausted,
     /// The journal size could not be represented by the public reinitialization result.
     JournalSizeUnrepresentable,
-    /// Best-effort bypass auditing could not wait for or encode the journal transaction.
-    BypassAuditUnavailable,
 }
 
 impl Display for LedgerError {
@@ -77,19 +89,40 @@ impl Display for LedgerError {
             Self::NotInitialized => formatter.write_str(
                 "the cargo-berth ledger is not initialized; run cargo-berth init and retry",
             ),
-            Self::RepositoryNotFound => {
-                formatter.write_str("no containing git worktree could be found")
+            Self::RepositoryNotFound(directory) => {
+                write!(
+                    formatter,
+                    "no containing git worktree could be found for {}",
+                    directory.display()
+                )
             },
-            Self::InvalidGitDirectoryFile => {
-                formatter.write_str("the worktree .git file has no valid gitdir locator")
+            Self::InvalidGitDirectoryFile(path) => {
+                write!(
+                    formatter,
+                    "Worktree file {} has no valid gitdir locator.",
+                    path.display()
+                )
             },
-            Self::InvalidCommonDirectoryFile => formatter
-                .write_str("the linked-worktree administrative directory has no valid commondir"),
-            Self::AdministrativeDirectoryOutsideCommonGitDirectory => formatter.write_str(
-                "the worktree administrative directory is outside the common git directory",
+            Self::InvalidCommonDirectoryFile(path) => write!(
+                formatter,
+                "Worktree file {} has no common directory locator.",
+                path.display(),
             ),
-            Self::NonUtf8AdministrativePath => {
-                formatter.write_str("a discovered git administrative path is not UTF-8")
+            Self::AdministrativeDirectoryOutsideCommonGitDirectory {
+                administrative,
+                common,
+            } => write!(
+                formatter,
+                "worktree administrative directory {} is outside common git directory {}",
+                administrative.display(),
+                common.display(),
+            ),
+            Self::NonUtf8GitPath(path) => {
+                write!(
+                    formatter,
+                    "Git path {} is not UTF-8",
+                    path.as_os_str().as_encoded_bytes().escape_ascii()
+                )
             },
             Self::InvalidAdministrativeLocator(locator) => {
                 write!(
@@ -97,9 +130,11 @@ impl Display for LedgerError {
                     "invalid worktree administrative locator: {locator}"
                 )
             },
-            Self::InvalidCanonicalWorktreeRoot => {
-                formatter.write_str("a validated worktree root is not canonical absolute UTF-8")
-            },
+            Self::InvalidCanonicalWorktreeRoot(path) => write!(
+                formatter,
+                "worktree root {} must be an absolute normalized UTF-8 path",
+                path.as_os_str().as_encoded_bytes().escape_ascii()
+            ),
             Self::Git(error) => write!(formatter, "could not locate ledger: {error}"),
             Self::Io(error) => write!(formatter, "ledger I/O failed: {error}"),
             Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
@@ -123,19 +158,27 @@ impl Display for LedgerError {
             Self::InvalidWorktreeId(error) => {
                 write!(formatter, "invalid stored worktree identity: {error}")
             },
-            Self::WorktreeIdentityMismatch => formatter
-                .write_str("registered worktree identity does not match the recorded holder"),
-            Self::RepositoryIdentityMismatch => {
-                formatter.write_str("journal belongs to a different repository instance")
-            },
+            Self::WorktreeIdentityMismatch {
+                observed_id,
+                holder,
+            } => write!(
+                formatter,
+                "observed worktree ID {observed_id} does not match recorded holder ID {holder}"
+            ),
+            Self::WorktreeHolderUnverified { path, holder } => write!(
+                formatter,
+                "cannot verify worktree at {} as recorded holder ID {holder}",
+                path.display()
+            ),
+            Self::RepositoryIdentityMismatch { recorded, expected } => write!(
+                formatter,
+                "journal records repository instance {recorded}, but the ledger expects {expected}"
+            ),
             Self::ProjectionGenerationExhausted => {
                 formatter.write_str("projection generation counter is exhausted")
             },
             Self::JournalSizeUnrepresentable => {
                 formatter.write_str("journal size cannot be represented for reinitialization")
-            },
-            Self::BypassAuditUnavailable => {
-                formatter.write_str("the bypass audit could not be journalled immediately")
             },
         }
     }
@@ -283,3 +326,44 @@ impl Display for CorrectableTransactionInput {
 }
 
 impl std::error::Error for CorrectableTransactionInput {}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::LedgerError;
+    use crate::ids::WorktreeId;
+
+    #[test]
+    fn holder_validation_names_the_observed_id_or_worktree_path() {
+        let observed_id = WorktreeId::new();
+        let holder = WorktreeId::new();
+        let mismatch = LedgerError::WorktreeIdentityMismatch {
+            observed_id,
+            holder,
+        };
+        let unverified = LedgerError::WorktreeHolderUnverified {
+            path: PathBuf::from("/work/phase"),
+            holder,
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            format!(
+                "observed worktree ID {observed_id} does not match recorded holder ID {holder}"
+            )
+        );
+        assert_eq!(
+            unverified.to_string(),
+            format!("cannot verify worktree at /work/phase as recorded holder ID {holder}")
+        );
+    }
+
+    #[test]
+    fn invalid_canonical_root_names_the_path() {
+        let error = LedgerError::InvalidCanonicalWorktreeRoot(PathBuf::from("/work/../phase"));
+        assert_eq!(
+            error.to_string(),
+            "worktree root /work/../phase must be an absolute normalized UTF-8 path"
+        );
+    }
+}

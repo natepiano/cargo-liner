@@ -267,7 +267,7 @@ impl From<CoordinationIdentityValidationError> for ClaimRunValidationError {
             CoordinationIdentityValidationError::Rejected(rejection) => {
                 Self::CoordinationIdentity(rejection)
             },
-            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(_) => {
                 Self::InvalidCanonicalWorktreeRoot
             },
         }

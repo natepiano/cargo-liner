@@ -733,7 +733,8 @@ impl Display for SessionWorktreeMismatchRejection {
                 root: Some(root),
             } => write!(
                 formatter,
-                "The session cannot run the command for reservation {reservation_id} in {root}. No command runs the original command under the stored work name yet. ",
+                "This session works under the work name of {}. The step belongs to the work in {root} for reservation {reservation_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. ",
+                self.holding_root,
             ),
             MismatchRetry::NamedReservation {
                 reservation_id,
@@ -742,8 +743,10 @@ impl Display for SessionWorktreeMismatchRejection {
                 formatter,
                 "The original command names unknown reservation {reservation_id}. Run `cargo-berth board --json` to find an active reservation. ",
             ),
-            MismatchRetry::Git => formatter.write_str(
-                "The Git command failed because this session selects work in another checkout. No command runs the original command under the stored work name yet. ",
+            MismatchRetry::Git => write!(
+                formatter,
+                "This session works under the work name of {}. The step belongs to the work in {}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. ",
+                self.holding_root, self.issuing_root,
             ),
             MismatchRetry::HoldingFolder => {
                 if let Some(SessionWorktreeMismatchRecoveryAction::RerunFromHoldingWorktree {
@@ -789,7 +792,7 @@ pub(crate) enum CoordinationIdentityValidationError {
     /// The identity is stale or belongs to another worktree.
     Rejected(CoordinationIdentityRejection),
     /// The issuing worktree root cannot be represented by the canonical-root wire type.
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
 }
 
 impl Display for CoordinationIdentityValidationError {
@@ -798,9 +801,11 @@ impl Display for CoordinationIdentityValidationError {
             Self::Rejected(coordination_identity_rejection) => {
                 coordination_identity_rejection.fmt(formatter)
             },
-            Self::InvalidCanonicalWorktreeRoot => {
-                formatter.write_str("the issuing worktree root is not canonical absolute UTF-8")
-            },
+            Self::InvalidCanonicalWorktreeRoot(path) => write!(
+                formatter,
+                "issuing worktree root {} must be an absolute normalized UTF-8 path",
+                path.as_os_str().as_encoded_bytes().escape_ascii()
+            ),
         }
     }
 }
@@ -1068,12 +1073,12 @@ fn validate_marker(
 fn canonical_issuing_root(
     worktree_context: &WorktreeContext,
 ) -> Result<CanonicalWorktreeRoot, CoordinationIdentityValidationError> {
-    worktree_context
-        .repository_root()
-        .to_str()
-        .ok_or(CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot)?
-        .parse()
-        .map_err(|_| CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot)
+    let path = worktree_context.repository_root();
+    path.to_str()
+        .and_then(|root| root.parse().ok())
+        .ok_or_else(|| {
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path.to_path_buf())
+        })
 }
 
 /// Quote one word for `sh` so a printed command runs verbatim.

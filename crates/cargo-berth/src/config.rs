@@ -158,7 +158,7 @@ impl BerthConfig {
         let contents = match fs::read(&exclude_path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(ConfigError::Io(error)),
+            Err(error) => return Err(ConfigError::io("read", &exclude_path, error)),
         };
         let configuration_path = Self::relative_path().to_string_lossy().replace('\\', "/");
         if contents.split(|byte| *byte == b'\n').any(|line| {
@@ -168,18 +168,23 @@ impl BerthConfig {
             return Ok(());
         }
 
-        fs::create_dir_all(info_directory)?;
+        fs::create_dir_all(&info_directory)
+            .map_err(|error| ConfigError::io("create", &info_directory, error))?;
         let mut exclude_file = OpenOptions::new()
             .append(true)
             .create(true)
-            .open(exclude_path)?;
+            .open(&exclude_path)
+            .map_err(|error| ConfigError::io("open for append", &exclude_path, error))?;
         let separator = if contents.is_empty() || contents.ends_with(b"\n") {
             ""
         } else {
             "\n"
         };
-        writeln!(exclude_file, "{separator}/{configuration_path}")?;
-        exclude_file.sync_all()?;
+        writeln!(exclude_file, "{separator}/{configuration_path}")
+            .map_err(|error| ConfigError::io("append to", &exclude_path, error))?;
+        exclude_file
+            .sync_all()
+            .map_err(|error| ConfigError::io("sync", &exclude_path, error))?;
         Ok(())
     }
 
@@ -210,7 +215,8 @@ impl BerthConfig {
         let configuration_parent = configuration_path
             .parent()
             .ok_or_else(|| ConfigError::InvalidPath(configuration_path.clone()))?;
-        fs::create_dir_all(configuration_parent)?;
+        fs::create_dir_all(configuration_parent)
+            .map_err(|error| ConfigError::io("create", configuration_parent, error))?;
 
         let mut configuration_file = match OpenOptions::new()
             .write(true)
@@ -219,14 +225,19 @@ impl BerthConfig {
         {
             Ok(configuration_file) => configuration_file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let contents = fs::read_to_string(&configuration_path)?;
+                let contents = fs::read_to_string(&configuration_path)
+                    .map_err(|error| ConfigError::io("read", &configuration_path, error))?;
                 Self::from_toml(&contents)?;
                 return Ok(InitializationState::Existing);
             },
-            Err(error) => return Err(ConfigError::Io(error)),
+            Err(error) => return Err(ConfigError::io("create", &configuration_path, error)),
         };
-        configuration_file.write_all(configuration.to_toml().as_bytes())?;
-        configuration_file.sync_all()?;
+        configuration_file
+            .write_all(configuration.to_toml().as_bytes())
+            .map_err(|error| ConfigError::io("write", &configuration_path, error))?;
+        configuration_file
+            .sync_all()
+            .map_err(|error| ConfigError::io("sync", &configuration_path, error))?;
         Ok(InitializationState::Created)
     }
 
@@ -296,7 +307,7 @@ impl BerthConfig {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 Ok(ConfigurationFilePresence::Missing)
             },
-            Err(error) => Err(ConfigError::Io(error)),
+            Err(error) => Err(ConfigError::io("read", configuration_path, error)),
         }
     }
 
@@ -499,7 +510,14 @@ pub(crate) enum ConfigError {
     /// The configuration path had no parent directory.
     InvalidPath(PathBuf),
     /// Filesystem access failed.
-    Io(std::io::Error),
+    Io {
+        /// The operation that failed.
+        operation: &'static str,
+        /// The path the operation used.
+        path:      PathBuf,
+        /// The filesystem error.
+        error:     std::io::Error,
+    },
     /// A line was not in the supported key/value form.
     InvalidSyntax(String),
     /// A known key contained an invalid value.
@@ -527,7 +545,13 @@ impl Display for ConfigError {
                     path.display()
                 )
             },
-            Self::Io(error) => write!(formatter, "configuration I/O failed: {error}"),
+            Self::Io {
+                operation,
+                path,
+                error,
+            } => {
+                write!(formatter, "Cannot {operation} {}: {error}", path.display())
+            },
             Self::InvalidSyntax(line) => {
                 write!(formatter, "invalid berth configuration syntax: {line}")
             },
@@ -550,8 +574,14 @@ impl Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-impl From<std::io::Error> for ConfigError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+impl ConfigError {
+    fn io(operation: &'static str, path: &Path, error: std::io::Error) -> Self {
+        Self::Io {
+            operation,
+            path: path.to_path_buf(),
+            error,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -700,8 +730,9 @@ mod tests {
         let parent = configuration_path
             .parent()
             .ok_or_else(|| ConfigError::InvalidPath(configuration_path.clone()))?;
-        fs::create_dir_all(parent)?;
-        fs::write(configuration_path, format!("trunk = \"{trunk}\"\n"))?;
+        fs::create_dir_all(parent).map_err(|error| ConfigError::io("create", parent, error))?;
+        fs::write(&configuration_path, format!("trunk = \"{trunk}\"\n"))
+            .map_err(|error| ConfigError::io("write", &configuration_path, error))?;
         Ok(())
     }
 
@@ -805,10 +836,16 @@ mod tests {
         ));
         fs::remove_file(&path)?;
         fs::create_dir(&path)?;
-        assert!(matches!(
-            BerthConfig::read_file(&path),
-            Err(ConfigError::Io(_))
-        ));
+        let Err(error @ ConfigError::Io { .. }) = BerthConfig::read_file(&path) else {
+            return Err("expected a configuration read error".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot read {}: Is a directory (os error 21)",
+                path.display()
+            )
+        );
         Ok(())
     }
 
@@ -977,15 +1014,20 @@ mod tests {
     }
 
     #[test]
-    fn io_error_conversion_preserves_the_error_kind() {
-        let config_error = ConfigError::from(Error::new(
-            ErrorKind::PermissionDenied,
-            "configuration access denied",
-        ));
+    fn io_error_preserves_the_operation_path_and_error_kind() {
+        let config_error = ConfigError::io(
+            "write",
+            Path::new("/repo/.claude/berth.toml"),
+            Error::new(ErrorKind::PermissionDenied, "configuration access denied"),
+        );
 
+        assert_eq!(
+            config_error.to_string(),
+            "Cannot write /repo/.claude/berth.toml: configuration access denied"
+        );
         assert!(matches!(
             config_error,
-            ConfigError::Io(error) if error.kind() == ErrorKind::PermissionDenied
+            ConfigError::Io { error, .. } if error.kind() == ErrorKind::PermissionDenied
         ));
     }
 }

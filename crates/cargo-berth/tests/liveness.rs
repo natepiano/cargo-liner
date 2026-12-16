@@ -123,6 +123,8 @@ use timing::POLL_INTERVAL;
 
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
+const REPOSITORY_IDENTITY_PATH: &str = ".git/cargo-berth/repo-instance-id";
+
 const PAUSE_MODE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GIT_PAUSE";
 
 const PAUSE_MODE_HEAD: &str = "head";
@@ -748,7 +750,9 @@ fn released_integration_target_witness_can_be_replaced() {
     assert_eq!(rejection["status"], "invalid_input");
     assert_eq!(
         rejection["message"],
-        "the --integrated-as commit must resolve in this repository and be reachable from the reservation's target"
+        format!(
+            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}."
+        )
     );
 
     repo.commit_file(
@@ -802,7 +806,9 @@ fn orphan_alert_and_manual_recovery_use_the_reservation_target() {
     assert_eq!(refusal["status"], "invalid_input");
     assert_eq!(
         refusal["message"],
-        "the --integrated-as commit must resolve in this repository and be reachable from the reservation's target"
+        format!(
+            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}."
+        )
     );
 }
 
@@ -829,7 +835,9 @@ fn integrated_as_uses_trunk_after_the_reservation_target_disappears() {
     assert!(!refused.status.success());
     assert_eq!(
         json(&refused)["message"],
-        "the --integrated-as commit must resolve in this repository and be reachable from trunk"
+        format!(
+            "Cargo-berth could not verify --integrated-as commit {missing_target_commit} for reservation {id}. Use a commit reachable from repository trunk {trunk_commit}."
+        )
     );
 
     let resolved = repo.run(
@@ -1034,7 +1042,7 @@ fn assert_recreated_holder_recovery(previous_holder: PreviousHolder) {
                 json_output(&recovered)["message"]
                     .as_str()
                     .expect("refusal should have a message")
-                    .contains("old holder identity is still live")
+                    .contains("is still live. Recover from its current worktree.")
             );
             assert_eq!(
                 fs::read(repository.path().join(JOURNAL_PATH)).expect("journal should read"),
@@ -1279,6 +1287,10 @@ fn journal_from_another_repository_is_rejected_before_projection_repair() {
         .success()
     );
     let destination = initialized_repository();
+    let recorded_id = fs::read_to_string(source.path().join(REPOSITORY_IDENTITY_PATH))
+        .expect("source repository identity should read");
+    let expected_id = fs::read_to_string(destination.path().join(REPOSITORY_IDENTITY_PATH))
+        .expect("destination repository identity should read");
     fs::copy(
         source.path().join(JOURNAL_PATH),
         destination.path().join(JOURNAL_PATH),
@@ -1289,10 +1301,14 @@ fn journal_from_another_repository_is_rejected_before_projection_repair() {
 
     let refused = run_berth(destination.path(), &["check", "file:foreign", "--json"]);
     assert_eq!(refused.status.code(), Some(4));
-    assert!(
-        json_output(&refused)["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("different repository instance"))
+    assert_eq!(
+        json_output(&refused)["message"],
+        format!(
+            "The reservation ledger could not be read: journal records repository instance {}, but \
+             the ledger expects {}",
+            recorded_id.trim(),
+            expected_id.trim()
+        )
     );
     assert_eq!(
         run_berth(
@@ -1853,7 +1869,7 @@ fn abandon_and_retire_dispositions_remain_distinct_after_replay() {
         assert_eq!(rejected_json["status"], "invalid_input");
         assert_eq!(
             rejected_json["message"],
-            "the reservation is already resolved"
+            format!("Reservation {reservation_id} is already resolved.")
         );
     }
 }
@@ -2264,7 +2280,10 @@ fn checkpoint_free_replay_keeps_journaled_head_after_extent_changes() {
     assert_eq!(replacement.status.code(), Some(5));
     assert_eq!(
         json_output(&replacement)["message"],
-        "the reservation must have a protected checkpoint first; cargo-berth release records one"
+        format!(
+            "Reservation {} needs a protected checkpoint. Run `cargo-berth release {}`.",
+            history.reservation_id, history.reservation_id,
+        )
     );
 }
 
@@ -2553,7 +2572,10 @@ fn assert_checkpoint_free_refusal(root: &Path, history: &AbsentHolderHistory, ta
     );
     assert_eq!(
         json_output(&resolved)["message"],
-        "the reservation must have a protected checkpoint first; cargo-berth release records one"
+        format!(
+            "Reservation {} needs a protected checkpoint. Run `cargo-berth release {}`.",
+            history.reservation_id, history.reservation_id,
+        )
     );
     let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("journal should read");
     assert!(!journal.contains("\"op\":\"integrate_absent_holder\""));

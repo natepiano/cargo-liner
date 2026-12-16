@@ -26,12 +26,39 @@ use crate::ids::ReservationId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
 use crate::reservation::RetainedReservationSet;
+use crate::reservation::phase_boundary;
 
 const FOREIGN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1a";
 const HOLDER: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b";
 const SIBLING: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c";
 const CHECKPOINT_EVENT: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 const FOREIGN_SESSION: &str = "foreign.2026-12-14.12:00:00";
+
+#[test]
+fn release_message_names_the_later_claims_actual_start() -> Result<(), Box<dyn Error>> {
+    let checkpoint: GitObjectId = "1111111111111111111111111111111111111111".parse()?;
+    let observed_head: GitObjectId = "2222222222222222222222222222222222222222".parse()?;
+    let root = Path::new("/repo");
+    let later_claim = claim(root, SIBLING, None, "later.rs", &observed_head, 3)?;
+    let reservations = RetainedReservationSet::replay(&[later_claim])?;
+    let next = reservations.reservation(SIBLING.parse()?)?;
+    let refusal =
+        phase_boundary::prove_later_claim_bounds_suffix(root, next, &checkpoint, &observed_head)
+            .err()
+            .ok_or("expected a different claim boundary")?;
+    let response = serde_json::to_value(release_error_output(ReleaseError::Checkpoint {
+        reservation_id: HOLDER.parse()?,
+        target: IntegrationTarget::from_branch_argument("main")?,
+        refusal,
+    }))?;
+    assert_eq!(
+        response["message"],
+        format!(
+            "Cannot select a claim boundary from {checkpoint} for reservation {HOLDER}: later reservation {SIBLING} starts at {observed_head}. The reservation remains active."
+        )
+    );
+    Ok(())
+}
 
 #[test]
 fn release_names_the_other_units_tip_when_merge_evidence_is_unavailable()
@@ -146,10 +173,13 @@ fn check_release_refusal(
         response["payload"]["checkpoint_ownership"],
         json!(expected_findings)
     );
+    let path_message = expected_path.map_or_else(String::new, |path| {
+        format!(" Cannot prove ownership of path {path:?} in commit {unowned_commit}.")
+    });
     assert_eq!(
         response["message"],
         format!(
-            "Cannot prove a separate checkpoint for reservation {HOLDER}. The reservation remains active. \
+            "Cannot prove a separate checkpoint for reservation {HOLDER}. The reservation remains active.{path_message} \
              The checkpoint range shares unlanded commit {shared_commit} with open reservation {FOREIGN} \
              ({expected_unit}tip {tip}). Create a new branch from `release-train` with only your own commits. \
              Abandon the old claims. For this claim, run \

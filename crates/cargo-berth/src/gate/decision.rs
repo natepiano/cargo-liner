@@ -477,8 +477,8 @@ fn validate_gate_identity(
             CoordinationIdentityValidationError::Rejected(rejection) => {
                 GateTransactionRejection::CoordinationIdentity(rejection)
             },
-            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
-                GateTransactionRejection::InvalidCanonicalWorktreeRoot
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                GateTransactionRejection::InvalidCanonicalWorktreeRoot(path)
             },
         })
 }
@@ -759,7 +759,7 @@ fn decide_integration(
                     Vec::new(),
                 ));
             }
-            let skipped_holds = skipped_holds(&integration_violation.holds)?;
+            let skipped_holds = skipped_holds(reservation_id, &integration_violation.holds)?;
             let permit_id = ForcedIntegrationPermitId::new();
             Ok((
                 GateDecision::PermitIssued {
@@ -798,6 +798,7 @@ fn decide_integration(
 }
 
 fn skipped_holds(
+    reservation_id: ReservationId,
     holds: &[IntegrationHold],
 ) -> Result<SkippedIntegrationHoldSet, GateTransactionRejection> {
     let mut edges = Vec::new();
@@ -825,7 +826,7 @@ fn skipped_holds(
         }
     }
     SkippedIntegrationHoldSet::new(edges, deferrals)
-        .map_err(|_| GateTransactionRejection::MissingSkippedHold)
+        .map_err(|_| GateTransactionRejection::NoHoldToForce(reservation_id))
 }
 
 fn skipped_set_covers(
@@ -894,10 +895,21 @@ impl GatePurpose {
 #[cfg(test)]
 mod tests {
     use super::GateError;
+    use super::skipped_holds;
     use crate::ids::ReservationId;
     use crate::ledger::LedgerTransactionError;
     use crate::reconcile::GateReconciliationError;
     use crate::reconcile::ReconcileError;
+
+    #[test]
+    fn empty_forced_integration_holds_name_the_reservation() {
+        let reservation = ReservationId::new();
+        let result = skipped_holds(reservation, &[]).map_err(GateError::from);
+        assert!(matches!(
+            result,
+            Err(ref error) if error.to_string() == format!("reservation {reservation} has no integration hold to force")
+        ));
+    }
 
     #[test]
     fn gate_retries_rejected_subjects_and_reports_persistent_contention() {

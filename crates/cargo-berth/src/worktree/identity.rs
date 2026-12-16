@@ -90,15 +90,17 @@ pub(super) fn validate_same_owner(
         )
         || !matches!(observed.backlink, RegisteredWorktreeBacklink::Matches)
     {
-        return Err(LedgerError::WorktreeIdentityMismatch);
+        return Err(LedgerError::WorktreeHolderUnverified {
+            path:   observed.context.repository_root().to_path_buf(),
+            holder: recorded.worktree,
+        });
     }
-    let current_root = observed
-        .context
-        .repository_root()
+    let root = observed.context.repository_root();
+    let current_root = root
         .to_str()
-        .ok_or(LedgerError::NonUtf8AdministrativePath)?
+        .ok_or_else(|| LedgerError::NonUtf8GitPath(root.to_path_buf()))?
         .parse()
-        .map_err(|_| LedgerError::InvalidCanonicalWorktreeRoot)?;
+        .map_err(|_| LedgerError::InvalidCanonicalWorktreeRoot(root.to_path_buf()))?;
     if &current_root == recorded.root {
         Ok(ValidatedWorktreeOwner::RecordedRoot)
     } else {

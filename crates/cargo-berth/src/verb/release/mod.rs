@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -44,10 +45,8 @@ use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReleaseSource;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::ReservationJudgingBranch;
-use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ReservationSnapshot;
-use crate::ledger::ScopeKind;
 use crate::ledger::WorktreeContext;
 use crate::output::CheckpointForeignWorkFinding;
 use crate::output::CheckpointOwnershipFinding;
@@ -1018,26 +1017,24 @@ fn resnapshot_operation(
         })
         .flat_map(|other| other.scopes().as_slice())
         .collect();
-    if !git::commit_range_touches_only(repository_root, protected_tip.as_ref(), head, |path| {
-        let Some(path) = std::str::from_utf8(path)
-            .ok()
-            .and_then(|path| path.parse().ok())
-        else {
-            return false;
-        };
-        let file_scope = ReservationScope {
-            path,
-            kind: ScopeKind::File,
-        };
-        reservation
-            .scopes()
-            .as_slice()
-            .iter()
-            .any(|scope| scope.contains(&file_scope, path_case))
-            && !other_scopes
+    let proof =
+        git::commit_range_touches_only(repository_root, protected_tip.as_ref(), head, |path| {
+            let file_scope = reservation::phase_boundary::file_scope(path)?;
+            Ok(reservation
+                .scopes()
+                .as_slice()
                 .iter()
-                .any(|scope| scope.overlaps(&file_scope, path_case))
-    }) {
+                .any(|scope| scope.contains(&file_scope, path_case))
+                && !other_scopes
+                    .iter()
+                    .any(|scope| scope.overlaps(&file_scope, path_case)))
+        });
+    if !resnapshot_paths_are_owned(
+        &proof,
+        reservation.id(),
+        protected_tip,
+        &mut std::io::stderr(),
+    ) {
         return None;
     }
     if !reservation::phase_boundary::foreign_ranges_are_disjoint(
@@ -1071,6 +1068,21 @@ fn resnapshot_operation(
         reservation_id,
         replacement_tip,
     ))
+}
+
+fn resnapshot_paths_are_owned(
+    proof: &Result<bool, CheckpointRefusal>,
+    reservation_id: ReservationId,
+    protected_tip: &ProtectedReservationTip,
+    diagnostic: &mut impl Write,
+) -> bool {
+    if let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = proof {
+        let _ = writeln!(
+            diagnostic,
+            "cargo-berth kept protected tip {protected_tip} for reservation {reservation_id}. {evidence}."
+        );
+    }
+    matches!(proof, Ok(true))
 }
 
 fn released_evidence_operation(
@@ -1615,21 +1627,41 @@ impl Display for ReleaseError {
                 target,
                 refusal,
             } => match refusal {
-                CheckpointRefusal::Ownership { foreign_work, .. } => {
+                CheckpointRefusal::Ownership {
+                    unowned_paths,
+                    foreign_work,
+                } => {
                     write!(
                         formatter,
                         "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
                     )?;
-                    let mut owners = foreign_work
-                        .iter()
-                        .filter_map(|finding| {
-                            finding.open_owner.as_ref().map(|owner| (finding, owner))
-                        })
-                        .peekable();
-                    if owners.peek().is_none() {
-                        return Ok(());
+                    for finding in unowned_paths {
+                        write!(
+                            formatter,
+                            " Cannot prove ownership of path {:?} in commit {}.",
+                            finding.path.as_str(),
+                            finding.commit,
+                        )?;
+                        if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } =
+                            finding.check
+                        {
+                            write!(
+                                formatter,
+                                " Reservation {reservation_id} protects this path."
+                            )?;
+                        }
                     }
-                    for (finding, owner) in owners {
+                    let mut has_open_owner = false;
+                    for finding in foreign_work {
+                        let Some(owner) = &finding.open_owner else {
+                            write!(
+                                formatter,
+                                " The checkpoint range shares unlanded commit {} with reservation {}.",
+                                finding.commit, finding.reservation_id,
+                            )?;
+                            continue;
+                        };
+                        has_open_owner = true;
                         write!(
                             formatter,
                             " The checkpoint range shares unlanded commit {} with open reservation {} (",
@@ -1640,11 +1672,14 @@ impl Display for ReleaseError {
                         }
                         write!(formatter, "tip {}).", owner.tip)?;
                     }
-                    write!(
-                        formatter,
-                        " Create a new branch from `{}` with only your own commits. Abandon the old claims. For this claim, run `cargo-berth release {reservation_id} --abandon --why 'Rebuilt on a new branch'`.",
-                        target.short_name(),
-                    )
+                    if has_open_owner {
+                        write!(
+                            formatter,
+                            " Create a new branch from `{}` with only your own commits. Abandon the old claims. For this claim, run `cargo-berth release {reservation_id} --abandon --why 'Rebuilt on a new branch'`.",
+                            target.short_name(),
+                        )?;
+                    }
+                    Ok(())
                 },
                 CheckpointRefusal::UnavailableEvidence(evidence) => write!(
                     formatter,
@@ -1703,6 +1738,7 @@ mod tests {
     use super::ReleasePendingPaths;
     use super::ReleaseRetentionPlan;
     use super::integrated_release_operation;
+    use super::resnapshot_paths_are_owned;
     use super::revalidate_integrated_evidence;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::Reachability;
@@ -1721,6 +1757,38 @@ mod tests {
     use crate::reservation::ReleaseDisposition;
     use crate::reservation::RewrittenIntegrationTrunkCommit;
     use crate::session::SessionIdentityMappingPublication;
+
+    #[test]
+    fn resnapshot_warns_only_when_the_path_proof_fails() -> Result<(), Box<dyn Error>> {
+        let reservation: ReservationId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f".parse()?;
+        let tip: ProtectedReservationTip = "2222222222222222222222222222222222222222".parse()?;
+        let mut diagnostic = Vec::new();
+        assert!(!resnapshot_paths_are_owned(
+            &Ok(false),
+            reservation,
+            &tip,
+            &mut diagnostic
+        ));
+        assert_eq!(diagnostic, [] as [u8; 0]);
+
+        let refusal = CheckpointEvidenceStep::PathScope.refusal(
+            r#""bad\xff.rs""#,
+            "invalid utf-8 sequence of 1 bytes from index 3",
+        );
+        assert!(!resnapshot_paths_are_owned(
+            &Err(refusal),
+            reservation,
+            &tip,
+            &mut diagnostic
+        ));
+        assert_eq!(
+            String::from_utf8(diagnostic)?,
+            format!(
+                "cargo-berth kept protected tip {tip} for reservation {reservation}. Cannot read the reservation scope for path \"bad\\xff.rs\": invalid utf-8 sequence of 1 bytes from index 3.\n"
+            ),
+        );
+        Ok(())
+    }
 
     macro_rules! checkpoint_evidence_message {
         ($test:ident, $step:ident, $subject:literal, $diagnostic:literal, $opening:literal) => {

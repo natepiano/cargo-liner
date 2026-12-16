@@ -44,13 +44,15 @@ pub(super) fn validate_repositories(
     repo_instance_id: RepoInstanceId,
     repositories: &BTreeSet<RepoInstanceId>,
 ) -> Result<(), LedgerError> {
-    if repositories
+    match repositories
         .iter()
-        .any(|repository| *repository != repo_instance_id)
+        .find(|&&recorded| recorded != repo_instance_id)
     {
-        Err(LedgerError::RepositoryIdentityMismatch)
-    } else {
-        Ok(())
+        Some(&recorded) => Err(LedgerError::RepositoryIdentityMismatch {
+            recorded,
+            expected: repo_instance_id,
+        }),
+        None => Ok(()),
     }
 }
 
@@ -155,12 +157,29 @@ fn read_worktree_id(administrative_directory: &Path) -> Result<WorktreeId, Ledge
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
 
     use tempfile::tempdir;
 
+    use super::validate_repositories;
     use super::worktree_identity;
+    use crate::ids::RepoInstanceId;
     use crate::ids::WorktreeKind;
+
+    #[test]
+    fn journal_validation_names_both_repository_instances() {
+        let expected = RepoInstanceId::new();
+        let recorded = RepoInstanceId::new();
+        let repositories = BTreeSet::from([expected, recorded]);
+        let result = validate_repositories(expected, &repositories);
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string),
+            Some(format!(
+                "journal records repository instance {recorded}, but the ledger expects {expected}"
+            ))
+        );
+    }
 
     #[test]
     fn recycled_administrative_directory_creates_a_new_worktree_identity() {

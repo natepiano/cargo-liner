@@ -43,6 +43,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Checkpoint, recovery, and forced integration refusals now name the failed
+  operation and its inputs in the JSON `message` value. Reconciliation and
+  resnapshot report failed evidence reads on stderr. General Git, checkpoint,
+  and drift errors limit Git stderr to 1,024 bytes, including the truncation marker.
+- Edit and post-tool-use hook refusals name the path and the filesystem error.
+  The installed post-commit hook names the executable and its exit status when
+  available. Ledger, gate, and worktree errors name the affected paths, IDs,
+  or repository. A failed bypass audit reports why neither write succeeded.
+- Board JSON `merge_extent.failure` names the integration target, holder worktree,
+  or commits involved in the failure. The journal keeps the same text.
+  After an upgrade, reconciliation records the changed merge extent once for
+  each reservation that still stores the previous failure text.
+
 - Ambiguous edit refusals list the sessions mapped to each candidate phase reservation, so the director can select its phase without a lookup.
 - Incomplete overlap answers name the holders left unanswered and print the complete claim to retry; mixed ordering flags leave the remaining direction to choose, and overrides explain how to narrow the scopes.
 - Blocked `check` and `claim` messages name each holder's coordination run beside its reservation id, making the holder distinct from the requester.
@@ -181,7 +194,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later commit on the branch.
 - An ambiguous first touch gives the work-start command for the checkout.
   Run the printed reservation selection command from the session that issued the check.
-- A session mismatch gives no command yet for a reservation in another checkout or for the Git hook.
+- A mismatch for a named reservation or a Git hook names the session's work folder
+  and the step's work folder. Run the step from the session that has that work.
+  For unit work, dispatch the step to the worker of that phase.
 - Clear a stale session mapping only after its work finishes or someone abandons it.
 - Session mismatch responses omit the `claim_separately_here` and `clear_session_mapping` action records.
 - An incursion observation pairs each entered path with the holders that block it.

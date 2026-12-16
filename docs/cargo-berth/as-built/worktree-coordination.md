@@ -419,7 +419,9 @@ Cargo-berth fills in the folder if it knows the path.
 - A mismatch names the checkout of the reservation that the session selects.
   If the command names a reservation in another checkout, the refusal also names that reservation and checkout.
   A Git hook refusal names the checkout where Git ran.
-  In these two cases, no command runs the original command under the stored work name yet.
+  In these two cases, the message names the session's work folder and the step's work folder.
+  Run the step from the session that has that work.
+  For unit work, dispatch the step to the worker of that phase.
   Other mismatch refusals can give a command to continue the mapped work in its holding checkout.
 
 The occupancy refusal applies to acquisition. On post-commit drift, the same command can also record an incursion.

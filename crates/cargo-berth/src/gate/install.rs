@@ -376,7 +376,23 @@ impl ManagedHook {
     ) -> String {
         match self.dispatch {
             ManagedHookDispatch::PostCommit => format!(
-                "#!/bin/sh\n{POST_COMMIT_MARKER}\nif [ \"${{CARGO_BERTH_BYPASS:-}}\" = \"1\" ]; then\n    exit 0\nfi\n{EXECUTABLE_RESOLUTION}\nif [ ! -x \"$cargo_berth_executable\" ]; then\n    printf '%s\\n' 'cargo-berth could not check this commit drift because its executable is unavailable. Run `cargo-berth drift --full` by hand; this commit remains in place.' >&2\n    exit 0\nfi\nCARGO_BERTH_POST_COMMIT=1 \"$cargo_berth_executable\" drift --full\nstatus=$?\nif [ \"$status\" -eq 126 ] || [ \"$status\" -eq 127 ]; then\n    printf '%s\\n' 'cargo-berth could not run the post-commit drift check. Run `cargo-berth drift --full` by hand; this commit remains in place.' >&2\nfi\nexit 0\n"
+                r#"#!/bin/sh
+{POST_COMMIT_MARKER}
+if [ "${{CARGO_BERTH_BYPASS:-}}" = "1" ]; then
+    exit 0
+fi
+{EXECUTABLE_RESOLUTION}
+if [ ! -x "$cargo_berth_executable" ]; then
+    printf 'Post-commit drift could not execute %s. Run `cargo-berth drift --full` by hand. The commit remains in place.\n' "$cargo_berth_executable" >&2
+    exit 0
+fi
+CARGO_BERTH_POST_COMMIT=1 "$cargo_berth_executable" drift --full
+status=$?
+if [ "$status" -eq 126 ] || [ "$status" -eq 127 ]; then
+    printf 'Post-commit drift could not run %s (status %s). Run `cargo-berth drift --full` by hand. The commit remains in place.\n' "$cargo_berth_executable" "$status" >&2
+fi
+exit 0
+"#
             ),
             ManagedHookDispatch::ReferenceTransaction => repository_reference_transaction_script(
                 common_git_directory,
@@ -802,14 +818,47 @@ mod tests {
     use std::process::Stdio;
 
     use cargo_berth_test_support::ChildDeadlineExt as _;
+    use cargo_berth_test_support::CommandDeadlineExt as _;
     use cargo_berth_test_support::FixtureCommand as Command;
 
     use super::EXECUTABLE_ENVIRONMENT;
     use super::EXECUTABLE_RESOLUTION;
+    use super::POST_COMMIT_HOOK;
     use super::REFERENCE_TRANSACTION_CONTEXT_FILE_NAME;
     use super::REFERENCE_TRANSACTION_HOOK;
     use super::install_managed_hook;
     use super::reference_transaction_script;
+
+    #[test]
+    fn post_commit_warning_names_the_executable_and_status() -> std::io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let executable = directory.path().join("test cargo-berth");
+        for (expected_status, expected_description) in [
+            (None, format!("could not execute {}", executable.display())),
+            (
+                Some(127),
+                format!("could not run {} (status 127)", executable.display()),
+            ),
+        ] {
+            if let Some(status) = expected_status {
+                fs::write(&executable, format!("#!/bin/sh\nexit {status}\n"))?;
+                fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+            }
+            let output = Command::new("sh")
+                .args(["-c", &POST_COMMIT_HOOK.shared_script()])
+                .env(EXECUTABLE_ENVIRONMENT, &executable)
+                .env_remove("CARGO_BERTH_BYPASS")
+                .bounded_output()?;
+            assert!(output.status.success());
+            assert_eq!(
+                String::from_utf8(output.stderr).expect("warning should be UTF-8"),
+                format!(
+                    "Post-commit drift {expected_description}. Run `cargo-berth drift --full` by hand. The commit remains in place.\n"
+                )
+            );
+        }
+        Ok(())
+    }
 
     /// The body can share an inode while execution still uses each repository's policy.
     #[test]

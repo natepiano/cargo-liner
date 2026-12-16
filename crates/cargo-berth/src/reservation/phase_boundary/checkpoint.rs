@@ -578,14 +578,20 @@ pub(crate) fn later_claim_owns_suffix(
     checkpoint: &GitObjectId,
     head: &GitObjectId,
     path_case: PathCase,
-) -> bool {
-    prove_later_claim_bounds_suffix(repository_root, next, checkpoint, head).is_ok()
-        && range_touches_only(repository_root, checkpoint, head, |scope| {
-            owns_scope(next, scope, path_case) && !overlaps_scope(reservation, scope, path_case)
-        })
+) -> Result<bool, CheckpointRefusal> {
+    if observed_claim_head(next) != checkpoint
+        || checkpoint == head
+        || !git::checkpoint_ancestry(repository_root, checkpoint, head)?
+        || !git::checkpoint_ancestry(repository_root, head, claim_end(next, head))?
+    {
+        return Ok(false);
+    }
+    range_touches_only(repository_root, checkpoint, head, |scope| {
+        owns_scope(next, scope, path_case) && !overlaps_scope(reservation, scope, path_case)
+    })
 }
 
-fn prove_later_claim_bounds_suffix(
+pub(crate) fn prove_later_claim_bounds_suffix(
     repository_root: &Path,
     next: &Reservation,
     checkpoint: &GitObjectId,
@@ -792,7 +798,7 @@ impl ForeignCheckpointComparison<'_> {
                 tip,
                 &landed,
                 &pending_range_boundaries(claim, self.range.start, &landed),
-            )
+            )?
         {
             return Ok(None);
         }
@@ -1068,13 +1074,14 @@ pub(super) fn range_touches_only(
     start: &GitObjectId,
     end: &GitObjectId,
     owns: impl Fn(&ReservationScope) -> bool,
-) -> bool {
+) -> Result<bool, CheckpointRefusal> {
     git::commit_range_touches_only(repository_root, start, end, |path| {
-        file_scope(path).is_ok_and(|scope| owns(&scope))
+        Ok(owns(&file_scope(path)?))
     })
 }
 
-pub(super) fn file_scope(path: &[u8]) -> Result<ReservationScope, CheckpointRefusal> {
+/// Read one Git path as a file scope and identify it if parsing fails.
+pub(crate) fn file_scope(path: &[u8]) -> Result<ReservationScope, CheckpointRefusal> {
     let step = CheckpointEvidenceStep::PathScope;
     let path = std::str::from_utf8(path)
         .map_err(|error| step.refusal(format_args!("\"{}\"", path.escape_ascii()), error))?;

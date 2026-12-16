@@ -766,7 +766,6 @@ pub(super) struct MergeTreeProcess {
     requests:    Sender<String>,
     responses:   Receiver<io::Result<MergeTreeRecords>>,
     diagnostics: Receiver<io::Result<Vec<u8>>>,
-    messages:    MergeTreeMessages,
 }
 
 impl MergeTreeProcess {
@@ -775,7 +774,7 @@ impl MergeTreeProcess {
             MergeTreeMessages::Omit => GIT_NO_MESSAGES_ARG,
             MergeTreeMessages::Include => "--messages",
         };
-        let mut child = command::spawn_with_piped_output(
+        let child = command::spawn_with_piped_output(
             command::git_command(root)?
                 .args([
                     GIT_MERGE_TREE_COMMAND,
@@ -787,6 +786,10 @@ impl MergeTreeProcess {
                 ])
                 .stdin(Stdio::piped()),
         )?;
+        Self::start(child, messages)
+    }
+
+    fn start(mut child: ChildProcess, messages: MergeTreeMessages) -> Result<Self, GitError> {
         let pipes = child.child_mut();
         let (Some(mut input), Some(output), Some(diagnostics)) =
             (pipes.stdin.take(), pipes.stdout.take(), pipes.stderr.take())
@@ -816,7 +819,6 @@ impl MergeTreeProcess {
             requests,
             responses,
             diagnostics: child::drain(Some(diagnostics))?,
-            messages,
         })
     }
 
@@ -850,9 +852,7 @@ impl MergeTreeProcess {
                 let stderr = stderr.trim();
                 return Err(GitError::CommandFailed {
                     command: GIT_MERGE_TREE_COMMAND,
-                    stderr:  if stderr.is_empty()
-                        && matches!(self.messages, MergeTreeMessages::Include)
-                    {
+                    stderr:  if stderr.is_empty() {
                         status.to_string()
                     } else {
                         stderr.to_owned()
@@ -1361,7 +1361,9 @@ fn target_commit_history(
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().next())
-        .ok_or(GitError::MissingTargetCommitHistory)?
+        .ok_or_else(|| GitError::MissingTargetCommitHistory {
+            target: target_expression.to_owned(),
+        })?
         .parse()
         .map_err(GitError::InvalidObjectId)?;
     let graph = CommitAncestryGraph::try_from(output_text.as_str())?;
@@ -1639,15 +1641,20 @@ pub(crate) enum ProtectedTipSuccessorHeadClassification {
 mod tests {
     use std::collections::HashMap;
     use std::path::Path;
+    use std::process::Command;
+    use std::process::Stdio;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
 
     use super::AheadBehind;
     use super::CandidateHeadReachability;
+    use super::MergeTreeMessages;
+    use super::MergeTreeProcess;
     use super::ProtectedTipSuccessorHeadClassification;
     use super::ProtectedTipSuccessorHeads;
     use super::Reachability;
     use super::ahead_behind_for_heads;
+    use super::command;
     use super::descendant_commits;
     use super::reachability;
     use crate::git::GitError;
@@ -1658,6 +1665,25 @@ mod tests {
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
+
+    #[test]
+    fn silent_merge_tree_failure_names_the_exit_status_in_both_modes() -> FixtureResult {
+        let object = UNAVAILABLE_OBJECT_ID.parse()?;
+        for messages in [MergeTreeMessages::Include, MergeTreeMessages::Omit] {
+            let child = command::spawn_with_piped_output(
+                Command::new("sh")
+                    .args(["-c", "read -r request; exit 23"])
+                    .stdin(Stdio::piped()),
+            )?;
+            let mut process = MergeTreeProcess::start(child, messages)?;
+            let Err(error @ GitError::CommandFailed { .. }) = process.merge(&object, &object)
+            else {
+                return Err("expected a merge-tree command failure".into());
+            };
+            assert_eq!(error.to_string(), "git merge-tree failed: exit status: 23");
+        }
+        Ok(())
+    }
 
     fn unmerged_branch_paths(
         root: &Path,

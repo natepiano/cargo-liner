@@ -199,10 +199,7 @@ const POST_TOOL_USE_INVALID_PAYLOAD_SUMMARY: &str =
 const POST_TOOL_USE_INVALID_PAYLOAD_DETAIL: &str = "STOP: `cargo-berth hook post-tool-use` requires valid JSON, tool_name Bash, a session_id of 1 to 256 characters with no control characters, and a cwd that is a string when it is present. Run `cargo-berth drift --reservation <id> --json` by hand.";
 /// The summary `hook post-tool-use` states for a working directory it cannot enter.
 const POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_SUMMARY: &str =
-    "cargo-berth could not inspect this Bash call.";
-/// The detail `hook post-tool-use` states for a working directory it cannot enter.
-const POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_DETAIL: &str =
-    "STOP: the hook working directory does not exist or is unavailable.";
+    "cargo-berth could not enter the working directory for this Bash call.";
 const REPOSITORY_FIXTURE_ROOT: &str = "{FIXTURE_ROOT}/repository";
 const RESERVATION_LIMIT_SUMMARY: &str =
     "cargo-berth rejected this edit because it could not accept the request.";
@@ -1160,7 +1157,10 @@ fn path_normalization_preserves_scope_and_filesystem_parent_semantics() -> TestR
             },
             NormalizedEdit::Unresolvable => assert_refusal_states(
                 &output,
-                "no existing ancestor of the edit target could be resolved",
+                &format!(
+                    "cannot find an existing ancestor of edit target {:?}: No such file or directory (os error 2)",
+                    working_directory.join(path).as_os_str()
+                ),
                 session,
             )?,
         }
@@ -1174,6 +1174,44 @@ fn path_normalization_preserves_scope_and_filesystem_parent_semantics() -> TestR
         }),
     )?;
     assert_hook_output(&outside_edit, 0, b"", b"")
+}
+
+#[test]
+fn pre_tool_use_names_the_edit_when_the_process_directory_disappears() -> TestResult {
+    let directory = TempDir::new()?;
+    let removed = directory.path().join("removed");
+    fs::create_dir(&removed)?;
+    let edit = directory.path().join("target.rs");
+    let payload = serde_json::json!({
+        "tool_name": "Edit",
+        "tool_input": {"file_path": edit},
+        "session_id": "missing-directory-session",
+    });
+    let child = TestProcessGroup::spawn(
+        berth_command("sh")
+            .args([
+                "-c",
+                r#"rmdir "$2" && exec "$1" hook pre-tool-use"#,
+                "sh",
+                BERTH_EXECUTABLE,
+            ])
+            .arg(&removed)
+            .current_dir(&removed)
+            .env_remove("CARGO_BERTH_BYPASS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let output = child.output_with_input(&serde_json::to_vec(&payload)?)?;
+
+    assert_refusal_states(
+        &output,
+        &format!(
+            "cannot read the hook process working directory for {:?}: No such file or directory (os error 2)",
+            edit.as_os_str(),
+        ),
+        "a removed process directory",
+    )
 }
 
 #[test]
@@ -1191,7 +1229,7 @@ fn a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
 
     assert_refusal_states(
         &output,
-        "the edit target must be an absolute path",
+        "the edit target \"relative/target.rs\" must be an absolute path",
         "a relative edit target",
     )
 }
@@ -1577,10 +1615,13 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
         .env_remove("CARGO_BERTH_SESSION_ID")
         .env("GIT_CEILING_DIRECTORIES", ceiling)
         .output()?;
-    let stated = String::from_utf8(by_hand.stdout)?;
-    assert!(
-        stated.contains("no containing git worktree could be found"),
-        "a direct caller still reads the failure: {stated}"
+    let stated: Value = serde_json::from_slice(&by_hand.stdout)?;
+    assert_eq!(
+        stated["message"],
+        format!(
+            "The reservation ledger could not be read: no containing git worktree could be found for {}",
+            outside.path().canonicalize()?.display(),
+        )
     );
 
     Ok(())
@@ -4219,14 +4260,7 @@ fn post_tool_use_on_an_unconfigured_repository_says_nothing() -> TestResult {
     assert_hook_output(&output, 0, b"", b"")
 }
 
-/// The two refusals this verb can state are different refusals, and the reader is told which.
-///
-/// Both conditions stop the reader, so the word `STOP` cannot tell them apart, and the
-/// working-directory summary is byte-identical to the unstated-condition summary a
-/// post-Bash response falls back to, so a summary alone cannot either. Each refusal is
-/// therefore asserted against the exact summary and detail its own condition states, which
-/// pins which condition produced the response rather than only that the two responses
-/// differ.
+/// Check the summary and detail of each `PostToolUse` refusal.
 #[test]
 fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
@@ -4251,11 +4285,12 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
          stops the reader and names the drift command to run by hand"
         );
 
+        let absent_path = repository.path().join("no-such-working-directory");
         let absent_working_directory = run_post_tool_use(
             repository.path(),
             &serde_json::json!({
                 "tool_name": "Bash",
-                "cwd": repository.path().join("no-such-working-directory"),
+                "cwd": absent_path,
                 "tool_input": {"command": "true"},
                 "session_id": UNREADABLE_DRIFT_SESSION,
             }),
@@ -4271,7 +4306,11 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
          summary"
         );
         assert_eq!(
-            absent_feedback.additional_context, POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_DETAIL,
+            absent_feedback.additional_context,
+            format!(
+                "STOP: cargo-berth could not enter {}: No such file or directory (os error 2).",
+                absent_path.display(),
+            ),
             "a working directory the hook cannot enter should state the unavailable-directory \
          detail, which stops the reader and names the working directory"
         );

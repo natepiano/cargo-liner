@@ -188,7 +188,7 @@ fn execute_sequence(
                     CoordinationIdentityValidationError::Rejected(rejection) => {
                         SequenceRejection::CoordinationIdentity(rejection)
                     },
-                    CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
+                    CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(_) => {
                         SequenceRejection::InvalidCanonicalWorktreeRoot
                     },
                 };

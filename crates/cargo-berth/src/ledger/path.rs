@@ -1,6 +1,7 @@
 //! Absolute-path normalization and canonicalization for coordination decisions.
 
 use std::fs;
+use std::io::Error;
 use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
@@ -50,17 +51,17 @@ pub(crate) fn canonicalize_through_nearest_existing_ancestor(
 ) -> Result<PathBuf, AncestorCanonicalizationError> {
     let mut existing_ancestor = candidate_path.to_path_buf();
     let mut missing_components = Vec::new();
-    while !existing_ancestor.exists() {
+    while let Err(error) = fs::metadata(&existing_ancestor) {
         let Some(component) = existing_ancestor.file_name() else {
-            return Err(AncestorCanonicalizationError::NoExistingAncestor);
+            return Err(AncestorCanonicalizationError::NoExistingAncestor(error));
         };
         missing_components.push(component.to_os_string());
         if !existing_ancestor.pop() {
-            return Err(AncestorCanonicalizationError::NoExistingAncestor);
+            return Err(AncestorCanonicalizationError::NoExistingAncestor(error));
         }
     }
     let mut resolved_path = fs::canonicalize(existing_ancestor)
-        .map_err(|_| AncestorCanonicalizationError::AncestorUnavailable)?;
+        .map_err(AncestorCanonicalizationError::AncestorUnavailable)?;
     for component in missing_components.into_iter().rev() {
         resolved_path.push(component);
     }
@@ -78,7 +79,7 @@ pub(crate) enum AbsolutePathNormalizationError {
 /// The nearest existing ancestor of a path could not be canonicalized.
 pub(crate) enum AncestorCanonicalizationError {
     /// Walking upwards left no component that exists on this filesystem.
-    NoExistingAncestor,
+    NoExistingAncestor(Error),
     /// An ancestor exists but the filesystem refused to resolve it.
-    AncestorUnavailable,
+    AncestorUnavailable(Error),
 }

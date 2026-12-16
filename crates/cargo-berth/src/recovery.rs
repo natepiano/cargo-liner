@@ -1,9 +1,6 @@
 //! User-confirmed orphan recovery, rewritten integration, retirement, and renewal.
 
 use std::convert::Infallible;
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::io::Error;
 use std::path::Path;
 
@@ -19,6 +16,7 @@ use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
 use crate::ids::EventId;
+use crate::ids::GitObjectId;
 use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
@@ -135,7 +133,8 @@ pub(crate) fn resolve(resolve_request: ResolveRequest) -> OutputEnvelope {
         ResolveDecision::Reservation(ReservationRecoveryDecision::Rehome(_))
     ) {
         // Recovery validates the old holder before ordinary session validation can refuse it.
-        return resolution_output(execute_resolution(resolve_request));
+        let reservation_id = resolve_request.reservation_id;
+        return resolution_output(execute_resolution(resolve_request), reservation_id);
     }
     resolve_reservation(resolve_request)
 }
@@ -173,18 +172,19 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
             .alerts
             .retain(|alert| alert.reservation_id() != resolved_reservation_id);
     }
-    resolution_output(resolution).with_alerts(reconciliation_report.alerts)
+    resolution_output(resolution, resolved_reservation_id).with_alerts(reconciliation_report.alerts)
 }
 
 fn resolution_output(
     resolution: Result<Enrollment<ResolvePayload>, RecoveryError>,
+    reservation_id: ReservationId,
 ) -> OutputEnvelope {
     match resolution {
         Ok(Enrollment::Enrolled(resolve_payload)) => OutputEnvelope::resolved(resolve_payload),
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Resolve, &expected_configuration_path),
-        Err(error) => error.into_output(CommandVerb::Resolve),
+        Err(error) => error.into_output(CommandVerb::Resolve, reservation_id),
     }
 }
 
@@ -211,7 +211,7 @@ pub(crate) fn renew(renew_request: RenewRequest) -> OutputEnvelope {
         };
     let output_envelope = match execute_renewal(renew_request) {
         Ok(()) => OutputEnvelope::renewed(renew_request.reservation_id),
-        Err(error) => error.into_output(CommandVerb::Renew),
+        Err(error) => error.into_output(CommandVerb::Renew, renew_request.reservation_id),
     };
     output_envelope.with_alerts(reconciliation_report.alerts)
 }
@@ -652,9 +652,13 @@ fn validate_recovery_request(
                 Ok(ReservationRecoveryDecision::IntegratedAs(trunk_commit))
             }
         },
-        Reachability::NotAncestor | Reachability::ObjectUnknown => Err(
-            RecoveryRejection::UnreachableIntegrationEvidence(reachability_basis),
-        ),
+        Reachability::NotAncestor | Reachability::ObjectUnknown => {
+            Err(RecoveryRejection::UnreachableIntegrationEvidence {
+                commit: trunk_commit,
+                target: target_oid,
+                basis:  reachability_basis,
+            })
+        },
     }
 }
 
@@ -910,14 +914,20 @@ fn validate_recreated_holder(
     current_root: &CanonicalWorktreeRoot,
 ) -> Result<(), RecoveryRejection> {
     if reservation.worktree_root() != current_root {
-        return Err(RecoveryRejection::RecoveryPathMismatch);
+        return Err(RecoveryRejection::RecoveryPathMismatch(
+            reservation.worktree_root().clone(),
+        ));
     }
     let context = WorktreeContext::discover(repository_root).map_err(RecoveryRejection::Ledger)?;
     let registry = WorktreeRegistry::read(&RepositorySnapshot::new(context))
         .map_err(RecoveryRejection::Registry)?;
     match registry.holder_identity_presence(reservation.actor().worktree) {
-        HolderIdentityPresence::Live => Err(RecoveryRejection::OldHolderStillLive),
-        HolderIdentityPresence::Unverifiable => Err(RecoveryRejection::OldHolderUnverifiable),
+        HolderIdentityPresence::Live => Err(RecoveryRejection::OldHolderStillLive(
+            reservation.actor().worktree,
+        )),
+        HolderIdentityPresence::Unverifiable => Err(RecoveryRejection::OldHolderUnverifiable(
+            reservation.actor().worktree,
+        )),
         HolderIdentityPresence::Absent => Ok(()),
     }
 }
@@ -1165,12 +1175,16 @@ enum RecoveryRejection {
     CheckpointRequired,
     AlreadyResolved,
     SameWorktreeRecovery,
-    RecoveryPathMismatch,
-    OldHolderStillLive,
-    OldHolderUnverifiable,
+    RecoveryPathMismatch(CanonicalWorktreeRoot),
+    OldHolderStillLive(WorktreeId),
+    OldHolderUnverifiable(WorktreeId),
     Registry(WorktreeRegistryError),
     Ledger(LedgerError),
-    UnreachableIntegrationEvidence(IntegrationEvidenceReachabilityBasis),
+    UnreachableIntegrationEvidence {
+        commit: RewrittenIntegrationTrunkCommit,
+        target: GitObjectId,
+        basis:  IntegrationEvidenceReachabilityBasis,
+    },
     IntegrationCommitLacksWork {
         reservation_id: ReservationId,
         commit:         RewrittenIntegrationTrunkCommit,
@@ -1212,7 +1226,11 @@ enum RecoveryError {
 }
 
 impl RecoveryError {
-    fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
+    fn into_output(
+        self,
+        command_verb: CommandVerb,
+        reservation_id: ReservationId,
+    ) -> OutputEnvelope {
         match self {
             Self::Transaction(LedgerTransactionError::LockContention) => {
                 OutputEnvelope::contention(
@@ -1249,7 +1267,7 @@ impl RecoveryError {
                 resolved_at,
             ),
             Self::Rejected(rejection) => {
-                OutputEnvelope::invalid_input(command_verb, &rejection.to_string())
+                OutputEnvelope::invalid_input(command_verb, &rejection.message(reservation_id))
             },
             Self::Io(error) => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
             Self::Config(error) => {
@@ -1272,17 +1290,29 @@ impl RecoveryError {
     }
 }
 
-impl Display for RecoveryRejection {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+impl RecoveryRejection {
+    fn message(&self, reservation: ReservationId) -> String {
         match self {
-            Self::UnknownReservation => formatter.write_str("the reservation does not exist"),
-            Self::RecoveryPathMismatch => formatter.write_str("--rehome must run at the reservation's recorded holder path"),
-            Self::OldHolderStillLive => formatter.write_str("the old holder identity is still live; recover from its current worktree"),
-            Self::OldHolderUnverifiable => formatter.write_str("the old holder identity cannot be checked; repair the unavailable worktree registration first"),
-            Self::Registry(error) => error.fmt(formatter),
-            Self::Ledger(error) => error.fmt(formatter),
+            Self::UnknownReservation => format!("Reservation {reservation} does not exist."),
+            Self::RecoveryPathMismatch(path) => {
+                format!(
+                    "Run --rehome for reservation {reservation} at its recorded holder path {path}."
+                )
+            },
+            Self::OldHolderStillLive(holder) => format!(
+                "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Recover from its current worktree."
+            ),
+            Self::OldHolderUnverifiable(holder) => format!(
+                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration first."
+            ),
+            Self::Registry(error) => {
+                format!("Cannot read the worktree registry for reservation {reservation}: {error}.")
+            },
+            Self::Ledger(error) => {
+                format!("Cannot read the holder worktree of reservation {reservation}: {error}.")
+            },
             Self::UnknownIncursionIncident(incident_id) => {
-                write!(formatter, "incursion incident {incident_id} does not exist")
+                format!("incursion incident {incident_id} does not exist")
             },
             Self::IncursionIncidentAlreadyResolvedByDifferentCoordinationActor {
                 incident_id,
@@ -1290,59 +1320,60 @@ impl Display for RecoveryRejection {
                 resolution_event_id,
                 resolved_at,
                 ..
-            } => write!(
-                formatter,
+            } => format!(
                 "incursion incident {incident_id} was already resolved by worktree {} in coordination run {}, event {resolution_event_id} at {resolved_at}",
-                resolving_actor.worktree,
-                resolving_actor.run
+                resolving_actor.worktree, resolving_actor.run
             ),
             Self::IncursionReservationMismatch {
                 incident_id,
                 reservation_id,
-            } => write!(
-                formatter,
+            } => format!(
                 "incursion incident {incident_id} does not belong to reservation {reservation_id}"
             ),
-            Self::NoOutstandingIncursion(reservation_id) => write!(
-                formatter,
-                "reservation {reservation_id} has no outstanding incursion incident"
+            Self::NoOutstandingIncursion(reservation_id) => {
+                format!("reservation {reservation_id} has no outstanding incursion incident")
+            },
+            Self::Replay(error) => error.to_string(),
+            Self::CheckpointRequired => format!(
+                "Reservation {reservation} needs a protected checkpoint. Run `cargo-berth release {reservation}`."
             ),
-            Self::Replay(error) => error.fmt(formatter),
-            Self::CheckpointRequired => formatter.write_str(
-                "the reservation must have a protected checkpoint first; cargo-berth release records one",
+            Self::AlreadyResolved => format!("Reservation {reservation} is already resolved."),
+            Self::SameWorktreeRecovery => format!(
+                "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity."
             ),
-            Self::AlreadyResolved => formatter.write_str("the reservation is already resolved"),
-            Self::SameWorktreeRecovery => formatter
-                .write_str("--recovered requires a replacement worktree with a new identity"),
-            Self::UnreachableIntegrationEvidence(
-                IntegrationEvidenceReachabilityBasis::ReservationTarget,
-            ) => formatter.write_str(
-                "the --integrated-as commit must resolve in this repository and be reachable from the reservation's target",
-            ),
-            Self::UnreachableIntegrationEvidence(
-                IntegrationEvidenceReachabilityBasis::RepositoryTrunk,
-            ) => formatter.write_str(
-                "the --integrated-as commit must resolve in this repository and be reachable from trunk",
-            ),
+            Self::UnreachableIntegrationEvidence {
+                commit,
+                target,
+                basis,
+            } => {
+                let basis = match basis {
+                    IntegrationEvidenceReachabilityBasis::ReservationTarget => "integration target",
+                    IntegrationEvidenceReachabilityBasis::RepositoryTrunk => "repository trunk",
+                };
+                format!(
+                    "Cargo-berth could not verify --integrated-as commit {} for reservation {reservation}. Use a commit reachable from {basis} {target}.",
+                    commit.as_ref()
+                )
+            },
             Self::IntegrationCommitLacksWork {
                 reservation_id,
                 commit,
                 protected_tip,
-            } => write!(
-                formatter,
+            } => format!(
                 "the --integrated-as commit {} does not contain protected tip {protected_tip} or an equivalent of its scoped changes; name an integration target commit that carries this work, or run `cargo-berth resolve {reservation_id} --retire-orphan --why <reason>` when the work landed where git cannot match it",
                 commit.as_ref()
             ),
             Self::IntegrationCommitUncompared {
                 commit,
                 protected_tip,
-            } => write!(
-                formatter,
+            } => format!(
                 "git could not compare the --integrated-as commit {} with protected tip {protected_tip}, so it cannot record that commit as carrying the work",
                 commit.as_ref()
             ),
-            Self::Git(error) => error.fmt(formatter),
-            Self::EdgeReplay(error) => error.fmt(formatter),
+            Self::Git(error) => {
+                format!("Cannot verify Git evidence for reservation {reservation}: {error}.")
+            },
+            Self::EdgeReplay(error) => error.to_string(),
         }
     }
 }
@@ -1378,6 +1409,50 @@ mod tests {
     use super::RecoveryRejection;
     use super::ReservationId;
     use super::ReservationReplayError;
+    use super::WorktreeId;
+
+    #[test]
+    fn recovery_refusals_name_the_reservation_and_recorded_holder() {
+        let reservation: ReservationId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f"
+            .parse()
+            .expect("valid reservation");
+        let holder: WorktreeId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f"
+            .parse()
+            .expect("valid worktree");
+        let path = "/recorded/holder".parse().expect("valid holder path");
+        for (refusal, message) in [
+            (
+                RecoveryRejection::UnknownReservation,
+                format!("Reservation {reservation} does not exist."),
+            ),
+            (
+                RecoveryRejection::RecoveryPathMismatch(path),
+                format!(
+                    "Run --rehome for reservation {reservation} at its recorded holder path /recorded/holder."
+                ),
+            ),
+            (
+                RecoveryRejection::OldHolderStillLive(holder),
+                format!(
+                    "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Recover from its current worktree."
+                ),
+            ),
+            (
+                RecoveryRejection::OldHolderUnverifiable(holder),
+                format!(
+                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration first."
+                ),
+            ),
+            (
+                RecoveryRejection::SameWorktreeRecovery,
+                format!(
+                    "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity."
+                ),
+            ),
+        ] {
+            assert_eq!(refusal.message(reservation), message);
+        }
+    }
 
     #[test]
     fn recovery_replay_rejection_preserves_reason_and_subject() {
@@ -1385,7 +1460,7 @@ mod tests {
         let output_envelope = RecoveryError::Rejected(RecoveryRejection::Replay(
             ReservationReplayError::UnknownReservation(reservation_id),
         ))
-        .into_output(CommandVerb::Resolve);
+        .into_output(CommandVerb::Resolve, reservation_id);
         let value =
             serde_json::to_value(output_envelope).expect("recovery response should serialize");
         assert_eq!(value["payload"]["kind"], "replay_failure");

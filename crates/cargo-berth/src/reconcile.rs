@@ -8,6 +8,7 @@ use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
@@ -20,8 +21,6 @@ use crate::alert::OrphanIntegrationEvidence;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
-use crate::constants::MERGE_EXTENT_TRUNK_UNAVAILABLE;
-use crate::constants::MERGE_EXTENT_WORKTREE_UNAVAILABLE;
 use crate::drift;
 use crate::edge::CrossTargetPredecessorEvidence;
 use crate::edge::CrossTargetPredecessorReachability;
@@ -49,6 +48,7 @@ use crate::gate::rewrite_map::MappedPhaseInterval;
 use crate::gate::rewrite_map::PhaseRewriteMapping;
 use crate::git;
 use crate::git::CandidateHeadReachability;
+use crate::git::CheckpointRefusal;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::CommitTargetReachabilityObservation;
@@ -3013,13 +3013,19 @@ fn observe_merge_extent(
     git_cost: &mut MergeExtentGitCost,
 ) -> Result<HolderMergeProtection, String> {
     let JudgedTargetTip::Resolved(trunk) = snapshot.target_for(reservation.id()) else {
-        return Err(MERGE_EXTENT_TRUNK_UNAVAILABLE.to_owned());
+        return Err(format!(
+            "cannot derive merge extent: integration target {} is unavailable",
+            snapshot.recorded_target(reservation.id()).short_name()
+        ));
     };
     let holder = snapshot
         .reservation(reservation.id())
         .map_err(|error| error.to_string())?;
     let WorktreeHead::Resolved(head) = &holder.worktree_head else {
-        return Err(MERGE_EXTENT_WORKTREE_UNAVAILABLE.to_owned());
+        return Err(format!(
+            "cannot derive merge extent: holder worktree {} is unavailable",
+            reservation.worktree_root()
+        ));
     };
     // A locked registration stays Unavailable in the liveness report, but its HEAD
     // is usable here only after the registry validates the accessible checkout's identity.
@@ -3027,7 +3033,10 @@ fn observe_merge_extent(
         holder.worktree_liveness,
         WorktreeLiveness::Live | WorktreeLiveness::Unavailable
     ) {
-        return Err(MERGE_EXTENT_WORKTREE_UNAVAILABLE.to_owned());
+        return Err(format!(
+            "cannot derive merge extent: holder worktree {} is unavailable",
+            reservation.worktree_root()
+        ));
     }
     let root = planned
         .iter()
@@ -3083,7 +3092,7 @@ fn observe_merge_extent(
     }
     let (committed_paths, path_queries) = repository
         .unmerged_branch_paths(root.as_ref(), trunk, head)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("Cannot compare merge paths from {head} into {trunk}: {error}"))?;
     git_cost.path_queries += path_queries;
     let mut paths = committed_paths;
     paths.extend(key.working_tree.tracked_paths.iter().cloned());
@@ -3426,19 +3435,33 @@ fn later_holder_settlement_extent(
             snapshot.recorded_target(other.id()) == snapshot.recorded_target(reservation.id())
         });
     let next = later.next()?;
-    if later.next().is_some()
-        || !reservation::phase_boundary::later_claim_owns_suffix(
-            &plan.action.repository_root,
-            reservation,
-            next,
-            protected_tip.as_ref(),
-            &key.head,
-            path_case,
-        )
-    {
+    if later.next().is_some() {
         return None;
     }
-    Some(MergeExtent::Empty { key: key.clone() })
+    let proof = reservation::phase_boundary::later_claim_owns_suffix(
+        &plan.action.repository_root,
+        reservation,
+        next,
+        protected_tip.as_ref(),
+        &key.head,
+        path_case,
+    );
+    later_claim_allows_settlement(&proof, reservation.id(), &mut std::io::stderr())
+        .then(|| MergeExtent::Empty { key: key.clone() })
+}
+
+fn later_claim_allows_settlement(
+    proof: &Result<bool, CheckpointRefusal>,
+    reservation_id: ReservationId,
+    diagnostic: &mut impl Write,
+) -> bool {
+    if let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = proof {
+        let _ = writeln!(
+            diagnostic,
+            "cargo-berth kept the merge protection of reservation {reservation_id}. {evidence}."
+        );
+    }
+    matches!(proof, Ok(true))
 }
 
 fn observed_target_path_case(
@@ -3803,9 +3826,9 @@ fn observe_repository_facts(
         let mut reachabilities = BTreeMap::new();
         let mut resolved_candidates = ResolvedBatchCommitCandidates::default();
         for (target, selected, job) in target_jobs {
-            let (observation, reachability) = job
-                .join()
-                .map_err(|_| WorktreeRegistryError::ObservationWorkerPanicked)??;
+            let (observation, reachability) = job.join().map_err(|_| {
+                WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
+            })??;
             if matches!(observation, TargetObservation::Missing) {
                 groups
                     .entry(repository_trunk.clone())
@@ -3852,9 +3875,9 @@ fn observe_repository_facts(
         let landed_kept_work =
             landed_kept_work(reservations, &reservation_targets, &reachabilities);
         let trunk_reachability = reachabilities.remove(&repository_trunk).unwrap_or_default();
-        let worktree_registry = worktree_registry
-            .join()
-            .map_err(|_| WorktreeRegistryError::ObservationWorkerPanicked)??;
+        let worktree_registry = worktree_registry.join().map_err(|_| {
+            WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
+        })??;
         Ok::<_, ReconciliationBuildError>(ObservedRepositoryFacts {
             worktree_registry,
             repository_trunk,
@@ -6584,6 +6607,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
@@ -6598,6 +6623,7 @@ mod tests {
     use super::ScopedPatchComparisonDestination;
     use super::ScopedPatchEvaluationKey;
     use super::SettlementSelection;
+    use super::later_claim_allows_settlement;
     use super::rewrite_target_judgment;
     use super::rewrite_target_tip;
     use crate::config::Enrollment;
@@ -6683,8 +6709,10 @@ mod tests {
         let earlier_id = RESERVATION_ID.parse()?;
         let later_id = ReservationId::new();
 
-        for (observed_head, owns_suffix) in [(&checkpoint, true), (&head, false)] {
-            let later = journal_event(
+        let before_checkpoint: GitObjectId =
+            fixture_git(root, &["rev-parse", "HEAD^1^1"])?.parse()?;
+        let later_claim = |observed_head: &GitObjectId| {
+            journal_event(
                 3,
                 &json!({
                     "op": "claim", "reservation_id": later_id,
@@ -6697,21 +6725,61 @@ mod tests {
                     "worktree_administrative_locator": ".", "authorization": {"kind": "no_conflict"},
                     "coordination_identity_provenance": "presented",
                 }),
-            )?;
-            let reservations = RetainedReservationSet::replay(&[claim.clone(), later])?;
-            assert_eq!(
-                crate::reservation::phase_boundary::later_claim_owns_suffix(
-                    root,
-                    reservations.reservation(earlier_id)?,
-                    reservations.reservation(later_id)?,
-                    &checkpoint,
-                    &head,
-                    super::PathCase::Sensitive,
-                ),
-                owns_suffix,
-                "the later claim observed {observed_head}"
+            )
+        };
+        let mut diagnostic = Vec::new();
+        for (observed_head, current_head, expected) in [
+            (&checkpoint, &head, true),
+            (&head, &head, false),
+            (&checkpoint, &checkpoint, false),
+            (&checkpoint, &before_checkpoint, false),
+        ] {
+            let reservations =
+                RetainedReservationSet::replay(&[claim.clone(), later_claim(observed_head)?])?;
+            let proof = crate::reservation::phase_boundary::later_claim_owns_suffix(
+                root,
+                reservations.reservation(earlier_id)?,
+                reservations.reservation(later_id)?,
+                &checkpoint,
+                current_head,
+                super::PathCase::Sensitive,
             );
+            assert!(
+                matches!(&proof, Ok(answer) if *answer == expected),
+                "{proof:?}"
+            );
+            assert_eq!(
+                later_claim_allows_settlement(&proof, earlier_id, &mut diagnostic),
+                expected,
+            );
+            assert_eq!(diagnostic, [] as [u8; 0]);
         }
+
+        let invalid_path = OsStr::from_bytes(b"bad\xff.rs");
+        std::fs::write(root.join(invalid_path), "unreadable path\n")?;
+        fixture_git(root, &["add", "--all"])?;
+        fixture_git(root, &["commit", "--quiet", "-m", "add invalid path"])?;
+        let invalid_head = fixture_git(root, &["rev-parse", "HEAD"])?.parse()?;
+        let reservations = RetainedReservationSet::replay(&[claim, later_claim(&checkpoint)?])?;
+        let proof = crate::reservation::phase_boundary::later_claim_owns_suffix(
+            root,
+            reservations.reservation(earlier_id)?,
+            reservations.reservation(later_id)?,
+            &checkpoint,
+            &invalid_head,
+            super::PathCase::Sensitive,
+        );
+        assert!(!later_claim_allows_settlement(
+            &proof,
+            earlier_id,
+            &mut diagnostic
+        ));
+        assert_eq!(
+            String::from_utf8(diagnostic)?,
+            format!(
+                "cargo-berth kept the merge protection of reservation {earlier_id}. Cannot read the reservation scope for path \"bad\\xff.rs\": invalid utf-8 sequence of 1 bytes from index 3.\n"
+            ),
+        );
         Ok(())
     }
 

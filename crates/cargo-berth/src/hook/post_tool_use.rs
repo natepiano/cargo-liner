@@ -18,6 +18,7 @@ use super::context_notice;
 use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use super::process_binding::HookWorkingDirectorySelection;
+use super::process_binding::HookWorkingDirectoryUnavailable;
 use super::told_record::HookReader;
 use super::told_record::UntoldDetail;
 use crate::cli::CliOutputFormat;
@@ -39,9 +40,8 @@ use crate::verb::drift;
 const HOOK_EVENT_NAME: &str = "PostToolUse";
 const INVALID_PAYLOAD_SUMMARY: &str = "cargo-berth rejected an invalid PostToolUse payload.";
 const INVALID_PAYLOAD_DETAIL: &str = "STOP: `cargo-berth hook post-tool-use` requires valid JSON, tool_name Bash, a session_id of 1 to 256 characters with no control characters, and a cwd that is a string when it is present. Run `cargo-berth drift --reservation <id> --json` by hand.";
-const UNAVAILABLE_WORKING_DIRECTORY_SUMMARY: &str = "cargo-berth could not inspect this Bash call.";
-const UNAVAILABLE_WORKING_DIRECTORY_DETAIL: &str =
-    "STOP: the hook working directory does not exist or is unavailable.";
+const UNAVAILABLE_WORKING_DIRECTORY_SUMMARY: &str =
+    "cargo-berth could not enter the working directory for this Bash call.";
 
 /// Serde-only representation of one raw `PostToolUse` payload.
 ///
@@ -100,7 +100,7 @@ enum PostToolUseObservationError {
     /// Stdin did not carry a Bash call this verb can attribute to a harness session.
     InvalidPayload,
     /// The payload named a working directory this process could not enter.
-    WorkingDirectoryUnavailable,
+    WorkingDirectoryUnavailable(HookWorkingDirectoryUnavailable),
 }
 
 /// The complete `PostToolUse` answer this verb publishes for one Bash call.
@@ -170,7 +170,7 @@ impl ObservedBashCall {
     fn enter_current_process(self) -> Result<HookReader, PostToolUseObservationError> {
         self.working_directory_selection
             .enter_current_process()
-            .map_err(|_| PostToolUseObservationError::WorkingDirectoryUnavailable)?;
+            .map_err(PostToolUseObservationError::WorkingDirectoryUnavailable)?;
         HarnessSessionIdentityAvailability::Available(self.reader.harness_session_id().clone())
             .select_for_current_process();
         EngineAnswerOccasion::CompletedBashCall.own_this_process();
@@ -197,15 +197,19 @@ impl PostToolUseObservationError {
     /// rather than swallowed: the user is owed the fact that no drift check covered it.
     fn answer(&self) -> PostToolUseAnswer {
         let (summary, detail) = match self {
-            Self::InvalidPayload => (INVALID_PAYLOAD_SUMMARY, INVALID_PAYLOAD_DETAIL),
-            Self::WorkingDirectoryUnavailable => (
+            Self::InvalidPayload => (INVALID_PAYLOAD_SUMMARY, INVALID_PAYLOAD_DETAIL.to_owned()),
+            Self::WorkingDirectoryUnavailable(unavailable) => (
                 UNAVAILABLE_WORKING_DIRECTORY_SUMMARY,
-                UNAVAILABLE_WORKING_DIRECTORY_DETAIL,
+                format!(
+                    "STOP: cargo-berth could not enter {}: {}.",
+                    unavailable.working_directory.display(),
+                    unavailable.error,
+                ),
             ),
         };
         PostToolUseAnswer::Stated {
             summary: summary.to_owned(),
-            detail:  detail.to_owned(),
+            detail,
         }
     }
 }

@@ -270,8 +270,7 @@ fn gate_error(reservation_id: ReservationId, error: GateError) -> OutputEnvelope
         },
         GateError::ReservationNotEntering(_)
         | GateError::NoHoldToForce(_)
-        | GateError::MissingSkippedHold
-        | GateError::HookReportedNoIssuingDirectory => {
+        | GateError::HookReportedNoIssuingDirectory(_) => {
             OutputEnvelope::invalid_input(CommandVerb::Integrate, &error.to_string())
         },
         GateError::Config(error) => {
