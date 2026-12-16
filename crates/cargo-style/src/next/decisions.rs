@@ -579,7 +579,10 @@ fn document_history_paths(
         return BTreeSet::new();
     };
     if !output.status.success() {
-        outside_reads::unrecordable();
+        // The unkeyed log records its exit status so recall can check the failure again.
+        if matches!(history, HistorySnapshot::Pinned(_)) {
+            outside_reads::unrecordable();
+        }
         return BTreeSet::new();
     }
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
@@ -827,9 +830,19 @@ const fn machine() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+    use std::fs;
     use std::path::Path;
 
+    use cargo_berth_test_support::fixture_tempdir;
+
+    use super::document_history_paths;
     use super::read_path;
+    use crate::finding_source::FindingSource;
+    use crate::git_objects;
+    use crate::outside_reads;
+    use crate::outside_reads::ReadCheck;
+    use crate::outside_reads::RecordedReads;
     use crate::queue::request::QueueError;
 
     #[test]
@@ -842,6 +855,32 @@ mod tests {
             read_path(Path::new("unused/../decision.md"))?,
             read_path(Path::new("decision.md"))?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn document_history_records_a_failed_unkeyed_log() -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = fixture_tempdir("cargo-style-document-history-");
+        let folder = fixture.path();
+        let repo = folder.join("repo");
+        fs::create_dir(&repo)?;
+        let _ = git_objects::read(&repo, &["init", "--quiet", "--template="])?;
+        let mut source = FindingSource::open(&repo)?;
+        let document = folder.join("production.md");
+        fs::write(&document, "# Production\n")?;
+
+        outside_reads::start();
+        let paths =
+            document_history_paths(&document, folder, OsStr::new("production.md"), &mut source);
+        let recorded = outside_reads::finish();
+        assert!(paths.is_empty());
+        let RecordedReads::Checkable(reads) = recorded else {
+            return Err("the failed log must leave a checkable record".into());
+        };
+        assert!(matches!(outside_reads::check(&reads), ReadCheck::Unchanged));
+
+        let _ = git_objects::read(folder, &["init", "--quiet", "--template="])?;
+        assert!(matches!(outside_reads::check(&reads), ReadCheck::Changed));
         Ok(())
     }
 }
