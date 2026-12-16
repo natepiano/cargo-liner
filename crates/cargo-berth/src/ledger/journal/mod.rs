@@ -39,6 +39,7 @@ use super::constants::HARNESS_SESSION_ENVIRONMENT;
 use super::constants::MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES;
 use super::constants::MAXIMUM_JOURNAL_RECORD_BYTES;
 use super::constants::MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES;
+use super::error::LedgerError;
 use super::history::FinishedHistory;
 #[cfg(test)]
 use super::replay_checkpoint::ReplayCheckpoint;
@@ -2740,6 +2741,8 @@ impl PreparedJournalAppend {
 }
 
 impl Journal {
+    pub(super) fn path(&self) -> &Path { &self.path }
+
     /// Open the append-only journal, creating its empty file when initialization needs it.
     pub(super) fn open_or_create(path: &Path) -> Result<(Self, InitializationState), JournalError> {
         let initialization_state = if path.exists() {
@@ -2904,22 +2907,49 @@ impl Journal {
             return Ok(SessionJournalAppend::Empty);
         };
 
-        let mut journal_file = OpenOptions::new()
-            .append(true)
-            .open(&self.path)
-            .map_err(JournalAppendError::Open)?;
-        let metadata = journal_file.metadata().map_err(JournalAppendError::Open)?;
-        journal_file
-            .write_all(bytes)
-            .map_err(JournalAppendError::WriteOrSync)?;
-        let end = journal_file
-            .stream_position()
-            .map_err(JournalAppendError::WriteOrSync)?;
+        let mut journal_file =
+            OpenOptions::new()
+                .append(true)
+                .open(&self.path)
+                .map_err(|error| {
+                    JournalAppendError::Open(LedgerError::io(
+                        "open the journal for append",
+                        &self.path,
+                        error,
+                    ))
+                })?;
+        let metadata = journal_file.metadata().map_err(|error| {
+            JournalAppendError::Open(LedgerError::io(
+                "inspect the journal before append",
+                &self.path,
+                error,
+            ))
+        })?;
+        journal_file.write_all(bytes).map_err(|error| {
+            JournalAppendError::AfterOpen(LedgerError::io(
+                "append records to the journal",
+                &self.path,
+                error,
+            ))
+        })?;
+        let end = journal_file.stream_position().map_err(|error| {
+            JournalAppendError::AfterOpen(LedgerError::io(
+                "read the journal position after append",
+                &self.path,
+                error,
+            ))
+        })?;
         #[cfg(test)]
         let sync = &self.append_sync;
         #[cfg(not(test))]
         let sync = File::sync_all;
-        sync(&journal_file).map_err(JournalAppendError::WriteOrSync)?;
+        sync(&journal_file).map_err(|error| {
+            JournalAppendError::AfterOpen(LedgerError::io(
+                "sync the journal after append",
+                &self.path,
+                error,
+            ))
+        })?;
         Ok(SessionJournalAppend::Written(WrittenSessionJournalAppend {
             start: metadata.len(),
             end:   SessionJournalPosition {
@@ -3192,9 +3222,9 @@ impl From<std::io::Error> for JournalError {
 #[derive(Debug)]
 pub(super) enum JournalAppendError {
     /// Opening the journal failed before the append could write.
-    Open(std::io::Error),
-    /// A write or sync failed. The journal can contain some or all of the record.
-    WriteOrSync(std::io::Error),
+    Open(LedgerError),
+    /// An operation failed after the journal opened. It can contain some or all of the record.
+    AfterOpen(LedgerError),
     /// The proposed fact could not be encoded.
     Serialization(serde_json::Error),
     /// The proposed fact exceeds the bounded record format.
@@ -3209,9 +3239,7 @@ pub(super) enum JournalAppendError {
 impl Display for JournalAppendError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Open(error) | Self::WriteOrSync(error) => {
-                write!(formatter, "journal append failed: {error}")
-            },
+            Self::Open(error) | Self::AfterOpen(error) => error.fmt(formatter),
             Self::Serialization(error) => {
                 write!(formatter, "could not serialize journal record: {error}")
             },

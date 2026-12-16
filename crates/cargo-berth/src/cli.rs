@@ -1776,7 +1776,7 @@ fn execute_identity_command() -> OutputEnvelope {
     let invocation_directory = match env::current_dir() {
         Ok(directory) => directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error);
         },
     };
     let worktree = match crate::ledger::WorktreeContext::discover(&invocation_directory) {
@@ -1805,7 +1805,7 @@ fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
             OutputEnvelope::invalid_input(CommandVerb::Identity, &error.to_string())
         },
         LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error.to_string())
+            OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error)
         },
     }
 }
@@ -1837,7 +1837,7 @@ enum TargetPinRejection {
 
 enum TargetPinFailure {
     Configuration(String),
-    Ledger(String),
+    Ledger(LedgerTransactionError),
 }
 
 impl TargetPinFailure {
@@ -1854,9 +1854,9 @@ fn pin_unrecorded_targets(
     config: &BerthConfig,
 ) -> Result<TargetPinOutcome, TargetPinFailure> {
     let ledger = Ledger::open_from_discovered_worktree(context)
-        .map_err(|error| TargetPinFailure::Ledger(error.to_string()))?;
+        .map_err(|error| TargetPinFailure::Ledger(error.into()))?;
     let actor = ledger::resolve_identity(context)
-        .map_err(|error| TargetPinFailure::Ledger(error.to_string()))?;
+        .map_err(|error| TargetPinFailure::Ledger(error.into()))?;
     let target = config
         .repository_trunk()
         .map_err(TargetPinFailure::Configuration)?;
@@ -1877,7 +1877,7 @@ fn pin_unrecorded_targets(
                 target: target.clone(),
             }))
         })
-        .map_err(|error| TargetPinFailure::Ledger(error.to_string()))?;
+        .map_err(TargetPinFailure::Ledger)?;
     match outcome {
         LedgerTransactionOutcome::Appended { .. } => Ok(TargetPinOutcome::Pinned {
             target,
@@ -1886,9 +1886,9 @@ fn pin_unrecorded_targets(
         LedgerTransactionOutcome::Rejected(TargetPinRejection::NothingToPin) => {
             Ok(TargetPinOutcome::NothingToPin)
         },
-        LedgerTransactionOutcome::Rejected(TargetPinRejection::Replay(error)) => {
-            Err(TargetPinFailure::Ledger(error.to_string()))
-        },
+        LedgerTransactionOutcome::Rejected(TargetPinRejection::Replay(error)) => Err(
+            TargetPinFailure::Ledger(LedgerError::ReservationReplay(error).into()),
+        ),
     }
 }
 
@@ -1924,7 +1924,7 @@ fn initialize_ledger(initialization_request: InitializationRequest) -> OutputEnv
                                     Err(error) => {
                                         return OutputEnvelope::ledger_unreadable(
                                             CommandVerb::Init,
-                                            &error.to_string(),
+                                            &error,
                                         );
                                     },
                                 };
@@ -1939,12 +1939,10 @@ fn initialize_ledger(initialization_request: InitializationRequest) -> OutputEnv
                         },
                     }
                 },
-                Err(error) => {
-                    OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string())
-                },
+                Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error),
             }
         },
-        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string()),
+        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error),
     }
 }
 
@@ -1952,7 +1950,7 @@ fn initialize_new_ledger(repository: &RepositorySnapshot) -> OutputEnvelope {
     // Initialization requires a readable Git registry. Enrollment below
     // consumes this same observation instead of starting Git again.
     if let Err(error) = repository.worktree_list_porcelain() {
-        return OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string());
+        return OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error);
     }
     match Ledger::initialize(repository.repository_root()) {
         Ok(initialization) => {
@@ -2571,10 +2569,9 @@ fn compact_journal(repository_root: &Path) -> OutputEnvelope {
     {
         Ok(compaction) => OutputEnvelope::journal_compacted(compaction),
         Err(JournalCompactionError::Ledger(error)) => initialization_error(error),
-        Err(error @ JournalCompactionError::Refused(_)) => OutputEnvelope::ledger_unreadable(
-            CommandVerb::Init,
-            &format!("{error}; the journal is unchanged"),
-        ),
+        Err(error @ JournalCompactionError::Refused(_)) => {
+            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error)
+        },
     }
 }
 
@@ -2590,7 +2587,7 @@ fn repair_ordering_cycle(repository_root: &Path) -> OutputEnvelope {
             OutputEnvelope::invalid_input(CommandVerb::Init, &error.to_string())
         },
         Err(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string())
+            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error)
         },
     }
 }
@@ -2608,7 +2605,7 @@ fn initialization_error(error: LedgerError) -> OutputEnvelope {
             OutputEnvelope::invalid_input(CommandVerb::Init, &error.to_string())
         },
         error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string())
+            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error)
         },
     }
 }

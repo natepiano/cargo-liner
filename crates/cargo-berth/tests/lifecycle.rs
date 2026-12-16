@@ -133,7 +133,8 @@ const EXECUTABLE_PERMISSIONS: u32 = 0o755;
 const FAILED_REFERENCE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_FAILED_REFERENCE";
 const HELD_LOCK_TOLERANCE: Duration = Duration::from_millis(50);
 
-const GIT_UNSPAWNABLE_DIAGNOSTIC: &str = "The reservation ledger could not be read: could not run git: No such file or directory (os error 2)";
+const GIT_UNSPAWNABLE_DIAGNOSTIC: &str =
+    "cargo-berth init failed. could not run git: No such file or directory (os error 2)";
 const GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";

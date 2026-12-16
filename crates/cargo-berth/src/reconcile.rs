@@ -2339,8 +2339,7 @@ fn read_rewrite_preflight(
     read_reservations: impl FnOnce() -> Result<RetainedReservationSet, ReconcileError>,
 ) -> Result<RewriteReconciliationPreflight, ReconcileError> {
     let worktree_context = repository.context();
-    let markers = permit::pending_branch_rewrite_markers(worktree_context.common_git_directory())
-        .map_err(LedgerError::Io)?
+    let markers = permit::pending_branch_rewrite_markers(worktree_context.common_git_directory())?
         .into_iter()
         .filter(|marker| {
             WorktreeOperation::observe(&marker.rewrite.worktree_administrative_directory)
@@ -4474,8 +4473,8 @@ impl CommittedHookReconciliationAction {
         _recoverable_failures: &RecoverableReconciliationAppendFailures,
     ) -> Result<RetentionMaintenance, ReconcileError> {
         let maintenance = self.retention_transaction.commit_maintenance()?;
-        permit::update_branch_rewrite_markers(&self.updated_markers).map_err(LedgerError::Io)?;
-        permit::delete_branch_rewrite_markers(&self.completed_markers).map_err(LedgerError::Io)?;
+        permit::update_branch_rewrite_markers(&self.updated_markers)?;
+        permit::delete_branch_rewrite_markers(&self.completed_markers)?;
         Ok(maintenance)
     }
 }
@@ -6348,10 +6347,8 @@ impl ReconciliationAction {
             PreparedRetentionRefTransaction::empty(),
         )
         .commit_maintenance()?;
-        permit::update_branch_rewrite_markers(&self.updated_rewrite_markers)
-            .map_err(LedgerError::Io)?;
-        permit::delete_branch_rewrite_markers(&self.completed_rewrite_markers)
-            .map_err(LedgerError::Io)?;
+        permit::update_branch_rewrite_markers(&self.updated_rewrite_markers)?;
+        permit::delete_branch_rewrite_markers(&self.completed_rewrite_markers)?;
         Self::finish_cover_markers(
             &self.marker_contexts,
             &self.active_holders,
@@ -6361,8 +6358,7 @@ impl ReconciliationAction {
             self.recovered_bypass_reporting,
             RecoveredBypassReporting::Report
         ) {
-            permit::delete_recovered_bypass_markers(&self.recovered_bypass_markers)
-                .map_err(LedgerError::Io)?;
+            permit::delete_recovered_bypass_markers(&self.recovered_bypass_markers)?;
         }
         Ok(self)
     }
@@ -6454,7 +6450,7 @@ enum ReconciliationPlanningError {
     Reservation(ReservationReplayError),
     Edge(EdgeReplayError),
     WorktreeRegistry(WorktreeRegistryError),
-    PendingBypass(std::io::Error),
+    PendingBypass(LedgerError),
     /// A concurrent mutation invalidated a preflight rewrite proof.
     RewriteSubjectChanged(ReservationId),
 }
@@ -6514,40 +6510,36 @@ impl ReconcileError {
                 OutputEnvelope::invalid_input(command_verb, &error.to_string())
             },
             Self::Transaction(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
             Self::Config(error) => {
                 OutputEnvelope::ledger_error(command_verb, &LedgerError::Config(error))
             },
-            Self::Git(error) => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
+            Self::Git(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
             Self::Ledger(error)
             | Self::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
                 OutputEnvelope::ledger_error(command_verb, &error)
             },
             Self::Replay(error) => OutputEnvelope::replay_failure(command_verb, &error),
-            Self::EdgeReplay(error) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
-            },
+            Self::EdgeReplay(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
             Self::MissingReadinessFact(error) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
             Self::WorktreeRegistry(error) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
-            Self::ConcurrentObservationWorkerPanicked => OutputEnvelope::ledger_unreadable(
-                command_verb,
-                "concurrent drift observation worker panicked",
-            ),
+            error @ Self::ConcurrentObservationWorkerPanicked => {
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
+            },
             Self::RewriteSubjectChanged(reservation_id) => OutputEnvelope::contention(
                 command_verb,
                 &format!(
                     "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
                 ),
             ),
-            Self::UnexpectedDriftPreflightMutation => OutputEnvelope::ledger_unreadable(
-                command_verb,
-                "drift marker preflight unexpectedly appended a journal event",
-            ),
+            error @ Self::UnexpectedDriftPreflightMutation => {
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
+            },
         }
     }
 }
@@ -6571,7 +6563,7 @@ impl Display for ReconcileError {
                 "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
             ),
             Self::UnexpectedDriftPreflightMutation => {
-                formatter.write_str("drift marker preflight unexpectedly mutated the journal")
+                formatter.write_str("drift marker preflight unexpectedly appended a journal event")
             },
         }
     }
@@ -6606,9 +6598,7 @@ impl From<ReconciliationPlanningError> for ReconcileError {
             ReconciliationPlanningError::RewriteSubjectChanged(reservation_id) => {
                 Self::RewriteSubjectChanged(reservation_id)
             },
-            ReconciliationPlanningError::PendingBypass(error) => {
-                Self::Ledger(LedgerError::Io(error))
-            },
+            ReconciliationPlanningError::PendingBypass(error) => Self::Ledger(error),
         }
     }
 }

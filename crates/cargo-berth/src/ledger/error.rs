@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::Path;
 use std::path::PathBuf;
 
 use super::journal::JournalError;
@@ -42,7 +43,11 @@ pub(crate) enum LedgerError {
     /// Git could not locate the common administrative directory.
     Git(GitError),
     /// Ordinary filesystem access failed.
-    Io(std::io::Error),
+    Io {
+        operation: &'static str,
+        path:      PathBuf,
+        source:    std::io::Error,
+    },
     /// Repository policy could not be initialized or read.
     Config(ConfigError),
     /// The append-only journal could not be replayed safely.
@@ -81,6 +86,25 @@ pub(crate) enum LedgerError {
     ProjectionGenerationExhausted,
     /// The journal size could not be represented by the public reinitialization result.
     JournalSizeUnrepresentable,
+}
+
+impl LedgerError {
+    /// Attach the operation and file path when an I/O result fails.
+    pub(crate) fn io_at<'path>(
+        operation: &'static str,
+        path: &'path Path,
+    ) -> impl FnOnce(std::io::Error) -> Self + 'path {
+        move |source| Self::io(operation, path, source)
+    }
+
+    /// Keep the operation, file path and source of the failure.
+    pub(crate) fn io(operation: &'static str, path: &Path, source: std::io::Error) -> Self {
+        Self::Io {
+            operation,
+            path: path.to_owned(),
+            source,
+        }
+    }
 }
 
 impl Display for LedgerError {
@@ -136,7 +160,15 @@ impl Display for LedgerError {
                 path.as_os_str().as_encoded_bytes().escape_ascii()
             ),
             Self::Git(error) => write!(formatter, "could not locate ledger: {error}"),
-            Self::Io(error) => write!(formatter, "ledger I/O failed: {error}"),
+            Self::Io {
+                operation,
+                path,
+                source,
+            } => write!(
+                formatter,
+                "Cannot {operation} at {}: {source}",
+                path.display()
+            ),
             Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
             Self::Journal(error) => write!(formatter, "journal replay failed: {error}"),
             Self::ReservationReplay(error) => {
@@ -184,7 +216,14 @@ impl Display for LedgerError {
     }
 }
 
-impl std::error::Error for LedgerError {}
+impl std::error::Error for LedgerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
 
 impl From<GitError> for LedgerError {
     fn from(error: GitError) -> Self { Self::Git(error) }
@@ -192,10 +231,6 @@ impl From<GitError> for LedgerError {
 
 impl From<EdgeReplayError> for LedgerError {
     fn from(error: EdgeReplayError) -> Self { Self::OrderingReplay(error) }
-}
-
-impl From<std::io::Error> for LedgerError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
 impl From<ConfigError> for LedgerError {
@@ -329,10 +364,25 @@ impl std::error::Error for CorrectableTransactionInput {}
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::Path;
     use std::path::PathBuf;
 
     use super::LedgerError;
     use crate::ids::WorktreeId;
+
+    #[test]
+    fn ledger_io_message_names_the_operation_path_and_cause() {
+        let error = LedgerError::io(
+            "read the repository identity",
+            Path::new("/repo/.git/cargo-berth/repo-instance-id"),
+            io::Error::other("permission denied"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Cannot read the repository identity at /repo/.git/cargo-berth/repo-instance-id: permission denied"
+        );
+    }
 
     #[test]
     fn holder_validation_names_the_observed_id_or_worktree_path() {

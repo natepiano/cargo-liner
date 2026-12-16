@@ -163,7 +163,7 @@ pub(crate) fn execute(
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Claim, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Claim, &error);
         },
     };
     let reconciliation_report =

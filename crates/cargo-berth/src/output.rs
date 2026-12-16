@@ -69,6 +69,7 @@ use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
+use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
 use crate::ledger::CollisionPathSet;
@@ -455,6 +456,25 @@ pub(crate) enum CommandVerb {
     Retarget,
     /// Manage the current process's disposable coordination identity.
     Identity,
+}
+
+impl CommandVerb {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Init => "init",
+            Self::Board => "board",
+            Self::Check => "check",
+            Self::Claim => "claim",
+            Self::Drift => "drift",
+            Self::Release => "release",
+            Self::Sequence => "sequence",
+            Self::Integrate => "integrate",
+            Self::Resolve => "resolve",
+            Self::Renew => "renew",
+            Self::Retarget => "retarget",
+            Self::Identity => "identity",
+        }
+    }
 }
 
 /// Whether the post-commit hook should stay silent or print a warning.
@@ -1581,6 +1601,27 @@ enum FirstTouchReservationSelectionPayload {
     },
 }
 
+/// Why release has no current list of pending paths.
+pub(crate) enum PendingPathsUnavailableCause {
+    /// The ledger has no merge extent observation for this reservation.
+    MergeExtentNotDerived,
+    /// The latest merge extent observation failed.
+    MergeExtentObservationFailed { failure: String },
+}
+
+impl std::fmt::Display for PendingPathsUnavailableCause {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MergeExtentNotDerived => {
+                formatter.write_str("the ledger has no merge extent observation")
+            },
+            Self::MergeExtentObservationFailed { failure } => {
+                write!(formatter, "the merge extent observation failed: {failure}")
+            },
+        }
+    }
+}
+
 /// Typed state transitions and evidence results returned by `release`.
 ///
 /// A target branch that no longer resolves is judged by trunk instead, and `trunk` in these wire
@@ -2170,8 +2211,11 @@ impl OutputEnvelope {
     }
 
     /// Build a ledger-unreadable response without adding a new process outcome.
-    pub(crate) fn ledger_unreadable(command_verb: CommandVerb, diagnostic: &str) -> Self {
-        Self::ledger_unreadable_stated_as(command_verb, diagnostic, LedgerReadFailureAudience::All)
+    pub(crate) fn ledger_unreadable(
+        command_verb: CommandVerb,
+        error: &dyn std::error::Error,
+    ) -> Self {
+        Self::ledger_unreadable_stated_as(command_verb, error, LedgerReadFailureAudience::All)
     }
 
     /// Build the same response, choosing whether a harness hook states it.
@@ -2182,10 +2226,10 @@ impl OutputEnvelope {
     /// puts a sentence in front of a user who did not ask a question.
     fn ledger_unreadable_stated_as(
         command_verb: CommandVerb,
-        diagnostic: &str,
+        error: &dyn std::error::Error,
         audience: LedgerReadFailureAudience,
     ) -> Self {
-        let message = format!("The reservation ledger could not be read: {diagnostic}");
+        let message = format!("cargo-berth {} failed. {error}", command_verb.as_str());
         let presentation = match audience {
             LedgerReadFailureAudience::All => hook_facing_presentation(
                 command_verb,
@@ -2303,7 +2347,7 @@ impl OutputEnvelope {
             LedgerError::RepositoryNotFound(_) => LedgerReadFailureAudience::DirectCallerOnly,
             _ => LedgerReadFailureAudience::All,
         };
-        Self::ledger_unreadable_stated_as(command_verb, &error.to_string(), audience)
+        Self::ledger_unreadable_stated_as(command_verb, error, audience)
     }
 
     /// Report a named claim while preserving its acquisition and sibling coverage.
@@ -3238,9 +3282,20 @@ impl OutputEnvelope {
 
     /// Build a successful release lifecycle or evidence response.
     pub(crate) fn released(release_payload: ReleasePayload) -> Self {
+        let message = release_message(&release_payload);
+        Self::released_with_message(release_payload, message)
+    }
+
+    pub(crate) fn records_release(&self) -> bool {
+        matches!(
+            self.payload.facts,
+            OutputFacts::Release(ReleasePayload::Released { .. })
+        )
+    }
+
+    fn released_with_message(release_payload: ReleasePayload, message: String) -> Self {
         let reservation_id = release_payload.reservation_id();
         let status = release_payload.output_status();
-        let message = release_message(&release_payload);
         let summary = format!("cargo-berth updated reservation {reservation_id}.");
         let presentation = engine_result_presentation(&summary, &message);
         Self {
@@ -3256,6 +3311,57 @@ impl OutputEnvelope {
             presentation,
             payload: OutputPayload::from_facts(OutputFacts::Release(release_payload)),
         }
+    }
+
+    /// Report a checkpoint when release cannot list the pending paths.
+    pub(crate) fn checkpointed_without_pending_paths(
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+        session_mapping_publication: SessionIdentityMappingPublication,
+        worktree_root: CanonicalWorktreeRoot,
+        cause: PendingPathsUnavailableCause,
+    ) -> Self {
+        let message = message_with_session_mapping_publication(
+            format!(
+                "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}."
+            ),
+            &session_mapping_publication,
+        );
+        Self::released_with_message(
+            ReleasePayload::CheckpointedPendingPathsUnavailable {
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+                session_mapping_publication,
+            },
+            message,
+        )
+    }
+
+    /// Report a replacement checkpoint when release cannot list the pending paths.
+    pub(crate) fn resnapshotted_without_pending_paths(
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+        worktree_root: CanonicalWorktreeRoot,
+        cause: PendingPathsUnavailableCause,
+    ) -> Self {
+        let message = format!(
+            "Reservation {reservation_id} now retains protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}."
+        );
+        Self::released_with_message(
+            ReleasePayload::ResnapshottedPendingPathsUnavailable {
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+            },
+            message,
+        )
     }
 
     /// Build a successful recovery response.
@@ -4629,12 +4735,15 @@ fn release_message(release_payload: &ReleasePayload) -> String {
             protected_tip,
             session_mapping_publication,
             ..
-        } => message_with_session_mapping_publication(
-            format!(
-                "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths unavailable."
-            ),
+        } => checkpoint_release_message(
+            reservation_id,
+            protected_tip,
+            &[],
             session_mapping_publication,
         ),
+        ReleasePayload::ResnapshottedPendingPathsUnavailable { protected_tip, .. } => {
+            format!("Reservation {reservation_id} now retains protected tip {protected_tip}.")
+        },
         ReleasePayload::Resnapshotted {
             protected_tip,
             pending_paths,
@@ -4656,9 +4765,6 @@ fn release_message(release_payload: &ReleasePayload) -> String {
                     .join(", ")
             )
         },
-        ReleasePayload::ResnapshottedPendingPathsUnavailable { protected_tip, .. } => format!(
-            "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths unavailable."
-        ),
         ReleasePayload::EvidenceRevalidated { evidence, .. } => match evidence {
             IntegrationEvidenceStatus::NotIntegrated => format!(
                 "Reservation {reservation_id} remains outstanding; its protected tip is not in its integration target."
@@ -5768,7 +5874,16 @@ mod tests {
 
     #[test]
     fn failed_init_has_no_initialization_facts() {
-        let output_envelope = OutputEnvelope::ledger_unreadable(CommandVerb::Init, "bad journal");
+        let error = LedgerError::io(
+            "read the journal",
+            std::path::Path::new("/repo/.git/cargo-berth/journal.ndjson"),
+            std::io::Error::other("permission denied"),
+        );
+        let output_envelope = OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error);
+        assert_eq!(
+            output_envelope.message,
+            "cargo-berth init failed. Cannot read the journal at /repo/.git/cargo-berth/journal.ndjson: permission denied"
+        );
 
         assert_eq!(output_envelope.payload.facts, super::OutputFacts::NoFacts);
         assert!(

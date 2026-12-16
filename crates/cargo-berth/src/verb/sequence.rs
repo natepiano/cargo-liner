@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -53,7 +54,7 @@ pub(crate) fn execute(
     let invocation_directory = match std::env::current_dir() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error);
         },
     };
     let reconciliation_report = match reconcile::reconcile_for_sequence(
@@ -76,9 +77,7 @@ pub(crate) fn execute(
         Ok(Enrollment::Enrolled(edge)) => {
             match edge.readiness(&reconciliation_report.repository_snapshot) {
                 Ok(readiness) => OutputEnvelope::sequenced(edge, readiness),
-                Err(error) => {
-                    OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error.to_string())
-                },
+                Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error),
             }
         },
         Ok(Enrollment::Unconfigured {
@@ -115,12 +114,6 @@ pub(crate) fn execute(
         Err(SequenceError::Rejected(SequenceRejection::ReservationReplay(error))) => {
             OutputEnvelope::replay_failure(CommandVerb::Sequence, &error)
         },
-        Err(SequenceError::Rejected(SequenceRejection::InvalidCanonicalWorktreeRoot)) => {
-            OutputEnvelope::ledger_unreadable(
-                CommandVerb::Sequence,
-                "the current worktree root is not canonical UTF-8",
-            )
-        },
         Err(SequenceError::Transaction(LedgerTransactionError::LockContention)) => {
             OutputEnvelope::contention(
                 CommandVerb::Sequence,
@@ -137,7 +130,7 @@ pub(crate) fn execute(
         Err(SequenceError::Config(error)) => {
             OutputEnvelope::ledger_error(CommandVerb::Sequence, &LedgerError::Config(error))
         },
-        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error.to_string()),
+        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error),
     };
     reconciliation_report.into_output(output_envelope)
 }
@@ -188,8 +181,8 @@ fn execute_sequence(
                     CoordinationIdentityValidationError::Rejected(rejection) => {
                         SequenceRejection::CoordinationIdentity(rejection)
                     },
-                    CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(_) => {
-                        SequenceRejection::InvalidCanonicalWorktreeRoot
+                    CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                        SequenceRejection::InvalidCanonicalWorktreeRoot(path)
                     },
                 };
                 return TransactionValidation::Reject(rejection);
@@ -248,7 +241,7 @@ enum SequenceRejection {
     Declaration(EdgeDeclarationRejection),
     EdgeLimitReached(u32),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
 }
 
 #[derive(Debug)]
@@ -287,9 +280,11 @@ impl Display for SequenceRejection {
                 "the configured maximum of {maximum} ordering edges has been reached"
             ),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
-            Self::InvalidCanonicalWorktreeRoot => {
-                formatter.write_str("the current worktree root is not canonical UTF-8")
-            },
+            Self::InvalidCanonicalWorktreeRoot(path) => write!(
+                formatter,
+                "Cannot verify the canonical worktree root at {}",
+                path.display()
+            ),
         }
     }
 }

@@ -179,7 +179,7 @@ impl ClaimError {
                     OutputEnvelope::ledger_error(command_verb, &error)
                 },
                 error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-                    OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                    OutputEnvelope::ledger_unreadable(command_verb, &error)
                 },
             },
             Self::CoordinationIdentity(rejection) => {
@@ -204,7 +204,7 @@ impl ClaimError {
                 &candidates,
                 &repository_root,
             ),
-            error => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
+            error => OutputEnvelope::ledger_unreadable(command_verb, &error),
         }
     }
 }

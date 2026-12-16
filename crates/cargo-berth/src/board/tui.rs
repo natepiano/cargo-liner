@@ -1513,15 +1513,19 @@ mod tests {
         let mut source = ScriptedModelSource::new(fixture.model()?);
         source
             .models
-            .push_front(Err(BoardRefreshFailure::LedgerRead(LedgerError::Io(
-                io::Error::other("cannot read repository"),
+            .push_front(Err(BoardRefreshFailure::LedgerRead(LedgerError::io(
+                "read the journal",
+                std::path::Path::new("/repo/journal.ndjson"),
+                io::Error::other("permission denied"),
             ))));
         application.refresh(&mut source);
         assert_eq!(application.journal_position, initial.journal_position());
         let screen = rendered_application(&mut application)?;
         assert!(screen.contains("previous.rs"));
         assert!(!screen.contains("arrived.rs"));
-        assert!(screen.contains("Refresh failed: ledger I/O failed: cannot read repository"));
+        assert!(screen.contains(
+            "Refresh failed: Cannot read the journal at /repo/journal.ndjson: permission denied"
+        ));
         application.refresh(&mut source);
         assert_eq!(source.rebuilds, 2);
         assert_eq!(application.journal_position, source.position);
@@ -1625,12 +1629,14 @@ mod tests {
 
     #[test]
     fn refresh_failures_keep_their_source_and_name_missing_configuration() {
-        let failure = BoardRefreshFailure::LedgerRead(LedgerError::Io(io::Error::other(
-            "journal unavailable",
-        )));
+        let failure = BoardRefreshFailure::LedgerRead(LedgerError::io(
+            "read the journal",
+            std::path::Path::new("/repo/journal.ndjson"),
+            io::Error::other("journal unavailable"),
+        ));
         assert_eq!(
             failure.to_string(),
-            "ledger I/O failed: journal unavailable"
+            "Cannot read the journal at /repo/journal.ndjson: journal unavailable"
         );
         assert!(failure.source().is_some());
         let missing =

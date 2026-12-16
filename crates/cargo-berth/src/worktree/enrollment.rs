@@ -52,6 +52,7 @@ use crate::ledger::WorktreeContext;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
+use crate::scope::GIT_CONFIG_FILE_NAME;
 use crate::scope::PathCase;
 
 /// Reservations acquired and unresolved ordering decisions discovered by initialization.
@@ -222,11 +223,20 @@ pub(crate) fn enroll_worktrees(
             return Ok(report);
         },
     };
-    let path_case = PathCase::read(context.common_git_directory())
-        .map_err(|error| LedgerError::Io(std::io::Error::other(error.to_string())))?;
-    let repository_trunk = config
-        .repository_trunk()
-        .map_err(|error| LedgerError::Io(std::io::Error::other(error)))?;
+    let path_case = PathCase::read(context.common_git_directory()).map_err(|error| {
+        LedgerError::io(
+            "read the Git path-case policy",
+            &context.common_git_directory().join(GIT_CONFIG_FILE_NAME),
+            std::io::Error::other(error),
+        )
+    })?;
+    let repository_trunk = config.repository_trunk().map_err(|error| {
+        LedgerError::io(
+            "read the configured trunk branch",
+            &context.repository_root().join(BerthConfig::relative_path()),
+            std::io::Error::other(error),
+        )
+    })?;
     let mut footprints = Vec::new();
     for candidate in registry.enrollment_candidates() {
         match candidate {

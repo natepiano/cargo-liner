@@ -11,6 +11,7 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
@@ -36,6 +37,7 @@ use crate::ledger::ClaimSource;
 use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
+use crate::ledger::LedgerError;
 use crate::ledger::SessionJournalAppend;
 use crate::ledger::SessionJournalPosition;
 use crate::ledger::publication;
@@ -358,16 +360,25 @@ pub(crate) enum SessionMappingVersion {
     Published { device: u64, inode: u64 },
 }
 
+pub(crate) fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
+    ledger_directory.join(SessionIdentityStore::FILE_NAME)
+}
+
 impl SessionMappingVersion {
     /// Observe publication identity without decoding the session index under the lock.
-    pub(crate) fn read(ledger_directory: &Path) -> std::io::Result<Self> {
-        match fs::metadata(ledger_directory.join(SessionIdentityStore::FILE_NAME)) {
+    pub(crate) fn read(ledger_directory: &Path) -> Result<Self, LedgerError> {
+        let path = identity_mapping_path(ledger_directory);
+        match fs::metadata(&path) {
             Ok(metadata) => Ok(Self::Published {
                 device: metadata.dev(),
                 inode:  metadata.ino(),
             }),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(Self::Absent),
-            Err(error) => Err(error),
+            Err(error) => Err(LedgerError::io(
+                "inspect the session identity mapping",
+                &path,
+                error,
+            )),
         }
     }
 }

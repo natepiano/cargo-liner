@@ -107,19 +107,22 @@ fn apply_rebase_previous_tip(
 ) -> Result<ApplyRebasePreviousTip, GateError> {
     let context = WorktreeContext::discover(issuing_directory)?;
     let directory = context.administrative_directory().join("rebase-apply");
-    let contents = match fs::read_to_string(directory.join("rewritten")) {
+    let rewrite_map = directory.join("rewritten");
+    let contents = match fs::read_to_string(&rewrite_map) {
         Ok(contents) => contents,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok(ApplyRebasePreviousTip::NotApplyBranch);
         },
-        Err(error) => return Err(LedgerError::Io(error).into()),
+        Err(error) => {
+            return Err(LedgerError::io("read the apply rebase map", &rewrite_map, error).into());
+        },
     };
-    let previous = if directory
-        .join("onto")
-        .try_exists()
-        .map_err(LedgerError::Io)?
-    {
-        match stopped_apply_rebase_previous_tip(&directory, reference).map_err(LedgerError::Io)? {
+    let onto_path = directory.join("onto");
+    let previous = if onto_path.try_exists().map_err(LedgerError::io_at(
+        "check for the apply rebase base",
+        &onto_path,
+    ))? {
+        match stopped_apply_rebase_previous_tip(&directory, reference)? {
             ApplyRebasePreviousTip::Verified(previous) => previous,
             ApplyRebasePreviousTip::NotApplyBranch => {
                 return Ok(ApplyRebasePreviousTip::NotApplyBranch);
@@ -128,16 +131,23 @@ fn apply_rebase_previous_tip(
     } else {
         uninterrupted_apply_rebase_previous_tip(context.repository_root(), reference, proposed)?
     };
-    let pairs = decode_rewrite_map(&contents).map_err(LedgerError::Io)?;
+    let pairs = decode_rewrite_map(&contents).map_err(LedgerError::io_at(
+        "decode the apply rebase map",
+        &rewrite_map,
+    ))?;
     for pair in pairs {
         if git::reachability(context.repository_root(), &pair.old, &previous)
             .map_err(GateError::Git)?
             != Reachability::Ancestor
         {
-            return Err(LedgerError::Io(io::Error::new(
-                ErrorKind::InvalidData,
-                "apply rebase previous tip does not contain every old map commit",
-            ))
+            return Err(LedgerError::io(
+                "verify the apply rebase map against the previous tip",
+                &rewrite_map,
+                io::Error::new(
+                    ErrorKind::InvalidData,
+                    "the previous tip does not contain every old map commit",
+                ),
+            )
             .into());
         }
     }
@@ -148,8 +158,12 @@ fn apply_rebase_previous_tip(
 fn stopped_apply_rebase_previous_tip(
     directory: &Path,
     reference: &FullRefName,
-) -> io::Result<ApplyRebasePreviousTip> {
-    let head_name = fs::read_to_string(directory.join("head-name"))?;
+) -> Result<ApplyRebasePreviousTip, LedgerError> {
+    let head_name_path = directory.join("head-name");
+    let head_name = fs::read_to_string(&head_name_path).map_err(LedgerError::io_at(
+        "read the stopped apply rebase branch",
+        &head_name_path,
+    ))?;
     // `head_name.trim_end_matches` strips only the line ending, as Git does; a valid ref name may
     // end in Unicode whitespace.
     let head_name = head_name.trim_end_matches(['\n', '\r']);
@@ -158,19 +172,40 @@ fn stopped_apply_rebase_previous_tip(
         return Ok(ApplyRebasePreviousTip::NotApplyBranch);
     }
     if !head_name.starts_with("refs/heads/") {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "stopped apply rebase head-name is not a local branch",
+        return Err(LedgerError::io(
+            "verify the stopped apply rebase branch",
+            &head_name_path,
+            io::Error::new(
+                ErrorKind::InvalidData,
+                "the rebase does not name a local branch",
+            ),
         ));
     }
-    let rebase_full_ref_name: FullRefName = head_name.parse().map_err(io::Error::other)?;
+    let rebase_full_ref_name: FullRefName = head_name.parse().map_err(|error| {
+        LedgerError::io(
+            "parse the stopped apply rebase branch",
+            &head_name_path,
+            io::Error::other(error),
+        )
+    })?;
     if &rebase_full_ref_name != reference {
         return Ok(ApplyRebasePreviousTip::NotApplyBranch);
     }
-    let previous = fs::read_to_string(directory.join("orig-head"))?
+    let original_tip_path = directory.join("orig-head");
+    let previous = fs::read_to_string(&original_tip_path)
+        .map_err(LedgerError::io_at(
+            "read the stopped apply rebase original tip",
+            &original_tip_path,
+        ))?
         .trim()
         .parse()
-        .map_err(io::Error::other)?;
+        .map_err(|error| {
+            LedgerError::io(
+                "parse the stopped apply rebase original tip",
+                &original_tip_path,
+                io::Error::other(error),
+            )
+        })?;
     Ok(ApplyRebasePreviousTip::Verified(previous))
 }
 
@@ -187,10 +222,14 @@ fn uninterrupted_apply_rebase_previous_tip(
     let current_git_object_id =
         branch_reflog_tip(repository_root, reference, 0).map_err(GateError::Git)?;
     if &current_git_object_id != proposed {
-        return Err(LedgerError::Io(io::Error::new(
-            ErrorKind::InvalidData,
-            "apply rebase branch reflog does not end at the proposed tip",
-        ))
+        return Err(LedgerError::io(
+            "verify the apply rebase branch reflog",
+            repository_root,
+            io::Error::new(
+                ErrorKind::InvalidData,
+                format!("the reflog for {reference} does not end at proposed tip {proposed}"),
+            ),
+        )
         .into());
     }
     branch_reflog_tip(repository_root, reference, 1).map_err(GateError::Git)
@@ -262,8 +301,7 @@ pub(super) fn capture_branch_rewrites(
         return Ok(Vec::new());
     }
     let context = WorktreeContext::discover(issuing_directory)?;
-    let operation =
-        read_rewrite_map(context.administrative_directory(), rewrites).map_err(LedgerError::Io)?;
+    let operation = read_rewrite_map(context.administrative_directory(), rewrites)?;
     let events = rewrites
         .iter()
         .map(|rewrite| {
@@ -291,8 +329,7 @@ pub(super) fn capture_branch_rewrites(
             branch_rewrite_event.pairs.clone(),
             vec![branch_rewrite_event.branch.proposed.clone()],
             branch_rewrite_event.created_commits.clone(),
-        )
-        .map_err(LedgerError::Io)?;
+        )?;
     }
     Ok(events)
 }
@@ -409,25 +446,30 @@ fn decode_rewrite_history(
 fn read_rewrite_map(
     administrative_directory: &Path,
     rewrites: &[BranchRewrite],
-) -> io::Result<RewriteOperation> {
+) -> Result<RewriteOperation, LedgerError> {
     for (backend, map_name) in [
         ("rebase-merge", "rewritten-list"),
         ("rebase-apply", "rewritten"),
     ] {
         let directory = administrative_directory.join(backend);
-        let contents = match fs::read_to_string(directory.join(map_name)) {
+        let map_path = directory.join(map_name);
+        let contents = match fs::read_to_string(&map_path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(error) => return Err(LedgerError::io("read the rebase map", &map_path, error)),
         };
-        let base = match fs::read_to_string(directory.join("onto")) {
-            Ok(onto) => RewriteBase::RebaseOnto(onto.trim().parse().map_err(io::Error::other)?),
+        let onto_path = directory.join("onto");
+        let base = match fs::read_to_string(&onto_path) {
+            Ok(onto) => RewriteBase::RebaseOnto(onto.trim().parse().map_err(|error| {
+                LedgerError::io("parse the rebase base", &onto_path, io::Error::other(error))
+            })?),
             Err(error) if backend == "rebase-apply" && error.kind() == ErrorKind::NotFound => {
                 RewriteBase::RecordedDestinations
             },
-            Err(error) => return Err(error),
+            Err(error) => return Err(LedgerError::io("read the rebase base", &onto_path, error)),
         };
-        let pairs = decode_rewrite_map(&contents)?;
+        let pairs = decode_rewrite_map(&contents)
+            .map_err(LedgerError::io_at("decode the rebase map", &map_path))?;
         return Ok(RewriteOperation { base, pairs });
     }
     Ok(RewriteOperation {

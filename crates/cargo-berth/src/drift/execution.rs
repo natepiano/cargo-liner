@@ -136,7 +136,7 @@ pub(crate) fn execute(
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error);
         },
     };
     // This must precede reconciliation as well as fingerprint observation: no comparison
@@ -216,7 +216,7 @@ pub(crate) fn execute(
         Err(DriftExecutionError::Replay(error)) => {
             OutputEnvelope::replay_failure(CommandVerb::Drift, &error)
         },
-        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error.to_string()),
+        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error),
     };
     // `alert_routing` uses `EngineAnswerOccasion::current`: hook-driven drift answers one
     // worktree's session, so it carries only that worktree's alerts; drift run by hand carries
@@ -558,7 +558,7 @@ fn comparable_worktree(
     let worktree_id =
         match ledger::read_worktree_identity(worktree_context.administrative_directory()) {
             Ok(worktree_id) => worktree_id,
-            Err(LedgerError::Io(error))
+            Err(LedgerError::Io { source: error, .. })
                 if matches!(
                     request.reservation,
                     DriftReservationSelection::EveryActiveForPostCommit { .. }
@@ -1016,7 +1016,7 @@ mod tests {
             let error =
                 ledger::read_worktree_identity(self.worktree_context.administrative_directory())
                     .expect_err("worktree identity file should remain absent");
-            let LedgerError::Io(error) = error else {
+            let LedgerError::Io { source: error, .. } = error else {
                 panic!("missing worktree identity should report a filesystem error");
             };
             assert_eq!(error.kind(), ErrorKind::NotFound);

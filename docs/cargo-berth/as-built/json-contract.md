@@ -1015,14 +1015,14 @@ A successful `release` response carries `payload.kind = "release"`.
   `pending_paths`, the paths in the reservation's freshly observed merge
   extent (`[]` when that extent is empty).
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
-  extent was not freshly observed. It has no `pending_paths` member.
+  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `outstanding`: the reservation's own merge extent still holds work. It
   carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
   and `pending_paths` (`[]` when the observed extent is empty).
 - `resnapshotted_pending_paths_unavailable`: the same resnapshot when the
-  extent was not freshly observed. It has no `pending_paths` member.
+  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `target_uncovered`: integration is proved but the present non-trunk target
   has no fresh cover. It carries `target`.
 - `evidence_revalidated`: the evidence changed without settling and no

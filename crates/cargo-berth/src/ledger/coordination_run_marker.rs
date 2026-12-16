@@ -54,7 +54,11 @@ impl DetachedCoordinationRunMarker {
             Ok(marker) => marker,
             Err(error) => {
                 self.restore()?;
-                return Err(LedgerError::Io(error));
+                return Err(LedgerError::io(
+                    "read the detached coordination-run marker",
+                    &self.retirement_path,
+                    error,
+                ));
             },
         };
         let disposition = marker.trim().parse::<CoordinationRunId>().map_or(
@@ -84,12 +88,29 @@ impl DetachedCoordinationRunMarker {
     }
 
     fn remove(&self) -> Result<(), LedgerError> {
-        if fs::metadata(&self.retirement_path)?.is_dir() {
-            fs::remove_dir(&self.retirement_path)?;
+        if fs::metadata(&self.retirement_path)
+            .map_err(LedgerError::io_at(
+                "inspect the detached coordination-run marker",
+                &self.retirement_path,
+            ))?
+            .is_dir()
+        {
+            fs::remove_dir(&self.retirement_path).map_err(LedgerError::io_at(
+                "remove the detached coordination-run marker directory",
+                &self.retirement_path,
+            ))?;
         } else {
-            fs::remove_file(&self.retirement_path)?;
+            fs::remove_file(&self.retirement_path).map_err(LedgerError::io_at(
+                "remove the detached coordination-run marker",
+                &self.retirement_path,
+            ))?;
         }
-        fs::File::open(&self.administrative_directory)?.sync_all()?;
+        fs::File::open(&self.administrative_directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(LedgerError::io_at(
+                "sync the worktree administrative directory",
+                &self.administrative_directory,
+            ))?;
         Ok(())
     }
 
@@ -101,7 +122,11 @@ impl DetachedCoordinationRunMarker {
             Ok(retirement_metadata) => retirement_metadata,
             Err(error) => {
                 self.restore()?;
-                return Err(LedgerError::Io(error));
+                return Err(LedgerError::io(
+                    "inspect the detached coordination-run marker",
+                    &self.retirement_path,
+                    error,
+                ));
             },
         };
         if retirement_metadata.is_dir() {
@@ -111,7 +136,11 @@ impl DetachedCoordinationRunMarker {
             Ok(marker) => marker,
             Err(error) => {
                 self.restore()?;
-                return Err(LedgerError::Io(error));
+                return Err(LedgerError::io(
+                    "read the detached coordination-run marker",
+                    &self.retirement_path,
+                    error,
+                ));
             },
         };
         match marker.trim().parse::<CoordinationRunId>() {
@@ -124,7 +153,13 @@ impl DetachedCoordinationRunMarker {
         match fs::hard_link(&self.retirement_path, &self.marker_path) {
             Ok(()) => {},
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {},
-            Err(error) => return Err(LedgerError::Io(error)),
+            Err(error) => {
+                return Err(LedgerError::io(
+                    "restore the coordination-run marker",
+                    &self.marker_path,
+                    error,
+                ));
+            },
         }
         self.remove()
     }

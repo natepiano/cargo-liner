@@ -71,19 +71,19 @@ fn execute_for_target(
     let repository = match git::RepositorySnapshot::discover(repository_root) {
         Ok(repository) => repository,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
         },
     };
     let previous = match git::branch_object_id(&repository.object_reader(), target.short_name()) {
         Ok(previous) => previous,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
         },
     };
     let proposed = match repository.head_object_id().cloned() {
         Ok(proposed) => proposed,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
         },
     };
     let result = match gate::evaluate_integration(
@@ -149,9 +149,10 @@ fn execute_for_target(
     {
         return OutputEnvelope::ledger_unreadable(
             CommandVerb::Integrate,
-            &format!(
-                "the validated {} update failed: {error}",
-                target.short_name()
+            &LedgerError::io(
+                "update the validated integration branch",
+                repository_root,
+                std::io::Error::other(format!("{}: {error}", target.short_name())),
             ),
         )
         .with_alerts(result.alerts);
@@ -203,7 +204,7 @@ fn integration_target(
         .map_err(|error| {
             Box::new(OutputEnvelope::ledger_unreadable(
                 CommandVerb::Integrate,
-                &error.to_string(),
+                &error,
             ))
         })?;
     Ok(judging.target().clone())
@@ -214,7 +215,7 @@ fn integration_directories() -> Result<(PathBuf, PathBuf), Box<OutputEnvelope>> 
     let invocation_directory = std::env::current_dir().map_err(|error| {
         Box::new(OutputEnvelope::ledger_unreadable(
             CommandVerb::Integrate,
-            &error.to_string(),
+            &error,
         ))
     })?;
     let repository_root = git::RepositorySnapshot::discover(&invocation_directory)
@@ -222,7 +223,7 @@ fn integration_directories() -> Result<(PathBuf, PathBuf), Box<OutputEnvelope>> 
         .map_err(|error| {
             Box::new(OutputEnvelope::ledger_unreadable(
                 CommandVerb::Integrate,
-                &error.to_string(),
+                &error,
             ))
         })?;
     Ok((invocation_directory, repository_root))
@@ -263,7 +264,7 @@ fn gate_error(reservation_id: ReservationId, error: GateError) -> OutputEnvelope
             OutputEnvelope::invalid_input(CommandVerb::Integrate, &error.to_string())
         },
         GateError::Transaction(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string())
+            OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error)
         },
         GateError::CoordinationIdentity(rejection) => {
             OutputEnvelope::integration_rejected(reservation_id, rejection)
@@ -291,9 +292,7 @@ fn gate_error(reservation_id: ReservationId, error: GateError) -> OutputEnvelope
         | GateError::MissingConstraintFact(_)
         | GateError::UnsupportedSymbolicTargetUpdate(_)
         | GateError::MultipleGatedReferences(_)
-        | GateError::Git(_) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string())
-        },
+        | GateError::Git(_) => OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error),
     }
 }
 

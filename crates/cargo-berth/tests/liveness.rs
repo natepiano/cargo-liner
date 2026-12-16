@@ -1361,7 +1361,7 @@ fn journal_from_another_repository_is_rejected_before_projection_repair() {
     assert_eq!(
         json_output(&refused)["message"],
         format!(
-            "The reservation ledger could not be read: journal records repository instance {}, but \
+            "cargo-berth check failed. journal records repository instance {}, but \
              the ledger expects {}",
             recorded_id.trim(),
             expected_id.trim()

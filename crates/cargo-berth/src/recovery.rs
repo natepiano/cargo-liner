@@ -144,7 +144,7 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
     let invocation_directory = match std::env::current_dir() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Resolve, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Resolve, &error);
         },
     };
     let mut reconciliation_report =
@@ -193,7 +193,7 @@ pub(crate) fn renew(renew_request: RenewRequest) -> OutputEnvelope {
     let invocation_directory = match std::env::current_dir() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Renew, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Renew, &error);
         },
     };
     let reconciliation_report =
@@ -1079,12 +1079,12 @@ fn disposition_operation(
 fn canonical_root(
     worktree_context: &WorktreeContext,
 ) -> Result<CanonicalWorktreeRoot, RecoveryError> {
-    worktree_context
-        .repository_root()
+    let repository_root = worktree_context.repository_root();
+    repository_root
         .to_str()
-        .ok_or(RecoveryError::NonUtf8WorktreeRoot)?
+        .ok_or_else(|| LedgerError::InvalidCanonicalWorktreeRoot(repository_root.to_owned()))?
         .parse()
-        .map_err(|_| RecoveryError::InvalidCanonicalWorktreeRoot)
+        .map_err(|_| LedgerError::InvalidCanonicalWorktreeRoot(repository_root.to_owned()).into())
 }
 
 struct RecoveryCommittedAction {
@@ -1221,8 +1221,6 @@ enum RecoveryError {
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
     Rejected(RecoveryRejection),
-    NonUtf8WorktreeRoot,
-    InvalidCanonicalWorktreeRoot,
 }
 
 impl RecoveryError {
@@ -1242,13 +1240,13 @@ impl RecoveryError {
                 OutputEnvelope::invalid_input(command_verb, &error.to_string())
             },
             Self::Transaction(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
             Self::Rejected(RecoveryRejection::Replay(error)) => {
                 OutputEnvelope::replay_failure(command_verb, &error)
             },
             Self::Rejected(RecoveryRejection::EdgeReplay(error)) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
             Self::Rejected(
                 RecoveryRejection::IncursionIncidentAlreadyResolvedByDifferentCoordinationActor {
@@ -1269,23 +1267,15 @@ impl RecoveryError {
             Self::Rejected(rejection) => {
                 OutputEnvelope::invalid_input(command_verb, &rejection.message(reservation_id))
             },
-            Self::Io(error) => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
+            Self::Io(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
             Self::Config(error) => {
                 OutputEnvelope::ledger_error(command_verb, &LedgerError::Config(error))
             },
-            Self::Git(error) => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
+            Self::Git(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
             Self::Ledger(error)
             | Self::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
                 OutputEnvelope::ledger_error(command_verb, &error)
             },
-            Self::NonUtf8WorktreeRoot => OutputEnvelope::ledger_unreadable(
-                command_verb,
-                "the replacement worktree root is not UTF-8",
-            ),
-            Self::InvalidCanonicalWorktreeRoot => OutputEnvelope::ledger_unreadable(
-                command_verb,
-                "the replacement worktree root is not canonical",
-            ),
         }
     }
 }

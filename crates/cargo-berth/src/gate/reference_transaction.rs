@@ -468,10 +468,12 @@ fn committed_target_candidates<'transaction>(
     let gate_targets_path = worktree_context
         .ledger_directory()
         .join(GATE_TARGETS_FILE_NAME);
-    let gate_targets = match fs::read_to_string(gate_targets_path) {
+    let gate_targets = match fs::read_to_string(&gate_targets_path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(GateError::Ledger(LedgerError::Io(error))),
+        Err(error) => {
+            return Err(LedgerError::io("read the gate targets", &gate_targets_path, error).into());
+        },
     };
     Ok(updates
         .into_iter()
