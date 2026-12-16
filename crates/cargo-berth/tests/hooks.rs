@@ -1159,7 +1159,7 @@ fn path_normalization_preserves_scope_and_filesystem_parent_semantics() -> TestR
                 &output,
                 &format!(
                     "cannot find an existing ancestor of edit target {:?}",
-                    working_directory.join(path)
+                    working_directory.join(path).as_os_str()
                 ),
                 session,
             )?,
@@ -4219,7 +4219,7 @@ fn post_tool_use_on_an_unconfigured_repository_says_nothing() -> TestResult {
     assert_hook_output(&output, 0, b"", b"")
 }
 
-/// Check the summary and detail of each PostToolUse refusal.
+/// Check the summary and detail of each `PostToolUse` refusal.
 #[test]
 fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();

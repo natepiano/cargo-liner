@@ -258,19 +258,26 @@ fn resolve_named_edit_target(
 ) -> ResolvedEditTarget {
     if !edit_path.is_absolute() {
         return ResolvedEditTarget::Unresolved {
-            reason: format!("the edit target {edit_path:?} must be an absolute path"),
+            reason: format!(
+                "the edit target {:?} must be an absolute path",
+                edit_path.as_os_str()
+            ),
         };
     }
     let Ok(working_directory) = working_directory.resolve() else {
         return ResolvedEditTarget::Unresolved {
-            reason: format!("cannot read the hook process working directory for {edit_path:?}"),
+            reason: format!(
+                "cannot read the hook process working directory for {:?}",
+                edit_path.as_os_str()
+            ),
         };
     };
     let Ok(normalized_working_directory) = ledger::normalize_absolute_path(&working_directory)
     else {
         return ResolvedEditTarget::Unresolved {
             reason: format!(
-                "the hook working directory {working_directory:?} must be an absolute path"
+                "the hook working directory {:?} must be an absolute path",
+                working_directory.as_os_str()
             ),
         };
     };
@@ -282,7 +289,8 @@ fn resolve_named_edit_target(
         Err(error) => {
             return ResolvedEditTarget::Unresolved {
                 reason: format!(
-                    "cannot read the repository for hook working directory {working_directory:?}: {error}"
+                    "cannot read the repository for hook working directory {:?}: {error}",
+                    working_directory.as_os_str()
                 ),
             };
         },
@@ -354,25 +362,26 @@ fn place_in_repository(
     payload_edit_path: &Path,
     coordination_domain: &CoordinationDomain,
 ) -> ResolvedEditTarget {
-    let resolved_edit_path = match ledger::canonicalize_through_nearest_existing_ancestor(
-        payload_edit_path,
-    ) {
-        Ok(resolved_edit_path) => resolved_edit_path,
-        Err(AncestorCanonicalizationError::NoExistingAncestor) => {
-            return ResolvedEditTarget::Unresolved {
-                reason: format!(
-                    "cannot find an existing ancestor of edit target {payload_edit_path:?}"
-                ),
-            };
-        },
-        Err(AncestorCanonicalizationError::AncestorUnavailable) => {
-            return ResolvedEditTarget::Unresolved {
-                reason: format!(
-                    "cannot resolve the nearest existing ancestor of edit target {payload_edit_path:?}"
-                ),
-            };
-        },
-    };
+    let resolved_edit_path =
+        match ledger::canonicalize_through_nearest_existing_ancestor(payload_edit_path) {
+            Ok(resolved_edit_path) => resolved_edit_path,
+            Err(AncestorCanonicalizationError::NoExistingAncestor) => {
+                return ResolvedEditTarget::Unresolved {
+                    reason: format!(
+                        "cannot find an existing ancestor of edit target {:?}",
+                        payload_edit_path.as_os_str()
+                    ),
+                };
+            },
+            Err(AncestorCanonicalizationError::AncestorUnavailable) => {
+                return ResolvedEditTarget::Unresolved {
+                    reason: format!(
+                        "cannot resolve the nearest existing ancestor of edit target {:?}",
+                        payload_edit_path.as_os_str()
+                    ),
+                };
+            },
+        };
     resolved_edit_path
         .strip_prefix(&coordination_domain.repository_root)
         .map_or_else(
@@ -454,7 +463,8 @@ fn repository_relative_edit_target(
     let Some(repository_relative_path) = repository_relative_path.to_str() else {
         return ResolvedEditTarget::Unresolved {
             reason: format!(
-                "the repository-relative edit target {repository_relative_path:?} must be valid Unicode"
+                "the repository-relative edit target {:?} must be valid Unicode",
+                repository_relative_path.as_os_str()
             ),
         };
     };
