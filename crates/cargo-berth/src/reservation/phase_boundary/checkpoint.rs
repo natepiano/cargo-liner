@@ -591,7 +591,7 @@ pub(crate) fn later_claim_owns_suffix(
     })
 }
 
-fn prove_later_claim_bounds_suffix(
+pub(crate) fn prove_later_claim_bounds_suffix(
     repository_root: &Path,
     next: &Reservation,
     checkpoint: &GitObjectId,

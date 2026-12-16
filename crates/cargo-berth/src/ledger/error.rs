@@ -65,11 +65,13 @@ pub(crate) enum LedgerError {
     InvalidRepoInstanceId(InvalidUuidV7),
     /// The stored worktree identity is not a UUID-v7 value.
     InvalidWorktreeId(InvalidUuidV7),
-    /// A registered administrative directory did not prove the recorded holder identity.
+    /// The observed worktree ID differs from the recorded holder ID.
     WorktreeIdentityMismatch {
-        worktree: String,
-        holder:   WorktreeId,
+        observed_id: WorktreeId,
+        holder:      WorktreeId,
     },
+    /// A registered checkout did not prove the recorded holder identity.
+    WorktreeHolderUnverified { path: PathBuf, holder: WorktreeId },
     /// A journal event names a repository identity different from its ledger.
     RepositoryIdentityMismatch {
         recorded: RepoInstanceId,
@@ -156,12 +158,18 @@ impl Display for LedgerError {
             Self::InvalidWorktreeId(error) => {
                 write!(formatter, "invalid stored worktree identity: {error}")
             },
-            Self::WorktreeIdentityMismatch { worktree, holder } => {
-                write!(
-                    formatter,
-                    "worktree {worktree} does not match recorded holder {holder}"
-                )
-            },
+            Self::WorktreeIdentityMismatch {
+                observed_id,
+                holder,
+            } => write!(
+                formatter,
+                "observed worktree ID {observed_id} does not match recorded holder ID {holder}"
+            ),
+            Self::WorktreeHolderUnverified { path, holder } => write!(
+                formatter,
+                "cannot verify worktree at {} as recorded holder ID {holder}",
+                path.display()
+            ),
             Self::RepositoryIdentityMismatch { recorded, expected } => write!(
                 formatter,
                 "journal records repository instance {recorded}, but the ledger expects {expected}"
@@ -324,6 +332,31 @@ mod tests {
     use std::path::PathBuf;
 
     use super::LedgerError;
+    use crate::ids::WorktreeId;
+
+    #[test]
+    fn holder_validation_names_the_observed_id_or_worktree_path() {
+        let observed_id = WorktreeId::new();
+        let holder = WorktreeId::new();
+        let mismatch = LedgerError::WorktreeIdentityMismatch {
+            observed_id,
+            holder,
+        };
+        let unverified = LedgerError::WorktreeHolderUnverified {
+            path: PathBuf::from("/work/phase"),
+            holder,
+        };
+        assert_eq!(
+            mismatch.to_string(),
+            format!(
+                "observed worktree ID {observed_id} does not match recorded holder ID {holder}"
+            )
+        );
+        assert_eq!(
+            unverified.to_string(),
+            format!("cannot verify worktree at /work/phase as recorded holder ID {holder}")
+        );
+    }
 
     #[test]
     fn invalid_canonical_root_names_the_path() {

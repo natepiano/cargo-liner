@@ -90,9 +90,9 @@ pub(super) fn validate_same_owner(
         )
         || !matches!(observed.backlink, RegisteredWorktreeBacklink::Matches)
     {
-        return Err(LedgerError::WorktreeIdentityMismatch {
-            worktree: observed.context.repository_root().display().to_string(),
-            holder:   recorded.worktree,
+        return Err(LedgerError::WorktreeHolderUnverified {
+            path:   observed.context.repository_root().to_path_buf(),
+            holder: recorded.worktree,
         });
     }
     let root = observed.context.repository_root();

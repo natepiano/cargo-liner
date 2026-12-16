@@ -1114,10 +1114,11 @@ fn build_mixed_session_work(root: &Path, first_session: &str, second_session: &s
     repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
     let holder = repo.main_lane(CHECKPOINT_LANE);
     let first = claim_for_session(&holder, PHASE_PATH, first_session);
-    claim_for_session(&holder, PLAN_PATH, second_session);
+    let sibling = claim_for_session(&holder, PLAN_PATH, second_session);
     commit_plan_and_phase_work(&repo, &holder);
     let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     record_checkpoint_fixture(root, &repo, first, tip);
+    fs::write(root.join(SIBLING_PHASE_RESERVATION_ID), sibling).expect("sibling ID should write");
 }
 
 fn build_foreign_checkpoint_on_trunk_only(root: &Path) {

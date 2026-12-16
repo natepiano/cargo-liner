@@ -513,8 +513,8 @@ fn validated_drift_identity(
     if resolved_edit_authorization.worktree_id != worktree_id {
         return Err(DriftExecutionError::Ledger(
             LedgerError::WorktreeIdentityMismatch {
-                worktree: worktree_id.to_string(),
-                holder:   resolved_edit_authorization.worktree_id,
+                observed_id: worktree_id,
+                holder:      resolved_edit_authorization.worktree_id,
             },
         ));
     }

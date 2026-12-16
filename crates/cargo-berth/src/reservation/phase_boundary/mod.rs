@@ -8,3 +8,5 @@ pub(crate) use checkpoint::first_checkpoint_tip;
 pub(crate) use checkpoint::foreign_ranges_are_disjoint;
 pub(crate) use checkpoint::later_claim_owns_suffix;
 pub(crate) use checkpoint::later_holder_claims;
+#[cfg(test)]
+pub(crate) use checkpoint::prove_later_claim_bounds_suffix;

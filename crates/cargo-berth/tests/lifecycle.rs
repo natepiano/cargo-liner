@@ -5091,7 +5091,10 @@ mod merge_extent {
                 assert_first_release_checkpoints_fixture(GROUP_WITH_CRISS_CROSS_TRUNK_RENAME);
             });
             let phase_edit = scope.spawn(|| {
-                assert_first_release_refuses_fixture(GROUP_WITH_CRISS_CROSS_PHASE_EDIT_RENAME);
+                assert_first_release_refuses_merge_path(
+                    GROUP_WITH_CRISS_CROSS_PHASE_EDIT_RENAME,
+                    "other/a.rs",
+                );
             });
             trunk_only
                 .join()
@@ -5125,7 +5128,17 @@ mod merge_extent {
         } else {
             commit(&holder, "other.rs", "unclaimed work\n");
         }
-        assert_ambiguous_first_release(&repo, &id);
+        let path = if keeps_old_trunk_file {
+            "trunk.rs"
+        } else {
+            "other.rs"
+        };
+        let head = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        assert_ambiguous_first_release(
+            &repo,
+            &id,
+            &ambiguous_release_message(&id, &[(path, &head, None)]),
+        );
     }
 
     fn assert_first_release_refuses_a_trunk_sync_that_keeps_an_old_file() {
@@ -5143,8 +5156,13 @@ mod merge_extent {
                 "main",
             ],
         );
+        let merge = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         commit(&holder, "phase.rs", "phase checkpoint\n");
-        assert_ambiguous_first_release(&repo, &id);
+        assert_ambiguous_first_release(
+            &repo,
+            &id,
+            &ambiguous_release_message(&id, &[("integration.txt", &merge, None)]),
+        );
     }
 
     fn assert_first_release_refuses_an_indirect_trunk_import() {
@@ -5165,20 +5183,32 @@ mod merge_extent {
                 "indirect-trunk-import",
             ],
         );
+        let merge = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         commit(&holder, "src/phase.rs", "later phase work\n");
 
         let event_count = events(repo.root()).len();
         let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
-        let _ = assert_release_preserves_claim(&release, repo.root(), &id);
+        let expected = ambiguous_release_message(&id, &[("README.md", &merge, None)]);
+        let _ = assert_release_preserves_claim(&release, repo.root(), &id, &expected);
         assert_no_checkpoint_or_release_after(repo.root(), event_count);
     }
 
     fn assert_first_release_refuses_a_merge_that_discards_inherited_work() {
-        assert_first_release_refuses_fixture(LANE_WITH_INHERITED_MERGE_CONFLICT);
+        let (repo, id, checkpoint) = checkpoint_fixture(LANE_WITH_INHERITED_MERGE_CONFLICT);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let merge = repo.git_stdout(&holder, &["rev-parse", &format!("{checkpoint}^1")]);
+        let expected = ambiguous_release_message(
+            &id,
+            &[("README.md", &merge, None), ("README.md", &merge, None)],
+        );
+        let _ = first_release_ownership_response(&repo, &id, &expected);
     }
 
     fn assert_first_release_refuses_a_merge_that_renames_phase_work() {
-        assert_first_release_refuses_fixture(GROUP_WITH_PHASE_EDIT_RENAMED_BY_TRUNK);
+        assert_first_release_refuses_merge_path(
+            GROUP_WITH_PHASE_EDIT_RENAMED_BY_TRUNK,
+            "other/a.rs",
+        );
     }
 
     #[test]
@@ -5194,17 +5224,12 @@ mod merge_extent {
 
         let claims = [landing.as_str(), director.trim()];
         for id in claims {
-            let response = first_release_ownership_response(&repo, id);
-            assert_eq!(
-                response["message"],
-                format!(
-                    "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. \
-                     The checkpoint range shares unlanded commit {foreign_tip} with open reservation {foreign} \
-                     (tip {foreign_tip}). Create a new branch from `main` with only your own commits. \
-                     Abandon the old claims. For this claim, run \
-                     `cargo-berth release {id} --abandon --why 'Rebuilt on a new branch'`."
-                )
+            let expected = format!(
+                "{} {}",
+                ambiguous_release_message(id, &[]),
+                open_reservation_checkpoint_message(id, &foreign_tip, foreign),
             );
+            let response = first_release_ownership_response(&repo, id, &expected);
             assert_eq!(
                 response["payload"]["checkpoint_ownership"],
                 serde_json::json!([{
@@ -5230,8 +5255,8 @@ mod merge_extent {
         repo.git(&holder, &["add", "--", path]);
         repo.git(&holder, &["commit", "--quiet", "-m", "record extra work"]);
         let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-        let response = first_release_ownership_response(&repo, &id);
-        assert_ambiguous_release(&response, &id, [(path, commit.as_str(), None)]);
+        let expected = ambiguous_release_message(&id, &[(path, &commit, None)]);
+        let response = first_release_ownership_response(&repo, &id, &expected);
         let ownership = response["payload"]["checkpoint_ownership"]
             .as_array()
             .expect("unowned path evidence");
@@ -5262,7 +5287,15 @@ mod merge_extent {
             checkpoint_fixture(GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
         let ordinary_commit = repo.git_stdout(&holder, &["rev-parse", "HEAD^1"]);
-        let ownership = first_release_ownership_evidence(&repo, &id);
+        let expected = ambiguous_release_message(
+            &id,
+            &[
+                ("unclaimed.rs", &ordinary_commit, None),
+                ("conflict.rs", &checkpoint, None),
+                ("unclaimed.rs", &checkpoint, None),
+            ],
+        );
+        let ownership = first_release_ownership_evidence(&repo, &id, &expected);
         assert!(ownership.iter().all(|entry| entry["path"].is_string()));
         assert_reported_checkpoint_paths(
             &ownership,
@@ -5284,7 +5317,8 @@ mod merge_extent {
     }
 
     fn assert_first_release_reports_paths_and_foreign_work() {
-        let (repo, id, _) = checkpoint_fixture(GROUP_WITH_UNOWNED_AND_FOREIGN_CHECKPOINT_WORK);
+        let (repo, id, checkpoint) =
+            checkpoint_fixture(GROUP_WITH_UNOWNED_AND_FOREIGN_CHECKPOINT_WORK);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
         let conflict_commit = repo.git_stdout(
             &holder,
@@ -5298,7 +5332,20 @@ mod merge_extent {
         );
         let foreign_id = fs::read_to_string(repo.root().join(SIBLING_PHASE_RESERVATION_ID))
             .expect("the fixture should record the foreign reservation ID");
-        let mut response = first_release_ownership_response(&repo, &id);
+        let paths = [
+            ("unclaimed.rs", ordinary_commit.as_str(), None),
+            ("foreign.rs", foreign_commit.as_str(), None),
+            ("conflict.rs", conflict_commit.as_str(), None),
+            ("unclaimed.rs", conflict_commit.as_str(), None),
+            ("foreign.rs", checkpoint.as_str(), None),
+            ("unclaimed.rs", checkpoint.as_str(), None),
+        ];
+        let expected = format!(
+            "{} {}",
+            ambiguous_release_message(&id, &paths),
+            open_reservation_checkpoint_message(&id, &foreign_commit, foreign_id.trim()),
+        );
+        let mut response = first_release_ownership_response(&repo, &id, &expected);
         let Value::Array(ownership) = response["payload"]["checkpoint_ownership"].take() else {
             panic!("the refusal should report ownership evidence: {response}");
         };
@@ -5326,14 +5373,12 @@ mod merge_extent {
     }
 
     #[track_caller]
-    fn first_release_ownership_evidence(repo: &IntegrationRepository, id: &str) -> Vec<Value> {
-        let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let event_count = events(repo.root()).len();
-
-        let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
-        let mut response = assert_release_preserves_claim(&release, repo.root(), id);
-        assert_no_checkpoint_or_release_after(repo.root(), event_count);
-        assert_eq!(snapshot(&repo.board(), id)["lifecycle"]["stage"], "active");
+    fn first_release_ownership_evidence(
+        repo: &IntegrationRepository,
+        id: &str,
+        expected: &str,
+    ) -> Vec<Value> {
+        let mut response = first_release_ownership_response(repo, id, expected);
         let Value::Array(ownership) = response["payload"]["checkpoint_ownership"].take() else {
             panic!("the refusal should report ownership evidence: {response}");
         };
@@ -5341,12 +5386,16 @@ mod merge_extent {
     }
 
     #[track_caller]
-    fn first_release_ownership_response(repo: &IntegrationRepository, id: &str) -> Value {
+    fn first_release_ownership_response(
+        repo: &IntegrationRepository,
+        id: &str,
+        expected: &str,
+    ) -> Value {
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
         let event_count = events(repo.root()).len();
 
         let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
-        let response = assert_release_preserves_claim(&release, repo.root(), id);
+        let response = assert_release_preserves_claim(&release, repo.root(), id, expected);
         assert_no_checkpoint_or_release_after(repo.root(), event_count);
         assert_eq!(snapshot(&repo.board(), id)["lifecycle"]["stage"], "active");
         response
@@ -5380,46 +5429,34 @@ mod merge_extent {
     }
 
     #[track_caller]
-    fn assert_first_release_refuses_fixture(template: LedgerTemplate) {
-        let (repo, id, _) = checkpoint_fixture(template);
-        assert_first_release_refuses_active_claim(&repo, &id);
+    fn assert_first_release_refuses_merge_path(template: LedgerTemplate, path: &str) {
+        let (repo, id, checkpoint) = checkpoint_fixture(template);
+        let expected = ambiguous_release_message(&id, &[(path, &checkpoint, None)]);
+        let _ = first_release_ownership_response(&repo, &id, &expected);
     }
 
     #[track_caller]
-    fn assert_first_release_refuses_active_claim(repo: &IntegrationRepository, id: &str) {
-        let event_count = events(repo.root()).len();
-
-        assert_ambiguous_first_release(repo, id);
-        assert_no_checkpoint_or_release_after(repo.root(), event_count);
-        assert_eq!(snapshot(&repo.board(), id)["lifecycle"]["stage"], "active");
-    }
-
-    #[track_caller]
-    fn assert_ambiguous_first_release(repo: &IntegrationRepository, id: &str) {
+    fn assert_ambiguous_first_release(repo: &IntegrationRepository, id: &str, expected: &str) {
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
         let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
-        let _ = assert_release_preserves_claim(&release, repo.root(), id);
+        let _ = assert_release_preserves_claim(&release, repo.root(), id, expected);
     }
 
     #[track_caller]
-    fn assert_release_preserves_claim(release: &Output, root: &Path, id: &str) -> Value {
+    fn assert_release_preserves_claim(
+        release: &Output,
+        root: &Path,
+        id: &str,
+        expected: &str,
+    ) -> Value {
         let response = json(release);
         assert_eq!(release.status.code(), Some(5), "{response}");
         assert_eq!(response["payload"]["kind"], "no_facts");
+        assert_eq!(response["message"], expected);
         let findings = response["payload"]["checkpoint_ownership"]
             .as_array()
             .expect("the refusal should carry ownership evidence");
         assert!(!findings.is_empty(), "{response}");
-        if findings.iter().all(|finding| finding["path"].is_string()) {
-            let paths = findings.iter().map(|finding| {
-                (
-                    finding["path"].as_str().expect("unowned path"),
-                    finding["commit"].as_str().expect("unowned commit"),
-                    finding["reservation_id"].as_str(),
-                )
-            });
-            assert_ambiguous_release(&response, id, paths);
-        }
         assert!(events(root).iter().all(|event| {
             event["reservation_id"] != id
                 || !matches!(event["op"].as_str(), Some("checkpoint" | "release"))
@@ -5427,16 +5464,11 @@ mod merge_extent {
         response
     }
 
-    #[track_caller]
-    fn assert_ambiguous_release<'path>(
-        response: &Value,
-        id: &str,
-        paths: impl IntoIterator<Item = (&'path str, &'path str, Option<&'path str>)>,
-    ) {
+    fn ambiguous_release_message(id: &str, paths: &[(&str, &str, Option<&str>)]) -> String {
         let mut expected = format!(
             "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
         );
-        for (path, commit, owner) in paths {
+        for &(path, commit, owner) in paths {
             write!(
                 expected,
                 " Cannot prove ownership of path {path:?} in commit {commit}."
@@ -5447,7 +5479,23 @@ mod merge_extent {
                     .expect("append owner to expected refusal");
             }
         }
-        assert_eq!(response["message"], expected);
+        expected
+    }
+
+    fn open_reservation_checkpoint_message(id: &str, commit: &str, owner: &str) -> String {
+        format!(
+            "The checkpoint range shares unlanded commit {commit} with open reservation {owner} \
+             (tip {commit}). Create a new branch from `main` with only your own commits. \
+             Abandon the old claims. For this claim, run \
+             `cargo-berth release {id} --abandon --why 'Rebuilt on a new branch'`."
+        )
+    }
+
+    fn closed_reservation_checkpoint_message(id: &str, commit: &str, owner: &str) -> String {
+        format!(
+            "{} The checkpoint range shares unlanded commit {commit} with reservation {owner}.",
+            ambiguous_release_message(id, &[])
+        )
     }
 
     #[track_caller]
@@ -5519,7 +5567,11 @@ mod merge_extent {
                 let first = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
                 commit(&holder, "another.rs", "also unclaimed\n");
                 let second = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-                let ownership = first_release_ownership_evidence(&repo, &id);
+                let expected = ambiguous_release_message(
+                    &id,
+                    &[("other.rs", &first, None), ("another.rs", &second, None)],
+                );
+                let ownership = first_release_ownership_evidence(&repo, &id, &expected);
                 assert_reported_checkpoint_paths(
                     &ownership,
                     &id,
@@ -5530,8 +5582,15 @@ mod merge_extent {
                 );
             },
             || {
-                let (repo, id, _) = checkpoint_fixture(MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS);
-                assert_ambiguous_first_release(&repo, &id);
+                let (repo, id, checkpoint) =
+                    checkpoint_fixture(MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS);
+                let sibling = fs::read_to_string(repo.root().join(SIBLING_PHASE_RESERVATION_ID))
+                    .expect("sibling reservation ID should read");
+                let expected = ambiguous_release_message(
+                    &id,
+                    &[("plan.md", &checkpoint, Some(sibling.trim()))],
+                );
+                assert_ambiguous_first_release(&repo, &id, &expected);
                 assert_eq!(snapshot(&repo.board(), &id)["lifecycle"]["stage"], "active");
             },
         ];
@@ -5576,11 +5635,13 @@ mod merge_extent {
                     "src/extra.rs",
                     "work only the earlier claim covers\n",
                 );
+                let extra = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
                 repo.git(&holder, &["cherry-pick", &checkpoint]);
 
                 let event_count = events(repo.root()).len();
                 let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
-                let _ = assert_release_preserves_claim(&release, repo.root(), &id);
+                let expected = ambiguous_release_message(&id, &[("src/extra.rs", &extra, None)]);
+                let _ = assert_release_preserves_claim(&release, repo.root(), &id, &expected);
                 assert_no_checkpoint_or_release_after(repo.root(), event_count);
             });
             active
@@ -5636,8 +5697,9 @@ mod merge_extent {
         succeed(&berth(&holder, &["renew", &earlier, "--json"], FIRST_RUN));
         commit(&holder, "earlier.rs", "work of the later claim\n");
         let head = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let expected = ambiguous_release_message(&id, &[("earlier.rs", &head, Some(&earlier))]);
         assert_eq!(
-            first_release_ownership_evidence(&repo, &id),
+            first_release_ownership_evidence(&repo, &id, &expected),
             [serde_json::json!({
                 "path": "earlier.rs",
                 "check": "protected_by_other_work",
@@ -5857,9 +5919,12 @@ mod merge_extent {
     fn first_release_reports_a_shared_unlanded_kept_checkpoint() {
         let (repo, id, kept_tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT);
         let journal = events(repo.root());
-        let later = &journal[kept_release_index(&journal)]["reservation_id"];
+        let later = journal[kept_release_index(&journal)]["reservation_id"]
+            .as_str()
+            .expect("kept release should name its reservation");
+        let expected = closed_reservation_checkpoint_message(&id, &kept_tip, later);
         assert_eq!(
-            first_release_ownership_evidence(&repo, &id),
+            first_release_ownership_evidence(&repo, &id, &expected),
             [serde_json::json!({
                 "check": "foreign_work",
                 "commit": kept_tip,
@@ -6130,7 +6195,11 @@ mod merge_extent {
     #[test]
     fn first_release_refuses_a_foreign_checkpoint_unlanded_on_its_target() {
         let (repo, id, _) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
-        assert_ambiguous_first_release(&repo, &id);
+        let foreign = fs::read_to_string(repo.root().join(SIBLING_PHASE_RESERVATION_ID))
+            .expect("foreign reservation ID should read");
+        let tip = repo.git_stdout(repo.root(), &["rev-parse", "refs/heads/foreign-checkpoint"]);
+        let expected = closed_reservation_checkpoint_message(&id, &tip, foreign.trim());
+        assert_ambiguous_first_release(&repo, &id, &expected);
     }
 
     #[test]

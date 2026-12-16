@@ -374,20 +374,9 @@ fn place_in_repository(
     let resolved_edit_path =
         match ledger::canonicalize_through_nearest_existing_ancestor(payload_edit_path) {
             Ok(resolved_edit_path) => resolved_edit_path,
-            Err(AncestorCanonicalizationError::NoExistingAncestor(error)) => {
+            Err(error) => {
                 return ResolvedEditTarget::Unresolved {
-                    reason: format!(
-                        "cannot find an existing ancestor of edit target {}: {error}",
-                        quoted_hook_path(payload_edit_path)
-                    ),
-                };
-            },
-            Err(AncestorCanonicalizationError::AncestorUnavailable(error)) => {
-                return ResolvedEditTarget::Unresolved {
-                    reason: format!(
-                        "cannot resolve the nearest existing ancestor of edit target {}: {error}",
-                        quoted_hook_path(payload_edit_path)
-                    ),
+                    reason: edit_ancestor_failure(payload_edit_path, &error),
                 };
             },
         };
@@ -402,6 +391,21 @@ fn place_in_repository(
                 )
             },
         )
+}
+
+fn edit_ancestor_failure(path: &Path, error: &AncestorCanonicalizationError) -> String {
+    let (operation, cause) = match error {
+        AncestorCanonicalizationError::NoExistingAncestor(cause) => {
+            ("find an existing ancestor", cause)
+        },
+        AncestorCanonicalizationError::AncestorUnavailable(cause) => {
+            ("resolve the nearest existing ancestor", cause)
+        },
+    };
+    format!(
+        "cannot {operation} of edit target {}: {cause}",
+        quoted_hook_path(path)
+    )
 }
 
 /// Place an edit path that escaped the repository when canonicalized, using payload names.
@@ -646,4 +650,24 @@ fn write_stderr_line(detail: &str) {
     let mut standard_error = std::io::stderr().lock();
     std::mem::drop(standard_error.write_all(detail.as_bytes()));
     std::mem::drop(standard_error.write_all(b"\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Error;
+    use std::path::Path;
+
+    use super::edit_ancestor_failure;
+    use crate::ledger::AncestorCanonicalizationError;
+
+    #[test]
+    fn unavailable_edit_ancestor_names_the_path_and_filesystem_error() {
+        let error = AncestorCanonicalizationError::AncestorUnavailable(Error::other(
+            "ancestor disappeared",
+        ));
+        assert_eq!(
+            edit_ancestor_failure(Path::new("/work/new/target.rs"), &error),
+            "cannot resolve the nearest existing ancestor of edit target \"/work/new/target.rs\": ancestor disappeared"
+        );
+    }
 }
