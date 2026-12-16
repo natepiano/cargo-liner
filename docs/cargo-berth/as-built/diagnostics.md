@@ -4,7 +4,7 @@
 
 | Site | Missing information | Message now names |
 | --- | --- | --- |
-| `git/checkpoint_evidence.rs` | Git stderr had no limit. | The Git command and exit status. The stderr text uses at most 1,024 bytes, including the truncation marker. |
+| `git/checkpoint_evidence.rs` | Git stderr could expose credentials and had no limit. | The Git command and exit status. The diagnostic redacts URL credentials and limits stderr to 1,024 bytes, including the truncation marker. |
 | `git/paths.rs`, `revision_parents` | A failed Git query appeared as shared work. | The failed parent walk, the tip, and the Git diagnostic. |
 | `git/paths.rs`, `require_checkpoint_ancestry` | The message called the commits first and second. | The tip and the ancestor by object ID. |
 | `git/paths.rs`, `commit_range_touches_only` | A failed Git query appeared as a scope mismatch. | Both ends of the range and the Git diagnostic. |
@@ -58,7 +58,10 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 | `reconcile.rs`, `merge_extent.failure` | The unavailable integration target or holder worktree. The same failure text appears in the journal and board JSON. |
 | `worktree/liveness.rs` | The repository whose registry observer stopped or whose worktree list lacks a root. |
 
-General Git, checkpoint, and drift error messages limit Git stderr to 1,024 bytes, including the truncation marker.
+Cargo-berth redacts URL credentials in Git stderr before it writes diagnostic text.
+For HTTP and HTTPS URLs, it replaces all user-info before `@` with `***`.
+For SSH URLs and `user@host:path` forms, it keeps the user name and replaces a password with `***`.
+It preserves plain URLs and limits the redacted stderr to 1,024 bytes, including the truncation marker.
 
 ### Ledger and release failures
 

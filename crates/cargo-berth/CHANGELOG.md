@@ -45,8 +45,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Checkpoint, recovery, and forced integration refusals now name the failed
   operation and its inputs in the JSON `message` value. Reconciliation and
-  resnapshot report failed evidence reads on stderr. General Git, checkpoint,
-  and drift errors limit Git stderr to 1,024 bytes, including the truncation marker.
+  resnapshot report failed evidence reads on stderr. Git diagnostics redact HTTP
+  and HTTPS URL user-info and SSH passwords. They then limit stderr to 1,024
+  bytes, including the truncation marker.
 - Edit and post-tool-use hook refusals name the path and the filesystem error.
   The installed post-commit hook names the executable and its exit status when
   available. Ledger, gate, and worktree errors name the affected paths, IDs,
