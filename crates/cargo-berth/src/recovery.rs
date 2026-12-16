@@ -1409,13 +1409,14 @@ mod tests {
     use super::RecoveryRejection;
     use super::ReservationId;
     use super::ReservationReplayError;
+    use super::WorktreeId;
 
     #[test]
     fn recovery_refusals_name_the_reservation_and_recorded_holder() {
         let reservation: ReservationId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f"
             .parse()
             .expect("valid reservation");
-        let holder: crate::ids::WorktreeId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f"
+        let holder: WorktreeId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f"
             .parse()
             .expect("valid worktree");
         let path = "/recorded/holder".parse().expect("valid holder path");

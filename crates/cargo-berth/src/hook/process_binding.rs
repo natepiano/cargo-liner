@@ -3,6 +3,7 @@
 //! Both decisions are made from the raw payload before any repository work starts, and
 //! both are the same for every hook event, so the three event modules share them.
 
+use std::io::Error;
 use std::path::PathBuf;
 
 use crate::session;
@@ -40,7 +41,7 @@ pub(super) struct HookWorkingDirectoryUnavailable {
     /// The directory the payload named, in the words the payload named it.
     pub(super) working_directory: PathBuf,
     /// The error from entering the working directory.
-    pub(super) error:             std::io::Error,
+    pub(super) error:             Error,
 }
 
 impl HookWorkingDirectorySelection {

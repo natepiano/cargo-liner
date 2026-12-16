@@ -50,6 +50,7 @@ use crate::gate::rewrite_map::MappedPhaseInterval;
 use crate::gate::rewrite_map::PhaseRewriteMapping;
 use crate::git;
 use crate::git::CandidateHeadReachability;
+use crate::git::CheckpointRefusal;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::CommitTargetReachabilityObservation;
@@ -3441,7 +3442,7 @@ fn later_holder_settlement_extent(
         Ok(true) => Some(MergeExtent::Empty { key: key.clone() }),
         Ok(false) => None,
         Err(refusal) => {
-            if let git::CheckpointRefusal::UnavailableEvidence(evidence) = refusal {
+            if let CheckpointRefusal::UnavailableEvidence(evidence) = refusal {
                 let _ = writeln!(
                     std::io::stderr().lock(),
                     "cargo-berth kept the merge protection of reservation {}. {evidence}.",
@@ -6625,6 +6626,7 @@ mod tests {
     use crate::edge::RepositorySnapshot;
     use crate::edge::TargetObservation;
     use crate::gate::permit::PendingBranchRewriteMarker;
+    use crate::git::CheckpointRefusal;
     use crate::git::Reachability;
     use crate::git::ScopedPatchComparison;
     use crate::git::ScopedPatchComparison as Comparison;
@@ -6728,7 +6730,7 @@ mod tests {
                 fixture_git(root, &["add", "--all"])?;
                 fixture_git(root, &["commit", "--quiet", "-m", "add invalid path"])?;
                 let invalid_head = fixture_git(root, &["rev-parse", "HEAD"])?.parse()?;
-                let Err(crate::git::CheckpointRefusal::UnavailableEvidence(evidence)) =
+                let Err(CheckpointRefusal::UnavailableEvidence(evidence)) =
                     crate::reservation::phase_boundary::later_claim_owns_suffix(
                         root,
                         reservations.reservation(earlier_id)?,
@@ -6745,8 +6747,7 @@ mod tests {
                     "Cannot read the reservation scope for path \"bad\\xff.rs\": invalid utf-8 sequence of 1 bytes from index 3"
                 );
             } else {
-                let Err(crate::git::CheckpointRefusal::UnavailableEvidence(evidence)) = proof
-                else {
+                let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = proof else {
                     return Err("expected a claim boundary refusal".into());
                 };
                 assert_eq!(
