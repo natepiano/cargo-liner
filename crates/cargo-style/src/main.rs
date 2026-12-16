@@ -28,6 +28,7 @@ mod git_objects;
 mod history_reader;
 mod home_path;
 mod ledger_read;
+mod lint_records;
 mod machine_config;
 mod module_scan;
 mod module_sites;
@@ -88,6 +89,7 @@ enum ReaderCommand {
     Coverage(IntoIter<OsString>),
     Facts,
     Finding(IntoIter<OsString>),
+    LintRecords(IntoIter<OsString>),
     Next(IntoIter<OsString>),
     ProposalWithdrawal(IntoIter<OsString>),
     Queue(IntoIter<OsString>),
@@ -114,6 +116,9 @@ impl From<Vec<OsString>> for ReaderCommand {
             Some(argument) if argument == OsStr::new(FINDING_SUBCOMMAND) => {
                 Self::Finding(arguments)
             },
+            Some(argument) if argument == OsStr::new(lint_records::SUBCOMMAND) => {
+                Self::LintRecords(arguments)
+            },
             Some(argument) if argument == OsStr::new(next::SUBCOMMAND) => Self::Next(arguments),
             Some(argument) if argument == OsStr::new(proposal_withdrawal::SUBCOMMAND) => {
                 Self::ProposalWithdrawal(arguments)
@@ -136,6 +141,7 @@ impl From<Vec<OsString>> for ReaderCommand {
 fn main() -> ExitCode {
     match ReaderCommand::from(std::env::args_os().skip(1).collect::<Vec<_>>()) {
         ReaderCommand::Coverage(arguments) => return coverage::run(arguments),
+        ReaderCommand::LintRecords(arguments) => return lint_records::run(arguments),
         ReaderCommand::Next(arguments) => return stage_times::record(|| next::run(arguments)),
         ReaderCommand::ProposalWithdrawal(arguments) => return proposal_withdrawal::run(arguments),
         ReaderCommand::Queue(arguments) => return queue::run(arguments),

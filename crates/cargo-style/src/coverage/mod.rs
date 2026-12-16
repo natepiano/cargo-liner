@@ -38,7 +38,6 @@ use judgment::RepetitionTarget;
 use ledger::CoverageLedger;
 use ledger::StyleBranch;
 use lint::LintCoverage;
-use lint::LintTool;
 use membership::CellMembership;
 use membership::CoverageComponent;
 use membership::CoveredPath;
@@ -57,6 +56,7 @@ use summary::CellSummary;
 use summary::SummaryInputs;
 use summary::SummaryRequest;
 
+pub(crate) use self::lint::LintTool;
 pub(crate) use self::reply::Cell;
 pub(crate) use self::reply::CellState;
 use crate::constants::CHECKOUT_FLAG;
