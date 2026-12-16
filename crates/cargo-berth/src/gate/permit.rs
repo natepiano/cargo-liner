@@ -35,7 +35,6 @@ use crate::ledger::ForcedIntegrationReason;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
-use crate::ledger::LedgerError;
 use crate::ledger::LedgerTransactionError;
 use crate::ledger::PendingBypassMarkerId;
 use crate::ledger::SkippedIntegrationHoldSet;
@@ -63,7 +62,7 @@ pub(crate) struct AvailableForcedIntegrationPermit {
 }
 
 /// The outcome of trying to retain an environment-bypass audit fact.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(crate) enum EnvironmentBypassRetentionOutcome {
     /// The audit fact is durable in the append-only journal.
     Journalled,
@@ -72,7 +71,7 @@ pub(crate) enum EnvironmentBypassRetentionOutcome {
     /// The repository is not enrolled, so no shared audit destination applies.
     Unenrolled,
     /// The ref update was permitted, but neither durable audit destination accepted the fact.
-    Unrecorded,
+    Unrecorded { cause: String },
 }
 
 /// The shared marker schema used when an environment bypass cannot reach the journal.
@@ -247,8 +246,13 @@ pub(crate) fn record_environment_bypass(
     invocation_directory: &Path,
     action: BypassedAction,
 ) -> EnvironmentBypassRetentionOutcome {
-    let Ok(worktree_context) = WorktreeContext::discover(invocation_directory) else {
-        return EnvironmentBypassRetentionOutcome::Unrecorded;
+    let worktree_context = match WorktreeContext::discover(invocation_directory) {
+        Ok(context) => context,
+        Err(error) => {
+            return EnvironmentBypassRetentionOutcome::Unrecorded {
+                cause: error.to_string(),
+            };
+        },
     };
     match BerthConfig::read(&worktree_context.configuration_lookup()) {
         Ok(Enrollment::Unconfigured { .. }) => {
@@ -265,6 +269,7 @@ pub(crate) fn record_environment_bypass(
         BypassedAction::Editing => Ledger::open_from_discovered_worktree(&worktree_context),
     };
     let journalled = ledger
+        .map_err(LedgerTransactionError::from)
         .and_then(|ledger| {
             let journal_mutation_actor = journal_mutation_actor?;
             ledger
@@ -281,23 +286,17 @@ pub(crate) fn record_environment_bypass(
                     },
                 )
                 .map(|_| ())
-                .map_err(|error| match error {
-                    LedgerTransactionError::LedgerUnreadable(error) => error,
-                    LedgerTransactionError::LockContention
-                    | LedgerTransactionError::CorrectableInput(_)
-                    | LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-                        LedgerError::BypassAuditUnavailable
-                    },
-                })
-        })
-        .is_ok();
-    if journalled {
+        });
+    let Err(journal_error) = journalled else {
         return EnvironmentBypassRetentionOutcome::Journalled;
-    }
-    if write_pending_marker(worktree_context.common_git_directory(), action, cause).is_ok() {
-        EnvironmentBypassRetentionOutcome::PendingMarker
-    } else {
-        EnvironmentBypassRetentionOutcome::Unrecorded
+    };
+    match write_pending_marker(worktree_context.common_git_directory(), action, cause) {
+        Ok(()) => EnvironmentBypassRetentionOutcome::PendingMarker,
+        Err(marker_error) => EnvironmentBypassRetentionOutcome::Unrecorded {
+            cause: format!(
+                "Cannot write the bypass audit to the journal: {journal_error}. Cannot write a pending marker: {marker_error}"
+            ),
+        },
     }
 }
 

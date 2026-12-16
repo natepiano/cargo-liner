@@ -931,8 +931,8 @@ impl From<CoordinationIdentityValidationError> for DriftExecutionError {
             CoordinationIdentityValidationError::Rejected(rejection) => {
                 Self::CoordinationIdentity(rejection)
             },
-            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
-                Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot)
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot(path))
             },
         }
     }

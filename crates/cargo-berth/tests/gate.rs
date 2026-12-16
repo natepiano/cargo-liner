@@ -5265,6 +5265,17 @@ fn an_unrecorded_binary_bypass_warns_without_blocking_the_ref_update() {
     let diagnostic = String::from_utf8_lossy(&bypassed.stderr);
     assert!(diagnostic.contains("took the CARGO_BERTH_BYPASS=1 override"));
     assert!(diagnostic.contains("neither the journal nor a pending marker"));
+    assert!(
+        diagnostic.contains(&format!(
+            "no containing git worktree could be found for {}",
+            non_repository
+                .path()
+                .canonicalize()
+                .expect("canonical directory")
+                .display()
+        )),
+        "{diagnostic}"
+    );
     assert!(diagnostic.contains("ref transaction remains permitted"));
     assert!(diagnostic.contains("rerun cargo berth init"));
 }

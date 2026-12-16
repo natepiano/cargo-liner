@@ -26,7 +26,7 @@ pub(super) enum GateTransactionRejection {
     Git(GitError),
     PermitReplay(ForcedIntegrationPermitReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
     ReservationNotEntering(ReservationId),
     NoHoldToForce(ReservationId),
     MissingConstraintFact(MissingReadinessFact),
@@ -110,8 +110,8 @@ impl From<GateTransactionRejection> for GateError {
             GateTransactionRejection::CoordinationIdentity(coordination_identity_rejection) => {
                 Self::CoordinationIdentity(coordination_identity_rejection)
             },
-            GateTransactionRejection::InvalidCanonicalWorktreeRoot => {
-                Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot)
+            GateTransactionRejection::InvalidCanonicalWorktreeRoot(path) => {
+                Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot(path))
             },
             GateTransactionRejection::ReservationNotEntering(reservation_id) => {
                 Self::ReservationNotEntering(reservation_id)

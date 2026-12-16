@@ -792,7 +792,7 @@ pub(crate) enum CoordinationIdentityValidationError {
     /// The identity is stale or belongs to another worktree.
     Rejected(CoordinationIdentityRejection),
     /// The issuing worktree root cannot be represented by the canonical-root wire type.
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
 }
 
 impl Display for CoordinationIdentityValidationError {
@@ -801,9 +801,11 @@ impl Display for CoordinationIdentityValidationError {
             Self::Rejected(coordination_identity_rejection) => {
                 coordination_identity_rejection.fmt(formatter)
             },
-            Self::InvalidCanonicalWorktreeRoot => {
-                formatter.write_str("the issuing worktree root is not canonical absolute UTF-8")
-            },
+            Self::InvalidCanonicalWorktreeRoot(path) => write!(
+                formatter,
+                "issuing worktree root {} must be an absolute normalized UTF-8 path",
+                path.as_os_str().as_encoded_bytes().escape_ascii()
+            ),
         }
     }
 }
@@ -1071,12 +1073,12 @@ fn validate_marker(
 fn canonical_issuing_root(
     worktree_context: &WorktreeContext,
 ) -> Result<CanonicalWorktreeRoot, CoordinationIdentityValidationError> {
-    worktree_context
-        .repository_root()
-        .to_str()
-        .ok_or(CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot)?
-        .parse()
-        .map_err(|_| CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot)
+    let path = worktree_context.repository_root();
+    path.to_str()
+        .and_then(|root| root.parse().ok())
+        .ok_or_else(|| {
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path.to_path_buf())
+        })
 }
 
 /// Quote one word for `sh` so a printed command runs verbatim.

@@ -2418,10 +2418,10 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
         ) => BerthExit::Clear.into(),
         (
             EnvironmentBypassAuditBasis::ConfirmedTrunkReference,
-            EnvironmentBypassRetentionOutcome::Unrecorded,
+            EnvironmentBypassRetentionOutcome::Unrecorded { cause },
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override, but neither the journal nor a pending marker retained its audit fact. This ref transaction remains permitted. Restore repository write access, then rerun cargo berth init."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override, but neither the journal nor a pending marker retained its audit fact. {cause}. This ref transaction remains permitted. Restore repository write access, then rerun cargo berth init."
             ));
             BerthExit::LedgerUnreadable.into()
         },
@@ -2446,10 +2446,10 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
         },
         (
             EnvironmentBypassAuditBasis::UnconfirmedTrunkReference(input_error),
-            EnvironmentBypassRetentionOutcome::Unrecorded,
+            EnvironmentBypassRetentionOutcome::Unrecorded { cause },
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}, and neither the journal nor a pending marker retained the audit fact. The override could not be recorded here; this ref transaction remains permitted, and a marker is being left to report it later. Restore repository write access, then rerun cargo berth init."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}. Neither the journal nor a pending marker retained the audit fact. {cause}. This ref transaction remains permitted. Restore repository write access, then rerun cargo berth init."
             ));
             BerthExit::LedgerUnreadable.into()
         },

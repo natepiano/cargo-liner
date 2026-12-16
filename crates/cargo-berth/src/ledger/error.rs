@@ -12,6 +12,7 @@ use crate::config::ConfigError;
 use crate::edge::EdgeReplayError;
 use crate::git::GitError;
 use crate::ids::InvalidUuidV7;
+use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::reservation::ReservationReplayError;
 use crate::session::SessionIdentityStoreError;
@@ -37,7 +38,7 @@ pub(crate) enum LedgerError {
     /// The derived administrative locator did not satisfy the journal contract.
     InvalidAdministrativeLocator(String),
     /// A canonical worktree root could not be reconstructed during identity validation.
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
     /// Git could not locate the common administrative directory.
     Git(GitError),
     /// Ordinary filesystem access failed.
@@ -70,13 +71,14 @@ pub(crate) enum LedgerError {
         holder:   WorktreeId,
     },
     /// A journal event names a repository identity different from its ledger.
-    RepositoryIdentityMismatch,
+    RepositoryIdentityMismatch {
+        recorded: RepoInstanceId,
+        expected: RepoInstanceId,
+    },
     /// The projection counter can no longer advance.
     ProjectionGenerationExhausted,
     /// The journal size could not be represented by the public reinitialization result.
     JournalSizeUnrepresentable,
-    /// Best-effort bypass auditing could not wait for or encode the journal transaction.
-    BypassAuditUnavailable,
 }
 
 impl Display for LedgerError {
@@ -126,9 +128,11 @@ impl Display for LedgerError {
                     "invalid worktree administrative locator: {locator}"
                 )
             },
-            Self::InvalidCanonicalWorktreeRoot => {
-                formatter.write_str("a validated worktree root is not canonical absolute UTF-8")
-            },
+            Self::InvalidCanonicalWorktreeRoot(path) => write!(
+                formatter,
+                "worktree root {} must be an absolute normalized UTF-8 path",
+                path.as_os_str().as_encoded_bytes().escape_ascii()
+            ),
             Self::Git(error) => write!(formatter, "could not locate ledger: {error}"),
             Self::Io(error) => write!(formatter, "ledger I/O failed: {error}"),
             Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
@@ -158,17 +162,15 @@ impl Display for LedgerError {
                     "worktree {worktree} does not match recorded holder {holder}"
                 )
             },
-            Self::RepositoryIdentityMismatch => {
-                formatter.write_str("journal belongs to a different repository instance")
-            },
+            Self::RepositoryIdentityMismatch { recorded, expected } => write!(
+                formatter,
+                "journal records repository instance {recorded}, but the ledger expects {expected}"
+            ),
             Self::ProjectionGenerationExhausted => {
                 formatter.write_str("projection generation counter is exhausted")
             },
             Self::JournalSizeUnrepresentable => {
                 formatter.write_str("journal size cannot be represented for reinitialization")
-            },
-            Self::BypassAuditUnavailable => {
-                formatter.write_str("the bypass audit could not be journalled immediately")
             },
         }
     }
@@ -316,3 +318,19 @@ impl Display for CorrectableTransactionInput {
 }
 
 impl std::error::Error for CorrectableTransactionInput {}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::LedgerError;
+
+    #[test]
+    fn invalid_canonical_root_names_the_path() {
+        let error = LedgerError::InvalidCanonicalWorktreeRoot(PathBuf::from("/work/../phase"));
+        assert_eq!(
+            error.to_string(),
+            "worktree root /work/../phase must be an absolute normalized UTF-8 path"
+        );
+    }
+}

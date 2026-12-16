@@ -477,8 +477,8 @@ fn validate_gate_identity(
             CoordinationIdentityValidationError::Rejected(rejection) => {
                 GateTransactionRejection::CoordinationIdentity(rejection)
             },
-            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
-                GateTransactionRejection::InvalidCanonicalWorktreeRoot
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                GateTransactionRejection::InvalidCanonicalWorktreeRoot(path)
             },
         })
 }

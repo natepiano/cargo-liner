@@ -52,6 +52,9 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 | `ledger/error.rs` | The discovery directory, both administrative directories, the path that is not UTF-8, or the worktree and recorded holder. |
 | `gate/error.rs` | The directory where the reference-transaction hook ran. |
 | `git/error.rs` | The target whose history is empty. |
+| `ledger/identity.rs` | The journal's repository ID and the expected repository ID. |
+| `worktree/identity.rs` | The path that failed canonical root validation. |
+| `gate/permit.rs` | The journal and pending marker errors when both bypass audit writes fail. |
 | `reconcile.rs` | The unavailable integration target or holder worktree. |
 | `worktree/liveness.rs` | The repository whose registry observer stopped or whose worktree list lacks a root. |
 
@@ -59,9 +62,6 @@ The same 1,024-byte stderr limit applies to `GitError::CommandFailed` and checkp
 
 ### Next change
 
-- Carry the original path through canonical worktree root validation.
 - Add operation and path context to the generic ledger I/O error.
-- Carry the journal path through repository identity validation.
-- Keep the original transaction error when direct bypass auditing fails.
 - Carry a ledger path into generic unreadable-ledger output.
 - Keep the failed observation in the checkpoint and resnapshot results that report unavailable pending paths.

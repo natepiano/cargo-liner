@@ -514,29 +514,31 @@ fn refuse(reason: &str) -> ExitCode {
 }
 
 fn render_environment_bypass() -> ExitCode {
-    let retention = std::env::current_dir().map_or(
-        EnvironmentBypassRetentionOutcome::Unrecorded,
+    let retention = std::env::current_dir().map_or_else(
+        |error| EnvironmentBypassRetentionOutcome::Unrecorded {
+            cause: format!("Cannot read the hook process working directory: {error}"),
+        },
         |invocation_directory| {
             permit::record_environment_bypass(&invocation_directory, BypassedAction::Editing)
         },
     );
     let audit = match retention {
-        EnvironmentBypassRetentionOutcome::Journalled => "the bypass was recorded in the journal",
+        EnvironmentBypassRetentionOutcome::Journalled => {
+            "The journal records the bypass.".to_owned()
+        },
         EnvironmentBypassRetentionOutcome::PendingMarker => {
-            "a pending-bypass marker records it for the next journal write"
+            "A pending-bypass marker records it for the next journal write.".to_owned()
         },
         EnvironmentBypassRetentionOutcome::Unenrolled => {
-            "the repository is not enrolled, so nothing was recorded"
+            "The repository has no enrollment, so cargo-berth recorded nothing.".to_owned()
         },
-        EnvironmentBypassRetentionOutcome::Unrecorded => {
-            "the bypass could not be recorded; rerun cargo-berth init after restoring cargo-berth"
-        },
+        EnvironmentBypassRetentionOutcome::Unrecorded { cause } => format!(
+            "Cargo-berth could not record the bypass. {cause}. Restore repository write access, then rerun cargo-berth init."
+        ),
     };
     write_allow_notice(
         BYPASSED_SYSTEM_MESSAGE,
-        &format!(
-            "CARGO_BERTH_BYPASS=1 is set, so this write was allowed without a check; {audit}."
-        ),
+        &format!("CARGO_BERTH_BYPASS=1 allowed this write without a check. {audit}"),
     )
 }
 
