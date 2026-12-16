@@ -2474,6 +2474,7 @@ mod merge_extent {
     //! A claim protects the net branch merge and the live run's editing scope independently.
 
     use std::collections::BTreeSet;
+    use std::fmt::Write as _;
     use std::fs;
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
@@ -5168,7 +5169,7 @@ mod merge_extent {
 
         let event_count = events(repo.root()).len();
         let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
-        assert_ambiguous_release(&release, repo.root(), &id);
+        let _ = assert_release_preserves_claim(&release, repo.root(), &id);
         assert_no_checkpoint_or_release_after(repo.root(), event_count);
     }
 
@@ -5228,7 +5229,12 @@ mod merge_extent {
         write(&holder, path, "extra work\n");
         repo.git(&holder, &["add", "--", path]);
         repo.git(&holder, &["commit", "--quiet", "-m", "record extra work"]);
-        let ownership = first_release_ownership_evidence(&repo, &id);
+        let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let response = first_release_ownership_response(&repo, &id);
+        assert_ambiguous_release(&response, &id, [(path, commit.as_str(), None)]);
+        let ownership = response["payload"]["checkpoint_ownership"]
+            .as_array()
+            .expect("unowned path evidence");
         assert_eq!(ownership.len(), 1);
         assert_eq!(ownership[0]["path"], path);
         assert_eq!(
@@ -5325,11 +5331,9 @@ mod merge_extent {
         let event_count = events(repo.root()).len();
 
         let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
-        assert_ambiguous_release(&release, repo.root(), id);
+        let mut response = assert_release_preserves_claim(&release, repo.root(), id);
         assert_no_checkpoint_or_release_after(repo.root(), event_count);
         assert_eq!(snapshot(&repo.board(), id)["lifecycle"]["stage"], "active");
-
-        let mut response = json(&release);
         let Value::Array(ownership) = response["payload"]["checkpoint_ownership"].take() else {
             panic!("the refusal should report ownership evidence: {response}");
         };
@@ -5342,22 +5346,7 @@ mod merge_extent {
         let event_count = events(repo.root()).len();
 
         let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
-        let response = json(&release);
-        assert_eq!(release.status.code(), Some(5), "{response}");
-        assert_eq!(response["payload"]["kind"], "no_facts");
-        let opening = format!(
-            "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
-        );
-        assert!(
-            response["message"]
-                .as_str()
-                .is_some_and(|message| message.starts_with(&opening)),
-            "{response}"
-        );
-        assert!(events(repo.root()).iter().all(|event| {
-            event["reservation_id"] != id
-                || !matches!(event["op"].as_str(), Some("checkpoint" | "release"))
-        }));
+        let response = assert_release_preserves_claim(&release, repo.root(), id);
         assert_no_checkpoint_or_release_after(repo.root(), event_count);
         assert_eq!(snapshot(&repo.board(), id)["lifecycle"]["stage"], "active");
         response
@@ -5409,26 +5398,56 @@ mod merge_extent {
     fn assert_ambiguous_first_release(repo: &IntegrationRepository, id: &str) {
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
         let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
-        assert_ambiguous_release(&release, repo.root(), id);
+        let _ = assert_release_preserves_claim(&release, repo.root(), id);
     }
 
     #[track_caller]
-    fn assert_ambiguous_release(release: &Output, root: &Path, id: &str) {
+    fn assert_release_preserves_claim(release: &Output, root: &Path, id: &str) -> Value {
         let response = json(release);
         assert_eq!(release.status.code(), Some(5), "{response}");
         assert_eq!(response["payload"]["kind"], "no_facts");
-        let opening = format!(
-            "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
-        );
-        let message = response["message"].as_str().expect("refusal message");
-        assert!(
-            message.starts_with(&opening) && message.len() > opening.len(),
-            "{response}"
-        );
+        let findings = response["payload"]["checkpoint_ownership"]
+            .as_array()
+            .expect("the refusal should carry ownership evidence");
+        assert!(!findings.is_empty(), "{response}");
+        if findings.iter().all(|finding| finding["path"].is_string()) {
+            let paths = findings.iter().map(|finding| {
+                (
+                    finding["path"].as_str().expect("unowned path"),
+                    finding["commit"].as_str().expect("unowned commit"),
+                    finding["reservation_id"].as_str(),
+                )
+            });
+            assert_ambiguous_release(&response, id, paths);
+        }
         assert!(events(root).iter().all(|event| {
             event["reservation_id"] != id
                 || !matches!(event["op"].as_str(), Some("checkpoint" | "release"))
         }));
+        response
+    }
+
+    #[track_caller]
+    fn assert_ambiguous_release<'path>(
+        response: &Value,
+        id: &str,
+        paths: impl IntoIterator<Item = (&'path str, &'path str, Option<&'path str>)>,
+    ) {
+        let mut expected = format!(
+            "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
+        );
+        for (path, commit, owner) in paths {
+            write!(
+                expected,
+                " Cannot prove ownership of path {path:?} in commit {commit}."
+            )
+            .expect("append path to expected refusal");
+            if let Some(owner) = owner {
+                write!(expected, " Reservation {owner} protects this path.")
+                    .expect("append owner to expected refusal");
+            }
+        }
+        assert_eq!(response["message"], expected);
     }
 
     #[track_caller]
@@ -5561,7 +5580,7 @@ mod merge_extent {
 
                 let event_count = events(repo.root()).len();
                 let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
-                assert_ambiguous_release(&release, repo.root(), &id);
+                let _ = assert_release_preserves_claim(&release, repo.root(), &id);
                 assert_no_checkpoint_or_release_after(repo.root(), event_count);
             });
             active

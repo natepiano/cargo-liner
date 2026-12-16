@@ -4,6 +4,7 @@
 //! [`Output`]. `completed_git_command` is the boundary between them, so it lives
 //! beside the error it produces rather than beside any one caller.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -94,7 +95,7 @@ pub(crate) enum GitError {
     /// A path-limited first-parent walk returned a commit absent from the full walk.
     ScopedCommitMissingFromTargetWalk { commit: GitObjectId },
     /// A target-history read completed without identifying its requested tip.
-    MissingTargetCommitHistory,
+    MissingTargetCommitHistory { target: String },
     /// No object resolves from a required commit expression.
     MissingCommitExpression { expression: String },
     /// More than one object matches a required commit expression.
@@ -110,6 +111,17 @@ pub(crate) enum GitError {
     ScopedPatchWorkerPanicked { activity: &'static str },
 }
 
+pub(super) fn bounded_git_stderr(stderr: &str) -> Cow<'_, str> {
+    const STDERR_LIMIT: usize = 1024;
+    const TRUNCATED: &str = " [stderr truncated]";
+
+    if stderr.len() <= STDERR_LIMIT {
+        return Cow::Borrowed(stderr);
+    }
+    let end = stderr.floor_char_boundary(STDERR_LIMIT - TRUNCATED.len());
+    Cow::Owned(format!("{}{TRUNCATED}", &stderr[..end]))
+}
+
 impl Display for GitError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -120,7 +132,11 @@ impl Display for GitError {
             } => write!(formatter, "could not {activity}: {diagnostic}"),
             Self::Io(error) => write!(formatter, "could not run git: {error}"),
             Self::CommandFailed { command, stderr } => {
-                write!(formatter, "git {command} failed: {stderr}")
+                write!(
+                    formatter,
+                    "git {command} failed: {}",
+                    bounded_git_stderr(stderr)
+                )
             },
             Self::LockRefused(lock) => Display::fmt(lock, formatter),
             Self::InvalidOutput(error) => {
@@ -169,8 +185,11 @@ impl Display for GitError {
                 formatter,
                 "git returned scoped commit {commit} outside the target's first-parent walk"
             ),
-            Self::MissingTargetCommitHistory => {
-                formatter.write_str("git returned an empty target commit history")
+            Self::MissingTargetCommitHistory { target } => {
+                write!(
+                    formatter,
+                    "git returned an empty commit history for target {target}"
+                )
             },
             Self::MissingCommitExpression { expression } => {
                 write!(
@@ -398,6 +417,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::MetadataExt as _;
 
+    use super::GitError;
     #[cfg(target_os = "linux")]
     use super::GitLockHolders;
     #[cfg(target_os = "linux")]
@@ -406,6 +426,30 @@ mod tests {
     use crate::git::RetentionMaintenance;
     use crate::output::CommandVerb;
     use crate::output::PostToolUseRendering;
+
+    #[test]
+    fn command_failure_bounds_stderr_at_a_character_boundary() {
+        let prefix = "a".repeat(1004);
+        let error = GitError::CommandFailed {
+            command: "merge-tree",
+            stderr:  format!("{prefix}雪{}", "tail".repeat(12)),
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("git merge-tree failed: {prefix} [stderr truncated]")
+        );
+    }
+
+    #[test]
+    fn empty_target_history_names_the_target() {
+        assert_eq!(
+            GitError::MissingTargetCommitHistory {
+                target: "refs/heads/landing".to_owned(),
+            }
+            .to_string(),
+            "git returned an empty commit history for target refs/heads/landing",
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

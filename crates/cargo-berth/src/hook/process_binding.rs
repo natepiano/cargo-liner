@@ -3,6 +3,7 @@
 //! Both decisions are made from the raw payload before any repository work starts, and
 //! both are the same for every hook event, so the three event modules share them.
 
+use std::io;
 use std::io::Error;
 use std::path::PathBuf;
 
@@ -27,12 +28,6 @@ pub(super) enum HarnessSessionIdentityAvailability {
     Unusable,
 }
 
-/// A hook could not establish the directory whose repository owns its answer.
-pub(super) enum HookWorkingDirectoryResolutionError {
-    /// The payload named no directory and this process has no readable current directory.
-    CurrentProcessUnavailable,
-}
-
 /// A hook could not enter the directory the payload named for its answer.
 ///
 /// Only a payload-supplied directory can fail: a payload that names none leaves this
@@ -53,11 +48,10 @@ impl HookWorkingDirectorySelection {
             })
     }
 
-    pub(super) fn resolve(&self) -> Result<PathBuf, HookWorkingDirectoryResolutionError> {
+    pub(super) fn resolve(&self) -> io::Result<PathBuf> {
         match self {
             Self::PayloadSupplied(working_directory) => Ok(working_directory.clone()),
-            Self::CurrentProcess => std::env::current_dir()
-                .map_err(|_| HookWorkingDirectoryResolutionError::CurrentProcessUnavailable),
+            Self::CurrentProcess => std::env::current_dir(),
         }
     }
 

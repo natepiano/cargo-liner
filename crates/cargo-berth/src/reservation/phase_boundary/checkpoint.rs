@@ -579,7 +579,13 @@ pub(crate) fn later_claim_owns_suffix(
     head: &GitObjectId,
     path_case: PathCase,
 ) -> Result<bool, CheckpointRefusal> {
-    prove_later_claim_bounds_suffix(repository_root, next, checkpoint, head)?;
+    if observed_claim_head(next) != checkpoint
+        || checkpoint == head
+        || !git::checkpoint_ancestry(repository_root, checkpoint, head)?
+        || !git::checkpoint_ancestry(repository_root, head, claim_end(next, head))?
+    {
+        return Ok(false);
+    }
     range_touches_only(repository_root, checkpoint, head, |scope| {
         owns_scope(next, scope, path_case) && !overlaps_scope(reservation, scope, path_case)
     })

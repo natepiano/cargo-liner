@@ -270,13 +270,16 @@ fn resolve_named_edit_target(
             ),
         };
     }
-    let Ok(working_directory) = working_directory.resolve() else {
-        return ResolvedEditTarget::Unresolved {
-            reason: format!(
-                "cannot read the hook process working directory for {}",
-                quoted_hook_path(edit_path)
-            ),
-        };
+    let working_directory = match working_directory.resolve() {
+        Ok(directory) => directory,
+        Err(error) => {
+            return ResolvedEditTarget::Unresolved {
+                reason: format!(
+                    "cannot read the hook process working directory for {}: {error}",
+                    quoted_hook_path(edit_path)
+                ),
+            };
+        },
     };
     let Ok(normalized_working_directory) = ledger::normalize_absolute_path(&working_directory)
     else {
@@ -289,7 +292,7 @@ fn resolve_named_edit_target(
     };
     let worktree_context = match WorktreeContext::discover(&normalized_working_directory) {
         Ok(worktree_context) => worktree_context,
-        Err(LedgerError::RepositoryNotFound) => {
+        Err(LedgerError::RepositoryNotFound(_)) => {
             return ResolvedEditTarget::OutsideCoordinationDomain;
         },
         Err(error) => {
@@ -371,18 +374,18 @@ fn place_in_repository(
     let resolved_edit_path =
         match ledger::canonicalize_through_nearest_existing_ancestor(payload_edit_path) {
             Ok(resolved_edit_path) => resolved_edit_path,
-            Err(AncestorCanonicalizationError::NoExistingAncestor) => {
+            Err(AncestorCanonicalizationError::NoExistingAncestor(error)) => {
                 return ResolvedEditTarget::Unresolved {
                     reason: format!(
-                        "cannot find an existing ancestor of edit target {}",
+                        "cannot find an existing ancestor of edit target {}: {error}",
                         quoted_hook_path(payload_edit_path)
                     ),
                 };
             },
-            Err(AncestorCanonicalizationError::AncestorUnavailable) => {
+            Err(AncestorCanonicalizationError::AncestorUnavailable(error)) => {
                 return ResolvedEditTarget::Unresolved {
                     reason: format!(
-                        "cannot resolve the nearest existing ancestor of edit target {}",
+                        "cannot resolve the nearest existing ancestor of edit target {}: {error}",
                         quoted_hook_path(payload_edit_path)
                     ),
                 };

@@ -3,7 +3,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::io::Write as _;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -1029,19 +1029,13 @@ fn resnapshot_operation(
                     .iter()
                     .any(|scope| scope.overlaps(&file_scope, path_case)))
         });
-    match proof {
-        Ok(true) => {},
-        Ok(false) => return None,
-        Err(refusal) => {
-            if let CheckpointRefusal::UnavailableEvidence(evidence) = refusal {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "cargo-berth kept protected tip {protected_tip} for reservation {}. {evidence}.",
-                    reservation.id(),
-                );
-            }
-            return None;
-        },
+    if !resnapshot_paths_are_owned(
+        proof,
+        reservation.id(),
+        protected_tip,
+        &mut std::io::stderr(),
+    ) {
+        return None;
     }
     if !reservation::phase_boundary::foreign_ranges_are_disjoint(
         repository,
@@ -1074,6 +1068,21 @@ fn resnapshot_operation(
         reservation_id,
         replacement_tip,
     ))
+}
+
+fn resnapshot_paths_are_owned(
+    proof: Result<bool, CheckpointRefusal>,
+    reservation_id: ReservationId,
+    protected_tip: &ProtectedReservationTip,
+    diagnostic: &mut impl Write,
+) -> bool {
+    if let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = &proof {
+        let _ = writeln!(
+            diagnostic,
+            "cargo-berth kept protected tip {protected_tip} for reservation {reservation_id}. {evidence}."
+        );
+    }
+    matches!(proof, Ok(true))
 }
 
 fn released_evidence_operation(
@@ -1729,6 +1738,7 @@ mod tests {
     use super::ReleasePendingPaths;
     use super::ReleaseRetentionPlan;
     use super::integrated_release_operation;
+    use super::resnapshot_paths_are_owned;
     use super::revalidate_integrated_evidence;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::Reachability;
@@ -1747,6 +1757,38 @@ mod tests {
     use crate::reservation::ReleaseDisposition;
     use crate::reservation::RewrittenIntegrationTrunkCommit;
     use crate::session::SessionIdentityMappingPublication;
+
+    #[test]
+    fn resnapshot_warns_only_when_the_path_proof_fails() -> Result<(), Box<dyn Error>> {
+        let reservation: ReservationId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f".parse()?;
+        let tip: ProtectedReservationTip = "2222222222222222222222222222222222222222".parse()?;
+        let mut diagnostic = Vec::new();
+        assert!(!resnapshot_paths_are_owned(
+            Ok(false),
+            reservation,
+            &tip,
+            &mut diagnostic
+        ));
+        assert!(diagnostic.is_empty());
+
+        let refusal = CheckpointEvidenceStep::PathScope.refusal(
+            r#""bad\xff.rs""#,
+            "invalid utf-8 sequence of 1 bytes from index 3",
+        );
+        assert!(!resnapshot_paths_are_owned(
+            Err(refusal),
+            reservation,
+            &tip,
+            &mut diagnostic
+        ));
+        assert_eq!(
+            String::from_utf8(diagnostic)?,
+            format!(
+                "cargo-berth kept protected tip {tip} for reservation {reservation}. Cannot read the reservation scope for path \"bad\\xff.rs\": invalid utf-8 sequence of 1 bytes from index 3.\n"
+            ),
+        );
+        Ok(())
+    }
 
     macro_rules! checkpoint_evidence_message {
         ($test:ident, $step:ident, $subject:literal, $diagnostic:literal, $opening:literal) => {

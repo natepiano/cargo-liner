@@ -1361,7 +1361,9 @@ fn target_commit_history(
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().next())
-        .ok_or(GitError::MissingTargetCommitHistory)?
+        .ok_or_else(|| GitError::MissingTargetCommitHistory {
+            target: target_expression.to_owned(),
+        })?
         .parse()
         .map_err(GitError::InvalidObjectId)?;
     let graph = CommitAncestryGraph::try_from(output_text.as_str())?;

@@ -12,6 +12,7 @@ use crate::config::ConfigError;
 use crate::edge::EdgeReplayError;
 use crate::git::GitError;
 use crate::ids::InvalidUuidV7;
+use crate::ids::WorktreeId;
 use crate::reservation::ReservationReplayError;
 use crate::session::SessionIdentityStoreError;
 
@@ -21,15 +22,18 @@ pub(crate) enum LedgerError {
     /// The shared ledger has not been initialized for this repository.
     NotInitialized,
     /// No containing `.git` directory or file was found by filesystem traversal.
-    RepositoryNotFound,
+    RepositoryNotFound(PathBuf),
     /// A `.git` file did not contain a usable `gitdir:` locator.
     InvalidGitDirectoryFile(PathBuf),
     /// A linked-worktree administrative directory had no valid common-directory locator.
     InvalidCommonDirectoryFile(PathBuf),
     /// A linked-worktree administrative directory was outside the common git directory.
-    AdministrativeDirectoryOutsideCommonGitDirectory,
+    AdministrativeDirectoryOutsideCommonGitDirectory {
+        administrative: PathBuf,
+        common:         PathBuf,
+    },
     /// A discovered administrative path was not UTF-8.
-    NonUtf8AdministrativePath,
+    NonUtf8GitPath(PathBuf),
     /// The derived administrative locator did not satisfy the journal contract.
     InvalidAdministrativeLocator(String),
     /// A canonical worktree root could not be reconstructed during identity validation.
@@ -61,7 +65,10 @@ pub(crate) enum LedgerError {
     /// The stored worktree identity is not a UUID-v7 value.
     InvalidWorktreeId(InvalidUuidV7),
     /// A registered administrative directory did not prove the recorded holder identity.
-    WorktreeIdentityMismatch,
+    WorktreeIdentityMismatch {
+        worktree: String,
+        holder:   WorktreeId,
+    },
     /// A journal event names a repository identity different from its ledger.
     RepositoryIdentityMismatch,
     /// The projection counter can no longer advance.
@@ -78,8 +85,12 @@ impl Display for LedgerError {
             Self::NotInitialized => formatter.write_str(
                 "the cargo-berth ledger is not initialized; run cargo-berth init and retry",
             ),
-            Self::RepositoryNotFound => {
-                formatter.write_str("no containing git worktree could be found")
+            Self::RepositoryNotFound(directory) => {
+                write!(
+                    formatter,
+                    "no containing git worktree could be found for {}",
+                    directory.display()
+                )
             },
             Self::InvalidGitDirectoryFile(path) => {
                 write!(
@@ -93,11 +104,21 @@ impl Display for LedgerError {
                 "Worktree file {} has no common directory locator.",
                 path.display(),
             ),
-            Self::AdministrativeDirectoryOutsideCommonGitDirectory => formatter.write_str(
-                "the worktree administrative directory is outside the common git directory",
+            Self::AdministrativeDirectoryOutsideCommonGitDirectory {
+                administrative,
+                common,
+            } => write!(
+                formatter,
+                "worktree administrative directory {} is outside common git directory {}",
+                administrative.display(),
+                common.display(),
             ),
-            Self::NonUtf8AdministrativePath => {
-                formatter.write_str("a discovered git administrative path is not UTF-8")
+            Self::NonUtf8GitPath(path) => {
+                write!(
+                    formatter,
+                    "Git path {} is not UTF-8",
+                    path.as_os_str().as_encoded_bytes().escape_ascii()
+                )
             },
             Self::InvalidAdministrativeLocator(locator) => {
                 write!(
@@ -131,8 +152,12 @@ impl Display for LedgerError {
             Self::InvalidWorktreeId(error) => {
                 write!(formatter, "invalid stored worktree identity: {error}")
             },
-            Self::WorktreeIdentityMismatch => formatter
-                .write_str("registered worktree identity does not match the recorded holder"),
+            Self::WorktreeIdentityMismatch { worktree, holder } => {
+                write!(
+                    formatter,
+                    "worktree {worktree} does not match recorded holder {holder}"
+                )
+            },
             Self::RepositoryIdentityMismatch => {
                 formatter.write_str("journal belongs to a different repository instance")
             },

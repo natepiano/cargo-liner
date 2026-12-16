@@ -2520,9 +2520,9 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
             ));
             BerthExit::BlockedByContention.into()
         },
-        GateError::HookReportedNoIssuingDirectory => {
+        error @ GateError::HookReportedNoIssuingDirectory(_) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate refused this ref transaction because the managed reference-transaction hook did not report the issuing worktree. Run cargo-berth init to reinstall the hook, then retry the git command. To proceed immediately, rerun the git command with CARGO_BERTH_BYPASS=1."
+                "cargo-berth trunk gate refused this ref transaction because {error}. Run cargo-berth init to reinstall the hook, then retry the git command. To proceed immediately, rerun the git command with CARGO_BERTH_BYPASS=1."
             ));
             BerthExit::UsageError.into()
         },

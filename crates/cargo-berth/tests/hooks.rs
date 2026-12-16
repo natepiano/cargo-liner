@@ -1158,7 +1158,7 @@ fn path_normalization_preserves_scope_and_filesystem_parent_semantics() -> TestR
             NormalizedEdit::Unresolvable => assert_refusal_states(
                 &output,
                 &format!(
-                    "cannot find an existing ancestor of edit target {:?}",
+                    "cannot find an existing ancestor of edit target {:?}: No such file or directory (os error 2)",
                     working_directory.join(path).as_os_str()
                 ),
                 session,
@@ -1174,6 +1174,41 @@ fn path_normalization_preserves_scope_and_filesystem_parent_semantics() -> TestR
         }),
     )?;
     assert_hook_output(&outside_edit, 0, b"", b"")
+}
+
+#[test]
+fn pre_tool_use_names_the_edit_when_the_process_directory_disappears() -> TestResult {
+    let directory = TempDir::new()?;
+    let removed = directory.path().join("removed");
+    fs::create_dir(&removed)?;
+    let edit = directory.path().join("target.rs");
+    let payload = serde_json::json!({
+        "tool_name": "Edit",
+        "tool_input": {"file_path": edit},
+        "session_id": "missing-directory-session",
+    });
+    let input = directory.path().join("payload.json");
+    fs::write(&input, serde_json::to_vec(&payload)?)?;
+    let output = Command::new("sh")
+        .args([
+            "-c",
+            r#"rmdir "$PWD" && exec "$1" hook pre-tool-use"#,
+            "sh",
+            BERTH_EXECUTABLE,
+        ])
+        .current_dir(&removed)
+        .env_remove("CARGO_BERTH_BYPASS")
+        .stdin(Stdio::from(File::open(input)?))
+        .output()?;
+
+    assert_refusal_states(
+        &output,
+        &format!(
+            "cannot read the hook process working directory for {:?}: No such file or directory (os error 2)",
+            edit.as_os_str(),
+        ),
+        "a removed process directory",
+    )
 }
 
 #[test]
@@ -1577,10 +1612,13 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
         .env_remove("CARGO_BERTH_SESSION_ID")
         .env("GIT_CEILING_DIRECTORIES", ceiling)
         .output()?;
-    let stated = String::from_utf8(by_hand.stdout)?;
-    assert!(
-        stated.contains("no containing git worktree could be found"),
-        "a direct caller still reads the failure: {stated}"
+    let stated: Value = serde_json::from_slice(&by_hand.stdout)?;
+    assert_eq!(
+        stated["message"],
+        format!(
+            "The reservation ledger could not be read: no containing git worktree could be found for {}",
+            outside.path().canonicalize()?.display(),
+        )
     );
 
     Ok(())

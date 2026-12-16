@@ -43,6 +43,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Checkpoint, recovery, and forced integration refusals now name the failed
+  operation and its inputs in the JSON `message` value. Reconciliation and
+  resnapshot report failed evidence reads on stderr. The installed post-commit
+  hook names the executable and, when available, its exit status.
+
 - Ambiguous edit refusals list the sessions mapped to each candidate phase reservation, so the director can select its phase without a lookup.
 - Incomplete overlap answers name the holders left unanswered and print the complete claim to retry; mixed ordering flags leave the remaining direction to choose, and overrides explain how to narrow the scopes.
 - Blocked `check` and `claim` messages name each holder's coordination run beside its reservation id, making the holder distinct from the requester.

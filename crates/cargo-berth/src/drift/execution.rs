@@ -512,7 +512,10 @@ fn validated_drift_identity(
     let resolved_edit_authorization = identity_validation.resolved_edit_authorization();
     if resolved_edit_authorization.worktree_id != worktree_id {
         return Err(DriftExecutionError::Ledger(
-            LedgerError::WorktreeIdentityMismatch,
+            LedgerError::WorktreeIdentityMismatch {
+                worktree: worktree_id.to_string(),
+                holder:   resolved_edit_authorization.worktree_id,
+            },
         ));
     }
     coordination_identity::validate_coordination_identity(reservations, identity_validation)?;

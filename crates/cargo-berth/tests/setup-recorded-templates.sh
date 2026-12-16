@@ -48,8 +48,15 @@ TMPDIR=$(cd -P -- "$CARGO_BERTH_FIXTURE_ROOT/private" && pwd -P)
 TMP=$TMPDIR TEMP=$TMPDIR
 export CARGO_BERTH_FIXTURE_ROOT TMPDIR TMP TEMP
 fixture_home=$(mktemp -d "$TMPDIR/home-XXXXXXXXXX")
-trap 'rmdir "$fixture_home"' EXIT
-HOME=$fixture_home XDG_CONFIG_HOME=$fixture_home GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-export HOME XDG_CONFIG_HOME GIT_CONFIG_NOSYSTEM GIT_CONFIG_GLOBAL
-unset GIT_CONFIG GIT_CONFIG_SYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
+cleanup_home() {
+    local builder_status=$1
+    if ! rmdir "$fixture_home" && [ "$builder_status" -eq 0 ]; then
+        builder_status=1
+    fi
+    exit "$builder_status"
+}
+trap 'cleanup_home "$?"' EXIT
+HOME=$fixture_home XDG_CONFIG_HOME=$fixture_home
+export HOME XDG_CONFIG_HOME
+unset GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CONFIG_NOSYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 "$builder"

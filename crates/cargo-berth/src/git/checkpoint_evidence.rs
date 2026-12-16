@@ -7,6 +7,7 @@ use std::io;
 use std::process::ExitStatus;
 use std::process::Output;
 
+use super::error;
 use super::paths::CheckpointRefusal;
 
 /// The checkpoint operation that could not use its input.
@@ -111,9 +112,6 @@ impl Display for CheckpointEvidence {
 }
 
 fn git_exit_diagnostic(command: &str, status: ExitStatus, stderr: &[u8]) -> String {
-    const STDERR_LIMIT: usize = 1024;
-    const TRUNCATED: &str = " [stderr truncated]";
-
     let exit = status.code().map_or_else(
         || format!("stopped with {status}"),
         |code| format!("exited {code}"),
@@ -122,11 +120,11 @@ fn git_exit_diagnostic(command: &str, status: ExitStatus, stderr: &[u8]) -> Stri
     let stderr = stderr.trim();
     if stderr.is_empty() {
         format!("git {command} {exit}")
-    } else if stderr.len() > STDERR_LIMIT {
-        let end = stderr.floor_char_boundary(STDERR_LIMIT - TRUNCATED.len());
-        format!("git {command} {exit}: {}{TRUNCATED}", &stderr[..end])
     } else {
-        format!("git {command} {exit}: {stderr}")
+        format!(
+            "git {command} {exit}: {}",
+            error::bounded_git_stderr(stderr)
+        )
     }
 }
 

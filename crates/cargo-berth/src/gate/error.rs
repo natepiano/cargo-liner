@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use super::permit::ForcedIntegrationPermitReplayError;
 use crate::config::ConfigError;
@@ -45,7 +46,7 @@ pub(crate) enum GateError {
     ReservationNotEntering(ReservationId),
     NoHoldToForce(ReservationId),
     MissingConstraintFact(MissingReadinessFact),
-    HookReportedNoIssuingDirectory,
+    HookReportedNoIssuingDirectory(PathBuf),
     UnsupportedSymbolicTargetUpdate(IntegrationTarget),
     MultipleGatedReferences(Vec<FullRefName>),
 }
@@ -72,8 +73,10 @@ impl Display for GateError {
                 "reservation {reservation_id} has no integration hold to force"
             ),
             Self::MissingConstraintFact(error) => error.fmt(formatter),
-            Self::HookReportedNoIssuingDirectory => formatter.write_str(
-                "the managed reference-transaction hook did not report its issuing directory",
+            Self::HookReportedNoIssuingDirectory(directory) => write!(
+                formatter,
+                "the managed reference-transaction hook running in {} did not report its issuing directory",
+                directory.display(),
             ),
             Self::UnsupportedSymbolicTargetUpdate(integration_target) => write!(
                 formatter,
@@ -129,4 +132,20 @@ impl From<ConfigError> for GateError {
 
 impl From<LedgerError> for GateError {
     fn from(error: LedgerError) -> Self { Self::Ledger(error) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::GateError;
+
+    #[test]
+    fn missing_hook_issuing_directory_names_the_invocation_directory() {
+        let error = GateError::HookReportedNoIssuingDirectory(PathBuf::from("/policy"));
+        assert_eq!(
+            error.to_string(),
+            "the managed reference-transaction hook running in /policy did not report its issuing directory",
+        );
+    }
 }

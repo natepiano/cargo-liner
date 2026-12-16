@@ -90,13 +90,18 @@ pub(super) fn validate_same_owner(
         )
         || !matches!(observed.backlink, RegisteredWorktreeBacklink::Matches)
     {
-        return Err(LedgerError::WorktreeIdentityMismatch);
+        return Err(LedgerError::WorktreeIdentityMismatch {
+            worktree: observed.context.repository_root().display().to_string(),
+            holder:   recorded.worktree,
+        });
     }
     let current_root = observed
         .context
         .repository_root()
         .to_str()
-        .ok_or(LedgerError::NonUtf8AdministrativePath)?
+        .ok_or_else(|| {
+            LedgerError::NonUtf8GitPath(observed.context.repository_root().to_path_buf())
+        })?
         .parse()
         .map_err(|_| LedgerError::InvalidCanonicalWorktreeRoot)?;
     if &current_root == recorded.root {

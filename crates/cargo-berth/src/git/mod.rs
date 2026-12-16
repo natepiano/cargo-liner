@@ -59,6 +59,7 @@ pub(crate) use paths::IncursionPathLogInvocation;
 pub(crate) use paths::MarkedLogError;
 pub(crate) use paths::OpenCheckpointOwner;
 pub(crate) use paths::checkout_imported_linear_candidate;
+pub(crate) use paths::checkpoint_ancestry;
 pub(crate) use paths::checkpoint_range_intersection;
 pub(crate) use paths::commit_range_touches_only;
 pub(crate) use paths::first_parent_commit_paths;

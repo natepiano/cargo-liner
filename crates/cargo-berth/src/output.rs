@@ -2300,7 +2300,7 @@ impl OutputEnvelope {
     /// Someone who runs a verb by hand still reads it, in `message`.
     pub(crate) fn ledger_error(command_verb: CommandVerb, error: &LedgerError) -> Self {
         let audience = match error {
-            LedgerError::RepositoryNotFound => LedgerReadFailureAudience::DirectCallerOnly,
+            LedgerError::RepositoryNotFound(_) => LedgerReadFailureAudience::DirectCallerOnly,
             _ => LedgerReadFailureAudience::All,
         };
         Self::ledger_unreadable_stated_as(command_verb, &error.to_string(), audience)

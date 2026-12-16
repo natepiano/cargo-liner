@@ -169,7 +169,7 @@ impl WorktreeRegistry {
     pub(crate) fn read(snapshot: &RepositorySnapshot) -> Result<Self, WorktreeRegistryError> {
         let worktree_context = snapshot.context();
         let porcelain = snapshot.worktree_list_porcelain()?;
-        let mut registry = Self::parse(porcelain)?;
+        let mut registry = Self::parse(worktree_context.repository_root(), porcelain)?;
         for registration in &mut registry.registrations {
             if matches!(registration.state, WorktreeRegistrationState::Prunable) {
                 continue;
@@ -382,7 +382,7 @@ impl WorktreeRegistry {
         }
     }
 
-    fn parse(porcelain: &[u8]) -> Result<Self, WorktreeRegistryError> {
+    fn parse(repository_root: &Path, porcelain: &[u8]) -> Result<Self, WorktreeRegistryError> {
         let mut registrations = Vec::new();
         let mut fields = porcelain.split(|byte| *byte == b'\0');
         while let Some(root_field) = fields.next() {
@@ -391,7 +391,7 @@ impl WorktreeRegistry {
             }
             let root = root_field
                 .strip_prefix(WORKTREE_FIELD_PREFIX.as_bytes())
-                .ok_or(WorktreeRegistryError::MissingRoot)?;
+                .ok_or_else(|| WorktreeRegistryError::MissingRoot(repository_root.to_path_buf()))?;
             #[cfg(unix)]
             let root = PathBuf::from(OsStr::from_bytes(root));
             #[cfg(not(unix))]
@@ -483,11 +483,11 @@ pub(crate) enum WorktreeRegistryError {
     /// Git could not list registered worktrees.
     Git(GitError),
     /// The isolated registry observer stopped before returning a result.
-    ObservationWorkerPanicked,
+    ObservationWorkerPanicked(PathBuf),
     /// A readable registered root produced an invalid administrative context.
     InvalidRegisteredWorktreeContext { root: PathBuf, error: LedgerError },
     /// One porcelain record did not begin with its required worktree root.
-    MissingRoot,
+    MissingRoot(PathBuf),
     /// A porcelain HEAD field was not UTF-8.
     InvalidHeadEncoding(Utf8Error),
     /// A porcelain HEAD field was not a full git object id.
@@ -501,8 +501,12 @@ impl Display for WorktreeRegistryError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Git(error) => error.fmt(formatter),
-            Self::ObservationWorkerPanicked => {
-                formatter.write_str("the worktree registry observer stopped unexpectedly")
+            Self::ObservationWorkerPanicked(root) => {
+                write!(
+                    formatter,
+                    "the worktree registry observer stopped unexpectedly in {}",
+                    root.display()
+                )
             },
             Self::InvalidRegisteredWorktreeContext { root, error } => {
                 write!(
@@ -511,8 +515,12 @@ impl Display for WorktreeRegistryError {
                     root.display()
                 )
             },
-            Self::MissingRoot => {
-                formatter.write_str("git worktree porcelain omitted a worktree root")
+            Self::MissingRoot(root) => {
+                write!(
+                    formatter,
+                    "git worktree list omitted a worktree root in {}",
+                    root.display()
+                )
             },
             Self::InvalidHeadEncoding(error) => {
                 write!(
@@ -548,9 +556,27 @@ mod tests {
     use tempfile::tempdir;
 
     use super::RegisteredWorktreeLocation;
+    use super::WorktreeRegistry;
+    use super::WorktreeRegistryError;
     use super::registered_worktree_location;
     use crate::ids::WorktreeKind;
     use crate::ledger::WorktreeContext;
+
+    #[test]
+    fn registry_failures_name_the_repository() {
+        let root = Path::new("/recorded/repository");
+        let Err(error) = WorktreeRegistry::parse(root, b"HEAD unknown\0") else {
+            panic!("expected a missing worktree root");
+        };
+        assert_eq!(
+            error.to_string(),
+            "git worktree list omitted a worktree root in /recorded/repository"
+        );
+        assert_eq!(
+            WorktreeRegistryError::ObservationWorkerPanicked(root.to_path_buf()).to_string(),
+            "the worktree registry observer stopped unexpectedly in /recorded/repository",
+        );
+    }
 
     #[test]
     fn registered_separate_git_directory_main_worktree_is_readable_as_main() {

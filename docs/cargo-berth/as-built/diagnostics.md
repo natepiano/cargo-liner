@@ -25,7 +25,7 @@
 ## Where failed checks go
 
 1. A clean negative result from `checkout_imported_linear_candidate` keeps the shared-work finding. An unavailable parent walk reaches the release refusal with its Git diagnostic.
-2. A failed later claim boundary used to leave the previous merge extent in use without a diagnostic. Reconciliation still uses that extent and prints the reason to stderr.
+2. A different claim start, an empty suffix, or a negative ancestry answer keeps the previous merge extent without a warning. Failed reads also keep the extent and print the cause to stderr.
 3. A path read or parse error used to leave the same merge extent or protected tip in place without a diagnostic. Reconciliation and resnapshot now print the reason to stderr.
 
 ## Merge-tree error consumers
@@ -39,6 +39,29 @@
 
 The nextest wrapper uses the test scratch root as `HOME` and `XDG_CONFIG_HOME`. The template builder uses a private directory.
 
-Both processes disable system and global Git config and clear inherited Git config overrides. Individual tests can still set explicit config for a child.
+Both scripts clear inherited Git config overrides. Their private homes hide global config. System Git config remains available.
 
-The Git read routing tests give their child a private home. A test shim applies the Git config settings when it starts Git. This lets each test select the read route.
+The Git read routing tests give their child a private home. A test shim applies config isolation when it starts Git. This lets the tests select the read route.
+
+The template setup reports a home cleanup error. It preserves a failing builder's exit status.
+
+## Follow-up audit
+
+| Site | Message now names |
+| --- | --- |
+| `ledger/error.rs` | The discovery directory, both administrative directories, the path that is not UTF-8, or the worktree and recorded holder. |
+| `gate/error.rs` | The directory where the reference-transaction hook ran. |
+| `git/error.rs` | The target whose history is empty. |
+| `reconcile.rs` | The unavailable integration target or holder worktree. |
+| `worktree/liveness.rs` | The repository whose registry observer stopped or whose worktree list lacks a root. |
+
+The same 1,024-byte stderr limit applies to `GitError::CommandFailed` and checkpoint Git exit diagnostics.
+
+### Next change
+
+- Carry the original path through canonical worktree root validation.
+- Add operation and path context to the generic ledger I/O error.
+- Carry the journal path through repository identity validation.
+- Keep the original transaction error when direct bypass auditing fails.
+- Carry a ledger path into generic unreadable-ledger output.
+- Keep the failed observation in the checkpoint and resnapshot results that report unavailable pending paths.

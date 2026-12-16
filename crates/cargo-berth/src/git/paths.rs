@@ -921,8 +921,23 @@ pub(crate) fn require_checkpoint_ancestry(
     ancestor: &GitObjectId,
     tip: &GitObjectId,
 ) -> Result<(), CheckpointRefusal> {
-    if ancestor == tip {
+    if checkpoint_ancestry(repository_root, ancestor, tip)? {
         return Ok(());
+    }
+    Err(CheckpointEvidenceStep::Ancestry.refusal(
+        format_args!("{tip} from {ancestor}"),
+        format_args!("{tip} does not descend from {ancestor}"),
+    ))
+}
+
+/// Read checkpoint ancestry and retain Git errors.
+pub(crate) fn checkpoint_ancestry(
+    repository_root: &Path,
+    ancestor: &GitObjectId,
+    tip: &GitObjectId,
+) -> Result<bool, CheckpointRefusal> {
+    if ancestor == tip {
+        return Ok(true);
     }
     let step = CheckpointEvidenceStep::Ancestry;
     let subject = format_args!("{tip} from {ancestor}");
@@ -932,13 +947,10 @@ pub(crate) fn require_checkpoint_ancestry(
         && output.status.code() == Some(GIT_NOT_ANCESTOR_EXIT_CODE)
         && output.stderr.is_empty()
     {
-        return Err(step.refusal(
-            subject,
-            format_args!("{tip} does not descend from {ancestor}"),
-        ));
+        return Ok(false);
     }
     step.git_output(subject, "merge-base --is-ancestor", output)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Whether one of `excluded` reaches each of `commits`.

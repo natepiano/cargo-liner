@@ -330,7 +330,11 @@ pub(crate) fn evaluate_reference_transaction(
     // one this binary installed, and there is no fallback to the process's working directory.
     let issuing_directory = match issuing_checkout {
         IssuingCheckout::Reported(directory) => directory,
-        IssuingCheckout::Unreported => return Err(GateError::HookReportedNoIssuingDirectory),
+        IssuingCheckout::Unreported => {
+            return Err(GateError::HookReportedNoIssuingDirectory(
+                invocation_directory.to_path_buf(),
+            ));
+        },
     };
     let local_branch_updates = transaction.local_branch_updates();
     if transaction.phase == ReferenceTransactionPhase::Prepared
