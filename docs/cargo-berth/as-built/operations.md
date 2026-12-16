@@ -94,7 +94,7 @@ reservation's target. If the session has no mapped reservation, drift uses
 each reporting reservation's target. Drift reports commits on that target as
 upstream history.
 
-A present non-trunk target needs a cover in the worktree where it is checked out. Any live reservation there aimed at the target's parent serves as the cover; otherwise reconciliation claims the target branch's full diff and dirty paths. A lane reaches a final integrated release at that target only after the cover has a fresh extent at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target; explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. A deleted target instead raises `target_missing` and is judged at the repository trunk.
+A present non-trunk target needs coverage in its checkout. Any live reservation there aimed at the target's parent serves as the cover. Otherwise reconciliation observes the target's committed changes and dirty paths. If the observation finds work, reconciliation claims those paths. If it finds no work, the empty observation supplies coverage without a reservation. Both forms of coverage require a fresh observation at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target. Explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. For a deleted target, reconciliation raises `target_missing` and judges the lane at the repository trunk.
 
 ### Migrate a uniform integration trunk to per-branch targets
 

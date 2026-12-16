@@ -424,7 +424,15 @@ fn observe_target_footprint(
     })))
 }
 
-/// Observe the integration branch's complete work and make its cover claim.
+/// The result of observing the integration checkout for a cover.
+pub(crate) enum CoverObservation {
+    /// The checkout has no paths to cover at this commit.
+    Empty(GitObjectId),
+    /// The checkout has paths to protect with a cover reservation.
+    Claim(Box<JournalOperation>),
+}
+
+/// Observe the integration checkout and prepare a cover for any work it contains.
 pub(crate) fn cover_claim(
     context: WorktreeContext,
     worktree_id: WorktreeId,
@@ -432,7 +440,7 @@ pub(crate) fn cover_claim(
     target: ClaimTarget,
     target_commit: GitObjectId,
     path_case: PathCase,
-) -> Result<Option<JournalOperation>, WorktreeEnrollmentFailure> {
+) -> Result<CoverObservation, WorktreeEnrollmentFailure> {
     let snapshot = git::RepositorySnapshot::new(context.clone());
     let root = snapshot.repository_root().to_path_buf();
     let head = snapshot
@@ -446,11 +454,19 @@ pub(crate) fn cover_claim(
             error.to_string(),
         )
     })?;
+    if !matches!(&attachment, HeadAttachment::Branch { full_ref } if full_ref == covered_branch.reference())
+    {
+        return Err(failure(
+            &root,
+            WorktreeEnrollmentFailureReason::Unavailable,
+            format!("checkout no longer holds {}", covered_branch.reference()),
+        ));
+    }
     let FootprintObservation::Work(footprint) = observe_target_footprint(
         &snapshot,
         context,
         worktree_id,
-        head,
+        head.clone(),
         attachment,
         FootprintTarget {
             selection: target,
@@ -459,7 +475,7 @@ pub(crate) fn cover_claim(
         path_case,
     )?
     else {
-        return Ok(None);
+        return Ok(CoverObservation::Empty(head));
     };
     let worktree_root: CanonicalWorktreeRoot = footprint
         .context
@@ -491,7 +507,7 @@ pub(crate) fn cover_claim(
                 )
             })?,
     );
-    Ok(Some(JournalOperation::Claim {
+    Ok(CoverObservation::Claim(Box::new(JournalOperation::Claim {
         reservation_id: ReservationId::new(),
         scopes: footprint.scopes.clone(),
         source: ClaimSource::Cover { covered_branch },
@@ -504,7 +520,7 @@ pub(crate) fn cover_claim(
         worktree_administrative_locator: footprint.context.administrative_locator().clone(),
         authorization: Box::new(ConflictAuthorization::NoConflict),
         coordination_identity_provenance: CoordinationIdentityProvenance::NotPresented,
-    }))
+    })))
 }
 
 fn read_enrollment_target(
