@@ -2351,12 +2351,9 @@ fn read_rewrite_preflight(
         return Ok(preflight);
     }
     let mut reservations = read_reservations()?;
-    let repository_trunk = berth_config.repository_trunk().map_err(|reason| {
-        ReconcileError::Config(ConfigError::InvalidValue {
-            key:   "trunk".to_owned(),
-            value: reason,
-        })
-    })?;
+    let repository_trunk = berth_config
+        .repository_trunk()
+        .map_err(ConfigError::InvalidTrunk)?;
     let mut target_observations = RewriteTargetObservations::default();
     let mut earlier_map_deferred = false;
     for mut marker in markers {
@@ -3785,12 +3782,9 @@ fn group_reservations_by_target(
 fn configured_repository_trunk(
     config: &BerthConfig,
 ) -> Result<IntegrationTarget, ReconciliationBuildError> {
-    config.repository_trunk().map_err(|_| {
-        ReconciliationBuildError::Config(ConfigError::InvalidValue {
-            key:   "trunk".to_owned(),
-            value: config.trunk.clone(),
-        })
-    })
+    config
+        .repository_trunk()
+        .map_err(|reason| ReconciliationBuildError::Config(ConfigError::InvalidTrunk(reason)))
 }
 
 /// Read branch reachability and reservation evidence for one repository observation.

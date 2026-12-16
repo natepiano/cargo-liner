@@ -432,7 +432,9 @@ fn execute_reservation_resolution(
     };
     let current_worktree_root = canonical_root(&worktree_context)?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
-    let repository_trunk = configured_recovery_trunk(&berth_config)?;
+    let repository_trunk = berth_config
+        .repository_trunk()
+        .map_err(ConfigError::InvalidTrunk)?;
     let repository = git::RepositorySnapshot::new(worktree_context.clone());
     let outcome = ledger
         .transact_with_committed_action(
@@ -710,15 +712,6 @@ fn validate_absent_holder_integration(
     )
     .map(ReservationRecoveryDecision::IntegratedAbsentHolder)
     .map_err(RecoveryRejection::from)
-}
-
-fn configured_recovery_trunk(config: &BerthConfig) -> Result<IntegrationTarget, RecoveryError> {
-    config.repository_trunk().map_err(|reason| {
-        RecoveryError::Config(ConfigError::InvalidValue {
-            key:   "trunk".to_owned(),
-            value: reason,
-        })
-    })
 }
 
 fn recovery_operation(

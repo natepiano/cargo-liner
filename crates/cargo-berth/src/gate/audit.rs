@@ -13,7 +13,6 @@ use crate::ids::CoordinationRunId;
 use crate::ledger;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
-use crate::ledger::LedgerError;
 use crate::ledger::LedgerReconciliationOutcome;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::WorktreeContext;
@@ -35,7 +34,7 @@ pub(super) fn commit_forced_permit_audits(
     let ledger = Ledger::open_for_reference_transaction(worktree_context)?;
     let repository_trunk = berth_config
         .repository_trunk()
-        .map_err(|reason| GateError::Ledger(LedgerError::InvalidRepositoryTrunk(reason)))?;
+        .map_err(GateError::invalid_trunk)?;
     let ledger_repository = ledger.repository_identity()?;
     let journal_mutation_actor = ledger::resolve_identity(worktree_context)?
         .journal_mutation_actor_for(CoordinationRunId::new());

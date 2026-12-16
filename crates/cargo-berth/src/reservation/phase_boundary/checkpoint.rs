@@ -34,7 +34,6 @@ use crate::reservation::Reservation;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedProtectedTip;
 use crate::reservation::RetainedReservationSet;
-use crate::scope::GIT_CONFIG_FILE_NAME;
 use crate::scope::PathCase;
 use crate::session;
 use crate::session::ClaimHandoff;
@@ -376,9 +375,7 @@ fn read_checkpoint_path_case(
     repository: &RepositorySnapshot,
 ) -> Result<PathCase, CheckpointRefusal> {
     let common = repository.context().common_git_directory();
-    PathCase::read(common).map_err(|error| {
-        CheckpointEvidenceStep::PathCase.refusal(common.join(GIT_CONFIG_FILE_NAME).display(), error)
-    })
+    PathCase::read(common).map_err(CheckpointRefusal::path_case)
 }
 
 /// Whether an earlier active claim of this checkout can hold work after `reservation` was claimed.

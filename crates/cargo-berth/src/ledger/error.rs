@@ -36,6 +36,16 @@ impl FileOperationError {
         }
     }
 
+    pub(crate) const fn opening(&self) -> impl Display + '_ {
+        fmt::from_fn(move |formatter| {
+            write!(formatter, "Cannot {}", self.operation)?;
+            if let Some(path) = &self.path {
+                write!(formatter, " at {}", path.display())?;
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) const fn cause(&self) -> &std::io::Error { &self.source }
 
     pub(crate) fn at<'path>(
@@ -48,11 +58,7 @@ impl FileOperationError {
 
 impl Display for FileOperationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(formatter, "Cannot {}", self.operation)?;
-        if let Some(path) = &self.path {
-            write!(formatter, " at {}", path.display())?;
-        }
-        write!(formatter, ": {}", self.source)
+        write!(formatter, "{}: {}", self.opening(), self.source)
     }
 }
 
@@ -267,6 +273,7 @@ impl Display for LedgerError {
             Self::Reference(error) => error.fmt(formatter),
             Self::KeptWorkCleanup { append, cleanup } => write!(formatter, "{append}. {cleanup}"),
             Self::SessionPublication(diagnostic) => formatter.write_str(diagnostic),
+            Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(formatter),
             Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
             Self::Journal(error) => write!(formatter, "journal replay failed: {error}"),
             Self::ReservationReplay(error) => {

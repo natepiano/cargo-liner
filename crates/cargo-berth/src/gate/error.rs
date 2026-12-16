@@ -51,6 +51,13 @@ pub(crate) enum GateError {
     MultipleGatedReferences(Vec<FullRefName>),
 }
 
+impl GateError {
+    // The gate permits transactions on configuration read errors. An invalid trunk must block them.
+    pub(crate) fn invalid_trunk(reason: String) -> Self {
+        Self::Ledger(LedgerError::Config(ConfigError::InvalidTrunk(reason)))
+    }
+}
+
 impl Display for GateError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {

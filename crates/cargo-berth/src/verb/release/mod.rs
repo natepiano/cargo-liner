@@ -393,12 +393,9 @@ fn execute_release(
         },
     };
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
-    let repository_trunk = berth_config.repository_trunk().map_err(|reason| {
-        ReleaseError::Config(ConfigError::InvalidValue {
-            key:   "trunk".to_owned(),
-            value: reason,
-        })
-    })?;
+    let repository_trunk = berth_config
+        .repository_trunk()
+        .map_err(ConfigError::InvalidTrunk)?;
     if lifecycle_admission == ReleaseLifecycleAdmission::ActiveCheckpointOnly {
         let worktree_identity = ledger::worktree_identity(
             worktree_context.administrative_directory(),
@@ -1698,10 +1695,8 @@ impl Display for ReleaseError {
                 },
                 CheckpointRefusal::UnavailableEvidence(evidence) => write!(
                     formatter,
-                    "Cannot {} {} for reservation {reservation_id}: {}. The reservation remains active.",
-                    evidence.step.action(),
-                    evidence.subject,
-                    evidence.diagnostic,
+                    "{} for reservation {reservation_id}: {}. The reservation remains active.",
+                    evidence.opening, evidence.diagnostic,
                 ),
                 CheckpointRefusal::UnsupportedGit { version } => write!(
                     formatter,
@@ -1752,6 +1747,7 @@ mod tests {
     use super::resnapshot_paths_are_owned;
     use super::revalidate_integrated_evidence;
     use crate::git::CheckpointEvidenceStep;
+    use crate::git::CheckpointRefusal;
     use crate::git::Reachability;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
@@ -1766,6 +1762,7 @@ mod tests {
     use crate::reservation::ProtectedReservationTip;
     use crate::reservation::ReleaseDisposition;
     use crate::reservation::RewrittenIntegrationTrunkCommit;
+    use crate::scope::PathCase;
     use crate::session::SessionIdentityMappingPublication;
 
     #[test]
@@ -1906,13 +1903,31 @@ mod tests {
         "git merge-tree failed: missing object",
         "Cannot replay merge tip with parents A and B"
     );
-    checkpoint_evidence_message!(
-        checkpoint_path_case_message,
-        PathCase,
-        "/repo/.git/config",
-        "invalid core.ignoreCase Boolean value: unknown",
-        "Cannot read the path case policy in /repo/.git/config"
-    );
+
+    #[test]
+    fn checkpoint_path_case_message() -> Result<(), Box<dyn Error>> {
+        let common = tempfile::tempdir()?;
+        let path = common.path().join("config");
+        std::fs::write(&path, "[core]\nignoreCase = unknown\n")?;
+        let error = PathCase::read(common.path())
+            .err()
+            .ok_or("expected a parse failure")?;
+        let reservation_id = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            reservation_id,
+            target: IntegrationTarget::from_branch_argument("main")?,
+            refusal: CheckpointRefusal::path_case(error),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot parse the Git path-case policy at {} for reservation {reservation_id}: invalid core.ignoreCase Boolean value: unknown. The reservation remains active.",
+                path.display()
+            )
+        );
+        Ok(())
+    }
+
     checkpoint_evidence_message!(
         checkpoint_path_scope_message,
         PathScope,

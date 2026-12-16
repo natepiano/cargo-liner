@@ -204,7 +204,7 @@ Hook notices route these alerts through `AlertRouting` (`src/alert.rs`), built b
 - Git work stays bounded at one cold scoped admission per observed target tip per pass. Historical discovery, certification, current-tip replay, and mapped rewrite acceptance all share that slot.
 - A historical proof that could not be evaluated is never journalled as a negative verdict. It stays retryable.
 - Older journal records and pending markers decode and replay unchanged. New fields are optional, and an absent field means preserve or legacy. Bytes under `tests/fixtures/reader_compat` stay unchanged.
-- The wire contract grows only by additive variants and fields. `output-contract.json` matches the generator byte for byte.
+- Rebase settlement adds variants and fields to the wire contract. `output-contract.json` matches the generator byte for byte.
 
 ## Calibration and gotchas
 

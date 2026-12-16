@@ -538,6 +538,8 @@ pub(crate) enum ConfigError {
     },
     /// A line was not in the supported key/value form.
     InvalidSyntax(String),
+    /// The trunk diagnostic includes the source file when available.
+    InvalidTrunk(String),
     /// A known key contained an invalid value.
     InvalidValue {
         /// The invalid key.
@@ -573,6 +575,7 @@ impl Display for ConfigError {
             Self::InvalidSyntax(line) => {
                 write!(formatter, "invalid berth configuration syntax: {line}")
             },
+            Self::InvalidTrunk(reason) => formatter.write_str(reason),
             Self::InvalidValue { key, value } => {
                 write!(formatter, "invalid value for {key}: {value}")
             },
@@ -621,6 +624,11 @@ mod tests {
     use super::Enrollment;
     use super::GateMode;
     use super::InitializationState;
+    use crate::gate::GateError;
+    use crate::ledger::LedgerError;
+    use crate::output::CommandVerb;
+    use crate::output::OutputEnvelope;
+    use crate::reconcile::ReconcileError;
 
     #[test]
     fn default_configuration_round_trips() {
@@ -989,6 +997,50 @@ mod tests {
             enrollment,
             Enrollment::Enrolled(configuration) if configuration.trunk == "release"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_trunk_keeps_one_diagnostic_for_each_caller() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let config = BerthConfig {
+            trunk: "bad branch".to_owned(),
+            trunk_path: Some(PathBuf::from("/repo/.claude/config/berth.toml")),
+            ..BerthConfig::default()
+        };
+        let reason = config
+            .repository_trunk()
+            .err()
+            .ok_or("expected an invalid trunk")?;
+        let expected = "Cannot parse the configured trunk branch at /repo/.claude/config/berth.toml: target `bad branch` is not a valid local branch";
+        for verb in [
+            CommandVerb::Init,
+            CommandVerb::Claim,
+            CommandVerb::Integrate,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, &reason);
+            assert_eq!(serde_json::to_value(output)?["message"], expected);
+        }
+        let error = || ConfigError::InvalidTrunk(reason.clone());
+        let ledger = LedgerError::Config(error());
+        for (verb, name) in [
+            (CommandVerb::Release, "release"),
+            (CommandVerb::Resolve, "resolve"),
+        ] {
+            let output = OutputEnvelope::ledger_error(verb, &ledger);
+            assert_eq!(
+                serde_json::to_value(output)?["message"],
+                format!("cargo-berth {name} failed. {expected}")
+            );
+        }
+        let output = ReconcileError::Config(error()).into_output(CommandVerb::Board);
+        assert_eq!(
+            serde_json::to_value(output)?["message"],
+            format!("cargo-berth board failed. {expected}")
+        );
+        let gate = GateError::invalid_trunk(reason);
+        assert_eq!(gate.to_string(), expected);
+        assert!(matches!(gate, GateError::Ledger(_)));
         Ok(())
     }
 

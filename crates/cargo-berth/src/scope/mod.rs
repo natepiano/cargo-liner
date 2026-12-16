@@ -319,6 +319,7 @@ mod tests {
     use super::DeclaredReservationScopeSet;
     use super::PathCase;
     use super::parse_path_case;
+    use crate::git::GitError;
     use crate::ledger::ReservationScope;
     use crate::ledger::ScopeKind;
 
@@ -334,6 +335,13 @@ mod tests {
             .ok_or("expected read failure")?;
         assert_eq!(
             read.to_string(),
+            format!(
+                "Cannot read the Git path-case policy at {}: {cause}",
+                path.display()
+            )
+        );
+        assert_eq!(
+            GitError::PathCase(read).to_string(),
             format!(
                 "Cannot read the Git path-case policy at {}: {cause}",
                 path.display()

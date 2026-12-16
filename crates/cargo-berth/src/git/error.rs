@@ -33,6 +33,7 @@ use super::constants::PROCESS_DIRECTORY;
 use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::InvalidReservationScopePath;
+use crate::scope::PathCaseError;
 
 /// Every way a git query in this module can fail to produce a typed observation.
 ///
@@ -52,6 +53,8 @@ pub(crate) enum GitError {
         activity:   &'static str,
         diagnostic: String,
     },
+    /// Git configuration did not supply a usable path-case policy.
+    PathCase(PathCaseError),
     /// Git could not be started or read.
     Io(std::io::Error),
     /// Git completed unsuccessfully.
@@ -127,6 +130,7 @@ impl Display for GitError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::SnapshotReadFailed(error) => Display::fmt(error, formatter),
+            Self::PathCase(error) => error.fmt(formatter),
             Self::RepositoryReadFailed {
                 activity,
                 diagnostic,

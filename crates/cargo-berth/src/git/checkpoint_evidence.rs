@@ -9,6 +9,7 @@ use std::process::Output;
 
 use super::error;
 use super::paths::CheckpointRefusal;
+use crate::scope::PathCaseError;
 
 /// The checkpoint operation that could not use its input.
 #[derive(Clone, Copy, Debug)]
@@ -25,7 +26,6 @@ pub(crate) enum CheckpointEvidenceStep {
     MergeConflicts,
     MergeHistory,
     MergeReplay,
-    PathCase,
     PathScope,
     RecoveryCommand,
     TargetBranch,
@@ -37,13 +37,12 @@ pub(crate) enum CheckpointEvidenceStep {
 /// The failed operation, its input, and the reason it failed.
 #[derive(Debug)]
 pub(crate) struct CheckpointEvidence {
-    pub(crate) step:       CheckpointEvidenceStep,
-    pub(crate) subject:    String,
+    pub(crate) opening:    String,
     pub(crate) diagnostic: String,
 }
 
 impl CheckpointEvidenceStep {
-    pub(crate) const fn action(self) -> &'static str {
+    const fn action(self) -> &'static str {
         match self {
             Self::Ancestry => "verify the ancestry of",
             Self::ClaimBoundary => "select a claim boundary from",
@@ -57,7 +56,6 @@ impl CheckpointEvidenceStep {
             Self::MergeConflicts => "verify merge conflict paths for",
             Self::MergeHistory => "read the merge history of",
             Self::MergeReplay => "replay merge",
-            Self::PathCase => "read the path case policy in",
             Self::PathScope => "read the reservation scope for path",
             Self::RecoveryCommand => "render the recovery command for path",
             Self::TargetBranch => "verify the checkpoint against target branch",
@@ -73,8 +71,7 @@ impl CheckpointEvidenceStep {
         diagnostic: impl Display,
     ) -> CheckpointRefusal {
         CheckpointRefusal::UnavailableEvidence(CheckpointEvidence {
-            step:       self,
-            subject:    subject.to_string(),
+            opening:    format!("Cannot {} {subject}", self.action()),
             diagnostic: diagnostic.to_string(),
         })
     }
@@ -99,15 +96,18 @@ impl CheckpointEvidenceStep {
     }
 }
 
+impl CheckpointRefusal {
+    pub(crate) fn path_case(error: PathCaseError) -> Self {
+        Self::UnavailableEvidence(CheckpointEvidence {
+            opening:    error.opening().to_string(),
+            diagnostic: error.cause().to_string(),
+        })
+    }
+}
+
 impl Display for CheckpointEvidence {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "Cannot {} {}: {}",
-            self.step.action(),
-            self.subject,
-            self.diagnostic,
-        )
+        write!(formatter, "{}: {}", self.opening, self.diagnostic)
     }
 }
 

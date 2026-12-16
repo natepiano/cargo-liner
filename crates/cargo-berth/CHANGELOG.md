@@ -107,7 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Init names the file that supplies an invalid trunk branch.
+- Every command that reads the repository trunk names the configuration file if the branch name is invalid.
 
 - Session mapping errors name the failed operation and the file. A failed replacement names the destination.
 
