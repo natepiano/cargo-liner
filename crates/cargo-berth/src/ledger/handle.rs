@@ -1057,7 +1057,7 @@ impl Ledger {
             .reservations
             .as_ref()
             .map_err(|error| LedgerError::ReservationReplay(error.clone()))?;
-        git::recorded_heads::protect_claim(&self.paths.repository_root, &plan.operation)?;
+        git::protect_claim(&self.paths.repository_root, &plan.operation)?;
         let append = Journal::open_existing(&self.paths.journal)
             .map_err(LedgerError::from)?
             .append_prepared(&plan.records)
@@ -1930,9 +1930,9 @@ impl LedgerTransaction {
     ) -> Result<SessionIdentityMappingPublication, LedgerTransactionError> {
         let retire = match (&self.replay.reservations, &batch.replay.reservations) {
             (Ok(before), Ok(after)) => {
-                git::recorded_heads::RetireHeads::prepare(&self.repository_root, before, after)?
+                git::RetireHeads::prepare(&self.repository_root, before, after)?
             },
-            _ => git::recorded_heads::RetireHeads::default(),
+            _ => git::RetireHeads::default(),
         };
         let append = self
             .journal
@@ -1984,7 +1984,7 @@ impl LedgerTransaction {
         );
         let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
             .map_err(journal_append_transaction_error)?;
-        git::recorded_heads::protect_claim(&self.repository_root, &event.operation)?;
+        git::protect_claim(&self.repository_root, &event.operation)?;
         let kept_work = match &event.operation {
             JournalOperation::Release {
                 reservation_id,
@@ -2040,7 +2040,7 @@ impl LedgerTransaction {
         | JournalOperation::IntegrateAbsentHolder { reservation_id, .. } = &event.operation
             && let Ok(reservations) = &self.replay.reservations
         {
-            git::recorded_heads::release(&self.repository_root, *reservation_id, reservations);
+            git::release_recorded_heads(&self.repository_root, *reservation_id, reservations);
         }
         Ok(JournalAppend {
             event,
@@ -2624,7 +2624,7 @@ mod tests {
         fs::rename(original, &ledger.paths.journal)?;
         let reservations = Journal::replay_read_only(&ledger.paths.journal)?.reservations?;
         assert!(reservations.reservation(id).is_err());
-        git::recorded_heads::RetireHeads::prepare(root, &reservations, &reservations)?.finish(root);
+        git::RetireHeads::prepare(root, &reservations, &reservations)?.finish(root);
         assert_eq!(
             git::reference_lookup(root, &reference)?,
             ReferenceLookup::Missing

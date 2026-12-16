@@ -23,14 +23,14 @@ use crate::reservation::KeptWorkRelease;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
-use crate::reservation::phase_boundary::recorded_claim_tip;
+use crate::reservation::phase_boundary;
 
 const PREFIX: &str = "refs/cargo-berth/heads/";
 
 fn name(id: ReservationId, tip: &GitObjectId) -> String { format!("{PREFIX}{id}/{tip}") }
 
 // The release check uses the recorded HEAD when the holder cannot supply a kept tip.
-fn needs_head(lifecycle: &ReservationLifecycle) -> bool {
+const fn needs_head(lifecycle: &ReservationLifecycle) -> bool {
     match lifecycle {
         ReservationLifecycle::Active | ReservationLifecycle::Outstanding { .. } => true,
         ReservationLifecycle::Released { disposition } => matches!(
@@ -140,7 +140,7 @@ impl RetireHeads {
                 continue;
             }
             let id = reservation.id();
-            let tip = recorded_claim_tip(reservation);
+            let tip = phase_boundary::recorded_claim_tip(reservation);
             let reference = name(id, tip);
             if stale.remove(&reference).as_ref() == Some(&tip.to_string()) {
                 continue;
@@ -166,7 +166,7 @@ impl RetireHeads {
             if matches!(status, CommitAvailability::ObjectUnknown)
                 && before
                     .reservation(id)
-                    .is_ok_and(|old| recorded_claim_tip(old) == tip)
+                    .is_ok_and(|old| phase_boundary::recorded_claim_tip(old) == tip)
             {
                 let _ = writeln!(
                     std::io::stderr().lock(),
@@ -229,5 +229,9 @@ pub(crate) fn release(root: &Path, id: ReservationId, reservations: &RetainedRes
     if needs_head(reservation.lifecycle()) {
         return;
     }
-    RetireHeads(vec![name(id, recorded_claim_tip(reservation))]).finish(root);
+    RetireHeads(vec![name(
+        id,
+        phase_boundary::recorded_claim_tip(reservation),
+    )])
+    .finish(root);
 }

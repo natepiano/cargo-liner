@@ -4,7 +4,7 @@
 //! write to one lives here, including the private `refs/` namespace that retains each
 //! reservation's protected commit.
 
-pub(crate) mod recorded_heads;
+mod recorded_heads;
 
 use std::fmt;
 use std::fmt::Display;
@@ -14,6 +14,10 @@ use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+
+pub(crate) use recorded_heads::RetireHeads;
+pub(crate) use recorded_heads::protect_claim;
+pub(crate) use recorded_heads::release as release_recorded_heads;
 
 use super::child::ChildProcess;
 use super::command;
