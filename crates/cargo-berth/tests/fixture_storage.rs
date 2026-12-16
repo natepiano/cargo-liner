@@ -1,6 +1,6 @@
-#![cfg(target_os = "linux")]
-
 //! Regression tests for cleanup of the tmpfs fixture cache.
+
+#![cfg(target_os = "linux")]
 
 use std::fs;
 use std::os::unix::fs::MetadataExt as _;

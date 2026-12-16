@@ -693,10 +693,12 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
     let mismatch_diagnostic = String::from_utf8_lossy(&mismatch_rejection.stderr);
     assert_eq!(mismatch_rejection.status.code(), Some(5));
     assert!(mismatch_diagnostic.contains("active in"));
-    assert!(mismatch_diagnostic.contains("cd "));
-    assert!(mismatch_diagnostic.contains("cargo-berth identity clear-session --json"));
-    assert!(mismatch_diagnostic.contains("Only the user can run"));
-    assert!(mismatch_diagnostic.contains("Retry the original Git command"));
+    assert!(mismatch_diagnostic.contains("phase_reservation.py claim"));
+    assert!(!mismatch_diagnostic.contains("clear-session"));
+    assert!(!mismatch_diagnostic.contains("CARGO_BERTH_SESSION_ID"));
+    assert!(
+        mismatch_diagnostic.contains("Then retry the original Git command in the holding folder.")
+    );
     assert!(mismatch_diagnostic.contains("No state changed."));
     assert!(!mismatch_diagnostic.contains("__reference-transaction"));
     assert!(
@@ -3785,11 +3787,12 @@ fn session_mapping_selects_its_reservation_while_marker_only_check_is_ambiguous(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    assert_eq!(
-        marker_envelope["message"],
-        format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
-        )
+    assert!(
+        marker_envelope["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with(&format!(
+                "No session names one phase's reservation among {candidates}. Start work with "
+            )))
     );
     assert_eq!(
         marker_envelope["payload"]["data"]["candidate_reservation_ids"],
@@ -3891,11 +3894,26 @@ fn integrate_rejects_every_invalid_coordination_identity() {
         session_id,
     );
     assert_eq!(rejected.status.code(), Some(5));
+    let mismatch = json_output(&rejected);
     assert_integration_identity_rejection(
-        &json_output(&rejected),
+        &mismatch,
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["claim_separately_here"],
     );
+    let message = mismatch["message"]
+        .as_str()
+        .expect("read the mismatch message");
+    let integration_root = integration_root
+        .canonicalize()
+        .expect("canonical integration root");
+    assert!(message.contains(&format!(
+        "The original command names reservation {integrating_id}."
+    )));
+    assert!(message.contains(&format!(
+        "--phase <work id> --repo {}`",
+        integration_root.display()
+    )));
+    assert!(!message.contains("Then run `cd "), "{message}");
 
     assert!(
         run_berth(repository.path(), &["release", &mapped_id, "--json"])

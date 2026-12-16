@@ -425,10 +425,15 @@ fn the_frozen_corpus_never_shrinks() -> ShellOracleResult<()> {
 #[test]
 fn the_ambiguous_first_touch_presentation_matches_the_frozen_corpus_text() -> ShellOracleResult<()>
 {
-    let real_envelope = ambiguous_first_touch_envelope()?;
+    let (real_envelope, repository_root) = ambiguous_first_touch_envelope()?;
     let rendered_output_blocks = rendered_output_blocks(&real_envelope)?;
     let entry = corpus_entry(AMBIGUOUS_FIRST_TOUCH_ENTRY)?;
-    compare_ambiguous_first_touch_text(&entry, &real_envelope, &rendered_output_blocks)
+    compare_ambiguous_first_touch_text(
+        &entry,
+        &real_envelope,
+        &rendered_output_blocks,
+        &repository_root,
+    )
 }
 
 fn corpus_entries() -> ShellOracleResult<Vec<Value>> {
@@ -515,6 +520,7 @@ fn compare_ambiguous_first_touch_text(
     entry: &Value,
     real_envelope: &Value,
     rendered_output_blocks: &[RenderedOutputBlockEvidence<'_>],
+    repository_root: &Path,
 ) -> ShellOracleResult<()> {
     let [block] = rendered_output_blocks else {
         return Err(failure(format!(
@@ -527,6 +533,7 @@ fn compare_ambiguous_first_touch_text(
             "real ambiguous first-touch block should carry a summary of its own",
         ));
     }
+    let folder = repository_root.display();
     let expected = entry
         .get("expected")
         .and_then(|expected| expected.get("stderr"))
@@ -534,8 +541,8 @@ fn compare_ambiguous_first_touch_text(
         .ok_or_else(|| failure("ambiguous first-touch corpus entry should carry stderr"))?
         .trim_end_matches('\n')
         .replace(
-            "cargo-berth check --reservation <reservation-id> <path>...",
-            "cargo-berth check --reservation <reservation-id> --path <path>",
+            "Run `cargo-berth check --reservation <reservation-id> <path>...` with one candidate id to select it.",
+            &format!("Start work with `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {folder}`. To select a candidate for this edit, run `cargo-berth check --reservation <reservation-id> --path <path>`."),
         );
     let normalized_detail = normalize_reservation_ids(entry, real_envelope, block.detail)?;
     if normalized_detail != expected {
@@ -583,7 +590,7 @@ fn normalize_reservation_ids(
     )
 }
 
-fn ambiguous_first_touch_envelope() -> ShellOracleResult<Value> {
+fn ambiguous_first_touch_envelope() -> ShellOracleResult<(Value, std::path::PathBuf)> {
     fs::create_dir_all(SCRATCH_ROOT)?;
     let repository = TempDir::new_in(SCRATCH_ROOT)?;
     run_git(repository.path(), &["init", "-b", "main"])?;
@@ -627,8 +634,7 @@ fn ambiguous_first_touch_envelope() -> ShellOracleResult<Value> {
     require_success(&newer_claim, "newer overlapping claim")?;
     fs::remove_file(repository.path().join(SESSION_MAPPING_PATH))?;
 
-    // Bare check is ambiguous only without a usable session. Its recovery text is
-    // the same plain command the edit hook prints for a Claude Code session.
+    // Bare check reports ambiguity when no session selects a reservation.
     let ambiguous = berth_command(BERTH_EXECUTABLE)
         .args(["check", "file:shared/child.rs", "--json"])
         .current_dir(repository.path())
@@ -643,7 +649,10 @@ fn ambiguous_first_touch_envelope() -> ShellOracleResult<Value> {
             String::from_utf8_lossy(&ambiguous.stderr)
         )));
     }
-    Ok(serde_json::from_slice(&ambiguous.stdout)?)
+    Ok((
+        serde_json::from_slice(&ambiguous.stdout)?,
+        repository.path().canonicalize()?,
+    ))
 }
 
 fn run_git(repository: &Path, arguments: &[&str]) -> ShellOracleResult<()> {

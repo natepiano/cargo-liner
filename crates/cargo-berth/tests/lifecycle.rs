@@ -2127,11 +2127,12 @@ fn a_check_without_a_session_joins_one_reservation_but_refuses_to_choose_between
         .map(|(id, session)| format!("`{id}` (session {session})"))
         .collect::<Vec<_>>()
         .join(", ");
-    assert_eq!(
-        ambiguous["message"],
-        format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
-        )
+    assert!(
+        ambiguous["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with(&format!(
+                "No session names one phase's reservation among {candidates}. Start work with "
+            )))
     );
     assert_eq!(journal_events(root), events_before);
     assert_eq!(

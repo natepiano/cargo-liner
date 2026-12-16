@@ -758,33 +758,32 @@ alternatives are:
 - `release_incumbent_reservation`, whose command is
   `["cargo-berth", "release", "<incumbent-reservation-id>", "--json"]` and whose
   `cwd` is the occupied worktree;
-- `claim_separately_here`, whose command is
-  `["cargo-berth", "identity", "clear-session", "--json"]` and whose `cwd` is
-  `issuing_root`. Only the user can run this action. After it succeeds, the
-  caller starts a separate harness session and claims work in that checkout.
-  Then the caller reruns the rejected command.
+- `claim_separately_here` carries the legacy clear command in `issuing_root`.
+  Only the user can clear the mapping after the mapped work ends or the user abandons it.
 
-A stale session mapping offers `clear_session_mapping`.
-A stale marker offers `reconcile_and_sweep_marker`.
-A worktree held by another run offers `release_incumbent_reservation`.
-This action checkpoints the incumbent and ends its occupancy.
-If the incumbent is still working, use a separate checkout.
+The refusal text gives the work-start command. Replace the two work placeholders with the unit run directory and work ID.
+The response fills in the repository folder when cargo-berth knows it.
 
-A `session_worktree_mismatch` offers `rerun_from_holding_worktree` followed by
-`claim_separately_here`. This applies to ordinary commands and edit hooks.
-For the native edit hook, the rerun command is
-`cargo-berth check --json --path <scope>`.
-The rerun resolves the path in the holding worktree.
-If an argument contains non-text bytes, the response offers only `claim_separately_here`.
-The message names the reservation, the issuing session key, and both folders.
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo <folder>
+```
+
+- A stale session mapping offers `clear_session_mapping`. The text limits this action to finished or abandoned work.
+- A stale marker offers `reconcile_and_sweep_marker`. Run it before starting work.
+- An occupied worktree offers `release_incumbent_reservation`. If the incumbent still works there, start work in a separate checkout.
+- A session and worktree mismatch gives the work-start command for the reservation's holding folder. Then retry the original command in that folder.
+
+The mismatch message names the reservation, the issuing session key, and both folders.
 It also names another session key if the index shows one.
-The edit hook and the post-Bash hook use the same refusal text.
-Agents set `CARGO_BERTH_SESSION_ID` to the stored work name and rerun the command in the holder folder.
-Only the user can clear the session mapping in the issuing folder.
+In the wire payload, ordinary commands and edit hooks carry `claim_separately_here` and can carry `rerun_from_holding_worktree`.
+For the native edit hook, the rerun is `cargo-berth check --json --path <scope>`.
+The rerun resolves the scope in the holding worktree.
+The payload omits the rerun if an argument contains non-text bytes or names a reservation outside the holding folder.
+For an explicit reservation in a different folder, start work in the folder that holds that reservation.
 
-A managed reference-transaction hook offers only `clear_session_mapping`.
-For a session and worktree mismatch, only the user runs `clear_session_mapping`.
-Run the original Git command after the repair. Git supplies the transaction records on standard input.
+The managed reference-transaction hook keeps the legacy `clear_session_mapping` action in the payload.
+For a live mismatch, the message tells the user to start work in the holding folder and retry the original Git command there.
+Git supplies the transaction records on standard input.
 
 For phase work, the caller supplies the stored work name with
 `CARGO_BERTH_SESSION_ID`.
@@ -829,20 +828,12 @@ that same list, while `blocked_by` is empty because the candidates are not
 foreign conflicts. This outcome appends or widens no reservation and publishes
 no harness-session mapping.
 
-The response names
-`cargo-berth check --reservation <reservation-id> <path>...` as the recovery
-command. The pre-tool-use edit hook keeps its mapping-or-single-reservation
-selection and can also return this ambiguity under a usable, unmapped session.
-When `CARGO_BERTH_SESSION_ID` named the refusing invocation's harness
-session, the command is prefixed with `CARGO_BERTH_SESSION_ID=<session>`, quoted
-for `sh`, so it runs verbatim from a plain shell that names none. When Claude
-Code named the session, through a `cargo-berth hook` payload's `session_id` or
-through `CLAUDE_CODE_SESSION_ID`, the command is printed without the prefix:
-Claude Code runs each Bash command of that session with `CLAUDE_CODE_SESSION_ID`
-set to the same id, so the plain command already binds it. An invocation with
-no harness session also prints it without the prefix. The user chooses an id
-from `candidate_reservation_ids`; the named reservation must already be active
-for the acting coordination run and worktree. A valid explicit selection
+The response gives the work-start command for the repository folder.
+The user can select a candidate for the edit with `cargo-berth check --reservation <reservation-id> --path <path>`.
+The pre-tool-use hook can also report this ambiguity under a usable, unmapped session.
+It lists a check command for each candidate and fills in the edit scope.
+Choose an ID from `candidate_reservation_ids`.
+The reservation must already be active for the acting coordination run and worktree. A valid explicit selection
 publishes the harness-session mapping onto that reservation, so the next
 ordinary `check` under that session selects it without returning this ambiguity.
 A usable session id with no mapping instead opens a new reservation in the

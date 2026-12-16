@@ -400,24 +400,30 @@ An edge between reservations judged at the same branch uses that branch's integr
 
 ### Coordination identity and recovery commands
 
-One `validate_coordination_identity` serves the git gate and every ordinary verb. It returns a `CoordinationIdentityRejection` — stale session mapping, stale marker run, session/worktree mismatch, or worktree held by another run — each carrying a non-empty `CoordinationIdentityRecoveryActions`, so the human message and the machine payload render from one source. The fourth kind is raised by `validate_worktree_occupancy` rather than by `validate_coordination_identity` itself, because the occupancy question is asked about the *incumbent* while the other three are asked about the caller's own identity source.
+`validate_coordination_identity` serves the Git gate and the ordinary verbs.
+It can refuse a stale session mapping, a stale marker, or a session and worktree mismatch.
+`validate_worktree_occupancy` can refuse an acquisition when another run holds the worktree.
 
-**A published recovery action must be able to perform the repair it names.** `worktree_held_by_another_run` offers `ReleaseIncumbentReservation`, `cargo-berth release <incumbent-id> --json` run in the occupied worktree: `release` checkpoints an `Active` reservation into `Outstanding`, and occupancy is an `Active`-only rule, so the action ends exactly the state the refusal named. `ReconcileAndSweepMarker`, the `StaleMarkerRun` action, does not fit here: the marker sweep deliberately preserves every marker whose run still holds an active reservation, which is the state being refused, so running it and retrying reproduces the same refusal verbatim. When the incumbent is still working the remedy is a separate checkout, which the message states and no `argv` can perform.
+Each refusal gives the work-start command for the checkout where the work belongs.
 
-**The occupancy refusal claims acquisition alone.** Its message once closed on a blanket statement that no reservation or edit decision changed. That holds on the pre-edit path, which refuses before deciding anything, and is false on post-commit drift, which observes and classifies first and refuses only the acquisition step — so the same invocation can report an incursion beside the refusal. One `Display` serves both call sites and neither can tell it which one it is rendering for, so it states only what holds on both: no reservation was taken and none was widened, and whatever else the invocation reported it observed and recorded regardless. The parts that survived unchanged are the ones that repair the situation — the incumbent's reservation id, the `release` action, and the separate-checkout remedy for an incumbent still working.
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo <folder>
+```
 
-Every recovery `argv` is a `RunnableRecoveryCommandLine`.
-The conversion from `RecoveryCommandLine` requires text arguments.
-A session and worktree mismatch can offer `RerunFromHoldingWorktree` and
-`ClaimSeparatelyHere` for ordinary commands and edit hooks.
-The first action runs the command in the holding worktree.
-Only the user can run the second action to clear the session mapping in the issuing worktree.
-If an argument contains non-text bytes, the response offers only `ClaimSeparatelyHere`.
-The refusal message names the reservation, the issuing session key, and both folders.
-If another session key selects the reservation, the message names that key.
-Agents run the command in the holder folder with `CARGO_BERTH_SESSION_ID` set to the stored work name.
-The edit hook and the post-Bash hook render the same refusal text.
-The wire payload carries the commands in `recovery_actions`.
+Replace the work placeholders with the unit run directory and work ID.
+Cargo-berth fills in the folder if it knows the path.
+
+- A stale session mapping can remain after the mapped work ends. Only the user can clear a mapping for finished or abandoned work.
+- A stale worktree marker requires `cargo-berth board --json` before the work-start command. The board reconciles reservations and removes the inactive marker.
+- An occupied worktree requires the incumbent to finish and release its reservation before the caller starts work there. If the incumbent still works there, use a separate checkout.
+- A mismatch names the checkout of the reservation that the session selects.
+  If the rejected command names a different reservation in another checkout, start work in that reservation's checkout.
+  Otherwise, start work in the session reservation's checkout.
+
+The occupancy refusal applies to acquisition. On post-commit drift, the same command can also record an incursion.
+
+The edit hook and post-Bash hook use the same refusal text as the engine.
+The wire payload still carries the executable action records described in the JSON contract.
 
 The `reference-transaction` hook exports `CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY=$PWD` before it changes directory to the policy worktree, and the binary reads it as the issuing directory. There is no fallback to the process's own working directory. A hook that does not export it is refused with `GateError::HookReportedNoIssuingDirectory` before any worktree is resolved; the refusal exits 5 and names both repairs — rerun `cargo-berth init`, or set `CARGO_BERTH_BYPASS=1` to proceed now. A managed hook that old also predates the template fingerprint, so the refused run has already replaced it and a plain retry passes too.
 
