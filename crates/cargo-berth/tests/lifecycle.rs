@@ -5,6 +5,9 @@
 
 //! Built-binary tests for reservation lifecycle and retained git evidence.
 
+#[path = "support/identity_refusals.rs"]
+mod identity_refusals;
+
 #[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
@@ -2127,12 +2130,9 @@ fn a_check_without_a_session_joins_one_reservation_but_refuses_to_choose_between
         .map(|(id, session)| format!("`{id}` (session {session})"))
         .collect::<Vec<_>>()
         .join(", ");
-    assert!(
-        ambiguous["message"]
-            .as_str()
-            .is_some_and(|message| message.starts_with(&format!(
-                "No session names one phase's reservation among {candidates}. Start work with "
-            )))
+    assert_eq!(
+        ambiguous["message"],
+        identity_refusals::ambiguous_first_touch_message(root, &candidates)
     );
     assert_eq!(journal_events(root), events_before);
     assert_eq!(

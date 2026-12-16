@@ -40,6 +40,7 @@ use crate::config::Enrollment;
 use crate::constants::OVERLAP_WHY_ARGUMENT;
 use crate::constants::OVERLAP_WHY_ARGUMENT_ID;
 use crate::constants::OVERLAP_WHY_VALUE_NAME;
+use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::drift::DriftComparisonChoice;
@@ -1786,11 +1787,10 @@ fn execute_identity_command() -> OutputEnvelope {
         Ok(ledger) => ledger,
         Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
     };
-    ledger
-        .remove_current_session_mapping()
-        .map_or_else(identity_transaction_error, |removal| {
-            OutputEnvelope::current_session_mapping_removed(removal, worktree.repository_root())
-        })
+    ledger.remove_current_session_mapping().map_or_else(
+        identity_transaction_error,
+        OutputEnvelope::current_session_mapping_removed,
+    )
 }
 
 fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
@@ -2523,6 +2523,14 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         GateError::HookReportedNoIssuingDirectory => {
             write_reference_transaction_diagnostic(format_args!(
                 "cargo-berth trunk gate refused this ref transaction because the managed reference-transaction hook did not report the issuing worktree. Run cargo-berth init to reinstall the hook, then retry the git command. To proceed immediately, rerun the git command with CARGO_BERTH_BYPASS=1."
+            ));
+            BerthExit::UsageError.into()
+        },
+        GateError::CoordinationIdentity(
+            rejection @ CoordinationIdentityRejection::SessionWorktreeMismatch(_),
+        ) => {
+            write_reference_transaction_diagnostic(format_args!(
+                "cargo-berth trunk gate: {rejection}"
             ));
             BerthExit::UsageError.into()
         },

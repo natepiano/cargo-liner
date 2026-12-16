@@ -742,48 +742,29 @@ The rejection object is one of these tagged alternatives:
   `reservation_id`, `holding_worktree_id`, `issuing_worktree_id`,
   `holding_root`, `issuing_root`, and `recovery_actions`.
 
-`recovery_actions` is always a non-empty array. Every action contains a
-non-empty `argv` array holding the complete executable and arguments, plus a
-canonical absolute `cwd`. Every published `argv` is directly executable without
-argument substitution. An action whose complete command cannot be represented
-as text is omitted instead of being published in a degraded form. The action
-alternatives are:
+`recovery_actions` is an array of executable actions.
+Each action contains a non-empty `argv` and a canonical absolute `cwd`.
+Run the action in its `cwd`.
 
-- `clear_session_mapping`, whose command is
-  `["cargo-berth", "identity", "clear-session", "--json"]`;
-- `reconcile_and_sweep_marker`, whose command is
-  `["cargo-berth", "board", "--json"]`;
-- `rerun_from_holding_worktree`, whose command is the original process argv and
-  whose `cwd` is `holding_root`;
-- `release_incumbent_reservation`, whose command is
-  `["cargo-berth", "release", "<incumbent-reservation-id>", "--json"]` and whose
-  `cwd` is the occupied worktree;
-- `claim_separately_here` carries the legacy clear command in `issuing_root`.
-  Only the user can clear the mapping after the mapped work ends or the user abandons it.
+- `clear_session_mapping` runs `cargo-berth identity clear-session --json` in the session that selected the finished or abandoned work.
+- `reconcile_and_sweep_marker` runs `cargo-berth board --json` before work starts in the checkout.
+- `release_incumbent_reservation` runs `cargo-berth release <incumbent-reservation-id> --json` in the occupied worktree. If the incumbent still works there, start work in a separate checkout.
+- `rerun_from_holding_worktree` runs the rejected command in the session's holding worktree when the caller intends to continue the mapped work.
 
-The refusal text gives the work-start command. Replace the two work placeholders with the unit run directory and work ID.
-The response fills in the repository folder when cargo-berth knows it.
+Only a `session_worktree_mismatch` can have an empty `recovery_actions` array.
+A mismatch can publish only `rerun_from_holding_worktree`.
+A Git hook mismatch has an empty array.
+A command that explicitly names a reservation in a different checkout also has an empty array.
+In both cases, no command runs the original command under the stored work name yet.
+If a command argument contains non-text bytes, the array omits the rerun action.
+The mismatch message names the mapped reservation, both checkouts, and the session keys that select the mapped reservation.
+
+The work-start command uses the unit run directory and work ID.
+Cargo-berth fills in the checkout when it knows it.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo <folder>
 ```
-
-- A stale session mapping offers `clear_session_mapping`. The text limits this action to finished or abandoned work.
-- A stale marker offers `reconcile_and_sweep_marker`. Run it before starting work.
-- An occupied worktree offers `release_incumbent_reservation`. If the incumbent still works there, start work in a separate checkout.
-- A session and worktree mismatch gives the work-start command for the reservation's holding folder. Then retry the original command in that folder.
-
-The mismatch message names the reservation, the issuing session key, and both folders.
-It also names another session key if the index shows one.
-In the wire payload, ordinary commands and edit hooks carry `claim_separately_here` and can carry `rerun_from_holding_worktree`.
-For the native edit hook, the rerun is `cargo-berth check --json --path <scope>`.
-The rerun resolves the scope in the holding worktree.
-The payload omits the rerun if an argument contains non-text bytes or names a reservation outside the holding folder.
-For an explicit reservation in a different folder, start work in the folder that holds that reservation.
-
-The managed reference-transaction hook keeps the legacy `clear_session_mapping` action in the payload.
-For a live mismatch, the message tells the user to start work in the holding folder and retry the original Git command there.
-Git supplies the transaction records on standard input.
 
 For phase work, the caller supplies the stored work name with
 `CARGO_BERTH_SESSION_ID`.
@@ -794,8 +775,9 @@ For phase work, the caller supplies the stored work name with
 `payload.data.status = "session_mapping_removed"` or
 `"session_mapping_already_absent"`. The command selects the current harness
 session from `CARGO_BERTH_SESSION_ID`, or from `CLAUDE_CODE_SESSION_ID` when the
-first is unset; a set but unusable `CARGO_BERTH_SESSION_ID` selects none. When
-no usable session is selected, the repair did not run: the response has
+first is unset. An unusable `CARGO_BERTH_SESSION_ID` selects no session.
+With no usable session, the response tells the caller to clear the mapping from the session that selected the work.
+It has
 `status = "session_mapping_unavailable"`, `exit_code = 5`, and
 `payload.data.status = "current_session_unavailable"`. A removal appends
 `clear_session_selection` for the selected session. The reservation and its

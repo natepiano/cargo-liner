@@ -3546,6 +3546,23 @@ fn locked_reservations(
             context.worktree_id,
         )
     else {
+        // Report a mapped session refusal before rejecting the named reservation.
+        if let ClaimRunValidation::ResolvedIdentityRequired(identity) = context.run_validation
+            && matches!(
+                identity.edit_authorization(),
+                EditAuthorization::Session { .. }
+            )
+        {
+            context
+                .run_validation
+                .validate(
+                    recorded,
+                    context.repository.context(),
+                    context.worktree_id,
+                    &context.recovery_command_line,
+                )
+                .map_err(ClaimRejection::from)?;
+        }
         return Err(ClaimRejection::IneligibleExplicitReservation(id));
     };
     let target = match selected.target() {

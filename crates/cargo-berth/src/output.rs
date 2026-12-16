@@ -2867,28 +2867,22 @@ impl OutputEnvelope {
     }
 
     /// Build the result of removing only the current harness-session mapping.
-    pub(crate) fn current_session_mapping_removed(
-        removal: CurrentSessionMappingRemoval,
-        repository_root: &Path,
-    ) -> Self {
+    pub(crate) fn current_session_mapping_removed(removal: CurrentSessionMappingRemoval) -> Self {
         let (status, exit_code, message) = match removal {
             CurrentSessionMappingRemoval::Removed => (
                 OutputStatus::SessionMappingCleared,
                 BerthExit::Clear,
-                "Removed the current harness-session mapping. No reservation or edit decision changed.".to_owned(),
+                "Removed the current harness-session mapping. No reservation or edit decision changed.",
             ),
             CurrentSessionMappingRemoval::AlreadyAbsent => (
                 OutputStatus::SessionMappingCleared,
                 BerthExit::Clear,
-                "The current harness session had no stored mapping. No reservation or edit decision changed.".to_owned(),
+                "The current harness session had no stored mapping. No reservation or edit decision changed.",
             ),
             CurrentSessionMappingRemoval::CurrentSessionUnavailable => (
                 OutputStatus::SessionMappingUnavailable,
                 BerthExit::UsageError,
-                format!(
-                    "This command had no harness session that could select a mapping. Start work with `{}`. No session mapping changed.",
-                    coordination_identity::work_start_command(Some(repository_root))
-                ),
+                "This command had no usable harness session. In the session that selected the finished or abandoned work, run `cargo-berth identity clear-session --json`. No session mapping changed.",
             ),
         };
         Self {
@@ -2900,7 +2894,7 @@ impl OutputEnvelope {
             exit_code,
             reservations: Vec::new(),
             blocked_by: Vec::new(),
-            message,
+            message: message.to_owned(),
             presentation: EnvelopePresentation::NotProvided,
             payload: OutputPayload::from_facts(OutputFacts::Identity(removal.into())),
         }

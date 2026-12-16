@@ -1765,7 +1765,7 @@ fn sequence_rejects_each_invalid_identity_and_carries_alerts() {
     assert_coordination_identity_rejection(
         &rejected_json,
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
     assert_eq!(resolve_defer_count(repository.path()), 0);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);

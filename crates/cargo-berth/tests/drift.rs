@@ -2222,7 +2222,7 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
     assert_coordination_identity_rejection(
         &json_output(&mismatch_rejection),
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
 }
 

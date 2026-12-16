@@ -399,7 +399,7 @@ fn assert_check_session_rejections(repository: &TempDir) {
     assert_coordination_identity_rejection(
         &json_output(&mismatch_rejection),
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
 }
 
@@ -1011,7 +1011,7 @@ fn assert_recreated_holder_recovery(previous_holder: PreviousHolder) {
     assert_coordination_identity_rejection(
         &json_output(&mismatch),
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
     let arguments = [
         "resolve",
