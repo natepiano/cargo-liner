@@ -1441,7 +1441,10 @@ mod tests {
 
         assert!(command.runnable_arguments().is_err());
         let recovery_actions = user_command_mismatch_recovery_actions(&command, &cwd);
-        assert!(recovery_actions.is_empty());
+        assert_eq!(
+            recovery_actions,
+            [] as [super::SessionWorktreeMismatchRecoveryAction; 0]
+        );
         let coordination_identity_rejection =
             CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
                 SessionWorktreeMismatchRejection {
