@@ -6528,16 +6528,14 @@ impl ReconcileError {
             Self::WorktreeRegistry(error) => {
                 OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
-            error @ Self::ConcurrentObservationWorkerPanicked => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error)
-            },
             Self::RewriteSubjectChanged(reservation_id) => OutputEnvelope::contention(
                 command_verb,
                 &format!(
                     "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
                 ),
             ),
-            error @ Self::UnexpectedDriftPreflightMutation => {
+            error @ (Self::ConcurrentObservationWorkerPanicked
+            | Self::UnexpectedDriftPreflightMutation) => {
                 OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
         }

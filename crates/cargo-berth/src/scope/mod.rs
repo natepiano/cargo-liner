@@ -5,6 +5,7 @@ mod path_parser;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -16,6 +17,7 @@ pub(crate) use path_parser::DeclaredReservationScopeError;
 use path_parser::ScopePathParser;
 
 use crate::ids::ReservationScopePath;
+use crate::ledger::FileOperationError;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ScopeKind;
@@ -242,7 +244,7 @@ impl ReservationScopeSet {
     }
 }
 
-pub(crate) type PathCaseError = crate::ledger::FileOperationError;
+pub(crate) type PathCaseError = FileOperationError;
 
 /// A failure while constructing a non-empty declared scope set.
 #[derive(Debug)]
@@ -262,7 +264,7 @@ impl Display for DeclaredReservationScopeSetError {
     }
 }
 
-impl std::error::Error for DeclaredReservationScopeSetError {}
+impl Error for DeclaredReservationScopeSetError {}
 
 impl From<DeclaredReservationScopeError> for DeclaredReservationScopeSetError {
     fn from(error: DeclaredReservationScopeError) -> Self { Self::InvalidScope(error) }

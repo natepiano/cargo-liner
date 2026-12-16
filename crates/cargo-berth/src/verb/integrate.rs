@@ -12,6 +12,7 @@ use crate::gate::GateError;
 use crate::gate::IntegrationRequest;
 use crate::git;
 use crate::ids::ReservationId;
+use crate::ledger;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
@@ -213,7 +214,7 @@ fn integration_target(
 
 /// Resolve the issuing directory and its repository without losing either identity.
 fn integration_directories() -> Result<(PathBuf, PathBuf), Box<OutputEnvelope>> {
-    let invocation_directory = crate::ledger::current_directory().map_err(|error| {
+    let invocation_directory = ledger::current_directory().map_err(|error| {
         Box::new(OutputEnvelope::ledger_unreadable(
             CommandVerb::Integrate,
             &error,

@@ -129,8 +129,8 @@ pub(crate) mod sync_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::sync_tests;
     use super::sync_tests::SyncStep;
-    use super::sync_tests::record;
 
     #[test]
     fn temporary_write_failure_names_the_temporary_file() -> Result<(), Box<dyn std::error::Error>>
@@ -168,7 +168,7 @@ mod tests {
                 directory,
             ),
         ] {
-            let (result, _) = record(directory, Some(step), || {
+            let (result, _) = sync_tests::record(directory, Some(step), || {
                 super::replace(directory, &path, &temp, b"marker")
             });
             let error = result.err().ok_or("expected sync failure")?;

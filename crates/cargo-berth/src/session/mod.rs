@@ -34,7 +34,9 @@ use crate::ledger;
 use crate::ledger::AnswerSubject;
 use crate::ledger::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use crate::ledger::ClaimSource;
+use crate::ledger::FileOperationError;
 use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
+use crate::ledger::JournalError;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
@@ -360,7 +362,7 @@ pub(crate) enum SessionMappingVersion {
     Published { device: u64, inode: u64 },
 }
 
-pub(crate) fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
+fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
     ledger_directory.join(SessionIdentityStore::FILE_NAME)
 }
 
@@ -535,7 +537,7 @@ impl SessionIdentityStore {
 /// A session identity file could not be encoded or published.
 #[derive(Debug)]
 pub(crate) enum SessionIdentityStoreError {
-    File(ledger::FileOperationError),
+    File(FileOperationError),
     /// The current session no longer selects the reservation proven by the check.
     SelectionChanged,
 }
@@ -1186,8 +1188,8 @@ impl SessionIdentityStore {
                 }
             })
             .map_err(|error| match error {
-                ledger::JournalError::Io(error) => SessionIdentityStoreError::File(error),
-                error => SessionIdentityStoreError::File(ledger::FileOperationError::new(
+                JournalError::Io(error) => SessionIdentityStoreError::File(error),
+                error => SessionIdentityStoreError::File(FileOperationError::new(
                     "read the journal for the session identity mapping",
                     &directory.join(ledger::JOURNAL_FILE_NAME),
                     std::io::Error::other(error),
@@ -1339,11 +1341,11 @@ impl SessionIdentityStoreError {
         operation: &'static str,
         path: &'path Path,
     ) -> impl FnOnce(std::io::Error) -> Self + 'path {
-        move |error| Self::File(ledger::FileOperationError::new(operation, path, error))
+        move |error| Self::File(FileOperationError::new(operation, path, error))
     }
 
     fn read(path: &Path, source: std::io::Error) -> Self {
-        Self::File(ledger::FileOperationError::new(
+        Self::File(FileOperationError::new(
             "read the session identity mapping",
             path,
             source,
@@ -1351,7 +1353,7 @@ impl SessionIdentityStoreError {
     }
 
     fn decode(path: &Path, source: serde_json::Error) -> Self {
-        Self::File(ledger::FileOperationError::new(
+        Self::File(FileOperationError::new(
             "decode the session identity mapping",
             path,
             std::io::Error::other(source),
@@ -1359,7 +1361,7 @@ impl SessionIdentityStoreError {
     }
 
     fn encode(directory: &Path, source: serde_json::Error) -> Self {
-        Self::File(ledger::FileOperationError::new(
+        Self::File(FileOperationError::new(
             "encode the session identity mapping",
             &identity_mapping_path(directory),
             std::io::Error::other(source),

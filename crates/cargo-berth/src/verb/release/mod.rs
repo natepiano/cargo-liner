@@ -1490,8 +1490,8 @@ impl ReleasePayloadSeed {
                     trunk_oid,
                     marker,
                     session_mapping_publication,
-                    worktree_root,
-                    cause,
+                    &worktree_root,
+                    &cause,
                 ),
             },
             Self::Resnapshotted {
@@ -1517,8 +1517,8 @@ impl ReleasePayloadSeed {
                     protected_tip,
                     trunk_oid,
                     marker,
-                    worktree_root,
-                    cause,
+                    &worktree_root,
+                    &cause,
                 ),
             },
             Self::EvidenceRevalidated {

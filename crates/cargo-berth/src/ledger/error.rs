@@ -1,5 +1,6 @@
 //! The failure families reported by ledger reads, transactions, and committed actions.
 
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -55,7 +56,7 @@ impl Display for FileOperationError {
     }
 }
 
-impl std::error::Error for FileOperationError {}
+impl Error for FileOperationError {}
 
 /// A failed Git reference update.
 #[derive(Debug)]
@@ -95,7 +96,7 @@ impl Display for ReferenceError {
     }
 }
 
-impl std::error::Error for ReferenceError {}
+impl Error for ReferenceError {}
 
 /// A failure that leaves ledger state unreadable or unpublished.
 #[derive(Debug)]
@@ -127,8 +128,8 @@ pub(crate) enum LedgerError {
     Reference(ReferenceError),
     /// Git could not remove the reference after a journal failure.
     KeptWorkCleanup {
-        append:  Box<LedgerError>,
-        cleanup: Box<LedgerError>,
+        append:  Box<Self>,
+        cleanup: Box<Self>,
     },
     /// The session store already supplied the operation, path and cause.
     SessionPublication(String),
@@ -313,8 +314,8 @@ impl Display for LedgerError {
     }
 }
 
-impl std::error::Error for LedgerError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+impl Error for LedgerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io(error) => Some(&error.source),
             Self::Reference(error) => Some(error.source.as_ref()),
@@ -404,7 +405,7 @@ impl Display for LedgerTransactionError {
     }
 }
 
-impl std::error::Error for LedgerTransactionError {}
+impl Error for LedgerTransactionError {}
 
 /// A failure before or after an append that authorizes one committed side effect.
 #[derive(Debug)]
@@ -426,8 +427,8 @@ impl<CommittedActionError: fmt::Display> Display
     }
 }
 
-impl<CommittedActionError> std::error::Error for LedgerCommittedActionError<CommittedActionError> where
-    CommittedActionError: std::error::Error + 'static
+impl<CommittedActionError> Error for LedgerCommittedActionError<CommittedActionError> where
+    CommittedActionError: Error + 'static
 {
 }
 
@@ -459,7 +460,7 @@ impl Display for CorrectableTransactionInput {
     }
 }
 
-impl std::error::Error for CorrectableTransactionInput {}
+impl Error for CorrectableTransactionInput {}
 
 #[cfg(test)]
 mod tests {
@@ -468,6 +469,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::LedgerError;
+    use crate::git::GitError;
     use crate::ids::WorktreeId;
 
     #[test]
@@ -501,7 +503,7 @@ mod tests {
                 operation,
                 Path::new("/repo"),
                 reference.to_owned(),
-                crate::git::GitError::CommandFailed {
+                GitError::CommandFailed {
                     command: "update-ref",
                     stderr:  "locked".to_owned(),
                 },
@@ -525,7 +527,7 @@ mod tests {
                 "remove the kept-work reference",
                 Path::new("/repo"),
                 "refs/cargo-berth/kept-work/123".to_owned(),
-                crate::git::GitError::CommandFailed {
+                GitError::CommandFailed {
                     command: "update-ref",
                     stderr:  "locked".to_owned(),
                 },

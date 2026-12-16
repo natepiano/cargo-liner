@@ -297,14 +297,15 @@ impl BerthConfig {
     /// The local branch selected as repository trunk.
     pub(crate) fn repository_trunk(&self) -> Result<IntegrationTarget, String> {
         IntegrationTarget::from_branch_argument(&self.trunk).map_err(|reason| {
-            if let Some(path) = &self.trunk_path {
-                format!(
-                    "Cannot parse the configured trunk branch at {}: {reason}",
-                    path.display()
-                )
-            } else {
-                reason.to_string()
-            }
+            self.trunk_path.as_ref().map_or_else(
+                || reason.to_string(),
+                |path| {
+                    format!(
+                        "Cannot parse the configured trunk branch at {}: {reason}",
+                        path.display()
+                    )
+                },
+            )
         })
     }
 

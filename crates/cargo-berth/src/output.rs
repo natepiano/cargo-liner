@@ -5,6 +5,9 @@
 //! while newer consumers use `payload` instead of scraping `message`.
 
 use std::collections::BTreeSet;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -1609,8 +1612,8 @@ pub(crate) enum PendingPathsUnavailableCause {
     MergeExtentObservationFailed { failure: String },
 }
 
-impl std::fmt::Display for PendingPathsUnavailableCause {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl Display for PendingPathsUnavailableCause {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::MergeExtentNotDerived => {
                 formatter.write_str("the ledger has no merge extent observation")
@@ -1629,7 +1632,7 @@ impl std::fmt::Display for PendingPathsUnavailableCause {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "release_payload")]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum ReleasePayload {
+enum ReleasePayload {
     /// Current reservation paths still contain uncommitted or unintegrated work.
     Outstanding {
         reservation_id: ReservationId,
@@ -3453,7 +3456,7 @@ impl OutputEnvelope {
         )
     }
 
-    pub(crate) fn records_release(&self) -> bool {
+    pub(crate) const fn records_release(&self) -> bool {
         matches!(
             self.payload.facts,
             OutputFacts::Release(ReleasePayload::Released { .. })
@@ -3487,8 +3490,8 @@ impl OutputEnvelope {
         trunk_oid: GitObjectId,
         marker: CoordinationRunMarkerRetirement,
         session_mapping_publication: SessionIdentityMappingPublication,
-        worktree_root: CanonicalWorktreeRoot,
-        cause: PendingPathsUnavailableCause,
+        worktree_root: &CanonicalWorktreeRoot,
+        cause: &PendingPathsUnavailableCause,
     ) -> Self {
         let message = message_with_session_mapping_publication(
             format!(
@@ -3514,8 +3517,8 @@ impl OutputEnvelope {
         protected_tip: ProtectedReservationTip,
         trunk_oid: GitObjectId,
         marker: CoordinationRunMarkerRetirement,
-        worktree_root: CanonicalWorktreeRoot,
-        cause: PendingPathsUnavailableCause,
+        worktree_root: &CanonicalWorktreeRoot,
+        cause: &PendingPathsUnavailableCause,
     ) -> Self {
         let message = format!(
             "Reservation {reservation_id} now retains protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}."

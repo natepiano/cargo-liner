@@ -2,6 +2,7 @@
 //! publish.
 
 use std::convert::Infallible;
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -893,7 +894,7 @@ impl Display for PostWriteClaimRejection {
     }
 }
 
-impl std::error::Error for DriftExecutionError {}
+impl Error for DriftExecutionError {}
 
 impl From<LedgerError> for DriftExecutionError {
     fn from(error: LedgerError) -> Self { Self::Ledger(error) }

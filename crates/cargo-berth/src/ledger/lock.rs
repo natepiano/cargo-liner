@@ -1,5 +1,6 @@
 //! Descriptor-held serialization for every ledger mutation.
 
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -202,7 +203,7 @@ impl Display for MutationLockError {
     }
 }
 
-impl std::error::Error for MutationLockError {}
+impl Error for MutationLockError {}
 
 impl From<FileOperationError> for MutationLockError {
     fn from(error: FileOperationError) -> Self { Self::Io(error) }

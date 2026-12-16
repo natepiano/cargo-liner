@@ -12,6 +12,7 @@ use crate::ids::ReservationId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
 use crate::ledger::Ledger;
+use crate::ledger::LedgerError;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
@@ -28,7 +29,7 @@ struct OwnedReservationCommand {
 /// The directory a command discovers its worktree from: the selected holder's
 /// root, or else the process directory. The journal still records the process
 /// directory.
-pub(crate) fn command_directory() -> Result<PathBuf, ledger::LedgerError> {
+pub(crate) fn command_directory() -> Result<PathBuf, LedgerError> {
     COMMAND_RESERVATION
         .get()
         .map_or_else(ledger::current_directory, |command| {

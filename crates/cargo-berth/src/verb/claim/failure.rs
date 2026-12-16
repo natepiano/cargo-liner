@@ -1,5 +1,6 @@
 //! Claim rejections and error output.
 
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -154,7 +155,7 @@ impl Display for ClaimError {
     }
 }
 
-impl std::error::Error for ClaimError {}
+impl Error for ClaimError {}
 
 impl ClaimError {
     pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {

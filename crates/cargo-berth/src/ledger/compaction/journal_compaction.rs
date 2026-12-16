@@ -1,5 +1,6 @@
 //! The compaction that rewrites the journal without superseded observations and expired history.
 
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -624,7 +625,7 @@ impl Display for JournalCompactionError {
     }
 }
 
-impl std::error::Error for JournalCompactionError {}
+impl Error for JournalCompactionError {}
 
 impl Display for CompactionRefusal {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
@@ -726,8 +727,7 @@ mod tests {
 
     #[test]
     fn refusal_reports_the_cause_and_journal_state() {
-        let error =
-            super::JournalCompactionError::Refused(super::CompactionRefusal::ReplayMismatch);
+        let error = JournalCompactionError::Refused(CompactionRefusal::ReplayMismatch);
         assert_eq!(
             error.to_string(),
             "journal compaction refused: the compacted journal replays differently from the original journal. The journal is unchanged."

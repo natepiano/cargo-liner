@@ -4,6 +4,7 @@
 //! reservations can be ordered, whether an `Override` answer joins them or no answer does.
 
 use std::cell::RefCell;
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -282,7 +283,7 @@ impl Display for SequenceRejection {
     }
 }
 
-impl std::error::Error for SequenceError {}
+impl Error for SequenceError {}
 
 impl From<ConfigError> for SequenceError {
     fn from(error: ConfigError) -> Self { Self::Config(error) }
