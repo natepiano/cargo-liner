@@ -664,16 +664,6 @@ impl From<ProjectionError> for JournalCompactionError {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn refusal_reports_the_cause_and_journal_state() {
-        let error =
-            super::JournalCompactionError::Refused(super::CompactionRefusal::ReplayMismatch);
-        assert_eq!(
-            error.to_string(),
-            "journal compaction refused: the compacted journal replays differently from the original journal. The journal is unchanged."
-        );
-    }
-
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
@@ -733,6 +723,16 @@ mod tests {
     const RACING_RENEWALS: usize = 10;
     /// The compactions that run while renewals append, each after one superseding observation.
     const RACING_COMPACTIONS: usize = 5;
+
+    #[test]
+    fn refusal_reports_the_cause_and_journal_state() {
+        let error =
+            super::JournalCompactionError::Refused(super::CompactionRefusal::ReplayMismatch);
+        assert_eq!(
+            error.to_string(),
+            "journal compaction refused: the compacted journal replays differently from the original journal. The journal is unchanged."
+        );
+    }
 
     #[test]
     fn expired_finished_history_compacts_without_superseded_extents() -> Result<(), Box<dyn Error>>

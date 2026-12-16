@@ -151,7 +151,7 @@ mapping. A successful command can still report that its mapping was not
 published:
 
 ```text
-Claimed 1 reservation scope(s) as 01a036fe-9e14-74b2-9985-be69adb82532, but the harness session mapping could not be published: session identity mapping I/O failed: Is a directory (os error 21). Later session-keyed drift checks may require an explicit coordination run and reservation.
+Claimed 1 reservation scope(s) as 01a036fe-9e14-74b2-9985-be69adb82532, but the harness session mapping could not be published: Cannot replace the file at /repo/.git/cargo-berth/session-identities.json: Is a directory (os error 21). Later session-keyed drift checks may require an explicit coordination run and reservation.
 ```
 
 The claim is durable. Supply its run and reservation explicitly afterwards. A

@@ -21,19 +21,21 @@ use crate::session::SessionIdentityStoreError;
 /// A file operation and the operating system error that stopped it.
 #[derive(Debug)]
 pub(crate) struct FileOperationError {
-    operation:         &'static str,
-    path:              PathBuf,
-    pub(crate) source: std::io::Error,
+    operation: String,
+    path:      Option<PathBuf>,
+    source:    std::io::Error,
 }
 
 impl FileOperationError {
-    pub(crate) fn new(operation: &'static str, path: &Path, source: std::io::Error) -> Self {
+    pub(crate) fn new(operation: impl Into<String>, path: &Path, source: std::io::Error) -> Self {
         Self {
-            operation,
-            path: path.to_owned(),
+            operation: operation.into(),
+            path: Some(path.to_owned()),
             source,
         }
     }
+
+    pub(crate) const fn cause(&self) -> &std::io::Error { &self.source }
 
     pub(crate) fn at<'path>(
         operation: &'static str,
@@ -45,15 +47,55 @@ impl FileOperationError {
 
 impl Display for FileOperationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Cannot {}", self.operation)?;
+        if let Some(path) = &self.path {
+            write!(formatter, " at {}", path.display())?;
+        }
+        write!(formatter, ": {}", self.source)
+    }
+}
+
+impl std::error::Error for FileOperationError {}
+
+/// A failed Git reference update.
+#[derive(Debug)]
+pub(crate) struct ReferenceError {
+    operation: &'static str,
+    reference: String,
+    root:      PathBuf,
+    source:    Box<GitError>,
+}
+
+impl ReferenceError {
+    pub(crate) fn new(
+        operation: &'static str,
+        root: &Path,
+        reference: String,
+        source: GitError,
+    ) -> Self {
+        Self {
+            operation,
+            root: root.to_owned(),
+            reference,
+            source: Box::new(source),
+        }
+    }
+}
+
+impl Display for ReferenceError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "Cannot {} at {}: {}",
+            "Cannot {} {} at {}: {}",
             self.operation,
-            self.path.display(),
+            self.reference,
+            self.root.display(),
             self.source
         )
     }
 }
+
+impl std::error::Error for ReferenceError {}
 
 /// A failure that leaves ledger state unreadable or unpublished.
 #[derive(Debug)]
@@ -82,12 +124,7 @@ pub(crate) enum LedgerError {
     /// Ordinary filesystem access failed.
     Io(FileOperationError),
     /// A Git reference update failed in this repository.
-    Reference {
-        operation: &'static str,
-        reference: String,
-        root:      PathBuf,
-        source:    Box<GitError>,
-    },
+    Reference(ReferenceError),
     /// Git could not remove the reference after a journal failure.
     KeptWorkCleanup {
         append:  Box<LedgerError>,
@@ -142,7 +179,11 @@ pub(crate) fn current_directory() -> Result<PathBuf, LedgerError> {
 
 impl LedgerError {
     pub(crate) fn current_directory(source: std::io::Error) -> Self {
-        Self::io("resolve the current directory", Path::new("."), source)
+        Self::Io(FileOperationError {
+            operation: "resolve the current directory".to_owned(),
+            path: None,
+            source,
+        })
     }
 
     /// Attach the operation and file path when an I/O result fails.
@@ -164,12 +205,7 @@ impl LedgerError {
         reference: String,
         source: GitError,
     ) -> Self {
-        Self::Reference {
-            operation,
-            root: root.to_owned(),
-            reference,
-            source: Box::new(source),
-        }
+        Self::Reference(ReferenceError::new(operation, root, reference, source))
     }
 }
 
@@ -227,16 +263,7 @@ impl Display for LedgerError {
             ),
             Self::Git(error) => write!(formatter, "could not locate ledger: {error}"),
             Self::Io(error) => error.fmt(formatter),
-            Self::Reference {
-                operation,
-                root,
-                reference,
-                source,
-            } => write!(
-                formatter,
-                "Cannot {operation} {reference} at {}: {source}",
-                root.display()
-            ),
+            Self::Reference(error) => error.fmt(formatter),
             Self::KeptWorkCleanup { append, cleanup } => write!(formatter, "{append}. {cleanup}"),
             Self::SessionPublication(diagnostic) => formatter.write_str(diagnostic),
             Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
@@ -290,7 +317,7 @@ impl std::error::Error for LedgerError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(&error.source),
-            Self::Reference { source, .. } => Some(source.as_ref()),
+            Self::Reference(error) => Some(error.source.as_ref()),
             Self::KeptWorkCleanup { append, .. } => Some(append.as_ref()),
             _ => None,
         }

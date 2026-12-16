@@ -1185,12 +1185,13 @@ impl SessionIdentityStore {
                     },
                 }
             })
-            .map_err(|error| {
-                SessionIdentityStoreError::File(ledger::FileOperationError::new(
+            .map_err(|error| match error {
+                ledger::JournalError::Io(error) => SessionIdentityStoreError::File(error),
+                error => SessionIdentityStoreError::File(ledger::FileOperationError::new(
                     "read the journal for the session identity mapping",
                     &directory.join(ledger::JOURNAL_FILE_NAME),
                     std::io::Error::other(error),
-                ))
+                )),
             })?,
         );
         Ok(())
@@ -1429,10 +1430,7 @@ mod mapping_error_tests {
                 .ok_or("expected journal failure")?;
         assert_eq!(
             read.to_string(),
-            format!(
-                "Cannot read the journal for the session identity mapping at {}: journal I/O failed: {cause}",
-                journal.display()
-            )
+            format!("Cannot open the journal at {}: {cause}", journal.display())
         );
         Ok(())
     }

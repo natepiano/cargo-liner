@@ -1852,14 +1852,13 @@ impl TargetPinFailure {
 fn pin_unrecorded_targets(
     context: &WorktreeContext,
     config: &BerthConfig,
-    trunk_path: &std::path::Path,
 ) -> Result<(TargetPinOutcome, IntegrationTarget), TargetPinFailure> {
     let ledger = Ledger::open_from_discovered_worktree(context)
         .map_err(|error| TargetPinFailure::Ledger(error.into()))?;
     let actor = ledger::resolve_identity(context)
         .map_err(|error| TargetPinFailure::Ledger(error.into()))?;
     let target = config
-        .repository_trunk_at(trunk_path)
+        .repository_trunk()
         .map_err(TargetPinFailure::Configuration)?;
     let mut pinned_ids = Vec::new();
     let outcome = ledger
@@ -1968,26 +1967,25 @@ fn initialize_new_ledger(repository: &RepositorySnapshot) -> OutputEnvelope {
             {
                 return initialization_error(LedgerError::Config(error));
             }
-            let (berth_config, trunk_path) =
-                match BerthConfig::read_with_trunk_path(&worktree_context.configuration_lookup()) {
-                    Ok(Enrollment::Enrolled(berth_config)) => berth_config,
-                    Ok(Enrollment::Unconfigured {
-                        expected_configuration_path,
-                    }) => {
-                        return OutputEnvelope::unconfigured(
-                            CommandVerb::Init,
-                            &expected_configuration_path,
-                        );
-                    },
-                    Err(error) => {
-                        return OutputEnvelope::ledger_error(
-                            CommandVerb::Init,
-                            &LedgerError::Config(error),
-                        );
-                    },
-                };
+            let berth_config = match BerthConfig::read(&worktree_context.configuration_lookup()) {
+                Ok(Enrollment::Enrolled(berth_config)) => berth_config,
+                Ok(Enrollment::Unconfigured {
+                    expected_configuration_path,
+                }) => {
+                    return OutputEnvelope::unconfigured(
+                        CommandVerb::Init,
+                        &expected_configuration_path,
+                    );
+                },
+                Err(error) => {
+                    return OutputEnvelope::ledger_error(
+                        CommandVerb::Init,
+                        &LedgerError::Config(error),
+                    );
+                },
+            };
             let (targets_pinned, repository_trunk) =
-                match pin_unrecorded_targets(&worktree_context, &berth_config, &trunk_path) {
+                match pin_unrecorded_targets(&worktree_context, &berth_config) {
                     Ok(targets_pinned) => targets_pinned,
                     Err(error) => return error.into_output(),
                 };

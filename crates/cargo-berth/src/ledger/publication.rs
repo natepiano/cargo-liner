@@ -44,22 +44,22 @@ pub(crate) fn replace(
             "sync the temporary file",
             temporary_path,
         ))?;
-        fs::rename(temporary_path, path).map_err(FileOperationError::at(
-            "rename the temporary file",
-            temporary_path,
-        ))?;
-        let parent = File::open(directory).map_err(FileOperationError::at(
-            "open the publication directory",
-            directory,
-        ))?;
+        fs::rename(temporary_path, path)
+            .map_err(FileOperationError::at("replace the file", path))?;
+        let directory_error = |operation: &'static str| {
+            move |source| {
+                FileOperationError::new(
+                    format!("{operation} the directory for {}", path.display()),
+                    directory,
+                    source,
+                )
+            }
+        };
+        let parent = File::open(directory).map_err(directory_error("open"))?;
         #[cfg(test)]
-        sync_tests::observe(path, sync_tests::SyncStep::Directory).map_err(
-            FileOperationError::at("sync the publication directory", directory),
-        )?;
-        parent.sync_all().map_err(FileOperationError::at(
-            "sync the publication directory",
-            directory,
-        ))
+        sync_tests::observe(path, sync_tests::SyncStep::Directory)
+            .map_err(directory_error("sync"))?;
+        parent.sync_all().map_err(directory_error("sync"))
     })();
     if publication.is_err() {
         std::mem::drop(fs::remove_file(temporary_path));
@@ -144,7 +144,7 @@ mod tests {
             error.to_string(),
             format!(
                 "Cannot write the temporary file at /repo/marker.tmp: {}",
-                error.source
+                error.cause()
             )
         );
         Ok(())
@@ -157,10 +157,14 @@ mod tests {
         let path = directory.join("marker");
         let temp = directory.join("marker.tmp");
         for (step, operation, file) in [
-            (SyncStep::File, "sync the temporary file", temp.as_path()),
+            (
+                SyncStep::File,
+                "sync the temporary file".to_owned(),
+                temp.as_path(),
+            ),
             (
                 SyncStep::Directory,
-                "sync the publication directory",
+                format!("sync the directory for {}", path.display()),
                 directory,
             ),
         ] {
@@ -183,14 +187,15 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Cannot open the publication directory at {}: {}",
+                "Cannot open the directory for {} at {}: {}",
+                path.display(),
                 missing.display(),
-                error.source
+                error.cause()
             )
         );
         for (destination, temporary, operation) in [
-            (&path, directory, "create the temporary file"),
-            (root.path(), temp.as_path(), "rename the temporary file"),
+            (path.as_path(), directory, "create the temporary file"),
+            (directory, temp.as_path(), "replace the file"),
         ] {
             let error = super::replace(directory, destination, temporary, b"marker")
                 .err()
@@ -199,8 +204,8 @@ mod tests {
                 error.to_string(),
                 format!(
                     "Cannot {operation} at {}: {}",
-                    temporary.display(),
-                    error.source
+                    directory.display(),
+                    error.cause()
                 )
             );
         }

@@ -149,7 +149,7 @@ fn execute_for_target(
     {
         return OutputEnvelope::ledger_unreadable(
             CommandVerb::Integrate,
-            &LedgerError::reference(
+            &crate::ledger::ReferenceError::new(
                 "update the validated integration branch",
                 repository_root,
                 target.reference().to_string(),

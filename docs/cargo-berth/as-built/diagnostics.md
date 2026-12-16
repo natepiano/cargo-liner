@@ -62,6 +62,6 @@ General Git, checkpoint, and drift error messages limit Git stderr to 1,024 byte
 
 ### Ledger and release failures
 
-- Ledger file errors name the operation and the path. The command reports the cause.
-- A current directory error names the current directory as `.` when the system cannot supply its absolute path.
+- Journal, projection and mutation lock I/O errors name the operation, path and cause. A failed rename names the destination.
+- If the system cannot resolve the current directory, the command reports the operation and cause without a path.
 - Checkpoint and resnapshot messages name the worktree and explain why cargo-berth cannot list pending paths.

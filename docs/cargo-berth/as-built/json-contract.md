@@ -694,7 +694,7 @@ enrollment. `enrollment` is optional when decoding and defaults to three empty a
   `shared_scopes` is a non-empty scope array. `sequence_commands` holds exactly
   two runnable commands, one per order.
 - `failures[]`: `{ "worktree_root", "reason", "diagnostic" }`. `reason` is
-  `operation_in_progress`, `no_merge_base`, `git_failure`, `configuration`,
+  `operation_in_progress`, `no_merge_base`, `git_failure`,
   `unavailable`, or `record_too_large`. One candidate's failure does not stop
   the others.
 

@@ -69,6 +69,8 @@ pub(crate) enum ConfigurationLookup<'a> {
 pub(crate) struct BerthConfig {
     /// The local branch considered trunk.
     pub(crate) trunk:                  String,
+    /// The file that supplies the trunk when the command reads the policy.
+    trunk_path:                        Option<PathBuf>,
     /// The maximum number of live reservations the graph may contain.
     pub(crate) maximum_reservations:   u32,
     /// The maximum number of declared ordering edges the graph may contain.
@@ -130,6 +132,7 @@ pub(crate) enum InitializationState {
 impl Default for BerthConfig {
     fn default() -> Self {
         Self {
+            trunk_path:             None,
             trunk:                  DEFAULT_TRUNK.to_owned(),
             maximum_reservations:   DEFAULT_MAXIMUM_RESERVATIONS,
             maximum_ordering_edges: DEFAULT_MAXIMUM_ORDERING_EDGES,
@@ -253,20 +256,6 @@ impl BerthConfig {
     /// there serves every worktree while one written in the linked worktree serves only
     /// itself.
     pub(crate) fn read(lookup: &ConfigurationLookup<'_>) -> Result<Enrollment<Self>, ConfigError> {
-        Ok(match Self::read_with_trunk_path(lookup)? {
-            Enrollment::Enrolled((config, _)) => Enrollment::Enrolled(config),
-            Enrollment::Unconfigured {
-                expected_configuration_path,
-            } => Enrollment::Unconfigured {
-                expected_configuration_path,
-            },
-        })
-    }
-
-    /// Keep the path of the file that supplies the trunk for init.
-    pub(crate) fn read_with_trunk_path(
-        lookup: &ConfigurationLookup<'_>,
-    ) -> Result<Enrollment<(Self, PathBuf)>, ConfigError> {
         let repository_root = match *lookup {
             ConfigurationLookup::Own { repository_root }
             | ConfigurationLookup::OwnThenMain {
@@ -286,12 +275,11 @@ impl BerthConfig {
                 configuration.gate_mode = main.gate_mode;
                 configuration.approver = main.approver;
                 configuration.default_answer = main.default_answer;
-                return Ok(Enrollment::Enrolled((
-                    configuration,
-                    Self::path(main_repository_root),
-                )));
+                configuration.trunk_path = Some(Self::path(main_repository_root));
+                return Ok(Enrollment::Enrolled(configuration));
             }
-            return Ok(Enrollment::Enrolled((configuration, own_path)));
+            configuration.trunk_path = Some(own_path);
+            return Ok(Enrollment::Enrolled(configuration));
         }
         match *lookup {
             ConfigurationLookup::Own { .. } => Ok(Enrollment::Unconfigured {
@@ -300,24 +288,24 @@ impl BerthConfig {
             ConfigurationLookup::OwnThenMain {
                 main_repository_root,
                 ..
-            } => Self::read_with_trunk_path(&ConfigurationLookup::Own {
+            } => Self::read(&ConfigurationLookup::Own {
                 repository_root: main_repository_root,
             }),
         }
     }
 
-    pub(crate) fn repository_trunk_at(&self, path: &Path) -> Result<IntegrationTarget, String> {
-        self.repository_trunk().map_err(|cause| {
-            format!(
-                "Cannot parse the configured trunk branch at {}: {cause}",
-                path.display()
-            )
-        })
-    }
-
     /// The local branch selected as repository trunk.
     pub(crate) fn repository_trunk(&self) -> Result<IntegrationTarget, String> {
-        IntegrationTarget::from_branch_argument(&self.trunk).map_err(|reason| reason.to_string())
+        IntegrationTarget::from_branch_argument(&self.trunk).map_err(|reason| {
+            if let Some(path) = &self.trunk_path {
+                format!(
+                    "Cannot parse the configured trunk branch at {}: {reason}",
+                    path.display()
+                )
+            } else {
+                reason.to_string()
+            }
+        })
     }
 
     /// Name the configured approver relative to a caller working in `caller_worktree_root`.
@@ -410,6 +398,7 @@ impl ParsedConfigValues {
     fn finish(self) -> BerthConfig {
         let BerthConfig {
             trunk,
+            trunk_path,
             maximum_reservations,
             maximum_ordering_edges,
             gate_mode,
@@ -417,12 +406,13 @@ impl ParsedConfigValues {
             default_answer,
         } = BerthConfig::default();
         BerthConfig {
-            trunk:                  self.trunk.into_or(trunk),
-            maximum_reservations:   self.maximum_reservations.into_or(maximum_reservations),
+            trunk_path,
+            trunk: self.trunk.into_or(trunk),
+            maximum_reservations: self.maximum_reservations.into_or(maximum_reservations),
             maximum_ordering_edges: self.maximum_ordering_edges.into_or(maximum_ordering_edges),
-            gate_mode:              self.gate_mode.into_or(gate_mode),
-            approver:               self.approver.into_or(approver),
-            default_answer:         self.default_answer.into_or(default_answer),
+            gate_mode: self.gate_mode.into_or(gate_mode),
+            approver: self.approver.into_or(approver),
+            default_answer: self.default_answer.into_or(default_answer),
         }
     }
 }
@@ -882,6 +872,7 @@ mod tests {
         let main = tempdir()?;
         let linked = tempdir()?;
         let berth_config = BerthConfig {
+            trunk_path:             None,
             trunk:                  "release".to_owned(),
             maximum_reservations:   17,
             maximum_ordering_edges: 29,
@@ -1006,8 +997,8 @@ mod tests {
         let linked = tempdir()?;
         for root in [linked.path(), main.path()] {
             write_configuration(root, "bad branch")?;
-            let Enrollment::Enrolled((config, path)) =
-                BerthConfig::read_with_trunk_path(&ConfigurationLookup::OwnThenMain {
+            let Enrollment::Enrolled(config) =
+                BerthConfig::read(&ConfigurationLookup::OwnThenMain {
                     repository_root:      linked.path(),
                     main_repository_root: main.path(),
                 })?
@@ -1015,7 +1006,7 @@ mod tests {
                 return Err("missing config".into());
             };
             assert_eq!(
-                config.repository_trunk_at(&path),
+                config.repository_trunk(),
                 Err(format!(
                     "Cannot parse the configured trunk branch at {}: target `bad branch` is not a valid local branch",
                     BerthConfig::path(root).display()

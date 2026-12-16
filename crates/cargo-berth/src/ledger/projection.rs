@@ -12,6 +12,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::FileOperationError;
 use super::constants::CURRENT_PROJECTION_SCHEMA_VERSION;
 use super::constants::PROJECTION_TEMPORARY_FILE_NAME;
 use super::journal::JournalFingerprint;
@@ -150,10 +151,22 @@ impl Projection {
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&temporary_path)?;
-        temporary_file.write_all(&serialized_projection)?;
-        temporary_file.write_all(b"\n")?;
-        fs::rename(temporary_path, projection_path)?;
+            .open(&temporary_path)
+            .map_err(FileOperationError::at(
+                "create the temporary projection",
+                &temporary_path,
+            ))?;
+        temporary_file
+            .write_all(&serialized_projection)
+            .and_then(|()| temporary_file.write_all(b"\n"))
+            .map_err(FileOperationError::at(
+                "write the temporary projection",
+                &temporary_path,
+            ))?;
+        fs::rename(temporary_path, projection_path).map_err(FileOperationError::at(
+            "replace the projection",
+            projection_path,
+        ))?;
         Ok(())
     }
 
@@ -259,7 +272,13 @@ fn read_once(projection_path: &Path) -> Result<ProjectionRead, ProjectionError> 
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok(ProjectionRead::Missing);
         },
-        Err(error) => return Err(ProjectionError::Io(error)),
+        Err(error) => {
+            return Err(ProjectionError::Io(FileOperationError::new(
+                "read the projection",
+                projection_path,
+                error,
+            )));
+        },
     };
     let schema_header = serde_json::from_slice::<ProjectionSchemaHeader>(&contents)
         .map_err(ProjectionError::Deserialization)?;
@@ -282,7 +301,7 @@ fn validate_projection_schema_version(
 #[derive(Debug)]
 pub(crate) enum ProjectionError {
     /// Filesystem access failed.
-    Io(std::io::Error),
+    Io(FileOperationError),
     /// The projection could not be serialized.
     Serialization(serde_json::Error),
     /// The projection could not be decoded.
@@ -301,7 +320,7 @@ pub(crate) enum ProjectionError {
 impl Display for ProjectionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "projection I/O failed: {error}"),
+            Self::Io(error) => error.fmt(formatter),
             Self::Serialization(error) => {
                 write!(formatter, "could not serialize projection: {error}")
             },
@@ -329,8 +348,8 @@ impl Display for ProjectionError {
 
 impl std::error::Error for ProjectionError {}
 
-impl From<std::io::Error> for ProjectionError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+impl From<FileOperationError> for ProjectionError {
+    fn from(error: FileOperationError) -> Self { Self::Io(error) }
 }
 
 #[cfg(test)]
@@ -344,6 +363,19 @@ mod tests {
     use crate::ids::SchemaVersion;
     use crate::ledger::constants::CURRENT_PROJECTION_SCHEMA_VERSION;
     use crate::ledger::constants::PROJECTION_FILE_NAME;
+
+    #[test]
+    fn projection_read_error_names_the_path() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let path = root.path();
+        let cause = fs::read(path).err().ok_or("expected a directory")?;
+        let error = read_once(path).err().ok_or("expected read failure")?;
+        assert_eq!(
+            error.to_string(),
+            format!("Cannot read the projection at {}: {cause}", path.display())
+        );
+        Ok(())
+    }
 
     #[test]
     fn unsupported_schema_precedes_full_projection_decoding()

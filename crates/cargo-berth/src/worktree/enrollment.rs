@@ -51,9 +51,7 @@ use crate::ledger::WorktreeContext;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
-use crate::scope::GIT_CONFIG_FILE_NAME;
 use crate::scope::PathCase;
-use crate::scope::PathCaseError;
 
 /// Reservations acquired and unresolved ordering decisions discovered by initialization.
 #[derive(Clone, Debug, Default, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -100,8 +98,6 @@ pub(crate) enum WorktreeEnrollmentFailureReason {
     NoMergeBase,
     /// A repository observation or publication failed.
     GitFailure,
-    /// The configured repository trunk is not a local branch.
-    Configuration,
     /// Git retains a registration whose checkout cannot be used.
     Unavailable,
     /// The complete claim exceeds the journal's single-record limit.
@@ -115,7 +111,6 @@ impl WorktreeEnrollmentFailureReason {
             Self::OperationInProgress => "operation_in_progress",
             Self::NoMergeBase => "no_merge_base",
             Self::GitFailure => "git_failure",
-            Self::Configuration => "configuration",
             Self::Unavailable => "unavailable",
             Self::RecordTooLarge => "record_too_large",
         }
@@ -223,7 +218,7 @@ pub(crate) fn enroll_worktrees(
             return Ok(report);
         },
     };
-    let path_case = enrollment_path_case(context.common_git_directory())?;
+    let path_case = PathCase::read(context.common_git_directory()).map_err(LedgerError::Io)?;
     let mut footprints = Vec::new();
     for candidate in registry.enrollment_candidates() {
         match candidate {
@@ -850,58 +845,6 @@ fn unresolved_enrollment_overlaps(events: &[JournalEvent]) -> Vec<EnrollmentOver
         }
     }
     pending
-}
-
-fn enrollment_path_case(directory: &Path) -> Result<PathCase, LedgerError> {
-    PathCase::read(directory).map_err(|error| {
-        let path = directory.join(GIT_CONFIG_FILE_NAME);
-        match error {
-            PathCaseError::Io(source) => {
-                LedgerError::io("read the Git path-case policy", &path, source)
-            },
-            invalid @ PathCaseError::InvalidValue(_) => LedgerError::io(
-                "parse the Git path-case policy",
-                &path,
-                std::io::Error::other(invalid),
-            ),
-        }
-    })
-}
-
-#[test]
-fn path_case_errors_distinguish_read_and_parse() -> Result<(), Box<dyn std::error::Error>> {
-    let root = tempfile::tempdir()?;
-    let path = root.path().join(GIT_CONFIG_FILE_NAME);
-    let cause = std::fs::read(&path)
-        .err()
-        .ok_or("expected missing config")?;
-    let read = enrollment_path_case(root.path())
-        .err()
-        .ok_or("expected read failure")?;
-    assert_eq!(
-        read.to_string(),
-        format!(
-            "Cannot read the Git path-case policy at {}: {cause}",
-            path.display()
-        )
-    );
-    std::fs::write(
-        &path,
-        "[core]
-ignoreCase = invalid
-",
-    )?;
-    let parse = enrollment_path_case(root.path())
-        .err()
-        .ok_or("expected parse failure")?;
-    assert_eq!(
-        parse.to_string(),
-        format!(
-            "Cannot parse the Git path-case policy at {}: invalid core.ignoreCase Boolean value: invalid",
-            path.display()
-        )
-    );
-    Ok(())
 }
 
 #[cfg(test)]

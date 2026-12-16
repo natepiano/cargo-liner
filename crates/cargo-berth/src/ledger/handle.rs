@@ -2212,19 +2212,6 @@ impl LedgerTransaction {
     }
 }
 
-#[test]
-fn session_publication_keeps_the_original_operation() -> Result<(), Box<dyn std::error::Error>> {
-    let diagnostic =
-        "Cannot decode the session identity mapping at /repo/session.json: invalid JSON";
-    let error = require_session_publication(SessionIdentityMappingPublication::Unavailable {
-        diagnostic: diagnostic.to_owned(),
-    })
-    .err()
-    .ok_or("expected publication failure")?;
-    assert_eq!(error.to_string(), diagnostic);
-    Ok(())
-}
-
 fn require_session_publication(
     publication: SessionIdentityMappingPublication,
 ) -> Result<(), LedgerError> {
@@ -2469,6 +2456,22 @@ mod tests {
     use crate::reservation::ReservationLifecycle;
     use crate::reservation::ReservationRunStatus;
     use crate::session::PreparedSessionMappingPublication;
+
+    #[test]
+    fn session_publication_keeps_the_original_operation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let diagnostic =
+            "Cannot decode the session identity mapping at /repo/session.json: invalid JSON";
+        let error = super::require_session_publication(
+            super::SessionIdentityMappingPublication::Unavailable {
+                diagnostic: diagnostic.to_owned(),
+            },
+        )
+        .err()
+        .ok_or("expected publication failure")?;
+        assert_eq!(error.to_string(), diagnostic);
+        Ok(())
+    }
 
     #[test]
     fn legacy_rebind_syncs_the_journal_before_it_publishes_the_index()

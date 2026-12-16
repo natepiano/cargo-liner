@@ -107,6 +107,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Init names the file that supplies an invalid trunk branch.
+
+- Session mapping errors name the failed operation and the file. A failed replacement names the destination.
+
 - Ledger I/O errors name the operation, path and cause. Ledger failure messages name the command and show the source error.
 
 - A plan doc edit no longer makes a second ordinary reservation that holds only the plan. In a worktree with an active phase reservation, the edit joins that reservation. With no active phase, the edit takes an exact-path plan hold. The hold keeps the overlap checks against other worktrees. Drift does not select it for a phase, and reconciliation releases it after Git shows the plan change is integrated. A later phase that edits the held plan widens its own reservation and releases the hold in one transaction.

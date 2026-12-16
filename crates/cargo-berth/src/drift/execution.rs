@@ -562,7 +562,7 @@ fn comparable_worktree(
                 if matches!(
                     request.reservation,
                     DriftReservationSelection::EveryActiveForPostCommit { .. }
-                ) && error.source.kind() == ErrorKind::NotFound =>
+                ) && error.cause().kind() == ErrorKind::NotFound =>
             {
                 return Ok(WorktreeComparability::IdentityNotRecorded);
             },
@@ -838,7 +838,6 @@ fn transact_classification(
 /// A drift command failed before it could publish a coherent result.
 #[derive(Debug)]
 enum DriftExecutionError {
-    Io(std::io::Error),
     Ledger(LedgerError),
     Replay(ReservationReplayError),
     Selection(DriftSelectionError),
@@ -861,7 +860,6 @@ enum PostWriteClaimRejection {
 impl Display for DriftExecutionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
             Self::Replay(error) => error.fmt(formatter),
             Self::Selection(error) => error.fmt(formatter),
@@ -896,10 +894,6 @@ impl Display for PostWriteClaimRejection {
 }
 
 impl std::error::Error for DriftExecutionError {}
-
-impl From<std::io::Error> for DriftExecutionError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
-}
 
 impl From<LedgerError> for DriftExecutionError {
     fn from(error: LedgerError) -> Self { Self::Ledger(error) }
@@ -1019,7 +1013,7 @@ mod tests {
             let LedgerError::Io(error) = error else {
                 panic!("missing worktree identity should report a filesystem error");
             };
-            assert_eq!(error.source.kind(), ErrorKind::NotFound);
+            assert_eq!(error.cause().kind(), ErrorKind::NotFound);
         }
     }
 

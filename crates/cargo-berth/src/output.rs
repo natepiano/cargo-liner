@@ -5941,7 +5941,7 @@ mod tests {
     }
 
     #[test]
-    fn current_directory_failure_names_the_command_operation_and_relative_path() {
+    fn current_directory_failure_names_the_command_and_operation() {
         let error = LedgerError::current_directory(std::io::Error::other("directory removed"));
         for (verb, command) in [
             (CommandVerb::Board, "board"),
@@ -5960,7 +5960,7 @@ mod tests {
             assert_eq!(
                 OutputEnvelope::ledger_unreadable(verb, &error).message,
                 format!(
-                    "cargo-berth {command} failed. Cannot resolve the current directory at .: directory removed"
+                    "cargo-berth {command} failed. Cannot resolve the current directory: directory removed"
                 )
             );
         }

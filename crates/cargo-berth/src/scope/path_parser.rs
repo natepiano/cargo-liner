@@ -178,13 +178,21 @@ impl Display for DeclaredReservationScopeError {
 
 impl std::error::Error for DeclaredReservationScopeError {}
 
-#[test]
-fn scope_names_the_current_directory_failure() {
-    let error = DeclaredReservationScopeError::CommandDirectory(LedgerError::current_directory(
-        io::Error::other("directory removed"),
-    ));
-    assert_eq!(
-        error.to_string(),
-        "scope_command_directory_unavailable: Cannot resolve the current directory at .: directory removed."
-    );
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::DeclaredReservationScopeError;
+    use super::LedgerError;
+
+    #[test]
+    fn scope_names_the_current_directory_failure() {
+        let error = DeclaredReservationScopeError::CommandDirectory(
+            LedgerError::current_directory(io::Error::other("directory removed")),
+        );
+        assert_eq!(
+            error.to_string(),
+            "scope_command_directory_unavailable: Cannot resolve the current directory: directory removed."
+        );
+    }
 }
