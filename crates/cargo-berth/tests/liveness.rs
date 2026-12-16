@@ -619,6 +619,63 @@ fn direct_release_waits_for_a_cover_at_a_present_integration_target() {
 }
 
 #[test]
+fn direct_release_accepts_a_clean_integration_checkout_without_a_cover_claim() {
+    let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+    repo.git(&repo.integration, &["reset", "--hard", "main"]);
+    let lane = repo.lane("empty-cover-release-lane", "integration");
+    let claim = repo.claim(&lane, "file:lane.txt", FIRST_RUN, None);
+    assert_success(&claim);
+    let claim = json(&claim);
+    let id = claim["payload"]["data"]["reservation_id"]
+        .as_str()
+        .expect("lane reservation ID");
+
+    let checkpoint = repo.run(&lane, &["release", id, "--json"]);
+    assert_success(&checkpoint);
+    assert_eq!(
+        json(&checkpoint)["payload"]["data"]["status"],
+        "checkpointed"
+    );
+
+    let released = repo.run(&lane, &["release", id, "--json"]);
+    assert_success(&released);
+    let response = json(&released);
+    assert_eq!(response["status"], "integrated", "{response}");
+    assert_eq!(repo.cover_claims(), [] as [serde_json::Value; 0]);
+}
+
+#[test]
+fn direct_release_waits_when_the_integration_checkout_switches_branch() {
+    let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+    repo.git(&repo.integration, &["reset", "--hard", "main"]);
+    let lane = repo.lane("switched-cover-release-lane", "integration");
+    let claim = repo.claim(&lane, "file:lane.txt", FIRST_RUN, None);
+    assert_success(&claim);
+    let id = reservation_id(&claim);
+
+    let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
+    assert_success(&checkpoint);
+    assert_eq!(
+        json(&checkpoint)["payload"]["data"]["status"],
+        "checkpointed"
+    );
+    repo.git(
+        &repo.integration,
+        &["switch", "--quiet", "-c", "other-integration"],
+    );
+
+    let release = repo.run(&lane, &["release", &id, "--json"]);
+    assert_success(&release);
+    let response = json(&release);
+    assert_eq!(response["status"], "outstanding", "{response}");
+    assert_eq!(
+        response["message"],
+        format!("Target integration is uncovered; reservation {id} remains outstanding."),
+        "{response}"
+    );
+}
+
+#[test]
 fn integrated_as_accepts_an_uncovered_target_commit() {
     let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
     let lane = repo.lane("uncovered-recovery-lane", "integration");

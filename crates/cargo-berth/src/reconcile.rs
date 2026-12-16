@@ -146,6 +146,7 @@ use crate::reservation::SuccessorScopedPatchTargetVerdictAvailability;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
 use crate::worktree;
+use crate::worktree::CoverObservation;
 use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeMarkerSweepContext;
@@ -3245,7 +3246,8 @@ fn complete_reconciliation_plan(
         &plan.operations,
         &mut plan.action.merge_extent_git_cost,
     )?;
-    plan.action.covered_targets = covered_targets_for_pass(reservations, &extents, plan);
+    let covered_targets = covered_targets_for_pass(reservations, &extents, plan);
+    plan.action.covered_targets.extend(covered_targets);
     plan.operations.extend(extents.operations);
     let path_case = PathCase::read(context.repository.context().common_git_directory()).ok();
     let settlement_extents = judge_live_integration(reservations, &mut snapshots, plan, path_case)?;
@@ -3645,15 +3647,25 @@ fn append_cover_for_branch(
     let Ok(path_case) = PathCase::read(context.common_git_directory()) else {
         return;
     };
-    let Ok(Some(operation)) = worktree::cover_claim(
+    let operation = match worktree::cover_claim(
         context.clone(),
         identity.id,
         branch.clone(),
         parent,
         parent_commit,
         path_case,
-    ) else {
-        return;
+    ) {
+        Ok(CoverObservation::Claim(operation)) => *operation,
+        Ok(CoverObservation::Empty(head)) => {
+            if matches!(
+                plan.action.repository_snapshot.targets().get(branch),
+                Some(TargetObservation::Resolved(branch_tip)) if *branch_tip == head
+            ) {
+                plan.action.covered_targets.insert(branch.clone());
+            }
+            return;
+        },
+        Err(_) => return,
     };
     let JournalOperation::Claim { reservation_id, .. } = &operation else {
         return;
