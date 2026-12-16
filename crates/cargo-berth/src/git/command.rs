@@ -15,44 +15,24 @@ use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
 use super::constants::GIT_CONFIG_VALUE_PREFIX;
 use super::constants::GIT_DIAGNOSTIC_LOCALE;
-use super::constants::GIT_DIR_PREFIX;
 use super::constants::GIT_LOCALE_ENVIRONMENT;
 use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_REPOSITORY_ENVIRONMENT;
 use super::constants::RETENTION_MAINTENANCE_CONFIG;
 use super::constants::RETENTION_REF_CONFIG;
+use super::error::GitError;
 #[cfg(not(test))]
 use super::spawn_lock;
 use crate::ledger::FileOperationError;
 
-/// Omit revisions and path arguments from Git diagnostics.
-pub(super) fn description(command: &Command) -> String {
-    if command.get_program() != GIT_BINARY {
-        return std::iter::once(command.get_program())
-            .chain(command.get_args())
-            .map(|arg| arg.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
+impl ChildProcess {
+    pub(super) fn git_error(&self, source: Error) -> GitError {
+        GitError::Io(child::process_error(self.command(), source))
     }
-    let operation = command
-        .get_args()
-        .find(|argument| {
-            *argument != GIT_NO_OPTIONAL_LOCKS_ARG
-                && !argument
-                    .as_encoded_bytes()
-                    .starts_with(GIT_DIR_PREFIX.as_bytes())
-        })
-        .unwrap_or_default();
-    let directory = command.get_current_dir().unwrap_or(Path::new("."));
-    format!(
-        "git {} at {}",
-        operation.to_string_lossy(),
-        directory.display()
-    )
 }
 
 pub(super) fn command_error(command: &Command, source: Error) -> Error {
-    child::process_error(&description(command), source)
+    child::process_error(&child::description(command), source)
 }
 
 /// Seal every piped stream before another child can inherit file descriptors.

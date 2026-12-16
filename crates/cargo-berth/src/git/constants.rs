@@ -94,10 +94,12 @@ pub(super) const GIT_SPLIT_INDEX_KEY: &str = "core.splitIndex";
 /// Bits distinguishing regular files, symlinks, trees and gitlinks.
 pub(super) const GIT_FILE_TYPE_MASK: u32 = 0o170_000;
 
-// Command spellings: `GIT_BINARY` through `GIT_WORKTREE_COMMAND`.
+pub(super) use super::child::GIT_BINARY;
+pub(crate) use super::child::GIT_DIR_PREFIX;
+pub(super) use super::child::GIT_NO_OPTIONAL_LOCKS_ARG;
+
+// Git subcommands
 /// The git executable.
-pub(crate) const GIT_DIR_PREFIX: &str = "--git-dir=";
-pub(super) const GIT_BINARY: &str = "git";
 /// The `cat-file` subcommand.
 pub(super) const GIT_CAT_FILE_COMMAND: &str = "cat-file";
 /// The `diff` subcommand.
@@ -169,7 +171,6 @@ pub(super) const GIT_NO_MERGES_ARG: &str = "--no-merges";
 /// Omit `merge-tree`'s informational messages, leaving the tree id and conflicted paths.
 pub(super) const GIT_NO_MESSAGES_ARG: &str = "--no-messages";
 /// Disable git's optional locks for read-only calls.
-pub(super) const GIT_NO_OPTIONAL_LOCKS_ARG: &str = "--no-optional-locks";
 /// Compare renames as their deletion and addition patches.
 pub(super) const GIT_NO_RENAMES_ARG: &str = "--no-renames";
 /// Terminate each porcelain field with NUL so worktree paths remain verbatim.

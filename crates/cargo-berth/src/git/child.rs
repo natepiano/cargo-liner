@@ -25,6 +25,10 @@ use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::process::WaitId;
 
+pub(super) const GIT_BINARY: &str = "git";
+pub(super) const GIT_NO_OPTIONAL_LOCKS_ARG: &str = "--no-optional-locks";
+pub(crate) const GIT_DIR_PREFIX: &str = "--git-dir=";
+
 /// Repository history walks and hooks may need seconds on a loaded host.
 pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
 /// Adopted fixture children may have pipe writers outside a group we own.
@@ -51,6 +55,34 @@ thread_local! {
     static DRAINS_AFTER_CLEANUP: std::cell::RefCell<Vec<mpsc::Sender<()>>> = const {
         std::cell::RefCell::new(Vec::new())
     };
+}
+
+/// Omit revisions and path arguments from Git diagnostics.
+pub(super) fn description(command: &Command) -> String {
+    if command.get_program() != GIT_BINARY {
+        return std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let operation = command
+        .get_args()
+        .find(|argument| {
+            *argument != GIT_NO_OPTIONAL_LOCKS_ARG
+                && !argument
+                    .as_encoded_bytes()
+                    .starts_with(GIT_DIR_PREFIX.as_bytes())
+        })
+        .unwrap_or_default();
+    let directory = command
+        .get_current_dir()
+        .unwrap_or(std::path::Path::new("."));
+    format!(
+        "git {} at {}",
+        operation.to_string_lossy(),
+        directory.display()
+    )
 }
 
 /// A failure that already identifies the child and its working directory.
@@ -207,7 +239,7 @@ impl ChildProcess<OwnedProcessGroup> {
     /// # Errors
     /// Returns the operating system's spawn error.
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
-        let description = super::command::description(command);
+        let description = description(command);
         let child = command.process_group(0).spawn()?;
         let mut process = Self::from_child(child, description, OwnedProcessGroup);
         // Keep close-on-exec read handles even when a drain or protocol worker
@@ -240,10 +272,6 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
 
     /// Access standard-library pipe handles and nonblocking readiness queries.
     pub(super) const fn child_mut(&mut self) -> &mut Child { &mut self.child }
-
-    pub(super) fn git_error(&self, source: Error) -> super::GitError {
-        super::GitError::Io(process_error(self.command(), source))
-    }
 
     /// Describe the command in a timeout diagnostic.
     #[must_use]
@@ -707,19 +735,21 @@ mod tests {
     }
 
     #[test]
-    fn git_timeout_omits_arguments() -> Result<(), Box<dyn Error>> {
-        let mut command = crate::git::command::git_command(std::path::Path::new("/repo"))?;
+    fn git_timeout_omits_arguments() {
+        let mut command = Command::new(super::GIT_BINARY);
         command
-            .arg(format!("{}/private", crate::git::GIT_DIR_PREFIX))
+            .current_dir("/repo")
+            .arg(super::GIT_NO_OPTIONAL_LOCKS_ARG);
+        command
+            .arg(format!("{}/private", super::GIT_DIR_PREFIX))
             .args(["log", "A..B", "--", "private"]);
-        let description = crate::git::command::description(&command);
+        let description = super::description(&command);
         let deadline = ChildDeadline::new(&description, "child exit", Duration::ZERO);
-        let error = crate::git::command::command_error(&command, deadline.timeout());
+        let error = super::process_error(&description, deadline.timeout());
         assert_eq!(
             error.to_string(),
             "Cannot run git log at /repo: deadline exceeded while waiting for child exit"
         );
-        Ok(())
     }
 
     #[test]
