@@ -3446,16 +3446,16 @@ fn later_holder_settlement_extent(
         &key.head,
         path_case,
     );
-    later_claim_allows_settlement(proof, reservation.id(), &mut std::io::stderr())
+    later_claim_allows_settlement(&proof, reservation.id(), &mut std::io::stderr())
         .then(|| MergeExtent::Empty { key: key.clone() })
 }
 
 fn later_claim_allows_settlement(
-    proof: Result<bool, CheckpointRefusal>,
+    proof: &Result<bool, CheckpointRefusal>,
     reservation_id: ReservationId,
     diagnostic: &mut impl Write,
 ) -> bool {
-    if let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = &proof {
+    if let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = proof {
         let _ = writeln!(
             diagnostic,
             "cargo-berth kept the merge protection of reservation {reservation_id}. {evidence}."
@@ -6749,10 +6749,10 @@ mod tests {
                 "{proof:?}"
             );
             assert_eq!(
-                later_claim_allows_settlement(proof, earlier_id, &mut diagnostic),
+                later_claim_allows_settlement(&proof, earlier_id, &mut diagnostic),
                 expected,
             );
-            assert!(diagnostic.is_empty());
+            assert_eq!(diagnostic, [] as [u8; 0]);
         }
 
         let invalid_path = OsStr::from_bytes(b"bad\xff.rs");
@@ -6770,7 +6770,7 @@ mod tests {
             super::PathCase::Sensitive,
         );
         assert!(!later_claim_allows_settlement(
-            proof,
+            &proof,
             earlier_id,
             &mut diagnostic
         ));

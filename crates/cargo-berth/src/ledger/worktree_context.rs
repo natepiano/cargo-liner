@@ -527,17 +527,17 @@ mod tests {
     fn worktree_context_failures_name_the_administrative_paths() {
         let common = PathBuf::from("/repository/.git");
         let outside = PathBuf::from("/other/.git/worktrees/linked");
-        let Err(error) = WorktreeContext::build_registered(
+        let result = WorktreeContext::build_registered(
             Path::new("/linked"),
             outside,
             common.clone(),
             WorktreeKind::Linked,
-        ) else {
-            panic!("expected the administrative directory to be outside the common directory");
-        };
+        );
         assert_eq!(
-            error.to_string(),
-            "worktree administrative directory /other/.git/worktrees/linked is outside common git directory /repository/.git",
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+            Some(
+                "worktree administrative directory /other/.git/worktrees/linked is outside common git directory /repository/.git"
+            ),
         );
 
         let error =

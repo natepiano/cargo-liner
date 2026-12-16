@@ -565,12 +565,10 @@ mod tests {
     #[test]
     fn registry_failures_name_the_repository() {
         let root = Path::new("/recorded/repository");
-        let Err(error) = WorktreeRegistry::parse(root, b"HEAD unknown\0") else {
-            panic!("expected a missing worktree root");
-        };
+        let result = WorktreeRegistry::parse(root, b"HEAD unknown\0");
         assert_eq!(
-            error.to_string(),
-            "git worktree list omitted a worktree root in /recorded/repository"
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+            Some("git worktree list omitted a worktree root in /recorded/repository"),
         );
         assert_eq!(
             WorktreeRegistryError::ObservationWorkerPanicked(root.to_path_buf()).to_string(),

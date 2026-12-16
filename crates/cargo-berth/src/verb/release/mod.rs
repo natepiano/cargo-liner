@@ -1030,7 +1030,7 @@ fn resnapshot_operation(
                     .any(|scope| scope.overlaps(&file_scope, path_case)))
         });
     if !resnapshot_paths_are_owned(
-        proof,
+        &proof,
         reservation.id(),
         protected_tip,
         &mut std::io::stderr(),
@@ -1071,12 +1071,12 @@ fn resnapshot_operation(
 }
 
 fn resnapshot_paths_are_owned(
-    proof: Result<bool, CheckpointRefusal>,
+    proof: &Result<bool, CheckpointRefusal>,
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
     diagnostic: &mut impl Write,
 ) -> bool {
-    if let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = &proof {
+    if let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = proof {
         let _ = writeln!(
             diagnostic,
             "cargo-berth kept protected tip {protected_tip} for reservation {reservation_id}. {evidence}."
@@ -1764,19 +1764,19 @@ mod tests {
         let tip: ProtectedReservationTip = "2222222222222222222222222222222222222222".parse()?;
         let mut diagnostic = Vec::new();
         assert!(!resnapshot_paths_are_owned(
-            Ok(false),
+            &Ok(false),
             reservation,
             &tip,
             &mut diagnostic
         ));
-        assert!(diagnostic.is_empty());
+        assert_eq!(diagnostic, [] as [u8; 0]);
 
         let refusal = CheckpointEvidenceStep::PathScope.refusal(
             r#""bad\xff.rs""#,
             "invalid utf-8 sequence of 1 bytes from index 3",
         );
         assert!(!resnapshot_paths_are_owned(
-            Err(refusal),
+            &Err(refusal),
             reservation,
             &tip,
             &mut diagnostic
