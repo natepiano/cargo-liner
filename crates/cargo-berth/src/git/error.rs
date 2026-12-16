@@ -111,7 +111,8 @@ pub(crate) enum GitError {
     ScopedPatchWorkerPanicked { activity: &'static str },
 }
 
-pub(super) fn bounded_git_stderr(stderr: &str) -> Cow<'_, str> {
+/// Bound the Git stderr included in an error message.
+pub(crate) fn bounded_git_stderr(stderr: &str) -> Cow<'_, str> {
     const STDERR_LIMIT: usize = 1024;
     const TRUNCATED: &str = " [stderr truncated]";
 

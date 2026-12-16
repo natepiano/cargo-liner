@@ -132,7 +132,8 @@ impl Display for DriftFingerprintError {
             Self::Io(error) => write!(formatter, "could not run drift fingerprint: {error}"),
             Self::CommandFailed { command, stderr } => write!(
                 formatter,
-                "git {command} failed while computing drift: {stderr}"
+                "git {command} failed while computing drift: {}",
+                git::bounded_git_stderr(stderr)
             ),
             Self::GitOperation(error) => {
                 write!(formatter, "git could not compute drift provenance: {error}")
@@ -458,6 +459,7 @@ mod tests {
     use super::parse_phase_committed_paths;
     use super::parse_working_tree_status;
     use crate::git::GitCommandOutputAvailability;
+    use crate::git::GitError;
     use crate::git::INCURSION_ATTRIBUTION_RECORD_MARKER;
     use crate::git::Reachability;
     use crate::ids::GitObjectId;
@@ -597,6 +599,30 @@ mod tests {
         assert_eq!(
             IncursionAttributionAnchorState::from(Reachability::NotAncestor),
             IncursionAttributionAnchorState::NotAncestorOfHead
+        );
+    }
+
+    #[test]
+    fn drift_command_failure_bounds_git_stderr_at_a_character_boundary() {
+        let prefix = "a".repeat(1004);
+        let stderr = format!("{prefix}雪{}", "tail".repeat(12));
+        let from_git = DriftFingerprintError::from(GitError::CommandFailed {
+            command: "log",
+            stderr:  stderr.clone(),
+        });
+        let direct = completed_git_output(
+            GitCommandOutputAvailability::Available(Output {
+                status: ExitStatus::from_raw(1 << 8),
+                stdout: Vec::new(),
+                stderr: stderr.into_bytes(),
+            }),
+            &["log"],
+        );
+        let expected = format!("git log failed while computing drift: {prefix} [stderr truncated]");
+        assert_eq!(from_git.to_string(), expected);
+        assert_eq!(
+            direct.as_ref().err().map(ToString::to_string),
+            Some(expected)
         );
     }
 

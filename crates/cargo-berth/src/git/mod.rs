@@ -41,6 +41,7 @@ pub(crate) use command::with_spawn_lock;
 pub(crate) use discovery::hooks_directory;
 pub(crate) use error::GitError;
 pub(crate) use error::GitLockRefusal;
+pub(crate) use error::bounded_git_stderr;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
 pub(crate) use patch::ScopedPatchComparison;
