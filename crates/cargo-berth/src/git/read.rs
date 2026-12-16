@@ -830,7 +830,7 @@ mod tests {
     use super::GitReadRequirement;
     use super::RepositoryRead;
     use super::status;
-    use crate::coordination_identity::shell_quote;
+    use crate::coordination_identity;
     use crate::git::command;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
@@ -854,7 +854,8 @@ mod tests {
             .find(|candidate| candidate.is_file())
             .ok_or("git missing")?;
         let executable = directory.join("git");
-        let git = shell_quote(git.to_str().ok_or("Git executable path encoding")?);
+        let git =
+            coordination_identity::shell_quote(git.to_str().ok_or("Git executable path encoding")?);
         std::fs::write(
             &executable,
             format!("#!/bin/sh\n{setup}\nexec {git} \"$@\"\n"),
@@ -1060,7 +1061,9 @@ mod tests {
             .arg(root.join("excludes"))
             .bounded_output()?;
         assert!(output.status.success(), "{output:?}");
-        let config = shell_quote(config.to_str().ok_or("Git system config path encoding")?);
+        let config = coordination_identity::shell_quote(
+            config.to_str().ok_or("Git system config path encoding")?,
+        );
         let path = git_shim_path(root, &format!("export GIT_CONFIG_SYSTEM={config}"))?;
         let output = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
             .arg(TEST)
