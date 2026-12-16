@@ -694,7 +694,7 @@ enrollment. `enrollment` is optional when decoding and defaults to three empty a
   `shared_scopes` is a non-empty scope array. `sequence_commands` holds exactly
   two runnable commands, one per order.
 - `failures[]`: `{ "worktree_root", "reason", "diagnostic" }`. `reason` is
-  `operation_in_progress`, `no_merge_base`, `git_failure`, `configuration`,
+  `operation_in_progress`, `no_merge_base`, `git_failure`,
   `unavailable`, or `record_too_large`. One candidate's failure does not stop
   the others.
 
@@ -713,7 +713,7 @@ tagged by `status`:
   records the compacted journal holds. Byte counts include each record's newline.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
-a `message` that names the cause and ends `the journal is unchanged`. Lock
+a `message` that names the cause and ends with `The journal is unchanged.`. Lock
 contention and I/O failures report as they do for any other `init` request.
 
 ## Coordination identity rejections
@@ -1015,14 +1015,14 @@ A successful `release` response carries `payload.kind = "release"`.
   `pending_paths`, the paths in the reservation's freshly observed merge
   extent (`[]` when that extent is empty).
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
-  extent was not freshly observed. It has no `pending_paths` member.
+  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `outstanding`: the reservation's own merge extent still holds work. It
   carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
   and `pending_paths` (`[]` when the observed extent is empty).
 - `resnapshotted_pending_paths_unavailable`: the same resnapshot when the
-  extent was not freshly observed. It has no `pending_paths` member.
+  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `target_uncovered`: integration is proved but the present non-trunk target
   has no fresh cover. It carries `target`.
 - `evidence_revalidated`: the evidence changed without settling and no

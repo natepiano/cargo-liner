@@ -104,9 +104,7 @@ impl CheckDecisionError {
     fn into_output(self, repository_root: &Path) -> OutputEnvelope {
         match self {
             Self::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Check, &error),
-            Self::PathCase(error) => {
-                OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error.to_string())
-            },
+            Self::PathCase(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error),
             Self::ReservationReplay(error) => {
                 OutputEnvelope::replay_failure(CommandVerb::Check, &error)
             },
@@ -132,7 +130,7 @@ pub(crate) fn execute(
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error);
         },
     };
     execute_at(&invocation_directory, check_request, recovery_command_line)

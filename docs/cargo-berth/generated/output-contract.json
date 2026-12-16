@@ -6934,11 +6934,6 @@
               "type": "string"
             },
             {
-              "const": "configuration",
-              "description": "The configured repository trunk is not a local branch.",
-              "type": "string"
-            },
-            {
               "const": "unavailable",
               "description": "Git retains a registration whose checkout cannot be used.",
               "type": "string"
@@ -15396,11 +15391,6 @@
             {
               "const": "git_failure",
               "description": "A repository observation or publication failed.",
-              "type": "string"
-            },
-            {
-              "const": "configuration",
-              "description": "The configured repository trunk is not a local branch.",
               "type": "string"
             },
             {

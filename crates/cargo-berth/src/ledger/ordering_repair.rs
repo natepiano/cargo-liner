@@ -101,7 +101,10 @@ pub(super) fn repair(
     journal
         .advance_repairing_tail(&mut replay)
         .map_err(LedgerError::from)?;
-    replay_checkpoint::remove(&paths.replay_checkpoint).map_err(LedgerError::from)?;
+    replay_checkpoint::remove(&paths.replay_checkpoint).map_err(LedgerError::io_at(
+        "remove the replay checkpoint",
+        &paths.replay_checkpoint,
+    ))?;
     Projection::from_replay(retirement.actor.repository, &replay)
         .publish(&paths.directory, &paths.projection)
         .map_err(LedgerError::from)?;

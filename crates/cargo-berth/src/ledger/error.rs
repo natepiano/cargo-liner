@@ -1,8 +1,10 @@
 //! The failure families reported by ledger reads, transactions, and committed actions.
 
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::Path;
 use std::path::PathBuf;
 
 use super::journal::JournalError;
@@ -16,6 +18,91 @@ use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::reservation::ReservationReplayError;
 use crate::session::SessionIdentityStoreError;
+
+/// A file operation and the operating system error that stopped it.
+#[derive(Debug)]
+pub(crate) struct FileOperationError {
+    operation: String,
+    path:      Option<PathBuf>,
+    source:    std::io::Error,
+}
+
+impl FileOperationError {
+    pub(crate) fn new(operation: impl Into<String>, path: &Path, source: std::io::Error) -> Self {
+        Self {
+            operation: operation.into(),
+            path: Some(path.to_owned()),
+            source,
+        }
+    }
+
+    pub(crate) const fn opening(&self) -> impl Display + '_ {
+        fmt::from_fn(move |formatter| {
+            write!(formatter, "Cannot {}", self.operation)?;
+            if let Some(path) = &self.path {
+                write!(formatter, " at {}", path.display())?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) const fn cause(&self) -> &std::io::Error { &self.source }
+
+    pub(crate) fn at<'path>(
+        operation: &'static str,
+        path: &'path Path,
+    ) -> impl FnOnce(std::io::Error) -> Self + 'path {
+        move |source| Self::new(operation, path, source)
+    }
+}
+
+impl Display for FileOperationError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.opening(), self.source)
+    }
+}
+
+impl Error for FileOperationError {}
+
+/// A failed Git reference update.
+#[derive(Debug)]
+pub(crate) struct ReferenceError {
+    operation: &'static str,
+    reference: String,
+    root:      PathBuf,
+    source:    Box<GitError>,
+}
+
+impl ReferenceError {
+    pub(crate) fn new(
+        operation: &'static str,
+        root: &Path,
+        reference: String,
+        source: GitError,
+    ) -> Self {
+        Self {
+            operation,
+            root: root.to_owned(),
+            reference,
+            source: Box::new(source),
+        }
+    }
+}
+
+impl Display for ReferenceError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Cannot {} {} at {}: {}",
+            self.operation,
+            self.reference,
+            self.root.display(),
+            self.source
+        )
+    }
+}
+
+impl Error for ReferenceError {}
 
 /// A failure that leaves ledger state unreadable or unpublished.
 #[derive(Debug)]
@@ -42,7 +129,16 @@ pub(crate) enum LedgerError {
     /// Git could not locate the common administrative directory.
     Git(GitError),
     /// Ordinary filesystem access failed.
-    Io(std::io::Error),
+    Io(FileOperationError),
+    /// A Git reference update failed in this repository.
+    Reference(ReferenceError),
+    /// Git could not remove the reference after a journal failure.
+    KeptWorkCleanup {
+        append:  Box<Self>,
+        cleanup: Box<Self>,
+    },
+    /// The session store already supplied the operation, path and cause.
+    SessionPublication(String),
     /// Repository policy could not be initialized or read.
     Config(ConfigError),
     /// The append-only journal could not be replayed safely.
@@ -81,6 +177,43 @@ pub(crate) enum LedgerError {
     ProjectionGenerationExhausted,
     /// The journal size could not be represented by the public reinitialization result.
     JournalSizeUnrepresentable,
+}
+
+/// Resolve the process directory before worktree discovery.
+pub(crate) fn current_directory() -> Result<PathBuf, LedgerError> {
+    std::env::current_dir().map_err(LedgerError::current_directory)
+}
+
+impl LedgerError {
+    pub(crate) fn current_directory(source: std::io::Error) -> Self {
+        Self::Io(FileOperationError {
+            operation: "resolve the current directory".to_owned(),
+            path: None,
+            source,
+        })
+    }
+
+    /// Attach the operation and file path when an I/O result fails.
+    pub(crate) fn io_at<'path>(
+        operation: &'static str,
+        path: &'path Path,
+    ) -> impl FnOnce(std::io::Error) -> Self + 'path {
+        move |source| Self::io(operation, path, source)
+    }
+
+    /// Keep the operation, file path and source of the failure.
+    pub(crate) fn io(operation: &'static str, path: &Path, source: std::io::Error) -> Self {
+        Self::Io(FileOperationError::new(operation, path, source))
+    }
+
+    pub(crate) fn reference(
+        operation: &'static str,
+        root: &Path,
+        reference: String,
+        source: GitError,
+    ) -> Self {
+        Self::Reference(ReferenceError::new(operation, root, reference, source))
+    }
 }
 
 impl Display for LedgerError {
@@ -136,7 +269,11 @@ impl Display for LedgerError {
                 path.as_os_str().as_encoded_bytes().escape_ascii()
             ),
             Self::Git(error) => write!(formatter, "could not locate ledger: {error}"),
-            Self::Io(error) => write!(formatter, "ledger I/O failed: {error}"),
+            Self::Io(error) => error.fmt(formatter),
+            Self::Reference(error) => error.fmt(formatter),
+            Self::KeptWorkCleanup { append, cleanup } => write!(formatter, "{append}. {cleanup}"),
+            Self::SessionPublication(diagnostic) => formatter.write_str(diagnostic),
+            Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(formatter),
             Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
             Self::Journal(error) => write!(formatter, "journal replay failed: {error}"),
             Self::ReservationReplay(error) => {
@@ -184,7 +321,16 @@ impl Display for LedgerError {
     }
 }
 
-impl std::error::Error for LedgerError {}
+impl Error for LedgerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(&error.source),
+            Self::Reference(error) => Some(error.source.as_ref()),
+            Self::KeptWorkCleanup { append, .. } => Some(append.as_ref()),
+            _ => None,
+        }
+    }
+}
 
 impl From<GitError> for LedgerError {
     fn from(error: GitError) -> Self { Self::Git(error) }
@@ -192,10 +338,6 @@ impl From<GitError> for LedgerError {
 
 impl From<EdgeReplayError> for LedgerError {
     fn from(error: EdgeReplayError) -> Self { Self::OrderingReplay(error) }
-}
-
-impl From<std::io::Error> for LedgerError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
 impl From<ConfigError> for LedgerError {
@@ -270,7 +412,7 @@ impl Display for LedgerTransactionError {
     }
 }
 
-impl std::error::Error for LedgerTransactionError {}
+impl Error for LedgerTransactionError {}
 
 /// A failure before or after an append that authorizes one committed side effect.
 #[derive(Debug)]
@@ -292,8 +434,8 @@ impl<CommittedActionError: fmt::Display> Display
     }
 }
 
-impl<CommittedActionError> std::error::Error for LedgerCommittedActionError<CommittedActionError> where
-    CommittedActionError: std::error::Error + 'static
+impl<CommittedActionError> Error for LedgerCommittedActionError<CommittedActionError> where
+    CommittedActionError: Error + 'static
 {
 }
 
@@ -325,14 +467,90 @@ impl Display for CorrectableTransactionInput {
     }
 }
 
-impl std::error::Error for CorrectableTransactionInput {}
+impl Error for CorrectableTransactionInput {}
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::Path;
     use std::path::PathBuf;
 
     use super::LedgerError;
+    use crate::git::GitError;
     use crate::ids::WorktreeId;
+
+    #[test]
+    fn ledger_io_message_names_the_operation_path_and_cause() {
+        let error = LedgerError::io(
+            "read the repository identity",
+            Path::new("/repo/.git/cargo-berth/repo-instance-id"),
+            io::Error::other("permission denied"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Cannot read the repository identity at /repo/.git/cargo-berth/repo-instance-id: permission denied"
+        );
+    }
+
+    #[test]
+    fn branch_updates_name_the_reference_repository_and_cause() {
+        for (operation, reference, expected) in [
+            (
+                "write the kept-work reference",
+                "refs/cargo-berth/kept-work/123",
+                "Cannot write the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref failed: locked",
+            ),
+            (
+                "update the validated integration branch",
+                "refs/heads/main",
+                "Cannot update the validated integration branch refs/heads/main at /repo: git update-ref failed: locked",
+            ),
+        ] {
+            let error = LedgerError::reference(
+                operation,
+                Path::new("/repo"),
+                reference.to_owned(),
+                GitError::CommandFailed {
+                    command: "update-ref",
+                    stderr:  "locked".to_owned(),
+                },
+            );
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn kept_work_cleanup_preserves_the_exact_journal_failure_once() {
+        for operation in [
+            "open the journal for append",
+            "inspect the journal before append",
+        ] {
+            let append = LedgerError::io(
+                operation,
+                Path::new("/repo/.git/cargo-berth/journal.ndjson"),
+                io::Error::other("permission denied"),
+            );
+            let cleanup = LedgerError::reference(
+                "remove the kept-work reference",
+                Path::new("/repo"),
+                "refs/cargo-berth/kept-work/123".to_owned(),
+                GitError::CommandFailed {
+                    command: "update-ref",
+                    stderr:  "locked".to_owned(),
+                },
+            );
+            let error = LedgerError::KeptWorkCleanup {
+                append:  Box::new(append),
+                cleanup: Box::new(cleanup),
+            };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Cannot {operation} at /repo/.git/cargo-berth/journal.ndjson: permission denied. Cannot remove the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref failed: locked"
+                )
+            );
+        }
+    }
 
     #[test]
     fn holder_validation_names_the_observed_id_or_worktree_path() {

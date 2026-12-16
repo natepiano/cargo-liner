@@ -125,14 +125,17 @@ impl WorktreeContext {
         invocation_directory: &Path,
         ceilings: &DiscoveryCeilings,
     ) -> Result<Self, LedgerError> {
-        let invocation_directory = fs::canonicalize(invocation_directory)?;
+        let invocation_directory = fs::canonicalize(invocation_directory).map_err(
+            LedgerError::io_at("resolve the invocation directory", invocation_directory),
+        )?;
         for repository_root in invocation_directory.ancestors() {
             if repository_root != invocation_directory && ceilings.contains(repository_root) {
                 break;
             }
             let dot_git = repository_root.join(GIT_DIRECTORY_NAME);
             if is_git_directory(&dot_git) {
-                let common_git_directory = fs::canonicalize(&dot_git)?;
+                let common_git_directory = fs::canonicalize(&dot_git)
+                    .map_err(LedgerError::io_at("resolve the Git directory", &dot_git))?;
                 return Self::build(
                     repository_root,
                     common_git_directory.clone(),
@@ -233,7 +236,10 @@ impl WorktreeContext {
         common_git_directory: PathBuf,
         worktree_kind: WorktreeKind,
     ) -> Result<Self, LedgerError> {
-        let repository_root = fs::canonicalize(repository_root)?;
+        let repository_root = fs::canonicalize(repository_root).map_err(LedgerError::io_at(
+            "resolve the worktree root",
+            repository_root,
+        ))?;
         let locator = match worktree_kind {
             WorktreeKind::Main => ".".to_owned(),
             WorktreeKind::Linked => worktree_administrative_directory
@@ -369,11 +375,11 @@ impl WorktreeContext {
 
     /// Read the marker that a newly created cover should join.
     pub(crate) fn existing_coordination_run(&self) -> Result<ExistingCoordinationRun, LedgerError> {
-        match fs::read_to_string(
-            self.administrative_directory
-                .0
-                .join(COORDINATION_RUN_MARKER_FILE_NAME),
-        ) {
+        let marker_path = self
+            .administrative_directory
+            .0
+            .join(COORDINATION_RUN_MARKER_FILE_NAME);
+        match fs::read_to_string(&marker_path) {
             Ok(value) => Ok(value.trim().parse().map_or(
                 ExistingCoordinationRun::Absent,
                 ExistingCoordinationRun::Present,
@@ -381,7 +387,11 @@ impl WorktreeContext {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 Ok(ExistingCoordinationRun::Absent)
             },
-            Err(error) => Err(LedgerError::Io(error)),
+            Err(error) => Err(LedgerError::io(
+                "read the coordination-run marker",
+                &marker_path,
+                error,
+            )),
         }
     }
 
@@ -446,13 +456,20 @@ impl WorktreeContext {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 Ok(CoordinationRunMarkerAtRetirement::AlreadyAbsent)
             },
-            Err(error) => Err(LedgerError::Io(error)),
+            Err(error) => Err(LedgerError::io(
+                "detach the coordination-run marker",
+                &marker_path,
+                error,
+            )),
         }
     }
 }
 
 fn read_git_directory_file(dot_git_path: &Path) -> Result<PathBuf, LedgerError> {
-    let contents = fs::read_to_string(dot_git_path)?;
+    let contents = fs::read_to_string(dot_git_path).map_err(LedgerError::io_at(
+        "read the worktree Git locator",
+        dot_git_path,
+    ))?;
     let locator = contents
         .trim()
         .strip_prefix("gitdir:")
@@ -468,7 +485,10 @@ fn read_git_directory_file(dot_git_path: &Path) -> Result<PathBuf, LedgerError> 
     } else {
         repository_root.join(locator)
     };
-    fs::canonicalize(administrative_directory).map_err(LedgerError::Io)
+    fs::canonicalize(&administrative_directory).map_err(LedgerError::io_at(
+        "resolve the worktree administrative directory",
+        &administrative_directory,
+    ))
 }
 
 fn read_git_administrative_layout(
@@ -480,7 +500,13 @@ fn read_git_administrative_layout(
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok(GitAdministrativeLayout::Main);
         },
-        Err(error) => return Err(LedgerError::Io(error)),
+        Err(error) => {
+            return Err(LedgerError::io(
+                "read the common Git directory locator",
+                &common_directory_file,
+                error,
+            ));
+        },
     };
     let locator = contents.trim();
     if locator.is_empty() {
@@ -488,11 +514,15 @@ fn read_git_administrative_layout(
             common_directory_file,
         ));
     }
-    fs::canonicalize(worktree_administrative_directory.join(locator))
+    let common_directory = worktree_administrative_directory.join(locator);
+    fs::canonicalize(&common_directory)
         .map(|common_git_directory| GitAdministrativeLayout::Linked {
             common_git_directory,
         })
-        .map_err(LedgerError::Io)
+        .map_err(LedgerError::io_at(
+            "resolve the common Git directory",
+            &common_directory,
+        ))
 }
 
 #[cfg(test)]

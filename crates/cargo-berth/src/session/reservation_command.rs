@@ -12,6 +12,7 @@ use crate::ids::ReservationId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
 use crate::ledger::Ledger;
+use crate::ledger::LedgerError;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
@@ -28,10 +29,12 @@ struct OwnedReservationCommand {
 /// The directory a command discovers its worktree from: the selected holder's
 /// root, or else the process directory. The journal still records the process
 /// directory.
-pub(crate) fn command_directory() -> std::io::Result<PathBuf> {
+pub(crate) fn command_directory() -> Result<PathBuf, LedgerError> {
     COMMAND_RESERVATION
         .get()
-        .map_or_else(std::env::current_dir, |command| Ok(command.root.clone()))
+        .map_or_else(ledger::current_directory, |command| {
+            Ok(command.root.clone())
+        })
 }
 
 pub(super) fn selected_identity(ledger_directory: &Path) -> Option<SessionReservationIdentity> {
@@ -54,15 +57,15 @@ pub(crate) fn select_owned_reservation(
     else {
         return Ok(());
     };
-    let directory = std::env::current_dir()
-        .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error.to_string()))?;
+    let directory = ledger::current_directory()
+        .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
     let context = WorktreeContext::discover(&directory)
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
     let ledger_directory = context.ledger_directory();
     let store = SessionIdentityStore::read_for_removal(
         &ledger_directory.join(SessionIdentityStore::FILE_NAME),
     )
-    .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error.to_string()))?;
+    .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
     let reservations = Ledger::open_from_discovered_worktree(&context)
         .and_then(|ledger| ledger.read_validated_live_reservations())
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?

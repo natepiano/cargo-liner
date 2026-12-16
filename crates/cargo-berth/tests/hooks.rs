@@ -1619,7 +1619,7 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
     assert_eq!(
         stated["message"],
         format!(
-            "The reservation ledger could not be read: no containing git worktree could be found for {}",
+            "cargo-berth drift failed. no containing git worktree could be found for {}",
             outside.path().canonicalize()?.display(),
         )
     );
@@ -3930,7 +3930,7 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
     assert!(
         standing
             .iter()
-            .any(|line| line.contains("The reservation ledger could not be read")),
+            .any(|line| line.contains("cargo-berth drift failed. journal replay failed:")),
         "the main agent should be told the standing notice: {standing:?}"
     );
     assert_eq!(stated(&main)?, Vec::<String>::new());
@@ -4242,7 +4242,7 @@ fn post_tool_use_states_the_unreadable_ledger_message() -> TestResult {
     assert!(
         feedback
             .additional_context
-            .contains("The reservation ledger could not be read"),
+            .contains("cargo-berth drift failed. journal replay failed:"),
         "an unreadable ledger should reach the user as the engine's own message: {feedback:?}"
     );
     Ok(())
@@ -4431,7 +4431,7 @@ fn session_start_states_the_unreadable_ledger_presentation() -> TestResult {
     assert!(
         feedback
             .additional_context
-            .contains("The reservation ledger could not be read"),
+            .contains("cargo-berth board failed. journal replay failed:"),
         "an unreadable ledger should reach the user as the engine's own message: {feedback:?}"
     );
     assert!(

@@ -27,7 +27,8 @@ pub(crate) struct WorktreeIdentity {
 }
 
 pub(super) fn read_repo_instance_id(path: &Path) -> Result<RepoInstanceId, LedgerError> {
-    fs::read_to_string(path)?
+    fs::read_to_string(path)
+        .map_err(LedgerError::io_at("read the repository identity", path))?
         .trim()
         .parse()
         .map_err(LedgerError::InvalidRepoInstanceId)
@@ -71,13 +72,23 @@ pub(super) fn read_or_create_repo_instance_id(path: &Path) -> Result<RepoInstanc
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     return read_or_create_repo_instance_id(path);
                 },
-                Err(error) => return Err(LedgerError::Io(error)),
+                Err(error) => {
+                    return Err(LedgerError::io(
+                        "create the repository identity",
+                        path,
+                        error,
+                    ));
+                },
             };
-            identity_file.write_all(format!("{repo_instance_id}\n").as_bytes())?;
-            identity_file.sync_all()?;
+            identity_file
+                .write_all(format!("{repo_instance_id}\n").as_bytes())
+                .map_err(LedgerError::io_at("write the repository identity", path))?;
+            identity_file
+                .sync_all()
+                .map_err(LedgerError::io_at("sync the repository identity", path))?;
             Ok(repo_instance_id)
         },
-        Err(error) => Err(LedgerError::Io(error)),
+        Err(error) => Err(LedgerError::io("read the repository identity", path, error)),
     }
 }
 
@@ -127,13 +138,31 @@ fn create_or_read_worktree_id(administrative_directory: &Path) -> Result<Worktre
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     return create_or_read_worktree_id(administrative_directory);
                 },
-                Err(error) => return Err(LedgerError::Io(error)),
+                Err(error) => {
+                    return Err(LedgerError::io(
+                        "create the worktree identity",
+                        &identity_path,
+                        error,
+                    ));
+                },
             };
-            identity_file.write_all(format!("{new_id}\n").as_bytes())?;
-            identity_file.sync_all()?;
+            identity_file
+                .write_all(format!("{new_id}\n").as_bytes())
+                .map_err(LedgerError::io_at(
+                    "write the worktree identity",
+                    &identity_path,
+                ))?;
+            identity_file.sync_all().map_err(LedgerError::io_at(
+                "sync the worktree identity",
+                &identity_path,
+            ))?;
             Ok(new_id)
         },
-        Err(error) => Err(LedgerError::Io(error)),
+        Err(error) => Err(LedgerError::io(
+            "read the worktree identity",
+            &identity_path,
+            error,
+        )),
     }
 }
 
@@ -145,7 +174,9 @@ pub(crate) fn read_worktree_identity(
 }
 
 fn read_worktree_id(administrative_directory: &Path) -> Result<WorktreeId, LedgerError> {
-    fs::read_to_string(administrative_directory.join(WORKTREE_ID_FILE_NAME))?
+    let path = administrative_directory.join(WORKTREE_ID_FILE_NAME);
+    fs::read_to_string(&path)
+        .map_err(LedgerError::io_at("read the worktree identity", &path))?
         .trim()
         .parse()
         .map_err(LedgerError::InvalidWorktreeId)

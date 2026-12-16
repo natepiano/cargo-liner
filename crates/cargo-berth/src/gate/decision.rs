@@ -50,7 +50,6 @@ use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
-use crate::ledger::LedgerError;
 use crate::ledger::LedgerReconciliationOutcome;
 use crate::ledger::LedgerTransactionError;
 use crate::ledger::ReconciliationValidation;
@@ -261,7 +260,7 @@ pub(super) fn evaluate_updates<StandAside>(
     let identity_validation = purpose.identity_validation()?;
     let repository_trunk = berth_config
         .repository_trunk()
-        .map_err(|reason| GateError::Ledger(LedgerError::InvalidRepositoryTrunk(reason)))?;
+        .map_err(GateError::invalid_trunk)?;
     let ledger = match purpose {
         GatePurpose::Hook { .. } => Ledger::open_for_reference_transaction(worktree_context),
         GatePurpose::Integrate { .. } => Ledger::open_from_discovered_worktree(worktree_context),

@@ -151,7 +151,7 @@ mapping. A successful command can still report that its mapping was not
 published:
 
 ```text
-Claimed 1 reservation scope(s) as 01a036fe-9e14-74b2-9985-be69adb82532, but the harness session mapping could not be published: session identity mapping I/O failed: Is a directory (os error 21). Later session-keyed drift checks may require an explicit coordination run and reservation.
+Claimed 1 reservation scope(s) as 01a036fe-9e14-74b2-9985-be69adb82532, but the harness session mapping could not be published: Cannot replace the file at /repo/.git/cargo-berth/session-identities.json: Is a directory (os error 21). Later session-keyed drift checks may require an explicit coordination run and reservation.
 ```
 
 The claim is durable. Supply its run and reservation explicitly afterwards. A
@@ -252,18 +252,24 @@ discarded and how many pending bypass markers remain reportable, for example:
 Reinitialized cargo-berth after confirmed order review; discarded 45 journal bytes across 1 complete record(s). 0 environment bypass marker(s) remain reportable.
 ```
 
+A ledger I/O error gives the operation, path and cause. For example, an identity read can report the following message.
+
+```text
+cargo-berth check failed. Cannot read the repository identity at /repo/.git/cargo-berth/repo-instance-id: Permission denied (os error 13)
+```
+
 A malformed record looks like this and is the case for confirmed
 reinitialization:
 
 ```text
-The reservation ledger could not be read: journal replay failed: journal record 1 is corrupt: missing field `event_id` at line 1 column 44
+cargo-berth init failed. journal replay failed: journal record 1 is corrupt: missing field `event_id` at line 1 column 44
 [exit 4]
 ```
 
 A record with a schema version this executable does not write is different:
 
 ```text
-The reservation ledger could not be read: journal replay failed: journal schema version 2 is unsupported
+cargo-berth init failed. journal replay failed: journal schema version 2 is unsupported
 [exit 4]
 ```
 
@@ -387,7 +393,7 @@ old and no process holds its lock. Anything
 other than agreement is a refusal that leaves the journal unchanged:
 
 ```text
-The reservation ledger could not be read: journal compaction refused: the compacted journal replays differently from the original journal; the journal is unchanged
+cargo-berth init failed. journal compaction refused: the compacted journal replays differently from the original journal. The journal is unchanged.
 [exit 4]
 ```
 

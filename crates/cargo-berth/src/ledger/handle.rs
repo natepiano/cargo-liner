@@ -120,7 +120,8 @@ impl DeferredPreparation {
         repository: RepoInstanceId,
     ) -> Result<bool, LedgerError> {
         let end_offset = self.deferred.reservation_replay().core.end_offset;
-        let metadata = fs::metadata(&paths.journal)?;
+        let metadata = fs::metadata(&paths.journal)
+            .map_err(LedgerError::io_at("inspect the journal", &paths.journal))?;
         Ok(self.repo_instance_id == repository
             && metadata.len() == u64::from(end_offset)
             && self.source.status(&metadata, end_offset) == JournalReplaySourceStatus::Current)
@@ -672,7 +673,10 @@ impl Ledger {
     pub(crate) fn initialize(repository_root: &Path) -> Result<LedgerInitialization, LedgerError> {
         let worktree_context = WorktreeContext::discover(repository_root)?;
         let ledger = Self::locate(repository_root)?;
-        fs::create_dir_all(&ledger.paths.directory)?;
+        fs::create_dir_all(&ledger.paths.directory).map_err(LedgerError::io_at(
+            "create the ledger directory",
+            &ledger.paths.directory,
+        ))?;
         let configuration = BerthConfig::initialize(&worktree_context.configuration_lookup())?;
         let transaction = ledger.begin_initialization()?;
         transaction.publish(&ledger.paths)?;
@@ -854,7 +858,14 @@ impl Ledger {
     /// cause an extra refresh; the ensuing reconciliation validates the actual journal.
     /// An undecodable projection counts as movement so reconciliation can rebuild it.
     pub(crate) fn current_journal_position(&self) -> Result<JournalPosition, LedgerError> {
-        let byte_offset = JournalByteOffset::from(fs::metadata(&self.paths.journal)?.len());
+        let byte_offset = JournalByteOffset::from(
+            fs::metadata(&self.paths.journal)
+                .map_err(LedgerError::io_at(
+                    "inspect the journal",
+                    &self.paths.journal,
+                ))?
+                .len(),
+        );
         projection::read_position(&self.paths.projection, byte_offset)
             .map_err(LedgerError::Projection)
     }
@@ -898,7 +909,9 @@ impl Ledger {
                     checkpoint.deferred_edit_start(&self.paths.journal)?
                 {
                     let core = &deferred.reservation_replay().core;
-                    let metadata = fs::metadata(&self.paths.journal)?;
+                    let metadata = fs::metadata(&self.paths.journal).map_err(
+                        LedgerError::io_at("inspect the journal", &self.paths.journal),
+                    )?;
                     if metadata.len() == u64::from(core.end_offset)
                         && source.status(&metadata, core.end_offset)
                             == JournalReplaySourceStatus::Current
@@ -929,7 +942,10 @@ impl Ledger {
         } = preparation;
         if prepared_id == repo_instance_id
             && source.status(
-                &fs::metadata(&self.paths.journal)?,
+                &fs::metadata(&self.paths.journal).map_err(LedgerError::io_at(
+                    "inspect the journal",
+                    &self.paths.journal,
+                ))?,
                 deferred.reservation_replay().core.end_offset,
             ) == JournalReplaySourceStatus::Current
             && let Some(replay) = deferred.complete()
@@ -948,8 +964,13 @@ impl Ledger {
         source: &JournalReplaySource,
         end_offset: JournalByteOffset,
     ) -> Result<(), LedgerError> {
-        if source.status(&fs::metadata(&self.paths.journal)?, end_offset)
-            == JournalReplaySourceStatus::Current
+        if source.status(
+            &fs::metadata(&self.paths.journal).map_err(LedgerError::io_at(
+                "inspect the journal",
+                &self.paths.journal,
+            ))?,
+            end_offset,
+        ) == JournalReplaySourceStatus::Current
         {
             Ok(())
         } else {
@@ -1016,8 +1037,7 @@ impl Ledger {
         let lock = MutationLock::acquire(&self.paths.lock, MUTATING_VERB_CONTENTION_TOLERANCE)
             .map_err(LedgerError::from)?;
         if !preparation.is_current(&self.paths, repository)?
-            || plan.mappings
-                != SessionMappingVersion::read(&self.paths.directory).map_err(LedgerError::from)?
+            || plan.mappings != SessionMappingVersion::read(&self.paths.directory)?
         {
             drop(lock);
             self.retain_preparation(RetainedPreparation::Deferred(preparation));
@@ -1070,8 +1090,7 @@ impl Ledger {
         }
         let replay = preparation.deferred.reservation_replay();
         let position = ReplayPosition::from(&replay.core);
-        let mappings =
-            SessionMappingVersion::read(&self.paths.directory).map_err(LedgerError::from)?;
+        let mappings = SessionMappingVersion::read(&self.paths.directory)?;
         let Some((operation, action)) = replay
             .reservations
             .as_ref()
@@ -1433,7 +1452,10 @@ impl Ledger {
                 ))
             },
             |(), (prepared, length)| {
-                let metadata = fs::metadata(&ledger.paths.journal)?;
+                let metadata = fs::metadata(&ledger.paths.journal).map_err(LedgerError::io_at(
+                    "inspect the journal",
+                    &ledger.paths.journal,
+                ))?;
                 Ok(prepared
                     .source
                     .status(&metadata, prepared.replay.end_offset)
@@ -1442,8 +1464,16 @@ impl Ledger {
             },
         )?;
         let (prepared, _) = prepared;
-        replay_checkpoint::remove(&ledger.paths.replay_checkpoint)?;
-        compaction::remove_refusal(&ledger.paths.compaction_refusal)?;
+        replay_checkpoint::remove(&ledger.paths.replay_checkpoint).map_err(LedgerError::io_at(
+            "remove the replay checkpoint",
+            &ledger.paths.replay_checkpoint,
+        ))?;
+        compaction::remove_refusal(&ledger.paths.compaction_refusal).map_err(
+            LedgerError::io_at(
+                "remove the compaction refusal marker",
+                &ledger.paths.compaction_refusal,
+            ),
+        )?;
         let result = Projection::from_replay(repo_instance_id, &prepared.replay)
             .publish(&ledger.paths.directory, &ledger.paths.projection)
             .map_err(LedgerError::from);
@@ -1488,7 +1518,13 @@ impl Ledger {
                 let journal_bytes = match fs::read(&ledger.paths.journal) {
                     Ok(bytes) => bytes,
                     Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-                    Err(error) => return Err(LedgerError::from(error)),
+                    Err(error) => {
+                        return Err(LedgerError::io(
+                            "read the journal before reinitialization",
+                            &ledger.paths.journal,
+                            error,
+                        ));
+                    },
                 };
                 let discarded_bytes = u64::try_from(journal_bytes.len())
                     .map_err(|_| LedgerError::JournalSizeUnrepresentable)?;
@@ -1517,11 +1553,23 @@ impl Ledger {
                 Ok(before.as_ref().map(stamp) == after.as_ref().map(stamp))
             },
         )?;
-        replay_checkpoint::remove(&ledger.paths.replay_checkpoint)?;
+        replay_checkpoint::remove(&ledger.paths.replay_checkpoint).map_err(LedgerError::io_at(
+            "remove the replay checkpoint",
+            &ledger.paths.replay_checkpoint,
+        ))?;
         let empty_path = ledger.paths.directory.join("journal.reinitialize.tmp");
-        let empty = fs::File::create(&empty_path)?;
-        empty.sync_all()?;
-        fs::rename(empty_path, &ledger.paths.journal)?;
+        let empty = fs::File::create(&empty_path).map_err(LedgerError::io_at(
+            "create the replacement journal",
+            &empty_path,
+        ))?;
+        empty.sync_all().map_err(LedgerError::io_at(
+            "sync the replacement journal",
+            &empty_path,
+        ))?;
+        fs::rename(empty_path, &ledger.paths.journal).map_err(LedgerError::io_at(
+            "replace the journal",
+            &ledger.paths.journal,
+        ))?;
         let replay = JournalReplay::empty();
         gate_policy.publish_projection(
             &ledger.paths,
@@ -1532,7 +1580,12 @@ impl Ledger {
                 .as_ref()
                 .map(RetainedReservationSet::checkpoint),
         )?;
-        fs::File::open(&ledger.paths.directory)?.sync_all()?;
+        fs::File::open(&ledger.paths.directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(LedgerError::io_at(
+                "sync the ledger directory",
+                &ledger.paths.directory,
+            ))?;
         std::mem::drop(lock);
         Ok(result)
     }
@@ -1727,7 +1780,10 @@ impl Ledger {
                 Ok::<_, LedgerError>((mappings, decision))
             },
             |preparation, (mappings, _)| {
-                let metadata = fs::metadata(&self.paths.journal)?;
+                let metadata = fs::metadata(&self.paths.journal).map_err(LedgerError::io_at(
+                    "inspect the journal",
+                    &self.paths.journal,
+                ))?;
                 if preparation
                     .source
                     .status(&metadata, preparation.replay.end_offset)
@@ -1794,7 +1850,10 @@ impl Ledger {
                 &preparation.source,
             )? == JournalReplaySourceStatus::Current
             && preparation.source.status(
-                &fs::metadata(&self.paths.journal)?,
+                &fs::metadata(&self.paths.journal).map_err(LedgerError::io_at(
+                    "inspect the journal",
+                    &self.paths.journal,
+                ))?,
                 preparation.replay.end_offset,
             ) == JournalReplaySourceStatus::Current
         {
@@ -1924,23 +1983,38 @@ impl LedgerTransaction {
         };
         if let Some((reservation_id, tip)) = kept_work {
             git::write_kept_work_ref(&self.repository_root, reservation_id, tip)
-                .map_err(std::io::Error::other)
-                .map_err(LedgerError::Io)
+                .map_err(|error| {
+                    LedgerError::reference(
+                        "write the kept-work reference",
+                        &self.repository_root,
+                        git::kept_work_ref_name(reservation_id),
+                        error,
+                    )
+                })
                 .map_err(LedgerTransactionError::LedgerUnreadable)?;
         }
         let append = match self.journal.append_prepared(&records) {
             Ok(append) => append,
             Err(error) => {
-                if matches!(&error, JournalAppendError::Open(_))
-                    && let Some((reservation_id, tip)) = kept_work
-                    && let Err(cleanup_error) =
-                        git::delete_kept_work_ref(&self.repository_root, reservation_id, tip)
-                {
-                    return Err(LedgerTransactionError::LedgerUnreadable(LedgerError::Io(
-                        std::io::Error::other(format!(
-                            "{error}; kept-tip ref cleanup failed: {cleanup_error}"
-                        )),
-                    )));
+                if let JournalAppendError::Open(append) = error {
+                    if let Some((reservation_id, tip)) = kept_work
+                        && let Err(source) =
+                            git::delete_kept_work_ref(&self.repository_root, reservation_id, tip)
+                    {
+                        let cleanup = LedgerError::reference(
+                            "remove the kept-work reference",
+                            &self.repository_root,
+                            git::kept_work_ref_name(reservation_id),
+                            source,
+                        );
+                        return Err(LedgerTransactionError::LedgerUnreadable(
+                            LedgerError::KeptWorkCleanup {
+                                append:  Box::new(append),
+                                cleanup: Box::new(cleanup),
+                            },
+                        ));
+                    }
+                    return Err(LedgerTransactionError::LedgerUnreadable(append));
                 }
                 return Err(journal_append_transaction_error(error));
             },
@@ -2102,11 +2176,29 @@ impl GateTargetPolicy {
             .write(true)
             .create(true)
             .truncate(true)
-            .open(&temporary_path)?;
-        temporary_file.write_all(contents.as_bytes())?;
-        temporary_file.sync_all()?;
-        fs::rename(temporary_path, path)?;
-        fs::File::open(ledger_directory)?.sync_all()?;
+            .open(&temporary_path)
+            .map_err(LedgerError::io_at(
+                "open the temporary gate targets file",
+                &temporary_path,
+            ))?;
+        temporary_file
+            .write_all(contents.as_bytes())
+            .map_err(LedgerError::io_at(
+                "write the temporary gate targets file",
+                &temporary_path,
+            ))?;
+        temporary_file.sync_all().map_err(LedgerError::io_at(
+            "sync the temporary gate targets file",
+            &temporary_path,
+        ))?;
+        fs::rename(temporary_path, &path)
+            .map_err(LedgerError::io_at("replace the gate targets file", &path))?;
+        fs::File::open(ledger_directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(LedgerError::io_at(
+                "sync the ledger directory",
+                ledger_directory,
+            ))?;
         Ok(())
     }
 }
@@ -2125,7 +2217,7 @@ fn require_session_publication(
 ) -> Result<(), LedgerError> {
     match publication {
         SessionIdentityMappingPublication::Unavailable { diagnostic } => {
-            Err(LedgerError::Io(std::io::Error::other(diagnostic)))
+            Err(LedgerError::SessionPublication(diagnostic))
         },
         _ => Ok(()),
     }
@@ -2151,8 +2243,8 @@ pub(super) fn journal_append_transaction_error(
             bytes,
             maximum_bytes: ceiling.maximum_bytes(),
         },
-        JournalAppendError::Open(error) | JournalAppendError::WriteOrSync(error) => {
-            LedgerTransactionError::LedgerUnreadable(LedgerError::Io(error))
+        JournalAppendError::Open(error) | JournalAppendError::AfterOpen(error) => {
+            LedgerTransactionError::LedgerUnreadable(error)
         },
         JournalAppendError::Serialization(error) => {
             LedgerTransactionError::LedgerUnreadable(LedgerError::JournalEncoding(error))
@@ -2246,17 +2338,25 @@ impl Ledger {
     }
 
     pub(crate) fn journal_events_for_test(&self) -> Result<Vec<JournalEvent>, LedgerError> {
-        Ok(journal::complete_record_events(&fs::read(
-            &self.paths.journal,
-        )?)?)
+        let records = fs::read(&self.paths.journal)
+            .map_err(LedgerError::io_at("read the journal", &self.paths.journal))?;
+        Ok(journal::complete_record_events(&records)?)
     }
 
     pub(crate) fn write_replay_checkpoint_for_test(&self) -> Result<(), LedgerError> {
         let replay = Journal::replay_read_only(&self.paths.journal)?;
-        let metadata = fs::metadata(&self.paths.journal)?;
-        let records = fs::read(&self.paths.journal)?;
+        let metadata = fs::metadata(&self.paths.journal).map_err(LedgerError::io_at(
+            "inspect the journal",
+            &self.paths.journal,
+        ))?;
+        let records = fs::read(&self.paths.journal)
+            .map_err(LedgerError::io_at("read the journal", &self.paths.journal))?;
         ReplayCheckpoint::new(&self.paths.replay_checkpoint, self.repository_identity()?)
-            .store_for_journal_file(&replay, &metadata, &records)?;
+            .store_for_journal_file(&replay, &metadata, &records)
+            .map_err(LedgerError::io_at(
+                "store the replay checkpoint",
+                &self.paths.replay_checkpoint,
+            ))?;
         Ok(())
     }
 
@@ -2279,7 +2379,10 @@ impl Ledger {
         journal
             .append(&event)
             .map_err(journal_append_transaction_error)?;
-        replay_checkpoint::remove(&self.paths.replay_checkpoint).map_err(LedgerError::from)?;
+        replay_checkpoint::remove(&self.paths.replay_checkpoint).map_err(LedgerError::io_at(
+            "remove the replay checkpoint",
+            &self.paths.replay_checkpoint,
+        ))?;
         std::mem::drop(lock);
         Ok(())
     }
@@ -2353,6 +2456,22 @@ mod tests {
     use crate::reservation::ReservationLifecycle;
     use crate::reservation::ReservationRunStatus;
     use crate::session::PreparedSessionMappingPublication;
+
+    #[test]
+    fn session_publication_keeps_the_original_operation() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let diagnostic =
+            "Cannot decode the session identity mapping at /repo/session.json: invalid JSON";
+        let error = super::require_session_publication(
+            super::SessionIdentityMappingPublication::Unavailable {
+                diagnostic: diagnostic.to_owned(),
+            },
+        )
+        .err()
+        .ok_or("expected publication failure")?;
+        assert_eq!(error.to_string(), diagnostic);
+        Ok(())
+    }
 
     #[test]
     fn legacy_rebind_syncs_the_journal_before_it_publishes_the_index()

@@ -1,5 +1,6 @@
 //! Claim rejections and error output.
 
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -65,7 +66,6 @@ pub(crate) enum ClaimError {
     CapacityRecovery(Box<ReconcileError>),
     InvalidTarget(TargetRefusal),
     InvalidRepositoryTrunk(String),
-    Io(std::io::Error),
     Git(GitError),
     Config(ConfigError),
     Ledger(LedgerError),
@@ -102,7 +102,6 @@ impl Display for ClaimError {
             Self::CapacityRecovery(error) => Display::fmt(error, formatter),
             Self::InvalidTarget(error) => formatter.write_str(&error.message()),
             Self::InvalidRepositoryTrunk(error) => formatter.write_str(error),
-            Self::Io(error) => write!(formatter, "claim I/O failed: {error}"),
             Self::Git(error) => error.fmt(formatter),
             Self::Config(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
@@ -156,7 +155,7 @@ impl Display for ClaimError {
     }
 }
 
-impl std::error::Error for ClaimError {}
+impl Error for ClaimError {}
 
 impl ClaimError {
     pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
@@ -179,7 +178,7 @@ impl ClaimError {
                     OutputEnvelope::ledger_error(command_verb, &error)
                 },
                 error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-                    OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                    OutputEnvelope::ledger_unreadable(command_verb, &error)
                 },
             },
             Self::CoordinationIdentity(rejection) => {
@@ -204,13 +203,9 @@ impl ClaimError {
                 &candidates,
                 &repository_root,
             ),
-            error => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
+            error => OutputEnvelope::ledger_unreadable(command_verb, &error),
         }
     }
-}
-
-impl From<std::io::Error> for ClaimError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
 impl From<GitError> for ClaimError {

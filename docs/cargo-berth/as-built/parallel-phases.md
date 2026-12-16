@@ -96,15 +96,15 @@ Callers:
 
 ### Pending paths in release answers (`crates/cargo-berth/src/output.rs`)
 
-`ReleasePendingPaths` (in `verb/release/mod.rs`) is `Observed(Vec<ReservationScopePath>)` or `Unavailable`. `From<&MergeExtent>` maps `Protected` to `Observed(scopes)`, `Empty` to `Observed(vec![])`, and `NotDerived` or `Unavailable` to `Unavailable`. Both checkpoint and resnapshot seeds carry this type. `ReleasePayloadSeed::into_payload` turns `Observed` into `Checkpointed` or `Resnapshotted`, and `Unavailable` into `CheckpointedPendingPathsUnavailable` or `ResnapshottedPendingPathsUnavailable`. The private `release_message(&ReleasePayload)` in `output.rs` composes every release message; `OutputEnvelope::released` calls it and stays under clippy's line limit. No release message ends "pending paths: .".
+`ReleasePendingPaths` carries observed paths or an unavailable result with the holder worktree path and a cause. A `Protected` extent supplies its paths. An `Empty` extent supplies an empty list. A `NotDerived` extent reports that the ledger has no observation. An `Unavailable` extent reports the observation failure. Both checkpoint and resnapshot use this result to build the release message.
 
 | `ReleasePayload` variant | `payload.data.status` | envelope `status` | `pending_paths` | message |
 |---|---|---|---|---|
 | `Checkpointed` | `checkpointed` | `outstanding` | yes, possibly `[]` | `checkpoint_release_message`: "Reservation <id> is outstanding at protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty |
-| `CheckpointedPendingPathsUnavailable` | `checkpointed_pending_paths_unavailable` | `outstanding` | member absent | "...at protected tip <tip>; pending paths unavailable." |
+| `CheckpointedPendingPathsUnavailable` | `checkpointed_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> is outstanding at protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>." |
 | `Outstanding` | `outstanding` | `outstanding` | yes | "Reservation <id> remains outstanding; pending paths: <paths>." |
 | `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty |
-| `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>; pending paths unavailable." |
+| `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>." |
 
 On both checkpoint variants, `message_with_session_mapping_publication` appends the session-mapping note after the pending-path clause. `docs/cargo-berth/generated/output-contract.json` is generated from the DTO schemas in the test binary (`src/output_contract.rs`), and tests require an exact byte match, so any payload change means regenerating it.
 

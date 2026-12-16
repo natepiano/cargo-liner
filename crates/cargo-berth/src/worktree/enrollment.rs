@@ -15,7 +15,6 @@ use super::liveness::WorktreeEnrollmentCandidate;
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ConflictAuthorization;
-use crate::config::BerthConfig;
 use crate::coordination_identity::CoordinationIdentityProvenance;
 use crate::drift;
 use crate::drift::WorkingTreeFingerprint;
@@ -99,8 +98,6 @@ pub(crate) enum WorktreeEnrollmentFailureReason {
     NoMergeBase,
     /// A repository observation or publication failed.
     GitFailure,
-    /// The configured repository trunk is not a local branch.
-    Configuration,
     /// Git retains a registration whose checkout cannot be used.
     Unavailable,
     /// The complete claim exceeds the journal's single-record limit.
@@ -114,7 +111,6 @@ impl WorktreeEnrollmentFailureReason {
             Self::OperationInProgress => "operation_in_progress",
             Self::NoMergeBase => "no_merge_base",
             Self::GitFailure => "git_failure",
-            Self::Configuration => "configuration",
             Self::Unavailable => "unavailable",
             Self::RecordTooLarge => "record_too_large",
         }
@@ -204,7 +200,7 @@ enum EnrollmentOutcome {
 /// Enroll never-reserved registered worktrees after configuration and hook installation.
 pub(crate) fn enroll_worktrees(
     snapshot: &RepositorySnapshot,
-    config: &BerthConfig,
+    repository_trunk: &IntegrationTarget,
 ) -> Result<WorktreeEnrollmentReport, LedgerError> {
     let context = snapshot.context();
     let ledger = Ledger::open_from_discovered_worktree(context)?;
@@ -222,11 +218,7 @@ pub(crate) fn enroll_worktrees(
             return Ok(report);
         },
     };
-    let path_case = PathCase::read(context.common_git_directory())
-        .map_err(|error| LedgerError::Io(std::io::Error::other(error.to_string())))?;
-    let repository_trunk = config
-        .repository_trunk()
-        .map_err(|error| LedgerError::Io(std::io::Error::other(error)))?;
+    let path_case = PathCase::read(context.common_git_directory()).map_err(LedgerError::Io)?;
     let mut footprints = Vec::new();
     for candidate in registry.enrollment_candidates() {
         match candidate {
@@ -253,7 +245,8 @@ pub(crate) fn enroll_worktrees(
                     },
                 };
                 let history = reservation_history(&events, identity.id);
-                match observe_footprint(candidate_context, identity.id, config, path_case) {
+                match observe_footprint(candidate_context, identity.id, repository_trunk, path_case)
+                {
                     Ok(FootprintObservation::Work(footprint)) => footprints.push(*footprint),
                     Err(error) if matches!(history, ReservationHistory::NeverReserved) => {
                         report.failures.push(error);
@@ -276,7 +269,7 @@ pub(crate) fn enroll_worktrees(
             candidate,
             &footprints,
             path_case,
-            &repository_trunk,
+            repository_trunk,
         ) {
             Ok(EnrollmentOutcome::Enrolled(enrolled)) => report.enrolled.push(enrolled),
             Ok(EnrollmentOutcome::AlreadyReserved) => {},
@@ -303,7 +296,7 @@ fn reservation_history(events: &[JournalEvent], worktree_id: WorktreeId) -> Rese
 fn observe_footprint(
     context: WorktreeContext,
     worktree_id: WorktreeId,
-    config: &BerthConfig,
+    repository_trunk: &IntegrationTarget,
     path_case: PathCase,
 ) -> Result<FootprintObservation, WorktreeEnrollmentFailure> {
     let snapshot = git::RepositorySnapshot::new(context.clone());
@@ -319,7 +312,7 @@ fn observe_footprint(
             format!("git symbolic-ref HEAD: {error}"),
         )
     })?;
-    let (target, trunk) = read_enrollment_target(&snapshot, &attachment, config)?;
+    let (target, trunk) = read_enrollment_target(&snapshot, &attachment, repository_trunk)?;
     observe_target_footprint(
         &snapshot,
         context,
@@ -526,7 +519,7 @@ pub(crate) fn cover_claim(
 fn read_enrollment_target(
     repository: &RepositorySnapshot,
     attachment: &HeadAttachment,
-    config: &BerthConfig,
+    repository_trunk: &IntegrationTarget,
 ) -> Result<(ClaimTarget, GitObjectId), WorktreeEnrollmentFailure> {
     let context = repository.context();
     let root = repository.repository_root();
@@ -542,18 +535,11 @@ fn read_enrollment_target(
             diagnostic,
         )
     };
-    let repository_trunk = config.repository_trunk().map_err(|diagnostic| {
-        failure(
-            root,
-            WorktreeEnrollmentFailureReason::Configuration,
-            diagnostic,
-        )
-    })?;
     let target = ledger::resolve_claim_target(
         context.common_git_directory(),
         claimant_branch,
         TargetSelectionRequest::AutomaticAcquisition,
-        &repository_trunk,
+        repository_trunk,
         |target| git::branch_object_id(&objects, target.short_name()).is_ok(),
     )
     .map_err(|error| git_failure(error.message()))?;

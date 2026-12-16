@@ -1,7 +1,6 @@
 //! User-confirmed orphan recovery, rewritten integration, retirement, and renewal.
 
 use std::convert::Infallible;
-use std::io::Error;
 use std::path::Path;
 
 use crate::config::BerthConfig;
@@ -141,10 +140,10 @@ pub(crate) fn resolve(resolve_request: ResolveRequest) -> OutputEnvelope {
 
 fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
     let resolved_reservation_id = resolve_request.reservation_id;
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Resolve, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Resolve, &error);
         },
     };
     let mut reconciliation_report =
@@ -190,10 +189,10 @@ fn resolution_output(
 
 /// Append one activity renewal without changing scopes, edges, or lifecycle.
 pub(crate) fn renew(renew_request: RenewRequest) -> OutputEnvelope {
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Renew, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Renew, &error);
         },
     };
     let reconciliation_report =
@@ -257,7 +256,7 @@ fn execute_incursion_resolution(
 fn execute_every_incursion_resolution(
     reservation_id: ReservationId,
 ) -> Result<ResolvePayload, RecoveryError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
@@ -322,7 +321,7 @@ fn execute_one_incursion_resolution(
     reservation_id: ReservationId,
     incident_id: IncursionIncidentId,
 ) -> Result<ResolvePayload, RecoveryError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
@@ -417,7 +416,7 @@ fn execute_one_incursion_resolution(
 fn execute_reservation_resolution(
     resolve_request: &ReservationResolutionRequest,
 ) -> Result<Enrollment<ResolvePayload>, RecoveryError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
     let repository_root = worktree_context.repository_root();
@@ -433,7 +432,9 @@ fn execute_reservation_resolution(
     };
     let current_worktree_root = canonical_root(&worktree_context)?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
-    let repository_trunk = configured_recovery_trunk(&berth_config)?;
+    let repository_trunk = berth_config
+        .repository_trunk()
+        .map_err(ConfigError::InvalidTrunk)?;
     let repository = git::RepositorySnapshot::new(worktree_context.clone());
     let outcome = ledger
         .transact_with_committed_action(
@@ -557,7 +558,7 @@ fn recovery_retention_deletions(
 }
 
 fn execute_renewal(renew_request: RenewRequest) -> Result<(), RecoveryError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
@@ -711,15 +712,6 @@ fn validate_absent_holder_integration(
     )
     .map(ReservationRecoveryDecision::IntegratedAbsentHolder)
     .map_err(RecoveryRejection::from)
-}
-
-fn configured_recovery_trunk(config: &BerthConfig) -> Result<IntegrationTarget, RecoveryError> {
-    config.repository_trunk().map_err(|reason| {
-        RecoveryError::Config(ConfigError::InvalidValue {
-            key:   "trunk".to_owned(),
-            value: reason,
-        })
-    })
 }
 
 fn recovery_operation(
@@ -1079,12 +1071,12 @@ fn disposition_operation(
 fn canonical_root(
     worktree_context: &WorktreeContext,
 ) -> Result<CanonicalWorktreeRoot, RecoveryError> {
-    worktree_context
-        .repository_root()
+    let repository_root = worktree_context.repository_root();
+    repository_root
         .to_str()
-        .ok_or(RecoveryError::NonUtf8WorktreeRoot)?
+        .ok_or_else(|| LedgerError::InvalidCanonicalWorktreeRoot(repository_root.to_owned()))?
         .parse()
-        .map_err(|_| RecoveryError::InvalidCanonicalWorktreeRoot)
+        .map_err(|_| LedgerError::InvalidCanonicalWorktreeRoot(repository_root.to_owned()).into())
 }
 
 struct RecoveryCommittedAction {
@@ -1215,14 +1207,11 @@ enum IncursionResolutionNotAppended {
 
 #[derive(Debug)]
 enum RecoveryError {
-    Io(Error),
     Config(ConfigError),
     Git(GitError),
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
     Rejected(RecoveryRejection),
-    NonUtf8WorktreeRoot,
-    InvalidCanonicalWorktreeRoot,
 }
 
 impl RecoveryError {
@@ -1242,13 +1231,13 @@ impl RecoveryError {
                 OutputEnvelope::invalid_input(command_verb, &error.to_string())
             },
             Self::Transaction(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
             Self::Rejected(RecoveryRejection::Replay(error)) => {
                 OutputEnvelope::replay_failure(command_verb, &error)
             },
             Self::Rejected(RecoveryRejection::EdgeReplay(error)) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
+                OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
             Self::Rejected(
                 RecoveryRejection::IncursionIncidentAlreadyResolvedByDifferentCoordinationActor {
@@ -1269,23 +1258,14 @@ impl RecoveryError {
             Self::Rejected(rejection) => {
                 OutputEnvelope::invalid_input(command_verb, &rejection.message(reservation_id))
             },
-            Self::Io(error) => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
             Self::Config(error) => {
                 OutputEnvelope::ledger_error(command_verb, &LedgerError::Config(error))
             },
-            Self::Git(error) => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
+            Self::Git(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
             Self::Ledger(error)
             | Self::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
                 OutputEnvelope::ledger_error(command_verb, &error)
             },
-            Self::NonUtf8WorktreeRoot => OutputEnvelope::ledger_unreadable(
-                command_verb,
-                "the replacement worktree root is not UTF-8",
-            ),
-            Self::InvalidCanonicalWorktreeRoot => OutputEnvelope::ledger_unreadable(
-                command_verb,
-                "the replacement worktree root is not canonical",
-            ),
         }
     }
 }
@@ -1376,10 +1356,6 @@ impl RecoveryRejection {
             Self::EdgeReplay(error) => error.to_string(),
         }
     }
-}
-
-impl From<Error> for RecoveryError {
-    fn from(error: Error) -> Self { Self::Io(error) }
 }
 
 impl From<ConfigError> for RecoveryError {

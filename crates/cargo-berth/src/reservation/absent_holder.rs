@@ -187,12 +187,7 @@ fn scoped_clean_live_head(
         return Err(HolderIntegrationRefusal::CheckpointRequired);
     }
     let changes = HolderScopeChanges::from_working_tree(&status.porcelain, &head)?;
-    let path_case = PathCase::read(repository.common_directory()).map_err(|error| {
-        GitError::RepositoryReadFailed {
-            activity:   "read Git path case policy",
-            diagnostic: error.to_string(),
-        }
-    })?;
+    let path_case = PathCase::read(repository.common_directory()).map_err(GitError::PathCase)?;
     if matches!(
         changes.for_scopes(reservation.scopes(), path_case),
         ScopeChangeEvidence::Changed

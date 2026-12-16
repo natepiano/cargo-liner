@@ -114,7 +114,11 @@ fn backlink_matches(candidate: &WorktreeContext) -> Result<bool, LedgerError> {
             Ok(candidate.administrative_directory() == candidate.common_git_directory())
         },
         WorktreeKind::Linked => {
-            let backlink = fs::read_to_string(candidate.administrative_directory().join("gitdir"))?;
+            let locator = candidate.administrative_directory().join("gitdir");
+            let backlink = fs::read_to_string(&locator).map_err(LedgerError::io_at(
+                "read the linked worktree Git locator",
+                &locator,
+            ))?;
             let backlink = Path::new(backlink.trim());
             let backlink = if backlink.is_absolute() {
                 backlink.to_path_buf()
@@ -125,7 +129,16 @@ fn backlink_matches(candidate: &WorktreeContext) -> Result<bool, LedgerError> {
             if backlink == registered_git_file {
                 return Ok(true);
             }
-            Ok(fs::canonicalize(backlink)? == fs::canonicalize(registered_git_file)?)
+            let canonical_backlink = fs::canonicalize(&backlink).map_err(LedgerError::io_at(
+                "resolve the linked worktree Git backlink",
+                &backlink,
+            ))?;
+            let canonical_git_file =
+                fs::canonicalize(&registered_git_file).map_err(LedgerError::io_at(
+                    "resolve the registered worktree Git file",
+                    &registered_git_file,
+                ))?;
+            Ok(canonical_backlink == canonical_git_file)
         },
     }
 }

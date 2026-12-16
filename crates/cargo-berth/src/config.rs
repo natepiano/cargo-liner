@@ -69,6 +69,8 @@ pub(crate) enum ConfigurationLookup<'a> {
 pub(crate) struct BerthConfig {
     /// The local branch considered trunk.
     pub(crate) trunk:                  String,
+    /// The file that supplies the trunk when the command reads the policy.
+    trunk_path:                        Option<PathBuf>,
     /// The maximum number of live reservations the graph may contain.
     pub(crate) maximum_reservations:   u32,
     /// The maximum number of declared ordering edges the graph may contain.
@@ -130,6 +132,7 @@ pub(crate) enum InitializationState {
 impl Default for BerthConfig {
     fn default() -> Self {
         Self {
+            trunk_path:             None,
             trunk:                  DEFAULT_TRUNK.to_owned(),
             maximum_reservations:   DEFAULT_MAXIMUM_RESERVATIONS,
             maximum_ordering_edges: DEFAULT_MAXIMUM_ORDERING_EDGES,
@@ -272,7 +275,10 @@ impl BerthConfig {
                 configuration.gate_mode = main.gate_mode;
                 configuration.approver = main.approver;
                 configuration.default_answer = main.default_answer;
+                configuration.trunk_path = Some(Self::path(main_repository_root));
+                return Ok(Enrollment::Enrolled(configuration));
             }
+            configuration.trunk_path = Some(own_path);
             return Ok(Enrollment::Enrolled(configuration));
         }
         match *lookup {
@@ -290,7 +296,17 @@ impl BerthConfig {
 
     /// The local branch selected as repository trunk.
     pub(crate) fn repository_trunk(&self) -> Result<IntegrationTarget, String> {
-        IntegrationTarget::from_branch_argument(&self.trunk).map_err(|reason| reason.to_string())
+        IntegrationTarget::from_branch_argument(&self.trunk).map_err(|reason| {
+            self.trunk_path.as_ref().map_or_else(
+                || reason.to_string(),
+                |path| {
+                    format!(
+                        "Cannot parse the configured trunk branch at {}: {reason}",
+                        path.display()
+                    )
+                },
+            )
+        })
     }
 
     /// Name the configured approver relative to a caller working in `caller_worktree_root`.
@@ -383,6 +399,7 @@ impl ParsedConfigValues {
     fn finish(self) -> BerthConfig {
         let BerthConfig {
             trunk,
+            trunk_path,
             maximum_reservations,
             maximum_ordering_edges,
             gate_mode,
@@ -390,12 +407,13 @@ impl ParsedConfigValues {
             default_answer,
         } = BerthConfig::default();
         BerthConfig {
-            trunk:                  self.trunk.into_or(trunk),
-            maximum_reservations:   self.maximum_reservations.into_or(maximum_reservations),
+            trunk_path,
+            trunk: self.trunk.into_or(trunk),
+            maximum_reservations: self.maximum_reservations.into_or(maximum_reservations),
             maximum_ordering_edges: self.maximum_ordering_edges.into_or(maximum_ordering_edges),
-            gate_mode:              self.gate_mode.into_or(gate_mode),
-            approver:               self.approver.into_or(approver),
-            default_answer:         self.default_answer.into_or(default_answer),
+            gate_mode: self.gate_mode.into_or(gate_mode),
+            approver: self.approver.into_or(approver),
+            default_answer: self.default_answer.into_or(default_answer),
         }
     }
 }
@@ -520,6 +538,8 @@ pub(crate) enum ConfigError {
     },
     /// A line was not in the supported key/value form.
     InvalidSyntax(String),
+    /// The trunk diagnostic includes the source file when available.
+    InvalidTrunk(String),
     /// A known key contained an invalid value.
     InvalidValue {
         /// The invalid key.
@@ -555,6 +575,7 @@ impl Display for ConfigError {
             Self::InvalidSyntax(line) => {
                 write!(formatter, "invalid berth configuration syntax: {line}")
             },
+            Self::InvalidTrunk(reason) => formatter.write_str(reason),
             Self::InvalidValue { key, value } => {
                 write!(formatter, "invalid value for {key}: {value}")
             },
@@ -603,6 +624,11 @@ mod tests {
     use super::Enrollment;
     use super::GateMode;
     use super::InitializationState;
+    use crate::gate::GateError;
+    use crate::ledger::LedgerError;
+    use crate::output::CommandVerb;
+    use crate::output::OutputEnvelope;
+    use crate::reconcile::ReconcileError;
 
     #[test]
     fn default_configuration_round_trips() {
@@ -855,6 +881,7 @@ mod tests {
         let main = tempdir()?;
         let linked = tempdir()?;
         let berth_config = BerthConfig {
+            trunk_path:             None,
             trunk:                  "release".to_owned(),
             maximum_reservations:   17,
             maximum_ordering_edges: 29,
@@ -970,6 +997,75 @@ mod tests {
             enrollment,
             Enrollment::Enrolled(configuration) if configuration.trunk == "release"
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_trunk_keeps_one_diagnostic_for_each_caller() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let config = BerthConfig {
+            trunk: "bad branch".to_owned(),
+            trunk_path: Some(PathBuf::from("/repo/.claude/config/berth.toml")),
+            ..BerthConfig::default()
+        };
+        let reason = config
+            .repository_trunk()
+            .err()
+            .ok_or("expected an invalid trunk")?;
+        let expected = "Cannot parse the configured trunk branch at /repo/.claude/config/berth.toml: target `bad branch` is not a valid local branch";
+        for verb in [
+            CommandVerb::Init,
+            CommandVerb::Claim,
+            CommandVerb::Integrate,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, &reason);
+            assert_eq!(serde_json::to_value(output)?["message"], expected);
+        }
+        let error = || ConfigError::InvalidTrunk(reason.clone());
+        let ledger = LedgerError::Config(error());
+        for (verb, name) in [
+            (CommandVerb::Release, "release"),
+            (CommandVerb::Resolve, "resolve"),
+        ] {
+            let output = OutputEnvelope::ledger_error(verb, &ledger);
+            assert_eq!(
+                serde_json::to_value(output)?["message"],
+                format!("cargo-berth {name} failed. {expected}")
+            );
+        }
+        let output = ReconcileError::Config(error()).into_output(CommandVerb::Board);
+        assert_eq!(
+            serde_json::to_value(output)?["message"],
+            format!("cargo-berth board failed. {expected}")
+        );
+        let gate = GateError::invalid_trunk(reason);
+        assert_eq!(gate.to_string(), expected);
+        assert!(matches!(gate, GateError::Ledger(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_trunk_names_the_file_that_supplied_it() -> Result<(), Box<dyn std::error::Error>> {
+        let main = tempdir()?;
+        let linked = tempdir()?;
+        for root in [linked.path(), main.path()] {
+            write_configuration(root, "bad branch")?;
+            let Enrollment::Enrolled(config) =
+                BerthConfig::read(&ConfigurationLookup::OwnThenMain {
+                    repository_root:      linked.path(),
+                    main_repository_root: main.path(),
+                })?
+            else {
+                return Err("missing config".into());
+            };
+            assert_eq!(
+                config.repository_trunk(),
+                Err(format!(
+                    "Cannot parse the configured trunk branch at {}: target `bad branch` is not a valid local branch",
+                    BerthConfig::path(root).display()
+                ))
+            );
+        }
         Ok(())
     }
 

@@ -30,10 +30,10 @@ enum RetargetRejection {
 
 /// Reconcile and append a replacement target for one unreleased reservation.
 pub(crate) fn execute(reservation_id: ReservationId, target_argument: &str) -> OutputEnvelope {
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(directory) => directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error);
         },
     };
     let report = match reconcile::reconcile(&invocation_directory, RecoveredBypassReporting::Defer)
@@ -63,16 +63,16 @@ fn execute_after_reconciliation(
             return OutputEnvelope::invalid_input(CommandVerb::Retarget, &reason.to_string());
         },
     };
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(directory) => directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error);
         },
     };
     let context = match WorktreeContext::discover(&invocation_directory) {
         Ok(context) => context,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error);
         },
     };
     let Ok(target_commit) = claim::read_reference(&context, target.reference().as_str()) else {
@@ -84,7 +84,7 @@ fn execute_after_reconciliation(
     let actor = match ledger::resolve_identity(&context) {
         Ok(actor) => actor,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error);
         },
     };
     let ledger = match Ledger::open_from_discovered_worktree(&context) {
@@ -148,7 +148,7 @@ fn execute_after_reconciliation(
             OutputEnvelope::ledger_error(CommandVerb::Retarget, &error)
         },
         Err(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error.to_string())
+            OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error)
         },
     }
 }

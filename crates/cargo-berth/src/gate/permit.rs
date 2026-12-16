@@ -35,6 +35,7 @@ use crate::ledger::ForcedIntegrationReason;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
+use crate::ledger::LedgerError;
 use crate::ledger::LedgerTransactionError;
 use crate::ledger::PendingBypassMarkerId;
 use crate::ledger::SkippedIntegrationHoldSet;
@@ -311,7 +312,7 @@ fn write_pending_marker(
     common_git_directory: &Path,
     action: BypassedAction,
     cause: BypassCause,
-) -> Result<(), std::io::Error> {
+) -> Result<(), LedgerError> {
     let marker = PendingEnvironmentBypass {
         action,
         cause,
@@ -332,7 +333,7 @@ pub(super) fn write_branch_rewrite_marker(
     pairs: Vec<RewriteMapPair>,
     new_tips: Vec<GitObjectId>,
     created_commits: Vec<GitObjectId>,
-) -> Result<(), std::io::Error> {
+) -> Result<(), LedgerError> {
     write_reconciliation_marker(
         common_git_directory,
         &PendingReconciliationMarker::BranchRewrite(PendingBranchRewrite {
@@ -350,30 +351,55 @@ pub(super) fn write_branch_rewrite_marker(
 fn write_reconciliation_marker(
     common_git_directory: &Path,
     marker: &PendingReconciliationMarker,
-) -> Result<(), std::io::Error> {
+) -> Result<(), LedgerError> {
     let marker_path = common_git_directory.join(format!(
         "{PENDING_BYPASS_FILE_PREFIX}{}{PENDING_BYPASS_FILE_SUFFIX}",
         Uuid::now_v7()
     ));
-    let encoded = serde_json::to_vec(&marker).map_err(std::io::Error::other)?;
+    let encoded = serde_json::to_vec(&marker).map_err(|error| {
+        LedgerError::io(
+            "encode the pending marker",
+            &marker_path,
+            std::io::Error::other(error),
+        )
+    })?;
     let mut marker_file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(marker_path)?;
-    marker_file.write_all(&encoded)?;
-    marker_file.write_all(b"\n")?;
-    marker_file.sync_all()?;
-    fs::File::open(common_git_directory)?.sync_all()?;
+        .open(&marker_path)
+        .map_err(LedgerError::io_at(
+            "create the pending marker",
+            &marker_path,
+        ))?;
+    marker_file
+        .write_all(&encoded)
+        .and_then(|()| marker_file.write_all(b"\n"))
+        .map_err(LedgerError::io_at("write the pending marker", &marker_path))?;
+    marker_file
+        .sync_all()
+        .map_err(LedgerError::io_at("sync the pending marker", &marker_path))?;
+    fs::File::open(common_git_directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(LedgerError::io_at(
+            "sync the common Git directory",
+            common_git_directory,
+        ))?;
     Ok(())
 }
 
 /// List decoded rewrite markers independently of environment-bypass reporting.
 pub(crate) fn pending_branch_rewrite_markers(
     common_git_directory: &Path,
-) -> Result<Vec<PendingBranchRewriteMarker>, std::io::Error> {
+) -> Result<Vec<PendingBranchRewriteMarker>, LedgerError> {
     let mut markers = Vec::new();
-    for entry in fs::read_dir(common_git_directory)? {
-        let entry = entry?;
+    for entry in fs::read_dir(common_git_directory).map_err(LedgerError::io_at(
+        "open the directory for rewrite marker discovery",
+        common_git_directory,
+    ))? {
+        let entry = entry.map_err(LedgerError::io_at(
+            "list rewrite markers",
+            common_git_directory,
+        ))?;
         if !is_pending_marker_name(&entry.file_name().to_string_lossy()) {
             continue;
         }
@@ -400,22 +426,34 @@ pub(crate) fn pending_branch_rewrite_markers(
 /// Delete rewrite markers only after their accepted resnapshots are durable.
 pub(crate) fn delete_branch_rewrite_markers(
     markers: &[PendingBranchRewriteMarker],
-) -> Result<(), std::io::Error> {
+) -> Result<(), LedgerError> {
     delete_marker_paths(markers.iter().map(|marker| marker.path.as_path()))
 }
 
 /// Persist completed candidates atomically after the reconciliation append succeeds.
 pub(crate) fn update_branch_rewrite_markers(
     markers: &[PendingBranchRewriteMarker],
-) -> Result<(), std::io::Error> {
+) -> Result<(), LedgerError> {
     for marker in markers {
         let contents = match fs::read(&marker.path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(LedgerError::io(
+                    "read the rewrite marker",
+                    &marker.path,
+                    error,
+                ));
+            },
         };
-        let mut pending_branch_rewrite: PendingBranchRewrite =
-            serde_json::from_slice(&contents).map_err(std::io::Error::other)?;
+        let mut pending_branch_rewrite: PendingBranchRewrite = serde_json::from_slice(&contents)
+            .map_err(|error| {
+                LedgerError::io(
+                    "decode the rewrite marker",
+                    &marker.path,
+                    std::io::Error::other(error),
+                )
+            })?;
         for completed_rewrite_subject in &marker.rewrite.completed_subjects {
             if !pending_branch_rewrite
                 .completed_subjects
@@ -427,9 +465,13 @@ pub(crate) fn update_branch_rewrite_markers(
             }
         }
         let directory = marker.path.parent().ok_or_else(|| {
-            std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "rewrite marker has no parent directory",
+            LedgerError::io(
+                "find the rewrite marker directory",
+                &marker.path,
+                std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "rewrite marker has no parent directory",
+                ),
             )
         })?;
         let temporary_path =
@@ -437,17 +479,42 @@ pub(crate) fn update_branch_rewrite_markers(
         let encoded = serde_json::to_vec(&PendingReconciliationMarker::BranchRewrite(
             pending_branch_rewrite,
         ))
-        .map_err(std::io::Error::other)?;
+        .map_err(|error| {
+            LedgerError::io(
+                "encode the rewrite marker",
+                &marker.path,
+                std::io::Error::other(error),
+            )
+        })?;
         let outcome = (|| {
             let mut file = OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&temporary_path)?;
-            file.write_all(&encoded)?;
-            file.write_all(b"\n")?;
-            file.sync_all()?;
-            fs::rename(&temporary_path, &marker.path)?;
-            fs::File::open(directory)?.sync_all()
+                .open(&temporary_path)
+                .map_err(LedgerError::io_at(
+                    "create the temporary rewrite marker",
+                    &temporary_path,
+                ))?;
+            file.write_all(&encoded)
+                .and_then(|()| file.write_all(b"\n"))
+                .map_err(LedgerError::io_at(
+                    "write the temporary rewrite marker",
+                    &temporary_path,
+                ))?;
+            file.sync_all().map_err(LedgerError::io_at(
+                "sync the temporary rewrite marker",
+                &temporary_path,
+            ))?;
+            fs::rename(&temporary_path, &marker.path).map_err(LedgerError::io_at(
+                "replace the rewrite marker",
+                &marker.path,
+            ))?;
+            fs::File::open(directory)
+                .and_then(|directory| directory.sync_all())
+                .map_err(LedgerError::io_at(
+                    "sync the rewrite marker directory",
+                    directory,
+                ))
         })();
         if outcome.is_err() {
             let _ = fs::remove_file(&temporary_path);
@@ -488,12 +555,18 @@ pub(crate) fn pending_environment_bypass_count(
 pub(crate) fn prepare_pending_bypass_recovery(
     common_git_directory: &Path,
     events: &[JournalEvent],
-) -> Result<PendingBypassRecovery, std::io::Error> {
+) -> Result<PendingBypassRecovery, LedgerError> {
     let mut imports = Vec::new();
     let mut completed_markers = Vec::new();
     let mut unrecorded_occurrences = Vec::new();
-    for entry in fs::read_dir(common_git_directory)? {
-        let entry = entry?;
+    for entry in fs::read_dir(common_git_directory).map_err(LedgerError::io_at(
+        "open the directory for bypass marker recovery",
+        common_git_directory,
+    ))? {
+        let entry = entry.map_err(LedgerError::io_at(
+            "list bypass markers",
+            common_git_directory,
+        ))?;
         let Ok(file_name) = entry.file_name().into_string() else {
             continue;
         };
@@ -561,7 +634,7 @@ pub(crate) fn prepare_pending_bypass_recovery(
 /// Delete only markers whose matching journal operation is already durable.
 pub(crate) fn delete_recovered_bypass_markers(
     recovered_markers: &[RecoveredPendingBypassMarker],
-) -> Result<(), std::io::Error> {
+) -> Result<(), LedgerError> {
     delete_marker_paths(
         recovered_markers
             .iter()
@@ -572,7 +645,7 @@ pub(crate) fn delete_recovered_bypass_markers(
 /// Remove completed markers idempotently and sync each affected directory once.
 fn delete_marker_paths<'path>(
     marker_paths: impl Iterator<Item = &'path Path>,
-) -> Result<(), std::io::Error> {
+) -> Result<(), LedgerError> {
     let mut changed_directories = HashSet::new();
     for marker_path in marker_paths {
         match fs::remove_file(marker_path) {
@@ -582,11 +655,22 @@ fn delete_marker_paths<'path>(
                 }
             },
             Err(error) if error.kind() == ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
+            Err(error) => {
+                return Err(LedgerError::io(
+                    "remove the pending marker",
+                    marker_path,
+                    error,
+                ));
+            },
         }
     }
     for changed_directory in changed_directories {
-        fs::File::open(changed_directory)?.sync_all()?;
+        fs::File::open(&changed_directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(LedgerError::io_at(
+                "sync the pending marker directory",
+                &changed_directory,
+            ))?;
     }
     Ok(())
 }

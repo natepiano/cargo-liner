@@ -30,6 +30,7 @@ use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger;
+use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::CommittedActionValidation;
 use crate::ledger::CoordinationRunMarkerRemoval;
 use crate::ledger::IntegrationTarget;
@@ -54,7 +55,7 @@ use crate::output::CheckpointOwnershipPath;
 use crate::output::CommandVerb;
 use crate::output::CoordinationRunMarkerRetirement;
 use crate::output::OutputEnvelope;
-use crate::output::ReleasePayload;
+use crate::output::PendingPathsUnavailableCause;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
@@ -121,10 +122,10 @@ enum ReleaseLifecycleAdmission {
 
 /// Execute the release lifecycle operation and map every failure to the public envelope.
 pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error);
         },
     };
     let reconciliation = if matches!(
@@ -162,12 +163,12 @@ fn release_reconciled_request(
             reconciliation_report
                 .alerts
                 .retain(|alert| alert.reservation_id() != release_request.reservation_id);
-            return OutputEnvelope::released(ReleasePayload::Released {
-                reservation_id:              release_request.reservation_id,
-                disposition:                 settlement.disposition.clone(),
-                marker:                      CoordinationRunMarkerRetirement::AlreadyAbsent,
-                session_mapping_publication: reconciliation_report.session_mapping_publication,
-            })
+            return OutputEnvelope::released(
+                release_request.reservation_id,
+                settlement.disposition.clone(),
+                CoordinationRunMarkerRetirement::AlreadyAbsent,
+                reconciliation_report.session_mapping_publication,
+            )
             .with_alerts(reconciliation_report.alerts);
         }
     }
@@ -200,10 +201,10 @@ fn release_reconciled_request(
         })
         && reconciliation_report.cover_is_missing(release_request.reservation_id)
     {
-        return OutputEnvelope::released(ReleasePayload::TargetUncovered {
-            reservation_id: release_request.reservation_id,
-            target:         target.clone(),
-        })
+        return OutputEnvelope::release_target_uncovered(
+            release_request.reservation_id,
+            target.clone(),
+        )
         .with_alerts(reconciliation_report.alerts);
     }
     // Already settled reservations still report a changed proof without another lifecycle edit.
@@ -221,11 +222,11 @@ fn release_reconciled_request(
             .iter()
             .find(|evidence| evidence.reservation_id == release_request.reservation_id)
     {
-        return OutputEnvelope::released(ReleasePayload::EvidenceRevalidated {
-            reservation_id: release_request.reservation_id,
-            evidence:       evidence.status.clone(),
-            marker:         CoordinationRunMarkerRetirement::AlreadyAbsent,
-        })
+        return OutputEnvelope::release_evidence_revalidated(
+            release_request.reservation_id,
+            evidence.status.clone(),
+            CoordinationRunMarkerRetirement::AlreadyAbsent,
+        )
         .with_alerts(reconciliation_report.alerts);
     }
     let release_result = match execute_release(
@@ -239,13 +240,13 @@ fn release_reconciled_request(
         result => result,
     };
     let output_envelope = match release_result {
-        Ok(Enrollment::Enrolled(release_payload)) => {
-            if matches!(&release_payload, ReleasePayload::Released { .. }) {
+        Ok(Enrollment::Enrolled(release_output)) => {
+            if release_output.records_release() {
                 reconciliation_report
                     .alerts
                     .retain(|alert| alert.reservation_id() != release_request.reservation_id);
             }
-            OutputEnvelope::released(release_payload)
+            release_output
         },
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
@@ -294,7 +295,7 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                 OutputEnvelope::ledger_error(CommandVerb::Release, &error)
             },
             error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-                OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error.to_string())
+                OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error)
             },
         },
         ReleaseError::Config(error) => {
@@ -304,7 +305,7 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
         ReleaseError::ReservationReplay(error) => {
             OutputEnvelope::replay_failure(CommandVerb::Release, &error)
         },
-        error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error.to_string()),
+        error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error),
     }
 }
 
@@ -378,8 +379,8 @@ fn checkpoint_recovery_command(
 fn execute_release(
     release_request: &ReleaseRequest,
     lifecycle_admission: ReleaseLifecycleAdmission,
-) -> Result<Enrollment<ReleasePayload>, ReleaseError> {
-    let invocation_directory = std::env::current_dir()?;
+) -> Result<Enrollment<OutputEnvelope>, ReleaseError> {
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let berth_config = match BerthConfig::read(&worktree_context.configuration_lookup())? {
         Enrollment::Enrolled(berth_config) => berth_config,
@@ -392,12 +393,9 @@ fn execute_release(
         },
     };
     let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
-    let repository_trunk = berth_config.repository_trunk().map_err(|reason| {
-        ReleaseError::Config(ConfigError::InvalidValue {
-            key:   "trunk".to_owned(),
-            value: reason,
-        })
-    })?;
+    let repository_trunk = berth_config
+        .repository_trunk()
+        .map_err(ConfigError::InvalidTrunk)?;
     if lifecycle_admission == ReleaseLifecycleAdmission::ActiveCheckpointOnly {
         let worktree_identity = ledger::worktree_identity(
             worktree_context.administrative_directory(),
@@ -447,7 +445,7 @@ fn execute_release(
             output,
             session_mapping_publication,
         } => Ok(Enrollment::Enrolled(
-            output.into_payload(session_mapping_publication),
+            output.into_output(session_mapping_publication),
         )),
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::UnknownReservation) => Err(
             ReleaseError::UnknownReservation(release_request.reservation_id),
@@ -661,7 +659,7 @@ fn kept_work_tip(
 
 fn explicit_release_output(request: &ReleaseRequest) -> OutputEnvelope {
     match execute_release(request, ReleaseLifecycleAdmission::AnyRetainedLifecycle) {
-        Ok(Enrollment::Enrolled(payload)) => OutputEnvelope::released(payload),
+        Ok(Enrollment::Enrolled(output)) => output,
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Release, &expected_configuration_path),
@@ -798,7 +796,10 @@ fn checkpoint_operation(
             reservation_id,
             protected_tip: protected_tip.clone(),
             trunk_oid,
-            pending_paths: ReleasePendingPaths::from(release_repository_context.merge_extent),
+            pending_paths: ReleasePendingPaths::from_extent(
+                release_repository_context.merge_extent,
+                reservation.worktree_root(),
+            ),
         },
         reservation_id,
         protected_tip,
@@ -1060,7 +1061,10 @@ fn resnapshot_operation(
             },
         },
         ReleasePayloadSeed::Resnapshotted {
-            pending_paths: ReleasePendingPaths::from(release_repository_context.merge_extent),
+            pending_paths: ReleasePendingPaths::from_extent(
+                release_repository_context.merge_extent,
+                reservation.worktree_root(),
+            ),
             reservation_id,
             protected_tip: replacement_tip.clone(),
             trunk_oid: current_trunk.clone(),
@@ -1370,12 +1374,12 @@ struct ReleasePayloadPreparation {
 }
 
 impl ReleasePayloadPreparation {
-    fn into_payload(
+    fn into_output(
         self,
         session_mapping_publication: SessionIdentityMappingPublication,
-    ) -> ReleasePayload {
+    ) -> OutputEnvelope {
         self.payload_seed
-            .into_payload(self.marker, session_mapping_publication)
+            .into_output(self.marker, session_mapping_publication)
     }
 }
 
@@ -1384,11 +1388,14 @@ enum ReleasePendingPaths {
     /// An observed empty extent has no pending paths; a protected extent names every path.
     Observed(Vec<ReservationScopePath>),
     /// An acquisition declaration or retained observation cannot describe current pending work.
-    Unavailable,
+    Unavailable {
+        worktree_root: CanonicalWorktreeRoot,
+        cause:         PendingPathsUnavailableCause,
+    },
 }
 
-impl From<&MergeExtent> for ReleasePendingPaths {
-    fn from(extent: &MergeExtent) -> Self {
+impl ReleasePendingPaths {
+    fn from_extent(extent: &MergeExtent, worktree_root: &CanonicalWorktreeRoot) -> Self {
         match extent {
             MergeExtent::Protected { scopes, .. } => Self::Observed(
                 scopes
@@ -1398,7 +1405,16 @@ impl From<&MergeExtent> for ReleasePendingPaths {
                     .collect(),
             ),
             MergeExtent::Empty { .. } => Self::Observed(Vec::new()),
-            MergeExtent::NotDerived { .. } | MergeExtent::Unavailable { .. } => Self::Unavailable,
+            MergeExtent::NotDerived { .. } => Self::Unavailable {
+                worktree_root: worktree_root.clone(),
+                cause:         PendingPathsUnavailableCause::MergeExtentNotDerived,
+            },
+            MergeExtent::Unavailable { failure, .. } => Self::Unavailable {
+                worktree_root: worktree_root.clone(),
+                cause:         PendingPathsUnavailableCause::MergeExtentObservationFailed {
+                    failure: failure.clone(),
+                },
+            },
         }
     }
 }
@@ -1436,43 +1452,44 @@ enum ReleasePayloadSeed {
 }
 
 impl ReleasePayloadSeed {
-    fn into_payload(
+    fn into_output(
         self,
         marker: CoordinationRunMarkerRetirement,
         session_mapping_publication: SessionIdentityMappingPublication,
-    ) -> ReleasePayload {
+    ) -> OutputEnvelope {
         match self {
             Self::Outstanding {
                 reservation_id,
                 pending_paths,
-            } => ReleasePayload::Outstanding {
-                reservation_id,
-                pending_paths,
-                marker,
-            },
+            } => OutputEnvelope::release_outstanding(reservation_id, pending_paths, marker),
             Self::Checkpointed {
                 reservation_id,
                 protected_tip,
                 trunk_oid,
                 pending_paths,
             } => match pending_paths {
-                ReleasePendingPaths::Observed(pending_paths) => ReleasePayload::Checkpointed {
-                    reservation_id,
-                    protected_tip,
-                    trunk_oid,
-                    pending_paths,
-                    marker,
-                    session_mapping_publication,
-                },
-                ReleasePendingPaths::Unavailable => {
-                    ReleasePayload::CheckpointedPendingPathsUnavailable {
+                ReleasePendingPaths::Observed(pending_paths) => {
+                    OutputEnvelope::release_checkpointed(
+                        pending_paths,
                         reservation_id,
                         protected_tip,
                         trunk_oid,
                         marker,
                         session_mapping_publication,
-                    }
+                    )
                 },
+                ReleasePendingPaths::Unavailable {
+                    worktree_root,
+                    cause,
+                } => OutputEnvelope::checkpointed_without_pending_paths(
+                    reservation_id,
+                    protected_tip,
+                    trunk_oid,
+                    marker,
+                    session_mapping_publication,
+                    &worktree_root,
+                    &cause,
+                ),
             },
             Self::Resnapshotted {
                 pending_paths,
@@ -1480,48 +1497,45 @@ impl ReleasePayloadSeed {
                 protected_tip,
                 trunk_oid,
             } => match pending_paths {
-                ReleasePendingPaths::Observed(pending_paths) => ReleasePayload::Resnapshotted {
-                    pending_paths,
-                    reservation_id,
-                    protected_tip,
-                    trunk_oid,
-                    marker,
-                },
-                ReleasePendingPaths::Unavailable => {
-                    ReleasePayload::ResnapshottedPendingPathsUnavailable {
+                ReleasePendingPaths::Observed(pending_paths) => {
+                    OutputEnvelope::release_resnapshotted(
+                        pending_paths,
                         reservation_id,
                         protected_tip,
                         trunk_oid,
                         marker,
-                    }
+                    )
                 },
+                ReleasePendingPaths::Unavailable {
+                    worktree_root,
+                    cause,
+                } => OutputEnvelope::resnapshotted_without_pending_paths(
+                    reservation_id,
+                    protected_tip,
+                    trunk_oid,
+                    marker,
+                    &worktree_root,
+                    &cause,
+                ),
             },
             Self::EvidenceRevalidated {
                 reservation_id,
                 evidence,
-            } => ReleasePayload::EvidenceRevalidated {
-                reservation_id,
-                evidence,
-                marker,
-            },
+            } => OutputEnvelope::release_evidence_revalidated(reservation_id, evidence, marker),
             Self::AlreadySettled {
                 reservation_id,
                 disposition,
                 evidence,
-            } => ReleasePayload::AlreadySettled {
-                reservation_id,
-                disposition,
-                evidence,
-            },
+            } => OutputEnvelope::release_already_settled(reservation_id, disposition, evidence),
             Self::Released {
                 reservation_id,
                 disposition,
-            } => ReleasePayload::Released {
+            } => OutputEnvelope::released(
                 reservation_id,
                 disposition,
                 marker,
                 session_mapping_publication,
-            },
+            ),
         }
     }
 }
@@ -1580,7 +1594,6 @@ enum ReleaseRejection {
 
 #[derive(Debug)]
 enum ReleaseError {
-    Io(std::io::Error),
     Config(ConfigError),
     Git(GitError),
     Ledger(LedgerError),
@@ -1601,7 +1614,6 @@ enum ReleaseError {
 impl Display for ReleaseError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "release I/O failed: {error}"),
             Self::Config(error) => error.fmt(formatter),
             Self::Git(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
@@ -1683,10 +1695,8 @@ impl Display for ReleaseError {
                 },
                 CheckpointRefusal::UnavailableEvidence(evidence) => write!(
                     formatter,
-                    "Cannot {} {} for reservation {reservation_id}: {}. The reservation remains active.",
-                    evidence.step.action(),
-                    evidence.subject,
-                    evidence.diagnostic,
+                    "{} for reservation {reservation_id}: {}. The reservation remains active.",
+                    evidence.opening, evidence.diagnostic,
                 ),
                 CheckpointRefusal::UnsupportedGit { version } => write!(
                     formatter,
@@ -1702,10 +1712,6 @@ impl Display for ReleaseError {
 }
 
 impl std::error::Error for ReleaseError {}
-
-impl From<std::io::Error> for ReleaseError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
-}
 
 impl From<ConfigError> for ReleaseError {
     fn from(error: ConfigError) -> Self { Self::Config(error) }
@@ -1741,6 +1747,7 @@ mod tests {
     use super::resnapshot_paths_are_owned;
     use super::revalidate_integrated_evidence;
     use crate::git::CheckpointEvidenceStep;
+    use crate::git::CheckpointRefusal;
     use crate::git::Reachability;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
@@ -1748,7 +1755,6 @@ mod tests {
     use crate::ledger::JournalOperation;
     use crate::ledger::ReleaseSource;
     use crate::output::CoordinationRunMarkerRetirement;
-    use crate::output::OutputEnvelope;
     use crate::reservation::IntegrationEvidenceStatus;
     use crate::reservation::IntegrationProof;
     use crate::reservation::IntegrationWitness;
@@ -1756,6 +1762,7 @@ mod tests {
     use crate::reservation::ProtectedReservationTip;
     use crate::reservation::ReleaseDisposition;
     use crate::reservation::RewrittenIntegrationTrunkCommit;
+    use crate::scope::PathCase;
     use crate::session::SessionIdentityMappingPublication;
 
     #[test]
@@ -1896,13 +1903,31 @@ mod tests {
         "git merge-tree failed: missing object",
         "Cannot replay merge tip with parents A and B"
     );
-    checkpoint_evidence_message!(
-        checkpoint_path_case_message,
-        PathCase,
-        "/repo/.git/config",
-        "invalid core.ignoreCase Boolean value: unknown",
-        "Cannot read the path case policy in /repo/.git/config"
-    );
+
+    #[test]
+    fn checkpoint_path_case_message() -> Result<(), Box<dyn Error>> {
+        let common = tempfile::tempdir()?;
+        let path = common.path().join("config");
+        std::fs::write(&path, "[core]\nignoreCase = unknown\n")?;
+        let error = PathCase::read(common.path())
+            .err()
+            .ok_or("expected a parse failure")?;
+        let reservation_id = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            reservation_id,
+            target: IntegrationTarget::from_branch_argument("main")?,
+            refusal: CheckpointRefusal::path_case(&error),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot parse the Git path-case policy at {} for reservation {reservation_id}: invalid core.ignoreCase Boolean value: unknown. The reservation remains active.",
+                path.display()
+            )
+        );
+        Ok(())
+    }
+
     checkpoint_evidence_message!(
         checkpoint_path_scope_message,
         PathScope,
@@ -1968,45 +1993,114 @@ mod tests {
                 "status": "unavailable", "retained_evidence": retained, "failure": "git unavailable",
             })
         };
-        for (extent, expected_paths) in [
-            (declaration.clone(), Value::Null),
-            (unavailable(declaration), Value::Null),
-            (unavailable(protected.clone()), Value::Null),
-            (unavailable(empty.clone()), Value::Null),
-            (empty, serde_json::json!([])),
-            (protected, serde_json::json!(["pending.rs"])),
+        for (extent, expected_paths, expected_cause) in [
+            (
+                declaration.clone(),
+                Value::Null,
+                "the ledger has no merge extent observation",
+            ),
+            (
+                unavailable(declaration),
+                Value::Null,
+                "the merge extent observation failed: git unavailable",
+            ),
+            (
+                unavailable(protected.clone()),
+                Value::Null,
+                "the merge extent observation failed: git unavailable",
+            ),
+            (
+                unavailable(empty.clone()),
+                Value::Null,
+                "the merge extent observation failed: git unavailable",
+            ),
+            (empty, serde_json::json!([]), ""),
+            (protected, serde_json::json!(["pending.rs"]), ""),
         ] {
             let extent: MergeExtent = serde_json::from_value(extent)?;
-            let payload = ReleasePayloadSeed::Checkpointed {
-                reservation_id: ReservationId::new(),
-                protected_tip:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse()?,
-                trunk_oid:      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?,
-                pending_paths:  ReleasePendingPaths::from(&extent),
+            let reservation_id = ReservationId::new();
+            let output = ReleasePayloadSeed::Checkpointed {
+                reservation_id,
+                protected_tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse()?,
+                trunk_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?,
+                pending_paths: ReleasePendingPaths::from_extent(&extent, &"/repo/phase".parse()?),
             }
-            .into_payload(
+            .into_output(
                 CoordinationRunMarkerRetirement::AlreadyAbsent,
                 SessionIdentityMappingPublication::Published,
             );
-            let envelope = serde_json::to_value(OutputEnvelope::released(payload))?;
+            let envelope = serde_json::to_value(output)?;
             let data = &envelope["payload"]["data"];
             assert_eq!(envelope["status"], "outstanding");
             assert_eq!(data["pending_paths"], expected_paths);
             if expected_paths.is_null() {
                 assert_eq!(data["status"], "checkpointed_pending_paths_unavailable");
                 assert!(data.get("pending_paths").is_none());
-                assert!(
-                    envelope["message"]
-                        .as_str()
-                        .is_some_and(|message| message.ends_with("; pending paths unavailable."))
+                assert_eq!(
+                    envelope["message"],
+                    format!(
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}."
+                    )
                 );
             } else {
                 assert_eq!(data["status"], "checkpointed");
-                assert!(
-                    !envelope["message"]
-                        .as_str()
-                        .is_some_and(|message| message.contains("unavailable"))
+                let suffix = if expected_paths == serde_json::json!([]) {
+                    "."
+                } else {
+                    "; pending paths: pending.rs."
+                };
+                assert_eq!(
+                    envelope["message"],
+                    format!(
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix}"
+                    )
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resnapshot_message_names_why_pending_paths_are_unavailable() -> Result<(), Box<dyn Error>> {
+        let declaration = serde_json::json!({
+            "status": "not_derived",
+            "protection": [{"kind": "file", "path": "pending.rs"}],
+        });
+        let unavailable = serde_json::json!({
+            "status": "unavailable",
+            "retained_evidence": declaration,
+            "failure": "Git could not compare /repo/phase with the integration target",
+        });
+        for (extent, expected_cause) in [
+            (declaration, "the ledger has no merge extent observation"),
+            (
+                unavailable,
+                "the merge extent observation failed: Git could not compare /repo/phase with the integration target",
+            ),
+        ] {
+            let extent: MergeExtent = serde_json::from_value(extent)?;
+            let reservation_id = ReservationId::new();
+            let output = ReleasePayloadSeed::Resnapshotted {
+                reservation_id,
+                protected_tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse()?,
+                trunk_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?,
+                pending_paths: ReleasePendingPaths::from_extent(&extent, &"/repo/phase".parse()?),
+            }
+            .into_output(
+                CoordinationRunMarkerRetirement::AlreadyAbsent,
+                SessionIdentityMappingPublication::Published,
+            );
+            let envelope = serde_json::to_value(output)?;
+            assert_eq!(envelope["status"], "outstanding");
+            let data = &envelope["payload"]["data"];
+            assert_eq!(data["status"], "resnapshotted_pending_paths_unavailable");
+            assert!(data.get("pending_paths").is_none());
+            assert_eq!(
+                envelope["message"],
+                format!(
+                    "Reservation {reservation_id} now retains protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}."
+                )
+            );
         }
         Ok(())
     }

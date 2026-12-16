@@ -107,6 +107,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Every command that reads the repository trunk names the configuration file if the branch name is invalid.
+
+- Session mapping errors name the failed operation and the file. A failed replacement names the destination.
+
+- Ledger I/O errors name the operation, path and cause. Ledger failure messages name the command and show the source error.
+
 - A plan doc edit no longer makes a second ordinary reservation that holds only the plan. In a worktree with an active phase reservation, the edit joins that reservation. With no active phase, the edit takes an exact-path plan hold. The hold keeps the overlap checks against other worktrees. Drift does not select it for a phase, and reconciliation releases it after Git shows the plan change is integrated. A later phase that edits the held plan widens its own reservation and releases the hold in one transaction.
 
 - Drift no longer widens a phase's reservation with paths introduced by a sibling phase's checkpoint commit while that sibling is outstanding.
@@ -122,7 +128,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Incursion classification excludes commits already reachable from the integration target or its locally available upstream. An answered working-tree write stays answered when first committed; a further entering commit reopens it. Resolved paths retain commit-based coverage as holders grow, and reopen only for new entering commits; older incidents keep their original holder-based coverage.
 
 - `init` excludes `.claude/config/berth.toml` through the common Git `info/exclude` in every worktree, so a clean initialization leaves no untracked `.claude/` entry. Re-running `init` repairs older repositories without duplicating an existing exclude entry; tracked configurations remain visible.
-- A release that replaces its checkpoint without a current merge extent reports pending paths unavailable, omits `pending_paths`, and stays outstanding instead of reporting an empty list.
+- A checkpoint or resnapshot without a current merge extent names the holder worktree path and the cause. The release stays outstanding and omits `pending_paths`.
 
 - An orphan whose protected tip or scoped work reached trunk again suggests verifying the resolved trunk commit. Unlanded work keeps its unproven recovery alert; an unavailable checkout still prevents automatic settlement.
 

@@ -139,7 +139,7 @@ fn assert_ledger_unreadable_instruction(envelope: &Value, block: &Value) -> Test
             "{scenario} should head its detail with a separate summary: summary={summary:?} detail={detail:?}"
         )));
     }
-    if detail.contains("The reservation ledger could not be read") {
+    if detail.contains("cargo-berth check failed. journal replay failed:") {
         return Ok(());
     }
     Err(failure(format!(

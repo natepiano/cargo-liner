@@ -118,7 +118,7 @@ pub(crate) fn execute(
         Err(error) => {
             return BoardDisplayOutcome::FactsUnavailable(OutputEnvelope::ledger_unreadable(
                 CommandVerb::Board,
-                &error.to_string(),
+                &error,
             ));
         },
     };
@@ -184,7 +184,7 @@ fn execute_complete_board(
         Err(error) => {
             return BoardDisplayOutcome::FactsUnavailable(OutputEnvelope::ledger_unreadable(
                 CommandVerb::Board,
-                &error.to_string(),
+                &error,
             ));
         },
     };
@@ -274,7 +274,7 @@ fn execute_reservation_lifecycle(
         ),
         Err(error) => BoardDisplayOutcome::FactsUnavailable(OutputEnvelope::ledger_unreadable(
             CommandVerb::Board,
-            &error.to_string(),
+            &error,
         )),
     }
 }

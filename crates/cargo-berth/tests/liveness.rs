@@ -102,7 +102,8 @@ mod lock_contention;
 mod timing;
 
 #[cfg(unix)]
-#[cfg(not(target_os = "macos"))]
+use std::ffi::OsStr;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 pub use std::os::unix::fs::PermissionsExt;
 pub use std::os::unix::fs::symlink;
@@ -1361,7 +1362,7 @@ fn journal_from_another_repository_is_rejected_before_projection_repair() {
     assert_eq!(
         json_output(&refused)["message"],
         format!(
-            "The reservation ledger could not be read: journal records repository instance {}, but \
+            "cargo-berth check failed. journal records repository instance {}, but \
              the ledger expects {}",
             recorded_id.trim(),
             expected_id.trim()
@@ -2403,15 +2404,12 @@ fn checkpoint_free_integration_accepts_a_clean_live_holder() {
     enum LiveHolderState {
         RecordedHead,
         LaterMergedHead,
-        #[cfg(not(target_os = "macos"))]
-        UntrackedNonUtf8Path,
+        StagedNonUtf8Path,
     }
 
     for state in [
         LiveHolderState::RecordedHead,
-        // The macOS filesystem requires UTF-8 names.
-        #[cfg(not(target_os = "macos"))]
-        LiveHolderState::UntrackedNonUtf8Path,
+        LiveHolderState::StagedNonUtf8Path,
         LiveHolderState::LaterMergedHead,
     ] {
         let repository = CLEAN_MERGED_HOLDER.instantiate();
@@ -2434,11 +2432,21 @@ fn checkpoint_free_integration_accepts_a_clean_live_holder() {
                 GIT.run_without_hooks(&history.holder, ["commit", "--quiet", "-m", "later work"]);
                 GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "absent-holder"]);
             },
-            #[cfg(not(target_os = "macos"))]
-            LiveHolderState::UntrackedNonUtf8Path => {
-                let path = std::ffi::OsStr::from_bytes(b"outside-scope-\xff");
-                fs::write(history.holder.join(path), "untracked work\n")
+            LiveHolderState::StagedNonUtf8Path => {
+                fs::write(history.holder.join("outside-scope"), "untracked work\n")
                     .expect("untracked file should write");
+                let blob = git_stdout(&history.holder, &["hash-object", "-w", "outside-scope"]);
+                GIT.run(
+                    &history.holder,
+                    [
+                        OsStr::new("update-index"),
+                        OsStr::new("--add"),
+                        OsStr::new("--cacheinfo"),
+                        OsStr::new("100644"),
+                        OsStr::new(&blob),
+                        OsStr::from_bytes(b"outside-scope-\xff"),
+                    ],
+                );
             },
         }
 
