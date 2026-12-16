@@ -26,7 +26,7 @@ use crate::word_syntax;
 
 pub(super) enum EditProof<'a> {
     Applied(CommentPlan<'a>),
-    InlineModule,
+    InlineModule { parent_modules: Vec<String> },
     Unchanged,
 }
 
@@ -196,7 +196,12 @@ fn inline_module_edit<'a>(
             return Err(EditRefusal);
         }
     }
-    Ok(EditProof::InlineModule)
+    let modules = word_syntax::inline_modules(&before.words, &starts);
+    let parent_modules = word_syntax::enclosing(&modules, declaration)
+        .into_iter()
+        .map(|module| module.name)
+        .collect();
+    Ok(EditProof::InlineModule { parent_modules })
 }
 
 fn visible_positions(

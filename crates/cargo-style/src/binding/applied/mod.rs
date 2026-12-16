@@ -40,7 +40,9 @@ impl AppliedCompanions<'_> {
                 .checks
                 .iter()
                 .filter_map(|(rename, outcome)| match outcome {
-                    BindingOutcome::Applied => Some(rename.names()),
+                    BindingOutcome::Applied | BindingOutcome::InlineModule { .. } => {
+                        Some(rename.names())
+                    },
                     _ => None,
                 })
         })
@@ -50,6 +52,7 @@ impl AppliedCompanions<'_> {
 #[derive(Clone)]
 pub(crate) enum BindingOutcome {
     Applied,
+    InlineModule { parent_modules: Vec<String> },
     Unchanged,
     Unchecked,
     Blocked(OuterBinding),
@@ -119,8 +122,11 @@ impl BindingProof {
                         BindingOutcome::Unproved(policy.missing_flag()?)
                     },
                     Presence::Clear => match edits.get(&key) {
-                        Some(Ok(EditProof::Applied(_) | EditProof::InlineModule)) => {
-                            BindingOutcome::Applied
+                        Some(Ok(EditProof::Applied(_))) => BindingOutcome::Applied,
+                        Some(Ok(EditProof::InlineModule { parent_modules })) => {
+                            BindingOutcome::InlineModule {
+                                parent_modules: parent_modules.clone(),
+                            }
                         },
                         Some(Ok(EditProof::Unchanged)) => BindingOutcome::Unchanged,
                         _ => BindingOutcome::Unchecked,
@@ -171,7 +177,10 @@ mod tests {
     #[test]
     fn proves_a_bare_inline_module_rename() -> Result<(), MissingPolicyFlag> {
         let outcome = inline_module_outcome(MODULE.replace("crates_io_tests", "tests"))?;
-        assert!(matches!(outcome, BindingOutcome::Applied));
+        assert!(matches!(
+            outcome,
+            BindingOutcome::InlineModule { parent_modules } if parent_modules.is_empty()
+        ));
         Ok(())
     }
 

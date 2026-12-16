@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use super::AppliedError;
+use super::InlineModulePair;
+use super::InlineModuleRename;
 use super::RenameApplied;
 use super::file;
 use super::qualified;
@@ -22,6 +24,7 @@ use crate::ledger_read::FindingEdit;
 use crate::ledger_read::HeldRename;
 use crate::rename_admission::OwnedRename;
 use crate::rename_admission::PolicyInput;
+use crate::rename_classifiers;
 use crate::rename_classifiers::RenameIntent;
 
 /// One cache per reply. The target is fixed by the ledger snapshot.
@@ -96,6 +99,30 @@ impl AppliedReader {
         };
         let outcome = match proof.check(rename) {
             BindingOutcome::Applied => RenameApplied::AppliedInCode,
+            BindingOutcome::InlineModule { parent_modules } => {
+                let (qualifier, parent) =
+                    if let Some((parent, ancestors)) = parent_modules.split_last() {
+                        (ancestors.to_vec(), parent.clone())
+                    } else {
+                        let parent = match rename_classifiers::filename(path) {
+                            "lib.rs" | "main.rs" => "crate",
+                            _ => rename_classifiers::module_name(path),
+                        };
+                        (Vec::new(), parent.to_owned())
+                    };
+                let (old, new) = rename.names();
+                RenameApplied::AppliedInlineModule {
+                    inline_module: InlineModuleRename {
+                        pair: InlineModulePair {
+                            qualifier,
+                            parent,
+                            old: old.to_owned(),
+                            new: new.to_owned(),
+                        },
+                        parent_modules,
+                    },
+                }
+            },
             BindingOutcome::Unchanged => RenameApplied::NotApplied {
                 path: path.to_owned(),
             },
@@ -142,5 +169,110 @@ pub(crate) fn applied_at(
         RenameIntent::Binding | RenameIntent::OtherKind => Ok(RenameApplied::NoAppliedCheck {
             kind: edit.kind.as_str().to_owned(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+    use std::path::Path;
+
+    use cargo_berth_test_support::fixture_git_command;
+    use cargo_berth_test_support::fixture_tempdir;
+    use serde_json::json;
+
+    use super::AppliedReader;
+    use crate::applied_tickets::TicketComparison;
+    use crate::applied_tickets::TicketRename;
+    use crate::finding_source::FindingSource;
+    use crate::rename_admission::BindingRename;
+    use crate::rename_admission::OwnedRename;
+    use crate::rename_admission::PolicyInput;
+
+    const PATH: &str = "crates_io.rs";
+    const MODULE: &str = "#[cfg(test)]\nmod crates_io_tests { pub fn run() {} }\n\
+        fn check() { self::crates_io_tests::run(); }\n";
+    const RENAME: BindingRename<'_> = BindingRename {
+        line: 2,
+        text: "mod crates_io_tests { pub fn run() {} }",
+        old:  "crates_io_tests",
+        new:  "tests",
+    };
+
+    #[test]
+    fn applied_reader_returns_inline_module_rename_detail() -> Result<(), Box<dyn Error>> {
+        let fixture = fixture_tempdir("cargo-style-inline-module-proof-");
+        let repo = fixture.path();
+        let _ = git(repo, &["init", "-q"])?;
+        let base = commit(repo, MODULE)?;
+        let target = commit(repo, &MODULE.replace(RENAME.old, RENAME.new))?;
+        let ticket = TicketComparison {
+            id: "1".to_owned(),
+            base,
+            members: vec![TicketRename {
+                kind:   "rename".to_owned(),
+                before: RENAME.old.to_owned(),
+                after:  RENAME.new.to_owned(),
+                line:   RENAME.line,
+                text:   RENAME.text.to_owned(),
+            }],
+        };
+        let mut source = FindingSource::open(repo)?;
+        let mut reader = AppliedReader::default();
+        let reading = reader.binding_check(
+            &ticket,
+            PATH,
+            &target,
+            &OwnedRename::from(&RENAME),
+            &mut source,
+            &PolicyInput::ErrorOnMissingFlag,
+        )?;
+        assert_eq!(
+            serde_json::to_value(reading.outcome)?,
+            json!({
+                "status": "applied_in_code",
+                "inline_module": {
+                    "pair": {
+                        "qualifier": [],
+                        "parent": "crates_io",
+                        "old": RENAME.old,
+                        "new": RENAME.new
+                    },
+                    "parent_modules": []
+                }
+            }),
+        );
+        Ok(())
+    }
+
+    fn commit(repo: &Path, source: &str) -> Result<String, Box<dyn Error>> {
+        fs::write(repo.join(PATH), source)?;
+        let _ = git(repo, &["add", PATH])?;
+        let _ = git(repo, &["commit", "-qm", "Record fixture module"])?;
+        git(repo, &["rev-parse", "HEAD"])
+    }
+
+    fn git(repo: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
+        let output = fixture_git_command()
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args([
+                "-c",
+                "user.name=Style Fixture",
+                "-c",
+                "user.email=style@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(arguments)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 }
