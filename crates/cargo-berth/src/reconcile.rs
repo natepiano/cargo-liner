@@ -6679,7 +6679,10 @@ mod tests {
         assert_shared_checkpoint_preserves_siblings(4)
     }
 
-    fn fixture_git(root: &Path, arguments: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
+    fn fixture_git(
+        root: &Path,
+        arguments: &[impl AsRef<OsStr>],
+    ) -> Result<String, Box<dyn std::error::Error>> {
         let output = cargo_berth_test_support::fixture_git_command()
             .args(arguments)
             .current_dir(root)
@@ -6749,9 +6752,20 @@ mod tests {
             assert_eq!(diagnostic, [] as [u8; 0]);
         }
 
-        let invalid_path = OsStr::from_bytes(b"bad\xff.rs");
-        std::fs::write(root.join(invalid_path), "unreadable path\n")?;
-        fixture_git(root, &["add", "--all"])?;
+        // Keep the invalid name in Git because APFS requires UTF-8 names.
+        std::fs::write(root.join("bad.rs"), "unreadable path\n")?;
+        let blob = fixture_git(root, &["hash-object", "-w", "bad.rs"])?;
+        fixture_git(
+            root,
+            &[
+                OsStr::new("update-index"),
+                OsStr::new("--add"),
+                OsStr::new("--cacheinfo"),
+                OsStr::new("100644"),
+                OsStr::new(&blob),
+                OsStr::from_bytes(b"bad\xff.rs"),
+            ],
+        )?;
         fixture_git(root, &["commit", "--quiet", "-m", "add invalid path"])?;
         let invalid_head = fixture_git(root, &["rev-parse", "HEAD"])?.parse()?;
         let reservations = RetainedReservationSet::replay(&[claim, later_claim(&checkpoint)?])?;
