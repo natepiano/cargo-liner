@@ -1448,6 +1448,54 @@ fn foreign_administrative_directory_is_refused_without_sweeping_its_marker() {
 }
 
 #[test]
+fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let id = reservation_id(&run_berth(
+        root,
+        &["claim", "file:held", "--run", FIRST_RUN, "--json"],
+    ));
+    let tip = git_stdout(root, &["rev-parse", "HEAD"]);
+    let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+    let lock = root.join(".git").join(format!("{reference}.lock"));
+    fs::write(&lock, "").expect("block the ref deletion");
+    let release = run_berth(
+        root,
+        &[
+            "release",
+            &id,
+            "--abandon",
+            "--why",
+            "discard work",
+            "--json",
+        ],
+    );
+    assert_success(&release);
+    let notice = String::from_utf8_lossy(&release.stderr);
+    let diagnostic = notice
+        .split_once(": ")
+        .expect("Git diagnostic")
+        .1
+        .strip_suffix(". The next reconciliation will retry the deletion.\n")
+        .expect("retry notice");
+    let canonical = root.canonicalize().expect("resolve the repository root");
+    assert_eq!(
+        notice,
+        format!(
+            "Cannot remove the recorded HEAD reference {reference} at {}: {diagnostic}. The next reconciliation will retry the deletion.\n",
+            canonical.display()
+        )
+    );
+    assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
+    fs::remove_file(lock).expect("allow the retry");
+    assert_success(&run_berth(root, &["board", "--json"]));
+    assert_eq!(
+        git_stdout(root, &["for-each-ref", "--format=%(refname)", &reference]),
+        ""
+    );
+}
+
+#[test]
 fn reconciliation_discards_an_interrupted_head_update() {
     let repository = initialized_repository();
     let root = repository.path();
@@ -1470,6 +1518,40 @@ fn reconciliation_discards_an_interrupted_head_update() {
 
 #[test]
 fn another_checkout_can_release_after_git_prunes_the_holder_branch() {
+    release_after_pruning_holder(|_, _, _| {});
+}
+
+#[test]
+fn unknown_kept_work_survives_branch_deletion_and_pruning() {
+    release_after_pruning_holder(|root, id, tip| {
+        let kept = run_berth(
+            root,
+            &[
+                "release",
+                id,
+                "--keep-work",
+                "--why",
+                "continue later",
+                "--json",
+            ],
+        );
+        assert_success(&kept);
+        let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("read the release");
+        let release = journal
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("decode the event"))
+            .find(|event| event["op"] == "release" && event["reservation_id"] == id)
+            .expect("find the kept release");
+        assert_eq!(release["kept_work"], serde_json::json!({"kind":"unknown"}));
+        let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+        assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
+        git(root, &["update-ref", "-d", &reference]);
+        assert_success(&run_berth(root, &["board", "--json"]));
+        assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
+    });
+}
+
+fn release_after_pruning_holder(after_removal: impl FnOnce(&Path, &str, &str)) {
     let repository = initialized_repository();
     let root = repository.path();
     let parent = tempdir().expect("create the worktree directory");
@@ -1508,6 +1590,7 @@ fn another_checkout_can_release_after_git_prunes_the_holder_branch() {
             holder.to_str().expect("holder path"),
         ],
     );
+    after_removal(root, &id, &tip);
     git(root, &["branch", "-D", "holder"]);
     git(root, &["reflog", "expire", "--expire=now", "--all"]);
     git(root, &["gc", "--prune=now"]);
@@ -1566,7 +1649,7 @@ fn reconcile_reports_a_missing_head_and_repairs_the_next_claim() {
     assert_eq!(
         String::from_utf8_lossy(&board.stderr),
         format!(
-            "Reservation {id} cannot retain its recorded HEAD {tip} because the commit is missing.\n"
+            "Reservation {id} cannot retain its recorded HEAD {tip} because the commit is missing. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {id} --retire-orphan --why <why>`.\n"
         )
     );
     assert_eq!(git_stdout(root, &["rev-parse", &reference]), base);
@@ -1908,6 +1991,33 @@ fn explicit_projection_repair_recovers_ahead_caches_without_changing_the_journal
             journal_before
         );
     }
+}
+
+#[test]
+fn retire_orphan_leaves_the_recorded_head_until_reconciliation() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create the worktree directory");
+    let id = create_active_orphan(root, parent.path(), "retire-head", "file:held", FIRST_RUN);
+    let tip = git_stdout(root, &["rev-parse", "HEAD"]);
+    let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+    assert_success(&run_berth(
+        root,
+        &[
+            "resolve",
+            &id,
+            "--retire-orphan",
+            "--why",
+            "work ended",
+            "--json",
+        ],
+    ));
+    assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
+    assert_success(&run_berth(root, &["board", "--json"]));
+    assert_eq!(
+        git_stdout(root, &["for-each-ref", "--format=%(refname)", &reference]),
+        ""
+    );
 }
 
 #[test]

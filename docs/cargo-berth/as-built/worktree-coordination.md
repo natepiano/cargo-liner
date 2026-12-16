@@ -331,15 +331,17 @@ Integration is proven against `IntegrationProofRef` (`git/refs.rs`). When the ta
 
 Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reservation-id>/<commit-id>`. A claim protects the checkout HEAD. The last successful merge extent observation supplies each later HEAD. An unavailable checkout keeps its last observation. The release check uses the same `recorded_claim_tip` function.
 
-The ledger writes the new ref under the mutation lock before it appends the record. It removes the previous ref only after the append succeeds. An interruption can leave both refs. Reconciliation uses the journal to select the current ref and removes obsolete refs. A release removes the ref after the ledger records the release.
+The ledger writes the new ref under the mutation lock before it appends the record. It removes the previous ref only after the append succeeds. An interruption can leave both refs. Reconciliation uses the journal to select the current ref and removes obsolete refs. The ledger updates replay and publishes the session mapping before ref deletion. If deletion fails, the command reports the failure on stderr. The next reconciliation retries the deletion.
+
+A release normally removes the ref. If `--keep-work` cannot read the holder HEAD, the release records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. The command `resolve <id> --retire-orphan --why <why>` leaves the ref until the next reconciliation.
 
 Reconciliation also creates missing refs for open reservations from older journals. If Git has lost a commit, reconciliation writes this message to stderr and continues.
 
 ```text
-Reservation <id> cannot retain its recorded HEAD <tip> because the commit is missing.
+Reservation <id> cannot retain its recorded HEAD <tip> because the commit is missing. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve <id> --retire-orphan --why <why>`.
 ```
 
-The reservation stays open. The checkpoint has its own ref at `refs/cargo-berth/reservations/<id>`. Both refs protect commits from branch deletion and `git gc --prune=now`. The `git/` module uses `std::process::Command` and `gix`.
+The warning can repeat on each reconciliation. The edit hook skips reconciliation when the selected reservation already covers the edit. The checkpoint has its own ref at `refs/cargo-berth/reservations/<id>`. Both refs protect commits from branch deletion and `git gc --prune=now`. The `git/` module uses `std::process::Command` and `gix`.
 
 ### Integration proof
 

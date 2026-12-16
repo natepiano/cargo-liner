@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::Path;
 
 use super::CommitAvailability;
@@ -17,6 +18,9 @@ use super::read;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
+use crate::reservation::KeptWork;
+use crate::reservation::KeptWorkRelease;
+use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary::recorded_claim_tip;
@@ -24,6 +28,24 @@ use crate::reservation::phase_boundary::recorded_claim_tip;
 const PREFIX: &str = "refs/cargo-berth/heads/";
 
 fn name(id: ReservationId, tip: &GitObjectId) -> String { format!("{PREFIX}{id}/{tip}") }
+
+// The release check uses the recorded HEAD when the holder cannot supply a kept tip.
+fn needs_head(lifecycle: &ReservationLifecycle) -> bool {
+    match lifecycle {
+        ReservationLifecycle::Active | ReservationLifecycle::Outstanding { .. } => true,
+        ReservationLifecycle::Released { disposition } => matches!(
+            disposition,
+            ReleaseDisposition::KeptOnBranch(KeptWorkRelease {
+                work: KeptWork::Unknown,
+                ..
+            })
+        ),
+    }
+}
+
+fn write_error(root: &Path, reference: String, error: GitError) -> LedgerError {
+    LedgerError::reference("write the recorded HEAD reference", root, reference, error)
+}
 
 /// Protect a new claim before either claim path appends it.
 pub(crate) fn protect_claim(root: &Path, operation: &JournalOperation) -> Result<(), LedgerError> {
@@ -40,7 +62,8 @@ pub(crate) fn protect_claim(root: &Path, operation: &JournalOperation) -> Result
         apply_transaction(
             root,
             &format!("option no-deref\nupdate {reference} {tip}\n"),
-        )?;
+        )
+        .map_err(|error| write_error(root, reference, error))?;
     }
     Ok(())
 }
@@ -92,7 +115,7 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
 
 /// Defer deletion until the journal confirms the replacement or release.
 #[derive(Default)]
-pub(crate) struct RetireHeads(String);
+pub(crate) struct RetireHeads(Vec<String>);
 
 impl RetireHeads {
     /// Repair old claims and protect new observations under the ledger lock.
@@ -100,15 +123,20 @@ impl RetireHeads {
         root: &Path,
         before: &RetainedReservationSet,
         after: &RetainedReservationSet,
-    ) -> Result<Self, GitError> {
-        let mut stale = current(root)?;
+    ) -> Result<Self, LedgerError> {
+        let mut stale = current(root).map_err(|error| {
+            LedgerError::reference(
+                "read recorded HEAD references under",
+                root,
+                PREFIX.to_owned(),
+                error,
+            )
+        })?;
+        let mut names = Vec::new();
         let mut updates = String::new();
         let mut repairs = Vec::new();
         for reservation in after.iter() {
-            if matches!(
-                reservation.lifecycle(),
-                ReservationLifecycle::Released { .. }
-            ) {
+            if !needs_head(reservation.lifecycle()) {
                 continue;
             }
             let id = reservation.id();
@@ -123,7 +151,16 @@ impl RetireHeads {
             .iter()
             .map(|(_, _, tip)| (*tip).clone())
             .collect::<Vec<_>>();
-        let availability = OperationObjectReader::new(root).commit_availability(&tips)?;
+        let availability = OperationObjectReader::new(root)
+            .commit_availability(&tips)
+            .map_err(|error| {
+                LedgerError::reference(
+                    "check commits for recorded HEAD references under",
+                    root,
+                    PREFIX.to_owned(),
+                    error,
+                )
+            })?;
         for ((id, reference, tip), status) in repairs.into_iter().zip(availability) {
             // Git must accept every new tip before the append.
             if matches!(status, CommitAvailability::ObjectUnknown)
@@ -131,15 +168,18 @@ impl RetireHeads {
                     .reservation(id)
                     .is_ok_and(|old| recorded_claim_tip(old) == tip)
             {
-                eprintln!(
-                    "Reservation {id} cannot retain its recorded HEAD {tip} because the commit is missing."
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "Reservation {id} cannot retain its recorded HEAD {tip} because the commit is missing. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {id} --retire-orphan --why <why>`."
                 );
                 continue;
             }
             let _ = writeln!(updates, "option no-deref\nupdate {reference} {tip}");
+            names.push(reference);
         }
         if !updates.is_empty() {
-            apply_transaction(root, &updates)?;
+            apply_transaction(root, &updates)
+                .map_err(|error| write_error(root, names.join(", "), error))?;
         }
         let mut retire = Self::default();
         for reference in stale.keys() {
@@ -152,30 +192,49 @@ impl RetireHeads {
             if id.parse::<ReservationId>().is_err() || tip.parse::<GitObjectId>().is_err() {
                 continue;
             }
-            let _ = writeln!(retire.0, "option no-deref\ndelete {reference}");
+            retire.0.push(reference.clone());
         }
         Ok(retire)
     }
 
-    /// Remove the old refs after a successful append.
-    pub(crate) fn finish(self, root: &Path) -> Result<(), LedgerError> {
-        if !self.0.is_empty() {
-            apply_transaction(root, &self.0)?;
+    /// A failed deletion leaves the commit safe until the next reconciliation.
+    pub(crate) fn finish(self, root: &Path) {
+        if self.0.is_empty() {
+            return;
         }
-        Ok(())
+        let mut deletes = String::new();
+        for reference in &self.0 {
+            let _ = writeln!(deletes, "option no-deref\ndelete {reference}");
+        }
+        if let Err(error) = apply_transaction(root, &deletes) {
+            let failure = LedgerError::reference(
+                "remove the recorded HEAD reference",
+                root,
+                self.0.join(", "),
+                error,
+            );
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{failure}. The next reconciliation will retry the deletion."
+            );
+        }
     }
 }
 
-/// Remove the last observed head after an explicit release.
-pub(crate) fn release(
-    root: &Path,
-    id: ReservationId,
-    reservations: &RetainedReservationSet,
-) -> Result<(), LedgerError> {
-    let reservation = reservations
-        .reservation(id)
-        .map_err(LedgerError::ReservationReplay)?;
-    let reference = name(id, recorded_claim_tip(reservation));
-    apply_transaction(root, &format!("option no-deref\ndelete {reference}\n"))
-        .map_err(LedgerError::from)
+/// Leave orphan retirement to the next reconciliation.
+pub(crate) fn release(root: &Path, id: ReservationId, reservations: &RetainedReservationSet) {
+    let Ok(reservation) = reservations.reservation(id) else {
+        return;
+    };
+    if needs_head(reservation.lifecycle())
+        || matches!(
+            reservation.lifecycle(),
+            ReservationLifecycle::Released {
+                disposition: ReleaseDisposition::RetiredOrphan(_),
+            }
+        )
+    {
+        return;
+    }
+    RetireHeads(vec![name(id, recorded_claim_tip(reservation))]).finish(root);
 }

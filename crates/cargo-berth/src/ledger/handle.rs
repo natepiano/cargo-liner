@@ -1930,8 +1930,7 @@ impl LedgerTransaction {
     ) -> Result<SessionIdentityMappingPublication, LedgerTransactionError> {
         let retire = match (&self.replay.reservations, &batch.replay.reservations) {
             (Ok(before), Ok(after)) => {
-                git::recorded_heads::RetireHeads::prepare(&self.repository_root, before, after)
-                    .map_err(LedgerError::from)?
+                git::recorded_heads::RetireHeads::prepare(&self.repository_root, before, after)?
             },
             _ => git::recorded_heads::RetireHeads::default(),
         };
@@ -1939,12 +1938,13 @@ impl LedgerTransaction {
             .journal
             .append_prepared(&batch.records)
             .map_err(journal_append_transaction_error)?;
-        retire.finish(&self.repository_root)?;
         self.retired_replays
             .push(std::mem::replace(&mut self.replay, batch.replay));
-        Ok(batch
+        let publication = batch
             .session_mapping
-            .publish_after_append(&self.ledger_directory, append))
+            .publish_after_append(&self.ledger_directory, append);
+        retire.finish(&self.repository_root);
+        Ok(publication)
     }
 
     fn admit(
@@ -2034,14 +2034,14 @@ impl LedgerTransaction {
             .advance_repairing_tail(&mut self.replay)
             .map_err(LedgerError::from)
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
+        let session_mapping_publication =
+            publication.publish_after_append(&self.ledger_directory, append);
         if let JournalOperation::Release { reservation_id, .. }
         | JournalOperation::IntegrateAbsentHolder { reservation_id, .. } = &event.operation
             && let Ok(reservations) = &self.replay.reservations
         {
-            git::recorded_heads::release(&self.repository_root, *reservation_id, reservations)?;
+            git::recorded_heads::release(&self.repository_root, *reservation_id, reservations);
         }
-        let session_mapping_publication =
-            publication.publish_after_append(&self.ledger_directory, append);
         Ok(JournalAppend {
             event,
             session_mapping_publication,
@@ -2556,6 +2556,42 @@ mod tests {
     }
 
     #[test]
+    fn blocked_claim_names_the_recorded_head_reference() -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        let id = ReservationId::new();
+        let claim = ordering_claim(root, id, TestClaimOrdering::Unordered);
+        let tip = git::head_object_id(root)?;
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let before = fs::read(&ledger.paths.journal)?;
+        let parent = format!("refs/cargo-berth/heads/{id}");
+        let blocker = fixture_git_command()
+            .args(["update-ref", &parent, "HEAD"])
+            .current_dir(root)
+            .bounded_output()?;
+        assert!(blocker.status.success(), "{blocker:?}");
+        let result = ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |_| {
+            TransactionValidation::<()>::Append(Box::new(claim.clone()))
+        });
+        let Err(LedgerTransactionError::LedgerUnreadable(error @ LedgerError::Reference(_))) =
+            result
+        else {
+            return Err("expected the claim ref write to fail".into());
+        };
+        let source = std::error::Error::source(&error).ok_or("missing Git error")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot write the recorded HEAD reference {parent}/{tip} at {}: {source}",
+                root.display()
+            )
+        );
+        assert_eq!(fs::read(&ledger.paths.journal)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn interrupted_claim_leaves_a_ref_until_replay_confirms_no_record()
     -> Result<(), Box<dyn std::error::Error>> {
         let repository = test_support::scratch_repository();
@@ -2588,8 +2624,7 @@ mod tests {
         fs::rename(original, &ledger.paths.journal)?;
         let reservations = Journal::replay_read_only(&ledger.paths.journal)?.reservations?;
         assert!(reservations.reservation(id).is_err());
-        git::recorded_heads::RetireHeads::prepare(root, &reservations, &reservations)?
-            .finish(root)?;
+        git::recorded_heads::RetireHeads::prepare(root, &reservations, &reservations)?.finish(root);
         assert_eq!(
             git::reference_lookup(root, &reference)?,
             ReferenceLookup::Missing
