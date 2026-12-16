@@ -45,8 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Checkpoint, recovery, and forced integration refusals now name the failed
   operation and its inputs in the JSON `message` value. Reconciliation and
-  resnapshot report failed evidence reads on stderr. The installed post-commit
-  hook names the executable and, when available, its exit status.
+  resnapshot report failed evidence reads on stderr. General Git, checkpoint,
+  and drift errors limit Git stderr to 1,024 bytes, including the truncation marker.
+- Edit and post-tool-use hook refusals name the path and the filesystem error.
+  The installed post-commit hook names the executable and its exit status when
+  available. Ledger, gate, and worktree errors name the affected paths, IDs,
+  or repository. A failed bypass audit reports why neither write succeeded.
+- Board JSON `merge_extent.failure` names the integration target, holder worktree,
+  or commits involved in the failure. The journal keeps the same text.
   After an upgrade, reconciliation records the changed merge extent once for
   each reservation that still stores the previous failure text.
 

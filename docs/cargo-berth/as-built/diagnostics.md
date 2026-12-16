@@ -8,7 +8,7 @@
 | `git/paths.rs`, `revision_parents` | A failed Git query appeared as shared work. | The failed parent walk, the tip, and the Git diagnostic. |
 | `git/paths.rs`, `require_checkpoint_ancestry` | The message called the commits first and second. | The tip and the ancestor by object ID. |
 | `git/paths.rs`, `commit_range_touches_only` | A failed Git query appeared as a scope mismatch. | Both ends of the range and the Git diagnostic. |
-| `reservation/phase_boundary/checkpoint.rs`, `later_claim_owns_suffix` | The caller lost a refusal to verify a claim boundary or ancestry. | The protected reservation, the failed check, and the relevant claim or commits. |
+| `reservation/phase_boundary/checkpoint.rs`, `later_claim_owns_suffix` | The caller lost the reason for a failed ancestry or path read. | The protected reservation, the failed read, and its commits or path. |
 | `reservation/phase_boundary/checkpoint.rs`, `range_touches_only` | An invalid path appeared as a scope mismatch. | The escaped path and its decoding or scope error. |
 | `verb/release/mod.rs`, `ReleaseError::Checkpoint` | The main message omitted unowned paths and shared work with reservations that did not have an open owner. | Each unowned path and commit. Each shared commit and reservation. |
 | `git/reachability.rs`, `MergeTreeProcess::merge` | A silent failure in the path comparison produced an empty diagnostic. | The `merge-tree` exit status when Git writes no stderr. |
@@ -49,16 +49,16 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 
 | Site | Message now names |
 | --- | --- |
-| `ledger/error.rs` | The discovery directory, both administrative directories, the path that is not UTF-8, or the worktree and recorded holder. |
+| `ledger/error.rs` | The discovery directory, the administrative directories, the invalid Git path, or the worktree and recorded holder ID. |
 | `gate/error.rs` | The directory where the reference-transaction hook ran. |
 | `git/error.rs` | The target whose history is empty. |
 | `ledger/identity.rs` | The journal's repository ID and the expected repository ID. |
 | `worktree/identity.rs` | The path that failed canonical root validation. |
 | `gate/permit.rs` | The journal and pending marker errors when both bypass audit writes fail. |
-| `reconcile.rs` | The unavailable integration target or holder worktree. |
+| `reconcile.rs`, `merge_extent.failure` | The unavailable integration target or holder worktree. The same failure text appears in the journal and board JSON. |
 | `worktree/liveness.rs` | The repository whose registry observer stopped or whose worktree list lacks a root. |
 
-The same 1,024-byte stderr limit applies to `GitError::CommandFailed` and checkpoint Git exit diagnostics.
+General Git, checkpoint, and drift error messages limit Git stderr to 1,024 bytes, including the truncation marker.
 
 ### Next change
 
