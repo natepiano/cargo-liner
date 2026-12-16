@@ -962,6 +962,10 @@ fn waiting_reservation_report_retains_merge_evidence_when_its_holder_is_unavaila
         observed["merge_extent"]["scopes"],
         serde_json::json!([{"kind": "file", "path": "src/branch.rs"}])
     );
+    let holder = fixture
+        .successor_root
+        .canonicalize()
+        .expect("canonical holder");
     fs::rename(
         &fixture.successor_root,
         fixture
@@ -983,11 +987,15 @@ fn waiting_reservation_report_retains_merge_evidence_when_its_holder_is_unavaila
         unavailable["merge_extent"]["retained_evidence"],
         observed["merge_extent"]
     );
-    assert_ne!(
-        unavailable["merge_extent"]["failure"]
-            .as_str()
-            .expect("unavailable merge extent should explain its failure"),
-        ""
+    let expected = format!(
+        "cannot derive merge extent: holder worktree {} is unavailable",
+        holder.display()
+    );
+    assert_eq!(unavailable["merge_extent"]["failure"], expected);
+    assert_recorded_merge_extent_failure(
+        fixture.repository.path(),
+        &fixture.successor_id,
+        &expected,
     );
     let complete_board = board_data(fixture.repository.path());
     assert!(has_reservation_snapshot(
@@ -1042,6 +1050,9 @@ fn outstanding_reservation_report_retains_empty_evidence_when_trunk_is_unreadabl
         unavailable["merge_extent"]["retained_evidence"]["status"],
         "empty"
     );
+    let expected = "cannot derive merge extent: integration target main is unavailable";
+    assert_eq!(unavailable["merge_extent"]["failure"], expected);
+    assert_recorded_merge_extent_failure(repository.path(), &id, expected);
 }
 
 #[test]
@@ -7880,6 +7891,22 @@ fn journal_operation_count_for_reservation(
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|event| event["op"] == operation && event["reservation_id"] == reservation_id)
         .count()
+}
+
+fn assert_recorded_merge_extent_failure(
+    repository_root: &Path,
+    reservation_id: &str,
+    expected: &str,
+) {
+    let journal =
+        fs::read_to_string(repository_root.join(JOURNAL_PATH)).expect("journal should read");
+    let observation = journal
+        .lines()
+        .rev()
+        .map(|line| serde_json::from_str(line).expect("journal event should decode"))
+        .find(|event| observes_merge_extent_of(event, reservation_id))
+        .expect("journal should record the reservation's merge extent");
+    assert_eq!(observation["extent"]["failure"], expected);
 }
 
 fn merge_extent_observation_count(repository_root: &Path, reservation_id: &str) -> usize {
