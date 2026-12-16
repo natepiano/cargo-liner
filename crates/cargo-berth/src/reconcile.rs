@@ -4464,9 +4464,11 @@ impl CommittedHookReconciliationAction {
     pub(crate) fn commit(
         self,
         _state: &ReplayedLedgerState<'_>,
-        _recoverable_failures: &RecoverableReconciliationAppendFailures,
+        recoverable_failures: &RecoverableReconciliationAppendFailures,
     ) -> Result<RetentionMaintenance, ReconcileError> {
-        let maintenance = self.retention_transaction.commit_maintenance()?;
+        let maintenance = self
+            .retention_transaction
+            .commit_maintenance(&recoverable_failures.head_maintenance)?;
         permit::update_branch_rewrite_markers(&self.updated_markers)?;
         permit::delete_branch_rewrite_markers(&self.completed_markers)?;
         Ok(maintenance)
@@ -6340,7 +6342,7 @@ impl ReconciliationAction {
             &mut self.retention_transaction,
             PreparedRetentionRefTransaction::empty(),
         )
-        .commit_maintenance()?;
+        .commit_maintenance(&recoverable_failures.head_maintenance)?;
         permit::update_branch_rewrite_markers(&self.updated_rewrite_markers)?;
         permit::delete_branch_rewrite_markers(&self.completed_rewrite_markers)?;
         Self::finish_cover_markers(

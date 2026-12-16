@@ -103,6 +103,7 @@ pub(crate) use refs::ReservationRetentionRefRepair;
 pub(crate) use refs::RetentionMaintenance;
 pub(crate) use refs::RetireHeads;
 pub(crate) use refs::branch_object_id;
+pub(crate) use refs::capture_head_warnings;
 pub(crate) use refs::delete_kept_work_ref;
 pub(crate) use refs::delete_reservation_retention_refs;
 pub(crate) use refs::head_object_id;

@@ -612,7 +612,8 @@ pub(crate) struct CoverClaimActor {
 
 /// Marker imports that reconciliation could not append after repairing any partial tail.
 pub(crate) struct RecoverableReconciliationAppendFailures {
-    operations: Vec<JournalOperation>,
+    pub(crate) head_maintenance: git::RetentionMaintenance,
+    operations:                  Vec<JournalOperation>,
 }
 
 impl RecoverableReconciliationAppendFailures {
@@ -1366,18 +1367,19 @@ impl Ledger {
                     recoverable_operations,
                     action,
                 } => {
-                    let batch_publication = transaction
+                    let (batch_publication, head_maintenance) = transaction
                         .append_prepared_reconciliation(
                             *batch.map_err(LedgerCommittedActionError::Transaction)?,
                         )
                         .map_err(LedgerCommittedActionError::Transaction)?;
-                    let (recoverable_publication, recoverable_failures) = transaction
+                    let (recoverable_publication, mut recoverable_failures) = transaction
                         .append_recoverable_operations(
                             worktree_id,
                             coordination_run_id,
                             recoverable_operations,
                         )
                         .map_err(LedgerCommittedActionError::Transaction)?;
+                    recoverable_failures.head_maintenance = head_maintenance;
                     let session_mapping_publication =
                         batch_publication.merge(recoverable_publication);
                     let committed_state = ReplayedLedgerState {
@@ -1927,7 +1929,10 @@ impl LedgerTransaction {
     fn append_prepared_reconciliation(
         &mut self,
         batch: PreparedReconciliationAppend,
-    ) -> Result<SessionIdentityMappingPublication, LedgerTransactionError> {
+    ) -> Result<
+        (SessionIdentityMappingPublication, git::RetentionMaintenance),
+        LedgerTransactionError,
+    > {
         let retire = match (&self.replay.reservations, &batch.replay.reservations) {
             (Ok(before), Ok(after)) => {
                 git::RetireHeads::prepare(&self.repository_root, before, after)?
@@ -1943,8 +1948,7 @@ impl LedgerTransaction {
         let publication = batch
             .session_mapping
             .publish_after_append(&self.ledger_directory, append);
-        retire.finish(&self.repository_root);
-        Ok(publication)
+        Ok((publication, retire.finish(&self.repository_root)))
     }
 
     fn admit(
@@ -2063,7 +2067,8 @@ impl LedgerTransaction {
     > {
         let mut publication = SessionIdentityMappingPublication::Published;
         let mut failures = RecoverableReconciliationAppendFailures {
-            operations: Vec::new(),
+            head_maintenance: git::RetentionMaintenance::Completed,
+            operations:       Vec::new(),
         };
         for operation in operations {
             let retained_operation = operation.operation.clone();

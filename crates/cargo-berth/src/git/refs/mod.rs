@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 pub(crate) use recorded_heads::RetireHeads;
+pub(crate) use recorded_heads::capture_head_warnings;
 pub(crate) use recorded_heads::protect_claim;
 pub(crate) use recorded_heads::release as release_recorded_heads;
 
@@ -646,9 +647,12 @@ impl PreparedRetentionRefTransaction {
     }
 
     /// Defer only a lock refusal after a reconciliation append has already committed.
-    pub(crate) fn commit_maintenance(self) -> Result<RetentionMaintenance, GitError> {
+    pub(crate) fn commit_maintenance(
+        self,
+        heads: &RetentionMaintenance,
+    ) -> Result<RetentionMaintenance, GitError> {
         match self.commit() {
-            Ok(()) => Ok(RetentionMaintenance::Completed),
+            Ok(()) => Ok(heads.clone()),
             Err(GitError::LockRefused(lock)) => Ok(RetentionMaintenance::Deferred(lock)),
             Err(error) => Err(error),
         }

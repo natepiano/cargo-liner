@@ -18,6 +18,7 @@ use super::GitObjectId;
 use super::OperationObjectReader;
 use super::RepositoryRead;
 use super::ReservationId;
+use super::RetentionMaintenance;
 use super::apply_transaction;
 use super::command;
 use super::read;
@@ -30,6 +31,26 @@ use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary;
+
+thread_local! {
+    static HEAD_WARNINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// SessionStart includes missing commits in its stdout response.
+pub(crate) fn capture_head_warnings<T>(read: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let previous = HEAD_WARNINGS.replace(Some(Vec::new()));
+    let result = read();
+    (result, HEAD_WARNINGS.replace(previous).unwrap_or_default())
+}
+
+fn warn_missing_head(message: String) {
+    HEAD_WARNINGS.with_borrow_mut(|warnings| match warnings {
+        Some(messages) => messages.push(message),
+        None => {
+            let _ = writeln!(std::io::stderr().lock(), "{message}");
+        },
+    });
+}
 
 const PREFIX: &str = "refs/cargo-berth/heads/";
 
@@ -55,21 +76,20 @@ fn write_error(root: &Path, reference: String, error: GitError) -> LedgerError {
 
 /// Keep first touches and post-commit observations within their Git process limits.
 fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(), GitError> {
+    let git_edit = || {
+        let mut input = String::new();
+        for (reference, tip) in changes {
+            input.push_str("option no-deref\n");
+            let _ = match tip {
+                Some(id) => writeln!(input, "update {reference} {id}"),
+                None => writeln!(input, "delete {reference}"),
+            };
+        }
+        apply_transaction(root, &input)
+    };
     let repository = match read::open(root)? {
         RepositoryRead::InProcess(repository) => repository,
-        RepositoryRead::GitRequired(reason) => {
-            return reason.execute(|| {
-                let mut input = String::new();
-                for (reference, tip) in changes {
-                    input.push_str("option no-deref\n");
-                    let _ = match tip {
-                        Some(id) => writeln!(input, "update {reference} {id}"),
-                        None => writeln!(input, "delete {reference}"),
-                    };
-                }
-                apply_transaction(root, &input)
-            });
-        },
+        RepositoryRead::GitRequired(reason) => return reason.execute(git_edit),
     };
     let mut edits = Vec::with_capacity(changes.len());
     for &(reference, tip) in changes {
@@ -96,10 +116,12 @@ fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(
         };
         edits.push(RefEdit::new(name, change));
     }
-    repository
-        .edit_references(edits)
-        .map_err(|error| read::failure("edit recorded HEAD references", error))?;
-    Ok(())
+    // Git can write a loose ref while gix waits for packed refs. Git also
+    // identifies the lock if the transaction still cannot proceed.
+    match repository.edit_references(edits) {
+        Ok(_) => Ok(()),
+        Err(_) => git_edit(),
+    }
 }
 
 /// Protect a new claim before either claim path appends it.
@@ -167,7 +189,10 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
 
 /// Defer deletion until the journal confirms the replacement or release.
 #[derive(Default)]
-pub(crate) struct RetireHeads(Vec<String>);
+pub(crate) struct RetireHeads {
+    stale:    Vec<String>,
+    deferred: Option<Box<super::GitLockRefusal>>,
+}
 
 impl RetireHeads {
     /// Repair old claims and protect new observations under the ledger lock.
@@ -219,10 +244,9 @@ impl RetireHeads {
                     .reservation(id)
                     .is_ok_and(|old| phase_boundary::recorded_claim_tip(old) == tip)
             {
-                let _ = writeln!(
-                    std::io::stderr().lock(),
+                warn_missing_head(format!(
                     "Reservation {id} cannot retain its recorded HEAD {tip} because the commit is missing. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {id} --retire-orphan --why <why>`."
-                );
+                ));
                 continue;
             }
             updates.push((reference, tip));
@@ -232,13 +256,20 @@ impl RetireHeads {
                 .iter()
                 .map(|(reference, tip)| (reference.as_str(), Some(*tip)))
                 .collect::<Vec<_>>();
-            edit_heads(root, &changes).map_err(|error| {
+            if let Err(error) = edit_heads(root, &changes) {
+                // Keep all prior tips until the replacement refs exist.
+                if let GitError::LockRefused(lock) = error {
+                    return Ok(Self {
+                        stale:    Vec::new(),
+                        deferred: Some(lock),
+                    });
+                }
                 let names = updates
                     .iter()
                     .map(|(reference, _)| reference.as_str())
                     .collect::<Vec<_>>();
-                write_error(root, names.join(", "), error)
-            })?;
+                return Err(write_error(root, names.join(", "), error));
+            }
         }
         let mut retire = Self::default();
         for reference in stale.keys() {
@@ -251,26 +282,36 @@ impl RetireHeads {
             if id.parse::<ReservationId>().is_err() || tip.parse::<GitObjectId>().is_err() {
                 continue;
             }
-            retire.0.push(reference.clone());
+            retire.stale.push(reference.clone());
         }
         Ok(retire)
     }
 
     /// A failed deletion leaves the commit safe until the next reconciliation.
-    pub(crate) fn finish(self, root: &Path) {
-        if self.0.is_empty() {
-            return;
+    pub(crate) fn finish(self, root: &Path) -> RetentionMaintenance {
+        if let Some(lock) = self.deferred {
+            return RetentionMaintenance::Deferred(lock);
+        }
+        self.delete(root, true)
+    }
+
+    fn delete(self, root: &Path, reconciliation: bool) -> RetentionMaintenance {
+        if self.stale.is_empty() {
+            return RetentionMaintenance::Completed;
         }
         let deletes = self
-            .0
+            .stale
             .iter()
             .map(|reference| (reference.as_str(), None))
             .collect::<Vec<_>>();
         if let Err(error) = edit_heads(root, &deletes) {
+            if reconciliation && let GitError::LockRefused(lock) = error {
+                return RetentionMaintenance::Deferred(lock);
+            }
             let failure = LedgerError::reference(
                 "remove the recorded HEAD reference",
                 root,
-                self.0.join(", "),
+                self.stale.join(", "),
                 error,
             );
             let _ = writeln!(
@@ -278,6 +319,7 @@ impl RetireHeads {
                 "{failure}. The next reconciliation will retry the deletion."
             );
         }
+        RetentionMaintenance::Completed
     }
 }
 
@@ -289,9 +331,9 @@ pub(crate) fn release(root: &Path, id: ReservationId, reservations: &RetainedRes
     if needs_head(reservation.lifecycle()) {
         return;
     }
-    RetireHeads(vec![name(
-        id,
-        phase_boundary::recorded_claim_tip(reservation),
-    )])
-    .finish(root);
+    RetireHeads {
+        stale:    vec![name(id, phase_boundary::recorded_claim_tip(reservation))],
+        deferred: None,
+    }
+    .delete(root, false);
 }

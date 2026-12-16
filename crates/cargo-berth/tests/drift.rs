@@ -1348,8 +1348,20 @@ fn claim_unreadable_phase_start_reservation(
             &phase_start_parent,
         ],
     );
-    let recorded_head = format!("refs/cargo-berth/heads/{reservation_id}/{phase_start}");
-    git(repository_root, &["update-ref", "-d", &recorded_head]);
+    // The claim also records this checkout's HEAD for the other reservations.
+    let recorded_heads = git_stdout(
+        repository_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--points-at",
+            &phase_start,
+            "refs/cargo-berth/heads/",
+        ],
+    );
+    for reference in recorded_heads.lines() {
+        git(repository_root, &["update-ref", "-d", reference]);
+    }
     delete_reservation_retention_and_prune(repository_root, &reservation_id);
     let object_status = git_output(
         repository_root,
