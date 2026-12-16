@@ -121,6 +121,8 @@ mod hook_evidence_templates;
 
 #[path = "support/edges_templates.rs"]
 mod edges_templates;
+#[path = "support/engine_instruction_templates.rs"]
+mod engine_instruction_templates;
 #[path = "support/integration_parent_reservations.rs"]
 mod integration_parent_reservations;
 #[path = "support/linked_checkout.rs"]
@@ -305,6 +307,11 @@ fn templates_for_setup() -> Vec<LedgerTemplate> {
             board_templates::CHECKPOINTED_PREDECESSOR,
             board_templates::LANDED_PREDECESSOR,
             board_templates::INCORPORATED_PREDECESSOR,
+            engine_instruction_templates::OVERLAPPING_HOLDER,
+            engine_instruction_templates::AMBIGUOUS_FIRST_TOUCH,
+            engine_instruction_templates::REPLAY_SEED,
+            engine_instruction_templates::POST_TOOL_USE,
+            engine_instruction_templates::STALE_HOLDER,
             ledger_templates::PACKED_CHECKPOINT,
             ledger_templates::PACKED_PREDECESSOR,
             integration_templates::ACTIVE_WITH_FOREIGN_KEPT_RELEASE,

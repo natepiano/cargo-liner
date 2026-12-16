@@ -1,61 +1,39 @@
 //! Real-binary acceptance guard for executable engine instructions.
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::git_command;
-
-/// The `cargo-berth` a managed hook must run, in place of any installed copy.
-const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
-
-/// The clean checkout used by each independent rendered-instruction scenario.
-const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "initialized",
-    build:            |root| {
-        let built = build_initialized_repository(root);
-        assert!(
-            built.is_ok(),
-            "instruction repository should build: {built:?}"
-        );
-    },
-};
-
-/// How this file adds a fixture worktree: optional locks taken, nothing held back from git.
-const GIT: GitDriver = GitDriver {
-    executable:          BERTH_EXECUTABLE,
-    optional_locks:      OptionalLocks::Taken,
-    cleared_environment: &[],
-};
+#[path = "support/engine_instruction_templates.rs"]
+mod engine_instruction_templates;
 
 use std::error::Error;
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Output;
 use std::process::Stdio;
 
+use cargo_berth_test_support::FIRST_RUN;
+use cargo_berth_test_support::berth_command;
+use engine_instruction_templates::AMBIGUOUS_FIRST_TOUCH;
+use engine_instruction_templates::BERTH_EXECUTABLE;
+use engine_instruction_templates::INITIALIZED_REPOSITORY;
+use engine_instruction_templates::OVERLAPPING_HOLDER;
+use engine_instruction_templates::POST_TOOL_USE;
+use engine_instruction_templates::POST_TOOL_USE_SESSION;
+use engine_instruction_templates::REPLAY_SEED;
+use engine_instruction_templates::REQUESTER_PATH;
+use engine_instruction_templates::STALE_HOLDER;
+use engine_instruction_templates::run_berth;
 use serde_json::Value;
-use tempfile::TempDir;
 
 const CARGO_BERTH_RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
 const CARGO_BERTH_SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 const CHECK_LEDGER_UNREADABLE_SCENARIO: &str = "check ledger-unreadable";
-const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 const CORRUPT_JOURNAL_RECORD: &[u8] = b"this journal record is not JSON\n";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const POST_TOOL_USE_INVALID_PAYLOAD_SCENARIO: &str = "post-tool-use invalid payload";
 const POST_TOOL_USE_SCENARIO: &str = "post-tool-use coordination identity recovery";
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
-const SCRATCH_ROOT: &str = "/tmp/claude";
-const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 const SESSION_START_SCENARIO: &str = "session-start board report";
-const STALE_CLAIM_TIME: &str = "2020-01-01T00:00:00.000Z";
 const UNKNOWN_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -170,7 +148,7 @@ fn assert_ledger_unreadable_instruction(envelope: &Value, block: &Value) -> Test
 }
 
 fn check_ledger_unreadable_envelope() -> TestResult<Value> {
-    let repository = initialized_repository()?;
+    let repository = INITIALIZED_REPOSITORY.instantiate();
     let seed = run_berth(
         repository.path(),
         &["claim", "file:seed.rs", "--run", FIRST_RUN, "--json"],
@@ -196,33 +174,8 @@ fn check_ledger_unreadable_envelope() -> TestResult<Value> {
 }
 
 fn blocked_claim_and_board_envelopes() -> TestResult<(Value, Value)> {
-    let repository = initialized_repository()?;
-    fs::create_dir_all(repository.path().join("crates/cargo-berth/src"))?;
-    fs::write(
-        repository.path().join("crates/cargo-berth/src/main.rs"),
-        "uncommitted holder work\n",
-    )?;
-    let holder = run_berth(
-        repository.path(),
-        &[
-            "claim",
-            "tree:crates/cargo-berth",
-            "--run",
-            FIRST_RUN,
-            "--plan",
-            "docs/holder-plan.md",
-            "--phase",
-            "holder-phase",
-            "--why",
-            "protect the holder implementation",
-            "--json",
-        ],
-        "engine-instructions-holder",
-    )?;
-    require_success(&holder, "holder claim")?;
-    age_only_journal_event(repository.path())?;
-
-    let (requester_directory, requester_root) = add_worktree(&repository, "requester")?;
+    let repository = OVERLAPPING_HOLDER.instantiate();
+    let requester_root = repository.path().join(REQUESTER_PATH);
     let blocked = run_berth(
         &requester_root,
         &["claim", "file:crates/cargo-berth/src/main.rs", "--json"],
@@ -238,57 +191,11 @@ fn blocked_claim_and_board_envelopes() -> TestResult<(Value, Value)> {
     )?;
     require_success(&board, "populated board")?;
     let board_envelope = json_output(&board, "populated board")?;
-    drop(requester_directory);
     Ok((blocked_envelope, board_envelope))
 }
 
-fn age_only_journal_event(repository: &Path) -> TestResult {
-    let journal_path = repository.join(JOURNAL_PATH);
-    let journal = fs::read_to_string(&journal_path)?;
-    let mut events = journal
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    let [event] = events.as_mut_slice() else {
-        return Err(failure(format!(
-            "expected one holder claim event, found {}",
-            events.len()
-        )));
-    };
-    event["at"] = Value::String(STALE_CLAIM_TIME.to_owned());
-    let mut serialized = serde_json::to_vec(event)?;
-    serialized.push(b'\n');
-    fs::write(journal_path, serialized)?;
-
-    let projection_path = repository.join(PROJECTION_PATH);
-    if projection_path.exists() {
-        fs::remove_file(projection_path)?;
-    }
-    Ok(())
-}
-
 fn ambiguous_first_touch_envelope() -> TestResult<Value> {
-    let repository = initialized_repository()?;
-    let older_claim = run_berth(
-        repository.path(),
-        &["claim", "tree:shared", "--run", FIRST_RUN, "--json"],
-        "engine-instructions-selection",
-    )?;
-    require_success(&older_claim, "older first-touch candidate")?;
-    let newer_claim = run_berth(
-        repository.path(),
-        &[
-            "claim",
-            "file:shared/child.rs",
-            "--run",
-            FIRST_RUN,
-            "--json",
-        ],
-        "engine-instructions-selection",
-    )?;
-    require_success(&newer_claim, "newer first-touch candidate")?;
-    fs::remove_file(repository.path().join(SESSION_MAPPING_PATH))?;
-
+    let repository = AMBIGUOUS_FIRST_TOUCH.instantiate();
     let ambiguous = berth_command(BERTH_EXECUTABLE)
         .args(["check", "file:shared/child.rs", "--json"])
         .current_dir(repository.path())
@@ -301,18 +208,8 @@ fn ambiguous_first_touch_envelope() -> TestResult<Value> {
 }
 
 fn replay_failure_envelope() -> TestResult<Value> {
-    let repository = initialized_repository()?;
-    let seed = run_berth(
-        repository.path(),
-        &["claim", "file:seed.rs", "--run", FIRST_RUN, "--json"],
-        "engine-instructions-replay",
-    )?;
-    require_success(&seed, "replay fixture seed")?;
+    let repository = REPLAY_SEED.instantiate();
     append_unknown_release(repository.path())?;
-    let projection_path = repository.path().join(PROJECTION_PATH);
-    if projection_path.exists() {
-        fs::remove_file(projection_path)?;
-    }
 
     let replay_failure = run_berth(
         repository.path(),
@@ -358,7 +255,7 @@ fn append_unknown_release(repository_root: &Path) -> TestResult {
 /// the payload alone and never reaches the repository. That is the same refusal a
 /// malformed body reaches, and it is the one carrying the engine's instructions.
 fn post_tool_use_invalid_payload_envelope() -> TestResult<Value> {
-    let repository = initialized_repository()?;
+    let repository = INITIALIZED_REPOSITORY.instantiate();
 
     let payload = serde_json::json!({
         "hook_event_name": "PostToolUse",
@@ -377,29 +274,13 @@ fn post_tool_use_invalid_payload_envelope() -> TestResult<Value> {
 /// Bash call this payload reports cannot be attributed to a single reservation and the
 /// engine answers with the commands that re-establish the session's identity.
 fn post_tool_use_identity_recovery_envelope() -> TestResult<Value> {
-    let repository = initialized_repository()?;
-    fs::create_dir_all(repository.path().join("shared"))?;
-    fs::write(
-        repository.path().join("shared/child.rs"),
-        "// shared work\n",
-    )?;
-    fs::write(repository.path().join("other.rs"), "// other phase work\n")?;
-    for scope in ["tree:shared", "file:other.rs"] {
-        let candidate = run_berth(
-            repository.path(),
-            &["claim", scope, "--json"],
-            "engine-instructions-post-tool-use",
-        )?;
-        require_success(&candidate, "post-tool-use attribution candidate")?;
-    }
-    fs::remove_file(repository.path().join(SESSION_MAPPING_PATH))?;
-    fs::write(repository.path().join("outside.rs"), "// unclaimed work\n")?;
+    let repository = POST_TOOL_USE.instantiate();
 
     let payload = serde_json::json!({
         "hook_event_name": "PostToolUse",
         "tool_name": "Bash",
         "cwd": working_directory_argument(repository.path())?,
-        "session_id": "engine-instructions-post-tool-use",
+        "session_id": POST_TOOL_USE_SESSION,
     });
     let answered = run_hook_verb(repository.path(), "post-tool-use", &payload)?;
     require_success(&answered, POST_TOOL_USE_SCENARIO)?;
@@ -408,14 +289,7 @@ fn post_tool_use_identity_recovery_envelope() -> TestResult<Value> {
 
 /// The board report `hook session-start` publishes to a session that has one stale claim.
 fn session_start_board_envelope() -> TestResult<Value> {
-    let repository = initialized_repository()?;
-    let claim = run_berth(
-        repository.path(),
-        &["claim", "file:stale.rs", "--run", FIRST_RUN, "--json"],
-        "engine-instructions-session-start",
-    )?;
-    require_success(&claim, "session-start stale claim")?;
-    age_only_journal_event(repository.path())?;
+    let repository = STALE_HOLDER.instantiate();
 
     let payload = serde_json::json!({
         "hook_event_name": "SessionStart",
@@ -591,73 +465,6 @@ fn is_shell_command(span: &str) -> bool {
                 | "sequence"
                 | "sh"
         )
-}
-
-fn initialized_repository() -> TestResult<TempDir> {
-    fs::create_dir_all(SCRATCH_ROOT)?;
-    Ok(INITIALIZED_REPOSITORY.instantiate())
-}
-
-fn build_initialized_repository(root: &Path) -> TestResult {
-    run_git(root, &["init", "-b", "main"])?;
-    run_git(
-        root,
-        &[
-            "config",
-            "user.email",
-            "engine-instructions@example.invalid",
-        ],
-    )?;
-    run_git(root, &["config", "user.name", "Engine Instructions Test"])?;
-    fs::write(root.join("README.md"), "scratch repository\n")?;
-    run_git(root, &["add", "README.md"])?;
-    run_git(
-        root,
-        &["-c", "commit.gpgsign=false", "commit", "-m", "initial"],
-    )?;
-    let initialized = run_berth(root, &["init", "--json"], "engine-instructions-init")?;
-    require_success(&initialized, "cargo-berth init")?;
-    Ok(())
-}
-
-fn add_worktree(repository: &TempDir, branch: &str) -> TestResult<(TempDir, PathBuf)> {
-    let directory = TempDir::new_in(SCRATCH_ROOT)?;
-    let root = directory.path().join(branch);
-    GIT.add_worktree_without_hooks(repository.path(), &root, branch, "HEAD");
-    let configuration_path = root.join(CONFIGURATION_PATH);
-    let configuration_directory = configuration_path
-        .parent()
-        .ok_or_else(|| failure("cargo-berth configuration should have a parent directory"))?;
-    fs::create_dir_all(configuration_directory)?;
-    fs::copy(
-        repository.path().join(CONFIGURATION_PATH),
-        configuration_path,
-    )?;
-    Ok((directory, root))
-}
-
-fn run_git(repository: &Path, arguments: &[&str]) -> TestResult {
-    let output = git_command(BERTH_EXECUTABLE)
-        .args(arguments)
-        .current_dir(repository)
-        .output()?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(failure(format!(
-        "git {arguments:?} failed in scratch repository: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )))
-}
-
-fn run_berth(repository: &Path, arguments: &[&str], session_id: &str) -> TestResult<Output> {
-    Ok(berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
-        .args(arguments)
-        .current_dir(repository)
-        .env_remove(CARGO_BERTH_RUN_ENVIRONMENT)
-        .env(CARGO_BERTH_SESSION_ENVIRONMENT, session_id)
-        .output()?)
 }
 
 fn require_success(output: &Output, operation: &str) -> TestResult {
