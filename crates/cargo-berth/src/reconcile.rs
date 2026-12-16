@@ -8,6 +8,7 @@ use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
@@ -3083,7 +3084,7 @@ fn observe_merge_extent(
     }
     let (committed_paths, path_queries) = repository
         .unmerged_branch_paths(root.as_ref(), trunk, head)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("Cannot compare merge paths from {head} into {trunk}: {error}"))?;
     git_cost.path_queries += path_queries;
     let mut paths = committed_paths;
     paths.extend(key.working_tree.tracked_paths.iter().cloned());
@@ -3426,19 +3427,30 @@ fn later_holder_settlement_extent(
             snapshot.recorded_target(other.id()) == snapshot.recorded_target(reservation.id())
         });
     let next = later.next()?;
-    if later.next().is_some()
-        || !reservation::phase_boundary::later_claim_owns_suffix(
-            &plan.action.repository_root,
-            reservation,
-            next,
-            protected_tip.as_ref(),
-            &key.head,
-            path_case,
-        )
-    {
+    if later.next().is_some() {
         return None;
     }
-    Some(MergeExtent::Empty { key: key.clone() })
+    match reservation::phase_boundary::later_claim_owns_suffix(
+        &plan.action.repository_root,
+        reservation,
+        next,
+        protected_tip.as_ref(),
+        &key.head,
+        path_case,
+    ) {
+        Ok(true) => Some(MergeExtent::Empty { key: key.clone() }),
+        Ok(false) => None,
+        Err(refusal) => {
+            if let git::CheckpointRefusal::UnavailableEvidence(evidence) = refusal {
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "cargo-berth kept the merge protection of reservation {}. {evidence}.",
+                    reservation.id(),
+                );
+            }
+            None
+        },
+    }
 }
 
 fn observed_target_path_case(
@@ -6584,6 +6596,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::collections::HashSet;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
@@ -6699,18 +6713,49 @@ mod tests {
                 }),
             )?;
             let reservations = RetainedReservationSet::replay(&[claim.clone(), later])?;
-            assert_eq!(
-                crate::reservation::phase_boundary::later_claim_owns_suffix(
-                    root,
-                    reservations.reservation(earlier_id)?,
-                    reservations.reservation(later_id)?,
-                    &checkpoint,
-                    &head,
-                    super::PathCase::Sensitive,
-                ),
-                owns_suffix,
-                "the later claim observed {observed_head}"
+            let proof = crate::reservation::phase_boundary::later_claim_owns_suffix(
+                root,
+                reservations.reservation(earlier_id)?,
+                reservations.reservation(later_id)?,
+                &checkpoint,
+                &head,
+                super::PathCase::Sensitive,
             );
+            if owns_suffix {
+                assert!(matches!(proof, Ok(true)));
+                let invalid_path = OsStr::from_bytes(b"bad\xff.rs");
+                std::fs::write(root.join(invalid_path), "unreadable path\n")?;
+                fixture_git(root, &["add", "--all"])?;
+                fixture_git(root, &["commit", "--quiet", "-m", "add invalid path"])?;
+                let invalid_head = fixture_git(root, &["rev-parse", "HEAD"])?.parse()?;
+                let Err(crate::git::CheckpointRefusal::UnavailableEvidence(evidence)) =
+                    crate::reservation::phase_boundary::later_claim_owns_suffix(
+                        root,
+                        reservations.reservation(earlier_id)?,
+                        reservations.reservation(later_id)?,
+                        &checkpoint,
+                        &invalid_head,
+                        super::PathCase::Sensitive,
+                    )
+                else {
+                    return Err("expected a path scope refusal".into());
+                };
+                assert_eq!(
+                    evidence.to_string(),
+                    "Cannot read the reservation scope for path \"bad\\xff.rs\": invalid utf-8 sequence of 1 bytes from index 3"
+                );
+            } else {
+                let Err(crate::git::CheckpointRefusal::UnavailableEvidence(evidence)) = proof
+                else {
+                    return Err("expected a claim boundary refusal".into());
+                };
+                assert_eq!(
+                    evidence.to_string(),
+                    format!(
+                        "Cannot select a claim boundary from {checkpoint}: later reservation {later_id} starts at {head}"
+                    )
+                );
+            }
         }
         Ok(())
     }

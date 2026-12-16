@@ -67,6 +67,20 @@ fn scratch_wrapper_names_leaks_and_preserves_clean_panics() -> Result<(), Box<dy
             .env(CHILD_MODE, mode)
             .env(FIXTURE_CACHE_ROOT_ENV, fixture_cache)
             .env("NEXTEST_TEST_NAME", format!("{NAME}::{mode}"))
+            .env("HOME", &proof_root)
+            .env("XDG_CONFIG_HOME", &proof_root)
+            .env("GIT_CONFIG", proof_root.join("ambient-git-config"))
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                proof_root.join("ambient-global-config"),
+            )
+            .env(
+                "GIT_CONFIG_SYSTEM",
+                proof_root.join("ambient-system-config"),
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "0")
+            .env("GIT_CONFIG_PARAMETERS", "invalid ambient config")
+            .env("GIT_CONFIG_COUNT", "invalid ambient count")
             .env(EXPECTED_SCRATCH_PARENT, &expected_parent);
         let output = command.bounded_output()?;
         let stderr = String::from_utf8(output.stderr)?;
@@ -118,6 +132,24 @@ fn run_scratch_proof_child(mode: &str) -> Result<(), Box<dyn std::error::Error>>
         Some(Path::new(&expected_parent)),
         "scratch parent for {mode}"
     );
+    assert_eq!(
+        env::var_os("HOME").as_deref(),
+        Some(env::temp_dir().as_os_str())
+    );
+    assert_eq!(
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        Some(env::temp_dir().as_os_str()),
+    );
+    assert_eq!(env::var("GIT_CONFIG_GLOBAL")?, "/dev/null");
+    assert_eq!(env::var("GIT_CONFIG_NOSYSTEM")?, "1");
+    for variable in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        assert!(env::var_os(variable).is_none(), "{variable} reached Git");
+    }
     if mode == "panic" {
         let temporary = tempfile::tempdir()?;
         let fixture = cargo_berth_test_support::fixture_tempdir("panic-fixture-");

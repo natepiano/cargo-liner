@@ -5417,11 +5417,13 @@ mod merge_extent {
         let response = json(release);
         assert_eq!(release.status.code(), Some(5), "{response}");
         assert_eq!(response["payload"]["kind"], "no_facts");
-        assert_eq!(
-            response["message"],
-            format!(
-                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
-            )
+        let opening = format!(
+            "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
+        );
+        let message = response["message"].as_str().expect("refusal message");
+        assert!(
+            message.starts_with(&opening) && message.len() > opening.len(),
+            "{response}"
         );
         assert!(events(root).iter().all(|event| {
             event["reservation_id"] != id

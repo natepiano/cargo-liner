@@ -222,8 +222,11 @@ pub(crate) fn execute() -> ExitCode {
             ResolvedEditTarget::OutsideCoordinationDomain => return ExitCode::SUCCESS,
             ResolvedEditTarget::Unresolved { reason } => return refuse(&reason),
         };
-    if std::env::set_current_dir(repository_root).is_err() {
-        return refuse("the selected repository working directory is unavailable");
+    if let Err(error) = std::env::set_current_dir(&repository_root) {
+        return refuse(&format!(
+            "cannot enter repository working directory {}: {error}",
+            repository_root.display(),
+        ));
     }
     harness_session_id_availability.select_for_current_process();
     let recovery_command_line = match check_recovery_command_line(&repository_relative_path) {
@@ -255,18 +258,20 @@ fn resolve_named_edit_target(
 ) -> ResolvedEditTarget {
     if !edit_path.is_absolute() {
         return ResolvedEditTarget::Unresolved {
-            reason: "the edit target must be an absolute path".to_owned(),
+            reason: format!("the edit target {edit_path:?} must be an absolute path"),
         };
     }
     let Ok(working_directory) = working_directory.resolve() else {
         return ResolvedEditTarget::Unresolved {
-            reason: "the hook working directory is unavailable".to_owned(),
+            reason: format!("cannot read the hook process working directory for {edit_path:?}"),
         };
     };
     let Ok(normalized_working_directory) = ledger::normalize_absolute_path(&working_directory)
     else {
         return ResolvedEditTarget::Unresolved {
-            reason: "the hook working directory must be an absolute path".to_owned(),
+            reason: format!(
+                "the hook working directory {working_directory:?} must be an absolute path"
+            ),
         };
     };
     let worktree_context = match WorktreeContext::discover(&normalized_working_directory) {
@@ -277,7 +282,7 @@ fn resolve_named_edit_target(
         Err(error) => {
             return ResolvedEditTarget::Unresolved {
                 reason: format!(
-                    "the hook working directory's repository could not be read: {error}"
+                    "cannot read the repository for hook working directory {working_directory:?}: {error}"
                 ),
             };
         },
@@ -349,21 +354,25 @@ fn place_in_repository(
     payload_edit_path: &Path,
     coordination_domain: &CoordinationDomain,
 ) -> ResolvedEditTarget {
-    let resolved_edit_path =
-        match ledger::canonicalize_through_nearest_existing_ancestor(payload_edit_path) {
-            Ok(resolved_edit_path) => resolved_edit_path,
-            Err(AncestorCanonicalizationError::NoExistingAncestor) => {
-                return ResolvedEditTarget::Unresolved {
-                    reason: "no existing ancestor of the edit target could be resolved".to_owned(),
-                };
-            },
-            Err(AncestorCanonicalizationError::AncestorUnavailable) => {
-                return ResolvedEditTarget::Unresolved {
-                    reason: "the edit target's nearest existing ancestor could not be resolved"
-                        .to_owned(),
-                };
-            },
-        };
+    let resolved_edit_path = match ledger::canonicalize_through_nearest_existing_ancestor(
+        payload_edit_path,
+    ) {
+        Ok(resolved_edit_path) => resolved_edit_path,
+        Err(AncestorCanonicalizationError::NoExistingAncestor) => {
+            return ResolvedEditTarget::Unresolved {
+                reason: format!(
+                    "cannot find an existing ancestor of edit target {payload_edit_path:?}"
+                ),
+            };
+        },
+        Err(AncestorCanonicalizationError::AncestorUnavailable) => {
+            return ResolvedEditTarget::Unresolved {
+                reason: format!(
+                    "cannot resolve the nearest existing ancestor of edit target {payload_edit_path:?}"
+                ),
+            };
+        },
+    };
     resolved_edit_path
         .strip_prefix(&coordination_domain.repository_root)
         .map_or_else(
@@ -444,7 +453,9 @@ fn repository_relative_edit_target(
     }
     let Some(repository_relative_path) = repository_relative_path.to_str() else {
         return ResolvedEditTarget::Unresolved {
-            reason: "the repository-relative edit target is not valid Unicode".to_owned(),
+            reason: format!(
+                "the repository-relative edit target {repository_relative_path:?} must be valid Unicode"
+            ),
         };
     };
     ResolvedEditTarget::WithinRepository {

@@ -39,6 +39,8 @@ pub(super) enum HookWorkingDirectoryResolutionError {
 pub(super) struct HookWorkingDirectoryUnavailable {
     /// The directory the payload named, in the words the payload named it.
     pub(super) working_directory: PathBuf,
+    /// The error from entering the working directory.
+    pub(super) error:             std::io::Error,
 }
 
 impl HookWorkingDirectorySelection {
@@ -74,9 +76,10 @@ impl HookWorkingDirectorySelection {
     pub(super) fn enter_current_process(&self) -> Result<(), HookWorkingDirectoryUnavailable> {
         match self {
             Self::PayloadSupplied(working_directory) => {
-                std::env::set_current_dir(working_directory).map_err(|_| {
+                std::env::set_current_dir(working_directory).map_err(|error| {
                     HookWorkingDirectoryUnavailable {
                         working_directory: working_directory.clone(),
+                        error,
                     }
                 })
             },

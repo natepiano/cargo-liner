@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use super::journal::JournalError;
 use super::lock::MutationLockError;
@@ -22,9 +23,9 @@ pub(crate) enum LedgerError {
     /// No containing `.git` directory or file was found by filesystem traversal.
     RepositoryNotFound,
     /// A `.git` file did not contain a usable `gitdir:` locator.
-    InvalidGitDirectoryFile,
+    InvalidGitDirectoryFile(PathBuf),
     /// A linked-worktree administrative directory had no valid common-directory locator.
-    InvalidCommonDirectoryFile,
+    InvalidCommonDirectoryFile(PathBuf),
     /// A linked-worktree administrative directory was outside the common git directory.
     AdministrativeDirectoryOutsideCommonGitDirectory,
     /// A discovered administrative path was not UTF-8.
@@ -80,11 +81,18 @@ impl Display for LedgerError {
             Self::RepositoryNotFound => {
                 formatter.write_str("no containing git worktree could be found")
             },
-            Self::InvalidGitDirectoryFile => {
-                formatter.write_str("the worktree .git file has no valid gitdir locator")
+            Self::InvalidGitDirectoryFile(path) => {
+                write!(
+                    formatter,
+                    "Worktree file {} has no valid gitdir locator.",
+                    path.display()
+                )
             },
-            Self::InvalidCommonDirectoryFile => formatter
-                .write_str("the linked-worktree administrative directory has no valid commondir"),
+            Self::InvalidCommonDirectoryFile(path) => write!(
+                formatter,
+                "Worktree file {} has no common directory locator.",
+                path.display(),
+            ),
             Self::AdministrativeDirectoryOutsideCommonGitDirectory => formatter.write_str(
                 "the worktree administrative directory is outside the common git directory",
             ),

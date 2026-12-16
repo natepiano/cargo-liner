@@ -444,11 +444,11 @@ fn read_git_directory_file(dot_git_path: &Path) -> Result<PathBuf, LedgerError> 
         .strip_prefix("gitdir:")
         .map(str::trim)
         .filter(|locator| !locator.is_empty())
-        .ok_or(LedgerError::InvalidGitDirectoryFile)?;
+        .ok_or_else(|| LedgerError::InvalidGitDirectoryFile(dot_git_path.to_owned()))?;
     let locator = PathBuf::from(locator);
     let repository_root = dot_git_path
         .parent()
-        .ok_or(LedgerError::InvalidGitDirectoryFile)?;
+        .ok_or_else(|| LedgerError::InvalidGitDirectoryFile(dot_git_path.to_owned()))?;
     let administrative_directory = if locator.is_absolute() {
         locator
     } else {
@@ -460,7 +460,8 @@ fn read_git_directory_file(dot_git_path: &Path) -> Result<PathBuf, LedgerError> 
 fn read_git_administrative_layout(
     worktree_administrative_directory: &Path,
 ) -> Result<GitAdministrativeLayout, LedgerError> {
-    let contents = match fs::read_to_string(worktree_administrative_directory.join("commondir")) {
+    let common_directory_file = worktree_administrative_directory.join("commondir");
+    let contents = match fs::read_to_string(&common_directory_file) {
         Ok(contents) => contents,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok(GitAdministrativeLayout::Main);
@@ -469,7 +470,9 @@ fn read_git_administrative_layout(
     };
     let locator = contents.trim();
     if locator.is_empty() {
-        return Err(LedgerError::InvalidCommonDirectoryFile);
+        return Err(LedgerError::InvalidCommonDirectoryFile(
+            common_directory_file,
+        ));
     }
     fs::canonicalize(worktree_administrative_directory.join(locator))
         .map(|common_git_directory| GitAdministrativeLayout::Linked {
@@ -498,10 +501,42 @@ mod tests {
     use super::CoordinationRunMarkerRemoval;
     use super::DiscoveryCeilings;
     use super::WorktreeContext;
+    use super::read_git_administrative_layout;
+    use super::read_git_directory_file;
     use crate::ids::CoordinationRunId;
     use crate::ids::WorktreeKind;
     use crate::ledger::LedgerError;
     use crate::ledger::test_support;
+
+    #[test]
+    fn malformed_worktree_locators_name_the_files() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let dot_git = directory.path().join(".git");
+        let common_directory_file = directory.path().join("commondir");
+        fs::write(&dot_git, "gitdir: \n")?;
+        fs::write(&common_directory_file, "\n")?;
+        let Err(gitdir_error) = read_git_directory_file(&dot_git) else {
+            return Err("expected an invalid gitdir locator".into());
+        };
+        let Err(common_directory_error) = read_git_administrative_layout(directory.path()) else {
+            return Err("expected an invalid commondir locator".into());
+        };
+        assert_eq!(
+            gitdir_error.to_string(),
+            format!(
+                "Worktree file {} has no valid gitdir locator.",
+                dot_git.display()
+            )
+        );
+        assert_eq!(
+            common_directory_error.to_string(),
+            format!(
+                "Worktree file {} has no common directory locator.",
+                common_directory_file.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_empty_git_directory_is_not_a_repository() {

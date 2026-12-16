@@ -28,7 +28,6 @@ pub(super) enum GateTransactionRejection {
     InvalidCanonicalWorktreeRoot,
     ReservationNotEntering(ReservationId),
     NoHoldToForce(ReservationId),
-    MissingSkippedHold,
     MissingConstraintFact(MissingReadinessFact),
 }
 
@@ -45,7 +44,6 @@ pub(crate) enum GateError {
     CoordinationIdentity(CoordinationIdentityRejection),
     ReservationNotEntering(ReservationId),
     NoHoldToForce(ReservationId),
-    MissingSkippedHold,
     MissingConstraintFact(MissingReadinessFact),
     HookReportedNoIssuingDirectory,
     UnsupportedSymbolicTargetUpdate(IntegrationTarget),
@@ -73,9 +71,6 @@ impl Display for GateError {
                 formatter,
                 "reservation {reservation_id} has no integration hold to force"
             ),
-            Self::MissingSkippedHold => {
-                formatter.write_str("a forced integration found no hold to record")
-            },
             Self::MissingConstraintFact(error) => error.fmt(formatter),
             Self::HookReportedNoIssuingDirectory => formatter.write_str(
                 "the managed reference-transaction hook did not report its issuing directory",
@@ -121,7 +116,6 @@ impl From<GateTransactionRejection> for GateError {
             GateTransactionRejection::NoHoldToForce(reservation_id) => {
                 Self::NoHoldToForce(reservation_id)
             },
-            GateTransactionRejection::MissingSkippedHold => Self::MissingSkippedHold,
             GateTransactionRejection::MissingConstraintFact(error) => {
                 Self::MissingConstraintFact(error)
             },

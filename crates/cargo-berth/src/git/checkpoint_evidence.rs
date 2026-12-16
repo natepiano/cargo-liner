@@ -1,6 +1,8 @@
 //! The evidence a checkpoint could not use.
 
+use std::fmt;
 use std::fmt::Display;
+use std::fmt::Formatter;
 use std::io;
 use std::process::ExitStatus;
 use std::process::Output;
@@ -96,7 +98,22 @@ impl CheckpointEvidenceStep {
     }
 }
 
+impl Display for CheckpointEvidence {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Cannot {} {}: {}",
+            self.step.action(),
+            self.subject,
+            self.diagnostic,
+        )
+    }
+}
+
 fn git_exit_diagnostic(command: &str, status: ExitStatus, stderr: &[u8]) -> String {
+    const STDERR_LIMIT: usize = 1024;
+    const TRUNCATED: &str = " [stderr truncated]";
+
     let exit = status.code().map_or_else(
         || format!("stopped with {status}"),
         |code| format!("exited {code}"),
@@ -105,7 +122,35 @@ fn git_exit_diagnostic(command: &str, status: ExitStatus, stderr: &[u8]) -> Stri
     let stderr = stderr.trim();
     if stderr.is_empty() {
         format!("git {command} {exit}")
+    } else if stderr.len() > STDERR_LIMIT {
+        let end = stderr.floor_char_boundary(STDERR_LIMIT - TRUNCATED.len());
+        format!("git {command} {exit}: {}{TRUNCATED}", &stderr[..end])
     } else {
         format!("git {command} {exit}: {stderr}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::process::ExitStatus;
+
+    use super::git_exit_diagnostic;
+
+    #[test]
+    fn git_exit_diagnostic_bounds_rendered_stderr_at_a_character_boundary() {
+        let status = ExitStatus::from_raw(128 << 8);
+        let stderr = format!(" {}雪{} ", "a".repeat(1004), "tail".repeat(10));
+        assert_eq!(
+            git_exit_diagnostic("rev-list", status, stderr.as_bytes()),
+            format!(
+                "git rev-list exited 128: {} [stderr truncated]",
+                "a".repeat(1004)
+            )
+        );
+        assert_eq!(
+            git_exit_diagnostic("rev-list", status, b" \n "),
+            "git rev-list exited 128"
+        );
     }
 }

@@ -2530,7 +2530,6 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         | GateError::MultipleGatedReferences(_)
         | GateError::ReservationNotEntering(_)
         | GateError::NoHoldToForce(_)
-        | GateError::MissingSkippedHold
         | GateError::Transaction(LedgerTransactionError::CorrectableInput(_)) => {
             write_reference_transaction_diagnostic(format_args!(
                 "cargo-berth trunk gate rejected invalid input: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."

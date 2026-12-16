@@ -146,10 +146,13 @@ fn check_release_refusal(
         response["payload"]["checkpoint_ownership"],
         json!(expected_findings)
     );
+    let path_message = expected_path.map_or_else(String::new, |path| {
+        format!(" Cannot prove ownership of path {path:?} in commit {unowned_commit}.")
+    });
     assert_eq!(
         response["message"],
         format!(
-            "Cannot prove a separate checkpoint for reservation {HOLDER}. The reservation remains active. \
+            "Cannot prove a separate checkpoint for reservation {HOLDER}. The reservation remains active.{path_message} \
              The checkpoint range shares unlanded commit {shared_commit} with open reservation {FOREIGN} \
              ({expected_unit}tip {tip}). Create a new branch from `release-train` with only your own commits. \
              Abandon the old claims. For this claim, run \

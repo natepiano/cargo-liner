@@ -76,14 +76,15 @@ fn checkpoint_groups_keep_unrelated_units_separate() {
     let (repository, [first, second]) = shared_checkpoint_start("builder.2026-12-14.12:13:08");
     let root = repository.path();
 
-    for id in [&first, &second] {
+    let commit = GIT.stdout(root, ["rev-parse", "HEAD"]);
+    for (id, owner, path) in [(&first, &second, "b.rs"), (&second, &first, "a.rs")] {
         let release = berth(root, &["release", id, "--json"], CLAIM_SESSION);
         let response = json(&release);
         assert_eq!(release.status.code(), Some(5), "{response:#}");
         assert_eq!(
             response["message"],
             format!(
-                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active."
+                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Cannot prove ownership of path {path:?} in commit {commit}. Reservation {owner} protects this path."
             )
         );
     }
