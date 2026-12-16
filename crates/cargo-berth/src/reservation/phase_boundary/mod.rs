@@ -10,3 +10,4 @@ pub(crate) use checkpoint::later_claim_owns_suffix;
 pub(crate) use checkpoint::later_holder_claims;
 #[cfg(test)]
 pub(crate) use checkpoint::prove_later_claim_bounds_suffix;
+pub(crate) use checkpoint::recorded_claim_tip;

@@ -4,6 +4,8 @@
 //! write to one lives here, including the private `refs/` namespace that retains each
 //! reservation's protected commit.
 
+pub(crate) mod recorded_heads;
+
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;

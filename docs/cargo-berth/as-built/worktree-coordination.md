@@ -329,7 +329,17 @@ the absent holder's work head against its recorded observation.
 
 Integration is proven against `IntegrationProofRef` (`git/refs.rs`). When the target branch has a configured upstream, only the upstream commit proves integration (`Upstream`), so a local merge that is not pushed reads as `not_integrated`; a configured upstream that cannot be read is unavailable evidence, never a fallback to the local branch. A branch with no upstream proves integration from the local branch (`LocalOnly`). Nothing fetches. Checkpoint snapshots, `current_trunk`, reconciliation reachability, scoped patch checks, merge extents, unchanged-scope releases, release and `--integrated-as` recovery read this proof commit; drift provenance keeps both the local target and its upstream.
 
-Integration evidence is git, not a flag. A reservation's protected tip is pinned by a retention ref at `refs/cargo-berth/reservations/<id>`, so the commit survives branch deletion and `git gc --prune=now`. `git/` runs Git commands through `std::process::Command` and reads repository state through `gix`; there is no libgit2.
+Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reservation-id>/<commit-id>`. A claim protects the checkout HEAD. The last successful merge extent observation supplies each later HEAD. An unavailable checkout keeps its last observation. The release check uses the same `recorded_claim_tip` function.
+
+The ledger writes the new ref under the mutation lock before it appends the record. It removes the previous ref only after the append succeeds. An interruption can leave both refs. Reconciliation uses the journal to select the current ref and removes obsolete refs. A release removes the ref after the ledger records the release.
+
+Reconciliation also creates missing refs for open reservations from older journals. If Git has lost a commit, reconciliation writes this message to stderr and continues.
+
+```text
+Reservation <id> cannot retain its recorded HEAD <tip> because the commit is missing.
+```
+
+The reservation stays open. The checkpoint has its own ref at `refs/cargo-berth/reservations/<id>`. Both refs protect commits from branch deletion and `git gc --prune=now`. The `git/` module uses `std::process::Command` and `gix`.
 
 ### Integration proof
 
@@ -592,7 +602,8 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - The projection versions independently of the journal. A cache that is unreadable but identifiably this repository's rebuilds; one whose identity or fingerprint does not match is fatal.
 - Retention-ref writes suppress hooks through the environment config overlay, never through argv, so every before-and-after argv trace stays comparable.
 - The `reference-transaction` dispatch table fails toward invoking the binary. Anything it cannot classify is treated as actionable.
-- Every outstanding reservation has a retention ref at its protected tip. A released reservation keeps its ref only while a nonterminal dependent needs it, pointing at the witness for `RewrittenIntegration`. Refs move inside the same lock hold as the record that justifies them, only after that append succeeds.
+- The ledger protects each recorded HEAD before it appends the record.
+- Each outstanding reservation has a checkpoint ref at its protected tip. The ledger updates checkpoint refs after a successful append under the same lock. A released reservation keeps its checkpoint ref only while a nonterminal dependent needs it. For `RewrittenIntegration`, the checkpoint ref points to the witness.
 - Edge readiness is derived, never stored. `holds_successor()` remains the single decision point.
 - A readiness question about an absent snapshot entry fails closed with exit 4.
 - Ordering edges never form a cycle; a claim, widen or sequence that would close one is refused before any write.

@@ -108,6 +108,7 @@ pub(crate) use refs::head_object_id;
 pub(crate) use refs::kept_work_ref_name;
 pub(crate) use refs::local_branch_rename_target_resolution;
 pub(crate) use refs::local_target_upstream;
+pub(crate) use refs::recorded_heads;
 pub(crate) use refs::reference_lookup;
 pub(crate) use refs::reservation_retention_ref_name;
 pub(crate) use refs::update_local_branch;

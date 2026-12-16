@@ -1017,7 +1017,7 @@ pub(super) fn other_checkout_claims<'reservations>(
 
 /// The last branch tip that a claim's merge extent observed, or its start when none succeeded.
 /// A claim without a checkout can add no work after this tip.
-fn recorded_claim_tip(reservation: &Reservation) -> &GitObjectId {
+pub(crate) fn recorded_claim_tip(reservation: &Reservation) -> &GitObjectId {
     reservation
         .merge_extent()
         .last_observed_key()

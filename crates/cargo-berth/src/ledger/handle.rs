@@ -1057,6 +1057,7 @@ impl Ledger {
             .reservations
             .as_ref()
             .map_err(|error| LedgerError::ReservationReplay(error.clone()))?;
+        git::recorded_heads::protect_claim(&self.paths.repository_root, &plan.operation)?;
         let append = Journal::open_existing(&self.paths.journal)
             .map_err(LedgerError::from)?
             .append_prepared(&plan.records)
@@ -1128,10 +1129,11 @@ impl Ledger {
             next_projection_generation(position.generation)?,
             operation,
         );
-        let records =
-            PreparedJournalAppend::encode(&[event]).map_err(journal_append_transaction_error)?;
+        let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
+            .map_err(journal_append_transaction_error)?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
         Ok(Some(ScopedClaimAppend {
+            operation: event.operation,
             action,
             records,
             publication,
@@ -1926,10 +1928,18 @@ impl LedgerTransaction {
         &mut self,
         batch: PreparedReconciliationAppend,
     ) -> Result<SessionIdentityMappingPublication, LedgerTransactionError> {
+        let retire = match (&self.replay.reservations, &batch.replay.reservations) {
+            (Ok(before), Ok(after)) => {
+                git::recorded_heads::RetireHeads::prepare(&self.repository_root, before, after)
+                    .map_err(LedgerError::from)?
+            },
+            _ => git::recorded_heads::RetireHeads::default(),
+        };
         let append = self
             .journal
             .append_prepared(&batch.records)
             .map_err(journal_append_transaction_error)?;
+        retire.finish(&self.repository_root)?;
         self.retired_replays
             .push(std::mem::replace(&mut self.replay, batch.replay));
         Ok(batch
@@ -1974,6 +1984,7 @@ impl LedgerTransaction {
         );
         let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
             .map_err(journal_append_transaction_error)?;
+        git::recorded_heads::protect_claim(&self.repository_root, &event.operation)?;
         let kept_work = match &event.operation {
             JournalOperation::Release {
                 reservation_id,
@@ -2023,6 +2034,12 @@ impl LedgerTransaction {
             .advance_repairing_tail(&mut self.replay)
             .map_err(LedgerError::from)
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
+        if let JournalOperation::Release { reservation_id, .. }
+        | JournalOperation::IntegrateAbsentHolder { reservation_id, .. } = &event.operation
+            && let Ok(reservations) = &self.replay.reservations
+        {
+            git::recorded_heads::release(&self.repository_root, *reservation_id, reservations)?;
+        }
         let session_mapping_publication =
             publication.publish_after_append(&self.ledger_directory, append);
         Ok(JournalAppend {
@@ -2253,6 +2270,7 @@ pub(super) fn journal_append_transaction_error(
 }
 
 struct ScopedClaimAppend<Action> {
+    operation:   JournalOperation,
     action:      Action,
     records:     PreparedJournalAppend,
     publication: PreparedSessionMappingPublication,
@@ -2534,6 +2552,48 @@ mod tests {
             records[0].operation,
             JournalOperation::RebindSessionReservation { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_claim_leaves_a_ref_until_replay_confirms_no_record()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        let id = ReservationId::new();
+        let claim = ordering_claim(root, id, TestClaimOrdering::Unordered);
+        let tip = git::head_object_id(root)?;
+        let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let (mut transaction, ()) =
+            ledger.prepare_mutation_from_replay(std::time::Duration::ZERO, |_, _| ())?;
+        let operation = transaction.admit(PreparedOperationSessionChange {
+            operation:   claim,
+            publication: PreparedSessionMappingPublication::Unchanged,
+        })?;
+        let original = ledger.paths.journal.with_extension("original");
+        fs::rename(&ledger.paths.journal, &original)?;
+        fs::create_dir(&ledger.paths.journal)?;
+        assert!(
+            transaction
+                .append(WorktreeId::new(), CoordinationRunId::new(), operation)
+                .is_err()
+        );
+        assert_eq!(
+            git::reference_lookup(root, &reference)?,
+            ReferenceLookup::Present(tip)
+        );
+        fs::remove_dir(&ledger.paths.journal)?;
+        fs::rename(original, &ledger.paths.journal)?;
+        let reservations = Journal::replay_read_only(&ledger.paths.journal)?.reservations?;
+        assert!(reservations.reservation(id).is_err());
+        git::recorded_heads::RetireHeads::prepare(root, &reservations, &reservations)?
+            .finish(root)?;
+        assert_eq!(
+            git::reference_lookup(root, &reference)?,
+            ReferenceLookup::Missing
+        );
         Ok(())
     }
 
@@ -3436,6 +3496,25 @@ mod tests {
         id: ReservationId,
         ordering: TestClaimOrdering,
     ) -> JournalOperation {
+        if crate::git::head_object_id(root).is_err() {
+            let commit = fixture_git_command()
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--quiet",
+                    "--allow-empty",
+                    "-m",
+                    "claim base",
+                ])
+                .current_dir(root)
+                .bounded_output()
+                .expect("create the claim base");
+            assert!(commit.status.success(), "{commit:?}");
+        }
+        let head = crate::git::head_object_id(root).expect("read the claim base");
         let authorization = match ordering {
             TestClaimOrdering::Unordered => serde_json::json!({ "kind": "no_conflict" }),
             TestClaimOrdering::After(holder) => serde_json::json!({
@@ -3448,7 +3527,7 @@ mod tests {
             "op": "claim", "reservation_id": id, "scopes": [{ "path": "shared.rs", "kind": "file" }],
             "source": { "kind": "explicit" }, "purpose": { "kind": "not_provided_by_caller" },
             "trunk_at_claim": "1111111111111111111111111111111111111111",
-            "head_snapshot": { "kind": "branch", "full_ref": "refs/heads/lane", "head": "1111111111111111111111111111111111111111" },
+            "head_snapshot": { "kind": "branch", "full_ref": "refs/heads/lane", "head": head },
             "phase_start_head": "1111111111111111111111111111111111111111",
             "worktree_root": root, "worktree_administrative_locator": "main",
             "authorization": authorization, "coordination_identity_provenance": "not_presented",
