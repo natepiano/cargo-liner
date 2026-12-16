@@ -28,7 +28,6 @@ pub(crate) enum CheckpointEvidenceStep {
     MergeConflicts,
     MergeHistory,
     MergeReplay,
-    PathCase,
     PathScope,
     RecoveryCommand,
     TargetBranch,
@@ -40,7 +39,7 @@ pub(crate) enum CheckpointEvidenceStep {
 /// The failed operation, its input, and the reason it failed.
 #[derive(Debug)]
 pub(crate) struct CheckpointEvidence {
-    pub(crate) step:       CheckpointEvidenceStep,
+    pub(crate) step:       Option<CheckpointEvidenceStep>,
     pub(crate) opening:    String,
     pub(crate) diagnostic: String,
 }
@@ -60,7 +59,6 @@ impl CheckpointEvidenceStep {
             Self::MergeConflicts => "verify merge conflict paths for",
             Self::MergeHistory => "read the merge history of",
             Self::MergeReplay => "replay merge",
-            Self::PathCase => "read the path case policy in",
             Self::PathScope => "read the reservation scope for path",
             Self::RecoveryCommand => "render the recovery command for path",
             Self::TargetBranch => "verify the checkpoint against target branch",
@@ -76,7 +74,7 @@ impl CheckpointEvidenceStep {
         diagnostic: impl Display,
     ) -> CheckpointRefusal {
         CheckpointRefusal::UnavailableEvidence(CheckpointEvidence {
-            step:       self,
+            step:       Some(self),
             opening:    format!("Cannot {} {subject}", self.action()),
             diagnostic: diagnostic.to_string(),
         })
@@ -105,7 +103,7 @@ impl CheckpointEvidenceStep {
 impl CheckpointRefusal {
     pub(crate) fn path_case(error: &PathCaseError) -> Self {
         Self::UnavailableEvidence(CheckpointEvidence {
-            step:       CheckpointEvidenceStep::PathCase,
+            step:       None,
             opening:    error.opening().to_string(),
             diagnostic: error.cause().to_string(),
         })

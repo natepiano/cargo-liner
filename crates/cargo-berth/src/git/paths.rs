@@ -1247,7 +1247,7 @@ mod tests {
         };
         assert!(matches!(
             missing_holder.step,
-            CheckpointEvidenceStep::MissingHolderCommit { holder: id } if id == holder
+            Some(CheckpointEvidenceStep::MissingHolderCommit { holder: id }) if id == holder
         ));
 
         let Err(CheckpointRefusal::UnavailableEvidence(missing_requester)) =
@@ -1257,7 +1257,7 @@ mod tests {
         };
         assert!(matches!(
             missing_requester.step,
-            CheckpointEvidenceStep::MergeBases { holder: id } if id == holder
+            Some(CheckpointEvidenceStep::MergeBases { holder: id }) if id == holder
         ));
         Ok(())
     }

@@ -1716,13 +1716,13 @@ impl Display for ReleaseError {
 fn fmt_unavailable_evidence(
     formatter: &mut Formatter<'_>,
     reservation_id: &ReservationId,
-    step: CheckpointEvidenceStep,
+    step: Option<CheckpointEvidenceStep>,
     opening: &str,
     diagnostic: &str,
 ) -> fmt::Result {
     formatter.write_str(opening)?;
-    if let CheckpointEvidenceStep::MergeBases { holder }
-    | CheckpointEvidenceStep::MissingHolderCommit { holder } = step
+    if let Some(CheckpointEvidenceStep::MergeBases { holder }
+    | CheckpointEvidenceStep::MissingHolderCommit { holder }) = step
     {
         write!(
             formatter,
@@ -1732,7 +1732,7 @@ fn fmt_unavailable_evidence(
         write!(formatter, " for reservation {reservation_id}")?;
     }
     write!(formatter, ": {diagnostic}. The reservation remains active.")?;
-    if let CheckpointEvidenceStep::MissingHolderCommit { holder } = step {
+    if let Some(CheckpointEvidenceStep::MissingHolderCommit { holder }) = step {
         write!(
             formatter,
             " If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
