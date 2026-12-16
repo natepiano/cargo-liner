@@ -251,6 +251,12 @@ fn read_request() -> Result<PreToolUseEditAuthorizationRequest, PreToolUsePayloa
     PreToolUseEditAuthorizationRequest::from_value(&value)
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "Keep quotes, escaped control characters, and invalid Unicode in path diagnostics."
+)]
+fn quoted_hook_path(path: &Path) -> String { format!("{path:?}") }
+
 /// Place one named edit path in the repository selected by the hook working directory.
 fn resolve_named_edit_target(
     edit_path: &Path,
@@ -259,16 +265,16 @@ fn resolve_named_edit_target(
     if !edit_path.is_absolute() {
         return ResolvedEditTarget::Unresolved {
             reason: format!(
-                "the edit target {:?} must be an absolute path",
-                edit_path.as_os_str()
+                "the edit target {} must be an absolute path",
+                quoted_hook_path(edit_path)
             ),
         };
     }
     let Ok(working_directory) = working_directory.resolve() else {
         return ResolvedEditTarget::Unresolved {
             reason: format!(
-                "cannot read the hook process working directory for {:?}",
-                edit_path.as_os_str()
+                "cannot read the hook process working directory for {}",
+                quoted_hook_path(edit_path)
             ),
         };
     };
@@ -276,8 +282,8 @@ fn resolve_named_edit_target(
     else {
         return ResolvedEditTarget::Unresolved {
             reason: format!(
-                "the hook working directory {:?} must be an absolute path",
-                working_directory.as_os_str()
+                "the hook working directory {} must be an absolute path",
+                quoted_hook_path(&working_directory)
             ),
         };
     };
@@ -289,8 +295,8 @@ fn resolve_named_edit_target(
         Err(error) => {
             return ResolvedEditTarget::Unresolved {
                 reason: format!(
-                    "cannot read the repository for hook working directory {:?}: {error}",
-                    working_directory.as_os_str()
+                    "cannot read the repository for hook working directory {}: {error}",
+                    quoted_hook_path(&working_directory)
                 ),
             };
         },
@@ -368,16 +374,16 @@ fn place_in_repository(
             Err(AncestorCanonicalizationError::NoExistingAncestor) => {
                 return ResolvedEditTarget::Unresolved {
                     reason: format!(
-                        "cannot find an existing ancestor of edit target {:?}",
-                        payload_edit_path.as_os_str()
+                        "cannot find an existing ancestor of edit target {}",
+                        quoted_hook_path(payload_edit_path)
                     ),
                 };
             },
             Err(AncestorCanonicalizationError::AncestorUnavailable) => {
                 return ResolvedEditTarget::Unresolved {
                     reason: format!(
-                        "cannot resolve the nearest existing ancestor of edit target {:?}",
-                        payload_edit_path.as_os_str()
+                        "cannot resolve the nearest existing ancestor of edit target {}",
+                        quoted_hook_path(payload_edit_path)
                     ),
                 };
             },
@@ -463,8 +469,8 @@ fn repository_relative_edit_target(
     let Some(repository_relative_path) = repository_relative_path.to_str() else {
         return ResolvedEditTarget::Unresolved {
             reason: format!(
-                "the repository-relative edit target {:?} must be valid Unicode",
-                repository_relative_path.as_os_str()
+                "the repository-relative edit target {} must be valid Unicode",
+                quoted_hook_path(repository_relative_path)
             ),
         };
     };
