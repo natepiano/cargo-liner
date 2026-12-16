@@ -1500,6 +1500,8 @@ mod tests {
         }
         // Isolate Git config at the executable boundary so only the test selects the read route.
         let shim = tempfile::tempdir()?;
+        let home = shim.path().join("home");
+        std::fs::create_dir(&home)?;
         let path = git_shim_path(
             shim.path(),
             "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null",
@@ -1509,8 +1511,8 @@ mod tests {
             .arg("--nocapture")
             .env("CARGO_BERTH_READ_ENVIRONMENT_TEST", name)
             .env("PATH", path)
-            .env("HOME", shim.path())
-            .env("XDG_CONFIG_HOME", shim.path())
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &home)
             .env_remove("GIT_CONFIG_NOSYSTEM")
             .env_remove("GIT_CONFIG_GLOBAL")
             .envs(environment.iter().copied())
