@@ -25,8 +25,11 @@ use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::process::WaitId;
 
+/// The Git executable.
 pub(super) const GIT_BINARY: &str = "git";
+/// Disable optional locks for Git reads.
 pub(super) const GIT_NO_OPTIONAL_LOCKS_ARG: &str = "--no-optional-locks";
+/// Select the Git directory before the subcommand.
 pub(crate) const GIT_DIR_PREFIX: &str = "--git-dir=";
 
 /// Repository history walks and hooks may need seconds on a loaded host.
