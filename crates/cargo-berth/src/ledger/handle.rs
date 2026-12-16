@@ -70,6 +70,7 @@ use crate::edge::EdgeReplayError;
 use crate::edge::OrderingDeclarationError;
 use crate::edge::OrderingGraph;
 use crate::git;
+use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::JournalByteOffset;
 use crate::ids::ProjectionGeneration;
@@ -612,7 +613,7 @@ pub(crate) struct CoverClaimActor {
 
 /// Marker imports that reconciliation could not append after repairing any partial tail.
 pub(crate) struct RecoverableReconciliationAppendFailures {
-    pub(crate) head_maintenance: git::RetentionMaintenance,
+    pub(crate) head_maintenance: RetentionMaintenance,
     operations:                  Vec<JournalOperation>,
 }
 
@@ -1929,10 +1930,8 @@ impl LedgerTransaction {
     fn append_prepared_reconciliation(
         &mut self,
         batch: PreparedReconciliationAppend,
-    ) -> Result<
-        (SessionIdentityMappingPublication, git::RetentionMaintenance),
-        LedgerTransactionError,
-    > {
+    ) -> Result<(SessionIdentityMappingPublication, RetentionMaintenance), LedgerTransactionError>
+    {
         let retire = match (&self.replay.reservations, &batch.replay.reservations) {
             (Ok(before), Ok(after)) => {
                 git::RetireHeads::prepare(&self.repository_root, before, after)?
@@ -2067,7 +2066,7 @@ impl LedgerTransaction {
     > {
         let mut publication = SessionIdentityMappingPublication::Published;
         let mut failures = RecoverableReconciliationAppendFailures {
-            head_maintenance: git::RetentionMaintenance::Completed,
+            head_maintenance: RetentionMaintenance::Completed,
             operations:       Vec::new(),
         };
         for operation in operations {

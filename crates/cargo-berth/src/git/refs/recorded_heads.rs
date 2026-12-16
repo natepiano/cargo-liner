@@ -36,7 +36,7 @@ thread_local! {
     static HEAD_WARNINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// SessionStart includes missing commits in its stdout response.
+/// `SessionStart` includes missing commits in its stdout response.
 pub(crate) fn capture_head_warnings<T>(read: impl FnOnce() -> T) -> (T, Vec<String>) {
     let previous = HEAD_WARNINGS.replace(Some(Vec::new()));
     let result = read();
