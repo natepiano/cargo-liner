@@ -1525,12 +1525,9 @@ fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
         let envelope = json_output(&refused);
         assert_coordination_identity_rejection(&envelope, "session_worktree_mismatch", &[]);
         let message = envelope["message"].as_str().expect("mismatch message");
-        assert!(message.contains(&format!(
-            "The original command names reservation {reservation}."
-        )));
-        assert!(message.contains(&format!(
-            "Use the session for that reservation in {}.",
-            target_root.display()
+        assert!(message.ends_with(&format!(
+            "The session cannot run the command for reservation {reservation} in {}. No command runs the original command under the stored work name yet. No state changed.",
+            target_root.display(),
         )));
         let retried = run_berth_with_session(&target_root, arguments, target_session);
         assert!(retried.status.success(), "{retried:?}");

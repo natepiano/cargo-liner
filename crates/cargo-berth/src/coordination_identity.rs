@@ -733,7 +733,7 @@ impl Display for SessionWorktreeMismatchRejection {
                 root: Some(root),
             } => write!(
                 formatter,
-                "The original command names reservation {reservation_id}. Use the session for that reservation in {root}. ",
+                "The session cannot run the command for reservation {reservation_id} in {root}. No command runs the original command under the stored work name yet. ",
             ),
             MismatchRetry::NamedReservation {
                 reservation_id,
@@ -743,7 +743,7 @@ impl Display for SessionWorktreeMismatchRejection {
                 "The original command names unknown reservation {reservation_id}. Run `cargo-berth board --json` to find an active reservation. ",
             ),
             MismatchRetry::Git => formatter.write_str(
-                "Retry the original Git command in the issuing folder from the session for that work. ",
+                "The Git command failed because this session selects work in another checkout. No command runs the original command under the stored work name yet. ",
             ),
             MismatchRetry::HoldingFolder => {
                 if let Some(SessionWorktreeMismatchRecoveryAction::RerunFromHoldingWorktree {

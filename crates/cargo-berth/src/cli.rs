@@ -40,6 +40,7 @@ use crate::config::Enrollment;
 use crate::constants::OVERLAP_WHY_ARGUMENT;
 use crate::constants::OVERLAP_WHY_ARGUMENT_ID;
 use crate::constants::OVERLAP_WHY_VALUE_NAME;
+use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::drift::DriftComparisonChoice;
@@ -2522,6 +2523,14 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         GateError::HookReportedNoIssuingDirectory => {
             write_reference_transaction_diagnostic(format_args!(
                 "cargo-berth trunk gate refused this ref transaction because the managed reference-transaction hook did not report the issuing worktree. Run cargo-berth init to reinstall the hook, then retry the git command. To proceed immediately, rerun the git command with CARGO_BERTH_BYPASS=1."
+            ));
+            BerthExit::UsageError.into()
+        },
+        GateError::CoordinationIdentity(
+            rejection @ CoordinationIdentityRejection::SessionWorktreeMismatch(_),
+        ) => {
+            write_reference_transaction_diagnostic(format_args!(
+                "cargo-berth trunk gate: {rejection}"
             ));
             BerthExit::UsageError.into()
         },

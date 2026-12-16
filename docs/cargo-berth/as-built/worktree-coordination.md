@@ -404,7 +404,7 @@ An edge between reservations judged at the same branch uses that branch's integr
 It can refuse a stale session mapping, a stale marker, or a session and worktree mismatch.
 `validate_worktree_occupancy` can refuse an acquisition when another run holds the worktree.
 
-The refusal gives the recovery command for the checkout where the work belongs.
+Use the checkout in the message when the refusal gives a work-start command.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo <folder>
@@ -417,9 +417,10 @@ Cargo-berth fills in the folder if it knows the path.
 - A stale worktree marker requires `cargo-berth board --json` before the work-start command. The board reconciles reservations and removes the inactive marker.
 - An occupied worktree requires the incumbent to finish and release its reservation before the caller starts work there. If the incumbent still works there, use a separate checkout.
 - A mismatch names the checkout of the reservation that the session selects.
-  If the command names a reservation in another checkout, use the session for that reservation in its checkout.
-  For a Git hook refusal, retry the original Git command in the issuing checkout from the session for that work.
-  To continue the mapped work, use its holding checkout.
+  If the command names a reservation in another checkout, the refusal also names that reservation and checkout.
+  A Git hook refusal names the checkout where Git ran.
+  In these two cases, no command runs the original command under the stored work name yet.
+  Other mismatch refusals can give a command to continue the mapped work in its holding checkout.
 
 The occupancy refusal applies to acquisition. On post-commit drift, the same command can also record an incursion.
 
