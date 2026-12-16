@@ -1,5 +1,19 @@
 # Failure messages
 
+## Release refusal for a merge-base error (List 2975)
+
+`release` compares the requesting reservation's commit with the holder's commit.
+If Git cannot read the merge bases, the release still fails.
+Only a missing holder commit adds the command for the holder's owner.
+The owner must confirm that both the worktree and the branch are gone before retirement.
+Other merge-base failures omit the command.
+
+For example, Git cannot find commit `B` for holder `H` during a release request for `R`.
+
+```text
+Cannot read the merge bases of A and B (holder reservation H) for requesting reservation R: git merge-base exited 128: fatal: Not a valid commit name B. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve H --retire-orphan --why <why>`.
+```
+
 ## Message audit for List 2783
 
 | Site | Missing information | Message now names |

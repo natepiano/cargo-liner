@@ -1693,10 +1693,12 @@ impl Display for ReleaseError {
                     }
                     Ok(())
                 },
-                CheckpointRefusal::UnavailableEvidence(evidence) => write!(
+                CheckpointRefusal::UnavailableEvidence(evidence) => fmt_unavailable_evidence(
                     formatter,
-                    "{} for reservation {reservation_id}: {}. The reservation remains active.",
-                    evidence.opening, evidence.diagnostic,
+                    reservation_id,
+                    evidence.step,
+                    &evidence.opening,
+                    &evidence.diagnostic,
                 ),
                 CheckpointRefusal::UnsupportedGit { version } => write!(
                     formatter,
@@ -1709,6 +1711,34 @@ impl Display for ReleaseError {
             Self::EdgeReplay(error) => write!(formatter, "ordering replay failed: {error}"),
         }
     }
+}
+
+fn fmt_unavailable_evidence(
+    formatter: &mut Formatter<'_>,
+    reservation_id: &ReservationId,
+    step: CheckpointEvidenceStep,
+    opening: &str,
+    diagnostic: &str,
+) -> fmt::Result {
+    formatter.write_str(opening)?;
+    if let CheckpointEvidenceStep::MergeBases { holder }
+    | CheckpointEvidenceStep::MissingHolderCommit { holder } = step
+    {
+        write!(
+            formatter,
+            " (holder reservation {holder}) for requesting reservation {reservation_id}"
+        )?;
+    } else {
+        write!(formatter, " for reservation {reservation_id}")?;
+    }
+    write!(formatter, ": {diagnostic}. The reservation remains active.")?;
+    if let CheckpointEvidenceStep::MissingHolderCommit { holder } = step {
+        write!(
+            formatter,
+            " If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+        )?;
+    }
+    Ok(())
 }
 
 impl std::error::Error for ReleaseError {}
@@ -1875,13 +1905,51 @@ mod tests {
         "git commit expression \"tip\" does not resolve",
         "Cannot read the kept commit tip"
     );
-    checkpoint_evidence_message!(
-        checkpoint_merge_bases_message,
-        MergeBases,
-        "A and B",
-        "git merge-base exited 128",
-        "Cannot read the merge bases of A and B"
-    );
+
+    #[test]
+    fn other_merge_base_failures_omit_the_retirement_command() -> Result<(), Box<dyn Error>> {
+        let requester = ReservationId::new();
+        let holder = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            reservation_id: requester,
+            target:         IntegrationTarget::from_branch_argument("main")?,
+            refusal:        CheckpointEvidenceStep::MergeBases { holder }.refusal(
+                "A and B",
+                "git merge-base exited 128: fatal: Not a valid commit name A",
+            ),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot read the merge bases of A and B (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name A. The reservation remains active."
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_holder_commit_names_both_reservations_and_the_owner_command()
+    -> Result<(), Box<dyn Error>> {
+        let requester = ReservationId::new();
+        let holder = ReservationId::new();
+        let missing = "08e87b0bfb87f95bb0dca375ea28c0323b9ed8d5";
+        let failure = ReleaseError::Checkpoint {
+            reservation_id: requester,
+            target:         IntegrationTarget::from_branch_argument("main")?,
+            refusal:        CheckpointEvidenceStep::MissingHolderCommit { holder }.refusal(
+                format_args!("A and {missing}"),
+                format_args!("git merge-base exited 128: fatal: Not a valid commit name {missing}"),
+            ),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot read the merge bases of A and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name {missing}. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+            ),
+        );
+        Ok(())
+    }
+
     checkpoint_evidence_message!(
         checkpoint_merge_conflicts_message,
         MergeConflicts,

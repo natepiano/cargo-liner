@@ -46,6 +46,8 @@ use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_REVERSE_ARG;
 use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
+use super::object::CommitObjectResolution;
+use super::object::OperationObjectReader;
 use super::reachability;
 use super::reachability::MergeTreeMessages;
 use super::reachability::MergeTreeProcess;
@@ -881,9 +883,15 @@ pub(crate) fn checkpoint_range_intersection(
     repository_root: &Path,
     left: &GitObjectId,
     right: &GitObjectId,
+    holder: ReservationId,
     excluded: &[&GitObjectId],
 ) -> Result<CheckpointRangeIntersection, CheckpointRefusal> {
-    let bases = merge_bases(repository_root, &left.to_string(), &right.to_string())?;
+    let bases = merge_bases(
+        repository_root,
+        &left.to_string(),
+        &right.to_string(),
+        holder,
+    )?;
     if bases.is_empty() {
         return Ok(CheckpointRangeIntersection::Disjoint);
     }
@@ -894,8 +902,8 @@ fn merge_bases(
     repository_root: &Path,
     left: &str,
     right: &str,
+    holder: ReservationId,
 ) -> Result<String, CheckpointRefusal> {
-    let step = CheckpointEvidenceStep::MergeBases;
     let subject = format_args!("{left} and {right}");
     let bases = command::git_output(
         repository_root,
@@ -907,6 +915,17 @@ fn merge_bases(
     {
         return Ok(String::new());
     }
+    let step = if bases.as_ref().is_ok_and(|output| !output.status.success())
+        && matches!(
+            OperationObjectReader::new(repository_root)
+                .resolve(&[right.to_owned()])
+                .as_deref(),
+            Ok([CommitObjectResolution::Missing])
+        ) {
+        CheckpointEvidenceStep::MissingHolderCommit { holder }
+    } else {
+        CheckpointEvidenceStep::MergeBases { holder }
+    };
     let bases = step.git_output(subject, GIT_MERGE_BASE_COMMAND, bases)?;
     if bases.stdout.is_empty() {
         return Err(step.refusal(subject, "git merge-base returned no commit"));
@@ -1195,11 +1214,13 @@ pub(crate) struct IncursionPathLogInvocation {
 
 #[cfg(test)]
 mod tests {
+    use super::CheckpointEvidenceStep;
     use super::CheckpointOwnershipCheck;
     use super::CheckpointPathOwnership;
     use super::CheckpointRefusal;
     use super::checkout_imported_linear_candidate;
     use super::commit_range_touches_only;
+    use super::merge_bases;
     use super::merge_conflict_paths;
     use super::require_checkpoint_ancestry;
     use super::unlanded_commit_paths_fit;
@@ -1211,7 +1232,35 @@ mod tests {
     use crate::git::reachability::MergeTreeReply;
     use crate::git::reachability::MergeTreeStatus;
     use crate::git::refs;
+    use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
+
+    #[test]
+    fn merge_base_failure_identifies_only_a_missing_holder_commit() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let head = fixture.phase_start_head.to_string();
+        let holder = ReservationId::new();
+        let Err(CheckpointRefusal::UnavailableEvidence(missing_holder)) =
+            merge_bases(fixture.root(), &head, UNAVAILABLE_OBJECT_ID, holder)
+        else {
+            return Err("expected Git to refuse the missing holder commit".into());
+        };
+        assert!(matches!(
+            missing_holder.step,
+            CheckpointEvidenceStep::MissingHolderCommit { holder: id } if id == holder
+        ));
+
+        let Err(CheckpointRefusal::UnavailableEvidence(missing_requester)) =
+            merge_bases(fixture.root(), UNAVAILABLE_OBJECT_ID, &head, holder)
+        else {
+            return Err("expected Git to refuse the missing requester commit".into());
+        };
+        assert!(matches!(
+            missing_requester.step,
+            CheckpointEvidenceStep::MergeBases { holder: id } if id == holder
+        ));
+        Ok(())
+    }
 
     #[test]
     fn ancestry_refusal_names_the_tip_and_ancestor() -> FixtureResult {
