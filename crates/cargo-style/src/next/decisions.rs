@@ -861,17 +861,20 @@ mod tests {
     #[test]
     fn document_history_records_a_failed_unkeyed_log() -> Result<(), Box<dyn std::error::Error>> {
         let fixture = fixture_tempdir("cargo-style-document-history-");
-        let folder = fixture.path();
-        let repo = folder.join("repo");
-        fs::create_dir(&repo)?;
-        let _ = git_objects::read(&repo, &["init", "--quiet", "--template="])?;
-        let mut source = FindingSource::open(&repo)?;
+        let repo = fixture.path();
+        let _ = git_objects::read(repo, &["init", "--quiet", "--template="])?;
+        let mut source = FindingSource::open(repo)?;
+        let folder = repo.join("docs");
+        fs::create_dir(&folder)?;
+        // A missing Git directory makes the log fail inside any parent checkout.
+        let git_file = folder.join(".git");
+        fs::write(&git_file, "gitdir: missing-git-directory\n")?;
         let document = folder.join("production.md");
         fs::write(&document, "# Production\n")?;
 
         outside_reads::start();
         let paths =
-            document_history_paths(&document, folder, OsStr::new("production.md"), &mut source);
+            document_history_paths(&document, &folder, OsStr::new("production.md"), &mut source);
         let recorded = outside_reads::finish();
         assert!(paths.is_empty());
         let RecordedReads::Checkable(reads) = recorded else {
@@ -879,7 +882,8 @@ mod tests {
         };
         assert!(matches!(outside_reads::check(&reads), ReadCheck::Unchanged));
 
-        let _ = git_objects::read(folder, &["init", "--quiet", "--template="])?;
+        fs::remove_file(git_file)?;
+        let _ = git_objects::read(&folder, &["init", "--quiet", "--template="])?;
         assert!(matches!(outside_reads::check(&reads), ReadCheck::Changed));
         Ok(())
     }
