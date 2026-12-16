@@ -54,6 +54,34 @@ fn fixture_cache_cleanup_removes_a_deleted_targets_cache() -> TestResult {
 }
 
 #[test]
+fn fixture_cache_cleanup_keeps_a_locked_cache_for_a_deleted_target() -> TestResult {
+    let root = fixture_tempdir("fixture-cache-");
+    let owner = root.path().join("owner");
+    let target = root.path().join("deleted-target");
+    fs::create_dir(&target)?;
+    let deleted = owner.join(target_identity(&target)?);
+    let generation = deleted.join(format!("build-{}", "a".repeat(64)));
+    fs::create_dir_all(&generation)?;
+    fs::write(
+        deleted.join("target-path"),
+        target.as_os_str().as_encoded_bytes(),
+    )?;
+    fs::remove_dir(&target)?;
+
+    let lock = fs::File::open(&deleted)?;
+    lock.try_lock_shared()?;
+    let own = owner.join("1-1");
+    let current = own.join("current");
+    prune_caches(&owner, &own, &current)?;
+    assert!(generation.is_dir());
+
+    drop(lock);
+    prune_caches(&owner, &own, &current)?;
+    assert!(!deleted.exists());
+    Ok(())
+}
+
+#[test]
 fn fixture_cache_cleanup_removes_the_cache_for_a_replaced_target() -> TestResult {
     let root = fixture_tempdir("fixture-cache-");
     let owner = root.path().join("owner");
