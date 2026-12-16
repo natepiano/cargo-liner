@@ -1,0 +1,55 @@
+//! Register the ticket writer with the SQLite instance that owns the connection.
+
+#[path = "../create.rs"]
+mod create;
+#[path = "../store.rs"]
+mod store;
+
+use std::ffi::c_char;
+use std::ffi::c_int;
+
+use gix_hash as hash;
+use rusqlite::Connection;
+use rusqlite::Error;
+use rusqlite::ffi;
+use rusqlite::functions::Context;
+use rusqlite::functions::FunctionFlags;
+
+/// SQLite calls this entry point when the adapter loads the extension.
+///
+/// # Safety
+/// SQLite must supply a live connection, error slot, and its own API table.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_styleticket_init(
+    database: *mut ffi::sqlite3,
+    message: *mut *mut c_char,
+    api: *mut ffi::sqlite3_api_routines,
+) -> c_int {
+    // SAFETY: SQLite owns the three arguments. The initializer only registers functions.
+    unsafe { Connection::extension_init2(database, message, api, register) }
+}
+
+fn register(connection: Connection) -> rusqlite::Result<bool> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
+    connection
+        .create_scalar_function("style_ticket_protocol", 0, flags, |_| Ok(store::PROTOCOL))?;
+    connection.create_scalar_function("style_ticket_write", 2, flags, write)?;
+    Ok(false)
+}
+
+fn write(context: &Context<'_>) -> rusqlite::Result<String> {
+    let action: String = context.get(0)?;
+    let request: String = context.get(1)?;
+    // SAFETY: The callback owns the connection reference until it returns to SQLite.
+    let connection = unsafe { context.get_connection()? };
+    // SAFETY: The reference is live. The database name is a static C string.
+    let state = unsafe { ffi::sqlite3_txn_state(connection.handle(), c"main".as_ptr()) };
+    if state != ffi::SQLITE_TXN_WRITE || connection.is_autocommit() {
+        return Err(Error::UserFunctionError(
+            "ticket writes require a write transaction".into(),
+        ));
+    }
+    let reply = store::write(&connection, &action, &request)
+        .map_err(|error| Error::UserFunctionError(Box::new(error)))?;
+    serde_json::to_string(&reply).map_err(|error| Error::UserFunctionError(Box::new(error)))
+}
