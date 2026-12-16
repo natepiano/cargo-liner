@@ -40,3 +40,5 @@
 The nextest wrapper uses the test scratch root as `HOME` and `XDG_CONFIG_HOME`. The template builder uses a private directory.
 
 Both processes disable system and global Git config and clear inherited Git config overrides. Individual tests can still set explicit config for a child.
+
+The Git read routing tests give their child a private home. A test shim applies the Git config settings when it starts Git. This lets each test select the read route.

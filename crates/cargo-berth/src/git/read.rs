@@ -816,6 +816,7 @@ pub(super) fn branches_at(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
@@ -829,6 +830,7 @@ mod tests {
     use super::GitReadRequirement;
     use super::RepositoryRead;
     use super::status;
+    use crate::coordination_identity::shell_quote;
     use crate::git::command;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
@@ -843,6 +845,24 @@ mod tests {
     enum EnvironmentTestRole {
         Child,
         ParentFinished,
+    }
+
+    fn git_shim_path(directory: &Path, setup: &str) -> FixtureResult<OsString> {
+        let path = std::env::var_os("PATH").ok_or("PATH missing")?;
+        let git = std::env::split_paths(&path)
+            .map(|directory| directory.join("git"))
+            .find(|candidate| candidate.is_file())
+            .ok_or("git missing")?;
+        let executable = directory.join("git");
+        let git = shell_quote(git.to_str().ok_or("Git executable path encoding")?);
+        std::fs::write(
+            &executable,
+            format!("#!/bin/sh\n{setup}\nexec {git} \"$@\"\n"),
+        )?;
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
+        Ok(std::env::join_paths(
+            std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&path)),
+        )?)
     }
 
     fn in_process<T>(read: RepositoryRead<T>) -> Result<T, Box<dyn std::error::Error>> {
@@ -1040,24 +1060,8 @@ mod tests {
             .arg(root.join("excludes"))
             .bounded_output()?;
         assert!(output.status.success(), "{output:?}");
-        let git = std::env::split_paths(&std::env::var_os("PATH").ok_or("PATH missing")?)
-            .map(|path| path.join("git"))
-            .find(|path| path.is_file())
-            .ok_or("git missing")?;
-        let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
-        let executable = root.join("git");
-        std::fs::write(
-            &executable,
-            format!(
-                "#!/bin/sh\nexport GIT_CONFIG_SYSTEM={}\nexec {} \"$@\"\n",
-                quote(&config),
-                quote(&git)
-            ),
-        )?;
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755))?;
-        let path = std::env::join_paths(std::iter::once(root.to_path_buf()).chain(
-            std::env::split_paths(&std::env::var_os("PATH").ok_or("PATH missing")?),
-        ))?;
+        let config = shell_quote(config.to_str().ok_or("Git system config path encoding")?);
+        let path = git_shim_path(root, &format!("export GIT_CONFIG_SYSTEM={config}"))?;
         let output = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
             .arg(TEST)
             .arg("--nocapture")
@@ -1491,10 +1495,21 @@ mod tests {
         if std::env::var("CARGO_BERTH_READ_ENVIRONMENT_TEST").as_deref() == Ok(name) {
             return Ok(EnvironmentTestRole::Child);
         }
+        // Isolate Git config at the executable boundary so only the test selects the read route.
+        let shim = tempfile::tempdir()?;
+        let path = git_shim_path(
+            shim.path(),
+            "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null",
+        )?;
         let output = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
             .arg(name)
             .arg("--nocapture")
             .env("CARGO_BERTH_READ_ENVIRONMENT_TEST", name)
+            .env("PATH", path)
+            .env("HOME", shim.path())
+            .env("XDG_CONFIG_HOME", shim.path())
+            .env_remove("GIT_CONFIG_NOSYSTEM")
+            .env_remove("GIT_CONFIG_GLOBAL")
             .envs(environment.iter().copied())
             .bounded_output()?;
         assert!(output.status.success(), "{output:?}");
