@@ -696,7 +696,9 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
     assert!(mismatch_diagnostic.contains("phase_reservation.py claim"));
     assert!(!mismatch_diagnostic.contains("clear-session"));
     assert!(!mismatch_diagnostic.contains("CARGO_BERTH_SESSION_ID"));
-    assert!(mismatch_diagnostic.contains("Retry the original Git command"));
+    assert!(
+        mismatch_diagnostic.contains("Then retry the original Git command in the holding folder.")
+    );
     assert!(mismatch_diagnostic.contains("No state changed."));
     assert!(!mismatch_diagnostic.contains("__reference-transaction"));
     assert!(

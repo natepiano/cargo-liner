@@ -5636,7 +5636,7 @@ fn a_refused_target_run_merging_a_covered_branch_reports_no_incursion() -> TestR
     fixture.fast_forward_covered_contribution()?;
     let output = fixture.refused_hook()?;
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("cannot take work here"),
+        String::from_utf8_lossy(&output.stdout).contains("cannot acquire work here."),
         "{output:?}"
     );
     fixture.assert_no_incursion(&output)
