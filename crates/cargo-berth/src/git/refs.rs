@@ -13,6 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
+use super::child;
 use super::child::ChildProcess;
 use super::command;
 use super::command::GitHookExecutionPolicy;
@@ -707,7 +708,7 @@ fn commit_retention_writes(
     input.push_str("commit\n");
     let description = child.command().to_owned();
     let output = command::child_output_with_input(child, input.as_bytes())
-        .map_err(|error| GitError::Io(super::child::process_error(&description, error)))?;
+        .map_err(|error| GitError::Io(child::process_error(&description, error)))?;
     if output.status.success() {
         Ok(())
     } else {

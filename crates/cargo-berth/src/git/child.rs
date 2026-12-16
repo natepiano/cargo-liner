@@ -1,5 +1,8 @@
 //! Deadlines and process-group ownership shared by Git and fixture commands.
 
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
@@ -8,6 +11,7 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
@@ -78,9 +82,7 @@ pub(super) fn description(command: &Command) -> String {
                     .starts_with(GIT_DIR_PREFIX.as_bytes())
         })
         .unwrap_or_default();
-    let directory = command
-        .get_current_dir()
-        .unwrap_or(std::path::Path::new("."));
+    let directory = command.get_current_dir().unwrap_or_else(|| Path::new("."));
     format!(
         "git {} at {}",
         operation.to_string_lossy(),
@@ -92,18 +94,15 @@ pub(super) fn description(command: &Command) -> String {
 #[derive(Debug)]
 struct ChildFailure(String);
 
-impl std::fmt::Display for ChildFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
+impl Display for ChildFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result { formatter.write_str(&self.0) }
 }
 
 impl std::error::Error for ChildFailure {}
 
 pub(super) fn process_error(command: &str, source: Error) -> Error {
-    if source
-        .get_ref()
-        .is_some_and(|error| error.is::<ChildFailure>())
+    if let Some(error) = source.get_ref()
+        && error.is::<ChildFailure>()
     {
         return source;
     }

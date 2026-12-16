@@ -1,9 +1,5 @@
 //! Named git command, flag, reference, and status spellings.
 
-pub(super) use super::child::GIT_BINARY;
-pub(crate) use super::child::GIT_DIR_PREFIX;
-pub(super) use super::child::GIT_NO_OPTIONAL_LOCKS_ARG;
-
 // Environment names, values, and inherited read policy.
 /// Keep internally spawned hooks on this berth executable unless the caller selected another.
 pub(super) const BERTH_EXECUTABLE_ENVIRONMENT: &str = "CARGO_BERTH_EXECUTABLE";

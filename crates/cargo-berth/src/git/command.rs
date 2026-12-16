@@ -9,14 +9,14 @@ use std::process::Stdio;
 
 use super::child;
 use super::child::ChildProcess;
+use super::child::GIT_BINARY;
+use super::child::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::BERTH_EXECUTABLE_ENVIRONMENT;
-use super::constants::GIT_BINARY;
 use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
 use super::constants::GIT_CONFIG_VALUE_PREFIX;
 use super::constants::GIT_DIAGNOSTIC_LOCALE;
 use super::constants::GIT_LOCALE_ENVIRONMENT;
-use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_REPOSITORY_ENVIRONMENT;
 use super::constants::RETENTION_MAINTENANCE_CONFIG;
 use super::constants::RETENTION_REF_CONFIG;

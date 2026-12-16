@@ -106,7 +106,7 @@ fn discover() -> io::Result<GitInstallationConfiguration> {
 }
 
 fn probe(show_scope: bool) -> io::Result<Output> {
-    let mut command = Command::new(super::constants::GIT_BINARY);
+    let mut command = Command::new(child::GIT_BINARY);
     command.args(["config", "-lz", "--show-origin", "--no-includes"]);
     if show_scope {
         command.arg("--show-scope");
