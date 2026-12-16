@@ -114,16 +114,82 @@ pub(crate) enum GitError {
     ScopedPatchWorkerPanicked { activity: &'static str },
 }
 
-/// Bound the Git stderr included in an error message.
+/// Redact Git stderr before applying the byte limit.
 pub(crate) fn bounded_git_stderr(stderr: &str) -> Cow<'_, str> {
     const STDERR_LIMIT: usize = 1024;
     const TRUNCATED: &str = " [stderr truncated]";
 
+    let stderr = redact_git_stderr(stderr);
     if stderr.len() <= STDERR_LIMIT {
-        return Cow::Borrowed(stderr);
+        return stderr;
     }
     let end = stderr.floor_char_boundary(STDERR_LIMIT - TRUNCATED.len());
     Cow::Owned(format!("{}{TRUNCATED}", &stderr[..end]))
+}
+
+fn redact_git_stderr(stderr: &str) -> Cow<'_, str> {
+    if !stderr.contains('@') {
+        return Cow::Borrowed(stderr);
+    }
+
+    let mut redacted = String::new();
+    let mut copied = 0;
+    let mut offset = 0;
+    for token in stderr.split_inclusive(|character: char| {
+        character.is_whitespace() || matches!(character, '"' | '`' | '<' | '>')
+    }) {
+        let token_start = offset;
+        offset += token.len();
+        // A comma can separate URLs or occur inside user-info.
+        let urls = token.match_indices("://").map(|(index, separator)| {
+            let scheme = token[..index]
+                .rsplit(|character: char| {
+                    !character.is_ascii_alphanumeric() && !matches!(character, '+' | '-' | '.')
+                })
+                .next()
+                .unwrap_or_default();
+            (index + separator.len(), scheme)
+        });
+        // Check the start of the token for an SSH address without a scheme.
+        for (start, scheme) in std::iter::once((0, "")).chain(urls) {
+            let authority = token[start..]
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or_default();
+            let user_info = match scheme {
+                "" => authority.split_once('@'),
+                _ => authority.rsplit_once('@'),
+            };
+            let Some((user_info, host)) = user_info else {
+                continue;
+            };
+            let password_offset = || user_info.find(':').map(|colon| colon + 1);
+            let secret_offset = match scheme {
+                "" if host.contains(':') => password_offset(),
+                "" => None,
+                _ if ["ssh", "git+ssh", "ssh+git"]
+                    .iter()
+                    .any(|name| scheme.eq_ignore_ascii_case(name)) =>
+                {
+                    password_offset()
+                },
+                _ => Some(0),
+            };
+            let Some(secret_offset) = secret_offset else {
+                continue;
+            };
+
+            let user_info_start = token_start + start;
+            redacted.push_str(&stderr[copied..user_info_start + secret_offset]);
+            redacted.push_str("***");
+            copied = user_info_start + user_info.len();
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(stderr);
+    }
+    redacted.push_str(&stderr[copied..]);
+    Cow::Owned(redacted)
 }
 
 impl Display for GitError {
@@ -290,7 +356,7 @@ impl Display for GitLockRefusal {
         write!(
             formatter,
             "git ref write refused by lock {} (age: ",
-            self.path.display()
+            redact_git_stderr(&self.path.to_string_lossy())
         )?;
         match self.age {
             GitLockAge::Observed(age) => write!(formatter, "{:.3} seconds", age.as_secs_f64())?,
@@ -304,7 +370,7 @@ impl Display for GitLockRefusal {
             GitLockHolders::NoProcessHoldsIt => formatter.write_str("no process holds it")?,
             GitLockHolders::Unavailable => formatter.write_str("process holders unavailable")?,
         }
-        write!(formatter, "): {}", self.diagnostic)
+        write!(formatter, "): {}", bounded_git_stderr(&self.diagnostic))
     }
 }
 
@@ -442,6 +508,119 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!("git merge-tree failed: {prefix} [stderr truncated]")
+        );
+    }
+
+    #[test]
+    fn command_failure_redacts_http_user_info() {
+        let error = GitError::CommandFailed {
+            command: "fetch",
+            stderr:  concat!(
+                "fatal: unable to access 'https://user:token@host/repo': ",
+                "redirected to http://user:token@other/repo"
+            )
+            .to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "git fetch failed: fatal: unable to access 'https://***@host/repo': redirected to http://***@other/repo"
+        );
+    }
+
+    #[test]
+    fn command_failure_redacts_a_token_in_the_http_user_name() {
+        let error = GitError::CommandFailed {
+            command: "fetch",
+            stderr:  "fatal: unable to access 'https://token@host'".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "git fetch failed: fatal: unable to access 'https://***@host'"
+        );
+    }
+
+    #[test]
+    fn command_failure_keeps_ssh_user_names_and_redacts_passwords() {
+        let error = GitError::CommandFailed {
+            command: "fetch",
+            stderr:  concat!(
+                "ssh user@host ssh://user@host user@host:repo ",
+                "ssh://user:token@host user:token@host:repo"
+            )
+            .to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            concat!(
+                "git fetch failed: ssh user@host ssh://user@host user@host:repo ",
+                "ssh://user:***@host user:***@host:repo"
+            )
+        );
+    }
+
+    #[test]
+    fn command_failure_redacts_user_info_for_other_schemes() {
+        for scheme in ["ftp", "ftps", "custom"] {
+            let error = GitError::CommandFailed {
+                command: "fetch",
+                stderr:  format!("fatal: '{scheme}://user:token@host'"),
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("git fetch failed: fatal: '{scheme}://***@host'")
+            );
+        }
+    }
+
+    #[test]
+    fn command_failure_keeps_user_names_for_git_ssh_schemes() {
+        for scheme in ["git+ssh", "ssh+git"] {
+            let error = GitError::CommandFailed {
+                command: "fetch",
+                stderr:  format!("fatal: '{scheme}://user:token@host'"),
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("git fetch failed: fatal: '{scheme}://user:***@host'")
+            );
+        }
+    }
+
+    #[test]
+    fn command_failure_redacts_each_url_in_a_comma_separated_list() {
+        let error = GitError::CommandFailed {
+            command: "fetch",
+            stderr:  "fatal: https://one,two@host/repo,git+ssh://user:token@other/repo".to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "git fetch failed: fatal: https://***@host/repo,git+ssh://user:***@other/repo"
+        );
+    }
+
+    #[test]
+    fn command_failure_keeps_plain_urls() {
+        let error = GitError::CommandFailed {
+            command: "fetch",
+            stderr:  "fatal: unable to access 'https://host:8443/repo/user@team?contact=user@host'"
+                .to_owned(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "git fetch failed: fatal: unable to access 'https://host:8443/repo/user@team?contact=user@host'"
+        );
+    }
+
+    #[test]
+    fn command_failure_redacts_user_info_before_truncation() {
+        let token = "secret".repeat(200);
+        let error = GitError::CommandFailed {
+            command: "fetch",
+            stderr:  format!("fatal: unable to access 'https://{token}@host'"),
+        };
+        assert_eq!(
+            error.to_string(),
+            "git fetch failed: fatal: unable to access 'https://***@host'"
         );
     }
 

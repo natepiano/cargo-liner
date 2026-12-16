@@ -97,7 +97,8 @@ impl HolderScopeChanges {
             return Err("could not read scope changes".to_owned());
         };
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(git::bounded_git_stderr(stderr.trim()).into_owned());
         }
         String::from_utf8(output.stdout)
             .map_err(|error| error.to_string())?
