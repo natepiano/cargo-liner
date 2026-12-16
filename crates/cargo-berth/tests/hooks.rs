@@ -1187,19 +1187,22 @@ fn pre_tool_use_names_the_edit_when_the_process_directory_disappears() -> TestRe
         "tool_input": {"file_path": edit},
         "session_id": "missing-directory-session",
     });
-    let input = directory.path().join("payload.json");
-    fs::write(&input, serde_json::to_vec(&payload)?)?;
-    let output = Command::new("sh")
-        .args([
-            "-c",
-            r#"rmdir "$PWD" && exec "$1" hook pre-tool-use"#,
-            "sh",
-            BERTH_EXECUTABLE,
-        ])
-        .current_dir(&removed)
-        .env_remove("CARGO_BERTH_BYPASS")
-        .stdin(Stdio::from(File::open(input)?))
-        .output()?;
+    let child = TestProcessGroup::spawn(
+        berth_command("sh")
+            .args([
+                "-c",
+                r#"rmdir "$2" && exec "$1" hook pre-tool-use"#,
+                "sh",
+                BERTH_EXECUTABLE,
+            ])
+            .arg(&removed)
+            .current_dir(&removed)
+            .env_remove("CARGO_BERTH_BYPASS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let output = child.output_with_input(&serde_json::to_vec(&payload)?)?;
 
     assert_refusal_states(
         &output,
