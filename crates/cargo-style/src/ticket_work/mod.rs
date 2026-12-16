@@ -1,5 +1,6 @@
 //! Prepare operations on a ticket from inputs supplied by the ticket owner.
 
+mod gate;
 mod verify;
 
 use std::ffi::OsString;
@@ -7,7 +8,9 @@ use std::io;
 use std::process::ExitCode;
 
 use serde::Deserialize;
+use serde::Serialize;
 
+use self::gate::GateInput;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
@@ -18,6 +21,7 @@ pub(crate) const SUBCOMMAND: &str = "ticket-work";
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Request {
+    GatePlan(GateInput),
     VerifyPlan(VerifyInput),
 }
 
@@ -25,6 +29,8 @@ enum Request {
 enum RequestError {
     #[error("ticket-work takes one JSON request on stdin")]
     Arguments,
+    #[error("git status returned an incomplete path record")]
+    Status,
     #[error("cannot decode the ticket-work request")]
     Decode(#[source] serde_json::Error),
     #[error("cannot write the ticket-work reply")]
@@ -54,8 +60,12 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         return Err(RequestError::Arguments);
     }
     let request = serde_json::from_reader(io::stdin().lock()).map_err(RequestError::Decode)?;
-    let reply = match request {
-        Request::VerifyPlan(input) => VerifyPlan::read(&input)?,
-    };
-    serde_json::to_writer(io::stdout().lock(), &reply).map_err(RequestError::Encode)
+    match request {
+        Request::GatePlan(input) => reply(&input.plan()?),
+        Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),
+    }
+}
+
+fn reply(value: &impl Serialize) -> Result<(), RequestError> {
+    serde_json::to_writer(io::stdout().lock(), value).map_err(RequestError::Encode)
 }
