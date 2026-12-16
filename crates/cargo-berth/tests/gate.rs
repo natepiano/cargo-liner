@@ -5,6 +5,9 @@
 
 //! Behavior tests for gate.
 
+#[path = "support/identity_refusals.rs"]
+mod identity_refusals;
+
 #[path = "support/gate_fixtures.rs"]
 mod gate_fixtures;
 
@@ -692,21 +695,32 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
         run_private_hook_with_session(&second_root, "prepared", &mismatch_input, mismatch_session);
     let mismatch_diagnostic = String::from_utf8_lossy(&mismatch_rejection.stderr);
     assert_eq!(mismatch_rejection.status.code(), Some(5));
-    assert!(mismatch_diagnostic.contains("active in"));
-    assert!(mismatch_diagnostic.contains("cd "));
-    assert!(mismatch_diagnostic.contains("cargo-berth identity clear-session --json"));
-    assert!(mismatch_diagnostic.contains("Only the user can run"));
-    assert!(mismatch_diagnostic.contains("Retry the original Git command"));
-    assert!(mismatch_diagnostic.contains("No state changed."));
-    assert!(!mismatch_diagnostic.contains("__reference-transaction"));
-    assert!(
-        mismatch_diagnostic.contains(
-            mismatch_repository
-                .path()
-                .canonicalize()
-                .expect("repository root should canonicalize")
-                .to_str()
-                .expect("repository root should be UTF-8")
+    let holding_root = mismatch_repository
+        .path()
+        .canonicalize()
+        .expect("canonical holder");
+    let issuing_root = second_root.canonicalize().expect("canonical issuer");
+    let mapping: serde_json::Value = serde_json::from_slice(
+        &fs::read(holding_root.join(SESSION_MAPPING_PATH)).expect("session mapping should read"),
+    )
+    .expect("session mapping should decode");
+    let mapped_id = mapping["identities"][mismatch_session]["reservation_id"]
+        .as_str()
+        .expect("mapped reservation");
+    let holding_worktree_id =
+        fs::read_to_string(holding_root.join(WORKTREE_IDENTITY_PATH)).expect("holder worktree id");
+    let issuing_git_dir = git_stdout(&issuing_root, &["rev-parse", "--absolute-git-dir"]);
+    let issuing_worktree_id =
+        fs::read_to_string(Path::new(&issuing_git_dir).join("cargo-berth-worktree-id"))
+            .expect("issuing worktree id");
+    assert_eq!(
+        mismatch_diagnostic,
+        format!(
+            "cargo-berth trunk gate: Reservation {mapped_id} for coordination run {THIRD_RUN} is active in {} ({}). This command ran in {} ({}). Session key {mismatch_session:?} selects this reservation. The Git command failed because this session selects work in another checkout. No command runs the original command under the stored work name yet. No state changed.\n",
+            holding_root.display(),
+            holding_worktree_id.trim(),
+            issuing_root.display(),
+            issuing_worktree_id.trim(),
         )
     );
 }
@@ -1915,7 +1929,6 @@ fn assert_integration_identity_rejection(
     let actions = envelope["payload"]["data"]["reason"]["recovery_actions"]
         .as_array()
         .expect("identity rejection should carry recovery actions");
-    assert_ne!(actions.as_slice(), [] as [serde_json::Value; 0]);
     assert_eq!(
         actions
             .iter()
@@ -3787,9 +3800,7 @@ fn session_mapping_selects_its_reservation_while_marker_only_check_is_ambiguous(
         .join(", ");
     assert_eq!(
         marker_envelope["message"],
-        format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
-        )
+        identity_refusals::ambiguous_first_touch_message(repository.path(), &candidates)
     );
     assert_eq!(
         marker_envelope["payload"]["data"]["candidate_reservation_ids"],
@@ -3891,10 +3902,30 @@ fn integrate_rejects_every_invalid_coordination_identity() {
         session_id,
     );
     assert_eq!(rejected.status.code(), Some(5));
-    assert_integration_identity_rejection(
-        &json_output(&rejected),
-        "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+    let mismatch = json_output(&rejected);
+    assert_integration_identity_rejection(&mismatch, "session_worktree_mismatch", &[]);
+    let message = mismatch["message"]
+        .as_str()
+        .expect("read the mismatch message");
+    let integration_root = integration_root
+        .canonicalize()
+        .expect("canonical integration root");
+    let holding_root = repository.path().canonicalize().expect("canonical holder");
+    let reason = &mismatch["payload"]["data"]["reason"];
+    let holding_worktree_id = reason["holding_worktree_id"]
+        .as_str()
+        .expect("holder worktree id");
+    let issuing_worktree_id = reason["issuing_worktree_id"]
+        .as_str()
+        .expect("issuing worktree id");
+    assert_eq!(
+        message,
+        format!(
+            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {} ({holding_worktree_id}). This command ran in {} ({issuing_worktree_id}). Session key {session_id:?} selects this reservation. The session cannot run the command for reservation {integrating_id} in {}. No command runs the original command under the stored work name yet. No state changed.",
+            holding_root.display(),
+            integration_root.display(),
+            integration_root.display(),
+        )
     );
 
     assert!(

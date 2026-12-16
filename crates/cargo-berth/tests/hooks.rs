@@ -874,12 +874,7 @@ fn a_claim_under_only_the_claude_code_session_binds_that_session() -> TestResult
     )
 }
 
-/// A pre-edit ambiguity prints a plain recovery command that resolves it as printed.
-///
-/// The hook took its session from the payload, and the Bash tool runs each command of that
-/// Claude Code session with `CLAUDE_CODE_SESSION_ID` set to the same id, so the command
-/// binds the session without a `CARGO_BERTH_SESSION_ID=` assignment. That assignment would
-/// take the command outside a `Bash(cargo-berth *)` permission rule.
+/// The Claude Code session can select a reservation with the printed check command.
 #[test]
 fn a_pre_edit_ambiguity_prints_a_plain_command_its_claude_code_session_runs() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -906,7 +901,7 @@ fn a_pre_edit_ambiguity_prints_a_plain_command_its_claude_code_session_runs() ->
     assert_eq!(refused.status.code(), Some(2));
     let refusal = String::from_utf8(refused.stderr)?;
     let printed_command = refusal
-        .split("Run `")
+        .split("To select a candidate for this edit, run `")
         .nth(1)
         .and_then(|rest| rest.split('`').next())
         .ok_or_else(|| {
@@ -1287,6 +1282,9 @@ fn stale_session_recovery_preserves_the_frozen_corpus_text() -> TestResult {
     assert!(refusal.contains(STALE_SESSION_REJECTION_KIND));
     assert!(refusal.contains("identity"));
     assert!(refusal.contains("clear-session"));
+    assert!(refusal.contains("Clear the mapping only for finished or abandoned work."));
+    assert!(refusal.contains("In the same session, run"));
+    assert!(!refusal.contains("CARGO_BERTH_SESSION_ID"));
     assert!(
         refusal.starts_with(COORDINATION_IDENTITY_EDIT_SUMMARY),
         "a refused edit should announce itself as a refused edit: {refusal}"
@@ -1340,15 +1338,19 @@ fn pre_tool_use_foreign_session_recovery(repository: &TempDir) -> TestResult {
     assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
     let holding_root = fs::canonicalize(repository.path())?;
     let rerun = format!(
-        "Run `cd {} && cargo-berth check --json --path 'file:source file.rs'`.",
+        "To continue the mapped work, run `cd {} && cargo-berth check --json --path 'file:source file.rs'`.",
         shell_quote(&holding_root.to_string_lossy())
     );
     assert!(refusal.contains(&rerun), "{refusal}");
     assert!(
-        refusal.contains("Only the user can run `cargo-berth identity clear-session --json` in the issuing folder"),
+        refusal.contains(&format!(
+            "--phase <work id> --repo {}`.",
+            shell_quote(&issuing_root.canonicalize()?.to_string_lossy())
+        )),
         "{refusal}"
     );
-    assert!(!refusal.contains("CARGO_BERTH_SESSION_ID="), "{refusal}");
+    assert!(!refusal.contains("CARGO_BERTH_SESSION_ID"), "{refusal}");
+    assert!(!refusal.contains("clear-session"), "{refusal}");
     Ok(())
 }
 
@@ -1641,12 +1643,13 @@ fn ambiguity_and_replay_preserve_the_frozen_corpus_text() -> TestResult {
     {
         ambiguity_stderr = ambiguity_stderr.replace(actual, expected);
     }
+    let folder = ambiguity.repository_root.display();
     let ambiguity_expected = corpus_expected_stderr(
         "test_pre_edit_renders_an_ambiguous_first_touch_from_the_engine_message",
     )?
     .replace(
-        "cargo-berth check --reservation <reservation-id> <path>...",
-        PLAIN_AMBIGUITY_RECOVERY_COMMAND,
+        "Run `cargo-berth check --reservation <reservation-id> <path>...` with one candidate id to select it.",
+        &format!("Start work with `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {folder}`. To select a candidate for this edit, run `cargo-berth check --reservation <reservation-id> --path <path>`."),
     );
     assert!(
         ambiguity_stderr.contains(ambiguity_expected.trim_end()),
@@ -1800,6 +1803,7 @@ fn git_binary() -> TestResult<String> {
 }
 
 struct AmbiguityHookOutput {
+    repository_root:        PathBuf,
     output:                 Output,
     actual_reservation_ids: Vec<String>,
     corpus_reservation_ids: Vec<String>,
@@ -1855,6 +1859,7 @@ fn ambiguous_first_touch_hook() -> TestResult<AmbiguityHookOutput> {
     })
     .collect::<TestResult<Vec<_>>>()?;
     Ok(AmbiguityHookOutput {
+        repository_root: repository.path().canonicalize()?,
         output,
         actual_reservation_ids,
         corpus_reservation_ids,
@@ -4107,14 +4112,19 @@ fn assert_post_tool_use_foreign_session_recovery(repository: &TempDir) -> TestRe
         "{feedback:?}"
     );
     let rerun = format!(
-        "Run `cd {} && cargo-berth drift --json`.",
+        "To continue the mapped work, run `cd {} && cargo-berth drift --json`.",
         shell_quote(&repository_root.to_string_lossy())
     );
     assert!(feedback.additional_context.contains(&rerun), "{feedback:?}");
     assert!(
-        feedback.additional_context.contains(
-            "Only the user can run `cargo-berth identity clear-session --json` in the issuing folder"
-        ),
+        !feedback.additional_context.contains("clear-session"),
+        "{feedback:?}"
+    );
+    assert!(
+        feedback.additional_context.contains(&format!(
+            "--phase <work id> --repo {}`.",
+            shell_quote(&issuing_root.canonicalize()?.to_string_lossy())
+        )),
         "{feedback:?}"
     );
     Ok(())
@@ -5626,7 +5636,7 @@ fn a_refused_target_run_merging_a_covered_branch_reports_no_incursion() -> TestR
     fixture.fast_forward_covered_contribution()?;
     let output = fixture.refused_hook()?;
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("cannot take work here"),
+        String::from_utf8_lossy(&output.stdout).contains("cannot acquire work here."),
         "{output:?}"
     );
     fixture.assert_no_incursion(&output)

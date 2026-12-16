@@ -40,6 +40,7 @@ use crate::config::Enrollment;
 use crate::constants::OVERLAP_WHY_ARGUMENT;
 use crate::constants::OVERLAP_WHY_ARGUMENT_ID;
 use crate::constants::OVERLAP_WHY_VALUE_NAME;
+use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::drift::DriftComparisonChoice;
@@ -939,7 +940,10 @@ impl Command {
                 Err(error) => OutputEnvelope::invalid_input(CommandVerb::Claim, &error),
             },
             Self::Drift(drift_arguments) => {
-                drift::execute(drift_arguments.into_drift_request(), recovery_command_line)
+                let recovery = recovery_command_line
+                    .clone()
+                    .with_reservation(drift_arguments.reservation);
+                drift::execute(drift_arguments.into_drift_request(), &recovery)
             },
             Self::Release(arguments) => match arguments.into_release_request() {
                 Ok(request) => release::execute(&request),
@@ -1166,7 +1170,9 @@ impl CheckArguments {
         if self.json_output.json {
             options.push("--json".into());
         }
-        self.path_arguments.recovery_command_line("check", options)
+        self.path_arguments
+            .recovery_command_line("check", options)
+            .with_reservation(self.reservation)
     }
 
     fn into_check_request(self, recovery: &RecoveryCommandLine) -> Result<CheckRequest, String> {
@@ -1271,7 +1277,9 @@ impl ClaimArguments {
         if self.json_output.json {
             options.push("--json".into());
         }
-        self.path_arguments.recovery_command_line("claim", options)
+        self.path_arguments
+            .recovery_command_line("claim", options)
+            .with_reservation(self.reservation)
     }
 
     /// Retain the typed CLI selections before domain validation consumes them.
@@ -2515,6 +2523,14 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         GateError::HookReportedNoIssuingDirectory => {
             write_reference_transaction_diagnostic(format_args!(
                 "cargo-berth trunk gate refused this ref transaction because the managed reference-transaction hook did not report the issuing worktree. Run cargo-berth init to reinstall the hook, then retry the git command. To proceed immediately, rerun the git command with CARGO_BERTH_BYPASS=1."
+            ));
+            BerthExit::UsageError.into()
+        },
+        GateError::CoordinationIdentity(
+            rejection @ CoordinationIdentityRejection::SessionWorktreeMismatch(_),
+        ) => {
+            write_reference_transaction_diagnostic(format_args!(
+                "cargo-berth trunk gate: {rejection}"
             ));
             BerthExit::UsageError.into()
         },

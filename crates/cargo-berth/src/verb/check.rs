@@ -101,7 +101,7 @@ impl From<CoordinationIdentityValidationError> for CheckDecisionError {
 }
 
 impl CheckDecisionError {
-    fn into_output(self) -> OutputEnvelope {
+    fn into_output(self, repository_root: &Path) -> OutputEnvelope {
         match self {
             Self::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Check, &error),
             Self::PathCase(error) => {
@@ -114,7 +114,11 @@ impl CheckDecisionError {
                 OutputEnvelope::coordination_identity_rejected(CommandVerb::Check, rejection)
             },
             Self::AmbiguousEditHookOwners(candidates) => {
-                OutputEnvelope::ambiguous_active_run_reservations(CommandVerb::Check, &candidates)
+                OutputEnvelope::ambiguous_active_run_reservations(
+                    CommandVerb::Check,
+                    &candidates,
+                    repository_root,
+                )
             },
         }
     }
@@ -182,7 +186,7 @@ fn execute_with_capacity_recovery(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path);
         },
-        Err(error) => return error.into_output(),
+        Err(error) => return error.into_output(repository.context().repository_root()),
     };
     if let CheckAcquisitionDecision::HeldBySelectedReservation(held) = first_decision.acquisition {
         let (acquisition, scopes) = held.publish(repository.context());
@@ -298,7 +302,7 @@ fn reconcile_and_retry(
         },
         Err(error) => {
             return error
-                .into_output()
+                .into_output(repository.context().repository_root())
                 .with_alerts(reconciliation_report.alerts)
                 .with_retention_maintenance(&reconciliation_report.retention_maintenance)
                 .with_automatic_releases(&reconciliation_report.settlements);

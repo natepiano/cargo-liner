@@ -1301,7 +1301,10 @@ fn first_touch_edit_identity(
                 path_case,
                 &worktree.ledger_directory(),
             )
-            .map_err(|candidates| ClaimError::AmbiguousActiveRunReservations { candidates })
+            .map_err(|candidates| ClaimError::AmbiguousActiveRunReservations {
+                repository_root: worktree.repository_root().to_path_buf(),
+                candidates,
+            })
         })??
     } else {
         caller
@@ -1531,7 +1534,10 @@ fn first_touch_execution_from_outcome(
         ) => Err(ClaimError::IneligibleExplicitReservation(reservation_id)),
         LedgerCommittedActionOutcome::Rejected(
             FirstTouchClaimRejection::AmbiguousActiveRunReservations { candidates },
-        ) => Err(ClaimError::AmbiguousActiveRunReservations { candidates }),
+        ) => Err(ClaimError::AmbiguousActiveRunReservations {
+            repository_root: worktree_context.repository_root().to_path_buf(),
+            candidates,
+        }),
         LedgerCommittedActionOutcome::Rejected(
             FirstTouchClaimRejection::FullReconciliationRequired,
         ) => Err(ClaimError::FullReconciliationRequired),
@@ -3540,6 +3546,23 @@ fn locked_reservations(
             context.worktree_id,
         )
     else {
+        // Report a mapped session refusal before rejecting the named reservation.
+        if let ClaimRunValidation::ResolvedIdentityRequired(identity) = context.run_validation
+            && matches!(
+                identity.edit_authorization(),
+                EditAuthorization::Session { .. }
+            )
+        {
+            context
+                .run_validation
+                .validate(
+                    recorded,
+                    context.repository.context(),
+                    context.worktree_id,
+                    &context.recovery_command_line,
+                )
+                .map_err(ClaimRejection::from)?;
+        }
         return Err(ClaimRejection::IneligibleExplicitReservation(id));
     };
     let target = match selected.target() {

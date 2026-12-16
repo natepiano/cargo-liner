@@ -5,6 +5,9 @@
 
 //! Built-binary tests for reservation lifecycle and retained git evidence.
 
+#[path = "support/identity_refusals.rs"]
+mod identity_refusals;
+
 #[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
@@ -2129,9 +2132,7 @@ fn a_check_without_a_session_joins_one_reservation_but_refuses_to_choose_between
         .join(", ");
     assert_eq!(
         ambiguous["message"],
-        format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
-        )
+        identity_refusals::ambiguous_first_touch_message(root, &candidates)
     );
     assert_eq!(journal_events(root), events_before);
     assert_eq!(

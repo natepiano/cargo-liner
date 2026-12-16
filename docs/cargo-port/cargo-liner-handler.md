@@ -1473,8 +1473,9 @@ The copies are deleted. No source changes.
 #### As-built
 
 - When the session mapping names a reservation that is not active in the issuing worktree, the edit check reads the session's phase identities (`<session>.phase-<label>`) in the session store (`session/mod.rs`). When exactly one maps to a reservation active in the issuing worktree, the hook runs under that identity, and the edit records against its reservation.
-- With no such identity, the `session_worktree_mismatch` refusal offers one recovery, `claim_under_phase_identity`: the same check in the issuing root under `CARGO_BERTH_SESSION_ID=<session>.phase-<issuing worktree id>`. It offers no `clear-session` and no holding-worktree rerun.
-- The output contract, `json-contract.md` and `worktree-coordination.md` name the new action.
+- The current `session_worktree_mismatch` refusal names the checkout that holds the mapped reservation.
+  It gives no command yet for a named reservation in another checkout or for a Git hook mismatch.
+- The current recovery commands are in `docs/cargo-berth/as-built/json-contract.md` and `docs/cargo-berth/as-built/worktree-coordination.md`.
 - Commit: dba5b5aea (checkpoint), merged to main as 438badb9e.
 
 **Files:** `crates/cargo-berth/src/` — `coordination_identity.rs`, `session/mod.rs`, `session/rebind.rs`, `verb/check.rs`, `board/rows.rs`; `tests/hooks.rs`; `docs/cargo-berth/as-built/json-contract.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`

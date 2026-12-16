@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::Path;
 use std::path::PathBuf;
 
 use schemars::JsonSchema;
@@ -20,6 +21,7 @@ use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::EditAuthorization;
 use crate::ledger::ResolvedEditAuthorization;
 use crate::ledger::WorktreeContext;
+use crate::reservation::Reservation;
 use crate::reservation::ReservationFacts;
 use crate::reservation::WorktreeOccupancy;
 use crate::session;
@@ -104,14 +106,17 @@ impl PresentedCoordinationRun {
 
 /// A complete process argument vector that always contains an executable.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RecoveryCommandLine(Vec<OsString>);
+pub(crate) struct RecoveryCommandLine {
+    arguments:   Vec<OsString>,
+    reservation: Option<ReservationId>,
+}
 
 impl RecoveryCommandLine {
     pub(crate) fn current_process() -> Self {
         let mut process_arguments = std::env::args_os();
         let mut arguments = vec![Self::process_executable(&mut process_arguments)];
         arguments.extend(process_arguments);
-        Self(arguments)
+        Self::with_arguments(arguments)
     }
 
     pub(crate) fn scope_command<'path>(
@@ -131,7 +136,20 @@ impl RecoveryCommandLine {
                 arguments.extend([OsString::from("--path"), path.as_os_str().to_owned()]);
             }
         }
-        Self(arguments)
+        Self::with_arguments(arguments)
+    }
+
+    const fn with_arguments(arguments: Vec<OsString>) -> Self {
+        Self {
+            arguments,
+            reservation: None,
+        }
+    }
+
+    /// Record the reservation that the parsed command names.
+    pub(crate) const fn with_reservation(mut self, reservation: Option<ReservationId>) -> Self {
+        self.reservation = reservation;
+        self
     }
 
     fn process_executable(mut process_arguments: impl Iterator<Item = OsString>) -> OsString {
@@ -148,7 +166,7 @@ impl RecoveryCommandLine {
         &self,
     ) -> Result<RunnableRecoveryCommandLine, RecoveryCommandContainsNonTextArgument> {
         let arguments = self
-            .0
+            .arguments
             .iter()
             .map(|argument| {
                 argument
@@ -168,7 +186,7 @@ impl TryFrom<Vec<OsString>> for RecoveryCommandLine {
         if arguments.is_empty() {
             Err(EmptyRecoveryCommandLine)
         } else {
-            Ok(Self(arguments))
+            Ok(Self::with_arguments(arguments))
         }
     }
 }
@@ -350,13 +368,6 @@ pub(crate) enum CoordinationIdentityRecoveryAction {
         /// The canonical directory in which to run the command.
         cwd:  CanonicalWorktreeRoot,
     },
-    /// Repeat the original command from the reservation holder's checkout.
-    RerunFromHoldingWorktree {
-        /// The complete original command.
-        argv: RunnableRecoveryCommandLine,
-        /// The canonical holder root in which to run the command.
-        cwd:  CanonicalWorktreeRoot,
-    },
     /// Release the incumbent reservation occupying the issuing worktree.
     ReleaseIncumbentReservation {
         /// The complete recovery command.
@@ -364,24 +375,21 @@ pub(crate) enum CoordinationIdentityRecoveryAction {
         /// The canonical incumbent worktree in which to run the command.
         cwd:  CanonicalWorktreeRoot,
     },
-    /// Remove the foreign session mapping before starting independent work here.
-    ClaimSeparatelyHere {
-        /// The complete clear-session command.
-        argv: RunnableRecoveryCommandLine,
-        /// The canonical issuing root in which to run the command.
-        cwd:  CanonicalWorktreeRoot,
-    },
+}
+
+impl CoordinationIdentityRecoveryAction {
+    const fn command(&self) -> (&RunnableRecoveryCommandLine, &CanonicalWorktreeRoot) {
+        match self {
+            Self::ClearSessionMapping { argv, cwd }
+            | Self::ReconcileAndSweepMarker { argv, cwd }
+            | Self::ReleaseIncumbentReservation { argv, cwd } => (argv, cwd),
+        }
+    }
 }
 
 impl Display for CoordinationIdentityRecoveryAction {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let (argv, cwd) = match self {
-            Self::ClearSessionMapping { argv, cwd }
-            | Self::ReconcileAndSweepMarker { argv, cwd }
-            | Self::ReleaseIncumbentReservation { argv, cwd }
-            | Self::RerunFromHoldingWorktree { argv, cwd }
-            | Self::ClaimSeparatelyHere { argv, cwd } => (argv, cwd),
-        };
+        let (argv, cwd) = self.command();
         write!(
             formatter,
             "cd {} && {}",
@@ -404,13 +412,6 @@ impl CoordinationIdentityRecoveryActions {
         Self(vec![coordination_identity_recovery_action])
     }
 
-    fn two(
-        first: CoordinationIdentityRecoveryAction,
-        second: CoordinationIdentityRecoveryAction,
-    ) -> Self {
-        Self(vec![first, second])
-    }
-
     fn render(&self) -> String {
         self.0
             .iter()
@@ -421,35 +422,6 @@ impl CoordinationIdentityRecoveryActions {
             .collect::<Vec<_>>()
             .join(" or ")
     }
-
-    fn original_command_recovery(&self) -> OriginalCommandRecovery {
-        self.0
-            .iter()
-            .find_map(|coordination_identity_recovery_action| {
-                match coordination_identity_recovery_action {
-                    CoordinationIdentityRecoveryAction::RerunFromHoldingWorktree { .. } => {
-                        Some(OriginalCommandRecovery::Runnable(
-                            coordination_identity_recovery_action.to_string(),
-                        ))
-                    },
-                    CoordinationIdentityRecoveryAction::ClaimSeparatelyHere { .. } => {
-                        Some(OriginalCommandRecovery::ContainsNonTextArgument)
-                    },
-                    CoordinationIdentityRecoveryAction::ClearSessionMapping { .. }
-                    | CoordinationIdentityRecoveryAction::ReconcileAndSweepMarker { .. }
-                    | CoordinationIdentityRecoveryAction::ReleaseIncumbentReservation { .. } => {
-                        None
-                    },
-                }
-            })
-            .unwrap_or(OriginalCommandRecovery::GitPrivateTransaction)
-    }
-}
-
-enum OriginalCommandRecovery {
-    Runnable(String),
-    ContainsNonTextArgument,
-    GitPrivateTransaction,
 }
 
 impl TryFrom<Vec<CoordinationIdentityRecoveryAction>> for CoordinationIdentityRecoveryActions {
@@ -578,8 +550,8 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     holding_root:        CanonicalWorktreeRoot,
     /// The canonical issuing checkout.
     issuing_root:        CanonicalWorktreeRoot,
-    /// The complete alternatives for continuing or claiming separately.
-    recovery_actions:    CoordinationIdentityRecoveryActions,
+    /// Commands that can be repeated from the holding folder.
+    recovery_actions:    Vec<SessionWorktreeMismatchRecoveryAction>,
     /// The session key that selected the reservation for this command.
     #[serde(skip)]
     #[schemars(skip)]
@@ -588,6 +560,35 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     #[serde(skip)]
     #[schemars(skip)]
     other_session:       Option<HarnessSessionId>,
+    /// The context for the rejected command.
+    #[serde(skip)]
+    #[schemars(skip)]
+    retry:               MismatchRetry,
+}
+
+/// One executable response to a session and worktree mismatch.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "session_worktree_mismatch_recovery_action")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum SessionWorktreeMismatchRecoveryAction {
+    /// Repeat the original command from the reservation holder's checkout.
+    RerunFromHoldingWorktree {
+        /// The complete original command.
+        argv: RunnableRecoveryCommandLine,
+        /// The canonical holder root in which to run the command.
+        cwd:  CanonicalWorktreeRoot,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum MismatchRetry {
+    #[default]
+    HoldingFolder,
+    NamedReservation {
+        reservation_id: ReservationId,
+        root:           Option<CanonicalWorktreeRoot>,
+    },
+    Git,
 }
 
 impl CoordinationIdentityRejection {
@@ -656,26 +657,6 @@ impl CoordinationIdentityRejection {
             ),
         })
     }
-
-    /// Render only the executable recovery actions selected for this rejection.
-    pub(crate) fn rendered_recovery_actions(&self) -> String {
-        match self {
-            Self::StaleSessionMapping {
-                recovery_actions, ..
-            }
-            | Self::StaleMarkerRun {
-                recovery_actions, ..
-            }
-            | Self::WorktreeHeldByAnotherRun {
-                recovery_actions, ..
-            } => recovery_actions.render(),
-            Self::SessionWorktreeMismatch(session_worktree_mismatch_rejection) => {
-                session_worktree_mismatch_rejection
-                    .recovery_actions
-                    .render()
-            },
-        }
-    }
 }
 
 impl Display for CoordinationIdentityRejection {
@@ -687,7 +668,7 @@ impl Display for CoordinationIdentityRejection {
                 recovery_actions,
             } => write!(
                 formatter,
-                "Harness session mapping points to inactive reservation {reservation_id} for coordination run {coordination_run_id}. Run {}, then retry the rejected command. For a managed hook, retry the original git command. No reservation or edit decision changed.",
+                "Harness session mapping points to inactive reservation {reservation_id} for coordination run {coordination_run_id}. Clear the mapping only for finished or abandoned work. In the same session, run {}. Then retry the original command. No reservation or edit decision changed.",
                 recovery_actions.render()
             ),
             Self::StaleMarkerRun {
@@ -697,8 +678,9 @@ impl Display for CoordinationIdentityRejection {
                 ..
             } => write!(
                 formatter,
-                "Worktree {issuing_root} has an inactive marker for coordination run {coordination_run_id}. Run {} to reconcile and sweep the marker, then retry the rejected command. For a managed hook, retry the original git command. Retrying first will repeat this rejection.",
-                recovery_actions.render()
+                "Worktree {issuing_root} has an inactive marker for coordination run {coordination_run_id}. Run {} to reconcile and sweep the marker. Start work with `{}`. Then retry the rejected command. For a managed hook, retry the original Git command.",
+                recovery_actions.render(),
+                work_start_command(Some(issuing_root.as_ref()))
             ),
             Self::WorktreeHeldByAnotherRun {
                 incumbent_coordination_run_id,
@@ -709,62 +691,94 @@ impl Display for CoordinationIdentityRejection {
                 ..
             } => write!(
                 formatter,
-                "Worktree {issuing_root} already holds active reservation {incumbent_reservation_id} for coordination run {incumbent_coordination_run_id}, so coordination run {issuing_coordination_run_id} cannot take work here. If coordination run {incumbent_coordination_run_id} is finished, run {} to release reservation {incumbent_reservation_id}, then retry the rejected command. If it is still working, run coordination run {issuing_coordination_run_id} from a separate checkout instead. Acquisition is all this refuses: no reservation was taken or widened for coordination run {issuing_coordination_run_id}. Whatever else this invocation reports, it observed and recorded regardless.",
-                recovery_actions.render()
+                "Worktree {issuing_root} already holds active reservation {incumbent_reservation_id} for coordination run {incumbent_coordination_run_id}. Coordination run {issuing_coordination_run_id} cannot acquire work here. If the incumbent work has finished, run {} to release reservation {incumbent_reservation_id}. Then start work here with `{}`. If the incumbent still works here, use a separate checkout. Start work there with `{}`. No reservation was taken or widened for coordination run {issuing_coordination_run_id}. This command still reports any observations it recorded.",
+                recovery_actions.render(),
+                work_start_command(Some(issuing_root.as_ref())),
+                work_start_command(None)
             ),
-            Self::SessionWorktreeMismatch(session_worktree_mismatch_rejection) => {
-                let original_command = session_worktree_mismatch_rejection
-                    .recovery_actions
-                    .original_command_recovery();
-                write!(
-                    formatter,
-                    "Reservation {} for coordination run {} is active in {} ({}). This command ran in {} ({}). ",
-                    session_worktree_mismatch_rejection.reservation_id,
-                    session_worktree_mismatch_rejection.coordination_run_id,
-                    session_worktree_mismatch_rejection.holding_root,
-                    session_worktree_mismatch_rejection.holding_worktree_id,
-                    session_worktree_mismatch_rejection.issuing_root,
-                    session_worktree_mismatch_rejection.issuing_worktree_id,
-                )?;
-                if let Some(session) = &session_worktree_mismatch_rejection.issuing_session {
-                    write!(
-                        formatter,
-                        "Session key {:?} selects this reservation. ",
-                        session.as_str(),
-                    )?;
-                }
-                if let Some(session) = &session_worktree_mismatch_rejection.other_session {
-                    write!(
-                        formatter,
-                        "Session key {:?} also selects this reservation. ",
-                        session.as_str(),
-                    )?;
-                }
-                match original_command {
-                    OriginalCommandRecovery::Runnable(original_command) => write!(
-                        formatter,
-                        "Set CARGO_BERTH_SESSION_ID to the stored work name. Run `{original_command}`. Only the user can run `{}` in the issuing folder to clear the session mapping. ",
-                        RunnableRecoveryCommandLine::clear_session_mapping().render(),
-                    ),
-                    OriginalCommandRecovery::ContainsNonTextArgument => write!(
-                        formatter,
-                        "The original command contains a non-text argument. Set CARGO_BERTH_SESSION_ID to the stored work name. Run the original command in the holder folder. Only the user can run {} to clear the session mapping. ",
-                        session_worktree_mismatch_rejection
-                            .recovery_actions
-                            .render(),
-                    ),
-                    OriginalCommandRecovery::GitPrivateTransaction => write!(
-                        formatter,
-                        "Set CARGO_BERTH_SESSION_ID to the stored work name for commands in the holder folder. Only the user can run {} to clear the session mapping. Retry the original Git command after the user clears the mapping. ",
-                        session_worktree_mismatch_rejection
-                            .recovery_actions
-                            .render(),
-                    ),
-                }?;
-                formatter.write_str("No state changed.")
-            },
+            Self::SessionWorktreeMismatch(rejection) => rejection.fmt(formatter),
         }
     }
+}
+
+impl Display for SessionWorktreeMismatchRejection {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Reservation {} for coordination run {} is active in {} ({}). This command ran in {} ({}). ",
+            self.reservation_id,
+            self.coordination_run_id,
+            self.holding_root,
+            self.holding_worktree_id,
+            self.issuing_root,
+            self.issuing_worktree_id,
+        )?;
+        if let Some(session) = &self.issuing_session {
+            write!(
+                formatter,
+                "Session key {:?} selects this reservation. ",
+                session.as_str(),
+            )?;
+        }
+        if let Some(session) = &self.other_session {
+            write!(
+                formatter,
+                "Session key {:?} also selects this reservation. ",
+                session.as_str(),
+            )?;
+        }
+        match &self.retry {
+            MismatchRetry::NamedReservation {
+                reservation_id,
+                root: Some(root),
+            } => write!(
+                formatter,
+                "The session cannot run the command for reservation {reservation_id} in {root}. No command runs the original command under the stored work name yet. ",
+            ),
+            MismatchRetry::NamedReservation {
+                reservation_id,
+                root: None,
+            } => write!(
+                formatter,
+                "The original command names unknown reservation {reservation_id}. Run `cargo-berth board --json` to find an active reservation. ",
+            ),
+            MismatchRetry::Git => formatter.write_str(
+                "The Git command failed because this session selects work in another checkout. No command runs the original command under the stored work name yet. ",
+            ),
+            MismatchRetry::HoldingFolder => {
+                if let Some(SessionWorktreeMismatchRecoveryAction::RerunFromHoldingWorktree {
+                    argv,
+                    cwd,
+                }) = self.recovery_actions.first()
+                {
+                    write!(
+                        formatter,
+                        "To continue the mapped work, run `cd {} && {}`. ",
+                        shell_quote(&cwd.to_string()),
+                        argv.render(),
+                    )?;
+                } else {
+                    formatter.write_str("To continue the mapped work, run the original command in the holding folder. ")?;
+                }
+                write!(
+                    formatter,
+                    "For work in the issuing folder, start it with `{}`. Run the command from the session for that work. ",
+                    work_start_command(Some(self.issuing_root.as_ref())),
+                )
+            },
+        }?;
+        formatter.write_str("No state changed.")
+    }
+}
+
+/// Render the work-start command with the repository folder when it is known.
+pub(crate) fn work_start_command(root: Option<&Path>) -> String {
+    let folder = root
+        .and_then(Path::to_str)
+        .map_or_else(|| "<folder>".to_owned(), shell_quote);
+    format!(
+        "~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {folder}"
+    )
 }
 
 impl Error for CoordinationIdentityRejection {}
@@ -924,19 +938,33 @@ fn validate_session_mapping(
     let other_session = issuing_session.as_ref().and_then(|key| {
         session::other_session_selecting(&worktree_context.ledger_directory(), reservation_id, key)
     });
-    let recovery_actions = match coordination_identity_recovery_commands {
+    let (retry, recovery_actions) = match coordination_identity_recovery_commands {
         CoordinationIdentityRecoveryCommands::UserCommand(original_command) => {
-            user_command_mismatch_recovery_actions(original_command, &holding_root, &issuing_root)
+            let retry = original_command
+                .reservation
+                .map_or(MismatchRetry::HoldingFolder, |id| {
+                    let target = retained_reservation_set
+                        .iter()
+                        .find(|reservation| reservation.id() == id);
+                    if target.is_some_and(|target| {
+                        target.actor().worktree == reservation.actor().worktree
+                    }) {
+                        MismatchRetry::HoldingFolder
+                    } else {
+                        MismatchRetry::NamedReservation {
+                            reservation_id: id,
+                            root:           target.map(Reservation::worktree_root).cloned(),
+                        }
+                    }
+                });
+            let recovery_actions = if retry == MismatchRetry::HoldingFolder {
+                user_command_mismatch_recovery_actions(original_command, &holding_root)
+            } else {
+                Vec::new()
+            };
+            (retry, recovery_actions)
         },
-        CoordinationIdentityRecoveryCommands::GitGate {
-            clear_session_mapping,
-            ..
-        } => CoordinationIdentityRecoveryActions::one(
-            CoordinationIdentityRecoveryAction::ClearSessionMapping {
-                argv: clear_session_mapping.clone(),
-                cwd:  issuing_root.clone(),
-            },
-        ),
+        CoordinationIdentityRecoveryCommands::GitGate { .. } => (MismatchRetry::Git, Vec::new()),
     };
     Err(CoordinationIdentityValidationError::Rejected(
         CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
@@ -950,6 +978,7 @@ fn validate_session_mapping(
                 recovery_actions,
                 issuing_session,
                 other_session,
+                retry,
             },
         )),
     ))
@@ -958,25 +987,17 @@ fn validate_session_mapping(
 fn user_command_mismatch_recovery_actions(
     original_command: &RecoveryCommandLine,
     holding_root: &CanonicalWorktreeRoot,
-    issuing_root: &CanonicalWorktreeRoot,
-) -> CoordinationIdentityRecoveryActions {
-    let coordination_identity_recovery_action =
-        CoordinationIdentityRecoveryAction::ClaimSeparatelyHere {
-            argv: RunnableRecoveryCommandLine::clear_session_mapping(),
-            cwd:  issuing_root.clone(),
-        };
-    match original_command.runnable_arguments() {
-        Ok(original_command) => CoordinationIdentityRecoveryActions::two(
-            CoordinationIdentityRecoveryAction::RerunFromHoldingWorktree {
-                argv: original_command,
-                cwd:  holding_root.clone(),
+) -> Vec<SessionWorktreeMismatchRecoveryAction> {
+    original_command
+        .runnable_arguments()
+        .into_iter()
+        .map(
+            |argv| SessionWorktreeMismatchRecoveryAction::RerunFromHoldingWorktree {
+                argv,
+                cwd: holding_root.clone(),
             },
-            coordination_identity_recovery_action,
-        ),
-        Err(RecoveryCommandContainsNonTextArgument) => {
-            CoordinationIdentityRecoveryActions::one(coordination_identity_recovery_action)
-        },
-    }
+        )
+        .collect()
 }
 
 fn build_stale_session_mapping(
@@ -1088,7 +1109,7 @@ mod tests {
     use super::CoordinationIdentityRecoveryAction;
     use super::CoordinationIdentityRecoveryActions;
     use super::CoordinationIdentityRejection;
-    use super::OriginalCommandRecovery;
+    use super::MismatchRetry;
     use super::PresentedCoordinationRun;
     use super::RecoveryCommandLine;
     use super::RunnableRecoveryCommandLine;
@@ -1419,20 +1440,10 @@ mod tests {
             .expect("current directory should be canonical");
 
         assert!(command.runnable_arguments().is_err());
-        let recovery_actions = user_command_mismatch_recovery_actions(&command, &cwd, &cwd);
-        assert!(matches!(
-            recovery_actions.original_command_recovery(),
-            OriginalCommandRecovery::ContainsNonTextArgument
-        ));
-        let serialized = serde_json::to_value(&recovery_actions)
-            .expect("representable recovery action should serialize");
+        let recovery_actions = user_command_mismatch_recovery_actions(&command, &cwd);
         assert_eq!(
-            serialized,
-            serde_json::json!([{
-                "kind": "claim_separately_here",
-                "argv": ["cargo-berth", "identity", "clear-session", "--json"],
-                "cwd": cwd,
-            }])
+            recovery_actions,
+            [] as [super::SessionWorktreeMismatchRecoveryAction; 0]
         );
         let coordination_identity_rejection =
             CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
@@ -1446,11 +1457,14 @@ mod tests {
                     recovery_actions,
                     issuing_session: None,
                     other_session: None,
+                    retry: MismatchRetry::HoldingFolder,
                 },
             ));
         let diagnostic = coordination_identity_rejection.to_string();
-        assert!(diagnostic.contains("a non-text argument"));
-        assert!(diagnostic.contains("Only the user can run"));
+        assert!(diagnostic.contains("run the original command in the holding folder"));
+        assert!(diagnostic.contains("phase_reservation.py claim"));
+        assert!(!diagnostic.contains("clear-session"));
+        assert!(!diagnostic.contains("CARGO_BERTH_SESSION_ID"));
         assert!(diagnostic.ends_with("No state changed."));
     }
 }

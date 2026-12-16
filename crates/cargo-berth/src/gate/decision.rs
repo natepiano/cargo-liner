@@ -208,7 +208,9 @@ pub(crate) fn evaluate_integration(
     let identity_validation = CoordinationIdentityValidationContext::for_user_command(
         resolved_edit_authorization,
         &worktree_context,
-        recovery_command_line,
+        &recovery_command_line
+            .clone()
+            .with_reservation(Some(reservation_id)),
     );
     let proposed_target_move = ProposedTargetMove {
         target,

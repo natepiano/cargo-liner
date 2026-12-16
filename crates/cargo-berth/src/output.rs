@@ -73,7 +73,6 @@ use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
 use crate::ledger::CollisionPathSet;
 use crate::ledger::ForeignReservationIdSet;
-use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalCompaction;
@@ -108,10 +107,7 @@ use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ReservationReplayError;
-use crate::session;
 use crate::session::CurrentSessionMappingRemoval;
-use crate::session::HarnessSessionIdentity;
-use crate::session::HarnessSessionSource;
 use crate::session::SessionIdentityMappingPublication;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
@@ -128,30 +124,6 @@ const BOARD_READY_MESSAGE: &str =
 const AMBIGUOUS_RESERVATION_RECOVERY_COMMAND: &str =
     "cargo-berth check --reservation <reservation-id> --path <path>";
 
-/// The command that selects one candidate, runnable verbatim by whoever reads the refusal.
-///
-/// Without the refused session the explicit selection binds nothing and the next edit is
-/// refused identically, so the command must run under that session. A session Claude Code
-/// named is already bound by each Bash command that session runs, so the command stays
-/// plain: an environment assignment in front of it would take it outside a
-/// `Bash(cargo-berth *)` permission rule. A session `HARNESS_SESSION_ENVIRONMENT` named is
-/// not carried by a plain shell, so the command names it, quoted for `sh`.
-fn ambiguous_reservation_recovery_command(command: &str) -> String {
-    match session::current_process_harness_session() {
-        HarnessSessionIdentity::Available {
-            harness_session_id,
-            source: HarnessSessionSource::CargoBerthEnvironment,
-        } => format!(
-            "{HARNESS_SESSION_ENVIRONMENT}={} {command}",
-            coordination_identity::shell_quote(harness_session_id.as_str())
-        ),
-        HarnessSessionIdentity::Available {
-            source: HarnessSessionSource::ClaudeCode,
-            ..
-        }
-        | HarnessSessionIdentity::Unavailable => command.to_owned(),
-    }
-}
 /// The one sentence a fail-open edit decision states, wherever it is rendered.
 pub(crate) const LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
 const CHECK_REJECTED_REQUEST_SUMMARY: &str =
@@ -2910,7 +2882,7 @@ impl OutputEnvelope {
             CurrentSessionMappingRemoval::CurrentSessionUnavailable => (
                 OutputStatus::SessionMappingUnavailable,
                 BerthExit::UsageError,
-                "No usable CARGO_BERTH_SESSION_ID or CLAUDE_CODE_SESSION_ID selected a session mapping. Run this recovery command from the harness session that supplied the rejected command; no session mapping changed.",
+                "This command had no usable harness session. In the session that selected the finished or abandoned work, run `cargo-berth identity clear-session --json`. No session mapping changed.",
             ),
         };
         Self {
@@ -3064,6 +3036,7 @@ impl OutputEnvelope {
     pub(crate) fn ambiguous_active_run_reservations(
         command_verb: CommandVerb,
         candidates: &[PhaseReservationCandidate],
+        repository_root: &Path,
     ) -> Self {
         let candidate_reservation_ids = WireOrderedReservationIds::sorted(
             candidates
@@ -3076,10 +3049,9 @@ impl OutputEnvelope {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        let recovery_command =
-            ambiguous_reservation_recovery_command(AMBIGUOUS_RESERVATION_RECOVERY_COMMAND);
+        let work_start = coordination_identity::work_start_command(Some(repository_root));
         let message = format!(
-            "No session names one phase's reservation among {rendered_candidates}. Run `{recovery_command}` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
+            "No session names one phase's reservation among {rendered_candidates}. Start work with `{work_start}`. To select a candidate for this edit, run `{AMBIGUOUS_RESERVATION_RECOVERY_COMMAND}`. No reservation was appended or widened, and no session was mapped to one."
         );
         let presentation = presentation::ambiguous_first_touch_block(&message, candidates).into();
         Self {
@@ -3113,7 +3085,7 @@ impl OutputEnvelope {
             .map(|reservation| {
                 let command =
                     format!("cargo-berth check --reservation {reservation} --path {path}");
-                format!("- `{}`", ambiguous_reservation_recovery_command(&command))
+                format!("- `{command}`")
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -3669,21 +3641,11 @@ impl OutputEnvelope {
                 }
             },
             OutputFacts::CoordinationIdentity(rejection) => {
-                let summary = self.coordination_identity_summary();
-                let kind = rejection.wire_kind();
-                let block = match rejection {
-                    CoordinationIdentityRejection::SessionWorktreeMismatch(_) => {
-                        presentation::engine_message_block(
-                            summary,
-                            &format!("COORDINATION IDENTITY: {kind}. {}", self.message),
-                        )
-                    },
-                    _ => presentation::coordination_identity_block(
-                        summary,
-                        kind,
-                        &rejection.rendered_recovery_actions(),
-                    ),
-                };
+                let block = presentation::coordination_identity_block(
+                    self.coordination_identity_summary(),
+                    rejection.wire_kind(),
+                    &self.message,
+                );
                 PostToolUseRendering::Feedback {
                     summary: block.summary,
                     detail:  block.detail,

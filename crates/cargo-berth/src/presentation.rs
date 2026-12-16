@@ -179,17 +179,15 @@ pub(crate) fn ambiguous_first_touch_block(
     }
 }
 
-/// Render the recovery action selected by coordination-identity validation.
+/// Render the message from coordination-identity validation.
 pub(crate) fn coordination_identity_block(
     summary: &str,
     rejection_kind: &str,
-    recovery_action: &str,
+    message: &str,
 ) -> RenderedOutputBlock {
     RenderedOutputBlock {
         summary: summary.to_owned(),
-        detail:  format!(
-            "COORDINATION IDENTITY: {rejection_kind} requires one recovery action before continuing: {recovery_action}"
-        ),
+        detail:  format!("COORDINATION IDENTITY: {rejection_kind}. {message}"),
     }
 }
 
@@ -442,11 +440,11 @@ mod tests {
         let block = coordination_identity_block(
             "Identity rejected.",
             "stale_session_mapping",
-            "`cargo-berth identity clear-session --json`",
+            "Clear the mapping only after the work ends.",
         );
         assert_eq!(
             block.detail,
-            "COORDINATION IDENTITY: stale_session_mapping requires one recovery action before continuing: `cargo-berth identity clear-session --json`"
+            "COORDINATION IDENTITY: stale_session_mapping. Clear the mapping only after the work ends."
         );
     }
 
@@ -636,19 +634,6 @@ mod tests {
             .ok_or_else(|| "ambiguity corpus entry should carry expected stderr".to_owned())?;
         assert_eq!(expected_stderr.trim_end_matches('\n'), block.detail);
         Ok(())
-    }
-
-    #[test]
-    fn corpus_coordination_recovery_matches_the_named_engine_block() -> Result<(), String> {
-        let block = coordination_identity_block(
-            "cargo-berth rejected drift under the current coordination identity.",
-            "stale_session_mapping",
-            "`cd '{FIXTURE_ROOT}/repository' && 'cargo-berth' 'identity' 'clear-session' '--json'`",
-        );
-        assert_corpus_stdout_block(
-            "test_hooks_render_coordination_identity_recovery_actions_without_message#2",
-            &block,
-        )
     }
 
     #[test]
