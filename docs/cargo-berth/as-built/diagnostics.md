@@ -1,5 +1,15 @@
 # Failure messages
 
+## Release refusal for a merge-base error (List 2975)
+
+`release` compares the requesting reservation's commit with the holder's commit.
+If Git cannot read the merge bases, the release still fails.
+For example, Git cannot find commit `B` for holder `H` during a release request for `R`.
+
+```text
+Cannot read the merge bases of A and B (holder reservation H) for requesting reservation R: git merge-base exited 128: fatal: Not a valid commit name B. The reservation remains active.
+```
+
 ## Message audit for List 2783
 
 | Site | Missing information | Message now names |

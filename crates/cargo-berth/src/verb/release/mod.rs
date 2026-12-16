@@ -1693,11 +1693,22 @@ impl Display for ReleaseError {
                     }
                     Ok(())
                 },
-                CheckpointRefusal::UnavailableEvidence(evidence) => write!(
-                    formatter,
-                    "{} for reservation {reservation_id}: {}. The reservation remains active.",
-                    evidence.opening, evidence.diagnostic,
-                ),
+                CheckpointRefusal::UnavailableEvidence(evidence) => {
+                    formatter.write_str(&evidence.opening)?;
+                    if let CheckpointEvidenceStep::MergeBases { holder } = evidence.step {
+                        write!(
+                            formatter,
+                            " (holder reservation {holder}) for requesting reservation {reservation_id}"
+                        )?;
+                    } else {
+                        write!(formatter, " for reservation {reservation_id}")?;
+                    }
+                    write!(
+                        formatter,
+                        ": {}. The reservation remains active.",
+                        evidence.diagnostic,
+                    )
+                },
                 CheckpointRefusal::UnsupportedGit { version } => write!(
                     formatter,
                     "Git {version} cannot replay merges for the checkpoint of reservation {reservation_id}. The reservation remains active."
@@ -1875,13 +1886,29 @@ mod tests {
         "git commit expression \"tip\" does not resolve",
         "Cannot read the kept commit tip"
     );
-    checkpoint_evidence_message!(
-        checkpoint_merge_bases_message,
-        MergeBases,
-        "A and B",
-        "git merge-base exited 128",
-        "Cannot read the merge bases of A and B"
-    );
+
+    #[test]
+    fn missing_holder_commit_names_both_reservations() -> Result<(), Box<dyn Error>> {
+        let requester = ReservationId::new();
+        let holder = ReservationId::new();
+        let missing = "08e87b0bfb87f95bb0dca375ea28c0323b9ed8d5";
+        let failure = ReleaseError::Checkpoint {
+            reservation_id: requester,
+            target:         IntegrationTarget::from_branch_argument("main")?,
+            refusal:        CheckpointEvidenceStep::MergeBases { holder }.refusal(
+                format_args!("A and {missing}"),
+                format_args!("git merge-base exited 128: fatal: Not a valid commit name {missing}"),
+            ),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot read the merge bases of A and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name {missing}. The reservation remains active."
+            ),
+        );
+        Ok(())
+    }
+
     checkpoint_evidence_message!(
         checkpoint_merge_conflicts_message,
         MergeConflicts,

@@ -865,6 +865,7 @@ fn claim_work_intersection(
         repository_root,
         range.tip,
         claim_tip,
+        claim.id(),
         &pending_range_boundaries(claim, range.start, landed),
     )?;
     Ok(match intersection {

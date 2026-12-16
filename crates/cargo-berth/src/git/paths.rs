@@ -881,9 +881,15 @@ pub(crate) fn checkpoint_range_intersection(
     repository_root: &Path,
     left: &GitObjectId,
     right: &GitObjectId,
+    holder: ReservationId,
     excluded: &[&GitObjectId],
 ) -> Result<CheckpointRangeIntersection, CheckpointRefusal> {
-    let bases = merge_bases(repository_root, &left.to_string(), &right.to_string())?;
+    let bases = merge_bases(
+        repository_root,
+        &left.to_string(),
+        &right.to_string(),
+        holder,
+    )?;
     if bases.is_empty() {
         return Ok(CheckpointRangeIntersection::Disjoint);
     }
@@ -894,8 +900,9 @@ fn merge_bases(
     repository_root: &Path,
     left: &str,
     right: &str,
+    holder: ReservationId,
 ) -> Result<String, CheckpointRefusal> {
-    let step = CheckpointEvidenceStep::MergeBases;
+    let step = CheckpointEvidenceStep::MergeBases { holder };
     let subject = format_args!("{left} and {right}");
     let bases = command::git_output(
         repository_root,
