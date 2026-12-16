@@ -248,7 +248,10 @@ fn main() {
         let template = LedgerTemplate {
             repository: RepositoryTemplate {
                 name: "failed-fixture",
-                build: |_| panic!("deliberate fixture build failure"),
+                build: |_| {
+                    eprintln!("deliberate fixture build failure");
+                    std::panic::resume_unwind(Box::new("deliberate fixture build failure"));
+                },
                 ..edges_templates::RECORDED_PROJECTION.repository
             },
             ..edges_templates::RECORDED_PROJECTION
