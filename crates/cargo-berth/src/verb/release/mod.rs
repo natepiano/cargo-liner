@@ -1693,31 +1693,13 @@ impl Display for ReleaseError {
                     }
                     Ok(())
                 },
-                CheckpointRefusal::UnavailableEvidence(evidence) => {
-                    formatter.write_str(&evidence.opening)?;
-                    if let CheckpointEvidenceStep::MergeBases { holder }
-                    | CheckpointEvidenceStep::MissingHolderCommit { holder } = evidence.step
-                    {
-                        write!(
-                            formatter,
-                            " (holder reservation {holder}) for requesting reservation {reservation_id}"
-                        )?;
-                    } else {
-                        write!(formatter, " for reservation {reservation_id}")?;
-                    }
-                    write!(
-                        formatter,
-                        ": {}. The reservation remains active.",
-                        evidence.diagnostic,
-                    )?;
-                    if let CheckpointEvidenceStep::MissingHolderCommit { holder } = evidence.step {
-                        write!(
-                            formatter,
-                            " If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
-                        )?;
-                    }
-                    Ok(())
-                },
+                CheckpointRefusal::UnavailableEvidence(evidence) => fmt_unavailable_evidence(
+                    formatter,
+                    reservation_id,
+                    evidence.step,
+                    &evidence.opening,
+                    &evidence.diagnostic,
+                ),
                 CheckpointRefusal::UnsupportedGit { version } => write!(
                     formatter,
                     "Git {version} cannot replay merges for the checkpoint of reservation {reservation_id}. The reservation remains active."
@@ -1729,6 +1711,34 @@ impl Display for ReleaseError {
             Self::EdgeReplay(error) => write!(formatter, "ordering replay failed: {error}"),
         }
     }
+}
+
+fn fmt_unavailable_evidence(
+    formatter: &mut Formatter<'_>,
+    reservation_id: &ReservationId,
+    step: CheckpointEvidenceStep,
+    opening: &str,
+    diagnostic: &str,
+) -> fmt::Result {
+    formatter.write_str(opening)?;
+    if let CheckpointEvidenceStep::MergeBases { holder }
+    | CheckpointEvidenceStep::MissingHolderCommit { holder } = step
+    {
+        write!(
+            formatter,
+            " (holder reservation {holder}) for requesting reservation {reservation_id}"
+        )?;
+    } else {
+        write!(formatter, " for reservation {reservation_id}")?;
+    }
+    write!(formatter, ": {diagnostic}. The reservation remains active.")?;
+    if let CheckpointEvidenceStep::MissingHolderCommit { holder } = step {
+        write!(
+            formatter,
+            " If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+        )?;
+    }
+    Ok(())
 }
 
 impl std::error::Error for ReleaseError {}
