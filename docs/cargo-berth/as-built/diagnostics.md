@@ -89,9 +89,11 @@ It preserves plain URLs and limits the redacted stderr to 1,024 bytes, including
 
 ## Next change
 
-1. Name the operation and path at all ten hook installation sites that use the general message in `gate/install.rs:793`.
-2. Name the Git command and directory in `drift/git_output.rs:132` and `git/error.rs:134`.
-3. Name the operation that failed on standard input in `cli.rs:411`.
-4. Correct the prefixes in `ledger/error.rs:278` and `:289`. A journal creation failure can say `journal replay failed: Cannot create the journal at ...`. A projection replacement failure can report a validation failure.
-5. Report the UDP destination when the lock wait notification fails in `ledger/lock.rs` (N1). The message currently gives the lock path.
-6. Test the full text of the 16 remaining operation messages. Six concern the journal, three concern the projection, and seven concern the mutation lock.
+1. Restore `UntrackedNonUtf8Path` on Linux only. Keep `StagedNonUtf8Path`. macOS rejects non-UTF-8 file names with `EILSEQ`.
+2. Remove or use the unused action text `read the path case policy in` for `CheckpointEvidenceStep::PathCase` in `git/checkpoint_evidence.rs:63`.
+3. Name the operation and path at all ten hook installation sites that use the general message in `gate/install.rs:793`.
+4. Name the Git command and directory in `drift/git_output.rs:132` and `git/error.rs:134`.
+5. Name the operation that failed on standard input in `cli.rs:411`.
+6. Correct the prefixes in `ledger/error.rs:278` and `:289`. A journal creation failure can say `journal replay failed: Cannot create the journal at ...`. A projection replacement failure can report a validation failure.
+7. Report the UDP destination when the lock wait notification fails in `ledger/lock.rs` (N1). The message currently gives the lock path.
+8. Test the full text of the 16 remaining operation messages. Six concern the journal, three concern the projection, and seven concern the mutation lock.
