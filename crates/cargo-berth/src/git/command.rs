@@ -218,12 +218,15 @@ pub(super) fn git_output_dynamic_with_hook_execution_policy_and_input(
 /// Run a configured git command while writing its complete standard input concurrently.
 fn command_output_with_input(mut command: Command, input: &[u8]) -> io::Result<Output> {
     let child = spawn_with_piped_output(command.stdin(Stdio::piped()))?;
-    child_output_with_input(child, input).map_err(|error| command_error(&command, error))
+    child_output_with_input(child, input)
 }
 
 /// Finish an already started command while draining its output and supplying its input.
 pub(super) fn child_output_with_input(child: ChildProcess, input: &[u8]) -> io::Result<Output> {
-    child.output(input.to_vec(), child::GIT_COMMAND_DEADLINE, |_| {})
+    let description = child.command().to_owned();
+    child
+        .output(input.to_vec(), child::GIT_COMMAND_DEADLINE, |_| {})
+        .map_err(|error| child::process_error(&description, error))
 }
 
 #[cfg(test)]
