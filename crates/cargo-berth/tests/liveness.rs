@@ -123,6 +123,8 @@ use timing::POLL_INTERVAL;
 
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
+const REPOSITORY_IDENTITY_PATH: &str = ".git/cargo-berth/repo-instance-id";
+
 const PAUSE_MODE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GIT_PAUSE";
 
 const PAUSE_MODE_HEAD: &str = "head";
@@ -1285,6 +1287,10 @@ fn journal_from_another_repository_is_rejected_before_projection_repair() {
         .success()
     );
     let destination = initialized_repository();
+    let recorded_id = fs::read_to_string(source.path().join(REPOSITORY_IDENTITY_PATH))
+        .expect("source repository identity should read");
+    let expected_id = fs::read_to_string(destination.path().join(REPOSITORY_IDENTITY_PATH))
+        .expect("destination repository identity should read");
     fs::copy(
         source.path().join(JOURNAL_PATH),
         destination.path().join(JOURNAL_PATH),
@@ -1295,10 +1301,14 @@ fn journal_from_another_repository_is_rejected_before_projection_repair() {
 
     let refused = run_berth(destination.path(), &["check", "file:foreign", "--json"]);
     assert_eq!(refused.status.code(), Some(4));
-    assert!(
-        json_output(&refused)["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("different repository instance"))
+    assert_eq!(
+        json_output(&refused)["message"],
+        format!(
+            "The reservation ledger could not be read: journal records repository instance {}, but \
+             the ledger expects {}",
+            recorded_id.trim(),
+            expected_id.trim()
+        )
     );
     assert_eq!(
         run_berth(

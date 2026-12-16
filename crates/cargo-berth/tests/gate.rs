@@ -5262,22 +5262,22 @@ fn an_unrecorded_binary_bypass_warns_without_blocking_the_ref_update() {
     );
 
     assert_eq!(bypassed.status.code(), Some(4));
-    let diagnostic = String::from_utf8_lossy(&bypassed.stderr);
-    assert!(diagnostic.contains("took the CARGO_BERTH_BYPASS=1 override"));
-    assert!(diagnostic.contains("neither the journal nor a pending marker"));
-    assert!(
-        diagnostic.contains(&format!(
-            "no containing git worktree could be found for {}",
-            non_repository
-                .path()
-                .canonicalize()
-                .expect("canonical directory")
-                .display()
-        )),
-        "{diagnostic}"
+    let invocation_directory = non_repository
+        .path()
+        .canonicalize()
+        .expect("canonical directory");
+    assert_eq!(
+        String::from_utf8_lossy(&bypassed.stderr),
+        format!(
+            "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the \
+             transaction named the trunk reference because hook input was malformed: \
+             reference-transaction line 1 must have exactly three fields. Neither the journal nor \
+             a pending marker retained the audit fact. no containing git worktree could be found \
+             for {}. This ref transaction remains permitted. Restore repository write access, \
+             then rerun cargo berth init.\n",
+            invocation_directory.display()
+        )
     );
-    assert!(diagnostic.contains("ref transaction remains permitted"));
-    assert!(diagnostic.contains("rerun cargo berth init"));
 }
 
 #[test]
