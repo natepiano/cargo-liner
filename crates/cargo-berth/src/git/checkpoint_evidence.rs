@@ -92,10 +92,7 @@ impl CheckpointEvidenceStep {
                 subject,
                 git_exit_diagnostic(command, output.status, &output.stderr),
             )),
-            Err(error) => Err(self.refusal(
-                subject,
-                format_args!("could not run git {command}: {error}"),
-            )),
+            Err(error) => Err(self.refusal(subject, error)),
         }
     }
 }
@@ -139,6 +136,30 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::git_exit_diagnostic;
+
+    #[test]
+    fn ancestry_refusal_names_the_command_once() -> Result<(), Box<dyn std::error::Error>> {
+        let missing = tempfile::tempdir()?.path().join("removed");
+        let output =
+            crate::git::command::git_output(&missing, ["merge-base", "--is-ancestor", "A", "B"]);
+        let Err(super::CheckpointRefusal::UnavailableEvidence(evidence)) =
+            super::CheckpointEvidenceStep::Ancestry.git_output(
+                "A and B",
+                "merge-base --is-ancestor",
+                output,
+            )
+        else {
+            return Err("expected unavailable evidence".into());
+        };
+        assert_eq!(
+            evidence.to_string(),
+            format!(
+                "Cannot verify the ancestry of A and B: Cannot run git merge-base at {}: No such file or directory (os error 2)",
+                missing.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn git_exit_diagnostic_bounds_rendered_stderr_at_a_character_boundary() {

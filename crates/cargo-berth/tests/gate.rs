@@ -5274,7 +5274,7 @@ fn an_unrecorded_binary_bypass_warns_without_blocking_the_ref_update() {
         String::from_utf8_lossy(&bypassed.stderr),
         format!(
             "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the \
-             transaction named the trunk reference because hook input was malformed: \
+             transaction named the trunk reference. Cannot parse the Git reference transaction from standard input: \
              reference-transaction line 1 must have exactly three fields. Neither the journal nor \
              a pending marker retained the audit fact. no containing git worktree could be found \
              for {}. This ref transaction remains permitted. Restore repository write access, \

@@ -15,15 +15,22 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use super::REFERENCE_TRANSACTION_ISSUING_DIRECTORY_ENVIRONMENT;
+use super::constants::CREATE_CONTEXT_REPLACEMENT;
 use super::constants::CREATE_HOOK_DIRECTORY;
 use super::constants::CREATE_REPLACEMENT;
+use super::constants::INSPECT_CONTEXT_REPLACEMENT;
 use super::constants::INSPECT_HOOK;
 use super::constants::INSPECT_REPLACEMENT;
+use super::constants::READ_CONTEXT;
 use super::constants::READ_HOOK;
+use super::constants::REPLACE_CONTEXT;
 use super::constants::REPLACE_HOOK;
+use super::constants::SET_CONTEXT_REPLACEMENT;
 use super::constants::SET_HOOK;
 use super::constants::SET_REPLACEMENT;
+use super::constants::SYNC_CONTEXT_REPLACEMENT;
 use super::constants::SYNC_REPLACEMENT;
+use super::constants::WRITE_CONTEXT_REPLACEMENT;
 use super::constants::WRITE_REPLACEMENT;
 use super::permit::PENDING_BYPASS_FILE_PREFIX;
 use super::permit::PENDING_BYPASS_FILE_SUFFIX;
@@ -218,7 +225,7 @@ fn install_managed_hook(
     trunk_reference: &str,
 ) -> Result<ManagedHookActivationOutcome, HookInstallationError> {
     let hook_path = hooks_directory.join(hook.name);
-    let existing = read_hook(&hook_path)?;
+    let existing = read_hook(&hook_path, READ_HOOK)?;
     if existing
         .as_deref()
         .is_some_and(|contents| !hook.is_marked_in(contents))
@@ -282,12 +289,12 @@ pub(crate) fn replace_outdated_reference_transaction_hook(
         return Ok(());
     };
     let hook_path = hooks_directory.join(hook.name);
-    let Ok(Some(existing)) = read_hook(&hook_path) else {
+    let Ok(Some(existing)) = read_hook(&hook_path, READ_HOOK) else {
         return Ok(());
     };
     let quoted_policy_worktree = shell_single_quoted(&policy_worktree.to_string_lossy());
     let context_path = hooks_directory.join(REFERENCE_TRANSACTION_CONTEXT_FILE_NAME);
-    let context = read_hook(&context_path)?;
+    let context = read_hook(&context_path, READ_CONTEXT)?;
     let owns_policy = contains(&existing, quoted_policy_worktree.as_bytes())
         || context.as_deref().is_some_and(|contents| {
             contains(
@@ -310,11 +317,14 @@ pub(crate) fn replace_outdated_reference_transaction_hook(
     Ok(())
 }
 
-fn read_hook(hook_path: &Path) -> Result<Option<Vec<u8>>, FileOperationError> {
+fn read_hook(
+    hook_path: &Path,
+    operation: &'static str,
+) -> Result<Option<Vec<u8>>, FileOperationError> {
     match fs::read(hook_path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(FileOperationError::new(READ_HOOK, hook_path, error)),
+        Err(error) => Err(FileOperationError::new(operation, hook_path, error)),
     }
 }
 
@@ -324,10 +334,38 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
+struct HookReplacementOperations {
+    create:          &'static str,
+    write:           &'static str,
+    inspect:         &'static str,
+    set_permissions: &'static str,
+    sync:            &'static str,
+    replace:         &'static str,
+}
+
+const HOOK_OPERATIONS: HookReplacementOperations = HookReplacementOperations {
+    create:          CREATE_REPLACEMENT,
+    write:           WRITE_REPLACEMENT,
+    inspect:         INSPECT_REPLACEMENT,
+    set_permissions: SET_REPLACEMENT,
+    sync:            SYNC_REPLACEMENT,
+    replace:         REPLACE_HOOK,
+};
+
+const CONTEXT_OPERATIONS: HookReplacementOperations = HookReplacementOperations {
+    create:          CREATE_CONTEXT_REPLACEMENT,
+    write:           WRITE_CONTEXT_REPLACEMENT,
+    inspect:         INSPECT_CONTEXT_REPLACEMENT,
+    set_permissions: SET_CONTEXT_REPLACEMENT,
+    sync:            SYNC_CONTEXT_REPLACEMENT,
+    replace:         REPLACE_CONTEXT,
+};
+
 /// A fully written replacement that is not visible at the managed hook path yet.
 struct PendingManagedHookReplacement {
     path:        PathBuf,
     file:        File,
+    operations:  &'static HookReplacementOperations,
     permissions: u32,
 }
 
@@ -335,6 +373,11 @@ impl PendingManagedHookReplacement {
     fn create(hooks_directory: &Path, hook_name: &str) -> Result<Self, FileOperationError> {
         const MAXIMUM_CREATE_ATTEMPTS: u16 = 1_024;
 
+        let operations = if hook_name == REFERENCE_TRANSACTION_CONTEXT_FILE_NAME {
+            &CONTEXT_OPERATIONS
+        } else {
+            &HOOK_OPERATIONS
+        };
         let mut attempt = 0;
         loop {
             let path = hooks_directory.join(format!(
@@ -346,6 +389,7 @@ impl PendingManagedHookReplacement {
                     return Ok(Self {
                         path,
                         file,
+                        operations,
                         permissions: EXECUTABLE_PERMISSIONS,
                     });
                 },
@@ -356,7 +400,7 @@ impl PendingManagedHookReplacement {
                     attempt += 1;
                 },
                 Err(error) => {
-                    return Err(FileOperationError::new(CREATE_REPLACEMENT, &path, error));
+                    return Err(FileOperationError::new(operations.create, &path, error));
                 },
             }
         }
@@ -365,20 +409,24 @@ impl PendingManagedHookReplacement {
     fn activate(mut self, hook_path: &Path, script: &[u8]) -> Result<(), FileOperationError> {
         self.file
             .write_all(script)
-            .map_err(FileOperationError::at(WRITE_REPLACEMENT, &self.path))?;
+            .map_err(FileOperationError::at(self.operations.write, &self.path))?;
         let mut permissions = self
             .file
             .metadata()
-            .map_err(FileOperationError::at(INSPECT_REPLACEMENT, &self.path))?
+            .map_err(FileOperationError::at(self.operations.inspect, &self.path))?
             .permissions();
         permissions.set_mode(self.permissions);
         self.file
             .set_permissions(permissions)
-            .map_err(FileOperationError::at(SET_REPLACEMENT, &self.path))?;
+            .map_err(FileOperationError::at(
+                self.operations.set_permissions,
+                &self.path,
+            ))?;
         self.file
             .sync_all()
-            .map_err(FileOperationError::at(SYNC_REPLACEMENT, &self.path))?;
-        fs::rename(&self.path, hook_path).map_err(FileOperationError::at(REPLACE_HOOK, hook_path))
+            .map_err(FileOperationError::at(self.operations.sync, &self.path))?;
+        fs::rename(&self.path, hook_path)
+            .map_err(FileOperationError::at(self.operations.replace, hook_path))
     }
 }
 
@@ -621,7 +669,7 @@ if [ "${CARGO_BERTH_BYPASS:-}" = "1" ]; then
         if [ "$status" -eq 0 ]; then
             exit 0
         fi
-        printf '%s\n' 'cargo-berth could not record this bypass; permitting this ref transaction and leaving a marker to report it later. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.' >&2
+        printf '%s could not record this bypass (status %s). The hook permits this ref transaction and writes a marker for a later report. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n' "$cargo_berth_executable" "$status" >&2
     else
         printf '%s\n' 'cargo-berth trunk gate executable is unavailable; permitting this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.' >&2
     fi
@@ -652,7 +700,7 @@ fi
 printf '%s' "$cargo_berth_transaction" | "$cargo_berth_executable" __reference-transaction "$@" "$cargo_berth_trunk_reference"
 status=$?
 if [ "$status" -eq 126 ] || [ "$status" -eq 127 ]; then
-    printf '%s\n' 'cargo-berth trunk gate executable could not run; permitting this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.' >&2
+    printf 'The trunk gate could not run %s (status %s). The hook permits this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n' "$cargo_berth_executable" "$status" >&2
     exit 0
 fi
 exit "$status"
@@ -757,7 +805,7 @@ impl RepositoryHookContext {
 
     fn install(&self, hooks: &Path) -> Result<(), FileOperationError> {
         let path = hooks.join(REFERENCE_TRANSACTION_CONTEXT_FILE_NAME);
-        if read_hook(&path)?.as_deref() == Some(self.contents.as_bytes()) {
+        if read_hook(&path, READ_CONTEXT)?.as_deref() == Some(self.contents.as_bytes()) {
             return Ok(());
         }
         let mut pending_managed_hook_replacement =
@@ -867,6 +915,14 @@ mod tests {
             (
                 super::CREATE_HOOK_DIRECTORY,
                 "Cannot create the hook directory at /hooks/file: denied",
+            ),
+            (
+                super::READ_CONTEXT,
+                "Cannot read the hook context file at /hooks/file: denied",
+            ),
+            (
+                super::REPLACE_CONTEXT,
+                "Cannot replace the hook context file at /hooks/file: denied",
             ),
             (
                 super::READ_HOOK,

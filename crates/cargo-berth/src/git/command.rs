@@ -15,6 +15,7 @@ use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
 use super::constants::GIT_CONFIG_VALUE_PREFIX;
 use super::constants::GIT_DIAGNOSTIC_LOCALE;
+use super::constants::GIT_DIR_PREFIX;
 use super::constants::GIT_LOCALE_ENVIRONMENT;
 use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_REPOSITORY_ENVIRONMENT;
@@ -24,25 +25,34 @@ use super::constants::RETENTION_REF_CONFIG;
 use super::spawn_lock;
 use crate::ledger::FileOperationError;
 
-fn command_error(command: &Command, source: Error) -> Error {
-    let Some(directory) = command.get_current_dir() else {
-        return source;
-    };
-    // Omit revisions and path arguments. A Git selector can precede the subcommand.
-    let Some(operation) = command.get_args().find(|argument| {
-        *argument != GIT_NO_OPTIONAL_LOCKS_ARG
-            && !argument.as_encoded_bytes().starts_with(b"--git-dir=")
-    }) else {
-        return source;
-    };
-    io::Error::new(
-        source.kind(),
-        FileOperationError::new(
-            format!("run git {}", operation.to_string_lossy()),
-            directory,
-            source,
-        ),
+/// Omit revisions and path arguments from Git diagnostics.
+pub(super) fn description(command: &Command) -> String {
+    if command.get_program() != GIT_BINARY {
+        return std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let operation = command
+        .get_args()
+        .find(|argument| {
+            *argument != GIT_NO_OPTIONAL_LOCKS_ARG
+                && !argument
+                    .as_encoded_bytes()
+                    .starts_with(GIT_DIR_PREFIX.as_bytes())
+        })
+        .unwrap_or_default();
+    let directory = command.get_current_dir().unwrap_or(Path::new("."));
+    format!(
+        "git {} at {}",
+        operation.to_string_lossy(),
+        directory.display()
     )
+}
+
+pub(super) fn command_error(command: &Command, source: Error) -> Error {
+    child::process_error(&description(command), source)
 }
 
 /// Seal every piped stream before another child can inherit file descriptors.
@@ -117,7 +127,18 @@ pub(super) fn git_command_with_hook_execution_policy(
             // Preserve deliberate overrides, including paths that are not UTF-8.
             let executable = match std::env::var_os(BERTH_EXECUTABLE_ENVIRONMENT) {
                 Some(executable) if !executable.is_empty() => executable,
-                Some(_) | None => std::env::current_exe()?.into_os_string(),
+                Some(_) | None => std::env::current_exe()
+                    .map_err(|source| {
+                        Error::new(
+                            source.kind(),
+                            FileOperationError::new(
+                                "locate the cargo-berth executable for Git hooks",
+                                repository_root,
+                                source,
+                            ),
+                        )
+                    })?
+                    .into_os_string(),
             };
             command.env(BERTH_EXECUTABLE_ENVIRONMENT, executable);
         },

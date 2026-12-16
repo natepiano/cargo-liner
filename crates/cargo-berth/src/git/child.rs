@@ -53,6 +53,31 @@ thread_local! {
     };
 }
 
+/// A failure that already identifies the child and its working directory.
+#[derive(Debug)]
+struct ChildFailure(String);
+
+impl std::fmt::Display for ChildFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChildFailure {}
+
+pub(super) fn process_error(command: &str, source: Error) -> Error {
+    if source
+        .get_ref()
+        .is_some_and(|error| error.is::<ChildFailure>())
+    {
+        return source;
+    }
+    Error::new(
+        source.kind(),
+        ChildFailure(format!("Cannot run {command}: {source}")),
+    )
+}
+
 /// A deadline whose error identifies both the child command and the pending work.
 pub(super) struct ChildDeadline {
     command: String,
@@ -79,19 +104,19 @@ impl ChildDeadline {
         match receiver.recv_timeout(self.end.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => Err(self.timeout()),
-            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(format!(
-                "{}: worker ended while waiting for {}",
-                self.command, self.purpose
-            ))),
+            Err(RecvTimeoutError::Disconnected) => Err(process_error(
+                &self.command,
+                io::Error::other(format!("worker ended while waiting for {}", self.purpose)),
+            )),
         }
     }
 
     fn timeout(&self) -> Error {
-        io::Error::new(
-            ErrorKind::TimedOut,
-            format!(
-                "{}: deadline exceeded while waiting for {}",
-                self.command, self.purpose
+        process_error(
+            &self.command,
+            io::Error::new(
+                ErrorKind::TimedOut,
+                format!("deadline exceeded while waiting for {}", self.purpose),
             ),
         )
     }
@@ -137,9 +162,10 @@ impl PipeCompletion {
                 .receive(receiver);
         }
         receiver.recv().map_err(|_| {
-            io::Error::other(format!(
-                "{command}: worker ended while collecting child output EOF"
-            ))
+            process_error(
+                command,
+                io::Error::other("worker ended while collecting child output EOF"),
+            )
         })?
     }
 
@@ -149,9 +175,12 @@ impl PipeCompletion {
     /// Returns a named error when cleanup had to terminate inherited pipe writers.
     pub(super) fn check(&self, command: &str) -> io::Result<()> {
         if matches!(self, Self::InheritedWritersTerminated) {
-            return Err(io::Error::other(format!(
-                "{command}: child exited with inherited pipe writers still open; terminated the process group before collecting output EOF"
-            )));
+            return Err(process_error(
+                command,
+                io::Error::other(
+                    "child exited with inherited pipe writers still open; terminated the process group before collecting output EOF",
+                ),
+            ));
         }
         Ok(())
     }
@@ -178,11 +207,7 @@ impl ChildProcess<OwnedProcessGroup> {
     /// # Errors
     /// Returns the operating system's spawn error.
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
-        let description = std::iter::once(command.get_program())
-            .chain(command.get_args())
-            .map(|argument| argument.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let description = super::command::description(command);
         let child = command.process_group(0).spawn()?;
         let mut process = Self::from_child(child, description, OwnedProcessGroup);
         // Keep close-on-exec read handles even when a drain or protocol worker
@@ -216,7 +241,11 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     /// Access standard-library pipe handles and nonblocking readiness queries.
     pub(super) const fn child_mut(&mut self) -> &mut Child { &mut self.child }
 
-    /// Describe the executable and arguments in a timeout diagnostic.
+    pub(super) fn git_error(&self, source: Error) -> super::GitError {
+        super::GitError::Io(process_error(self.command(), source))
+    }
+
+    /// Describe the command in a timeout diagnostic.
     #[must_use]
     pub(super) fn command(&self) -> &str { &self.command }
 
@@ -675,6 +704,22 @@ mod tests {
         ClosedDescendant,
         BufferedStreams,
         ContinuousStdout,
+    }
+
+    #[test]
+    fn git_timeout_omits_arguments() -> Result<(), Box<dyn Error>> {
+        let mut command = crate::git::command::git_command(std::path::Path::new("/repo"))?;
+        command
+            .arg(format!("{}/private", crate::git::GIT_DIR_PREFIX))
+            .args(["log", "A..B", "--", "private"]);
+        let description = crate::git::command::description(&command);
+        let deadline = ChildDeadline::new(&description, "child exit", Duration::ZERO);
+        let error = crate::git::command::command_error(&command, deadline.timeout());
+        assert_eq!(
+            error.to_string(),
+            "Cannot run git log at /repo: deadline exceeded while waiting for child exit"
+        );
+        Ok(())
     }
 
     #[test]

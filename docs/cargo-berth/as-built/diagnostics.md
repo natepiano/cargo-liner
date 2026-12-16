@@ -88,11 +88,35 @@ It preserves plain URLs and limits the redacted stderr to 1,024 bytes, including
 - Checkpoint and resnapshot messages name the worktree and explain why cargo-berth cannot list pending paths.
 
 Journal and projection file errors omit the replay and validation prefixes.
-A lock wait notification failure names the UDP destination.
+A UDP bind failure names the local socket. A send failure names the destination.
 Hook installation errors name the operation and the file or directory.
-Git process errors name the subcommand and working directory for regular and drift queries.
+Git process I/O errors name the subcommand and working directory for regular and drift queries.
+This includes the installation probe and the persistent `cat-file`, `merge-tree` and `update-ref` processes.
+Timeouts omit revision and path arguments.
+A nonzero Git exit can still report the subcommand and stderr without the working directory.
 A failed read from standard input identifies the Git reference transaction.
 
 The checkpoint uses the path policy error's operation, configuration path and cause.
 The liveness test checks staged non-UTF-8 paths on all supported systems.
 Linux also checks an untracked non-UTF-8 path. macOS rejects that file name with `EILSEQ`.
+
+### Next change
+
+List 2783 stays open for these cases. The row numbers refer to part B of the first review.
+
+| Row | Site | Required change |
+| --- | --- | --- |
+| 3 | `drift/git_output.rs` | Carry the command and directory into drift provenance errors when the query uses Git. |
+| 4 | `gate/install.rs` | Carry the worktree into hook directory resolution errors. |
+| 11 | `cli.rs` | Format the reason for an inactive hook after a trunk rename. Remove the debug output. |
+| 12 | `ledger/error.rs` | Carry the search directory into ledger discovery errors. |
+| 13 | `ledger/error.rs` | Include the journal path when replay detects a corrupt record. |
+| 14 | `ledger/error.rs` | Identify the source file for reservation replay, ordering replay, trunk validation and journal encoding errors. |
+| 15 | `ledger/error.rs` | Preserve the projection path when the ledger reports a projection error. |
+| 16 | `ledger/error.rs` | Identify the file that contains an invalid repository or worktree identity. |
+| 17 | `ledger/error.rs` | Identify the projection or journal file when the generation or size exceeds its limit. |
+| 18 | `ledger/lock.rs` | Carry the lock path into acquisition timeouts. |
+| 19 | `ledger/projection.rs` | Include the path in serialization, decoding, schema, identity, cache and fingerprint errors. |
+| 20 | `ledger/journal/mod.rs` | Include the journal path in record, schema, size and serialization errors. |
+| 22 | `verb/release/mod.rs` | Carry the journal path into reservation and ordering replay errors. |
+| 23 | `verb/release/mod.rs` | Identify the reservation that requires reconciliation. |

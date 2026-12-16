@@ -96,6 +96,7 @@ pub(super) const GIT_FILE_TYPE_MASK: u32 = 0o170_000;
 
 // Command spellings: `GIT_BINARY` through `GIT_WORKTREE_COMMAND`.
 /// The git executable.
+pub(crate) const GIT_DIR_PREFIX: &str = "--git-dir=";
 pub(super) const GIT_BINARY: &str = "git";
 /// The `cat-file` subcommand.
 pub(super) const GIT_CAT_FILE_COMMAND: &str = "cat-file";

@@ -33,6 +33,19 @@ use crate::test_work;
 #[cfg(test)]
 use crate::test_work::Work;
 
+const WAIT_SOCKET: &str = "127.0.0.1:0";
+
+fn send_wait_notification(destination: &str) -> Result<(), MutationLockError> {
+    let socket = UdpSocket::bind(WAIT_SOCKET).map_err(MutationLockError::BindNotificationSocket)?;
+    socket
+        .send_to(b"queued", destination)
+        .map_err(|source| MutationLockError::Notification {
+            destination: destination.to_owned(),
+            source,
+        })?;
+    Ok(())
+}
+
 /// A held advisory lock whose descriptor releases automatically on process death.
 #[derive(Debug)]
 pub(super) struct MutationLock {
@@ -82,14 +95,7 @@ impl MutationLock {
                 if let Some(socket_address) =
                     std::env::var_os("CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET")
                 {
-                    UdpSocket::bind("127.0.0.1:0")
-                        .and_then(|socket| {
-                            socket.send_to(b"queued", socket_address.to_string_lossy().as_ref())
-                        })
-                        .map_err(|source| MutationLockError::Notification {
-                            destination: socket_address.to_string_lossy().into_owned(),
-                            source,
-                        })?;
+                    send_wait_notification(&socket_address.to_string_lossy())?;
                 }
                 match receiver.recv_timeout(acquisition_timeout) {
                     Ok(acquired) => acquired
@@ -185,6 +191,7 @@ impl Drop for MutationLock {
 pub(crate) enum MutationLockError {
     /// Opening or locking the descriptor failed.
     Io(FileOperationError),
+    BindNotificationSocket(std::io::Error),
     Notification {
         destination: String,
         source:      std::io::Error,
@@ -197,6 +204,10 @@ impl Display for MutationLockError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(formatter),
+            Self::BindNotificationSocket(source) => write!(
+                formatter,
+                "Cannot bind the ledger mutation lock wait socket at {WAIT_SOCKET}: {source}"
+            ),
             Self::Notification {
                 destination,
                 source,
@@ -244,6 +255,24 @@ mod tests {
     const LOCK_ACQUISITION_TIMEOUT: Duration = Duration::from_millis(100);
     const READY_WAIT_ATTEMPTS: usize = 100;
     const READY_WAIT_INTERVAL: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn failed_wait_notification_names_the_destination() -> Result<(), Box<dyn std::error::Error>> {
+        let destination = "127.0.0.1:invalid";
+        let error = super::send_wait_notification(destination)
+            .err()
+            .ok_or("expected a send failure")?;
+        let MutationLockError::Notification { source, .. } = &error else {
+            return Err(error.into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot send the ledger mutation lock wait notification to UDP destination 127.0.0.1:invalid: {source}"
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn lock_open_error_names_the_path() -> Result<(), Box<dyn std::error::Error>> {

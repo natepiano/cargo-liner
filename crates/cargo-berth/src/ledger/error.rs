@@ -283,6 +283,7 @@ impl Display for LedgerError {
             Self::JournalEncoding(error) => {
                 write!(formatter, "journal encoding failed: {error}")
             },
+            Self::Projection(error @ ProjectionError::Serialization(_)) => error.fmt(formatter),
             Self::Projection(error) => write!(formatter, "projection validation failed: {error}"),
             Self::SessionIdentityStore(error) => error.fmt(formatter),
             Self::MutationLock(error) => write!(formatter, "ledger mutation lock failed: {error}"),
