@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use super::incomplete_answer::IncompleteClaimAnswerRejection;
 use super::phase_candidate::PhaseReservationCandidate;
@@ -86,7 +87,9 @@ pub(crate) enum ClaimError {
     InvalidCanonicalWorktreeRoot,
     IneligibleExplicitReservation(ReservationId),
     AmbiguousActiveRunReservations {
-        candidates: Vec<PhaseReservationCandidate>,
+        /// The checkout in which these reservations are active.
+        repository_root: PathBuf,
+        candidates:      Vec<PhaseReservationCandidate>,
     },
 }
 
@@ -140,7 +143,7 @@ impl Display for ClaimError {
                 formatter,
                 "reservation {reservation_id} is not active work held by the acting coordination run and worktree"
             ),
-            Self::AmbiguousActiveRunReservations { candidates } => write!(
+            Self::AmbiguousActiveRunReservations { candidates, .. } => write!(
                 formatter,
                 "first-touch reservation selection is ambiguous among active reservations {}",
                 candidates
@@ -193,9 +196,14 @@ impl ClaimError {
                     "reservation {reservation_id} is not active work held by the acting coordination run and worktree"
                 ),
             ),
-            Self::AmbiguousActiveRunReservations { candidates } => {
-                OutputEnvelope::ambiguous_active_run_reservations(command_verb, &candidates)
-            },
+            Self::AmbiguousActiveRunReservations {
+                candidates,
+                repository_root,
+            } => OutputEnvelope::ambiguous_active_run_reservations(
+                command_verb,
+                &candidates,
+                &repository_root,
+            ),
             error => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
         }
     }

@@ -216,11 +216,11 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 - `` `<id>` (no session) ``
 - `` `<id>` `` bare, when the store cannot be read or decoded; `(no session)` would claim more than an unread store shows. A missing store reads as no mappings.
 
-`OutputEnvelope::ambiguous_active_run_reservations` (`src/output.rs`) writes the message, candidates comma-joined in wire order:
-
-`` No session names one phase's reservation among <candidates>. Run `<command>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one. ``
-
-`<command>` is `cargo-berth check --reservation <reservation-id> <path>...`, prefixed with `CARGO_BERTH_SESSION_ID=<quoted sid> ` when that variable named the refused session (`ambiguous_reservation_recovery_command`). The presentation detail appends `Reservations named by this response:` and one `- <candidate>` line per candidate, in the same forms. Status `ambiguous_active_run_reservations`, exit 1; `candidate_reservation_ids` and the envelope's `reservations` list the bare ids.
+`OutputEnvelope::ambiguous_active_run_reservations` lists the candidate reservations and the work-start command for the checkout.
+To select a candidate for the edit, run `cargo-berth check --reservation <reservation-id> --path <path>`.
+The edit hook lists one check command per candidate and fills in the edit scope.
+The response has status `ambiguous_active_run_reservations` and exit code 1.
+The `candidate_reservation_ids` field and the envelope's `reservations` field list the IDs.
 
 ### Key files
 

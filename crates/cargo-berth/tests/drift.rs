@@ -4081,16 +4081,14 @@ fn post_commit_refuses_another_run_here_and_reports_another_worktree_as_foreign(
     assert!(same_worktree_warning.contains(SECOND_RUN));
     assert!(
         same_worktree_warning.contains(&format!(
-            "Acquisition is all this refuses: no reservation was taken or widened for \
+            "No reservation was taken or widened for \
              coordination run {SECOND_RUN}."
         )),
         "the refusal should name what it refused, not claim the invocation recorded nothing: \
          {same_worktree_warning}"
     );
     assert!(
-        same_worktree_warning.contains(
-            "Whatever else this invocation reports, it observed and recorded regardless."
-        ),
+        same_worktree_warning.contains("This command still reports any observations it recorded."),
         "the refusal should say the observation it did not condition still stands: \
          {same_worktree_warning}"
     );

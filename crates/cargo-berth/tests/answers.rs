@@ -1421,7 +1421,7 @@ fn new_space_named_write_can_run_the_holding_worktree_recovery() {
 }
 
 #[test]
-fn mismatch_names_the_only_session_key_and_reserves_clear_session_for_the_user() {
+fn mismatch_names_the_session_key_and_the_work_start_command() {
     let repository = initialized_repository();
     let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing-check");
     let session = "only-holder-key";
@@ -1431,6 +1431,14 @@ fn mismatch_names_the_only_session_key_and_reserves_clear_session_for_the_user()
         session,
     ));
 
+    let root = repository
+        .path()
+        .canonicalize()
+        .expect("canonical holder folder");
+    let work_start = format!(
+        "~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {}",
+        root.display()
+    );
     let refused = run_edit_hook(&issuing_root, "held.rs", session);
     let detail = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(2), "{detail}");
@@ -1438,13 +1446,39 @@ fn mismatch_names_the_only_session_key_and_reserves_clear_session_for_the_user()
         "session_worktree_mismatch",
         &format!("Reservation {reservation} for coordination run"),
         "Session key \"only-holder-key\" selects this reservation.",
-        "Set CARGO_BERTH_SESSION_ID to the stored work name.",
-        "Only the user can run `cargo-berth identity clear-session --json` in the issuing folder",
+        &work_start,
     ] {
         assert!(detail.contains(expected), "{detail}");
     }
     assert!(!detail.contains("also selects"), "{detail}");
+    assert!(!detail.contains("clear-session"), "{detail}");
     assert!(detail.trim_end().ends_with("No state changed."), "{detail}");
+}
+
+#[test]
+fn identity_refusal_output_has_no_manual_session_assignment() {
+    let repository = initialized_repository();
+    let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing");
+    let session = "reserved-work";
+    let claim = run_berth_with_session(repository.path(), &["claim", "held.rs", "--json"], session);
+    assert!(claim.status.success(), "{claim:?}");
+
+    for output in [
+        run_berth_with_session(&issuing_root, &["check", "held.rs", "--json"], session),
+        run_berth_with_session(&issuing_root, &["drift", "--full", "--json"], session),
+        run_edit_hook(&issuing_root, "held.rs", session),
+    ] {
+        assert!(!output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains("phase_reservation.py claim")
+                || stderr.contains("phase_reservation.py claim"),
+            "{output:?}"
+        );
+        assert!(!stdout.contains(SESSION_ENVIRONMENT), "{stdout}");
+        assert!(!stderr.contains(SESSION_ENVIRONMENT), "{stderr}");
+    }
 }
 
 #[test]
@@ -1465,6 +1499,12 @@ fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation
         &["claim", "held.rs", "--run", FIRST_RUN, "--json"],
         worker,
     ));
+    let issuing_reservation = reservation_id(&run_berth_with_session(
+        &issuing_root,
+        &["claim", "other.rs", "--run", SECOND_RUN, "--json"],
+        "issuing-owner",
+    ));
+    assert_ne!(reservation, issuing_reservation);
     let arguments = ["check", "held.rs", "--json"];
     let original = json_output(&run_berth_with_session(&issuing_root, &arguments, worker));
     assert_coordination_identity_rejection(
@@ -1496,14 +1536,16 @@ fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation
         root.to_str().expect("text holder folder"),
         issuing_root.to_str().expect("text issuing folder"),
         "Session key \"holder-director\" also selects this reservation.",
-        "Set CARGO_BERTH_SESSION_ID to the stored work name.",
-        "Only the user can run `cargo-berth identity clear-session --json` in the issuing folder",
+        &format!("--phase <work id> --repo {}", root.display()),
     ] {
         assert!(message.contains(expected), "{message}");
     }
     assert!(message.ends_with("No state changed."), "{message}");
+    assert!(!message.contains("clear-session"), "{message}");
+    assert_eq!(facts["reservation_id"], reservation.as_str());
 
     let rerun = &facts["recovery_actions"][0];
+    assert_eq!(rerun["cwd"].as_str(), root.to_str());
     let argv: Vec<String> = serde_json::from_value(rerun["argv"].clone()).expect("read rerun argv");
     let result = berth_command(&argv[0])
         .args(&argv[1..])
@@ -1512,7 +1554,12 @@ fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation
         .env(SESSION_ENVIRONMENT, worker)
         .output()
         .expect("execute the rerun from the holder folder");
-    assert!(result.status.success(), "{:#}", json_output(&result));
+    let rerun_result = json_output(&result);
+    assert!(result.status.success(), "{rerun_result:#}");
+    assert_eq!(
+        rerun_result["payload"]["data"]["acquisition"]["reservation_id"],
+        reservation
+    );
 }
 
 #[test]
@@ -2853,7 +2900,7 @@ fn identity_clear_session_removes_only_the_current_mapping() {
     assert!(
         unavailable_envelope["message"]
             .as_str()
-            .is_some_and(|message| message.contains("CARGO_BERTH_SESSION_ID"))
+            .is_some_and(|message| message.contains("phase_reservation.py claim"))
     );
 }
 

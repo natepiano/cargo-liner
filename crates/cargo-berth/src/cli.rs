@@ -939,7 +939,10 @@ impl Command {
                 Err(error) => OutputEnvelope::invalid_input(CommandVerb::Claim, &error),
             },
             Self::Drift(drift_arguments) => {
-                drift::execute(drift_arguments.into_drift_request(), recovery_command_line)
+                let recovery = recovery_command_line
+                    .clone()
+                    .with_reservation(drift_arguments.reservation);
+                drift::execute(drift_arguments.into_drift_request(), &recovery)
             },
             Self::Release(arguments) => match arguments.into_release_request() {
                 Ok(request) => release::execute(&request),
@@ -1166,7 +1169,9 @@ impl CheckArguments {
         if self.json_output.json {
             options.push("--json".into());
         }
-        self.path_arguments.recovery_command_line("check", options)
+        self.path_arguments
+            .recovery_command_line("check", options)
+            .with_reservation(self.reservation)
     }
 
     fn into_check_request(self, recovery: &RecoveryCommandLine) -> Result<CheckRequest, String> {
@@ -1271,7 +1276,9 @@ impl ClaimArguments {
         if self.json_output.json {
             options.push("--json".into());
         }
-        self.path_arguments.recovery_command_line("claim", options)
+        self.path_arguments
+            .recovery_command_line("claim", options)
+            .with_reservation(self.reservation)
     }
 
     /// Retain the typed CLI selections before domain validation consumes them.
@@ -1779,10 +1786,11 @@ fn execute_identity_command() -> OutputEnvelope {
         Ok(ledger) => ledger,
         Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
     };
-    ledger.remove_current_session_mapping().map_or_else(
-        identity_transaction_error,
-        OutputEnvelope::current_session_mapping_removed,
-    )
+    ledger
+        .remove_current_session_mapping()
+        .map_or_else(identity_transaction_error, |removal| {
+            OutputEnvelope::current_session_mapping_removed(removal, worktree.repository_root())
+        })
 }
 
 fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
