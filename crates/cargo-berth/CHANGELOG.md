@@ -114,7 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Session mapping errors name the failed operation and the file. A failed replacement names the destination.
 
-- The nextest wrapper and template builder now hide system Git config from Git and gix. Hook tests keep in-process reads.
+- The nextest wrapper and template builder set `GIT_CONFIG_SYSTEM=/dev/null`. The in-process hook reader passes this path directly to gix because it blocks `GIT_` variables.
 
 - Ledger I/O errors name the operation, path and cause. Ledger failure messages name the command and show the source error.
 
