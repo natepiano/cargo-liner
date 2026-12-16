@@ -5,6 +5,12 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
+use gix::refs::Target;
+use gix::refs::transaction::Change;
+use gix::refs::transaction::PreviousValue;
+use gix::refs::transaction::RefEdit;
+use gix::refs::transaction::RefLog;
+
 use super::CommitAvailability;
 use super::GIT_FOR_EACH_REF_COMMAND;
 use super::GitError;
@@ -47,6 +53,55 @@ fn write_error(root: &Path, reference: String, error: GitError) -> LedgerError {
     LedgerError::reference("write the recorded HEAD reference", root, reference, error)
 }
 
+/// Keep first touches and post-commit observations within their Git process limits.
+fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(), GitError> {
+    let repository = match read::open(root)? {
+        RepositoryRead::InProcess(repository) => repository,
+        RepositoryRead::GitRequired(reason) => {
+            return reason.execute(|| {
+                let mut input = String::new();
+                for (reference, tip) in changes {
+                    input.push_str("option no-deref\n");
+                    let _ = match tip {
+                        Some(id) => writeln!(input, "update {reference} {id}"),
+                        None => writeln!(input, "delete {reference}"),
+                    };
+                }
+                apply_transaction(root, &input)
+            });
+        },
+    };
+    let mut edits = Vec::with_capacity(changes.len());
+    for &(reference, tip) in changes {
+        let name = reference
+            .try_into()
+            .map_err(|error| read::failure("parse recorded HEAD reference", error))?;
+        let change = if let Some(tip) = tip {
+            let id = gix::ObjectId::from_hex(tip.to_string().as_bytes())
+                .map_err(|error| read::failure("parse recorded HEAD", error))?;
+            // Unlike git update-ref, gix can create a ref to a missing object.
+            repository
+                .find_commit(id)
+                .map_err(|error| read::failure("verify recorded HEAD", error))?;
+            Change::Update {
+                log:      gix::refs::transaction::LogChange::default(),
+                expected: PreviousValue::Any,
+                new:      Target::Object(id),
+            }
+        } else {
+            Change::Delete {
+                expected: PreviousValue::Any,
+                log:      RefLog::AndReference,
+            }
+        };
+        edits.push(RefEdit::new(name, change));
+    }
+    repository
+        .edit_references(edits)
+        .map_err(|error| read::failure("edit recorded HEAD references", error))?;
+    Ok(())
+}
+
 /// Protect a new claim before either claim path appends it.
 pub(crate) fn protect_claim(root: &Path, operation: &JournalOperation) -> Result<(), LedgerError> {
     if let JournalOperation::Claim {
@@ -59,11 +114,8 @@ pub(crate) fn protect_claim(root: &Path, operation: &JournalOperation) -> Result
             head_snapshot;
         let reference = name(*reservation_id, head.as_ref());
         let tip: &GitObjectId = head.as_ref();
-        apply_transaction(
-            root,
-            &format!("option no-deref\nupdate {reference} {tip}\n"),
-        )
-        .map_err(|error| write_error(root, reference, error))?;
+        edit_heads(root, &[(&reference, Some(tip))])
+            .map_err(|error| write_error(root, reference, error))?;
     }
     Ok(())
 }
@@ -132,8 +184,7 @@ impl RetireHeads {
                 error,
             )
         })?;
-        let mut names = Vec::new();
-        let mut updates = String::new();
+        let mut updates = Vec::new();
         let mut repairs = Vec::new();
         for reservation in after.iter() {
             if !needs_head(reservation.lifecycle()) {
@@ -174,12 +225,20 @@ impl RetireHeads {
                 );
                 continue;
             }
-            let _ = writeln!(updates, "option no-deref\nupdate {reference} {tip}");
-            names.push(reference);
+            updates.push((reference, tip));
         }
         if !updates.is_empty() {
-            apply_transaction(root, &updates)
-                .map_err(|error| write_error(root, names.join(", "), error))?;
+            let changes = updates
+                .iter()
+                .map(|(reference, tip)| (reference.as_str(), Some(*tip)))
+                .collect::<Vec<_>>();
+            edit_heads(root, &changes).map_err(|error| {
+                let names = updates
+                    .iter()
+                    .map(|(reference, _)| reference.as_str())
+                    .collect::<Vec<_>>();
+                write_error(root, names.join(", "), error)
+            })?;
         }
         let mut retire = Self::default();
         for reference in stale.keys() {
@@ -202,11 +261,12 @@ impl RetireHeads {
         if self.0.is_empty() {
             return;
         }
-        let mut deletes = String::new();
-        for reference in &self.0 {
-            let _ = writeln!(deletes, "option no-deref\ndelete {reference}");
-        }
-        if let Err(error) = apply_transaction(root, &deletes) {
+        let deletes = self
+            .0
+            .iter()
+            .map(|reference| (reference.as_str(), None))
+            .collect::<Vec<_>>();
+        if let Err(error) = edit_heads(root, &deletes) {
             let failure = LedgerError::reference(
                 "remove the recorded HEAD reference",
                 root,

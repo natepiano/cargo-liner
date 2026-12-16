@@ -6638,6 +6638,8 @@ fn deleting_the_retention_ref_leaves_no_hook_owned_reference() {
     );
     git(repository.path(), &["branch", "-D", "prunable"]);
     let retention_ref = format!("refs/cargo-berth/reservations/{predecessor_id}");
+    let recorded_head = format!("refs/cargo-berth/heads/{predecessor_id}/{protected_tip}");
+    git(repository.path(), &["update-ref", "-d", &recorded_head]);
     git(repository.path(), &["update-ref", "-d", &retention_ref]);
     assert!(!reference_exists(repository.path(), &retention_ref));
     git(

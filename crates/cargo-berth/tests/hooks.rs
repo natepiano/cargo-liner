@@ -2672,6 +2672,11 @@ fn orphaned_reservations_with(
                 repository.path(),
                 &["branch", "-D", &format!("orphan-{index}")],
             )?;
+            let recorded_head = format!(
+                "refs/cargo-berth/heads/{}/{}",
+                orphan.reservation_id, orphan.protected_tip
+            );
+            run_git(repository.path(), &["update-ref", "-d", &recorded_head])?;
             run_git(
                 repository.path(),
                 &[

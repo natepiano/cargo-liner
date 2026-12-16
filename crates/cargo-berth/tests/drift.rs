@@ -1348,6 +1348,8 @@ fn claim_unreadable_phase_start_reservation(
             &phase_start_parent,
         ],
     );
+    let recorded_head = format!("refs/cargo-berth/heads/{reservation_id}/{phase_start}");
+    git(repository_root, &["update-ref", "-d", &recorded_head]);
     delete_reservation_retention_and_prune(repository_root, &reservation_id);
     let object_status = git_output(
         repository_root,

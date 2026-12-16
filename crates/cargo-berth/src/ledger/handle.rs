@@ -3531,25 +3531,7 @@ mod tests {
         id: ReservationId,
         ordering: TestClaimOrdering,
     ) -> JournalOperation {
-        if crate::git::head_object_id(root).is_err() {
-            let commit = fixture_git_command()
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "--quiet",
-                    "--allow-empty",
-                    "-m",
-                    "claim base",
-                ])
-                .current_dir(root)
-                .bounded_output()
-                .expect("create the claim base");
-            assert!(commit.status.success(), "{commit:?}");
-        }
-        let head = crate::git::head_object_id(root).expect("read the claim base");
+        let head = test_support::claim_base(root);
         let authorization = match ordering {
             TestClaimOrdering::Unordered => serde_json::json!({ "kind": "no_conflict" }),
             TestClaimOrdering::After(holder) => serde_json::json!({
