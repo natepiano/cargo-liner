@@ -2470,11 +2470,12 @@ try:
     unrelated: StartedWriter | None = None
     carrier: RegistrationCarrier | None = None
     reader_environment = dict(environment, LC_ALL='C', LANG='POSIX', TZ='UTC-11')
+    # A host portal can block the appearance read before the reader opens the startup FIFO.
+    reader_environment['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=' + str(root / 'session-bus')
     if scenario == 'locale':
         link_named_shell(bin_directory / 'sccache')
     if scenario in ('cpu-cache-server', 'locale'):
         reader_environment['PATH'] = str(bin_directory) + os.pathsep + os.environ.get('PATH', os.defpath)
-        reader_environment['DBUS_SESSION_BUS_ADDRESS'] = 'unix:path=' + str(root / 'session-bus')
     # Family assertions observe ANSI foregrounds even when the outer test runner is uncolored.
     _ = reader_environment.pop('NO_COLOR', None)
     os.mkfifo(root / 'reader-start')
@@ -2672,8 +2673,11 @@ finally:
     finally:
         try:
             if reader_is_started():
-                request = (signal.SIGKILL if scenario in ('cpu-cache-server', 'locale') else
-                           signal.SIGTERM if scenario == 'settings-scroll-burst' else b'q')
+                # A failed setup can leave the reader blocked before it reads terminal input.
+                if sys.exception() is not None or scenario in ('cpu-cache-server', 'locale'):
+                    request = signal.SIGKILL
+                else:
+                    request = signal.SIGTERM if scenario == 'settings-scroll-burst' else b'q'
                 end_reader(request)
             record_timestamp('cleanup reader ended')
         finally:

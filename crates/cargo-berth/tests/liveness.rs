@@ -92,6 +92,9 @@ mod history_restore;
 #[path = "support/linked_checkout.rs"]
 mod linked_checkout;
 
+#[path = "support/held_mutation_lock.rs"]
+mod held_mutation_lock;
+
 #[path = "support/lock_contention.rs"]
 mod lock_contention;
 
@@ -112,14 +115,11 @@ pub use std::time::Instant;
 pub use cargo_berth_test_support::FixtureCommand as Command;
 pub use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::worktree_identity_and_marker_run;
+use held_mutation_lock::run_contended_berth;
 use lock_contention::LOCK_CONTENTION_TOLERANCE;
 use serde_json::Value;
 pub use tempfile::tempdir;
-use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
-use timing::SCHEDULING_ALLOWANCE;
-
-const MUTATION_LOCK_READY_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
 
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
@@ -434,37 +434,6 @@ fn board_reservation_snapshot<'board>(
 
 fn linked_worktree_administrative_directory(worktree_root: &Path) -> PathBuf {
     linked_checkout::administrative_directory(worktree_root)
-}
-
-fn run_contended_berth(command: &mut Command) -> Output {
-    let ready_directory = tempdir().expect("lock readiness directory should exist");
-    let ready_path = ready_directory.path().join("ready");
-    // Include startup: observing readiness happens after the child's deadline starts.
-    let started_at = Instant::now();
-    let mut child = command
-        .env(
-            LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
-            LOCK_CONTENTION_TOLERANCE.as_millis().to_string(),
-        )
-        .env(MUTATION_LOCK_READY_ENVIRONMENT, &ready_path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("contending cargo-berth should start");
-    wait_for_path(&ready_path, &mut child);
-    let output = child
-        .wait_with_output()
-        .expect("contending cargo-berth should finish");
-    let elapsed = started_at.elapsed();
-    assert!(
-        elapsed >= LOCK_CONTENTION_TOLERANCE,
-        "contention returned too early: {elapsed:?}"
-    );
-    assert!(
-        elapsed < LOCK_CONTENTION_TOLERANCE + SCHEDULING_ALLOWANCE,
-        "contention took too long: {elapsed:?}"
-    );
-    output
 }
 
 fn assert_coordination_identity_rejection(
@@ -1610,6 +1579,7 @@ fn rewritten_integration_reachability_leaves_the_mutation_lock_available() {
             .args(["claim", "file:contender", "--run", SECOND_RUN, "--json"])
             .env_remove(RUN_ENVIRONMENT)
             .env_remove(SESSION_ENVIRONMENT),
+        LOCK_CONTENTION_TOLERANCE,
     );
 
     assert_eq!(contender.status.code(), Some(6));
@@ -1659,6 +1629,7 @@ fn identity_clear_session_reports_mutation_lock_contention() {
             .args(["identity", "clear-session", "--json"])
             .env_remove(RUN_ENVIRONMENT)
             .env(SESSION_ENVIRONMENT, session_id),
+        LOCK_CONTENTION_TOLERANCE,
     );
 
     assert_eq!(clear_session.status.code(), Some(6));

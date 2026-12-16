@@ -24,16 +24,18 @@ The setting travels through the inherited environment. Git hands it to managed h
 
 `commit_starts_no_background_maintenance` (the `git_driver.rs` test module) runs `git init` and an empty commit through `fixture_git_command` with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`, traces the commit under `GIT_TRACE2`, and asserts that no `child_start` line names `maintenance`.
 
-### Per-test scratch root
+### Fixture cache and scratch roots
 
-`.config/nextest.toml` runs every `cargo-berth` and `cargo-berth-test-support` test under the wrapper script `crates/cargo-berth/tests/check-test-scratch.sh` (POSIX `sh`, nextest `wrapper-scripts`).
+The Change T setup failed when two `init` children and two `claim` children reached the 30 s deadline under build-disk load. A complete fixture cache occupied 153.7 MiB for 261 templates and their shared files. The largest measured template occupied 1.61 MiB before restore.
 
-- It makes a private root `test-XXXXXXXXXX` (`mktemp -d`, mode 0700) under `<target>/<profile>/../tmp/cargo-berth-templates/private`, on the fixture cache's filesystem.
-- It exports `TMPDIR`, `TMP`, `TEMP` and `CARGO_BERTH_TEST_SCRATCH_ROOT` as that root, and `GIT_CEILING_DIRECTORIES` as its canonical parent, so Git run in a scratch root never discovers the checkout that holds the fixture cache.
-- After the test process exits, any path left in the root fails the test, with the test name and each path on stderr. An empty root is removed. The test's own exit status is kept, and a test killed by a signal is re-raised with that signal.
-- `fixture_tempdir` (`fixture_directory.rs`) makes its `TempDir` under `CARGO_BERTH_TEST_SCRATCH_ROOT`, so hard links from the cache still work and the wrapper checks it. Outside the wrapper it uses the cache's `private` directory.
-- Fixtures make folders only as a `TempDir` under `TMPDIR` or through `fixture_tempdir`, never at a fixed path in a shared temp root.
-- `scratch_wrapper_names_leaks_and_preserves_clean_panics` (`tests/temporary_directories.rs`) runs the wrapper around subprocesses that leak through `TMPDIR` or `fixture_tempdir`, unwind cleanly, or exit with status 7.
+- `fixture-storage.sh` selects `/dev/shm/cargo-berth-<uid>/<device>-<inode>/build-<key>` on Linux. The device and inode identify the Cargo target directory. The key identifies the executable artifacts in the Cargo profile and its `deps` directory. Creating a key requires 500 MiB free on writable, executable tmpfs. The disk fallback is `<target>/tmp/cargo-berth-templates`.
+- Setup records each cache's canonical target path. It removes old keys from its own cache and removes caches for deleted target directories. Cleanup skips symlinks and caches in use. A later setup can remove skipped keys after the tests release their locks. At the measured size, 13 live targets retain about 2,000 MiB after cleanup. Private restores use more space while tests run.
+- `setup-recorded-templates.sh` resolves the Cargo target from the builder path. It reports the storage path and gives the reason when it uses disk. It passes the selected cache to Rust in `CARGO_BERTH_FIXTURE_ROOT`. The builder publishes it for nextest. Builder listing files stay under the Cargo target so the setup script can find them before it selects storage.
+- `check-test-scratch.sh` creates a mode 0700 `cargo-berth-test-*` root under the selected cache's `private` directory. It selects a cache from the test executable when nextest supplies no path. An explicit `CARGO_BERTH_TEST_SCRATCH_PARENT` still selects the scratch parent.
+- The wrapper sets `TMPDIR`, `TMP`, `TEMP`, and `CARGO_BERTH_TEST_SCRATCH_ROOT` to the scratch root. It sets `GIT_CEILING_DIRECTORIES` to the canonical parent. Git stops discovery at that boundary.
+- The wrapper reports leaked paths with the test name and removes the scratch root at exit. It preserves the test's exit status and re-raises a terminating signal. `fixture_tempdir` uses the scratch root under the wrapper and the cache's `private` directory otherwise. Direct Cargo tests without a wrapper use the disk cache.
+- Each failed setup worker reports its template name. The builder distinguishes a closed progress channel from the 120 s progress deadline. Fixture commands still run real Git and `cargo-berth` with the 30 s child deadline.
+- `scratch_wrapper_names_leaks_and_preserves_clean_panics` checks both temporary directory APIs, exit status, and signal handling. `failed_template_build_names_the_template` checks the template name and the worker failure diagnostic.
 
 ### Worktree discovery
 

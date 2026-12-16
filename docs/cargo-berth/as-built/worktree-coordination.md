@@ -543,7 +543,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 | `CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY` | Exported by the managed `reference-transaction` hook before it changes directory; the gate reads the issuing checkout from it and has no fallback. |
 | `CARGO_BERTH_REFERENCE_TRANSACTION_TEMPLATE` | Exported by the managed `reference-transaction` hook: the fingerprint of the template it was rendered from. Any value but the binary's own makes the gate replace an outdated managed hook. |
 | `GIT_CEILING_DIRECTORIES` | Bounds worktree discovery as it bounds git's: the walk up from the invocation directory never moves into a listed directory, relative and empty entries are ignored, absolute entries before the first empty entry are canonicalized (kept as given when canonicalization fails), and absolute entries after it are used as given, without resolving symlinks. `docs/cargo-berth/as-built/test-git-and-discovery.md` covers discovery. |
-| `CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH` | Test-only signal that makes a waiting lock acquisition observable. |
+| `CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH` | Test-only path for the timeout of each queued wait. The sibling file with the `.acquisitions` extension records each lock attempt. |
 
 ## Invariants
 

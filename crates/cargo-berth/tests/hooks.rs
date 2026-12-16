@@ -1,9 +1,7 @@
 //! Built-binary acceptance tests for the public Claude hook verbs.
 //!
-//! Each test drives a raw harness payload through `cargo-berth hook <event>` and reads
-//! only what the harness reads back: the process exit status, and the response object
-//! the verb writes. The frozen front-end corpus supplies the text these comparisons are
-//! held to, so a change to what a user is told fails here rather than reaching a user.
+//! These tests exercise `cargo-berth hook <event>` with raw harness payloads.
+//! The frozen front-end corpus supplies expected response text.
 
 #[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
@@ -38,8 +36,6 @@ mod hook_evidence_templates;
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
 
-#[path = "support/lock_contention.rs"]
-mod lock_contention;
 #[path = "support/reader_compat_hooks.rs"]
 mod reader_compat_hooks;
 
@@ -63,10 +59,16 @@ use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
 use hook_evidence_templates::EVIDENCE_SESSION;
 use hook_evidence_templates::INCURSION_SESSION;
 use hook_evidence_templates::observed_incursions;
+use hook_repository::BUSY_EDIT_FOREIGN_ID_PATH;
+use hook_repository::BUSY_EDIT_REPOSITORY;
+use hook_repository::BUSY_EDIT_SESSION;
 use hook_repository::CONFIGURATION_PATH;
 use hook_repository::CONFIGURED_REPOSITORY;
 use hook_repository::GIT_REPOSITORY;
+use hook_repository::HELD_EDIT_REPOSITORY;
+use hook_repository::HELD_EDIT_SESSION;
 use hook_repository::INITIALIZED_REPOSITORY;
+use hook_repository::UNBORN_REPOSITORY;
 use hook_repository::bash_payload;
 use hook_repository::checkpoint_phase;
 use hook_repository::claimed_reservation_id;
@@ -77,6 +79,7 @@ use hook_repository::require_success;
 use hook_repository::required_array;
 use hook_repository::required_string;
 use hook_repository::run_berth;
+use hook_repository::run_berth_with_claude_code_session;
 use hook_repository::run_berth_with_session;
 use hook_repository::run_git;
 use hook_repository::run_post_tool_use;
@@ -112,7 +115,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use cargo_berth_test_support::FixtureCommand as Command;
-use lock_contention::LOCK_CONTENTION_TOLERANCE;
 use serde_json::Value;
 use tempfile::TempDir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
@@ -264,14 +266,8 @@ fn silent_allow_emits_nothing() -> TestResult {
 
 #[test]
 fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> TestResult {
-    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
     let root = repository.path();
-    let claimed = run_berth_with_claude_code_session(
-        root,
-        &["check", "file:held.rs", "--json"],
-        "locked-edit-session",
-    )?;
-    require_success(&claimed, "claim the edit path")?;
     let journal = journal_events(root)?;
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH))?;
     let lock = File::options()
@@ -279,8 +275,9 @@ fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> T
         .write(true)
         .open(root.join(MUTATION_LOCK_PATH))?;
     lock.try_lock()?;
-    let payload = edit_payload(root, "held.rs", Some("locked-edit-session"));
-    let started = Instant::now();
+    let payload = edit_payload(root, "held.rs", Some(HELD_EDIT_SESSION));
+    let signals = TempDir::new()?;
+    let ready_path = signals.path().join("ready");
     let mut child = berth_command(BERTH_EXECUTABLE)
         .args(["hook", "pre-tool-use"])
         .current_dir(root)
@@ -288,6 +285,7 @@ fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> T
         .env_remove("CARGO_BERTH_SESSION_ID")
         .env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT)
         .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "50")
+        .env(MUTATION_LOCK_READY_ENVIRONMENT, &ready_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -298,8 +296,11 @@ fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> T
         .ok_or_else(|| failure("hook stdin"))?
         .write_all(&serde_json::to_vec(&payload)?)?;
     let output = child.wait_with_output()?;
-    assert!(started.elapsed() < Duration::from_millis(500), "{output:?}");
     assert_hook_output(&output, 0, b"", b"")?;
+    assert!(
+        !ready_path.with_extension("acquisitions").try_exists()?,
+        "the held edit attempted to acquire the mutation lock"
+    );
     assert_eq!(journal_events(root)?, journal);
     assert_eq!(fs::read(root.join(SESSION_MAPPING_PATH))?, mappings);
     Ok(())
@@ -702,22 +703,11 @@ fn a_contended_ledger_states_the_engine_message() -> TestResult {
 
 #[test]
 fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -> TestResult {
-    let repository = prepared_lock_tests::HOOK_WORKTREE.instantiate();
+    const TOLERANCE: Duration = Duration::from_millis(5);
+
+    let repository = BUSY_EDIT_REPOSITORY.instantiate();
     let root = repository.path();
-    let foreign_root = root.join(".git/fixture-worktrees/busy-ledger-holder");
-    let foreign = run_berth_with_session(
-        &foreign_root,
-        &["claim", "file:foreign.rs", "--json"],
-        "foreign-busy-session",
-    )?;
-    require_success(&foreign, "live foreign reservation requires reconciliation")?;
-    fs::write(foreign_root.join("foreign.rs"), "live foreign work\n")?;
-    let foreign_id = claimed_reservation_id(&foreign)?;
-    let session = "busy-edit-session";
-    require_success(
-        &run_berth_with_session(root, &["check", "file:held.rs", "--json"], session)?,
-        "claim the acting session's first path",
-    )?;
+    let foreign_id = fs::read_to_string(root.join(BUSY_EDIT_FOREIGN_ID_PATH))?;
     let journal = journal_events(root)?;
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH))?;
     let lock = File::options()
@@ -725,18 +715,24 @@ fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -
         .write(true)
         .open(root.join(MUTATION_LOCK_PATH))?;
     lock.try_lock()?;
-    let started = Instant::now();
+    let signals = TempDir::new()?;
+    let check_ready = signals.path().join("check");
+    let hook_ready = signals.path().join("hook");
     let checked_child = TestProcessGroup::spawn(
         berth_command(BERTH_EXECUTABLE)
             .args(["check", "file:unheld.rs", "--json"])
             .current_dir(root)
             .env_remove("CARGO_BERTH_RUN")
-            .env("CARGO_BERTH_SESSION_ID", session)
-            .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "5")
+            .env("CARGO_BERTH_SESSION_ID", BUSY_EDIT_SESSION)
+            .env(
+                LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
+                TOLERANCE.as_millis().to_string(),
+            )
+            .env(MUTATION_LOCK_READY_ENVIRONMENT, &check_ready)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )?;
-    let payload = edit_payload(root, "unheld.rs", Some(session));
+    let payload = edit_payload(root, "unheld.rs", Some(BUSY_EDIT_SESSION));
     let mut child = TestProcessGroup::spawn(
         berth_command(BERTH_EXECUTABLE)
             .args(["hook", "pre-tool-use"])
@@ -744,7 +740,11 @@ fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -
             .env_remove("CARGO_BERTH_RUN")
             .env_remove("CARGO_BERTH_SESSION_ID")
             .env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT)
-            .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "5")
+            .env(
+                LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
+                TOLERANCE.as_millis().to_string(),
+            )
+            .env(MUTATION_LOCK_READY_ENVIRONMENT, &hook_ready)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
@@ -762,7 +762,13 @@ fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -
     assert_eq!(envelope["blocked_by"], serde_json::json!([]));
     assert_eq!(envelope["reservations"], serde_json::json!([]));
     let output = child.wait_with_output()?;
-    assert!(started.elapsed() < Duration::from_millis(500), "{output:?}");
+    let expected_wait = format!("{TOLERANCE:?}\n");
+    assert_eq!(
+        fs::read_to_string(check_ready)?,
+        expected_wait,
+        "check wait"
+    );
+    assert_eq!(fs::read_to_string(hook_ready)?, expected_wait, "hook wait");
     assert_engine_authored_refusal(
         &output,
         LOCK_CONTENTION_SUMMARY,
@@ -2366,22 +2372,6 @@ fn add_worktree_without_configuration(
     Ok((directory, root))
 }
 
-/// Run `cargo-berth` the way a Claude Code session's Bash tool does: its session named by
-/// `CLAUDE_CODE_SESSION_ID` alone.
-fn run_berth_with_claude_code_session(
-    repository_root: &Path,
-    arguments: &[&str],
-    session_id: &str,
-) -> TestResult<Output> {
-    Ok(berth_command(BERTH_EXECUTABLE)
-        .args(arguments)
-        .current_dir(repository_root)
-        .env_remove("CARGO_BERTH_RUN")
-        .env_remove("CARGO_BERTH_SESSION_ID")
-        .env(CLAUDE_CODE_SESSION_ENVIRONMENT, session_id)
-        .output()?)
-}
-
 /// Defer `path` behind `holder_id` under only the Claude Code session, in one claim.
 fn defer_claim_with_claude_code_session(
     repository_root: &Path,
@@ -2741,9 +2731,10 @@ fn run_post_tool_use_stdin(working_directory: &Path, stdin: &[u8]) -> TestResult
 }
 
 fn run_contended_hook(repository_root: &Path, event: &str, payload: &Value) -> TestResult<Output> {
+    const TOLERANCE: Duration = Duration::from_millis(25);
+
     let ready_directory = TempDir::new()?;
     let ready_path = ready_directory.path().join("ready");
-    let started_at = Instant::now();
     let mut child = berth_command(BERTH_EXECUTABLE)
         .args(["hook", event])
         .current_dir(repository_root)
@@ -2751,7 +2742,7 @@ fn run_contended_hook(repository_root: &Path, event: &str, payload: &Value) -> T
         .env_remove("CARGO_BERTH_SESSION_ID")
         .env(
             LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
-            LOCK_CONTENTION_TOLERANCE.as_millis().to_string(),
+            TOLERANCE.as_millis().to_string(),
         )
         .env(MUTATION_LOCK_READY_ENVIRONMENT, &ready_path)
         .stdin(Stdio::piped())
@@ -2763,25 +2754,11 @@ fn run_contended_hook(repository_root: &Path, event: &str, payload: &Value) -> T
         .take()
         .ok_or_else(|| failure("hook stdin should be piped"))?
         .write_all(&serde_json::to_vec(payload)?)?;
-    while !ready_path.exists() && started_at.elapsed() < SCHEDULING_ALLOWANCE {
-        thread::sleep(POLL_INTERVAL);
-    }
-    if !ready_path.exists() {
-        child.kill()?;
-        child.wait()?;
-        return Err(failure(
-            "contending hook did not report mutation lock readiness",
-        ));
-    }
     let output = child.wait_with_output()?;
-    let elapsed = started_at.elapsed();
-    assert!(
-        elapsed >= LOCK_CONTENTION_TOLERANCE,
-        "contention returned too early: {elapsed:?}"
-    );
-    assert!(
-        elapsed < LOCK_CONTENTION_TOLERANCE + SCHEDULING_ALLOWANCE,
-        "contention took too long: {elapsed:?}"
+    assert_eq!(
+        fs::read_to_string(ready_path)?,
+        format!("{TOLERANCE:?}\n"),
+        "mutation lock wait for {event}"
     );
     Ok(output)
 }
@@ -3929,18 +3906,10 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
 
 /// An exhausted lock deadline after Bash is silent: the next Bash call's drift covers the change.
 ///
-/// The hook only has to reach the mutation lock, so the repository needs no commit.
+/// The hook reaches the mutation lock in a repository with an unborn trunk.
 #[test]
 fn post_tool_use_stays_silent_when_the_ledger_lock_is_held() -> TestResult {
-    let repository = TempDir::new()?;
-    run_git(
-        repository.path(),
-        &["init", "--quiet", "--initial-branch", TRUNK_BRANCH],
-    )?;
-    require_success(
-        &run_berth(repository.path(), &["init", "--json"])?,
-        "cargo-berth init",
-    )?;
+    let repository = UNBORN_REPOSITORY.instantiate();
     let competing_lock = File::options()
         .read(true)
         .write(true)
