@@ -1994,13 +1994,14 @@ fn explicit_projection_repair_recovers_ahead_caches_without_changing_the_journal
 }
 
 #[test]
-fn retire_orphan_leaves_the_recorded_head_until_reconciliation() {
+fn retire_orphan_removes_the_recorded_head_ref_immediately() {
     let repository = initialized_repository();
     let root = repository.path();
     let parent = tempdir().expect("create the worktree directory");
     let id = create_active_orphan(root, parent.path(), "retire-head", "file:held", FIRST_RUN);
     let tip = git_stdout(root, &["rev-parse", "HEAD"]);
     let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+    assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
     assert_success(&run_berth(
         root,
         &[
@@ -2012,8 +2013,6 @@ fn retire_orphan_leaves_the_recorded_head_until_reconciliation() {
             "--json",
         ],
     ));
-    assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
-    assert_success(&run_berth(root, &["board", "--json"]));
     assert_eq!(
         git_stdout(root, &["for-each-ref", "--format=%(refname)", &reference]),
         ""

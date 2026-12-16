@@ -221,19 +221,12 @@ impl RetireHeads {
     }
 }
 
-/// Leave orphan retirement to the next reconciliation.
+/// Remove the ref when the release no longer needs the recorded HEAD.
 pub(crate) fn release(root: &Path, id: ReservationId, reservations: &RetainedReservationSet) {
     let Ok(reservation) = reservations.reservation(id) else {
         return;
     };
-    if needs_head(reservation.lifecycle())
-        || matches!(
-            reservation.lifecycle(),
-            ReservationLifecycle::Released {
-                disposition: ReleaseDisposition::RetiredOrphan(_),
-            }
-        )
-    {
+    if needs_head(reservation.lifecycle()) {
         return;
     }
     RetireHeads(vec![name(id, recorded_claim_tip(reservation))]).finish(root);

@@ -333,7 +333,7 @@ Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reserv
 
 The ledger writes the new ref under the mutation lock before it appends the record. It removes the previous ref only after the append succeeds. An interruption can leave both refs. Reconciliation uses the journal to select the current ref and removes obsolete refs. The ledger updates replay and publishes the session mapping before ref deletion. If deletion fails, the command reports the failure on stderr. The next reconciliation retries the deletion.
 
-A release normally removes the ref. If `--keep-work` cannot read the holder HEAD, the release records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. The command `resolve <id> --retire-orphan --why <why>` leaves the ref until the next reconciliation.
+A release normally removes the ref. If `--keep-work` cannot read the holder HEAD, the release records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. For an active reservation, `resolve <id> --retire-orphan --why <why>` removes the ref at once. After `ReplaceReleaseDisposition`, the next reconciliation removes the ref.
 
 Reconciliation also creates missing refs for open reservations from older journals. If Git has lost a commit, reconciliation writes this message to stderr and continues.
 
