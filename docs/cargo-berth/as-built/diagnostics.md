@@ -53,7 +53,10 @@ Cannot read the merge bases of A and B (holder reservation H) for requesting res
 
 The nextest wrapper uses the test scratch root as `HOME` and `XDG_CONFIG_HOME`. The template builder uses a private directory.
 
-Both scripts clear inherited Git config overrides. Their private homes hide global config. System Git config remains available.
+Both scripts clear inherited Git config overrides. Their private homes hide global config. They set `GIT_CONFIG_SYSTEM=/dev/null` for Git and gix.
+The installation probe keeps this path. When a hook sets `GIT_DIR`, the reader denies gix access to all `GIT_` variables.
+The reader reads `GIT_CONFIG_SYSTEM` itself and passes the exact path `/dev/null` to `Options::system_config_path`.
+Other system config paths still require Git when the reader clears checkout selectors.
 
 The Git read routing tests give their child a private home. A test shim applies config isolation when it starts Git. This lets the tests select the read route.
 

@@ -112,12 +112,15 @@ fn probe(show_scope: bool) -> io::Result<Output> {
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_COMMON_DIR",
-        "GIT_CONFIG_SYSTEM",
         "GIT_CONFIG_NOSYSTEM",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_PARAMETERS",
     ] {
         command.env_remove(variable);
+    }
+    // An empty system config needs no machine file during discovery.
+    if std::env::var_os("GIT_CONFIG_SYSTEM").as_deref() != Some(std::ffi::OsStr::new("/dev/null")) {
+        command.env_remove("GIT_CONFIG_SYSTEM");
     }
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
