@@ -181,8 +181,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later commit on the branch.
 - An ambiguous first touch gives the work-start command for the checkout.
   Run the printed reservation selection command from the session that issued the check.
-- Identity refusals give recovery commands for the work's checkout.
-  Clear a session mapping only after its work finishes or someone abandons it.
+- A session mismatch gives no command yet for a reservation in another checkout or for the Git hook.
+- Clear a stale session mapping only after its work finishes or someone abandons it.
+- Session mismatch responses omit the `claim_separately_here` and `clear_session_mapping` action records.
 - An incursion observation pairs each entered path with the holders that block it.
   Carried as two independent sets, an answered path stopped matching its own
   incident as soon as an unrelated path added a holder. The `incursion` record now

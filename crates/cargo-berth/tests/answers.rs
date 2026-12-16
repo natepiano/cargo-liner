@@ -1496,6 +1496,7 @@ fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
         mapped_session,
     );
     assert!(mapped.status.success(), "{mapped:?}");
+    let mapped_id = reservation_id(&mapped);
     let claim = run_berth_with_session(
         &target_root,
         &["claim", "file:issued.rs", "--run", SECOND_RUN, "--json"],
@@ -1548,10 +1549,19 @@ fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
     assert_eq!(refused.status.code(), Some(5), "{refused:?}");
     let envelope = json_output(&refused);
     assert_coordination_identity_rejection(&envelope, "session_worktree_mismatch", &[]);
-    let message = envelope["message"].as_str().expect("mismatch message");
-    assert!(message.contains(&format!(
-        "The original command names unknown reservation {unknown}. Run `cargo-berth board --json` to find an active reservation."
-    )));
+    let holding_root = repository.path().canonicalize().expect("canonical holder");
+    let issuing_root = issuing_root.canonicalize().expect("canonical issuer");
+    let facts = &envelope["payload"]["data"];
+    let holding_worktree_id = facts["holding_worktree_id"].as_str().expect("holder id");
+    let issuing_worktree_id = facts["issuing_worktree_id"].as_str().expect("issuer id");
+    assert_eq!(
+        envelope["message"],
+        format!(
+            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {} ({holding_worktree_id}). This command ran in {} ({issuing_worktree_id}). Session key {mapped_session:?} selects this reservation. The original command names unknown reservation {unknown}. Run `cargo-berth board --json` to find an active reservation. No state changed.",
+            holding_root.display(),
+            issuing_root.display(),
+        )
+    );
 }
 
 #[test]
@@ -1604,17 +1614,16 @@ fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation
         refusal_detail(&mismatch),
         format!("COORDINATION IDENTITY: session_worktree_mismatch. {message}")
     );
-    for expected in [
-        reservation.as_str(),
-        root.to_str().expect("text holder folder"),
-        issuing_root.to_str().expect("text issuing folder"),
-        "Session key \"holder-director\" also selects this reservation.",
-        &format!("--phase <work id> --repo {}", issuing_root.display()),
-    ] {
-        assert!(message.contains(expected), "{message}");
-    }
-    assert!(message.ends_with("No state changed."), "{message}");
-    assert!(!message.contains("clear-session"), "{message}");
+    let holding_worktree_id = facts["holding_worktree_id"].as_str().expect("holder id");
+    let issuing_worktree_id = facts["issuing_worktree_id"].as_str().expect("issuer id");
+    let holding_folder = root.display();
+    let issuing_folder = issuing_root.display();
+    assert_eq!(
+        message,
+        format!(
+            "Reservation {reservation} for coordination run {FIRST_RUN} is active in {holding_folder} ({holding_worktree_id}). This command ran in {issuing_folder} ({issuing_worktree_id}). Session key {worker:?} selects this reservation. Session key {director:?} also selects this reservation. To continue the mapped work, run `cd {holding_folder} && {BERTH_EXECUTABLE} check --json --path held.rs`. For work in the issuing folder, start it with `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {issuing_folder}`. Run the command from the session for that work. No state changed."
+        )
+    );
     assert_eq!(facts["reservation_id"], reservation.as_str());
 
     let rerun = &facts["recovery_actions"][0];
@@ -2825,7 +2834,33 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
     let message = rejected_envelope["message"]
         .as_str()
         .expect("refusal message");
-    assert!(message.contains("Clear the mapping only for finished or abandoned work."));
+    let issuing_root = second_root.canonicalize().expect("canonical issuer");
+    assert_eq!(
+        message,
+        format!(
+            "Harness session mapping points to inactive reservation {mapped_reservation_id} for coordination run {THIRD_RUN}. Clear the mapping only for finished or abandoned work. In the same session, run `cd {} && cargo-berth identity clear-session --json`. Then retry the original command. No reservation or edit decision changed.",
+            issuing_root.display()
+        )
+    );
+    let named_claim = run_berth_with_session(
+        second_root,
+        &[
+            "claim",
+            "--reservation",
+            &mapped_reservation_id,
+            "file:new.txt",
+            "--json",
+        ],
+        session_id,
+    );
+    assert_eq!(named_claim.status.code(), Some(5), "{named_claim:?}");
+    let named_envelope = json_output(&named_claim);
+    assert_coordination_identity_rejection(
+        &named_envelope,
+        "stale_session_mapping",
+        &["clear_session_mapping"],
+    );
+    assert_eq!(named_envelope["message"], message);
     let command = message.split('`').nth(1).expect("printed clear command");
     let result = run_printed_berth(second_root, command, Some(session_id));
     assert!(result.status.success(), "{result:?}");
