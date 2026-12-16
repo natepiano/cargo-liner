@@ -85,6 +85,7 @@ use crate::tui::app::SelectionPaths;
 use crate::tui::app::SelectionSync;
 use crate::tui::columns::LintColumnStatus;
 use crate::tui::columns::ProjectListWidths;
+use crate::tui::columns::RowLifecycle;
 use crate::tui::dismiss_target::DismissTarget;
 use crate::tui::panes;
 use crate::tui::panes::GitReadHealth;
@@ -1290,9 +1291,27 @@ impl ProjectList {
     }
 
     pub(in crate::tui) fn is_deleted(&self, path: &Path) -> bool {
+        self.row_lifecycle(path) == RowLifecycle::Deleted
+    }
+
+    pub(in crate::tui) fn row_lifecycle(&self, path: &Path) -> RowLifecycle {
         match self.at_path(path) {
-            ProjectPathLookup::Found(project) => project.visibility == Visibility::Deleted,
-            ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => false,
+            ProjectPathLookup::Found(project) => match project.visibility {
+                Visibility::Deleted => RowLifecycle::Deleted,
+                Visibility::Visible | Visibility::Dismissed => RowLifecycle::Present,
+            },
+            ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => RowLifecycle::Present,
+        }
+    }
+
+    pub(in crate::tui) fn descendant_row_lifecycle(
+        &self,
+        ancestor_lifecycle: RowLifecycle,
+        path: &Path,
+    ) -> RowLifecycle {
+        match ancestor_lifecycle {
+            RowLifecycle::Deleted => RowLifecycle::Deleted,
+            RowLifecycle::Present => self.row_lifecycle(path),
         }
     }
 
