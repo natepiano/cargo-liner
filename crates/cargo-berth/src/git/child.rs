@@ -691,7 +691,8 @@ mod tests {
             let mut command = Command::new("/bin/sh");
             let script = match workload {
                 OutputWorkload::ClosedDescendant => {
-                    "ready=$(sleep 30 >/dev/null 2>&1 & printf ready); test \"$ready\" = ready; printf stdout; printf stderr >&2"
+                    // Close both pipes before the subshell forks the background child.
+                    "(exec >/dev/null 2>&1 || exit 1; sleep 30 &) || exit 1; printf stdout; printf stderr >&2"
                 },
                 OutputWorkload::BufferedStreams => {
                     "head -c 131072 /dev/zero >&2; head -c 131072 /dev/zero"
@@ -714,7 +715,6 @@ mod tests {
                     Stdio::null()
                 });
             let child = with_spawn_lock(|| ChildProcess::spawn(&mut command))??;
-            // The background child closes its pipes before command substitution reaches EOF.
             let output = child.output(Vec::new(), GIT_COMMAND_DEADLINE, |_| {})?;
             assert!(output.status.success());
             match workload {
