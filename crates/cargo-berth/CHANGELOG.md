@@ -109,6 +109,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - When Git cannot read the merge bases, `release` identifies the requesting
   reservation and the holder of the second commit. The release still fails.
+  If the holder commit is missing, the refusal shows `cargo-berth resolve --retire-orphan` for the holder’s owner.
 
 - Every command that reads the repository trunk names the configuration file if the branch name is invalid.
 
