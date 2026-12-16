@@ -842,6 +842,7 @@ mod tests {
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use cargo_berth_test_support::TestProcessGroup;
+    use gix::config::Source;
 
     use super::CommitRepositoryReader;
     use super::GitReadRequirement;
@@ -1071,7 +1072,7 @@ mod tests {
                 let value = repository
                     .config_snapshot()
                     .plumbing()
-                    .string_filter(KEY, |meta| meta.source == gix::config::Source::System)
+                    .string_filter(KEY, |meta| meta.source == Source::System)
                     .ok_or("missing system config control")?;
                 assert_eq!(value.as_slice(), b"visible");
                 return Ok(());
@@ -1079,7 +1080,7 @@ mod tests {
             assert_eq!(std::env::var("GIT_CONFIG_SYSTEM")?, "/dev/null");
             let output = command::git_output(root, ["config", "--get", KEY])?;
             assert_eq!(output.status.code(), Some(1), "{output:?}");
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, b"");
             let repository = in_process(super::open(root)?)?;
             assert!(repository.config_snapshot().string(KEY).is_none());
             return Ok(());
