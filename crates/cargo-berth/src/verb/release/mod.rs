@@ -1916,7 +1916,7 @@ mod tests {
         let failure = ReleaseError::Checkpoint {
             reservation_id,
             target: IntegrationTarget::from_branch_argument("main")?,
-            refusal: CheckpointRefusal::path_case(error),
+            refusal: CheckpointRefusal::path_case(&error),
         };
         assert_eq!(
             failure.to_string(),

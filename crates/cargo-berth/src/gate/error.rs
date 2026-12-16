@@ -53,7 +53,7 @@ pub(crate) enum GateError {
 
 impl GateError {
     // The gate permits transactions on configuration read errors. An invalid trunk must block them.
-    pub(crate) fn invalid_trunk(reason: String) -> Self {
+    pub(crate) const fn invalid_trunk(reason: String) -> Self {
         Self::Ledger(LedgerError::Config(ConfigError::InvalidTrunk(reason)))
     }
 }

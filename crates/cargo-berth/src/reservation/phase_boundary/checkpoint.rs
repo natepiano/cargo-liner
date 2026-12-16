@@ -375,7 +375,7 @@ fn read_checkpoint_path_case(
     repository: &RepositorySnapshot,
 ) -> Result<PathCase, CheckpointRefusal> {
     let common = repository.context().common_git_directory();
-    PathCase::read(common).map_err(CheckpointRefusal::path_case)
+    PathCase::read(common).map_err(|error| CheckpointRefusal::path_case(&error))
 }
 
 /// Whether an earlier active claim of this checkout can hold work after `reservation` was claimed.

@@ -97,7 +97,7 @@ impl CheckpointEvidenceStep {
 }
 
 impl CheckpointRefusal {
-    pub(crate) fn path_case(error: PathCaseError) -> Self {
+    pub(crate) fn path_case(error: &PathCaseError) -> Self {
         Self::UnavailableEvidence(CheckpointEvidence {
             opening:    error.opening().to_string(),
             diagnostic: error.cause().to_string(),

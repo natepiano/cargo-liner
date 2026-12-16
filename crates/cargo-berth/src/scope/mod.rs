@@ -26,7 +26,7 @@ use crate::test_work;
 #[cfg(test)]
 use crate::test_work::Work;
 
-pub(crate) const GIT_CONFIG_FILE_NAME: &str = "config";
+const GIT_CONFIG_FILE_NAME: &str = "config";
 
 /// Whether repository paths compare with their original component case.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
