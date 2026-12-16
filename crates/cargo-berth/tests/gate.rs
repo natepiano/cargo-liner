@@ -713,13 +713,13 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
     let issuing_worktree_id =
         fs::read_to_string(Path::new(&issuing_git_dir).join("cargo-berth-worktree-id"))
             .expect("issuing worktree id");
+    let holding_root = holding_root.display();
+    let issuing_root = issuing_root.display();
     assert_eq!(
         mismatch_diagnostic,
         format!(
-            "cargo-berth trunk gate: Reservation {mapped_id} for coordination run {THIRD_RUN} is active in {} ({}). This command ran in {} ({}). Session key {mismatch_session:?} selects this reservation. The Git command failed because this session selects work in another checkout. No command runs the original command under the stored work name yet. No state changed.\n",
-            holding_root.display(),
+            "cargo-berth trunk gate: Reservation {mapped_id} for coordination run {THIRD_RUN} is active in {holding_root} ({}). This command ran in {issuing_root} ({}). Session key {mismatch_session:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {issuing_root}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. No state changed.\n",
             holding_worktree_id.trim(),
-            issuing_root.display(),
             issuing_worktree_id.trim(),
         )
     );
@@ -3918,13 +3918,12 @@ fn integrate_rejects_every_invalid_coordination_identity() {
     let issuing_worktree_id = reason["issuing_worktree_id"]
         .as_str()
         .expect("issuing worktree id");
+    let holding_root = holding_root.display();
+    let integration_folder = integration_root.display();
     assert_eq!(
         message,
         format!(
-            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {} ({holding_worktree_id}). This command ran in {} ({issuing_worktree_id}). Session key {session_id:?} selects this reservation. The session cannot run the command for reservation {integrating_id} in {}. No command runs the original command under the stored work name yet. No state changed.",
-            holding_root.display(),
-            integration_root.display(),
-            integration_root.display(),
+            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {integration_folder} ({issuing_worktree_id}). Session key {session_id:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {integration_folder} for reservation {integrating_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. No state changed."
         )
     );
 

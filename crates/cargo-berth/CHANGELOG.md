@@ -186,7 +186,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later commit on the branch.
 - An ambiguous first touch gives the work-start command for the checkout.
   Run the printed reservation selection command from the session that issued the check.
-- A session mismatch gives no command yet for a reservation in another checkout or for the Git hook.
+- A mismatch for a named reservation or a Git hook names the session's work folder
+  and the step's work folder. Run the step from the session that has that work.
+  For unit work, dispatch the step to the worker of that phase.
 - Clear a stale session mapping only after its work finishes or someone abandons it.
 - Session mismatch responses omit the `claim_separately_here` and `clear_session_mapping` action records.
 - An incursion observation pairs each entered path with the holders that block it.

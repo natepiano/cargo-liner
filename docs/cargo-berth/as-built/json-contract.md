@@ -755,7 +755,9 @@ Only a `session_worktree_mismatch` can have an empty `recovery_actions` array.
 A mismatch can publish only `rerun_from_holding_worktree`.
 A Git hook mismatch has an empty array.
 A command that explicitly names a reservation in a different checkout also has an empty array.
-In both cases, no command runs the original command under the stored work name yet.
+In both cases, the message names the session's work folder and the step's work folder.
+Run the step from the session that has that work.
+For unit work, dispatch the step to the worker of that phase.
 If a command argument contains non-text bytes, the array omits the rerun action.
 The mismatch message names the mapped reservation, both checkouts, and the session keys that select the mapped reservation.
 

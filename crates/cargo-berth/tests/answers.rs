@@ -1502,7 +1502,13 @@ fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
         &["claim", "file:issued.rs", "--run", SECOND_RUN, "--json"],
         target_session,
     );
+    assert!(claim.status.success(), "{claim:?}");
     let reservation = reservation_id(&claim);
+    let holder = repository.path().canonicalize().expect("canonical holder");
+    let issuer = issuing_root.canonicalize().expect("canonical issuer");
+    let holding_root = holder.display();
+    let issuing_folder = issuer.display();
+    let target_folder = target_root.display();
     let commands: [&[&str]; 3] = [
         &[
             "check",
@@ -1525,11 +1531,15 @@ fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
         assert_eq!(refused.status.code(), Some(5), "{refused:?}");
         let envelope = json_output(&refused);
         assert_coordination_identity_rejection(&envelope, "session_worktree_mismatch", &[]);
-        let message = envelope["message"].as_str().expect("mismatch message");
-        assert!(message.ends_with(&format!(
-            "The session cannot run the command for reservation {reservation} in {}. No command runs the original command under the stored work name yet. No state changed.",
-            target_root.display(),
-        )));
+        let facts = &envelope["payload"]["data"];
+        let holding_worktree_id = facts["holding_worktree_id"].as_str().expect("holder id");
+        let issuing_worktree_id = facts["issuing_worktree_id"].as_str().expect("issuer id");
+        assert_eq!(
+            envelope["message"],
+            format!(
+                "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {issuing_folder} ({issuing_worktree_id}). Session key {mapped_session:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {target_folder} for reservation {reservation}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. No state changed."
+            )
+        );
         let retried = run_berth_with_session(&target_root, arguments, target_session);
         assert!(retried.status.success(), "{retried:?}");
     }
@@ -1549,17 +1559,13 @@ fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
     assert_eq!(refused.status.code(), Some(5), "{refused:?}");
     let envelope = json_output(&refused);
     assert_coordination_identity_rejection(&envelope, "session_worktree_mismatch", &[]);
-    let holding_root = repository.path().canonicalize().expect("canonical holder");
-    let issuing_root = issuing_root.canonicalize().expect("canonical issuer");
     let facts = &envelope["payload"]["data"];
     let holding_worktree_id = facts["holding_worktree_id"].as_str().expect("holder id");
     let issuing_worktree_id = facts["issuing_worktree_id"].as_str().expect("issuer id");
     assert_eq!(
         envelope["message"],
         format!(
-            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {} ({holding_worktree_id}). This command ran in {} ({issuing_worktree_id}). Session key {mapped_session:?} selects this reservation. The original command names unknown reservation {unknown}. Run `cargo-berth board --json` to find an active reservation. No state changed.",
-            holding_root.display(),
-            issuing_root.display(),
+            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {issuing_folder} ({issuing_worktree_id}). Session key {mapped_session:?} selects this reservation. The original command names unknown reservation {unknown}. Run `cargo-berth board --json` to find an active reservation. No state changed."
         )
     );
 }
