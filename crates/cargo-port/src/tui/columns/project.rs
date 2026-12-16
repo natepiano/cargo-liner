@@ -98,21 +98,11 @@ impl LintCell {
     pub(super) const fn style(&self) -> Style { self.style }
 }
 
-/// Deleted rows strike their content while suffix spans retain their own style.
-#[derive(Clone, PartialEq)]
+/// `row_to_line` strikes deleted row content. Suffix spans retain their style.
+#[derive(Clone, Copy, PartialEq)]
 pub(in crate::tui) enum RowLifecycle {
     Present,
     Deleted,
-}
-
-impl From<bool> for RowLifecycle {
-    fn from(deleted: bool) -> Self {
-        if deleted {
-            Self::Deleted
-        } else {
-            Self::Present
-        }
-    }
 }
 
 /// Lint visibility selects the column schema and seeds the width cache.
@@ -128,16 +118,6 @@ impl From<LintIndicator> for LintColumnStatus {
         match indicator {
             LintIndicator::Enabled => Self::Enabled,
             LintIndicator::Disabled => Self::Hidden,
-        }
-    }
-}
-
-impl From<bool> for LintColumnStatus {
-    fn from(lint_enabled: bool) -> Self {
-        if lint_enabled {
-            Self::Enabled
-        } else {
-            Self::Hidden
         }
     }
 }

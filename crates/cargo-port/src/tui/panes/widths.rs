@@ -102,8 +102,6 @@ struct ProjectFitContext<'a> {
 
 impl ProjectFitContext<'_> {
     fn cell(&self, entry: &impl ProjectFields) -> DiskCell {
-        let deleted =
-            self.projects.is_deleted(self.ancestor) || self.projects.is_deleted(entry.path());
         DiskCell::for_row(
             formatted_disk(
                 entry
@@ -112,7 +110,8 @@ impl ProjectFitContext<'_> {
                     .total()
                     .map_or(DiskFitSize::Unmeasured, DiskFitSize::Measured),
             ),
-            columns::RowLifecycle::from(deleted),
+            self.projects
+                .descendant_row_lifecycle(self.projects.row_lifecycle(self.ancestor), entry.path()),
             entry.info().worktree_health,
         )
     }
@@ -156,7 +155,7 @@ fn observe_item_fit_widths(
             item.disk_usage_bytes()
                 .map_or(DiskFitSize::Unmeasured, DiskFitSize::Measured),
         ),
-        columns::RowLifecycle::from(projects.is_deleted(item.path())),
+        projects.row_lifecycle(item.path()),
         item.worktree_health(),
     );
     observe_disk_width(widths, &cell);
@@ -257,9 +256,9 @@ fn observe_new_member_group_fit_widths(
                         .disk_usage_bytes()
                         .map_or(DiskFitSize::Unmeasured, DiskFitSize::Measured),
                 ),
-                columns::RowLifecycle::from(
-                    disk_context.projects.is_deleted(disk_context.ancestor)
-                        || disk_context.projects.is_deleted(member.path()),
+                disk_context.projects.descendant_row_lifecycle(
+                    disk_context.projects.row_lifecycle(disk_context.ancestor),
+                    member.path(),
                 ),
                 WorktreeHealth::Normal,
             );
@@ -305,9 +304,9 @@ fn observe_typed_vendored_fit_widths(
                     .disk_usage_bytes()
                     .map_or(DiskFitSize::Unmeasured, DiskFitSize::Measured),
             ),
-            columns::RowLifecycle::from(
-                disk_context.projects.is_deleted(disk_context.ancestor)
-                    || disk_context.projects.is_deleted(project.path()),
+            disk_context.projects.descendant_row_lifecycle(
+                disk_context.projects.row_lifecycle(disk_context.ancestor),
+                project.path(),
             ),
             WorktreeHealth::Normal,
         );
