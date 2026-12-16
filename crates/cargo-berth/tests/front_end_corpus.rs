@@ -178,8 +178,8 @@ const CORPUS_ENTRIES_WITHOUT_A_TEST: [UnprovenCorpusEntry; 29] = [
     },
     UnprovenCorpusEntry::UnproducibleByThisEngine {
         name:    "test_hooks_render_coordination_identity_recovery_actions_without_message#8",
-        because: "the frozen single-action rendering happens only for an original command holding \
-                  an argument that is not text, and post-tool-use supplies three text arguments",
+        because: "Post-Bash can publish a drift rerun from the holding worktree. \
+                  The frozen refusal publishes a clear action for live work.",
     },
     UnprovenCorpusEntry::UnproducibleByThisEngine {
         name:    "test_incursion_in_both_board_sections_fails_closed",
@@ -218,10 +218,8 @@ const CORPUS_ENTRIES_WITHOUT_A_TEST: [UnprovenCorpusEntry; 29] = [
     },
     UnprovenCorpusEntry::UnproducibleByThisEngine {
         name:    "test_hooks_render_coordination_identity_recovery_actions_without_message#7",
-        because: "the pre-edit twin of the single-action rendering: check_recovery_command_line builds \
-                  all five arguments from Rust text, so runnable_arguments never answers \
-                  RecoveryCommandContainsNonTextArgument and a session_worktree_mismatch reached \
-                  through this hook always renders both recovery actions",
+        because: "A pre-edit mismatch can publish a rerun from the holding worktree. \
+                  The frozen refusal publishes a clear action for live work.",
     },
     UnprovenCorpusEntry::UnproducibleByThisEngine {
         name:    "test_pre_edit_allows_an_unfamiliar_clear_response",

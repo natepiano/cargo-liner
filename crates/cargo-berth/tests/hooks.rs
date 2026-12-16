@@ -1338,14 +1338,14 @@ fn pre_tool_use_foreign_session_recovery(repository: &TempDir) -> TestResult {
     assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
     let holding_root = fs::canonicalize(repository.path())?;
     let rerun = format!(
-        "Then run `cd {} && cargo-berth check --json --path 'file:source file.rs'`.",
+        "To continue the mapped work, run `cd {} && cargo-berth check --json --path 'file:source file.rs'`.",
         shell_quote(&holding_root.to_string_lossy())
     );
     assert!(refusal.contains(&rerun), "{refusal}");
     assert!(
         refusal.contains(&format!(
             "--phase <work id> --repo {}`.",
-            shell_quote(&holding_root.to_string_lossy())
+            shell_quote(&issuing_root.canonicalize()?.to_string_lossy())
         )),
         "{refusal}"
     );
@@ -4112,7 +4112,7 @@ fn assert_post_tool_use_foreign_session_recovery(repository: &TempDir) -> TestRe
         "{feedback:?}"
     );
     let rerun = format!(
-        "Then run `cd {} && cargo-berth drift --json`.",
+        "To continue the mapped work, run `cd {} && cargo-berth drift --json`.",
         shell_quote(&repository_root.to_string_lossy())
     );
     assert!(feedback.additional_context.contains(&rerun), "{feedback:?}");
@@ -4123,7 +4123,7 @@ fn assert_post_tool_use_foreign_session_recovery(repository: &TempDir) -> TestRe
     assert!(
         feedback.additional_context.contains(&format!(
             "--phase <work id> --repo {}`.",
-            shell_quote(&repository_root.to_string_lossy())
+            shell_quote(&issuing_root.canonicalize()?.to_string_lossy())
         )),
         "{feedback:?}"
     );

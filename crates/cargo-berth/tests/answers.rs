@@ -1431,13 +1431,12 @@ fn mismatch_names_the_session_key_and_the_work_start_command() {
         session,
     ));
 
-    let root = repository
-        .path()
+    let start_root = issuing_root
         .canonicalize()
-        .expect("canonical holder folder");
+        .expect("canonical issuing folder");
     let work_start = format!(
         "~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {}",
-        root.display()
+        start_root.display()
     );
     let refused = run_edit_hook(&issuing_root, "held.rs", session);
     let detail = String::from_utf8_lossy(&refused.stderr);
@@ -1482,6 +1481,83 @@ fn identity_refusal_output_has_no_manual_session_assignment() {
 }
 
 #[test]
+fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
+    let repository = initialized_repository();
+    let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing-explicit");
+    let (_target_directory, target_root) = foreign_worktree(&repository, "target-explicit");
+    let target_root = target_root
+        .canonicalize()
+        .expect("canonical reservation folder");
+    let mapped_session = "mapped-work";
+    let target_session = "target-work";
+    let mapped = run_berth_with_session(
+        repository.path(),
+        &["claim", "file:mapped.rs", "--run", FIRST_RUN, "--json"],
+        mapped_session,
+    );
+    assert!(mapped.status.success(), "{mapped:?}");
+    let claim = run_berth_with_session(
+        &target_root,
+        &["claim", "file:issued.rs", "--run", SECOND_RUN, "--json"],
+        target_session,
+    );
+    let reservation = reservation_id(&claim);
+    let commands: [&[&str]; 3] = [
+        &[
+            "check",
+            "--reservation",
+            &reservation,
+            "file:issued.rs",
+            "--json",
+        ],
+        &[
+            "claim",
+            "--reservation",
+            &reservation,
+            "file:more.rs",
+            "--json",
+        ],
+        &["drift", "--full", "--reservation", &reservation, "--json"],
+    ];
+    for arguments in commands {
+        let refused = run_berth_with_session(&issuing_root, arguments, mapped_session);
+        assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+        let envelope = json_output(&refused);
+        assert_coordination_identity_rejection(&envelope, "session_worktree_mismatch", &[]);
+        let message = envelope["message"].as_str().expect("mismatch message");
+        assert!(message.contains(&format!(
+            "The original command names reservation {reservation}."
+        )));
+        assert!(message.contains(&format!(
+            "Use the session for that reservation in {}.",
+            target_root.display()
+        )));
+        let retried = run_berth_with_session(&target_root, arguments, target_session);
+        assert!(retried.status.success(), "{retried:?}");
+    }
+
+    let unknown = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0ab0";
+    let refused = run_berth_with_session(
+        &issuing_root,
+        &[
+            "check",
+            "--reservation",
+            unknown,
+            "file:issued.rs",
+            "--json",
+        ],
+        mapped_session,
+    );
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    let envelope = json_output(&refused);
+    assert_coordination_identity_rejection(&envelope, "session_worktree_mismatch", &[]);
+    let message = envelope["message"].as_str().expect("mismatch message");
+    assert!(message.contains(&format!(
+        "The original command names unknown reservation {unknown}. Run `cargo-berth board --json` to find an active reservation."
+    )));
+}
+
+#[test]
 fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation() {
     let repository = initialized_repository();
     let root = repository
@@ -1510,7 +1586,7 @@ fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation
     assert_coordination_identity_rejection(
         &original,
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
 
     let selection = run_berth_with_session(
@@ -1536,7 +1612,7 @@ fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation
         root.to_str().expect("text holder folder"),
         issuing_root.to_str().expect("text issuing folder"),
         "Session key \"holder-director\" also selects this reservation.",
-        &format!("--phase <work id> --repo {}", root.display()),
+        &format!("--phase <work id> --repo {}", issuing_root.display()),
     ] {
         assert!(message.contains(expected), "{message}");
     }
@@ -2795,7 +2871,7 @@ fn assert_foreign_claim_session_rejection(repository: &TempDir, second_root: &Pa
     assert_coordination_identity_rejection(
         &rejected_envelope,
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
     assert_eq!(
         rejected_envelope["payload"]["data"]["holding_root"],
@@ -2815,11 +2891,7 @@ fn assert_foreign_claim_session_rejection(repository: &TempDir, second_root: &Pa
             .expect("second root should be UTF-8")
     );
     let recovery_actions = &rejected_envelope["payload"]["data"]["recovery_actions"];
-    assert_eq!(
-        recovery_actions[1]["argv"],
-        serde_json::json!(["cargo-berth", "identity", "clear-session", "--json"])
-    );
-    assert_ne!(recovery_actions[1]["argv"], recovery_actions[0]["argv"]);
+    assert_eq!(recovery_actions[0]["kind"], "rerun_from_holding_worktree");
 }
 
 #[test]
@@ -3690,7 +3762,6 @@ fn assert_coordination_identity_rejection(
     let actions = envelope["payload"]["data"]["recovery_actions"]
         .as_array()
         .expect("identity rejection should carry recovery actions");
-    assert_ne!(actions.as_slice(), [] as [serde_json::Value; 0]);
     assert_eq!(
         actions
             .iter()

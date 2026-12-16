@@ -696,12 +696,11 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
     let mismatch_diagnostic = String::from_utf8_lossy(&mismatch_rejection.stderr);
     assert_eq!(mismatch_rejection.status.code(), Some(5));
     assert!(mismatch_diagnostic.contains("active in"));
-    assert!(mismatch_diagnostic.contains("phase_reservation.py claim"));
     assert!(!mismatch_diagnostic.contains("clear-session"));
     assert!(!mismatch_diagnostic.contains("CARGO_BERTH_SESSION_ID"));
-    assert!(
-        mismatch_diagnostic.contains("Then retry the original Git command in the holding folder.")
-    );
+    assert!(mismatch_diagnostic.contains(
+        "Retry the original Git command in the issuing folder from the session for that work."
+    ));
     assert!(mismatch_diagnostic.contains("No state changed."));
     assert!(!mismatch_diagnostic.contains("__reference-transaction"));
     assert!(
@@ -1920,7 +1919,6 @@ fn assert_integration_identity_rejection(
     let actions = envelope["payload"]["data"]["reason"]["recovery_actions"]
         .as_array()
         .expect("identity rejection should carry recovery actions");
-    assert_ne!(actions.as_slice(), [] as [serde_json::Value; 0]);
     assert_eq!(
         actions
             .iter()
@@ -3895,11 +3893,7 @@ fn integrate_rejects_every_invalid_coordination_identity() {
     );
     assert_eq!(rejected.status.code(), Some(5));
     let mismatch = json_output(&rejected);
-    assert_integration_identity_rejection(
-        &mismatch,
-        "session_worktree_mismatch",
-        &["claim_separately_here"],
-    );
+    assert_integration_identity_rejection(&mismatch, "session_worktree_mismatch", &[]);
     let message = mismatch["message"]
         .as_str()
         .expect("read the mismatch message");
@@ -3910,10 +3904,9 @@ fn integrate_rejects_every_invalid_coordination_identity() {
         "The original command names reservation {integrating_id}."
     )));
     assert!(message.contains(&format!(
-        "--phase <work id> --repo {}`",
+        "Use the session for that reservation in {}.",
         integration_root.display()
     )));
-    assert!(!message.contains("Then run `cd "), "{message}");
 
     assert!(
         run_berth(repository.path(), &["release", &mapped_id, "--json"])

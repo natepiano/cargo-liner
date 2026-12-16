@@ -64,29 +64,6 @@
               "type": "object"
             },
             {
-              "description": "Repeat the original command from the reservation holder's checkout.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete original command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical holder root in which to run the command."
-                },
-                "kind": {
-                  "const": "rerun_from_holding_worktree",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
               "description": "Release the incumbent reservation occupying the issuing worktree.",
               "properties": {
                 "argv": {
@@ -99,29 +76,6 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Remove the foreign session mapping before starting independent work here.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete clear-session command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_separately_here",
                   "type": "string"
                 }
               },
@@ -150,6 +104,34 @@
           "minItems": 1,
           "type": "array"
         },
+        "session_worktree_mismatch_recovery_action": {
+          "description": "One executable response to a session and worktree mismatch.",
+          "oneOf": [
+            {
+              "description": "Repeat the original command from the reservation holder's checkout.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The complete original command."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical holder root in which to run the command."
+                },
+                "kind": {
+                  "const": "rerun_from_holding_worktree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "session_worktree_mismatch_rejection": {
           "description": "The complete holder and issuer facts for a session-to-worktree mismatch.",
           "properties": {
@@ -174,8 +156,11 @@
               "description": "The worktree that issued this command."
             },
             "recovery_actions": {
-              "$ref": "#/$defs/coordination_identity_recovery_actions",
-              "description": "The complete alternatives for continuing or claiming separately."
+              "description": "Commands that can be repeated from the holding folder.",
+              "items": {
+                "$ref": "#/$defs/session_worktree_mismatch_recovery_action"
+              },
+              "type": "array"
             },
             "reservation_id": {
               "$ref": "#/$defs/uuid_v7_identifier",
@@ -1301,29 +1286,6 @@
               "type": "object"
             },
             {
-              "description": "Repeat the original command from the reservation holder's checkout.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete original command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical holder root in which to run the command."
-                },
-                "kind": {
-                  "const": "rerun_from_holding_worktree",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
               "description": "Release the incumbent reservation occupying the issuing worktree.",
               "properties": {
                 "argv": {
@@ -1336,29 +1298,6 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Remove the foreign session mapping before starting independent work here.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete clear-session command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_separately_here",
                   "type": "string"
                 }
               },
@@ -1698,6 +1637,34 @@
           "minItems": 1,
           "type": "array"
         },
+        "session_worktree_mismatch_recovery_action": {
+          "description": "One executable response to a session and worktree mismatch.",
+          "oneOf": [
+            {
+              "description": "Repeat the original command from the reservation holder's checkout.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The complete original command."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical holder root in which to run the command."
+                },
+                "kind": {
+                  "const": "rerun_from_holding_worktree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "session_worktree_mismatch_rejection": {
           "description": "The complete holder and issuer facts for a session-to-worktree mismatch.",
           "properties": {
@@ -1722,8 +1689,11 @@
               "description": "The worktree that issued this command."
             },
             "recovery_actions": {
-              "$ref": "#/$defs/coordination_identity_recovery_actions",
-              "description": "The complete alternatives for continuing or claiming separately."
+              "description": "Commands that can be repeated from the holding folder.",
+              "items": {
+                "$ref": "#/$defs/session_worktree_mismatch_recovery_action"
+              },
+              "type": "array"
             },
             "reservation_id": {
               "$ref": "#/$defs/uuid_v7_identifier",
@@ -7782,29 +7752,6 @@
               "type": "object"
             },
             {
-              "description": "Repeat the original command from the reservation holder's checkout.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete original command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical holder root in which to run the command."
-                },
-                "kind": {
-                  "const": "rerun_from_holding_worktree",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
               "description": "Release the incumbent reservation occupying the issuing worktree.",
               "properties": {
                 "argv": {
@@ -7817,29 +7764,6 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Remove the foreign session mapping before starting independent work here.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete clear-session command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_separately_here",
                   "type": "string"
                 }
               },
@@ -10675,6 +10599,34 @@
             }
           ]
         },
+        "session_worktree_mismatch_recovery_action": {
+          "description": "One executable response to a session and worktree mismatch.",
+          "oneOf": [
+            {
+              "description": "Repeat the original command from the reservation holder's checkout.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The complete original command."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical holder root in which to run the command."
+                },
+                "kind": {
+                  "const": "rerun_from_holding_worktree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "session_worktree_mismatch_rejection": {
           "description": "The complete holder and issuer facts for a session-to-worktree mismatch.",
           "properties": {
@@ -10699,8 +10651,11 @@
               "description": "The worktree that issued this command."
             },
             "recovery_actions": {
-              "$ref": "#/$defs/coordination_identity_recovery_actions",
-              "description": "The complete alternatives for continuing or claiming separately."
+              "description": "Commands that can be repeated from the holding folder.",
+              "items": {
+                "$ref": "#/$defs/session_worktree_mismatch_recovery_action"
+              },
+              "type": "array"
             },
             "reservation_id": {
               "$ref": "#/$defs/uuid_v7_identifier",
@@ -15910,29 +15865,6 @@
               "type": "object"
             },
             {
-              "description": "Repeat the original command from the reservation holder's checkout.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete original command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical holder root in which to run the command."
-                },
-                "kind": {
-                  "const": "rerun_from_holding_worktree",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
               "description": "Release the incumbent reservation occupying the issuing worktree.",
               "properties": {
                 "argv": {
@@ -15945,29 +15877,6 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Remove the foreign session mapping before starting independent work here.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete clear-session command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_separately_here",
                   "type": "string"
                 }
               },
@@ -18154,6 +18063,34 @@
             }
           ]
         },
+        "session_worktree_mismatch_recovery_action": {
+          "description": "One executable response to a session and worktree mismatch.",
+          "oneOf": [
+            {
+              "description": "Repeat the original command from the reservation holder's checkout.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The complete original command."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical holder root in which to run the command."
+                },
+                "kind": {
+                  "const": "rerun_from_holding_worktree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "session_worktree_mismatch_rejection": {
           "description": "The complete holder and issuer facts for a session-to-worktree mismatch.",
           "properties": {
@@ -18178,8 +18115,11 @@
               "description": "The worktree that issued this command."
             },
             "recovery_actions": {
-              "$ref": "#/$defs/coordination_identity_recovery_actions",
-              "description": "The complete alternatives for continuing or claiming separately."
+              "description": "Commands that can be repeated from the holding folder.",
+              "items": {
+                "$ref": "#/$defs/session_worktree_mismatch_recovery_action"
+              },
+              "type": "array"
             },
             "reservation_id": {
               "$ref": "#/$defs/uuid_v7_identifier",

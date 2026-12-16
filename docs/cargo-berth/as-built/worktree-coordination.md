@@ -404,7 +404,7 @@ An edge between reservations judged at the same branch uses that branch's integr
 It can refuse a stale session mapping, a stale marker, or a session and worktree mismatch.
 `validate_worktree_occupancy` can refuse an acquisition when another run holds the worktree.
 
-Each refusal gives the work-start command for the checkout where the work belongs.
+The refusal gives the recovery command for the checkout where the work belongs.
 
 ```sh
 ~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo <folder>
@@ -413,17 +413,18 @@ Each refusal gives the work-start command for the checkout where the work belong
 Replace the work placeholders with the unit run directory and work ID.
 Cargo-berth fills in the folder if it knows the path.
 
-- A stale session mapping can remain after the mapped work ends. Only the user can clear a mapping for finished or abandoned work.
+- A stale session mapping can remain after the mapped work ends. Clear it from the same session before retrying. Clear mappings only for finished or abandoned work.
 - A stale worktree marker requires `cargo-berth board --json` before the work-start command. The board reconciles reservations and removes the inactive marker.
 - An occupied worktree requires the incumbent to finish and release its reservation before the caller starts work there. If the incumbent still works there, use a separate checkout.
 - A mismatch names the checkout of the reservation that the session selects.
-  If the rejected command names a different reservation in another checkout, start work in that reservation's checkout.
-  Otherwise, start work in the session reservation's checkout.
+  If the command names a reservation in another checkout, use the session for that reservation in its checkout.
+  For a Git hook refusal, retry the original Git command in the issuing checkout from the session for that work.
+  To continue the mapped work, use its holding checkout.
 
 The occupancy refusal applies to acquisition. On post-commit drift, the same command can also record an incursion.
 
 The edit hook and post-Bash hook use the same refusal text as the engine.
-The wire payload still carries the executable action records described in the JSON contract.
+The wire payload omits clear actions for session and worktree mismatches.
 
 The `reference-transaction` hook exports `CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY=$PWD` before it changes directory to the policy worktree, and the binary reads it as the issuing directory. There is no fallback to the process's own working directory. A hook that does not export it is refused with `GateError::HookReportedNoIssuingDirectory` before any worktree is resolved; the refusal exits 5 and names both repairs — rerun `cargo-berth init`, or set `CARGO_BERTH_BYPASS=1` to proceed now. A managed hook that old also predates the template fingerprint, so the refused run has already replaced it and a plain retry passes too.
 
