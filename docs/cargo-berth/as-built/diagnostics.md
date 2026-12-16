@@ -39,7 +39,9 @@
 
 The nextest wrapper uses the test scratch root as `HOME` and `XDG_CONFIG_HOME`. The template builder uses a private directory.
 
-Both scripts clear inherited Git config overrides. Their private homes hide global config. System Git config remains available.
+Both scripts clear inherited Git config overrides. Their private homes hide global config. They set `GIT_CONFIG_SYSTEM=/dev/null` for Git and gix.
+The installation probe keeps this empty file. The reader accepts this exact path even when a hook sets `GIT_DIR`.
+Other system config paths still require Git when the reader clears checkout selectors.
 
 The Git read routing tests give their child a private home. A test shim applies config isolation when it starts Git. This lets the tests select the read route.
 

@@ -205,9 +205,11 @@ pub(super) fn open(root: &Path) -> Result<RepositoryRead<Repository>, GitError> 
         .iter()
         .any(|name| std::env::var_os(name).is_some());
     if clear_checkout_environment
-        && GIT_INHERITED_READ_ENVIRONMENT
-            .iter()
-            .any(|name| std::env::var_os(name).is_some())
+        && GIT_INHERITED_READ_ENVIRONMENT.iter().any(|&name| {
+            // Git and gix both read an empty system config from /dev/null.
+            std::env::var_os(name)
+                .is_some_and(|value| name != "GIT_CONFIG_SYSTEM" || value != "/dev/null")
+        })
     {
         return Ok(RepositoryRead::GitRequired(
             GitReadRequirement::RepositoryEnvironment,
@@ -1036,6 +1038,60 @@ mod tests {
     }
 
     #[test]
+    fn test_scripts_hide_system_config_from_git_and_gix() -> FixtureResult {
+        const TEST: &str = "test_scripts_hide_system_config_from_git_and_gix";
+        const ROOT: &str = "CARGO_BERTH_SYSTEM_CONFIG_PROOF";
+        const KEY: &str = "berth.systemProbe";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = Path::new(&root);
+            assert_eq!(std::env::var("GIT_CONFIG_SYSTEM")?, "/dev/null");
+            let output = command::git_output(root, ["config", "--get", KEY])?;
+            assert_eq!(output.status.code(), Some(1), "{output:?}");
+            assert!(output.stdout.is_empty());
+            let repository = in_process(super::open(root)?)?;
+            assert!(repository.config_snapshot().string(KEY).is_none());
+            return Ok(());
+        }
+
+        let proof = tempfile::tempdir()?;
+        let config = proof.path().join("gitconfig");
+        std::fs::write(&config, "[berth]\nsystemProbe = visible\n")?;
+        let control = cargo_berth_test_support::fixture_git_command()
+            .args(["config", "--system", "--get", KEY])
+            .env("GIT_CONFIG_SYSTEM", &config)
+            .env_remove("GIT_CONFIG_NOSYSTEM")
+            .bounded_output()?;
+        assert!(control.status.success(), "{control:?}");
+        assert_eq!(control.stdout, b"visible\n");
+
+        let fixture = PatchEquivalenceFixture::new()?;
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+        let builder = proof.path().join("builder");
+        std::fs::write(
+            &builder,
+            format!("#!/bin/sh\nexec \"$PROOF_BINARY\" {TEST} --nocapture\n"),
+        )?;
+        std::fs::set_permissions(&builder, std::fs::Permissions::from_mode(0o700))?;
+        for script in ["check-test-scratch.sh", "setup-recorded-templates.sh"] {
+            let output = cargo_berth_test_support::FixtureCommand::new(scripts.join(script))
+                .arg(&builder)
+                .env("CARGO_BERTH_TEMPLATE_BUILDER", &builder)
+                .env("CARGO_BERTH_FIXTURE_ROOT", proof.path().join("cache"))
+                .env("PROOF_BINARY", std::env::current_exe()?)
+                .env(ROOT, fixture.root())
+                .env("GIT_DIR", "/missing/inherited/repository")
+                .env("GIT_CONFIG_SYSTEM", &config)
+                .bounded_output()?;
+            assert!(output.status.success(), "{script}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+                "{script}: {output:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn installation_configuration_excludes_the_same_paths_as_git() -> FixtureResult {
         const TEST: &str = "installation_configuration_excludes_the_same_paths_as_git";
         if std::env::var("CARGO_BERTH_READ_ENVIRONMENT_TEST").as_deref() == Ok(TEST) {
@@ -1070,6 +1126,7 @@ mod tests {
             .arg("--nocapture")
             .env("CARGO_BERTH_READ_ENVIRONMENT_TEST", TEST)
             .env("PATH", path)
+            .env_remove("GIT_CONFIG_SYSTEM")
             .env_remove("GIT_CONFIG_NOSYSTEM")
             .bounded_output()?;
         assert!(output.status.success(), "{output:?}");
