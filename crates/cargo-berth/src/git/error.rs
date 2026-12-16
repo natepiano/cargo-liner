@@ -482,7 +482,7 @@ mod tests {
         let lock = scratch.path().join("packed-refs.lock");
         std::fs::write(&lock, b"")?;
         let diagnostic = format!("Unable to create '{}': File exists", lock.display());
-        let super::GitError::LockRefused(refusal) =
+        let GitError::LockRefused(refusal) =
             super::ref_write_failure(scratch.path(), diagnostic.as_bytes())
         else {
             return Err("expected a typed refusal".into());
