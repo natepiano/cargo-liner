@@ -57,6 +57,7 @@ use summary::SummaryInputs;
 use summary::SummaryRequest;
 
 pub(crate) use self::lint::LintTool;
+pub(crate) use self::lint::config_digest;
 pub(crate) use self::reply::Cell;
 pub(crate) use self::reply::CellState;
 use crate::constants::CHECKOUT_FLAG;

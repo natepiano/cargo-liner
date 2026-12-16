@@ -99,7 +99,7 @@ impl LintCoverage {
     }
 }
 
-pub(super) fn config_digest(
+pub(crate) fn config_digest(
     source: &mut FindingSource<'_>,
     tree: &TreeEntries,
     tool: LintTool,

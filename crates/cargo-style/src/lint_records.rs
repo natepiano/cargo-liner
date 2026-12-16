@@ -4,13 +4,23 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 use regex::Regex;
 use serde::Serialize;
 
 use crate::constants::CHECKOUT_FLAG;
+use crate::coverage;
+use crate::coverage::CoverageError;
 use crate::coverage::LintTool;
+use crate::finding_source::CommitResolution;
+use crate::finding_source::FindingSource;
+use crate::finding_source::FindingSourceFailure;
+use crate::finding_source::TreeBlobs;
+use crate::sites::Catalog;
+use crate::sites::Tier;
 
 pub(crate) const SUBCOMMAND: &str = "lint-records";
 const SCHEMA: u32 = 1;
@@ -20,6 +30,15 @@ const TOOLS: [LintTool; 3] = [LintTool::Clippy, LintTool::Mend, LintTool::Rustfm
 struct LintReply {
     schema:  u32,
     records: [LintRecord; TOOLS.len()],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target:  Option<LintTarget>,
+}
+
+#[derive(Serialize)]
+struct LintTarget {
+    tip:   String,
+    tree:  String,
+    scope: &'static str,
 }
 
 #[derive(Serialize)]
@@ -27,11 +46,27 @@ struct LintRecord {
     tool:        LintTool,
     passed:      bool,
     diagnostics: BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inputs:      Option<LintInputs>,
+}
+
+#[derive(Serialize)]
+struct LintInputs {
+    config_hash: String,
+    rule_blobs:  BTreeMap<String, String>,
+}
+
+struct TargetRequest {
+    repo:      PathBuf,
+    revision:  String,
+    rewritten: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
 enum LintRecordsFailure {
-    #[error("usage: cargo style lint-records --checkout <path>")]
+    #[error(
+        "usage: cargo style lint-records --checkout <path> [--repo <path> --tip <revision> [--rewritten]]"
+    )]
     Usage,
     #[error("cannot read or write lint records")]
     Io(#[from] io::Error),
@@ -39,6 +74,10 @@ enum LintRecordsFailure {
     Json(#[from] serde_json::Error),
     #[error("invalid lint log pattern")]
     Pattern(#[from] regex::Error),
+    #[error(transparent)]
+    Input(#[from] CoverageError),
+    #[error("cannot resolve lint target {0}")]
+    UnresolvedTip(String),
 }
 
 pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
@@ -52,25 +91,98 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
 }
 
 fn answer(mut arguments: impl Iterator<Item = OsString>) -> Result<(), LintRecordsFailure> {
-    let (Some(flag), Some(checkout), None) = (arguments.next(), arguments.next(), arguments.next())
-    else {
+    let (Some(flag), Some(checkout)) = (arguments.next(), arguments.next()) else {
         return Err(LintRecordsFailure::Usage);
     };
     if flag != CHECKOUT_FLAG {
         return Err(LintRecordsFailure::Usage);
     }
+    let target = TargetRequest::parse(arguments)?;
     let output = io::read_to_string(io::stdin().lock())?;
-    let records = read_records(&output, checkout.to_str().unwrap_or_default())?;
+    let mut records = read_records(&output, checkout.to_str().unwrap_or_default())?;
+    let target = target
+        .map(|request| request.prepare(&mut records))
+        .transpose()?;
     let mut stdout = io::stdout().lock();
     serde_json::to_writer(
         &mut stdout,
         &LintReply {
             schema: SCHEMA,
             records,
+            target,
         },
     )?;
     writeln!(stdout)?;
     Ok(())
+}
+
+impl TargetRequest {
+    fn parse(
+        mut arguments: impl Iterator<Item = OsString>,
+    ) -> Result<Option<Self>, LintRecordsFailure> {
+        let Some(repo_flag) = arguments.next() else {
+            return Ok(None);
+        };
+        let (Some(repo), Some(tip_flag), Some(revision)) =
+            (arguments.next(), arguments.next(), arguments.next())
+        else {
+            return Err(LintRecordsFailure::Usage);
+        };
+        if repo_flag != "--repo" || tip_flag != "--tip" {
+            return Err(LintRecordsFailure::Usage);
+        }
+        let rewritten = match (arguments.next(), arguments.next()) {
+            (None, None) => false,
+            (Some(flag), None) if flag == "--rewritten" => true,
+            _ => return Err(LintRecordsFailure::Usage),
+        };
+        Ok(Some(Self {
+            repo: repo.into(),
+            revision: revision
+                .into_string()
+                .map_err(|_| LintRecordsFailure::Usage)?,
+            rewritten,
+        }))
+    }
+
+    fn prepare(self, records: &mut [LintRecord]) -> Result<LintTarget, LintRecordsFailure> {
+        let repo = &self.repo;
+        let mut source = FindingSource::open(repo).map_err(CoverageError::from)?;
+        let CommitResolution::Resolved(tip) = source
+            .resolve_commit(&self.revision)
+            .map_err(CoverageError::from)?
+        else {
+            return Err(LintRecordsFailure::UnresolvedTip(self.revision));
+        };
+        let tip = tip.clone();
+        let tree = source
+            .tree_id(&tip)
+            .map_err(CoverageError::from)?
+            .to_owned();
+        let TreeBlobs::Listed(entries) = source.tree(&tip).map_err(CoverageError::from)? else {
+            return Err(CoverageError::from(FindingSourceFailure::UnreadableTip(tip)).into());
+        };
+        let entries = Rc::clone(entries);
+        let catalog = Catalog::read(repo).map_err(CoverageError::from)?;
+        for record in records {
+            let config_hash = coverage::config_digest(&mut source, &entries, record.tool)?;
+            let rule_blobs = catalog
+                .rules()
+                .filter(|rule| rule.policy.tier == Tier::A && rule.mechanism == record.tool.name())
+                .map(|rule| (rule.id.clone(), rule.pin.clone()))
+                .collect();
+            record.passed &= !self.rewritten;
+            record.inputs = Some(LintInputs {
+                config_hash,
+                rule_blobs,
+            });
+        }
+        Ok(LintTarget {
+            tip,
+            tree,
+            scope: "workspace",
+        })
+    }
 }
 
 fn read_records(output: &str, checkout: &str) -> Result<[LintRecord; TOOLS.len()], regex::Error> {
@@ -80,6 +192,7 @@ fn read_records(output: &str, checkout: &str) -> Result<[LintRecord; TOOLS.len()
         tool,
         passed: false,
         diagnostics: BTreeMap::new(),
+        inputs: None,
     });
     let mut active = None;
     let output = color.replace_all(output, "");
