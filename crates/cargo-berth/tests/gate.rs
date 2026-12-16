@@ -3597,10 +3597,14 @@ fn init_reports_hook_installation_failure_without_claiming_the_ledger_is_unreada
         payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["kind"],
         "installation_failed"
     );
-    assert!(
-        payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["diagnostic"]
-            .as_str()
-            .is_some_and(|diagnostic| diagnostic.contains("managed hook installation failed"))
+    let cause =
+        fs::create_dir_all(&occupied_hooks_path).expect_err("a file occupies the directory");
+    assert_eq!(
+        payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["diagnostic"],
+        format!(
+            "Cannot create the hook directory at {}: {cause}",
+            occupied_hooks_path.display()
+        )
     );
 }
 
@@ -6448,13 +6452,7 @@ fn batched_git_path_distinguishes_spawn_failure_from_completed_failure() {
     );
     let unavailable_envelope = json_output(&unavailable);
     assert_eq!(unavailable_envelope["status"], "ledger_unreadable");
-    // Assert the spawn failure, not which git call happened to hit the removed wrapper first.
-    // Drift issues its fingerprint commands concurrently, so under a loaded suite the first
-    // call to find the wrapper gone is whichever the scheduler let through --- observed as
-    // `could not run drift fingerprint` alone and as `git cat-file failed while computing
-    // drift` under load. Both are the same event: the engine could not spawn git at all, which
-    // is what this test distinguishes from a git that ran and exited non-zero. Pinning one
-    // subcommand pinned the scheduler.
+    // Drift starts Git commands concurrently. Any command can lose the wrapper first.
     assert!(
         unavailable_envelope["message"]
             .as_str()

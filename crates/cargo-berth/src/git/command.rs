@@ -22,10 +22,34 @@ use super::constants::RETENTION_MAINTENANCE_CONFIG;
 use super::constants::RETENTION_REF_CONFIG;
 #[cfg(not(test))]
 use super::spawn_lock;
+use crate::ledger::FileOperationError;
+
+fn command_error(command: &Command, source: io::Error) -> io::Error {
+    let Some(directory) = command.get_current_dir() else {
+        return source;
+    };
+    // Omit revisions and path arguments. A Git selector can precede the subcommand.
+    let Some(operation) = command.get_args().find(|argument| {
+        *argument != GIT_NO_OPTIONAL_LOCKS_ARG
+            && !argument.as_encoded_bytes().starts_with(b"--git-dir=")
+    }) else {
+        return source;
+    };
+    io::Error::new(
+        source.kind(),
+        FileOperationError::new(
+            format!("run git {}", operation.to_string_lossy()),
+            directory,
+            source,
+        ),
+    )
+}
 
 /// Seal every piped stream before another child can inherit file descriptors.
 pub(super) fn spawn_with_piped_output(command: &mut Command) -> io::Result<ChildProcess> {
-    with_spawn_lock(|| ChildProcess::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())))?
+    with_spawn_lock(|| ChildProcess::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())))
+        .flatten()
+        .map_err(|error| command_error(command, error))
 }
 
 /// Include dependency-owned Git probes in the pipe-creation critical section.
@@ -40,6 +64,7 @@ pub(crate) fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T>
 /// Capture output without holding the spawn lock while the child runs.
 pub(super) fn command_output(command: &mut Command) -> io::Result<Output> {
     child::command_output(command, child::GIT_COMMAND_DEADLINE)
+        .map_err(|error| command_error(command, error))
 }
 
 /// Whether a git invocation may execute repository hooks.
@@ -191,10 +216,8 @@ pub(super) fn git_output_dynamic_with_hook_execution_policy_and_input(
 
 /// Run a configured git command while writing its complete standard input concurrently.
 fn command_output_with_input(mut command: Command, input: &[u8]) -> io::Result<Output> {
-    child_output_with_input(
-        spawn_with_piped_output(command.stdin(Stdio::piped()))?,
-        input,
-    )
+    let child = spawn_with_piped_output(command.stdin(Stdio::piped()))?;
+    child_output_with_input(child, input).map_err(|error| command_error(&command, error))
 }
 
 /// Finish an already started command while draining its output and supplying its input.

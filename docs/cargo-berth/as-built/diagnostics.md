@@ -87,11 +87,12 @@ It preserves plain URLs and limits the redacted stderr to 1,024 bytes, including
 - If the system cannot resolve the current directory, the command reports the operation and cause without a path.
 - Checkpoint and resnapshot messages name the worktree and explain why cargo-berth cannot list pending paths.
 
-## Next change
+Journal and projection file errors omit the replay and validation prefixes.
+A lock wait notification failure names the UDP destination.
+Hook installation errors name the operation and the file or directory.
+Git process errors name the subcommand and working directory for regular and drift queries.
+A failed read from standard input identifies the Git reference transaction.
 
-1. Name the operation and path at all ten hook installation sites that use the general message in `gate/install.rs:793`.
-2. Name the Git command and directory in `drift/git_output.rs:132` and `git/error.rs:134`.
-3. Name the operation that failed on standard input in `cli.rs:411`.
-4. Correct the prefixes in `ledger/error.rs:278` and `:289`. A journal creation failure can say `journal replay failed: Cannot create the journal at ...`. A projection replacement failure can report a validation failure.
-5. Report the UDP destination when the lock wait notification fails in `ledger/lock.rs` (N1). The message currently gives the lock path.
-6. Test the full text of the 16 remaining operation messages. Six concern the journal, three concern the projection, and seven concern the mutation lock.
+The checkpoint uses the path policy error's operation, configuration path and cause.
+The liveness test checks staged non-UTF-8 paths on all supported systems.
+Linux also checks an untracked non-UTF-8 path. macOS rejects that file name with `EILSEQ`.

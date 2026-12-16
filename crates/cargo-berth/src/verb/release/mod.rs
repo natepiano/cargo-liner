@@ -1721,8 +1721,10 @@ fn fmt_unavailable_evidence(
     diagnostic: &str,
 ) -> fmt::Result {
     formatter.write_str(opening)?;
-    if let Some(CheckpointEvidenceStep::MergeBases { holder }
-    | CheckpointEvidenceStep::MissingHolderCommit { holder }) = step
+    if let Some(
+        CheckpointEvidenceStep::MergeBases { holder }
+        | CheckpointEvidenceStep::MissingHolderCommit { holder },
+    ) = step
     {
         write!(
             formatter,

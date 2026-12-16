@@ -14,10 +14,21 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use super::REFERENCE_TRANSACTION_ISSUING_DIRECTORY_ENVIRONMENT;
+use super::constants::CREATE_HOOK_DIRECTORY;
+use super::constants::CREATE_REPLACEMENT;
+use super::constants::INSPECT_HOOK;
+use super::constants::INSPECT_REPLACEMENT;
+use super::constants::READ_HOOK;
+use super::constants::REPLACE_HOOK;
+use super::constants::SET_HOOK;
+use super::constants::SET_REPLACEMENT;
+use super::constants::SYNC_REPLACEMENT;
+use super::constants::WRITE_REPLACEMENT;
 use super::permit::PENDING_BYPASS_FILE_PREFIX;
 use super::permit::PENDING_BYPASS_FILE_SUFFIX;
 use crate::git;
 use crate::git::GitError;
+use crate::ledger::FileOperationError;
 use crate::ledger::GATE_TARGETS_FILE_NAME;
 
 const EXECUTABLE_PERMISSIONS: u32 = 0o755;
@@ -146,7 +157,10 @@ pub(crate) fn install_managed_hooks(
     let setup = git::hooks_directory(policy_worktree)
         .map_err(HookInstallationError::from)
         .and_then(|hooks_directory| {
-            fs::create_dir_all(&hooks_directory)?;
+            fs::create_dir_all(&hooks_directory).map_err(FileOperationError::at(
+                CREATE_HOOK_DIRECTORY,
+                &hooks_directory,
+            ))?;
             Ok(hooks_directory)
         });
     let hooks_directory = match setup {
@@ -223,9 +237,12 @@ fn install_managed_hook(
     }
     let script = hook.shared_script();
     if existing.as_deref() == Some(script.as_bytes()) {
-        let mut permissions = fs::metadata(&hook_path)?.permissions();
+        let mut permissions = fs::metadata(&hook_path)
+            .map_err(FileOperationError::at(INSPECT_HOOK, &hook_path))?
+            .permissions();
         permissions.set_mode(EXECUTABLE_PERMISSIONS);
-        fs::set_permissions(&hook_path, permissions)?;
+        fs::set_permissions(&hook_path, permissions)
+            .map_err(FileOperationError::at(SET_HOOK, &hook_path))?;
     } else {
         PendingManagedHookReplacement::create(hooks_directory, hook.name)?
             .activate(&hook_path, script.as_bytes())?;
@@ -258,7 +275,7 @@ pub(crate) fn replace_outdated_reference_transaction_hook(
     common_git_directory: &Path,
     policy_worktree: &Path,
     trunk_reference: &str,
-) -> std::io::Result<()> {
+) -> Result<(), FileOperationError> {
     let hook = REFERENCE_TRANSACTION_HOOK;
     let Ok(hooks_directory) = git::hooks_directory(policy_worktree) else {
         return Ok(());
@@ -292,11 +309,11 @@ pub(crate) fn replace_outdated_reference_transaction_hook(
     Ok(())
 }
 
-fn read_hook(hook_path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+fn read_hook(hook_path: &Path) -> Result<Option<Vec<u8>>, FileOperationError> {
     match fs::read(hook_path) {
         Ok(contents) => Ok(Some(contents)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
+        Err(error) => Err(FileOperationError::new(READ_HOOK, hook_path, error)),
     }
 }
 
@@ -314,10 +331,11 @@ struct PendingManagedHookReplacement {
 }
 
 impl PendingManagedHookReplacement {
-    fn create(hooks_directory: &Path, hook_name: &str) -> std::io::Result<Self> {
+    fn create(hooks_directory: &Path, hook_name: &str) -> Result<Self, FileOperationError> {
         const MAXIMUM_CREATE_ATTEMPTS: u16 = 1_024;
 
-        for attempt in 0..MAXIMUM_CREATE_ATTEMPTS {
+        let mut attempt = 0;
+        loop {
             let path = hooks_directory.join(format!(
                 ".cargo-berth-{hook_name}-{}-{attempt}.tmp",
                 std::process::id()
@@ -330,23 +348,36 @@ impl PendingManagedHookReplacement {
                         permissions: EXECUTABLE_PERMISSIONS,
                     });
                 },
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {},
-                Err(error) => return Err(error),
+                Err(error)
+                    if error.kind() == ErrorKind::AlreadyExists
+                        && attempt + 1 < MAXIMUM_CREATE_ATTEMPTS =>
+                {
+                    attempt += 1;
+                },
+                Err(error) => {
+                    return Err(FileOperationError::new(CREATE_REPLACEMENT, &path, error));
+                },
             }
         }
-        Err(std::io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!("could not allocate a temporary replacement for hook {hook_name}"),
-        ))
     }
 
-    fn activate(mut self, hook_path: &Path, script: &[u8]) -> std::io::Result<()> {
-        self.file.write_all(script)?;
-        let mut permissions = self.file.metadata()?.permissions();
+    fn activate(mut self, hook_path: &Path, script: &[u8]) -> Result<(), FileOperationError> {
+        self.file
+            .write_all(script)
+            .map_err(FileOperationError::at(WRITE_REPLACEMENT, &self.path))?;
+        let mut permissions = self
+            .file
+            .metadata()
+            .map_err(FileOperationError::at(INSPECT_REPLACEMENT, &self.path))?
+            .permissions();
         permissions.set_mode(self.permissions);
-        self.file.set_permissions(permissions)?;
-        self.file.sync_all()?;
-        fs::rename(&self.path, hook_path)
+        self.file
+            .set_permissions(permissions)
+            .map_err(FileOperationError::at(SET_REPLACEMENT, &self.path))?;
+        self.file
+            .sync_all()
+            .map_err(FileOperationError::at(SYNC_REPLACEMENT, &self.path))?;
+        fs::rename(&self.path, hook_path).map_err(FileOperationError::at(REPLACE_HOOK, hook_path))
     }
 }
 
@@ -723,7 +754,7 @@ impl RepositoryHookContext {
         }
     }
 
-    fn install(&self, hooks: &Path) -> std::io::Result<()> {
+    fn install(&self, hooks: &Path) -> Result<(), FileOperationError> {
         let path = hooks.join(REFERENCE_TRANSACTION_CONTEXT_FILE_NAME);
         if read_hook(&path)?.as_deref() == Some(self.contents.as_bytes()) {
             return Ok(());
@@ -782,7 +813,7 @@ fn shell_single_quoted(value: &str) -> String { format!("'{}'", value.replace('\
 #[derive(Debug)]
 enum HookInstallationError {
     /// Filesystem access failed.
-    Io(std::io::Error),
+    Io(FileOperationError),
     /// Git could not resolve its effective hook directory.
     Git(GitError),
 }
@@ -790,7 +821,7 @@ enum HookInstallationError {
 impl Display for HookInstallationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "managed hook installation failed: {error}"),
+            Self::Io(error) => error.fmt(formatter),
             Self::Git(error) => write!(formatter, "managed hook path resolution failed: {error}"),
         }
     }
@@ -798,8 +829,8 @@ impl Display for HookInstallationError {
 
 impl std::error::Error for HookInstallationError {}
 
-impl From<std::io::Error> for HookInstallationError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+impl From<FileOperationError> for HookInstallationError {
+    fn from(error: FileOperationError) -> Self { Self::Io(error) }
 }
 
 impl From<GitError> for HookInstallationError {
@@ -828,6 +859,59 @@ mod tests {
     use super::REFERENCE_TRANSACTION_HOOK;
     use super::install_managed_hook;
     use super::reference_transaction_script;
+
+    #[test]
+    fn hook_errors_name_the_operation_path_and_cause() {
+        for (operation, expected) in [
+            (
+                super::CREATE_HOOK_DIRECTORY,
+                "Cannot create the hook directory at /hooks/file: denied",
+            ),
+            (
+                super::READ_HOOK,
+                "Cannot read the hook file at /hooks/file: denied",
+            ),
+            (
+                super::INSPECT_HOOK,
+                "Cannot inspect the hook permissions at /hooks/file: denied",
+            ),
+            (
+                super::SET_HOOK,
+                "Cannot set the hook permissions at /hooks/file: denied",
+            ),
+            (
+                super::CREATE_REPLACEMENT,
+                "Cannot create the temporary hook file at /hooks/file: denied",
+            ),
+            (
+                super::WRITE_REPLACEMENT,
+                "Cannot write the temporary hook file at /hooks/file: denied",
+            ),
+            (
+                super::INSPECT_REPLACEMENT,
+                "Cannot inspect the temporary hook permissions at /hooks/file: denied",
+            ),
+            (
+                super::SET_REPLACEMENT,
+                "Cannot set the temporary hook permissions at /hooks/file: denied",
+            ),
+            (
+                super::SYNC_REPLACEMENT,
+                "Cannot sync the temporary hook file at /hooks/file: denied",
+            ),
+            (
+                super::REPLACE_HOOK,
+                "Cannot replace the hook file at /hooks/file: denied",
+            ),
+        ] {
+            let error = super::HookInstallationError::from(super::FileOperationError::new(
+                operation,
+                super::Path::new("/hooks/file"),
+                std::io::Error::other("denied"),
+            ));
+            assert_eq!(error.to_string(), expected);
+        }
+    }
 
     #[test]
     fn post_commit_warning_names_the_executable_and_status() -> std::io::Result<()> {

@@ -409,7 +409,10 @@ impl Display for ReferenceTransactionInputError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::StandardInputUnreadable(error) => {
-                write!(formatter, "standard input was unreadable: {error}")
+                write!(
+                    formatter,
+                    "Cannot read the Git reference transaction from standard input: {error}"
+                )
             },
             Self::MalformedHookInput(error) => {
                 write!(formatter, "hook input was malformed: {error}")
@@ -2930,6 +2933,17 @@ mod tests {
         Unquoted,
         SingleQuoted,
         DoubleQuoted,
+    }
+
+    #[test]
+    fn standard_input_error_names_the_reference_transaction() {
+        let error = super::ReferenceTransactionInputError::StandardInputUnreadable(
+            std::io::Error::other("denied"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Cannot read the Git reference transaction from standard input: denied"
+        );
     }
 
     #[test]

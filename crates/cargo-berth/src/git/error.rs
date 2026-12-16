@@ -201,7 +201,7 @@ impl Display for GitError {
                 activity,
                 diagnostic,
             } => write!(formatter, "could not {activity}: {diagnostic}"),
-            Self::Io(error) => write!(formatter, "could not run git: {error}"),
+            Self::Io(error) => error.fmt(formatter),
             Self::CommandFailed { command, stderr } => {
                 write!(
                     formatter,
