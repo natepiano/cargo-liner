@@ -15,7 +15,9 @@ impl From<bool> for GitHubRateLimitMode {
 }
 
 impl From<GitHubRateLimitMode> for bool {
-    fn from(value: GitHubRateLimitMode) -> Self { matches!(value, GitHubRateLimitMode::Forced) }
+    fn from(github_rate_limit_mode: GitHubRateLimitMode) -> Self {
+        matches!(github_rate_limit_mode, GitHubRateLimitMode::Forced)
+    }
 }
 
 /// Developer / testing affordances. Intentionally narrow — anything here
