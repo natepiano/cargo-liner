@@ -20,6 +20,7 @@ use super::reply::NextOutcome;
 use super::reply::Note;
 use super::reply::Prerequisite;
 use super::reply::Reply;
+use super::state;
 use super::state::NextState;
 use super::sync;
 use super::sync::MainChanges;
@@ -475,8 +476,8 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
         stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
         return Ok(ExitCode::SUCCESS);
     }
-    // The answer key holds the state bytes, so the state file is read before outside reads are
-    // recorded: the adapter removes each temporary state path after its call.
+    // The key covers the state, so read it before recording outside reads.
+    // The adapter removes the temporary state file after each call.
     let state = stage_times::during!(Stage::Request, || {
         NextState::read(&request.state, &request.unit)
     })?;
@@ -505,10 +506,9 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
     Ok(code)
 }
 
-/// The key of a stored answer: the repository and ledger paths, the state bytes, the unit and the
-/// ledger revision. The state enters by its bytes, because the adapter writes the same state to a
-/// new temporary path on each call. A ledger without a revision or a state that cannot be read
-/// gives no key, because no stored answer can prove that its inputs did not change.
+/// The key covers the repository and ledger paths, the selection state, the unit, and the ledger
+/// revision. The state file path changes on each call. A missing revision or an unreadable state
+/// prevents recall.
 enum AnswerKey {
     Keyed(String),
     Unkeyed,
@@ -517,7 +517,7 @@ enum AnswerKey {
 /// The digest of the state file, read once per request so that the recall key and the stored key
 /// name the same bytes.
 enum StateBytes {
-    /// The digest of the file, or none when the file does not exist.
+    /// The digest of the selection state, or none when the file does not exist.
     Read(Option<[u8; 32]>),
     Unreadable,
 }
@@ -525,7 +525,8 @@ enum StateBytes {
 impl StateBytes {
     fn read(request: &UnitRequest) -> Self {
         match std::fs::read(&request.state) {
-            Ok(bytes) => Self::Read(Some(Sha256::digest(&bytes).into())),
+            Ok(bytes) => state::answer_digest(&bytes)
+                .map_or(Self::Unreadable, |digest| Self::Read(Some(digest))),
             Err(error) if error.kind() == ErrorKind::NotFound => Self::Read(None),
             Err(_) => Self::Unreadable,
         }
@@ -573,5 +574,103 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
             );
             ExitCode::FAILURE
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+
+    use cargo_berth_test_support::fixture_tempdir;
+    use serde_json::Value;
+    use serde_json::json;
+
+    use super::AnswerKey;
+    use super::LedgerRevision;
+    use super::StateBytes;
+    use super::UnitRequest;
+
+    fn answer_key(
+        first: &[(&str, &str)],
+        second: &[(&str, &str)],
+    ) -> Result<String, Box<dyn Error>> {
+        let folder = fixture_tempdir("cargo-style-answer-key-");
+        let request = UnitRequest {
+            repo:   "repo".into(),
+            ledger: "ledger.sqlite".into(),
+            unit:   "style".to_owned(),
+            state:  folder.path().join("state.json"),
+        };
+        let state = json!({
+            "schema": super::SCHEMA,
+            "unit": {"staff_id": "style", "name": "style", "branch": "style/main"},
+            "branch_point": "main",
+            "families": [],
+            "first_files": [],
+            "family_pilot_scopes": {},
+            "board": board(first),
+            "second_board": board(second),
+            "unit_file_holders": {},
+            "open_tickets": 1,
+            "worktree": "worktree",
+            "mechanical_rules": [],
+        });
+        fs::write(&request.state, serde_json::to_vec(&state)?)?;
+        match AnswerKey::new(
+            &request,
+            &StateBytes::read(&request),
+            &LedgerRevision::Revision(1),
+        ) {
+            AnswerKey::Keyed(key) => Ok(key),
+            AnswerKey::Unkeyed => Err("the refill state has no answer key".into()),
+        }
+    }
+
+    fn board(reservations: &[(&str, &str)]) -> Value {
+        let reservations: Vec<_> = reservations
+            .iter()
+            .map(|(path, status)| json!({"scopes": [path], "edit_blocking_status": status}))
+            .collect();
+        json!({"status": "available", "reservations": reservations})
+    }
+
+    #[test]
+    fn answer_key_ignores_clear_board_reservations() -> Result<(), Box<dyn Error>> {
+        let blocked = [("src/held.rs", "blocking")];
+        let with_clear = [("src/held.rs", "blocking"), ("src/released.rs", "clear")];
+
+        let original = answer_key(&blocked, &blocked)?;
+        assert_eq!(
+            original,
+            answer_key(&with_clear, &blocked)?,
+            "a clear reservation on the first board keeps the answer key"
+        );
+        assert_eq!(
+            original,
+            answer_key(&blocked, &with_clear)?,
+            "a clear reservation on the refreshed board keeps the answer key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn answer_key_changes_with_blocking_board_reservations() -> Result<(), Box<dyn Error>> {
+        let clear = [("src/held.rs", "clear")];
+        let blocked = [("src/held.rs", "blocking")];
+        let moved = [("src/other.rs", "blocking")];
+
+        let original = answer_key(&blocked, &blocked)?;
+        assert_ne!(
+            original,
+            answer_key(&clear, &blocked)?,
+            "releasing a blocked path changes the answer key"
+        );
+        assert_ne!(
+            original,
+            answer_key(&blocked, &moved)?,
+            "moving a blocked path on the refreshed board changes the answer key"
+        );
+        Ok(())
     }
 }

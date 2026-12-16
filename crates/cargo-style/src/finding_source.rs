@@ -1613,11 +1613,11 @@ pub(crate) fn git_text<'a>(
 mod tests {
     use std::env;
     use std::error::Error;
-    use std::ffi::OsStr;
     use std::fs;
-    use std::os::unix::ffi::OsStrExt as _;
+    use std::process::Stdio;
 
     use cargo_berth_test_support::FixtureCommand;
+    use cargo_berth_test_support::TestProcessGroup;
     use cargo_berth_test_support::fixture_tempdir;
 
     use super::*;
@@ -1797,11 +1797,31 @@ mod tests {
         let directory = fixture_tempdir("cargo-style-history-text-");
         let repo = directory.path();
         let synced = initialize_history(repo)?;
-        fs::write(
-            repo.join(OsStr::from_bytes(b"non_utf8_\xff.rs")),
-            "fn new_file() {}\n",
+        let blob = history_git_input(
+            repo,
+            ["hash-object", "-w", "--stdin"],
+            b"fn new_file() {}\n",
         )?;
-        let pushed = commit_history(repo)?;
+        // Put the byte path directly in Git's index so the filesystem does not have to accept it.
+        let mut entry = format!("100644 {blob}\t").into_bytes();
+        entry.extend_from_slice(b"non_utf8_\xff.rs\0");
+        let _ = history_git_input(repo, ["update-index", "-z", "--index-info"], &entry)?;
+        let tree = history_git(repo, ["write-tree"])?;
+        let pushed = history_git(
+            repo,
+            [
+                "-c",
+                "user.name=History fixture",
+                "-c",
+                "user.email=history@example.invalid",
+                "commit-tree",
+                &tree,
+                "-p",
+                &synced,
+                "-m",
+                "Add a non-UTF-8 path",
+            ],
+        )?;
 
         let source = FindingSource::open(repo)?;
         assert!(matches!(
@@ -1847,12 +1867,25 @@ mod tests {
     }
 
     fn history_git<const N: usize>(repo: &Path, args: [&str; N]) -> Result<String, Box<dyn Error>> {
-        let output = FixtureCommand::new("git")
-            .current_dir(repo)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(args)
-            .output()?;
+        history_git_input(repo, args, &[])
+    }
+
+    fn history_git_input<const N: usize>(
+        repo: &Path,
+        args: [&str; N],
+        input: &[u8],
+    ) -> Result<String, Box<dyn Error>> {
+        let output = TestProcessGroup::spawn(
+            FixtureCommand::new("git")
+                .current_dir(repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?
+        .output_with_input(input)?;
         assert!(
             output.status.success(),
             "git {args:?}: {}",
