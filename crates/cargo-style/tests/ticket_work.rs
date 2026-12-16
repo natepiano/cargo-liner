@@ -168,3 +168,122 @@ fn gate_checks_coverage_ancestry_and_limits_reference_edits() -> TestResult<()> 
     );
     Ok(())
 }
+
+#[test]
+fn checkpoint_stops_on_failure_or_drift_and_prepares_only_verified_paths() -> TestResult<()> {
+    let repository = fixture_tempdir("cargo-style-checkpoint-");
+    let repo = repository.path();
+    git(repo, &["init", "--quiet"])?;
+    git(repo, &["config", "user.name", "Fixture"])?;
+    git(repo, &["config", "user.email", "fixture@example.invalid"])?;
+    git(
+        repo,
+        &["commit", "--allow-empty", "-qm", "Start the ticket"],
+    )?;
+    let parent = git(repo, &["rev-parse", "HEAD"])?;
+    write_package(repo, "lib", "package")?;
+    git(repo, &["add", "."])?;
+    git(repo, &["commit", "-qm", "Add the manifest"])?;
+    let snapshot = git(repo, &["rev-parse", "HEAD"])?;
+    let tree = git(repo, &["rev-parse", concat!("HEAD^{", "tree}")])?;
+    git(repo, &["update-ref", "HEAD", &parent, &snapshot])?;
+    let mut request = json!({
+        "operation":"checkpoint", "parent":parent, "view":{"kind":"worktree"},
+        "verification":{"repo":repo, "snapshot":snapshot, "crate":"lib", "changed":[]},
+        "progress":{"stage":"gate"}
+    });
+    assert_eq!(
+        ticket_work(&request)?,
+        json!({"next":"gate", "source_base":""})
+    );
+    request["progress"] = json!({"stage":"verify", "gate_status":2, "completed":[]});
+    assert_eq!(ticket_work(&request)?, json!({"next":"failed", "status":2}));
+    request["progress"]["gate_status"] = json!(0);
+    let steps = verify_plan(repo, &snapshot, &[])?;
+    let mut completed = Vec::new();
+    for step in steps["steps"].as_array().ok_or("missing steps")? {
+        assert_eq!(
+            ticket_work(&request)?,
+            json!({"next":"verify", "step":step})
+        );
+        completed.push(json!({"step":step, "status":0, "tree":tree}));
+        request["progress"]["completed"] = json!(completed);
+    }
+    assert_eq!(
+        ticket_work(&request)?,
+        json!({"next":"doc", "read_tree":snapshot})
+    );
+    request["progress"]["documentation"] = json!({"status":0, "current":snapshot});
+    let plan = ticket_work(&request)?;
+    assert_eq!(plan["next"], "prepare");
+    assert_eq!(plan["paths"], json!(["lib/Cargo.toml"]));
+    assert_eq!(plan["tree"], tree);
+    request["view"] = json!({"kind":"isolated", "paths":["lib/Cargo.toml", "reserved.rs"]});
+    assert_eq!(
+        ticket_work(&request)?["paths"],
+        json!(["lib/Cargo.toml", "reserved.rs"])
+    );
+    request["progress"]["documentation"]["current"] = json!(parent);
+    assert_eq!(ticket_work(&request)?["next"], "repeat");
+    request["progress"]["documentation"]["current"] = json!(snapshot);
+    git(repo, &["update-ref", "HEAD", &snapshot, &parent])?;
+    assert_eq!(ticket_work(&request)?["next"], "repeat");
+    request["progress"]["completed"][0]["tree"] = json!("different");
+    assert_eq!(
+        ticket_work(&request)?["reason"],
+        "tree changed during verification"
+    );
+    request["progress"]["completed"][0]["status"] = json!(42);
+    assert_eq!(
+        ticket_work(&request)?,
+        json!({"next":"failed", "status":42})
+    );
+    Ok(())
+}
+
+#[test]
+fn recovery_resumes_after_the_ref_moves_and_requires_release_before_cleanup() -> TestResult<()> {
+    let mut request = json!({
+        "operation":"recover", "head":"before", "parent":"before",
+        "commit":"after", "reservation":"active"
+    });
+    assert_eq!(
+        ticket_work(&request)?["operations"],
+        json!([
+            "move_head",
+            "update_index",
+            "mark_committed",
+            "checkpoint",
+            "release",
+            "require_released",
+            "delete_publication_ref",
+            "finish"
+        ])
+    );
+    request["head"] = json!("after");
+    request["reservation"] = json!("pending");
+    assert_eq!(
+        ticket_work(&request)?["operations"],
+        json!([
+            "update_index",
+            "checkpoint",
+            "release",
+            "require_released",
+            "delete_publication_ref",
+            "finish"
+        ])
+    );
+    request["reservation"] = json!("released");
+    assert_eq!(
+        ticket_work(&request)?["operations"],
+        json!([
+            "update_index",
+            "checkpoint",
+            "delete_publication_ref",
+            "finish"
+        ])
+    );
+    request["head"] = json!("unrelated");
+    assert_eq!(ticket_work(&request)?, json!({"next":"refuse"}));
+    Ok(())
+}
