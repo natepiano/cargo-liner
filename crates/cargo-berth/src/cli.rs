@@ -1786,11 +1786,10 @@ fn execute_identity_command() -> OutputEnvelope {
         Ok(ledger) => ledger,
         Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
     };
-    ledger
-        .remove_current_session_mapping()
-        .map_or_else(identity_transaction_error, |removal| {
-            OutputEnvelope::current_session_mapping_removed(removal, worktree.repository_root())
-        })
+    ledger.remove_current_session_mapping().map_or_else(
+        identity_transaction_error,
+        OutputEnvelope::current_session_mapping_removed,
+    )
 }
 
 fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {

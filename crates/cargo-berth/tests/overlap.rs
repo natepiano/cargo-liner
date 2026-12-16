@@ -5,6 +5,9 @@
 
 //! Behavior tests for overlap.
 
+#[path = "support/identity_refusals.rs"]
+mod identity_refusals;
+
 #[path = "support/overlap_fixtures.rs"]
 mod overlap_fixtures;
 use overlap_fixtures::AFirstTouchHolderBlockNamesTheVerbsThatClearItState;
@@ -1168,12 +1171,9 @@ fn no_session_with_two_eligible_reservations_reports_ambiguity_without_mutation(
         .map(|id| format!("`{id}` (no session)"))
         .collect::<Vec<_>>()
         .join(", ");
-    assert!(
-        envelope["message"]
-            .as_str()
-            .is_some_and(|message| message.starts_with(&format!(
-                "No session names one phase's reservation among {candidates}. Start work with "
-            )))
+    assert_eq!(
+        envelope["message"],
+        identity_refusals::ambiguous_first_touch_message(repository.path(), &candidates)
     );
     assert_eq!(envelope["reservations"], expected_candidates);
     assert_eq!(envelope["blocked_by"], serde_json::json!([]));
@@ -1230,12 +1230,9 @@ fn ambiguous_phase_refusal_names_each_candidates_session() {
         .join(", ");
     assert_eq!(refused.status.code(), Some(1), "{envelope:#}");
     assert_eq!(envelope["status"], "ambiguous_active_run_reservations");
-    assert!(
-        envelope["message"]
-            .as_str()
-            .is_some_and(|message| message.starts_with(&format!(
-                "No session names one phase's reservation among {candidates}. Start work with "
-            )))
+    assert_eq!(
+        envelope["message"],
+        identity_refusals::ambiguous_first_touch_message(root, &candidates)
     );
     assert!(
         !envelope["message"]
@@ -1328,12 +1325,9 @@ fn ambiguous_refusal_does_not_claim_no_sessions_when_the_index_is_unreadable() {
             envelope["payload"]["data"]["candidate_reservation_ids"],
             serde_json::json!(candidates)
         );
-        assert!(
-            envelope["message"]
-                .as_str()
-                .is_some_and(|message| message.starts_with(&format!(
-                    "No session names one phase's reservation among {labels}. Start work with "
-                )))
+        assert_eq!(
+            envelope["message"],
+            identity_refusals::ambiguous_first_touch_message(root, &labels)
         );
         let detail = envelope["presentation"]["blocks"][0]["detail"]
             .as_str()

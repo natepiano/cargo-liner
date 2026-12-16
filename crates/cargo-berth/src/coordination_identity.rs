@@ -699,18 +699,11 @@ impl Display for CoordinationIdentityRejection {
                 coordination_run_id,
                 reservation_id,
                 recovery_actions,
-            } => {
-                let root = recovery_actions
-                    .0
-                    .first()
-                    .map(|action| action.command().1.as_ref());
-                let work_start = work_start_command(root);
-                write!(
-                    formatter,
-                    "Harness session mapping points to inactive reservation {reservation_id} for coordination run {coordination_run_id}. If the mapped work has finished or the user abandoned it, only the user can clear the mapping with {}. Start work with `{work_start}`. Then retry the rejected command. For a managed hook, retry the original Git command. No reservation or edit decision changed.",
-                    recovery_actions.render()
-                )
-            },
+            } => write!(
+                formatter,
+                "Harness session mapping points to inactive reservation {reservation_id} for coordination run {coordination_run_id}. Clear the mapping only for finished or abandoned work. In the same session, run {}. Then retry the original command. No reservation or edit decision changed.",
+                recovery_actions.render()
+            ),
             Self::StaleMarkerRun {
                 coordination_run_id,
                 issuing_root,

@@ -1282,8 +1282,8 @@ fn stale_session_recovery_preserves_the_frozen_corpus_text() -> TestResult {
     assert!(refusal.contains(STALE_SESSION_REJECTION_KIND));
     assert!(refusal.contains("identity"));
     assert!(refusal.contains("clear-session"));
-    assert!(refusal.contains("If the mapped work has finished or the user abandoned it"));
-    assert!(refusal.contains("phase_reservation.py claim"));
+    assert!(refusal.contains("Clear the mapping only for finished or abandoned work."));
+    assert!(refusal.contains("In the same session, run"));
     assert!(!refusal.contains("CARGO_BERTH_SESSION_ID"));
     assert!(
         refusal.starts_with(COORDINATION_IDENTITY_EDIT_SUMMARY),

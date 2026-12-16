@@ -5,6 +5,9 @@
 
 //! Behavior tests for gate.
 
+#[path = "support/identity_refusals.rs"]
+mod identity_refusals;
+
 #[path = "support/gate_fixtures.rs"]
 mod gate_fixtures;
 
@@ -3787,12 +3790,9 @@ fn session_mapping_selects_its_reservation_while_marker_only_check_is_ambiguous(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    assert!(
-        marker_envelope["message"]
-            .as_str()
-            .is_some_and(|message| message.starts_with(&format!(
-                "No session names one phase's reservation among {candidates}. Start work with "
-            )))
+    assert_eq!(
+        marker_envelope["message"],
+        identity_refusals::ambiguous_first_touch_message(repository.path(), &candidates)
     );
     assert_eq!(
         marker_envelope["payload"]["data"]["candidate_reservation_ids"],

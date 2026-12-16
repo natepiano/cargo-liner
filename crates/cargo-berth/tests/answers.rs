@@ -2729,17 +2729,14 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
     assert!(run_berth(second_root, ["board", "--json"]).status.success());
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
 
-    let rejected = run_berth_with_session(
-        second_root,
-        &[
-            "claim",
-            "file:new.txt",
-            "--why",
-            "protect a new file",
-            "--json",
-        ],
-        session_id,
-    );
+    let arguments = [
+        "claim",
+        "file:new.txt",
+        "--why",
+        "protect a new file",
+        "--json",
+    ];
+    let rejected = run_berth_with_session(second_root, &arguments, session_id);
     let rejected_envelope = json_output(&rejected);
 
     assert_eq!(rejected.status.code(), Some(5));
@@ -2752,6 +2749,16 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
         rejected_envelope["payload"]["data"]["recovery_actions"][0]["argv"],
         serde_json::json!(["cargo-berth", "identity", "clear-session", "--json"])
     );
+    let message = rejected_envelope["message"]
+        .as_str()
+        .expect("refusal message");
+    assert!(message.contains("Clear the mapping only for finished or abandoned work."));
+    let command = message.split('`').nth(1).expect("printed clear command");
+    let result = run_printed_berth(second_root, command, Some(session_id));
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(json_output(&result)["status"], "session_mapping_cleared");
+    let retried = run_berth_with_session(second_root, &arguments, session_id);
+    assert!(retried.status.success(), "{retried:?}");
 }
 
 fn assert_foreign_claim_session_rejection(repository: &TempDir, second_root: &Path) {
@@ -2900,7 +2907,9 @@ fn identity_clear_session_removes_only_the_current_mapping() {
     assert!(
         unavailable_envelope["message"]
             .as_str()
-            .is_some_and(|message| message.contains("phase_reservation.py claim"))
+            .is_some_and(|message| message.contains(
+                "In the session that selected the finished or abandoned work, run `cargo-berth identity clear-session --json`."
+            ))
     );
 }
 
