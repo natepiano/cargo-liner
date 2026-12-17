@@ -28,43 +28,18 @@
 
 ### Phase 1 — In-place writes in the config watcher tests are one write call  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** The two config watcher tests that write the file in place cannot see a half-written file, so each passes on every run on the Mac and on Linux.
-
-**Spec:**
-
-Cause (bug I504): `std::fs::write` opens the file with `O_TRUNC`, then writes. The truncate is its own vnode change, so kqueue wakes the watcher before the write. When the watcher reads between the two calls, it reads an empty file. An empty file parses as the default config, so the watcher sends `Valid(Clear)`, not `Valid(Strong)`. The assert at `word_click_tests.rs:937` then fails. `config_watcher_reports_each_atomic_replacement_and_a_later_in_place_write` has the same race, but it writes `clear`, the default, so the wrong update matches by chance.
-
-Repair:
-
-1. Add one test helper beside `replace_emphasis` (`word_click_tests.rs:858`):
-
-   ```rust
-   /// Rewrites the emphasis in place with one write call and no truncate, so a watcher
-   /// reads either the old text or the new text, never an empty or partial file.
-   fn overwrite_emphasis(path: &Path, value: &str) -> TestResult
-   ```
-
-   - Build the same text as `replace_emphasis`: `"[word_highlight]\nemphasis = '{value}'\n"`.
-   - Read the current length with `std::fs::metadata(path)?.len()`. Return an error that names both lengths when the new text has a different length. Equal length makes a truncate unnecessary.
-   - Open with `OpenOptions::new().write(true).open(path)` (no `truncate`, no `create`), then call `std::os::unix::fs::FileExt::write_at(&file, bytes, 0)` once. Return an error when it writes fewer bytes than the text. Do not use `write_all`: it can loop into several calls.
-   - POSIX makes one `write` on a regular file atomic for a `read` on the same file, so the reader sees all or none of it.
-2. `config_watcher_rearms_after_its_symlink_target_returns`: replace the `std::fs::write` at :936 with `overwrite_emphasis(&config.target, "strong")?`. `subtle` and `strong` have the same length.
-3. `config_watcher_reports_each_atomic_replacement_and_a_later_in_place_write`: the file holds `subtle` or `strong` after `check_config_replacements` (`CONFIG_REPLACEMENTS` decides which). Replace the `std::fs::write` at :897 with `overwrite_emphasis` to the other value of the same length, and assert that value. `clear` has a different length, so it cannot be the in-place value. Choose the value from the last replacement in code (the cycle in `check_config_replacements`), or make `check_config_replacements` return the last emphasis it wrote. Keep the step text that names the in-place write.
-4. Do not change any other test or any file under `config_watch/`.
+- Cause of bug I504: `std::fs::write` truncates the file, then writes. kqueue wakes the watcher on the truncate. A read between the two calls sees an empty file, which parses as the default emphasis `Clear`.
+- `overwrite_emphasis(path: &Path, value: &str) -> TestResult` rewrites the emphasis in place with one `FileExt::write_at` call and no truncate. It returns an error when the new text length differs from the file length, or when the write is short.
+- `EMPHASIS_CYCLE` holds the strong/subtle cycle. `check_config_replacements` and the in-place step of `config_watcher_reports_each_atomic_replacement_and_a_later_in_place_write` both use it.
+- That test writes the value after the last replacement and asserts it, so an empty-file read cannot match.
+- `config_watcher_rearms_after_its_symlink_target_returns` writes `strong` with `overwrite_emphasis`.
+- The watcher code under `config_watch/` is unchanged.
 
 **Files:**
-- `crates/cargo-handler/src/render/word_click_tests.rs` — add `overwrite_emphasis`; use it for the two in-place writes.
+- `crates/cargo-handler/src/render/word_click_tests.rs` — `overwrite_emphasis`, `EMPHASIS_CYCLE`, and the two in-place watcher tests.
 
-**Workers:** 1 writer; one file, nothing splits.
-- `impl` — `crates/cargo-handler/src/render/word_click_tests.rs`
+**Gotchas:** A test in-place write must keep the text length equal. `clear` has a different length from `strong` and `subtle`, so it cannot be an in-place value.
 
-**State:** none
-
-**Constraints from prior phases:** none.
-
-**Acceptance gate:**
-- `bash ~/.claude/scripts/direct/verify.sh lint cargo-handler`
-- `bash ~/.claude/scripts/direct/verify.sh test cargo-handler` on natedev.
-- The same suite on the Mac through the build queue, with `config_watcher_rearms_after_its_symlink_target_returns` and `config_watcher_reports_each_atomic_replacement_and_a_later_in_place_write` passing.
+**Ruled out:** A wait, sleep or retry in the test. A watcher change: an editor's truncating save shows the default for one update, which is correct for an empty file.
