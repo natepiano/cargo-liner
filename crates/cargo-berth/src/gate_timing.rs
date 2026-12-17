@@ -20,6 +20,9 @@ pub(crate) enum GateStep {
     Reconciliation,
     JournalWrite,
     ProjectionPublication,
+    CheckpointLoad,
+    JournalRead,
+    RecordDecode,
 }
 
 struct GateTiming {
@@ -47,7 +50,19 @@ impl GateTiming {
             GateStep::Reconciliation,
             GateStep::JournalWrite,
             GateStep::ProjectionPublication,
+            GateStep::CheckpointLoad,
+            GateStep::JournalRead,
+            GateStep::RecordDecode,
         ];
+        let replay = [
+            GateStep::CheckpointLoad,
+            GateStep::JournalRead,
+            GateStep::RecordDecode,
+        ]
+        .iter()
+        .filter_map(|step| elapsed.get(step))
+        .sum::<Duration>();
+        *elapsed.entry(GateStep::JournalReplay).or_default() += replay;
         let times = steps.map(|step| {
             let duration = elapsed.get(&step).copied().unwrap_or_default();
             format!("{step:?}={}", duration.as_micros())

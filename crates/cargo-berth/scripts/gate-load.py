@@ -75,20 +75,32 @@ def reproduce(root, args):
     pin = ["taskset", "-c", args.cpus]
     command = [*pin, args.binary, "__reference-transaction", "prepared", "refs/heads/main"]
     print(os.uname().nodename, args, flush=True)
+    # Seed the checkpoint with a complete replay. The renewal leaves a short tail.
+    run(args.binary, "renew", reservation)
+    checkpoint = ledger / "replay-checkpoint.json"
+    with checkpoint.open() as stream:
+        print("Seed", stream.readline().strip(), flush=True)
+    env["CARGO_BERTH_GATE_TIMINGS"] = "1"
     workers = []
     try:
         for _ in range(args.workers):
             workers.append(subprocess.Popen([*pin, "yes"], cwd=root, env=env,
                                             stdout=subprocess.DEVNULL))
-        for number in range(1, 4):
-            # Each measured run starts with the same full replay.
-            (ledger / "replay-checkpoint.json").unlink(missing_ok=True)
-            print("run", number, "load", os.getloadavg(), flush=True)
-            result = subprocess.run(command, cwd=root, env=env, input=update,
-                                    text=True, capture_output=True)
-            print(result.returncode, result.stderr, flush=True)
-            if "total deadline" not in result.stderr or "Gate times" not in result.stderr:
-                raise RuntimeError("Expected a deadline refusal with timings")
+        for state in ("valid", "missing"):
+            for number in range(1, 4):
+                if state == "missing":
+                    checkpoint.unlink(missing_ok=True)
+                print(state, number, "load", os.getloadavg(), flush=True)
+                result = subprocess.run(command, cwd=root, env=env, input=update,
+                                        text=True, capture_output=True)
+                print(result.returncode, result.stderr, flush=True)
+                if "Gate times" not in result.stderr:
+                    raise RuntimeError("Missing gate timings")
+                if args.baseline and "total deadline" in result.stderr:
+                    continue
+                result.check_returncode()
+                if not checkpoint.exists():
+                    raise RuntimeError("The gate did not publish a checkpoint")
     finally:
         for worker in workers:
             worker.terminate()
@@ -102,6 +114,7 @@ def reproduce(root, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--baseline", action="store_true", help="Accept deadline refusals")
     parser.add_argument("--cpus", default="0,1")
     parser.add_argument("--workers", type=int, default=24)
     parser.add_argument("--depth", type=int, default=5000)

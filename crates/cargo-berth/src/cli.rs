@@ -37,6 +37,7 @@ use crate::answer::PermissiveOverlapAuthorizationRequest;
 use crate::answer::SequencedBlocker;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
+use crate::constants::GATE_TIMINGS_ENVIRONMENT;
 use crate::constants::OVERLAP_WHY_ARGUMENT;
 use crate::constants::OVERLAP_WHY_ARGUMENT_ID;
 use crate::constants::OVERLAP_WHY_VALUE_NAME;
@@ -2181,6 +2182,9 @@ fn run_reference_transaction(
             "cargo-berth trunk gate stopped after reporting its decision. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
         ));
         return BerthExit::LedgerUnreadable.into();
+    }
+    if env::var_os(GATE_TIMINGS_ENVIRONMENT).is_some() {
+        write_reference_transaction_diagnostic(format_args!("{}", gate_timing::report()));
     }
     schedule_managed_hook_refresh_after_trunk_deletion(
         &invocation_directory,
