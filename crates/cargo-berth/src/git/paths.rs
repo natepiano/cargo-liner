@@ -1259,7 +1259,7 @@ mod tests {
     use super::merge_conflict_paths;
     use super::require_checkpoint_ancestry;
     use super::unlanded_commit_paths_fit;
-    use crate::git::command_fixture;
+    use crate::git;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1285,7 +1285,7 @@ mod tests {
             (b"".as_slice(), "no version"),
             (b"git version bad".as_slice(), r#"an invalid version "bad""#),
         ] {
-            let reply = command_fixture(root, "--version", 0, bytes, b"")?;
+            let reply = git::command_fixture(root, "--version", 0, bytes, b"")?;
             assert_eq!(
                 diagnostic(super::check_version(root, &reply))?,
                 format!(
@@ -1297,7 +1297,7 @@ mod tests {
             (b"bad".as_slice(), "omitted the final path terminator"),
             (b"\0".as_slice(), "returned an empty path"),
         ] {
-            let reply = command_fixture(root, "diff-tree", 0, bytes, b"")?;
+            let reply = git::command_fixture(root, "diff-tree", 0, bytes, b"")?;
             assert_eq!(
                 diagnostic(super::tree_changes("A and B", &reply))?,
                 format!(
@@ -1305,7 +1305,7 @@ mod tests {
                 )
             );
         }
-        let reply = command_fixture(root, "merge-base", 0, b"", b"")?;
+        let reply = git::command_fixture(root, "merge-base", 0, b"", b"")?;
         let step = CheckpointEvidenceStep::MergeBases {
             holder: ReservationId::new(),
         };
@@ -1313,7 +1313,7 @@ mod tests {
             diagnostic(super::decode_bases(step, "A and B", reply))?,
             "Cannot read the merge bases of A and B: git merge-base at /repo returned no commit"
         );
-        let reply = command_fixture(root, "merge-base", 0, b"\xff", b"")?;
+        let reply = git::command_fixture(root, "merge-base", 0, b"\xff", b"")?;
         let cause = String::from_utf8(reply.output.stdout.clone())
             .err()
             .ok_or("expected invalid bytes")?;
@@ -1323,7 +1323,7 @@ mod tests {
                 "Cannot read the merge bases of A and B: git merge-base at /repo returned {cause}"
             )
         );
-        let reply = command_fixture(root, "rev-parse", 0, b"bad", b"")?;
+        let reply = git::command_fixture(root, "rev-parse", 0, b"bad", b"")?;
         assert_eq!(
             diagnostic(super::read_object_id(
                 CheckpointEvidenceStep::InheritedTree,

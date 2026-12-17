@@ -863,8 +863,8 @@ mod tests {
 
     use super::WorktreeEnrollmentFailureReason;
     use super::check_enrollment_operation;
+    use crate::git;
     use crate::git::GitError;
-    use crate::git::command_fixture;
     use crate::ledger::WorktreeContext;
 
     #[test]
@@ -885,7 +885,7 @@ mod tests {
                 "git merge-base at /repo: invalid lowercase full git object identifier: bad",
             ),
         ] {
-            let reply = command_fixture(root, "merge-base", code, b"bad", b"denied")?;
+            let reply = git::command_fixture(root, "merge-base", code, b"bad", b"denied")?;
             let failure = super::enrollment_merge_base(root, reply)
                 .err()
                 .ok_or("expected a merge failure")?;

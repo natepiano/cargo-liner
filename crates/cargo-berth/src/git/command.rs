@@ -73,7 +73,7 @@ pub(super) enum GitHookExecutionPolicy {
 }
 
 /// Whether a git invocation left a complete process output available.
-pub(crate) enum GitCommandOutputAvailability {
+pub(super) enum GitCommandOutputAvailability {
     /// The process ran to completion, including a possible non-zero exit status.
     Available(Output),
     /// No process output exists; the invocation returned this I/O error instead.

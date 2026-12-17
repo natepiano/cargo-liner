@@ -340,14 +340,16 @@ impl OperationObjectReader {
     /// Resolve one commit expression through this operation's existing child.
     pub(crate) fn commit(&self, expression: &str) -> Result<GitObjectId, GitError> {
         let resolutions = self.resolve(&[expression.to_owned()])?;
-        match resolutions.into_iter().next() {
-            Some(resolution) => resolution.required(self.root(), expression),
-            None => Err(GitError::InvalidBatchObjectCount {
-                root:     self.repository_root.clone(),
-                expected: 1,
-                actual:   0,
-            }),
-        }
+        resolutions.into_iter().next().map_or_else(
+            || {
+                Err(GitError::InvalidBatchObjectCount {
+                    root:     self.repository_root.clone(),
+                    expected: 1,
+                    actual:   0,
+                })
+            },
+            |resolution| resolution.required(self.root(), expression),
+        )
     }
 
     pub(super) fn commit_availability(
