@@ -386,7 +386,7 @@ mod tests {
     #[test]
     fn integration_timeout_names_the_lock() {
         let id = ReservationId::new();
-        let failure = super::LedgerTransactionError::LockContention("/ledger/mutation.lock".into());
+        let failure = LedgerTransactionError::LockContention("/ledger/mutation.lock".into());
         let output = gate_error(
             id,
             Path::new("/ledger/journal.ndjson"),
