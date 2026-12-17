@@ -29,9 +29,9 @@ use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::process::WaitId;
 
-pub(super) use super::constants::GIT_BINARY;
-pub(crate) use super::constants::GIT_DIR_PREFIX;
-pub(super) use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
+pub(super) use super::constants::git_arguments::GIT_BINARY;
+pub(crate) use super::constants::git_arguments::GIT_DIR_PREFIX;
+pub(super) use super::constants::git_arguments::GIT_NO_OPTIONAL_LOCKS_ARG;
 
 /// Repository history walks and hooks may need seconds on a loaded host.
 pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
