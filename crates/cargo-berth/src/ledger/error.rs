@@ -219,6 +219,10 @@ impl LedgerError {
     }
 }
 
+fn missing_locator(f: &mut Formatter<'_>, path: &Path, kind: &str) -> fmt::Result {
+    write!(f, "Worktree file {} has no {kind} locator.", path.display())
+}
+
 impl Display for LedgerError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -230,16 +234,8 @@ impl Display for LedgerError {
                 "no containing git worktree could be found for {}",
                 directory.display()
             ),
-            Self::InvalidGitDirectoryFile(path) => write!(
-                f,
-                "Worktree file {} has no valid gitdir locator.",
-                path.display()
-            ),
-            Self::InvalidCommonDirectoryFile(path) => write!(
-                f,
-                "Worktree file {} has no common directory locator.",
-                path.display(),
-            ),
+            Self::InvalidGitDirectoryFile(path) => missing_locator(f, path, "valid gitdir"),
+            Self::InvalidCommonDirectoryFile(path) => missing_locator(f, path, "common directory"),
             Self::AdministrativeDirectoryOutsideCommonGitDirectory {
                 administrative,
                 common,

@@ -143,8 +143,9 @@ impl Display for DriftFingerprintError {
                     root.display()
                 )
             },
-            Self::MalformedGitOutput(diagnostic) => formatter.write_str(diagnostic),
-            Self::Reservation(diagnostic) => formatter.write_str(diagnostic),
+            Self::MalformedGitOutput(diagnostic) | Self::Reservation(diagnostic) => {
+                formatter.write_str(diagnostic)
+            },
             Self::WorkerPanicked { activity } => {
                 write!(
                     formatter,

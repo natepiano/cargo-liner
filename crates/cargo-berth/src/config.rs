@@ -548,7 +548,7 @@ pub(crate) enum ConfigError {
         error:     std::io::Error,
     },
     /// The file contains invalid configuration.
-    FileSyntax(PathBuf, Box<ConfigError>),
+    FileSyntax(PathBuf, Box<Self>),
     /// A line was not in the supported key/value form.
     InvalidSyntax(String),
     /// The trunk diagnostic includes the source file when available.

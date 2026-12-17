@@ -432,6 +432,7 @@ pub(super) fn status_for_pathspecs(
         .map_err(|error| failure(root, "read status", error))?;
     let mut paths: BTreeMap<Vec<u8>, [u8; 2]> = BTreeMap::new();
     let mut untracked = std::collections::BTreeSet::new();
+    let rename_error = |step| failure(root, step, "rename tracking remained enabled");
     for change in changes {
         let change = change.map_err(|error| failure(root, "read status entry", error))?;
         let path = change.location().to_vec();
@@ -455,11 +456,7 @@ pub(super) fn status_for_pathspecs(
                         }
                     },
                     Change::Rewrite { .. } => {
-                        return Err(failure(
-                            root,
-                            "read index changes",
-                            "rename tracking remained enabled",
-                        ));
+                        return Err(rename_error("read index changes"));
                     },
                 };
             },
@@ -479,11 +476,7 @@ pub(super) fn status_for_pathspecs(
                     return Ok(RepositoryRead::GitRequired(GitReadRequirement::IntentToAdd));
                 },
                 Some(Summary::Renamed | Summary::Copied) => {
-                    return Err(failure(
-                        root,
-                        "read worktree changes",
-                        "rename tracking remained enabled",
-                    ));
+                    return Err(rename_error("read worktree changes"));
                 },
                 None => {},
             },
