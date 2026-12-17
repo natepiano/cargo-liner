@@ -347,3 +347,83 @@ fn widen_repairs_missing_files_and_selects_the_latest_matching_dispatch() -> Tes
     );
     Ok(())
 }
+
+fn phase_request() -> Value {
+    let pins = json!([{"rule":"names.md","blob":"a"}, {"rule":"other.md","blob":"b"}]);
+    json!({
+        "operation":"phase", "ticket":"17", "kind":"proposal", "family":"names",
+        "files":["src.rs"],
+        "selected":{
+            "rule_texts":pins, "review_scope":"production",
+            "held_findings":[{"finding_id":"first","kind":"rename","path":"src.rs","line":1}],
+            "waived_findings":[{"finding_id":"second","kind":"rename","path":"lib.rs","line":2}]
+        },
+        "current":{
+            "pins":pins, "widened":[], "saved_blobs":{"a":"a","b":"changed"},
+            "findings":{"first":{"path":"src.rs","line":1},"second":{"path":"lib.rs","line":2}}
+        },
+        "plan":"## Phases\n\n## Notes\nKeep this.\n",
+        "rendered":"### Phase 17 — 17  · status: todo\n\nNew body.\n\n"
+    })
+}
+
+#[test]
+fn phase_restores_only_todo_work_and_refuses_stale_sites_and_pins() -> TestResult<()> {
+    let mut request = phase_request();
+    let ready = ticket_work(&request)?;
+    assert_eq!(ready["restore"], json!(["b"]));
+    assert_eq!(ready["workers"], "writer");
+    assert_eq!(
+        ready["plan"],
+        "## Phases\n\n### Phase 17 — 17  · status: todo\n\nNew body.\n\n## Notes\nKeep this.\n"
+    );
+    request["plan"] = ready["plan"].clone();
+    assert_eq!(ticket_work(&request)?["plan"], Value::Null);
+    request["plan"] = json!(
+        "## Phases\n\n### Phase 17 — 17  · status: todo\nOld.\n\n### Phase 18 — 18  · status: active\nWork.\n"
+    );
+    assert_eq!(
+        ticket_work(&request)?["plan"],
+        "## Phases\n\n### Phase 17 — 17  · status: todo\n\nNew body.\n\n### Phase 18 — 18  · status: active\nWork.\n"
+    );
+    request["plan"] = json!("### Phase 17 — 17  · status: active\nKeep this.\n");
+    assert_eq!(ticket_work(&request)?["plan"], Value::Null);
+    request["plan"] = json!("## Notes\n");
+    assert_eq!(ticket_work(&request)?["next"], "missing_heading");
+    request["current"]["findings"]["second"]["line"] = json!(3);
+    assert_eq!(
+        ticket_work(&request)?,
+        json!({"next":"stale_finding","finding_id":"second"})
+    );
+    request["current"]["findings"]["first"]["path"] = json!("moved.rs");
+    assert_eq!(ticket_work(&request)?["finding_id"], "first");
+    request["current"]["pins"] =
+        json!([{"rule":"other.md","blob":"b"},{"rule":"names.md","blob":"a"}]);
+    assert_eq!(ticket_work(&request)?["next"], "stale_pins");
+    Ok(())
+}
+
+#[test]
+fn phase_selects_workers_from_the_ticket_and_the_pinned_rules() -> TestResult<()> {
+    let mut request = phase_request();
+    request["current"]["widened"] = json!(["added.rs"]);
+    assert_eq!(ticket_work(&request)?["workers"], "writer_and_tester");
+    request["current"]["widened"] = json!([]);
+    request["selected"]["held_findings"][0]["kind"] = json!("restructure");
+    assert_eq!(ticket_work(&request)?["workers"], "writer_and_tester");
+    request["selected"]["review_scope"] = json!("test-only");
+    assert_eq!(ticket_work(&request)?["workers"], "writer");
+    request["kind"] = json!("read");
+    assert_eq!(ticket_work(&request)?["workers"], "two_judges");
+    let rule = json!("rules/name-bindings-to-match-parameters.md#uncovered");
+    request["current"]["pins"][0]["rule"] = rule.clone();
+    request["selected"]["rule_texts"][0]["rule"] = rule;
+    assert_eq!(ticket_work(&request)?["workers"], "writer_and_tester");
+    request["files"] = json!(
+        (1..=13)
+            .map(|index| format!("source{index}.rs"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(ticket_work(&request)?["workers"], "two_writers");
+    Ok(())
+}

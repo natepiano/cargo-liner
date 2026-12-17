@@ -3,6 +3,7 @@
 mod checkpoint;
 mod dispatch;
 mod gate;
+mod phase;
 mod verify;
 
 use std::ffi::OsString;
@@ -17,6 +18,7 @@ use self::checkpoint::Recovery;
 use self::dispatch::Dispatch;
 use self::dispatch::Widen;
 use self::gate::GateInput;
+use self::phase::Phase;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
@@ -30,6 +32,7 @@ enum Request {
     Checkpoint(Checkpoint),
     Dispatch(Dispatch),
     GatePlan(GateInput),
+    Phase(Box<Phase>),
     Recover(Recovery),
     VerifyPlan(VerifyInput),
     Widen(Widen),
@@ -74,6 +77,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::Checkpoint(input) => reply(&input.next()?),
         Request::Dispatch(input) => reply(&input.paths()),
         Request::GatePlan(input) => reply(&input.plan()?),
+        Request::Phase(input) => reply(&input.prepare()),
         Request::Recover(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),
         Request::Widen(input) => reply(&input.plan()),
