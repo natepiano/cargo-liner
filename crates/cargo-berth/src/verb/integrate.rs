@@ -283,10 +283,9 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
                 path.display()
             ),
         ),
-        GateError::Transaction(error)
-        | GateError::Reconciliation(ReconcileError::Transaction(
-            error @ LedgerTransactionError::ProposedOrderingCycle(..),
-        )) => OutputEnvelope::transaction_error(CommandVerb::Integrate, &error),
+        GateError::Transaction(error) => {
+            OutputEnvelope::transaction_error(CommandVerb::Integrate, &error)
+        },
         GateError::CoordinationIdentity(rejection) => {
             OutputEnvelope::integration_rejected(reservation_id, rejection)
         },
@@ -303,18 +302,25 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
             OutputEnvelope::ledger_error(CommandVerb::Integrate, &LedgerError::Config(error))
         },
         GateError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Integrate, &error),
-        GateError::Reconciliation(ReconcileError::Replay(journal, error)) => {
-            OutputEnvelope::replay_failure(CommandVerb::Integrate, &journal, &error)
-        },
-        GateError::PermitReplay(error) => {
-            OutputEnvelope::forced_integration_permit_replay_failure(path, &error)
-        },
-        GateError::Reconciliation(_)
+        // Integration reports these prerequisite failures as unreadable ledger errors.
+        GateError::Reconciliation(
+            ReconcileError::RewriteSubjectChanged(_)
+            | ReconcileError::Ledger(_)
+            | ReconcileError::Transaction(
+                LedgerTransactionError::LockContention(_)
+                | LedgerTransactionError::CorrectableInput(_)
+                | LedgerTransactionError::LedgerUnreadable(_),
+            ),
+        )
         | GateError::Planning(_)
         | GateError::MissingConstraintFact(_)
         | GateError::UnsupportedSymbolicTargetUpdate(_)
         | GateError::MultipleGatedReferences(_)
         | GateError::Git(_) => OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error),
+        GateError::Reconciliation(error) => error.into_output(CommandVerb::Integrate),
+        GateError::PermitReplay(error) => {
+            OutputEnvelope::forced_integration_permit_replay_failure(path, &error)
+        },
     }
 }
 
@@ -327,6 +333,7 @@ mod tests {
     use std::path::Path;
 
     use super::GateError;
+    use super::LedgerTransactionError;
     use super::ReconcileError;
     use super::ReservationId;
     use super::gate_error;
@@ -392,6 +399,41 @@ mod tests {
                 "Timed out waiting for the ledger lock at /ledger/mutation.lock. Another cargo-berth operation is still running. Please wait for it to finish, then retry. No integration decision was made. Run cargo-berth integrate {id} again."
             )
         );
+    }
+
+    #[test]
+    fn integration_preserves_a_proposed_cycle_during_reconciliation() {
+        let before = ReservationId::new();
+        let after = ReservationId::new();
+        let failure = LedgerTransactionError::ProposedOrderingCycle(before, after);
+        let output = gate_error(
+            before,
+            Path::new("/ledger/journal.ndjson"),
+            GateError::Reconciliation(ReconcileError::Transaction(failure)),
+        );
+        let value = serde_json::to_value(output).expect("integration response should serialize");
+        assert_eq!(value["status"], "ordering_cycle");
+        assert_eq!(value["exit_code"], 2);
+        assert_eq!(
+            value["message"],
+            format!("proposed ordering edge {before} -> {after} creates a cycle")
+        );
+        assert_eq!(value["payload"]["kind"], "no_facts");
+    }
+
+    #[test]
+    fn integration_keeps_a_reconciliation_lock_failure_separate_from_a_gate_timeout() {
+        let failure = LedgerTransactionError::LockContention("/ledger/mutation.lock".into());
+        let message = format!("cargo-berth integrate failed. {failure}");
+        let output = gate_error(
+            ReservationId::new(),
+            Path::new("/ledger/journal.ndjson"),
+            GateError::Reconciliation(ReconcileError::Transaction(failure)),
+        );
+        let value = serde_json::to_value(output).expect("integration response should serialize");
+        assert_eq!(value["status"], "ledger_unreadable");
+        assert_eq!(value["exit_code"], 4);
+        assert_eq!(value["message"], message);
     }
 
     #[test]

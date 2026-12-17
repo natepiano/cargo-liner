@@ -1846,6 +1846,17 @@ pub(crate) enum CoordinationRunMarkerRetirement {
     },
 }
 
+fn ordering_cycle_message(cycle: &OrderingCycle) -> String {
+    format!("The requested ordering would create cycle {cycle}. No ordering was recorded.")
+}
+
+fn ordering_refusal_presentation(message: &str) -> EnvelopePresentation {
+    engine_result_presentation(
+        "cargo-berth did not record the requested ordering.",
+        message,
+    )
+}
+
 impl OutputEnvelope {
     /// Return the process exit status selected by the engine.
     pub(crate) const fn exit_code(&self) -> BerthExit { self.exit_code }
@@ -2262,15 +2273,7 @@ impl OutputEnvelope {
     pub(crate) fn transaction_error(verb: CommandVerb, error: &LedgerTransactionError) -> Self {
         match error {
             LedgerTransactionError::ProposedOrderingCycle(..) => {
-                let message = error.to_string();
-                let mut output = Self::invalid_input(verb, &message);
-                output.status = OutputStatus::OrderingCycle;
-                output.exit_code = BerthExit::BlockedByOrdering;
-                output.presentation = engine_result_presentation(
-                    "cargo-berth did not record the requested ordering.",
-                    &message,
-                );
-                output
+                Self::ordering_refusal(verb, error.to_string())
             },
             LedgerTransactionError::LedgerUnreadable(error) => Self::ledger_error(verb, error),
             LedgerTransactionError::LockContention(_) => Self::contention(verb, &error.to_string()),
@@ -2901,23 +2904,32 @@ impl OutputEnvelope {
         }
     }
 
-    /// Refuse a complete claim edge set using the existing ordering-cycle envelope.
-    pub(crate) fn ordering_cycle_refused(verb: CommandVerb, cycle: &OrderingCycle) -> Self {
-        let mut output = Self::invalid_input(verb, "ordering cycle");
-        output.status = OutputStatus::OrderingCycle;
-        output.exit_code = BerthExit::BlockedByOrdering;
-        output.describe_ordering_cycle(cycle);
-        output
+    /// Refuse a proposed ordering before the journal changes.
+    fn ordering_refusal(verb: CommandVerb, message: String) -> Self {
+        Self {
+            output_contract_version: OUTPUT_CONTRACT_VERSION,
+            maintenance_notice: MaintenanceNotice::None,
+            automatic_release_notices: Vec::new(),
+            verb,
+            status: OutputStatus::OrderingCycle,
+            exit_code: BerthExit::BlockedByOrdering,
+            reservations: Vec::new(),
+            blocked_by: Vec::new(),
+            presentation: ordering_refusal_presentation(&message),
+            message,
+            payload: OutputPayload::from_facts(OutputFacts::NoFacts),
+        }
     }
 
-    /// Describe the closed traversal without extending the output schema.
+    /// Refuse all the proposed claim edges together.
+    pub(crate) fn ordering_cycle_refused(verb: CommandVerb, cycle: &OrderingCycle) -> Self {
+        Self::ordering_refusal(verb, ordering_cycle_message(cycle))
+    }
+
+    /// Keep the sequence payload and describe the closed traversal.
     pub(crate) fn describe_ordering_cycle(&mut self, cycle: &OrderingCycle) {
-        self.message =
-            format!("The requested ordering would create cycle {cycle}. No ordering was recorded.");
-        self.presentation = engine_result_presentation(
-            "cargo-berth did not record the requested ordering.",
-            &self.message,
-        );
+        self.message = ordering_cycle_message(cycle);
+        self.presentation = ordering_refusal_presentation(&self.message);
     }
 
     /// Build a locked semantic rejection for a requested ordering edge.
