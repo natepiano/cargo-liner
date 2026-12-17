@@ -1,10 +1,12 @@
 //! Select verification stages and packages from the source snapshot.
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gix::ObjectId;
 use serde::Deserialize;
 use serde::Serialize;
 use toml::Table;
@@ -23,10 +25,60 @@ const BUILD_PATHS: [&str; 3] = [".rs", MANIFEST, "Cargo.lock"];
 pub(super) struct VerifyInput {
     pub(super) repo:     PathBuf,
     pub(super) snapshot: String,
-    /// Item 1691 supplies the assigned ticket's crate and its changed paths.
+    /// Item 1691 supplies the assigned crate and the ticket history.
     #[serde(rename = "crate")]
     krate:               String,
-    changed:             Vec<String>,
+    changed:             Changes,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Changes {
+    Paths(HashSet<String>),
+    History {
+        base:      String,
+        peers:     BTreeSet<String>,
+        style_tip: Option<String>,
+    },
+}
+
+impl Changes {
+    fn read(
+        &self,
+        source: &mut FindingSource<'_>,
+        snapshot: &str,
+    ) -> Result<HashSet<String>, FindingSourceFailure> {
+        match self {
+            Self::Paths(paths) => Ok(paths.clone()),
+            Self::History {
+                base,
+                peers,
+                style_tip,
+            } => {
+                let mut revisions = [base.as_str(), snapshot]
+                    .into_iter()
+                    .chain(peers.iter().map(String::as_str))
+                    .chain(style_tip.as_deref().filter(|tip| !tip.is_empty()));
+                if revisions.any(|revision| ObjectId::from_hex(revision.as_bytes()).is_err()) {
+                    return Err(FindingSourceFailure::History(
+                        "ticket history requires full commit IDs".to_owned(),
+                    ));
+                }
+                let mut excluded = BTreeSet::new();
+                for checkpoint in peers {
+                    if source.is_ancestor(checkpoint, snapshot)? {
+                        let _ = excluded.insert(checkpoint.clone());
+                    }
+                }
+                if let Some(tip) = style_tip
+                    && !tip.is_empty()
+                {
+                    let _ = excluded.insert(tip.clone());
+                }
+                source.ticket_changed_paths(base, snapshot, &excluded)
+            },
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -53,6 +105,7 @@ pub(super) struct VerifyStep {
 impl VerifyPlan {
     pub(super) fn read(input: &VerifyInput) -> Result<Self, RequestError> {
         let mut source = FindingSource::open(&input.repo)?;
+        let changed = input.changed.read(&mut source, &input.snapshot)?;
         let tree = source.tree_id(&input.snapshot)?.to_owned();
         let TreeBlobs::Listed(entries) = source.tree(&input.snapshot)? else {
             return Err(FindingSourceFailure::UndecodableSyncedTree(input.snapshot.clone()).into());
@@ -60,8 +113,7 @@ impl VerifyPlan {
         let entries = Rc::clone(entries);
         let mut manifests = BTreeSet::from([Path::new(&input.krate).join(MANIFEST)]);
         manifests.extend(
-            input
-                .changed
+            changed
                 .iter()
                 .filter(|path| BUILD_PATHS.iter().any(|suffix| path.ends_with(suffix)))
                 .map(|path| manifest_for_path(&entries, Path::new(path))),

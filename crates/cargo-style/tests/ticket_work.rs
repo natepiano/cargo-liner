@@ -489,3 +489,47 @@ fn formatting_uses_cargo_visits_and_groups_remaining_files_by_edition() -> TestR
     );
     Ok(())
 }
+
+#[test]
+fn verification_excludes_imported_work_and_keeps_reverted_paths() -> TestResult<()> {
+    let repository = fixture_tempdir("cargo-style-ticket-history-");
+    let repo = repository.path();
+    git(repo, &["init", "--quiet"])?;
+    git(repo, &["config", "user.name", "Fixture"])?;
+    git(repo, &["config", "user.email", "fixture@example.invalid"])?;
+    for name in ["assigned", "style", "peer", "reverted", "pending"] {
+        write_package(repo, name, name)?;
+    }
+    let commit = |message: &str| -> TestResult<String> {
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-qm", message])?;
+        git(repo, &["rev-parse", "HEAD"])
+    };
+    let base = commit("Record the packages")?;
+    fs::write(repo.join("style/lib.rs"), "fn imported() {}\n")?;
+    let style_tip = commit("Import style work")?;
+    fs::write(repo.join("peer/lib.rs"), "fn peer() {}\n")?;
+    let peer = commit("Checkpoint the peer")?;
+    fs::write(repo.join("reverted/lib.rs"), "fn temporary() {}\n")?;
+    commit("Add a temporary file")?;
+    fs::remove_file(repo.join("reverted/lib.rs"))?;
+    commit("Remove the temporary file")?;
+    fs::write(repo.join("pending/lib.rs"), "fn pending() {}\n")?;
+    let snapshot = commit("Capture the pending work")?;
+    fs::write(repo.join("peer/later.rs"), "fn later() {}\n")?;
+    let later = commit("Record a later checkpoint")?;
+    let mut request = json!({
+        "operation":"verify_plan", "repo":repo, "snapshot":snapshot, "crate":"assigned",
+        "changed":{"base":base,"peers":[peer, later],"style_tip":style_tip}
+    });
+    let plan = ticket_work(&request)?;
+    assert_eq!(plan["steps"][0]["package"], "assigned");
+    assert_eq!(plan["steps"][1]["package"], "pending");
+    assert_eq!(plan["steps"][2]["package"], "reverted");
+    assert_eq!(plan["steps"][3]["stage"], "lint");
+    request["changed"]["peers"] = json!([]);
+    let without_peer = ticket_work(&request)?;
+    assert_eq!(without_peer["steps"][1]["package"], "peer");
+    assert_eq!(without_peer["steps"][4]["stage"], "lint");
+    Ok(())
+}
