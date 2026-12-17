@@ -1658,8 +1658,10 @@ pub(crate) enum ProtectedTipSuccessorHeadClassification {
 mod tests {
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
     use std::process::Command;
+    use std::process::ExitStatus;
     use std::process::Stdio;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
@@ -1740,6 +1742,7 @@ mod tests {
     #[test]
     fn silent_merge_tree_failure_names_the_exit_status_in_both_modes() -> FixtureResult {
         let object = UNAVAILABLE_OBJECT_ID.parse()?;
+        let status = ExitStatus::from_raw(23 << 8);
         for messages in [MergeTreeMessages::Include, MergeTreeMessages::Omit] {
             let child = command::spawn_with_piped_output(
                 Command::new("sh")
@@ -1751,7 +1754,10 @@ mod tests {
             else {
                 return Err("expected a merge-tree command failure".into());
             };
-            assert_eq!(error.to_string(), "git merge-tree failed: exit status: 23");
+            assert_eq!(
+                error.to_string(),
+                format!("git merge-tree failed: {status}")
+            );
         }
         Ok(())
     }

@@ -383,7 +383,7 @@ mod tests {
         let status = std::process::ExitStatus::from_raw(23 << 8);
         assert_eq!(
             super::reader_failure(status, &[]).to_string(),
-            "git cat-file failed: object reader ended with exit status: 23"
+            format!("git cat-file failed: object reader ended with {status}")
         );
         assert_eq!(
             super::reader_failure(status, b"denied").to_string(),

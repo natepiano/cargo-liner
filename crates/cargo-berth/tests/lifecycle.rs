@@ -73,6 +73,7 @@ mod edges_templates;
 #[path = "support/lifecycle_templates.rs"]
 mod lifecycle_templates;
 use std::fs;
+use std::io::Error as IoError;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1228,12 +1229,13 @@ fn unspawnable_git_preserves_the_complete_io_diagnostic() {
     assert_eq!(
         diagnostic,
         format!(
-            "cargo-berth init failed. Cannot run git worktree at {}: No such file or directory (os error 2)",
+            "cargo-berth init failed. Cannot run git worktree at {}: {}",
             repository
                 .path()
                 .canonicalize()
                 .expect("resolve repository")
-                .display()
+                .display(),
+            IoError::from_raw_os_error(libc::ENOENT),
         )
     );
 }
@@ -6000,10 +6002,12 @@ mod merge_extent {
                 "printf '\\000cargo-berth-range-commit\\000{tip}\\000{parent}\\000\\nbad\\377.rs\\000'; exit 0"
             ),
         );
+        let cause = String::from_utf8(b"bad\xff.rs".to_vec())
+            .expect_err("the Git path contains an invalid byte");
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: invalid utf-8 sequence of 1 bytes from index 3. The reservation remains active."
+                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: {cause}. The reservation remains active."
             ),
         );
         assert_no_checkpoint_or_release_after(root, events_before);

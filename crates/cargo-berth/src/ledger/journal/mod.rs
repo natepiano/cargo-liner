@@ -3410,6 +3410,7 @@ mod tests {
     use super::JournalReplay;
     use super::JournalReplaySource;
     use super::JournalReplaySourceStatus;
+    use super::JournalSchemaHeader;
     use super::MAXIMUM_JOURNAL_RECORD_BYTES;
     use super::MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES;
     use super::NonEmptyReservationPurpose;
@@ -3458,6 +3459,7 @@ mod tests {
     fn journal_diagnostics_name_the_source() {
         let path = || std::path::PathBuf::from("/ledger/journal.ndjson");
         let size = u8::try_from(256).expect_err("256 exceeds a byte");
+        let too_large = format!("journal at /ledger/journal.ndjson is too large: {size}");
         for (error, expected) in [
             (
                 JournalError::CorruptInteriorRecord {
@@ -3473,7 +3475,7 @@ mod tests {
             ),
             (
                 JournalError::JournalTooLarge(path(), size),
-                "journal at /ledger/journal.ndjson is too large: out of range integral type conversion attempted",
+                too_large.as_str(),
             ),
         ] {
             assert_eq!(error.to_string(), expected);
@@ -3856,10 +3858,13 @@ mod tests {
 
         let failure = journal.replay_repairing_tail();
         assert!(failure.is_err());
+        let Err(cause) = serde_json::from_str::<JournalSchemaHeader>("not-json") else {
+            panic!("the invalid journal header decoded");
+        };
         assert_eq!(
             failure.err().map(|error| error.to_string()),
             Some(format!(
-                "journal record 1 is corrupt at {}: expected ident at line 1 column 2",
+                "journal record 1 is corrupt at {}: {cause}",
                 journal_path.display()
             ))
         );
@@ -4111,15 +4116,13 @@ mod tests {
 
     #[test]
     fn a_malformed_claude_code_session_reports_the_environment_state_error() {
-        let error = serde_json::from_value::<ClaudeCodeSessionAtMutation>(
-            serde_json::json!({"status": "future_state"}),
-        )
-        .expect_err("an unknown environment state should not decode");
+        let state = serde_json::json!({"status": "future_state"});
+        let cause = serde_json::from_value::<EnvironmentValueAtMutation>(state.clone())
+            .expect_err("the environment state is unknown");
+        let error = serde_json::from_value::<ClaudeCodeSessionAtMutation>(state)
+            .expect_err("an unknown environment state should not decode");
 
-        assert!(
-            error.to_string().contains("unknown variant `future_state`"),
-            "{error}"
-        );
+        assert_eq!(error.to_string(), cause.to_string());
     }
 
     #[test]

@@ -233,6 +233,7 @@ const SCRATCH_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
 
 pub use std::collections::BTreeMap;
 pub use std::ffi::OsStr;
+use std::io::Error as IoError;
 pub use std::os::unix::fs::MetadataExt;
 pub use std::panic;
 pub use std::thread;
@@ -6448,11 +6449,12 @@ fn batched_git_path_distinguishes_spawn_failure_from_completed_failure() {
     );
     let unavailable_envelope = json_output(&unavailable);
     assert_eq!(unavailable_envelope["status"], "ledger_unreadable");
+    let missing = IoError::from_raw_os_error(libc::ENOENT).to_string();
     // Drift starts Git commands concurrently. Any command can lose the wrapper first.
     assert!(
         unavailable_envelope["message"]
             .as_str()
-            .is_some_and(|message| message.contains("No such file or directory")),
+            .is_some_and(|message| message.contains(&missing)),
         "spawn failure did not retain its typed diagnostic: {unavailable_envelope}"
     );
     assert!(
@@ -6492,10 +6494,13 @@ fn batched_git_path_distinguishes_spawn_failure_from_completed_failure() {
         "completed failure did not retain its typed diagnostic: {failed_envelope}"
     );
     assert_eq!(git_command_count(&failed_trace, "diff-tree"), 1);
+    let description = missing
+        .split_once(" (")
+        .map_or(missing.as_str(), |(text, _)| text);
     assert!(
         !failed_envelope["message"]
             .as_str()
-            .is_some_and(|message| message.contains("No such file or directory")),
+            .is_some_and(|message| message.contains(description)),
         "a git that ran and exited non-zero must not read as a spawn failure: {failed_envelope}"
     );
     assert_ne!(unavailable_envelope["message"], failed_envelope["message"]);

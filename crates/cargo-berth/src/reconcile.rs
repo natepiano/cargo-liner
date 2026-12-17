@@ -6794,10 +6794,13 @@ mod tests {
             earlier_id,
             &mut diagnostic
         ));
+        let cause = String::from_utf8(b"bad\xff.rs".to_vec())
+            .err()
+            .ok_or("expected an invalid Git path")?;
         assert_eq!(
             String::from_utf8(diagnostic)?,
             format!(
-                "cargo-berth kept the merge protection of reservation {earlier_id}. Cannot read the reservation scope for path \"bad\\xff.rs\": invalid utf-8 sequence of 1 bytes from index 3.\n"
+                "cargo-berth kept the merge protection of reservation {earlier_id}. Cannot read the reservation scope for path \"bad\\xff.rs\": {cause}.\n"
             ),
         );
         Ok(())

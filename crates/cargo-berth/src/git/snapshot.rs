@@ -394,6 +394,8 @@ impl RepositorySnapshot {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Error;
+
     use super::RepositorySnapshot;
     use crate::git::HeadAttachment;
     use crate::git::fixture::FixtureResult;
@@ -413,8 +415,9 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Cannot resolve the worktree directory at {}: No such file or directory (os error 2)",
-                holder.display()
+                "Cannot resolve the worktree directory at {}: {}",
+                holder.display(),
+                Error::from_raw_os_error(libc::ENOENT),
             )
         );
         Ok(())

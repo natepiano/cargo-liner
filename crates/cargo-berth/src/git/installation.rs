@@ -148,6 +148,7 @@ fn run_probe(command: &mut Command) -> io::Result<Output> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Error;
     use std::process::Command;
 
     #[test]
@@ -166,7 +167,10 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(
             error.to_string(),
-            "Cannot run git config at /: Permission denied (os error 13)"
+            format!(
+                "Cannot run git config at /: {}",
+                Error::from_raw_os_error(libc::EACCES)
+            )
         );
         Ok(())
     }

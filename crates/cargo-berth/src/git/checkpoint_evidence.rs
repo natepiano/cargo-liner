@@ -132,6 +132,7 @@ fn git_exit_diagnostic(command: &str, status: ExitStatus, stderr: &[u8]) -> Stri
 
 #[cfg(test)]
 mod tests {
+    use std::io::Error;
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::ExitStatus;
 
@@ -154,8 +155,9 @@ mod tests {
         assert_eq!(
             evidence.to_string(),
             format!(
-                "Cannot verify the ancestry of A and B: Cannot run git merge-base at {}: No such file or directory (os error 2)",
-                missing.display()
+                "Cannot verify the ancestry of A and B: Cannot run git merge-base at {}: {}",
+                missing.display(),
+                Error::from_raw_os_error(libc::ENOENT),
             )
         );
         Ok(())

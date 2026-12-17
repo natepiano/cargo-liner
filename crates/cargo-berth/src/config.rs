@@ -868,8 +868,9 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Cannot read {}: Is a directory (os error 21)",
-                path.display()
+                "Cannot read {}: {}",
+                path.display(),
+                Error::from_raw_os_error(libc::EISDIR)
             )
         );
         Ok(())
