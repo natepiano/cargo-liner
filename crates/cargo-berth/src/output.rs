@@ -2259,30 +2259,35 @@ impl OutputEnvelope {
     }
 
     /// Build a typed hard-stop response for a rejected reservation replay.
-    pub(crate) fn release_replay_failure(message: String, error: &ReservationReplayError) -> Self {
-        let mut output = Self::replay_failure(CommandVerb::Release, error);
-        output.message = message;
-        output
-    }
-
     pub(crate) fn replay_failure(
         command_verb: CommandVerb,
+        path: &Path,
+        error: &ReservationReplayError,
+    ) -> Self {
+        Self::replay_failure_message(
+            command_verb,
+            format!("reservation replay failed for {}: {error}", path.display()),
+            error,
+        )
+    }
+
+    pub(crate) fn replay_failure_message(
+        command_verb: CommandVerb,
+        message: String,
         error: &ReservationReplayError,
     ) -> Self {
         let mut output_envelope = Self {
-            output_contract_version:   OUTPUT_CONTRACT_VERSION,
-            maintenance_notice:        MaintenanceNotice::None,
+            output_contract_version: OUTPUT_CONTRACT_VERSION,
+            maintenance_notice: MaintenanceNotice::None,
             automatic_release_notices: Vec::new(),
-            verb:                      command_verb,
-            status:                    OutputStatus::LedgerUnreadable,
-            exit_code:                 BerthExit::LedgerUnreadable,
-            reservations:              Vec::new(),
-            blocked_by:                Vec::new(),
-            message:                   format!(
-                "The reservation ledger could not be replayed: {error}"
-            ),
-            presentation:              EnvelopePresentation::NotProvided,
-            payload:                   OutputPayload::from_facts(OutputFacts::ReplayFailure(
+            verb: command_verb,
+            status: OutputStatus::LedgerUnreadable,
+            exit_code: BerthExit::LedgerUnreadable,
+            reservations: Vec::new(),
+            blocked_by: Vec::new(),
+            message,
+            presentation: EnvelopePresentation::NotProvided,
+            payload: OutputPayload::from_facts(OutputFacts::ReplayFailure(
                 ReplayFailurePayload::from(error),
             )),
         };
@@ -2292,6 +2297,7 @@ impl OutputEnvelope {
 
     /// Build a typed hard-stop response for invalid forced-integration permit history.
     pub(crate) fn forced_integration_permit_replay_failure(
+        path: &Path,
         error: &ForcedIntegrationPermitReplayError,
     ) -> Self {
         let mut output_envelope = Self {
@@ -2304,7 +2310,8 @@ impl OutputEnvelope {
             reservations:              Vec::new(),
             blocked_by:                Vec::new(),
             message:                   format!(
-                "The forced-integration permit journal could not be replayed: {error}"
+                "forced-integration permit replay failed for {}: {error}",
+                path.display()
             ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::ReplayFailure(
@@ -5889,7 +5896,11 @@ mod tests {
                 "integration_proof_subject_mismatch",
             ),
         ] {
-            let envelope = OutputEnvelope::replay_failure(CommandVerb::Release, &error);
+            let envelope = OutputEnvelope::replay_failure(
+                CommandVerb::Release,
+                super::Path::new("/ledger/journal.ndjson"),
+                &error,
+            );
             let serialized = serde_json::to_value(envelope)?;
             assert_eq!(
                 serialized["payload"]["data"],

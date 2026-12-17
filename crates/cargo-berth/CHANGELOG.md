@@ -7,8 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- List 2783 is closed. Diagnostics identify the command, file, worktree or reservation that needs attention.
-
 ### Added
 
 - Refused `check` and `claim` requests append an `overlap_refused` journal
@@ -111,6 +109,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
+
+- Ledger failures identify the journal, projection or lock file. Drift errors name the failed step. List 2783 remains open.
+- When reservation replay fails for a new batch, cargo-berth protects each new HEAD before it appends the batch. A failed reference write stops the append.
 
 - When Git cannot read the merge bases, `release` identifies the requesting
   reservation and the holder of the second commit. The release still fails.

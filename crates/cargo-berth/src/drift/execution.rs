@@ -167,7 +167,7 @@ pub(crate) fn execute(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path);
         },
-        Err(error) => return error.into_output(CommandVerb::Drift),
+        Err(error) => return error.into_output(CommandVerb::Drift, &invocation_directory),
     };
     let ReconciledDriftPreflight {
         repository,
@@ -203,12 +203,9 @@ pub(crate) fn execute(
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
         },
         Err(DriftExecutionError::Claim(error)) => error.into_output(CommandVerb::Drift),
-        Err(DriftExecutionError::Transaction(LedgerTransactionError::LockContention)) => {
-            OutputEnvelope::contention(
-                CommandVerb::Drift,
-                &LedgerTransactionError::LockContention.to_string(),
-            )
-        },
+        Err(DriftExecutionError::Transaction(
+            error @ LedgerTransactionError::LockContention(_),
+        )) => OutputEnvelope::contention(CommandVerb::Drift, &error.to_string()),
         Err(DriftExecutionError::Transaction(LedgerTransactionError::CorrectableInput(error))) => {
             OutputEnvelope::invalid_input(CommandVerb::Drift, &error.to_string())
         },
@@ -217,7 +214,7 @@ pub(crate) fn execute(
             | DriftExecutionError::Transaction(LedgerTransactionError::LedgerUnreadable(error)),
         ) => OutputEnvelope::ledger_error(CommandVerb::Drift, &error),
         Err(DriftExecutionError::Replay(error)) => {
-            OutputEnvelope::replay_failure(CommandVerb::Drift, &error)
+            OutputEnvelope::replay_failure(CommandVerb::Drift, ledger.journal_path(), &error)
         },
         Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error),
     };

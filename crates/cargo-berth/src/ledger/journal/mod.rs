@@ -2740,14 +2740,14 @@ enum EncodedJournalAppend {
 }
 
 impl PreparedJournalAppend {
-    pub(super) fn encode(events: &[JournalEvent]) -> Result<Self, JournalAppendError> {
+    pub(super) fn encode(events: &[JournalEvent], path: &Path) -> Result<Self, JournalAppendError> {
         let Some(last) = events.last() else {
             return Ok(Self(EncodedJournalAppend::Empty));
         };
         let mut records = Vec::new();
         for event in events {
-            super::record_size::CallerJournalInput::from(&event.operation).validate()?;
-            let record = super::record_size::DerivedJournalRecord::encode(event)?;
+            super::record_size::CallerJournalInput::from(&event.operation).validate(path)?;
+            let record = super::record_size::DerivedJournalRecord::encode(event, path)?;
             records.extend(record.into_bytes());
         }
         Ok(Self(EncodedJournalAppend::Records {
@@ -2951,7 +2951,7 @@ impl Journal {
 
     /// Append one validated reconciliation set with one durable write barrier.
     pub(super) fn append_events(&self, events: &[JournalEvent]) -> Result<(), JournalAppendError> {
-        self.append_prepared(&PreparedJournalAppend::encode(events)?)
+        self.append_prepared(&PreparedJournalAppend::encode(events, &self.path)?)
             .map(drop)
     }
 
@@ -3277,6 +3277,15 @@ impl JournalError {
         Self::JournalTooLarge(JOURNAL_FILE_NAME.into(), error)
     }
 
+    pub(super) fn proposed_for(self, path: &Path) -> LedgerError {
+        match self {
+            Self::CorruptInteriorRecord { line, error, .. } => {
+                LedgerError::InvalidProposedRecord(path.to_owned(), line, error)
+            },
+            other => LedgerError::Journal(Self::at(path)(other)),
+        }
+    }
+
     // In-memory replay knows the file name. File readers also know its directory.
     pub(super) fn at(path: &Path) -> impl FnOnce(Self) -> Self + '_ {
         move |mut error| {
@@ -3332,7 +3341,7 @@ pub(super) enum JournalAppendError {
     /// An operation failed after the journal opened. It can contain some or all of the record.
     AfterOpen(LedgerError),
     /// The proposed fact could not be encoded.
-    Serialization(serde_json::Error),
+    Serialization(PathBuf, serde_json::Error),
     /// The proposed fact exceeds the bounded record format.
     RecordTooLarge {
         /// The serialized record length, including its newline.
@@ -3346,10 +3355,11 @@ impl Display for JournalAppendError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Open(error) | Self::AfterOpen(error) => error.fmt(formatter),
-            Self::Serialization(error) => {
+            Self::Serialization(path, error) => {
                 write!(
                     formatter,
-                    "could not serialize journal record for {JOURNAL_FILE_NAME}: {error}"
+                    "could not serialize journal record for {}: {error}",
+                    path.display()
                 )
             },
             Self::RecordTooLarge { bytes, ceiling } => {
@@ -3459,6 +3469,15 @@ mod tests {
     fn journal_diagnostics_name_the_source() {
         let path = || std::path::PathBuf::from("/ledger/journal.ndjson");
         let size = u8::try_from(256).expect_err("256 exceeds a byte");
+        let proposed = JournalError::CorruptInteriorRecord {
+            path:  path(),
+            line:  2,
+            error: "blank journal record".into(),
+        };
+        assert_eq!(
+            proposed.proposed_for(&path()).to_string(),
+            "proposed record 2 for /ledger/journal.ndjson is corrupt: blank journal record"
+        );
         let too_large = format!("journal at /ledger/journal.ndjson is too large: {size}");
         for (error, expected) in [
             (
@@ -3484,12 +3503,13 @@ mod tests {
                 format!("journal replay failed: {expected}")
             );
         }
-        let error = super::JournalAppendError::Serialization(serde_json::Error::io(
-            std::io::Error::other("denied"),
-        ));
+        let error = super::JournalAppendError::Serialization(
+            path(),
+            serde_json::Error::io(std::io::Error::other("denied")),
+        );
         assert_eq!(
             error.to_string(),
-            "could not serialize journal record for journal.ndjson: denied"
+            "could not serialize journal record for /ledger/journal.ndjson: denied"
         );
     }
 
@@ -3567,7 +3587,10 @@ mod tests {
         }))?;
         let event =
             JournalEvent::for_operation(test_actor(), ProjectionGeneration::from(1), operation);
-        let encoded = super::PreparedJournalAppend::encode(std::slice::from_ref(&event))?;
+        let encoded = super::PreparedJournalAppend::encode(
+            std::slice::from_ref(&event),
+            super::Path::new("/ledger/journal.ndjson"),
+        )?;
         assert!(encoded.records().len() > MAXIMUM_JOURNAL_RECORD_BYTES);
         assert_eq!(
             super::complete_record_events(encoded.records())?,
@@ -3620,7 +3643,10 @@ mod tests {
             let operation: JournalOperation = serde_json::from_value(operation)?;
             let event =
                 JournalEvent::for_operation(test_actor(), ProjectionGeneration::from(1), operation);
-            let encoded = super::PreparedJournalAppend::encode(std::slice::from_ref(&event))?;
+            let encoded = super::PreparedJournalAppend::encode(
+                std::slice::from_ref(&event),
+                super::Path::new("/ledger/journal.ndjson"),
+            )?;
             assert!(encoded.records().len() > MAXIMUM_JOURNAL_RECORD_BYTES);
             assert_eq!(
                 super::complete_record_events(encoded.records())?,
@@ -4124,6 +4150,7 @@ mod tests {
             .expect_err("an unknown environment state should not decode");
 
         assert_eq!(error.to_string(), cause.to_string());
+        assert!(error.to_string().contains("future_state"), "{error}");
     }
 
     #[test]

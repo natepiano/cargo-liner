@@ -1034,7 +1034,8 @@ mod tests {
                 format!("cargo-berth {name} failed. {expected}")
             );
         }
-        let output = ReconcileError::Config(error()).into_output(CommandVerb::Board);
+        let output =
+            ReconcileError::Config(error()).into_output(CommandVerb::Board, Path::new("/repo"));
         assert_eq!(
             serde_json::to_value(output)?["message"],
             format!("cargo-berth board failed. {expected}")

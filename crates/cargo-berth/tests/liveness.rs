@@ -1496,7 +1496,7 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
         .split_once(": ")
         .expect("lock diagnostic")
         .1
-        .strip_suffix(". cargo-berth deferred deletion until the next reconciliation.")
+        .strip_suffix(". The next reconciliation will retry the deletion.")
         .expect("retry");
     assert!(diagnostic.starts_with(&format!(
         "git ref write refused by lock {} (age: ",
@@ -1505,7 +1505,7 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
     assert_eq!(
         notice,
         format!(
-            "Git refused deletion of the recorded HEAD reference {reference}: {diagnostic}. cargo-berth deferred deletion until the next reconciliation."
+            "Git refused deletion of the recorded HEAD reference {reference}: {diagnostic}. The next reconciliation will retry the deletion."
         )
     );
     assert_eq!(notice.matches("Git refused deletion").count(), 1);

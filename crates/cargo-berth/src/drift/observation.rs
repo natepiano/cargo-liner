@@ -681,7 +681,7 @@ fn observe_working_tree_status(
     let status = repository
         .working_tree_status()
         .map_err(DriftFingerprintError::query_at(
-            "status",
+            "read worktree changes",
             repository.repository_root(),
         ))?;
     git_output::parse_working_tree_status(&status.porcelain)
@@ -708,7 +708,7 @@ fn observe_phase_history(
         });
     }
     let observation = git::head_commit_reachability(repository, anchors).map_err(
-        DriftFingerprintError::query_at("rev-list", repository.repository_root()),
+        DriftFingerprintError::query_at("read commit history", repository.repository_root()),
     )?;
     let (target, reachability) = match observation.reachability {
         CommitTargetReachability::Resolved { target, candidates } => (target, candidates),

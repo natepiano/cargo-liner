@@ -146,7 +146,7 @@ pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
                 &expected_configuration_path,
             );
         },
-        Err(error) => return error.into_output(CommandVerb::Release),
+        Err(error) => return error.into_output(CommandVerb::Release, &invocation_directory),
     };
     let maintenance = reconciliation_report.retention_maintenance.clone();
     release_reconciled_request(release_request, reconciliation_report)
@@ -288,7 +288,7 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             LedgerTransactionError::CorrectableInput(error) => {
                 OutputEnvelope::invalid_input(CommandVerb::Release, &error.to_string())
             },
-            LedgerTransactionError::LockContention => {
+            LedgerTransactionError::LockContention(_) => {
                 OutputEnvelope::contention(CommandVerb::Release, &error.to_string())
             },
             LedgerTransactionError::LedgerUnreadable(error) => {
@@ -302,8 +302,8 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             OutputEnvelope::ledger_error(CommandVerb::Release, &LedgerError::Config(error))
         },
         ReleaseError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Release, &error),
-        ref failure @ ReleaseError::ReservationReplay(_, ref error) => {
-            OutputEnvelope::release_replay_failure(failure.to_string(), error)
+        ReleaseError::ReservationReplay(path, error) => {
+            OutputEnvelope::replay_failure(CommandVerb::Release, &path, &error)
         },
         error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error),
     }

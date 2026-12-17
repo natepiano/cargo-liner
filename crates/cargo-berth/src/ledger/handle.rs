@@ -382,7 +382,7 @@ impl CycleFreeSessionOperation {
             .map(|prepared| (prepared.operation, prepared.publication))
             .unzip();
         let admitted = CycleFreeOrderingOperation::check_sequence(state, operations)
-            .map_err(ordering_declaration_transaction_error)?;
+            .map_err(|error| ordering_declaration_transaction_error(ledger_directory, error))?;
         Ok(admitted
             .into_iter()
             .zip(publications)
@@ -564,10 +564,10 @@ impl PreparedReconciliationAppend {
             position:            replay.into(),
         };
         let operations = CycleFreeOrderingOperation::check_sequence(&state, operations)
-            .map_err(ordering_declaration_transaction_error)?;
+            .map_err(|error| ordering_declaration_transaction_error(ledger_directory, error))?;
         for checked in operations {
             let operation = checked.into_operation();
-            generation = next_projection_generation(generation)
+            generation = next_projection_generation(generation, ledger_directory)
                 .map_err(LedgerTransactionError::LedgerUnreadable)?;
             let operation_actor = match &operation {
                 JournalOperation::Claim {
@@ -590,12 +590,13 @@ impl PreparedReconciliationAppend {
                 operation,
             ));
         }
-        let records =
-            PreparedJournalAppend::encode(&events).map_err(journal_append_transaction_error)?;
+        let path = ledger_directory.join(JOURNAL_FILE_NAME);
+        let records = PreparedJournalAppend::encode(&events, &path)
+            .map_err(journal_append_transaction_error)?;
         let (replay, _) = replay
             .clone()
             .extended_over(records.records())
-            .map_err(LedgerError::from)
+            .map_err(|error| error.proposed_for(&path))
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
         Ok(Self {
             records,
@@ -1064,14 +1065,13 @@ impl Ledger {
             .deferred
             .into_reservation_replay()
             .extended_over(plan.records.records())
-            .map_err(LedgerError::from)?
+            .map_err(|error| error.proposed_for(&self.paths.journal))?
         else {
             return Ok(None);
         };
-        let reservations = replay
-            .reservations
-            .as_ref()
-            .map_err(|error| LedgerError::ReservationReplay(error.clone()))?;
+        let reservations = replay.reservations.as_ref().map_err(|error| {
+            LedgerError::ReservationReplay(self.paths.journal.clone(), error.clone())
+        })?;
         git::protect_claim(&self.paths.repository_root, &plan.operation)?;
         let append = Journal::open_existing(&self.paths.journal)
             .map_err(LedgerError::from)?
@@ -1141,11 +1141,12 @@ impl Ledger {
                 worktree,
                 run,
             },
-            next_projection_generation(position.generation)?,
+            next_projection_generation(position.generation, &self.paths.directory)?,
             operation,
         );
-        let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
-            .map_err(journal_append_transaction_error)?;
+        let records =
+            PreparedJournalAppend::encode(std::slice::from_ref(&event), &self.paths.journal)
+                .map_err(journal_append_transaction_error)?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
         Ok(Some(ScopedClaimAppend {
             operation: event.operation,
@@ -1544,11 +1545,13 @@ impl Ledger {
                         ));
                     },
                 };
-                let discarded_bytes = u64::try_from(journal_bytes.len())
-                    .map_err(|_| LedgerError::JournalSizeUnrepresentable)?;
+                let discarded_bytes = u64::try_from(journal_bytes.len()).map_err(|_| {
+                    LedgerError::JournalSizeUnrepresentable(ledger.paths.journal.clone())
+                })?;
                 let discarded_complete_records =
-                    u64::try_from(journal_bytes.split(|byte| *byte == b'\n').count() - 1)
-                        .map_err(|_| LedgerError::JournalSizeUnrepresentable)?;
+                    u64::try_from(journal_bytes.split(|byte| *byte == b'\n').count() - 1).map_err(
+                        |_| LedgerError::JournalSizeUnrepresentable(ledger.paths.journal.clone()),
+                    )?;
                 Ok((
                     before,
                     LedgerReinitialization {
@@ -1973,8 +1976,10 @@ impl LedgerTransaction {
     ) -> Result<CycleFreeSessionOperation, LedgerTransactionError> {
         let ordering_graph = OnceCell::new();
         let state = self.replayed_state(&ordering_graph);
-        let operation = CycleFreeOrderingOperation::check(&state, prepared.operation)
-            .map_err(ordering_declaration_transaction_error)?;
+        let operation =
+            CycleFreeOrderingOperation::check(&state, prepared.operation).map_err(|error| {
+                ordering_declaration_transaction_error(&self.ledger_directory, error)
+            })?;
         Ok(CycleFreeSessionOperation {
             operation,
             publication: prepared.publication,
@@ -1991,8 +1996,9 @@ impl LedgerTransaction {
             operation,
             publication,
         } = prepared;
-        let next_generation = next_projection_generation(self.replay.generation)
-            .map_err(LedgerTransactionError::LedgerUnreadable)?;
+        let next_generation =
+            next_projection_generation(self.replay.generation, &self.ledger_directory)
+                .map_err(LedgerTransactionError::LedgerUnreadable)?;
         let event = JournalEvent::for_operation(
             JournalActor {
                 repository: self.repo_instance_id,
@@ -2002,8 +2008,11 @@ impl LedgerTransaction {
             next_generation,
             operation.into_operation(),
         );
-        let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
-            .map_err(journal_append_transaction_error)?;
+        let records = PreparedJournalAppend::encode(
+            std::slice::from_ref(&event),
+            &self.ledger_directory.join(JOURNAL_FILE_NAME),
+        )
+        .map_err(journal_append_transaction_error)?;
         git::protect_claim(&self.repository_root, &event.operation)?;
         let kept_work = match &event.operation {
             JournalOperation::Release {
@@ -2126,13 +2135,17 @@ impl LedgerTransaction {
 /// Declaration verbs return correctable cycle refusals before reaching this safety boundary.
 /// An unchecked internal proposal still cannot append edges that make replay unreadable.
 fn ordering_declaration_transaction_error(
+    directory: &Path,
     error: OrderingDeclarationError,
 ) -> LedgerTransactionError {
     let replay_error = match error {
         OrderingDeclarationError::Cycle(_) => EdgeReplayError::Cycle,
         OrderingDeclarationError::Replay(error) => error,
     };
-    LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(replay_error))
+    LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
+        directory.join(JOURNAL_FILE_NAME),
+        replay_error,
+    ))
 }
 
 /// Repository policy resolved before the mutation lock is acquired.
@@ -2284,8 +2297,8 @@ pub(super) fn journal_append_transaction_error(
         JournalAppendError::Open(error) | JournalAppendError::AfterOpen(error) => {
             LedgerTransactionError::LedgerUnreadable(error)
         },
-        JournalAppendError::Serialization(error) => {
-            LedgerTransactionError::LedgerUnreadable(LedgerError::JournalEncoding(error))
+        JournalAppendError::Serialization(path, error) => {
+            LedgerTransactionError::LedgerUnreadable(LedgerError::JournalEncoding(path, error))
         },
     }
 }
@@ -2349,12 +2362,15 @@ fn retry_concurrent_projection_publication<Read>(
 
 pub(super) fn next_projection_generation(
     current_generation: ProjectionGeneration,
+    directory: &Path,
 ) -> Result<ProjectionGeneration, LedgerError> {
     let current_generation: u64 = current_generation.into();
     current_generation
         .checked_add(1)
         .map(ProjectionGeneration::from)
-        .ok_or(LedgerError::ProjectionGenerationExhausted)
+        .ok_or_else(|| {
+            LedgerError::ProjectionGenerationExhausted(directory.join(PROJECTION_FILE_NAME))
+        })
 }
 
 #[cfg(test)]
@@ -2412,7 +2428,7 @@ impl Ledger {
         identity::validate_journal_repository(actor.repository, &replay)?;
         let event = JournalEvent::for_operation(
             actor,
-            next_projection_generation(replay.generation)?,
+            next_projection_generation(replay.generation, &self.paths.directory)?,
             operation,
         );
         journal
@@ -2690,6 +2706,18 @@ mod tests {
     #[test]
     fn refused_head_update_blocks_reconciliation_until_the_lock_clears()
     -> Result<(), Box<dyn std::error::Error>> {
+        check_blocked_batch(Vec::new())
+    }
+
+    #[test]
+    fn failed_reference_write_stops_a_batch_that_cannot_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_blocked_batch(vec![JournalOperation::Renew {
+            reservation_id: ReservationId::new(),
+        }])
+    }
+
+    fn check_blocked_batch(extra: Vec<JournalOperation>) -> Result<(), Box<dyn std::error::Error>> {
         let repository = test_support::scratch_repository();
         let root = repository.path();
         let id = ReservationId::new();
@@ -2718,12 +2746,15 @@ mod tests {
                 |(), _, _| Ok::<_, std::io::Error>(()),
             )
         };
+        // Only the first attempt includes the operation that breaks replay.
+        EXTRA_OPERATIONS.set(extra);
         let Err(super::LedgerCommittedActionError::Transaction(
             LedgerTransactionError::LedgerUnreadable(error @ LedgerError::Reference(_)),
         )) = reconcile()
         else {
             return Err("expected the update to fail".into());
         };
+        assert!(EXTRA_OPERATIONS.take().is_empty());
         let message = error.to_string();
         let (age, details) = message
             .split_once("(age: ")
@@ -3714,6 +3745,7 @@ mod tests {
             result,
             Err(super::LedgerCommittedActionError::Transaction(
                 LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
+                    _,
                     crate::edge::EdgeReplayError::Cycle
                 ))
             ))

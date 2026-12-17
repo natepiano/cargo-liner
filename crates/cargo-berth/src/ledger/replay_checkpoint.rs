@@ -969,7 +969,7 @@ mod tests {
             .ok_or("expected a bypass record")?;
         let appended = JournalEvent::for_operation(
             bypass.actor.clone(),
-            handle::next_projection_generation(whole.generation)?,
+            handle::next_projection_generation(whole.generation, fixture.directory.path())?,
             bypass.operation.clone(),
         );
         fixture.journal.append(&appended)?;
@@ -1230,7 +1230,10 @@ mod tests {
             .ok_or("expected a bypass record")?;
         let ordering = JournalEvent::for_operation(
             second.actor.clone(),
-            handle::next_projection_generation(bypass.projection_generation())?,
+            handle::next_projection_generation(
+                bypass.projection_generation(),
+                fixture.directory.path(),
+            )?,
             JournalOperation::Sequence {
                 predecessor: *predecessor,
                 successor:   *successor,
@@ -1866,7 +1869,7 @@ mod tests {
             let generation = Journal::replay_read_only(&self.journal_path)?.generation;
             self.journal.append(&JournalEvent::for_operation(
                 claim.actor.clone(),
-                handle::next_projection_generation(generation)?,
+                handle::next_projection_generation(generation, self.directory.path())?,
                 operation,
             ))?;
             Ok(())

@@ -405,7 +405,7 @@ impl DeferredMaintenance {
         match self {
             Self::Retention(lock) => lock.maintenance_notice(),
             Self::HeadDeletion { references, lock } => format!(
-                "Git refused deletion of the recorded HEAD reference {}: {lock}. cargo-berth deferred deletion until the next reconciliation.",
+                "Git refused deletion of the recorded HEAD reference {}: {lock}. The next reconciliation will retry the deletion.",
                 references.join(", ")
             ),
             Self::Both {

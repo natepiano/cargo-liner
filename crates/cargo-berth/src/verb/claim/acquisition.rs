@@ -127,8 +127,14 @@ impl ClaimCapacityRecovery {
         ledger: &Ledger,
         config: &BerthConfig,
     ) -> Result<(), ClaimError> {
-        let report = reconcile::reconcile_for_claim_capacity(repository, ledger, config)
-            .map_err(|error| ClaimError::CapacityRecovery(Box::new(error)))?;
+        let report = reconcile::reconcile_for_claim_capacity(repository, ledger, config).map_err(
+            |error| {
+                ClaimError::CapacityRecovery(
+                    repository.repository_root().to_owned(),
+                    Box::new(error),
+                )
+            },
+        )?;
         self.reports.push(report);
         Ok(())
     }
@@ -177,7 +183,7 @@ pub(crate) fn execute(
                     &expected_configuration_path,
                 );
             },
-            Err(error) => return error.into_output(CommandVerb::Claim),
+            Err(error) => return error.into_output(CommandVerb::Claim, &invocation_directory),
         };
     let ClaimRequest {
         reservation_selection,
@@ -970,7 +976,7 @@ fn audited_claim_rejection_execution(
     requester: ResolvedJournalMutationActor,
     scopes: &ReservationScopeSet,
 ) -> Result<ClaimExecution, ClaimError> {
-    let execution = claim_rejection_execution(rejection, approver)?;
+    let execution = claim_rejection_execution(rejection, worktree_context, approver)?;
     record_refusal(&execution, worktree_context, requester, scopes);
     Ok(execution)
 }
@@ -1292,8 +1298,9 @@ fn first_touch_edit_identity(
     let caller = ledger::resolve_identity(worktree)?;
     let selected = if matches!(selection, CheckReservationSelection::EditHook) {
         ledger.with_validated_reservation_facts(|reservations, _| {
-            let reservations =
-                reservations.map_err(|error| ClaimError::ReservationReplay(error.clone()))?;
+            let reservations = reservations.map_err(|error| {
+                ClaimError::ReservationReplay(worktree.journal_path(), error.clone())
+            })?;
             edit_hook_authorization(
                 reservations,
                 caller,
@@ -1541,9 +1548,9 @@ fn first_touch_execution_from_outcome(
         LedgerCommittedActionOutcome::Rejected(
             FirstTouchClaimRejection::FullReconciliationRequired,
         ) => Err(ClaimError::FullReconciliationRequired),
-        LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::Replay(error)) => {
-            Err(ClaimError::ReservationReplay(error))
-        },
+        LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::Replay(error)) => Err(
+            ClaimError::ReservationReplay(worktree_context.journal_path(), error),
+        ),
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::CoordinationIdentity(
             rejection,
         )) => Err(ClaimError::CoordinationIdentity(rejection)),
@@ -1700,6 +1707,7 @@ fn claim_execution_from_outcome(
 
 fn claim_rejection_execution(
     rejection: ClaimRejection,
+    worktree_context: &WorktreeContext,
     approver: Option<OverlapApprover>,
 ) -> Result<ClaimExecution, ClaimError> {
     match rejection {
@@ -1724,7 +1732,10 @@ fn claim_rejection_execution(
         ClaimRejection::NothingToReplace(blockers) => {
             Ok(ClaimExecution::NothingToReplace(blockers))
         },
-        ClaimRejection::Replay(error) => Err(ClaimError::ReservationReplay(error)),
+        ClaimRejection::Replay(error) => Err(ClaimError::ReservationReplay(
+            worktree_context.journal_path(),
+            error,
+        )),
         ClaimRejection::EdgeReplay(error) => Err(ClaimError::EdgeReplay(error)),
         ClaimRejection::CoordinationIdentity(rejection) => {
             Err(ClaimError::CoordinationIdentity(rejection))
@@ -3267,6 +3278,7 @@ fn consume_named(
         },
         (_, LedgerCommittedActionOutcome::Rejected(rejection)) => claim_rejection_execution(
             rejection,
+            &context.worktree_context,
             config.overlap_approver(context.worktree_context.repository_root()),
         ),
     }

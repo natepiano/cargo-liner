@@ -1810,7 +1810,7 @@ fn execute_identity_command() -> OutputEnvelope {
 
 fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
     match error {
-        LedgerTransactionError::LockContention => {
+        LedgerTransactionError::LockContention(_) => {
             OutputEnvelope::contention(CommandVerb::Identity, &error.to_string())
         },
         LedgerTransactionError::LedgerUnreadable(error) => {
@@ -1904,9 +1904,11 @@ fn pin_unrecorded_targets(
         LedgerTransactionOutcome::Rejected(TargetPinRejection::NothingToPin) => {
             Ok((TargetPinOutcome::NothingToPin, target))
         },
-        LedgerTransactionOutcome::Rejected(TargetPinRejection::Replay(error)) => Err(
-            TargetPinFailure::Ledger(LedgerError::ReservationReplay(error).into()),
-        ),
+        LedgerTransactionOutcome::Rejected(TargetPinRejection::Replay(error)) => {
+            Err(TargetPinFailure::Ledger(
+                LedgerError::ReservationReplay(ledger.journal_path().to_owned(), error).into(),
+            ))
+        },
     }
 }
 
@@ -2070,9 +2072,12 @@ fn gate_total_deadline_diagnostic() -> String {
     )
 }
 
-fn gate_lock_deadline_diagnostic() -> String {
+fn gate_lock_deadline_diagnostic(path: Option<&Path>) -> String {
+    let location = path.map_or_else(String::new, |path| {
+        format!(" Lock file: {}.", path.display())
+    });
     format!(
-        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made.{location} Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
         MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
     )
 }
@@ -2223,7 +2228,8 @@ fn inactive_hook_message(reference: &impl Display, reason: &ManagedHookInactivit
         ManagedHookInactivity::InstallationFailed { diagnostic } => diagnostic.as_str(),
     };
     format!(
-        "The reference-transaction hook remains inactive after the trunk rename to {reference}. {cause} Correct the installation problem and run cargo berth init."
+        "The reference-transaction hook remains inactive after the trunk rename to {reference}. {}. Correct the installation problem and run cargo berth init.",
+        cause.trim_end_matches('.')
     )
 }
 
@@ -2554,10 +2560,10 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
             ));
             BerthExit::Clear.into()
         },
-        GateError::Transaction(LedgerTransactionError::LockContention) => {
+        GateError::Transaction(LedgerTransactionError::LockContention(path)) => {
             write_reference_transaction_diagnostic(format_args!(
                 "{}",
-                gate_lock_deadline_diagnostic()
+                gate_lock_deadline_diagnostic(path.as_deref())
             ));
             BerthExit::BlockedByContention.into()
         },
@@ -2623,7 +2629,7 @@ fn repair_ordering_cycle(repository_root: &Path) -> OutputEnvelope {
     match Ledger::repair_ordering_cycle(repository_root) {
         Ok(repair) => OutputEnvelope::ordering_cycle_repaired(repair),
         Err(LedgerTransactionError::LedgerUnreadable(error)) => initialization_error(error),
-        Err(error @ LedgerTransactionError::LockContention) => {
+        Err(error @ LedgerTransactionError::LockContention(_)) => {
             OutputEnvelope::contention(CommandVerb::Init, &error.to_string())
         },
         Err(LedgerTransactionError::CorrectableInput(error)) => {
@@ -2637,10 +2643,9 @@ fn repair_ordering_cycle(repository_root: &Path) -> OutputEnvelope {
 
 fn initialization_error(error: LedgerError) -> OutputEnvelope {
     match LedgerTransactionError::from(error) {
-        LedgerTransactionError::LockContention => OutputEnvelope::contention(
-            CommandVerb::Init,
-            &LedgerTransactionError::LockContention.to_string(),
-        ),
+        error @ LedgerTransactionError::LockContention(_) => {
+            OutputEnvelope::contention(CommandVerb::Init, &error.to_string())
+        },
         LedgerTransactionError::LedgerUnreadable(error) => {
             OutputEnvelope::ledger_error(CommandVerb::Init, &error)
         },
@@ -2999,7 +3004,7 @@ mod tests {
             super::inactive_hook_message(
                 &"refs/heads/new",
                 &ManagedHookInactivity::InstallationFailed {
-                    diagnostic: "Access denied.".into(),
+                    diagnostic: "Access denied".into(),
                 }
             ),
             "The reference-transaction hook remains inactive after the trunk rename to refs/heads/new. Access denied. Correct the installation problem and run cargo berth init."
@@ -3049,7 +3054,14 @@ mod tests {
             )
         );
         assert_eq!(
-            gate_lock_deadline_diagnostic(),
+            gate_lock_deadline_diagnostic(Some(Path::new("/ledger/mutation.lock"))),
+            format!(
+                "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: /ledger/mutation.lock. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+                MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
+            )
+        );
+        assert_eq!(
+            gate_lock_deadline_diagnostic(None),
             format!(
                 "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
                 MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),

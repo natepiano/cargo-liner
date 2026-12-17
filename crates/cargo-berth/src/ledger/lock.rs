@@ -218,13 +218,17 @@ impl Display for MutationLockError {
                 formatter,
                 "Cannot send the ledger mutation lock wait notification to UDP destination {destination}: {source}"
             ),
-            Self::AcquisitionTimedOut(path) => write!(
-                formatter,
-                "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
-                path.display(),
-            ),
+            Self::AcquisitionTimedOut(path) => format_timeout(formatter, path),
         }
     }
+}
+
+pub(super) fn format_timeout(formatter: &mut Formatter<'_>, path: &Path) -> fmt::Result {
+    write!(
+        formatter,
+        "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+        path.display(),
+    )
 }
 
 impl Error for MutationLockError {}

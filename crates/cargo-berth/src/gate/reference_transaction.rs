@@ -436,6 +436,7 @@ fn evaluate_prepared_updates(
     let result = decision::evaluate_updates(repository, berth_config, &purpose, |state, _| {
         let reservations = state.reservations().map_err(|error| {
             GatePreparationRejection::Failed(GateError::Ledger(LedgerError::ReservationReplay(
+                repository.context().journal_path(),
                 error,
             )))
         })?;
@@ -457,7 +458,12 @@ fn evaluate_prepared_updates(
 fn read_gate_reservations(context: &WorktreeContext) -> Result<Vec<Reservation>, GateError> {
     Ledger::open_from_discovered_worktree(context)?
         .read_validated_live_reservations()?
-        .map_err(|error| GateError::Ledger(LedgerError::ReservationReplay(error)))
+        .map_err(|error| {
+            GateError::Ledger(LedgerError::ReservationReplay(
+                context.journal_path(),
+                error,
+            ))
+        })
 }
 
 fn committed_target_candidates<'transaction>(

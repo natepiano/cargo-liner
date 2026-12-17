@@ -962,10 +962,7 @@ fn read_merge_messages(output: &mut impl BufRead) -> io::Result<Vec<MergeTreeMes
 fn read_merge_field(output: &mut impl BufRead) -> io::Result<Vec<u8>> {
     let mut field = Vec::new();
     if output.read_until(0, &mut field)? == 0 || field.pop() != Some(0) {
-        return Err(io::Error::new(
-            ErrorKind::UnexpectedEof,
-            "incomplete batch reply field",
-        ));
+        return Err(ErrorKind::UnexpectedEof.into());
     }
     Ok(field)
 }
@@ -1695,7 +1692,6 @@ mod tests {
             (b"1\0tree\0\0bad\0", "invalid message path count"),
             (b"1\0tree\0\x001\0\0", "invalid empty message path"),
             (b"1\0tree\0\x000\0\0message\0", "incomplete message"),
-            (b"1\0tree", "incomplete batch reply field"),
         ] {
             let error = super::read_merge_reply(&mut reply, MergeTreeMessages::Include)
                 .err()
@@ -1735,6 +1731,27 @@ mod tests {
                 "Cannot run git merge-tree at {}: invalid batch status",
                 directory.path().display()
             )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn partial_merge_tree_reply_reports_the_exit_status() -> FixtureResult {
+        let child = command::spawn_with_piped_output(
+            Command::new("sh")
+                .args(["-c", "read -r request; printf '1\\000tree'; exit 23"])
+                .stdin(Stdio::piped()),
+        )?;
+        let mut process = MergeTreeProcess::start(child, MergeTreeMessages::Include)?;
+        let object = UNAVAILABLE_OBJECT_ID.parse()?;
+        let error = process
+            .merge(&object, &object)
+            .err()
+            .ok_or("expected a partial reply")?;
+        let status = ExitStatus::from_raw(23 << 8);
+        assert_eq!(
+            error.to_string(),
+            format!("git merge-tree failed: {status}")
         );
         Ok(())
     }

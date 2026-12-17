@@ -1497,7 +1497,7 @@ fn a_session_checks_its_held_path_without_waiting_for_the_mutation_lock() {
         session,
         HeldLockCheck::Wait(Duration::from_millis(100)),
     );
-    assert_check_contention(&unheld);
+    assert_check_contention(root, &unheld);
 }
 
 #[derive(Clone, Copy)]
@@ -1551,7 +1551,7 @@ fn check_at_held_mutation_lock(
 }
 
 /// A lock deadline must identify the busy ledger, without inventing an overlap holder.
-fn assert_check_contention(output: &Output) {
+fn assert_check_contention(root: &Path, output: &Output) {
     let envelope = json_output(output);
     assert_eq!(output.status.code(), Some(6), "{envelope}");
     assert_eq!(envelope["exit_code"], 6);
@@ -1559,12 +1559,12 @@ fn assert_check_contention(output: &Output) {
     assert_eq!(envelope["verb"], "check");
     assert_eq!(envelope["blocked_by"], serde_json::json!([]));
     assert_eq!(envelope["reservations"], serde_json::json!([]));
-    assert!(
-        envelope["message"]
-            .as_str()
-            .expect("busy diagnostic")
-            .contains("another cargo-berth operation is still running"),
-        "{envelope}"
+    assert_eq!(
+        envelope["message"],
+        format!(
+            "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+            root.join(LOCK_PATH).display()
+        )
     );
 }
 
@@ -1619,7 +1619,7 @@ fn fast_path_declines_a_partially_covered_tree() {
         "tree-session",
         HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
-    assert_check_contention(&contended);
+    assert_check_contention(root, &contended);
     let checked = run_berth_with_session(root, &["check", "tree:src", "--json"], "tree-session");
     assert_success(&checked);
     assert_eq!(
@@ -1679,7 +1679,7 @@ fn fast_path_declines_an_unmapped_session_with_one_active_reservation() {
         "unmapped",
         HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
-    assert_check_contention(&contended);
+    assert_check_contention(root, &contended);
     let checked = run_berth_with_session(root, &["check", "file:held.rs", "--json"], "unmapped");
     assert_success(&checked);
     let acquisition = &json_output(&checked)["payload"]["data"]["acquisition"];
@@ -1743,7 +1743,7 @@ fn fast_path_explicit_selection_reuses_its_mapping_but_locks_before_remapping() 
         "explicit-session",
         HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
-    assert_check_contention(&contended);
+    assert_check_contention(root, &contended);
     assert_eq!(
         fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings"),
         mappings
@@ -1814,7 +1814,7 @@ fn fast_path_envelope_equals_the_locked_already_held_answer() {
         "comparison-session",
         HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
-    assert_check_contention(&contended);
+    assert_check_contention(root, &contended);
     let locked = run_berth_with_session(root, &arguments, "comparison-session");
     assert_success(&locked);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");

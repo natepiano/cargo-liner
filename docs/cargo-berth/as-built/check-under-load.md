@@ -145,7 +145,7 @@ impl ReconcileError {
 
 | Failure | Answer |
 | --- | --- |
-| `Transaction(LockContention)` | `OutputEnvelope::contention`: status `contention`, exit 6, empty `blocked_by` and `reservations`; message "another cargo-berth operation is still running; wait for it to finish, then retry" |
+| `Transaction(LockContention)` | The response has status `contention`, exit code 6 and empty `blocked_by` and `reservations` arrays. The timeout message names the lock path and tells the caller to retry. |
 | `RewriteSubjectChanged` | `contention` |
 | `Git`, `WorktreeRegistry`, `EdgeReplay`, `MissingReadinessFact` | `ledger_unreadable`, exit 4 |
 | `Config`, `Ledger` | `ledger_error` |

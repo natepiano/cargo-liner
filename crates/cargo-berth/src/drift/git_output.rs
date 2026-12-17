@@ -137,10 +137,10 @@ impl Display for DriftFingerprintError {
                 "git {command} failed while computing drift: {}",
                 git::bounded_git_stderr(stderr)
             ),
-            Self::GitOperation(command, root, error) => {
+            Self::GitOperation(step, root, error) => {
                 write!(
                     formatter,
-                    "Cannot compute drift provenance with git {command} at {}: {error}",
+                    "Cannot {step} for drift at {}: {error}",
                     root.display()
                 )
             },
@@ -610,12 +610,13 @@ mod tests {
     fn drift_command_failure_bounds_git_stderr_at_a_character_boundary() {
         let prefix = "a".repeat(1004);
         let stderr = format!("{prefix}雪{}", "tail".repeat(12));
-        let from_git = DriftFingerprintError::query_at("log", std::path::Path::new("/repo"))(
-            GitError::CommandFailed {
-                command: "log",
-                stderr:  stderr.clone(),
-            },
-        );
+        let from_git = DriftFingerprintError::query_at(
+            "read commit history",
+            std::path::Path::new("/repo"),
+        )(GitError::CommandFailed {
+            command: "log",
+            stderr:  stderr.clone(),
+        });
         let direct = completed_git_output(
             GitCommandOutputAvailability::Available(Output {
                 status: ExitStatus::from_raw(1 << 8),
@@ -629,12 +630,23 @@ mod tests {
             from_git.to_string(),
             format!("git log at /repo failed while computing drift: {prefix} [stderr truncated]")
         );
-        let error = DriftFingerprintError::query_at("rev-list", std::path::Path::new("/repo"))(
-            GitError::Io(std::io::Error::other("denied")),
-        );
+        let error = DriftFingerprintError::query_at(
+            "read commit history",
+            std::path::Path::new("/repo"),
+        )(GitError::MissingCommitExpression {
+            expression: "HEAD".into(),
+        });
         assert_eq!(
             error.to_string(),
-            "Cannot compute drift provenance with git rev-list at /repo: denied"
+            "Cannot read commit history for drift at /repo: git commit expression \"HEAD\" does not resolve"
+        );
+        let status = DriftFingerprintError::query_at(
+            "read worktree changes",
+            std::path::Path::new("/repo"),
+        )(GitError::Io(std::io::Error::other("denied")));
+        assert_eq!(
+            status.to_string(),
+            "Cannot read worktree changes for drift at /repo: denied"
         );
         assert_eq!(
             direct.as_ref().err().map(ToString::to_string),

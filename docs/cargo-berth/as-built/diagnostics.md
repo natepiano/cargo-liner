@@ -99,3 +99,13 @@ A failed read from standard input identifies the Git reference transaction.
 The checkpoint uses the path policy error's operation, configuration path and cause.
 The liveness test checks staged non-UTF-8 paths on all supported systems.
 Linux also checks an untracked non-UTF-8 path. macOS rejects that file name with `EILSEQ`.
+
+## Next change
+
+List 2783 remains open until all rows are complete.
+
+| Site | Required change |
+| --- | --- |
+| `git/read.rs`, `failure` and its callers | Include the repository directory in each `could not {activity}` message. Identify the failed step when several reads share an activity. |
+| `config.rs:576-591` | Name the configuration file for syntax errors, invalid values, invalid strings, duplicate keys and unknown keys. |
+| `output.rs`, release disposition messages | Replace the four uses of `Debug` for `ReleaseDisposition` with descriptions of the release outcome. |

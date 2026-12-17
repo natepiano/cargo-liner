@@ -322,6 +322,13 @@ impl WorktreeContext {
     /// Return the shared cargo-berth ledger directory.
     pub(crate) fn ledger_directory(&self) -> PathBuf { self.shared_ledger_directory.0.clone() }
 
+    /// Return the shared journal path for this worktree.
+    pub(crate) fn journal_path(&self) -> PathBuf {
+        self.shared_ledger_directory
+            .0
+            .join(super::JOURNAL_FILE_NAME)
+    }
+
     /// Return the common-directory-relative worktree administrative locator.
     pub(crate) const fn administrative_locator(&self) -> &WorktreeAdministrativeLocator {
         &self.administrative_locator

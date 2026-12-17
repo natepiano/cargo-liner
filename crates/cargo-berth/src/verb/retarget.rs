@@ -47,7 +47,7 @@ pub(crate) fn execute(reservation_id: ReservationId, target_argument: &str) -> O
                 &expected_configuration_path,
             );
         },
-        Err(error) => return error.into_output(CommandVerb::Retarget),
+        Err(error) => return error.into_output(CommandVerb::Retarget, &invocation_directory),
     };
     let response = execute_after_reconciliation(reservation_id, target_argument);
     report.into_output(response)
@@ -135,12 +135,11 @@ fn execute_after_reconciliation(
             OutputEnvelope::invalid_input(CommandVerb::Retarget, &refusal.message())
         },
         Ok(LedgerTransactionOutcome::Rejected(RetargetRejection::Replay(error))) => {
-            OutputEnvelope::replay_failure(CommandVerb::Retarget, &error)
+            OutputEnvelope::replay_failure(CommandVerb::Retarget, ledger.journal_path(), &error)
         },
-        Err(LedgerTransactionError::LockContention) => OutputEnvelope::contention(
-            CommandVerb::Retarget,
-            &LedgerTransactionError::LockContention.to_string(),
-        ),
+        Err(error @ LedgerTransactionError::LockContention(_)) => {
+            OutputEnvelope::contention(CommandVerb::Retarget, &error.to_string())
+        },
         Err(LedgerTransactionError::CorrectableInput(error)) => {
             OutputEnvelope::invalid_input(CommandVerb::Retarget, &error.to_string())
         },

@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::path::Path;
+use std::path::PathBuf;
 
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -161,7 +162,7 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
                     &expected_configuration_path,
                 );
             },
-            Err(error) => return error.into_output(CommandVerb::Resolve),
+            Err(error) => return error.into_output(CommandVerb::Resolve, &invocation_directory),
         };
     let resolution = execute_resolution(
         resolve_request,
@@ -215,7 +216,7 @@ pub(crate) fn renew(renew_request: RenewRequest) -> OutputEnvelope {
                     &expected_configuration_path,
                 );
             },
-            Err(error) => return error.into_output(CommandVerb::Renew),
+            Err(error) => return error.into_output(CommandVerb::Renew, &invocation_directory),
         };
     let output_envelope = match execute_renewal(renew_request) {
         Ok(()) => OutputEnvelope::renewed(renew_request.reservation_id),
@@ -328,9 +329,10 @@ fn execute_every_incursion_resolution(
                 incident_ids,
             })
         },
-        Ok(LedgerReconciliationOutcome::Rejected(rejection)) => {
-            Err(RecoveryError::Rejected(rejection))
-        },
+        Ok(LedgerReconciliationOutcome::Rejected(rejection)) => Err(RecoveryError::Rejected(
+            ledger.journal_path().to_owned(),
+            rejection,
+        )),
         Err(LedgerCommittedActionError::Transaction(error)) => Err(error.into()),
         Err(LedgerCommittedActionError::Action(error)) => match error {},
     }
@@ -427,7 +429,10 @@ fn execute_one_incursion_resolution(
             incident_id,
         }),
         LedgerTransactionOutcome::Rejected(IncursionResolutionNotAppended::Rejected(rejection)) => {
-            Err(RecoveryError::Rejected(rejection))
+            Err(RecoveryError::Rejected(
+                ledger.journal_path().to_owned(),
+                rejection,
+            ))
         },
     }
 }
@@ -532,11 +537,12 @@ fn execute_reservation_resolution(
             LedgerCommittedActionError::Transaction(error) => RecoveryError::Transaction(error),
             LedgerCommittedActionError::Action(error) => error,
         })?;
-    resolution_enrollment_from_outcome(outcome)
+    resolution_enrollment_from_outcome(&ledger, outcome)
 }
 
 /// Convert one committed reservation-resolution transaction into its enrolled result.
 fn resolution_enrollment_from_outcome(
+    ledger: &Ledger,
     outcome: LedgerCommittedActionOutcome<RecoveryRejection, ResolvePayloadSeed>,
 ) -> Result<Enrollment<ResolvePayload>, RecoveryError> {
     match outcome {
@@ -553,9 +559,10 @@ fn resolution_enrollment_from_outcome(
         LedgerCommittedActionOutcome::Rejected(RecoveryRejection::Git(error)) => {
             Err(RecoveryError::Git(error))
         },
-        LedgerCommittedActionOutcome::Rejected(rejection) => {
-            Err(RecoveryError::Rejected(rejection))
-        },
+        LedgerCommittedActionOutcome::Rejected(rejection) => Err(RecoveryError::Rejected(
+            ledger.journal_path().to_owned(),
+            rejection,
+        )),
     }
 }
 
@@ -613,7 +620,10 @@ fn execute_renewal(renew_request: RenewRequest) -> Result<(), RecoveryError> {
     )?;
     match outcome {
         LedgerTransactionOutcome::Appended { .. } => Ok(()),
-        LedgerTransactionOutcome::Rejected(rejection) => Err(RecoveryError::Rejected(rejection)),
+        LedgerTransactionOutcome::Rejected(rejection) => Err(RecoveryError::Rejected(
+            ledger.journal_path().to_owned(),
+            rejection,
+        )),
     }
 }
 
@@ -1230,7 +1240,7 @@ enum RecoveryError {
     Git(GitError),
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
-    Rejected(RecoveryRejection),
+    Rejected(PathBuf, RecoveryRejection),
 }
 
 impl RecoveryError {
@@ -1240,11 +1250,8 @@ impl RecoveryError {
         reservation_id: ReservationId,
     ) -> OutputEnvelope {
         match self {
-            Self::Transaction(LedgerTransactionError::LockContention) => {
-                OutputEnvelope::contention(
-                    command_verb,
-                    &LedgerTransactionError::LockContention.to_string(),
-                )
+            Self::Transaction(error @ LedgerTransactionError::LockContention(_)) => {
+                OutputEnvelope::contention(command_verb, &error.to_string())
             },
             Self::Transaction(LedgerTransactionError::CorrectableInput(error)) => {
                 OutputEnvelope::invalid_input(command_verb, &error.to_string())
@@ -1252,13 +1259,14 @@ impl RecoveryError {
             Self::Transaction(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
                 OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
-            Self::Rejected(RecoveryRejection::Replay(error)) => {
-                OutputEnvelope::replay_failure(command_verb, &error)
+            Self::Rejected(path, RecoveryRejection::Replay(error)) => {
+                OutputEnvelope::replay_failure(command_verb, &path, &error)
             },
-            Self::Rejected(RecoveryRejection::EdgeReplay(error)) => {
+            Self::Rejected(_, RecoveryRejection::EdgeReplay(error)) => {
                 OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
             Self::Rejected(
+                _,
                 RecoveryRejection::IncursionIncidentAlreadyResolvedByDifferentCoordinationActor {
                     reservation_id,
                     incident_id,
@@ -1274,7 +1282,7 @@ impl RecoveryError {
                 resolution_event_id,
                 resolved_at,
             ),
-            Self::Rejected(rejection) => {
+            Self::Rejected(_, rejection) => {
                 OutputEnvelope::invalid_input(command_verb, &rejection.message(reservation_id))
             },
             Self::Config(error) => {
@@ -1452,9 +1460,10 @@ mod tests {
     #[test]
     fn recovery_replay_rejection_preserves_reason_and_subject() {
         let reservation_id = ReservationId::new();
-        let output_envelope = RecoveryError::Rejected(RecoveryRejection::Replay(
-            ReservationReplayError::UnknownReservation(reservation_id),
-        ))
+        let output_envelope = RecoveryError::Rejected(
+            "/ledger/journal.ndjson".into(),
+            RecoveryRejection::Replay(ReservationReplayError::UnknownReservation(reservation_id)),
+        )
         .into_output(CommandVerb::Resolve, reservation_id);
         let value =
             serde_json::to_value(output_envelope).expect("recovery response should serialize");

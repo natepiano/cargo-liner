@@ -460,7 +460,7 @@ pub(super) fn retry_rewrite_reconciliation<Output>(
     })
     .map_err(|error| match error {
         GateError::Planning(GateReconciliationError::RewriteSubjectChanged(_)) => {
-            GateError::Transaction(LedgerTransactionError::LockContention)
+            GateError::Transaction(LedgerTransactionError::LockContention(None))
         },
         error => error,
     })
@@ -950,7 +950,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(GateError::Transaction(
-                LedgerTransactionError::LockContention
+                LedgerTransactionError::LockContention(None)
             ))
         ));
 
