@@ -1,6 +1,7 @@
 //! The journal, append-only between compactions, and its complete version-one operation union.
 
 mod checkpoint_coordination;
+mod parallel_replay;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -62,6 +63,7 @@ use crate::config::InitializationState;
 use crate::coordination_identity::CoordinationIdentityProvenance;
 use crate::edge::CycleClosingEdge;
 use crate::edge::OrderingReason;
+use crate::gate_timing::GateStep;
 use crate::ids::CoordinationRunId;
 use crate::ids::EdgeId;
 use crate::ids::EventId;
@@ -2835,6 +2837,7 @@ impl Journal {
         &self,
         replay: &mut JournalReplay,
     ) -> Result<(), JournalError> {
+        let _step = GateStep::JournalReplay.enter();
         let mut journal_file =
             fs::File::open(&self.path).map_err(FileOperationError::at(OPEN_JOURNAL, &self.path))?;
         let replayed_length = u64::from(replay.end_offset);
@@ -2977,6 +2980,7 @@ impl Journal {
             return Ok(SessionJournalAppend::Empty);
         };
 
+        let _step = GateStep::JournalWrite.enter();
         let mut journal_file =
             OpenOptions::new()
                 .append(true)
@@ -3077,9 +3081,20 @@ impl JournalReplay {
 
     /// Extend the replayed byte range over `complete_records`, the bytes that follow it.
     fn cover(&mut self, complete_records: &[u8]) -> Result<(), JournalError> {
-        let length = u64::try_from(complete_records.len()).map_err(JournalError::too_large)?;
+        self.cover_with_fingerprint(
+            complete_records.len(),
+            self.fingerprint.continued(complete_records),
+        )
+    }
+
+    fn cover_with_fingerprint(
+        &mut self,
+        length: usize,
+        fingerprint: JournalFingerprint,
+    ) -> Result<(), JournalError> {
+        let length = u64::try_from(length).map_err(JournalError::too_large)?;
         self.end_offset = JournalByteOffset::from(u64::from(self.end_offset) + length);
-        self.fingerprint = self.fingerprint.continued(complete_records);
+        self.fingerprint = fingerprint;
         Ok(())
     }
 
@@ -3144,19 +3159,13 @@ fn decode_complete_records(
     first_line: usize,
     mut visit: impl FnMut(JournalEvent, u64),
 ) -> Result<usize, JournalError> {
-    let complete_end = bytes
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1);
-    let complete_records = &bytes[..complete_end];
-    let records = complete_records.split(|byte| *byte == b'\n');
-    let line_count = records.clone().count();
-    for (line_index, record) in records.enumerate() {
+    let complete_records = complete_prefix(bytes);
+    let Some((_, records)) = complete_records.split_last() else {
+        return Ok(0);
+    };
+    for (line_index, record) in records.split(|byte| *byte == b'\n').enumerate() {
         let line = first_line + line_index;
         if record.is_empty() {
-            if line_index + 1 == line_count {
-                continue;
-            }
             return Err(JournalError::CorruptInteriorRecord {
                 path: JOURNAL_FILE_NAME.into(),
                 line,
@@ -3172,7 +3181,14 @@ fn decode_complete_records(
             })?;
         visit(decode_record(record, line)?, record_bytes);
     }
-    Ok(complete_end)
+    Ok(complete_records.len())
+}
+
+fn complete_prefix(bytes: &[u8]) -> &[u8] {
+    bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(&[], |index| &bytes[..=index])
 }
 
 /// Decode every complete record, including the records no production reader retains.

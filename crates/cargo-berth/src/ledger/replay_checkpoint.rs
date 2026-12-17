@@ -65,6 +65,7 @@ use super::journal::ReservationReplay;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingGraph;
 use crate::edge::OrderingReplayRecord;
+use crate::gate_timing::GateStep;
 use crate::ids::JournalByteOffset;
 use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
@@ -405,6 +406,7 @@ impl<'a> ReplayCheckpoint<'a> {
         &self,
         journal_path: &Path,
     ) -> Result<(JournalReplay, JournalReplaySource), JournalError> {
+        let load = GateStep::CheckpointLoad.enter();
         let mut journal_file =
             File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
         let metadata = journal_file
@@ -412,6 +414,8 @@ impl<'a> ReplayCheckpoint<'a> {
             .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
         let journal = JournalFileIdentity::from(&metadata);
         let (start, replay_start) = self.load(&mut journal_file, journal, metadata.len());
+        drop(load);
+        let read = GateStep::JournalRead.enter();
         let start_offset = u64::from(start.end_offset);
         let start_record_count = start.record_count;
         journal_file
@@ -422,9 +426,12 @@ impl<'a> ReplayCheckpoint<'a> {
             .read_to_end(&mut appended)
             .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
 
+        drop(read);
+        let decode = GateStep::RecordDecode.enter();
         let (replay, complete_end) = start
-            .extended_over(&appended)
+            .replay_tail(&appended)
             .map_err(JournalError::at(journal_path))?;
+        drop(decode);
         let growth = u64::from(replay.end_offset) - start_offset;
         let write_budget = replay_start.write_budget(growth, self.interval.maximum_write_ratio);
         if !matches!(write_budget, WriteBudget::Exceeded)
@@ -1045,6 +1052,71 @@ mod tests {
             assert_eq!(fixture.header()?.end_offset, replay.end_offset);
         }
         Ok(())
+    }
+
+    #[test]
+    fn valid_checkpoint_replays_only_the_tail() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        let events = journal::fold_sequence_events()?;
+        let (prefix, tail) = events.split_at(events.len() / 2);
+        fixture.journal.append_events(prefix)?;
+        let saved = fixture.write_checkpoint()?;
+        fixture.journal.append_events(tail)?;
+        let before = CHECKPOINT_PART_DECODES.get();
+        let (actual, _) = fixture
+            .kept_checkpoint()
+            .replay_journal(&fixture.journal_path)?;
+        assert!(CHECKPOINT_PART_DECODES.get() > before);
+        assert_eq!(actual, Journal::replay_read_only(&fixture.journal_path)?);
+        assert_eq!(fixture.load(&fixture.checkpoint())?, Some(saved));
+        Ok(())
+    }
+
+    fn assert_rebuilt_once(invalidation: Invalidation) -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::fold_sequence_events()?)?;
+        fixture.write_checkpoint()?;
+        fixture.invalidate(invalidation)?;
+        let expected = Journal::replay_read_only(&fixture.journal_path)?;
+        let checkpoint = fixture.rewritten_checkpoint();
+        assert_eq!(fixture.load(&checkpoint)?, None);
+        assert_eq!(
+            checkpoint.replay_journal(&fixture.journal_path)?.0,
+            expected
+        );
+        assert_eq!(fixture.load(&checkpoint)?.as_ref(), Some(&expected));
+        let published = File::open(&fixture.checkpoint_path)?;
+        assert_eq!(
+            checkpoint.replay_journal(&fixture.journal_path)?.0,
+            expected
+        );
+        assert_eq!(
+            JournalFileIdentity::from(&published.metadata()?),
+            JournalFileIdentity::from(&fs::metadata(&fixture.checkpoint_path)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_checkpoint_rebuilds_once() -> Result<(), Box<dyn Error>> {
+        assert_rebuilt_once(Invalidation::Missing)
+    }
+
+    #[test]
+    fn corrupt_checkpoint_rebuilds_once() -> Result<(), Box<dyn Error>> {
+        assert_rebuilt_once(Invalidation::Unparsable)
+    }
+
+    #[test]
+    fn shorter_journal_rebuilds_checkpoint_once() -> Result<(), Box<dyn Error>> {
+        assert_rebuilt_once(Invalidation::JournalShortened)
+    }
+
+    #[test]
+    fn changed_fold_format_rebuilds_checkpoint_once() -> Result<(), Box<dyn Error>> {
+        assert_rebuilt_once(Invalidation::FoldFormatVersion)
     }
 
     #[test]

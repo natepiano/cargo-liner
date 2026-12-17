@@ -98,6 +98,12 @@ pub(super) const GIT_COMMON_DIRECTORY_ENVIRONMENT: &str = "GIT_COMMON_DIR";
 pub(super) const GIT_DIRECTORY_ENVIRONMENT: &str = "GIT_DIR";
 pub(crate) const HARNESS_SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
+// parallel journal replay
+pub(super) const DECODE_BATCH_BYTES: usize = 256 * 1_024;
+pub(super) const DECODE_WORKERS: usize = 8;
+pub(super) const PARALLEL_REPLAY_BYTES: usize = 16 * 1_024 * 1_024;
+pub(super) const QUEUED_BATCHES_PER_WORKER: usize = 3;
+
 // replay checkpoint
 /// Allow a refresh after this many journal bytes when the write budget covers it.
 pub(super) const REPLAY_CHECKPOINT_INTERVAL_BYTES: u64 = 256 * 1_024;
