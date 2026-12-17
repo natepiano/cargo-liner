@@ -79,7 +79,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
     }
 }
 
-fn check_revision(db: &Connection, revision: i64) -> Result<(), WriteError> {
+pub(super) fn check_revision(db: &Connection, revision: i64) -> Result<(), WriteError> {
     let current: i64 = db.query_row("SELECT revision FROM main.ledger_revision", [], |row| {
         row.get(0)
     })?;

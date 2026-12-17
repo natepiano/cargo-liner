@@ -45,6 +45,9 @@ pub(super) fn write(
         )));
     }
     match action {
+        "merge" | "share-checkpoint" | "release-berth" => {
+            super::merge::write(connection, action, input)
+        },
         "reserve-id" => reserve_id(connection),
         "prepare-publication" | "finish-publication" | "checkpoint" | "restore-checkpoint" => {
             super::publication::write(connection, action, input)

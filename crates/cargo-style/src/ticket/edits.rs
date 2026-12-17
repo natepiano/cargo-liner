@@ -51,7 +51,7 @@ struct Refusal {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Disposition {
+pub(super) struct Disposition {
     name: String,
     line: i64,
     text: String,
@@ -361,18 +361,27 @@ fn record_refusal(
         return Ok(false);
     }
     if let Some(d) = &entry.disposition {
-        if !matches!(d.kind.as_str(), "blocked" | "unproved") {
-            return Err(Refused("invalid rename disposition".into()));
-        }
-        db.execute("INSERT INTO main.rename_dispositions(finding_id,name,line,text,kind,reason) VALUES(?,?,?,?,?,?)
-            ON CONFLICT(finding_id) DO UPDATE SET name=excluded.name,line=excluded.line,text=excluded.text,
-            kind=excluded.kind,reason=excluded.reason WHERE name!=excluded.name OR line!=excluded.line
-            OR text!=excluded.text OR kind!=excluded.kind OR reason!=excluded.reason",
-            params![identity,d.name,d.line,d.text,d.kind,d.reason])?;
+        save_disposition(db, identity, d)?;
     }
     db.execute(
         "INSERT INTO main.bulk_refusals VALUES(?,?,?,?)",
         params![identity, id, entry.reason, now],
     )?;
     Ok(true)
+}
+
+pub(super) fn save_disposition(
+    db: &Connection,
+    identity: &str,
+    d: &Disposition,
+) -> Result<(), WriteError> {
+    if !matches!(d.kind.as_str(), "blocked" | "unproved") {
+        return Err(Refused("invalid rename disposition".into()));
+    }
+    db.execute("INSERT INTO main.rename_dispositions(finding_id,name,line,text,kind,reason) VALUES(?,?,?,?,?,?)
+            ON CONFLICT(finding_id) DO UPDATE SET name=excluded.name,line=excluded.line,text=excluded.text,
+            kind=excluded.kind,reason=excluded.reason WHERE name!=excluded.name OR line!=excluded.line
+            OR text!=excluded.text OR kind!=excluded.kind OR reason!=excluded.reason",
+            params![identity,d.name,d.line,d.text,d.kind,d.reason])?;
+    Ok(())
 }

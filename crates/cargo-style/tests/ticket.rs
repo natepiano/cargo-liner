@@ -590,3 +590,108 @@ fn ticket_publication_restore_requires_the_same_withdrawal() -> TestResult<()> {
     assert_eq!(result, ("checkpointed".into(), "filed".into(), "1".into()));
     Ok(())
 }
+
+#[test]
+fn ticket_merge_checks_evidence_and_releases_only_the_confirmed_phase() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-merge-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    db.execute_batch(r#"
+        UPDATE tickets SET state='checkpointed',checkpoint='tip',reservation_session_dir='run',reservation_phase='phase';
+        ALTER TABLE held_findings ADD COLUMN person_read_by TEXT DEFAULT 'reader';
+        ALTER TABLE held_findings ADD COLUMN line INTEGER DEFAULT 5;
+        ALTER TABLE held_findings ADD COLUMN text TEXT;
+        ALTER TABLE held_findings ADD COLUMN followed_from TEXT;
+        ALTER TABLE held_findings ADD COLUMN followed_from_line INTEGER;
+        ALTER TABLE held_findings ADD COLUMN followed_from_commit TEXT;
+        ALTER TABLE held_findings ADD COLUMN followed_at TEXT;
+        CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
+        INSERT INTO held_findings(finding_id,path,state) VALUES('types','src/lib.rs','unfiled');
+        INSERT INTO held_findings(finding_id,state,build_ticket) VALUES('rename','filed','1');
+        CREATE TABLE judgments(id INTEGER PRIMARY KEY,rule,rule_blob,input_scope,input_fingerprint,path,
+            "commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation,
+            UNIQUE(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker));
+        CREATE VIEW active_judgments AS SELECT * FROM judgments;
+        INSERT INTO judgments VALUES(1,'rule','blob','scope','old','src/lib.rs','base','ok','','1','worker','then','file','[]',1);
+    "#)?;
+    let mut request = json!({
+        "id":"1","checkpoint":"tip","revision":0,"recorded_at":"now",
+        "restamps":[{"judgment_id":1,"scope":"scope","fingerprint":"new"}],
+        "moves":[{"identity":"types","path":"src/lib.rs","old_line":5,"line":8,"text":"new","from_commit":"base"}],
+        "checks":[{"identity":"finding","outcome":"applied"},
+                  {"identity":"rename","outcome":{"blocked":{"kind":"invalid","reason":"outer","name":"n","line":1,"text":"t"}}}]
+    });
+    assert!(!call(&path, "merge", &request)?.status.success());
+    request["revision"] = json!(1);
+    assert!(!call(&path, "merge", &request)?.status.success());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM judgments", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    request["checks"][1]["outcome"]["blocked"]["kind"] = json!("blocked");
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "merge", &request)?)?["status"],
+            status
+        );
+    }
+    let count: i64 = db.query_row(
+        r#"SELECT count(*) FROM tickets t, judgments j, held_findings f,
+        held_findings m, held_findings r JOIN rename_dispositions d ON d.finding_id=r.finding_id
+        WHERE t.state='merged' AND j."commit"='tip' AND j.input_fingerprint='new'
+        AND f.finding_id='finding' AND f.state='built' AND f.person_read_by='' AND f.built_at='now'
+        AND m.finding_id='types' AND m.line=8 AND m.followed_from_line=5 AND m.followed_at='tip'
+        AND r.finding_id='rename' AND r.build_ticket='' AND d.kind='blocked'"#,
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 1);
+    let mut release = json!({"id":"1","session_dir":"run","phase":"other"});
+    assert!(!call(&path, "release-berth", &release)?.status.success());
+    release["phase"] = json!("phase");
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "release-berth", &release)?)?["status"],
+            status
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ticket_merge_shares_only_complete_workspace_proofs() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-share-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    db.execute_batch(
+        "
+        CREATE TABLE bulk_workspace_tickets(ticket TEXT PRIMARY KEY,batch TEXT);
+        UPDATE tickets SET state='merged',base='base',checkpoint='tip';
+        INSERT INTO tickets(id,kind,family,crate,rules,state,base,branch,checkpoint)
+            SELECT '2',kind,family,crate,rules,'checkpointed',base,branch,'other' FROM tickets;
+    ",
+    )?;
+    let group = json!(["2", "1", "1"]);
+    assert!(!call(&path, "share-checkpoint", &group)?.status.success());
+    db.execute_batch("UPDATE tickets SET checkpoint='tip'")?;
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "share-checkpoint", &group)?)?["status"],
+            status
+        );
+    }
+    assert!(
+        !call(&path, "share-checkpoint", &json!(["2"]))?
+            .status
+            .success()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM bulk_workspace_tickets WHERE batch='1'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
+    Ok(())
+}

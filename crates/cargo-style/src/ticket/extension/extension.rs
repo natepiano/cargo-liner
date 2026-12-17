@@ -6,6 +6,8 @@ mod assignment;
 mod create;
 #[path = "../edits.rs"]
 mod edits;
+#[path = "../merge.rs"]
+mod merge;
 #[path = "../publication.rs"]
 mod publication;
 #[path = "../store.rs"]

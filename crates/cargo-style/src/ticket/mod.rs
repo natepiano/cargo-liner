@@ -3,6 +3,7 @@
 mod assignment;
 mod create;
 mod edits;
+mod merge;
 mod publication;
 mod store;
 
