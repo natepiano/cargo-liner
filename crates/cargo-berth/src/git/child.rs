@@ -29,12 +29,10 @@ use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::process::WaitId;
 
-/// The Git executable.
-pub(super) const GIT_BINARY: &str = "git";
-/// Disable optional locks for Git reads.
-pub(super) const GIT_NO_OPTIONAL_LOCKS_ARG: &str = "--no-optional-locks";
-/// Select the Git directory before the subcommand.
-pub(crate) const GIT_DIR_PREFIX: &str = "--git-dir=";
+use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
+use super::constants::GIT_BINARY;
+use super::constants::GIT_DIR_PREFIX;
+use super::constants::OUTPUT_READ_BUFFER_SIZE;
 
 /// Repository history walks and hooks may need seconds on a loaded host.
 pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
@@ -44,8 +42,6 @@ pub(super) const PIPE_EOF_DEADLINE: Duration = Duration::from_millis(250);
 const REAP_DEADLINE: Duration = Duration::from_millis(250);
 /// SIGKILL cleanup checks exit without allocating descriptors or workers.
 const REAP_CHECK_INTERVAL: Duration = Duration::from_millis(1);
-
-use super::constants::OUTPUT_READ_BUFFER_SIZE;
 use super::with_spawn_lock;
 
 #[cfg(test)]

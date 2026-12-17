@@ -1,5 +1,7 @@
 //! The native worktree registry and its shared reference snapshot.
 
+const READ_LINKED_WORKTREE_REGISTRATION: &str = "read the linked worktree registration";
+
 use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -99,11 +101,7 @@ impl LinkedWorktree {
     fn read(administration: &Path) -> Result<Self, GitError> {
         let registration = administration.join("gitdir");
         let gitdir = std::fs::read(&registration).map_err(|error| {
-            GitError::file_io(
-                "read the linked worktree registration",
-                &registration,
-                error,
-            )
+            GitError::file_io(READ_LINKED_WORKTREE_REGISTRATION, &registration, error)
         })?;
         let path = gix::path::from_bstr(gitdir.trim_ascii_end().as_bstr())
             .map_err(|error| read::failure("read linked worktree path", error))?;

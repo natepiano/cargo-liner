@@ -38,6 +38,8 @@ pub(crate) enum GateError {
     Config(ConfigError),
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
+    /// The reservation changed even on the last attempt to accept the rewrite.
+    RewriteSubjectChanged(ReservationId),
     Reconciliation(ReconcileError),
     Planning(GateReconciliationError),
     Git(GitError),
@@ -64,6 +66,10 @@ impl Display for GateError {
             Self::Config(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
+            Self::RewriteSubjectChanged(id) => write!(
+                formatter,
+                "Reservation {id} changed during rewrite acceptance. No integration decision was made."
+            ),
             Self::Reconciliation(error) => error.fmt(formatter),
             Self::Planning(error) => error.fmt(formatter),
             Self::Git(error) => error.fmt(formatter),

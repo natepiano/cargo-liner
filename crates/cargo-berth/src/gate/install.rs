@@ -163,7 +163,7 @@ pub(crate) fn install_managed_hooks(
     trunk_reference: &str,
 ) -> Vec<ManagedHookInstallation> {
     let setup = git::hooks_directory(policy_worktree)
-        .map_err(HookInstallationError::from)
+        .map_err(|error| HookInstallationError::Git(policy_worktree.to_owned(), Box::new(error)))
         .and_then(|hooks_directory| {
             fs::create_dir_all(&hooks_directory).map_err(FileOperationError::at(
                 CREATE_HOOK_DIRECTORY,
@@ -864,14 +864,18 @@ enum HookInstallationError {
     /// Filesystem access failed.
     Io(FileOperationError),
     /// Git could not resolve its effective hook directory.
-    Git(GitError),
+    Git(PathBuf, Box<GitError>),
 }
 
 impl Display for HookInstallationError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(formatter),
-            Self::Git(error) => write!(formatter, "managed hook path resolution failed: {error}"),
+            Self::Git(path, error) => write!(
+                formatter,
+                "Cannot resolve the hook directory for worktree {}: {error}",
+                path.display()
+            ),
         }
     }
 }
@@ -880,10 +884,6 @@ impl Error for HookInstallationError {}
 
 impl From<FileOperationError> for HookInstallationError {
     fn from(error: FileOperationError) -> Self { Self::Io(error) }
-}
-
-impl From<GitError> for HookInstallationError {
-    fn from(error: GitError) -> Self { Self::Git(error) }
 }
 
 #[cfg(test)]
@@ -908,6 +908,69 @@ mod tests {
     use super::REFERENCE_TRANSACTION_HOOK;
     use super::install_managed_hook;
     use super::reference_transaction_script;
+
+    #[test]
+    fn reference_warnings_name_the_executable_and_status() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let executable = root.path().join("test cargo-berth");
+        fs::write(&executable, "#!/bin/sh\nexit 127\n")?;
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700))?;
+        let script = super::repository_reference_transaction_script(
+            root.path(),
+            root.path(),
+            "refs/heads/main",
+            "test",
+        );
+        for (bypass, expected) in [
+            (
+                "1",
+                format!(
+                    "{} could not record this bypass (status 127). The hook permits this ref transaction and writes a marker for a later report. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n",
+                    executable.display()
+                ),
+            ),
+            (
+                "0",
+                format!(
+                    "The trunk gate could not run {} (status 127). The hook permits this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n",
+                    executable.display()
+                ),
+            ),
+        ] {
+            let mut child = Command::new("sh")
+                .args(["-c", &script, "hook", "prepared"])
+                .current_dir(root.path())
+                .env(EXECUTABLE_ENVIRONMENT, &executable)
+                .env("CARGO_BERTH_BYPASS", bypass)
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            writeln!(
+                child.stdin.take().expect("hook input"),
+                "{} {} refs/heads/main",
+                "0".repeat(40),
+                "1".repeat(40)
+            )?;
+            let output = child
+                .bounded_wait_with_output()
+                .expect("hook should finish");
+            assert!(output.status.success());
+            assert_eq!(output.stderr, expected.as_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hook_directory_failure_names_the_worktree() {
+        let error = super::HookInstallationError::Git(
+            "/repo".into(),
+            Box::new(super::GitError::Io(std::io::Error::other("denied"))),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Cannot resolve the hook directory for worktree /repo: denied"
+        );
+    }
 
     #[test]
     fn hook_errors_name_the_operation_path_and_cause() {

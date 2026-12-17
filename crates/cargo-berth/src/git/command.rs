@@ -9,9 +9,9 @@ use std::process::Stdio;
 
 use super::child;
 use super::child::ChildProcess;
-use super::child::GIT_BINARY;
-use super::child::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::BERTH_EXECUTABLE_ENVIRONMENT;
+use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
+use super::constants::GIT_BINARY;
 use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
 use super::constants::GIT_CONFIG_VALUE_PREFIX;
@@ -23,7 +23,6 @@ use super::constants::RETENTION_REF_CONFIG;
 use super::error::GitError;
 #[cfg(not(test))]
 use super::spawn_lock;
-use crate::ledger::FileOperationError;
 
 impl ChildProcess {
     pub(super) fn git_error(&self, source: Error) -> GitError {
@@ -82,6 +81,16 @@ impl From<io::Result<Output>> for GitCommandOutputAvailability {
     }
 }
 
+fn executable_error(root: &Path, source: &Error) -> Error {
+    Error::new(
+        source.kind(),
+        format!(
+            "Cannot locate the cargo-berth executable for Git hooks in repository {}: {source}",
+            root.display()
+        ),
+    )
+}
+
 /// Build a git subprocess rooted at `repository_root` without optional locks.
 pub(super) fn git_command(repository_root: &Path) -> io::Result<Command> {
     git_command_with_hook_execution_policy(repository_root, GitHookExecutionPolicy::Enabled)
@@ -108,16 +117,7 @@ pub(super) fn git_command_with_hook_execution_policy(
             let executable = match std::env::var_os(BERTH_EXECUTABLE_ENVIRONMENT) {
                 Some(executable) if !executable.is_empty() => executable,
                 Some(_) | None => std::env::current_exe()
-                    .map_err(|source| {
-                        Error::new(
-                            source.kind(),
-                            FileOperationError::new(
-                                "locate the cargo-berth executable for Git hooks",
-                                repository_root,
-                                source,
-                            ),
-                        )
-                    })?
+                    .map_err(|source| executable_error(repository_root, &source))?
                     .into_os_string(),
             };
             command.env(BERTH_EXECUTABLE_ENVIRONMENT, executable);
@@ -253,6 +253,15 @@ mod tests {
     /// Input past every default pipe capacity, so a child that exits without reading it always
     /// leaves the writer facing a closed pipe.
     const UNREAD_INPUT_BYTES: usize = 256 * 1024;
+
+    #[test]
+    fn executable_lookup_names_the_repository() {
+        assert_eq!(
+            super::executable_error(super::Path::new("/repo"), &std::io::Error::other("denied"))
+                .to_string(),
+            "Cannot locate the cargo-berth executable for Git hooks in repository /repo: denied"
+        );
+    }
 
     #[test]
     fn stalled_child_exit_is_named_and_the_child_is_reaped() -> Result<(), Box<dyn Error>> {

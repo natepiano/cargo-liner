@@ -6494,13 +6494,10 @@ pub(crate) enum ReconcileError {
 
 impl ReconcileError {
     /// Convert a failed prerequisite into the requesting verb's public response.
-    pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
+    pub(crate) fn into_output(self, command_verb: CommandVerb, directory: &Path) -> OutputEnvelope {
         match self {
-            Self::Transaction(LedgerTransactionError::LockContention) => {
-                OutputEnvelope::contention(
-                    command_verb,
-                    &LedgerTransactionError::LockContention.to_string(),
-                )
+            Self::Transaction(error @ LedgerTransactionError::LockContention(_)) => {
+                OutputEnvelope::contention(command_verb, &error.to_string())
             },
             Self::Transaction(LedgerTransactionError::CorrectableInput(error)) => {
                 OutputEnvelope::invalid_input(command_verb, &error.to_string())
@@ -6516,7 +6513,19 @@ impl ReconcileError {
             | Self::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
                 OutputEnvelope::ledger_error(command_verb, &error)
             },
-            Self::Replay(error) => OutputEnvelope::replay_failure(command_verb, &error),
+            Self::Replay(error) => match WorktreeContext::discover(directory) {
+                Ok(context) => {
+                    OutputEnvelope::replay_failure(command_verb, &context.journal_path(), &error)
+                },
+                Err(discovery) => OutputEnvelope::replay_failure_message(
+                    command_verb,
+                    format!(
+                        "Cannot locate the journal from {}: {discovery}. Reservation replay failed: {error}",
+                        directory.display()
+                    ),
+                    &error,
+                ),
+            },
             Self::EdgeReplay(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
             Self::MissingReadinessFact(error) => {
                 OutputEnvelope::ledger_unreadable(command_verb, &error)
@@ -6670,6 +6679,36 @@ mod tests {
     const SUCCESSOR_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f";
 
     #[test]
+    fn replay_failure_keeps_the_cause_when_discovery_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let id = ReservationId::new();
+        let error =
+            super::ReconcileError::Replay(super::ReservationReplayError::UnknownReservation(id));
+        let output = serde_json::to_value(error.into_output(CommandVerb::Board, &root))?;
+        assert_eq!(output["payload"]["kind"], "replay_failure");
+        assert_eq!(
+            output["message"],
+            format!(
+                "Cannot locate the journal from {0}: no containing git worktree could be found for {0}. Reservation replay failed: journal operation names unknown reservation {id}",
+                root.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reconciliation_protects_batch_heads_before_a_failed_replay_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::ledger::Ledger::check_failed_batch_heads(|root, _| {
+            let result = super::reconcile(root, super::RecoveredBypassReporting::Defer);
+            assert!(matches!(result, Err(super::ReconcileError::Replay(_))));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn a_checkpoint_release_keeps_shared_phase_reservations_active()
     -> Result<(), Box<dyn std::error::Error>> {
         assert_shared_checkpoint_preserves_siblings(2)
@@ -6784,10 +6823,13 @@ mod tests {
             earlier_id,
             &mut diagnostic
         ));
+        let cause = String::from_utf8(b"bad\xff.rs".to_vec())
+            .err()
+            .ok_or("expected an invalid Git path")?;
         assert_eq!(
             String::from_utf8(diagnostic)?,
             format!(
-                "cargo-berth kept the merge protection of reservation {earlier_id}. Cannot read the reservation scope for path \"bad\\xff.rs\": invalid utf-8 sequence of 1 bytes from index 3.\n"
+                "cargo-berth kept the merge protection of reservation {earlier_id}. Cannot read the reservation scope for path \"bad\\xff.rs\": {cause}.\n"
             ),
         );
         Ok(())
@@ -7787,7 +7829,8 @@ mod tests {
         let Err(error) = result else {
             return Err("persistent subject changes must remain retryable errors".into());
         };
-        let output = serde_json::to_value(error.into_output(CommandVerb::Board))?;
+        let output =
+            serde_json::to_value(error.into_output(CommandVerb::Board, Path::new("/repo")))?;
         assert_eq!(output["status"], "contention");
         assert!(
             output["message"]

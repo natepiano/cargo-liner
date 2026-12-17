@@ -1,5 +1,8 @@
 //! Named values owned by flat top-level modules.
 
+// gate timings
+pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
+
 // `OVERLAP_WHY_ARGUMENT`, `OVERLAP_WHY_ARGUMENT_ID` and `OVERLAP_WHY_VALUE_NAME` name claim-overlap
 // arguments.
 pub(crate) const OVERLAP_WHY_ARGUMENT: &str = "overlap-why";

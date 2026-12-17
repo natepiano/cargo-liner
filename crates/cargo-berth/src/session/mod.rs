@@ -1447,15 +1447,17 @@ mod mapping_error_tests {
             read.to_string(),
             format!("Cannot read the session identity mapping at {file}: offline")
         );
-        std::fs::write(&path, b"{")?;
+        let malformed = b"{";
+        std::fs::write(&path, malformed)?;
+        let cause = serde_json::from_slice::<SessionIdentityStore>(malformed)
+            .err()
+            .ok_or("expected malformed mapping")?;
         let decode = SessionIdentityStore::read_for_removal(&path)
             .err()
             .ok_or("expected malformed mapping")?;
         assert_eq!(
             decode.to_string(),
-            format!(
-                "Cannot decode the session identity mapping at {file}: EOF while parsing an object at line 1 column 1"
-            )
+            format!("Cannot decode the session identity mapping at {file}: {cause}")
         );
         let encode = SessionIdentityStoreError::encode(
             root.path(),

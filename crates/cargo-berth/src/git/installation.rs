@@ -15,6 +15,7 @@ use gix::open::Options;
 use super::child;
 use super::child::ChildProcess;
 use super::command;
+use super::constants::GIT_BINARY;
 
 static INSTALLATION_CONFIGURATION: OnceLock<GitInstallationConfiguration> = OnceLock::new();
 
@@ -106,7 +107,7 @@ fn discover() -> io::Result<GitInstallationConfiguration> {
 }
 
 fn probe(show_scope: bool) -> io::Result<Output> {
-    let mut command = Command::new(child::GIT_BINARY);
+    let mut command = Command::new(GIT_BINARY);
     command.args(["config", "-lz", "--show-origin", "--no-includes"]);
     if show_scope {
         command.arg("--show-scope");
@@ -147,6 +148,7 @@ fn run_probe(command: &mut Command) -> io::Result<Output> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Error;
     use std::process::Command;
 
     #[test]
@@ -165,7 +167,10 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
         assert_eq!(
             error.to_string(),
-            "Cannot run git config at /: Permission denied (os error 13)"
+            format!(
+                "Cannot run git config at /: {}",
+                Error::from_raw_os_error(libc::EACCES)
+            )
         );
         Ok(())
     }

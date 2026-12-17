@@ -63,7 +63,7 @@ pub(super) enum ClaimRejection {
 #[derive(Debug)]
 pub(crate) enum ClaimError {
     FullReconciliationRequired,
-    CapacityRecovery(Box<ReconcileError>),
+    CapacityRecovery(PathBuf, Box<ReconcileError>),
     InvalidTarget(TargetRefusal),
     InvalidRepositoryTrunk(String),
     Git(GitError),
@@ -71,7 +71,7 @@ pub(crate) enum ClaimError {
     Ledger(LedgerError),
     PathCase(PathCaseError),
     Transaction(LedgerTransactionError),
-    ReservationReplay(ReservationReplayError),
+    ReservationReplay(PathBuf, ReservationReplayError),
     EdgeReplay(EdgeReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
     InvalidGitObjectId(InvalidGitObjectId),
@@ -99,7 +99,7 @@ impl Display for ClaimError {
             Self::FullReconciliationRequired => {
                 formatter.write_str("this edit requires a complete repository observation")
             },
-            Self::CapacityRecovery(error) => Display::fmt(error, formatter),
+            Self::CapacityRecovery(_, error) => Display::fmt(error, formatter),
             Self::InvalidTarget(error) => formatter.write_str(&error.message()),
             Self::InvalidRepositoryTrunk(error) => formatter.write_str(error),
             Self::Git(error) => error.fmt(formatter),
@@ -107,8 +107,12 @@ impl Display for ClaimError {
             Self::Ledger(error) => error.fmt(formatter),
             Self::PathCase(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
-            Self::ReservationReplay(error) => {
-                write!(formatter, "reservation replay failed: {error}")
+            Self::ReservationReplay(path, error) => {
+                write!(
+                    formatter,
+                    "reservation replay failed for {}: {error}",
+                    path.display()
+                )
             },
             Self::EdgeReplay(error) => write!(formatter, "ordering replay failed: {error}"),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
@@ -160,7 +164,7 @@ impl Error for ClaimError {}
 impl ClaimError {
     pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
         match self {
-            Self::CapacityRecovery(error) => error.into_output(command_verb),
+            Self::CapacityRecovery(directory, error) => error.into_output(command_verb, &directory),
             Self::InvalidTarget(error) => {
                 OutputEnvelope::invalid_input(command_verb, &error.message())
             },
@@ -171,7 +175,7 @@ impl ClaimError {
                 LedgerTransactionError::CorrectableInput(error) => {
                     OutputEnvelope::invalid_input(command_verb, &error.to_string())
                 },
-                LedgerTransactionError::LockContention => {
+                LedgerTransactionError::LockContention(_) => {
                     OutputEnvelope::contention(command_verb, &error.to_string())
                 },
                 LedgerTransactionError::LedgerUnreadable(error) => {
@@ -188,7 +192,9 @@ impl ClaimError {
                 OutputEnvelope::ledger_error(command_verb, &LedgerError::Config(error))
             },
             Self::Ledger(error) => OutputEnvelope::ledger_error(command_verb, &error),
-            Self::ReservationReplay(error) => OutputEnvelope::replay_failure(command_verb, &error),
+            Self::ReservationReplay(path, error) => {
+                OutputEnvelope::replay_failure(command_verb, &path, &error)
+            },
             Self::IneligibleExplicitReservation(reservation_id) => OutputEnvelope::invalid_input(
                 command_verb,
                 &format!(

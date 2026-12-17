@@ -334,7 +334,7 @@ impl Ledger {
         };
         let lock = match MutationLock::acquire(&self.paths.lock, Duration::ZERO) {
             Ok(lock) => lock,
-            Err(MutationLockError::AcquisitionTimedOut) => return Ok(None),
+            Err(MutationLockError::AcquisitionTimedOut(_)) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         if !prepared.include_committed_tail(&self.paths.journal)? {

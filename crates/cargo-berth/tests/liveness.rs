@@ -1505,10 +1505,10 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
     assert_eq!(
         notice,
         format!(
-            "Git deferred deletion of the recorded HEAD reference {reference}: {diagnostic}. The next reconciliation will retry the deletion."
+            "Git refused deletion of the recorded HEAD reference {reference}: {diagnostic}. The next reconciliation will retry the deletion."
         )
     );
-    assert_eq!(notice.matches("Git deferred deletion").count(), 1);
+    assert_eq!(notice.matches("Git refused deletion").count(), 1);
     assert_eq!(board.stderr, b"");
     assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
     fs::remove_file(lock).expect("allow the retry");

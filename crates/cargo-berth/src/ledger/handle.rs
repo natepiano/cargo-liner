@@ -69,6 +69,7 @@ use crate::edge::CycleFreeOrderingOperation;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingDeclarationError;
 use crate::edge::OrderingGraph;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
@@ -382,7 +383,7 @@ impl CycleFreeSessionOperation {
             .map(|prepared| (prepared.operation, prepared.publication))
             .unzip();
         let admitted = CycleFreeOrderingOperation::check_sequence(state, operations)
-            .map_err(ordering_declaration_transaction_error)?;
+            .map_err(|error| ordering_declaration_transaction_error(ledger_directory, error))?;
         Ok(admitted
             .into_iter()
             .zip(publications)
@@ -537,9 +538,11 @@ impl<Rejection, Action> PreparedReconciliationValidation<Rejection, Action> {
 
 /// Encoded reconciliation records and their replay bound to the source generation.
 struct PreparedReconciliationAppend {
-    records:         PreparedJournalAppend,
-    session_mapping: PreparedSessionMappingPublication,
-    replay:          JournalReplay,
+    // Only a failed replay needs the original events under the lock.
+    unreplayed_events: Vec<JournalEvent>,
+    records:           PreparedJournalAppend,
+    session_mapping:   PreparedSessionMappingPublication,
+    replay:            JournalReplay,
 }
 
 impl PreparedReconciliationAppend {
@@ -550,6 +553,8 @@ impl PreparedReconciliationAppend {
         cover_actors: &HashMap<ReservationId, CoverClaimActor>,
         ledger_directory: &Path,
     ) -> Result<Self, LedgerTransactionError> {
+        #[cfg(test)]
+        let operations = tests::inject_replay_failure(operations);
         let mut generation = replay.generation;
         let mut events = Vec::with_capacity(operations.len());
         let ordering_graph = OnceCell::new();
@@ -560,10 +565,10 @@ impl PreparedReconciliationAppend {
             position:            replay.into(),
         };
         let operations = CycleFreeOrderingOperation::check_sequence(&state, operations)
-            .map_err(ordering_declaration_transaction_error)?;
+            .map_err(|error| ordering_declaration_transaction_error(ledger_directory, error))?;
         for checked in operations {
             let operation = checked.into_operation();
-            generation = next_projection_generation(generation)
+            generation = next_projection_generation(generation, ledger_directory)
                 .map_err(LedgerTransactionError::LedgerUnreadable)?;
             let operation_actor = match &operation {
                 JournalOperation::Claim {
@@ -586,12 +591,13 @@ impl PreparedReconciliationAppend {
                 operation,
             ));
         }
-        let records =
-            PreparedJournalAppend::encode(&events).map_err(journal_append_transaction_error)?;
+        let path = ledger_directory.join(JOURNAL_FILE_NAME);
+        let records = PreparedJournalAppend::encode(&events, &path)
+            .map_err(journal_append_transaction_error)?;
         let (replay, _) = replay
             .clone()
             .extended_over(records.records())
-            .map_err(LedgerError::from)
+            .map_err(|error| error.proposed_for(&path))
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
         Ok(Self {
             records,
@@ -599,6 +605,11 @@ impl PreparedReconciliationAppend {
                 ledger_directory,
                 &events,
             ),
+            unreplayed_events: if replay.reservations.is_err() {
+                events
+            } else {
+                Vec::new()
+            },
             replay,
         })
     }
@@ -671,6 +682,8 @@ pub(crate) enum LedgerCommittedActionOutcome<Rejection, CommittedActionOutput> {
 }
 
 impl Ledger {
+    pub(crate) fn journal_path(&self) -> &Path { &self.paths.journal }
+
     /// Resolve the shared ledger and initialize its journal, projection, and repository policy.
     pub(crate) fn initialize(repository_root: &Path) -> Result<LedgerInitialization, LedgerError> {
         let worktree_context = WorktreeContext::discover(repository_root)?;
@@ -841,7 +854,10 @@ impl Ledger {
         let repo_instance_id = self.repository_identity()?;
         retry_concurrent_projection_publication(|| {
             let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+            let replay_step = GateStep::JournalReplay.enter();
             let (replay, source) = checkpoint.replay_reservations(&self.paths.journal)?;
+            drop(replay_step);
+            let _validation = GateStep::Validation.enter();
             self.validate_replay_source(&source, replay.core.end_offset)?;
             identity::validate_repositories(repo_instance_id, &replay.core.repositories)?;
             projection::read_validated_at(
@@ -890,6 +906,7 @@ impl Ledger {
         &self,
         repo_instance_id: RepoInstanceId,
     ) -> Result<RetainedPreparation, LedgerError> {
+        let _step = GateStep::JournalReplay.enter();
         match self.take_retained_preparation() {
             Some(RetainedPreparation::Complete(mut prepared)) => {
                 self.refresh_preparation(repo_instance_id, &mut prepared)?;
@@ -937,6 +954,7 @@ impl Ledger {
         repo_instance_id: RepoInstanceId,
         preparation: DeferredPreparation,
     ) -> Result<JournalPreparation, LedgerError> {
+        let _step = GateStep::JournalReplay.enter();
         let DeferredPreparation {
             deferred,
             source,
@@ -976,7 +994,9 @@ impl Ledger {
         {
             Ok(())
         } else {
-            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(
+                self.paths.projection.clone(),
+            )))
         }
     }
 
@@ -1051,14 +1071,13 @@ impl Ledger {
             .deferred
             .into_reservation_replay()
             .extended_over(plan.records.records())
-            .map_err(LedgerError::from)?
+            .map_err(|error| error.proposed_for(&self.paths.journal))?
         else {
             return Ok(None);
         };
-        let reservations = replay
-            .reservations
-            .as_ref()
-            .map_err(|error| LedgerError::ReservationReplay(error.clone()))?;
+        let reservations = replay.reservations.as_ref().map_err(|error| {
+            LedgerError::ReservationReplay(self.paths.journal.clone(), error.clone())
+        })?;
         git::protect_claim(&self.paths.repository_root, &plan.operation)?;
         let append = Journal::open_existing(&self.paths.journal)
             .map_err(LedgerError::from)?
@@ -1128,11 +1147,12 @@ impl Ledger {
                 worktree,
                 run,
             },
-            next_projection_generation(position.generation)?,
+            next_projection_generation(position.generation, &self.paths.directory)?,
             operation,
         );
-        let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
-            .map_err(journal_append_transaction_error)?;
+        let records =
+            PreparedJournalAppend::encode(std::slice::from_ref(&event), &self.paths.journal)
+                .map_err(journal_append_transaction_error)?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
         Ok(Some(ScopedClaimAppend {
             operation: event.operation,
@@ -1531,11 +1551,13 @@ impl Ledger {
                         ));
                     },
                 };
-                let discarded_bytes = u64::try_from(journal_bytes.len())
-                    .map_err(|_| LedgerError::JournalSizeUnrepresentable)?;
+                let discarded_bytes = u64::try_from(journal_bytes.len()).map_err(|_| {
+                    LedgerError::JournalSizeUnrepresentable(ledger.paths.journal.clone())
+                })?;
                 let discarded_complete_records =
-                    u64::try_from(journal_bytes.split(|byte| *byte == b'\n').count() - 1)
-                        .map_err(|_| LedgerError::JournalSizeUnrepresentable)?;
+                    u64::try_from(journal_bytes.split(|byte| *byte == b'\n').count() - 1).map_err(
+                        |_| LedgerError::JournalSizeUnrepresentable(ledger.paths.journal.clone()),
+                    )?;
                 Ok((
                     before,
                     LedgerReinitialization {
@@ -1706,6 +1728,7 @@ impl Ledger {
         body: impl FnOnce(&mut LedgerTransaction) -> Concluded,
         finish: impl FnOnce(Concluded, ReplayedLedgerState<'_>) -> Output,
     ) -> Output {
+        let _validation = GateStep::Validation.enter();
         let concluded = body(&mut transaction);
         let LedgerTransaction {
             _lock: lock,
@@ -1766,6 +1789,7 @@ impl Ledger {
         self.require_existing()?;
         let repo_instance_id = self.repository_identity()?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
+        let _validation = GateStep::Validation.enter();
         let journal_preparation = match self.take_retained_preparation() {
             Some(RetainedPreparation::Complete(preparation)) => preparation,
             Some(RetainedPreparation::Deferred(preparation)) => {
@@ -1848,6 +1872,7 @@ impl Ledger {
         repo_instance_id: RepoInstanceId,
         preparation: &mut JournalPreparation,
     ) -> Result<(), LedgerError> {
+        let _step = GateStep::JournalReplay.enter();
         if preparation.repo_instance_id == repo_instance_id
             && Journal::advance_read_only_tail(
                 &self.paths.journal,
@@ -1873,6 +1898,7 @@ impl Ledger {
         &self,
         repo_instance_id: RepoInstanceId,
     ) -> Result<JournalPreparation, LedgerError> {
+        let _step = GateStep::JournalReplay.enter();
         retry_concurrent_projection_publication(|| {
             let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
             let (replay, source) = checkpoint.replay_journal(&self.paths.journal)?;
@@ -1936,7 +1962,11 @@ impl LedgerTransaction {
             (Ok(before), Ok(after)) => {
                 git::RetireHeads::prepare(&self.repository_root, before, after)?
             },
-            _ => git::RetireHeads::default(),
+            (Ok(_), Err(_)) => {
+                git::protect_batch_heads(&self.repository_root, &batch.unreplayed_events)?;
+                git::RetireHeads::default()
+            },
+            (Err(_), _) => git::RetireHeads::default(),
         };
         let append = self
             .journal
@@ -1956,8 +1986,10 @@ impl LedgerTransaction {
     ) -> Result<CycleFreeSessionOperation, LedgerTransactionError> {
         let ordering_graph = OnceCell::new();
         let state = self.replayed_state(&ordering_graph);
-        let operation = CycleFreeOrderingOperation::check(&state, prepared.operation)
-            .map_err(ordering_declaration_transaction_error)?;
+        let operation =
+            CycleFreeOrderingOperation::check(&state, prepared.operation).map_err(|error| {
+                ordering_declaration_transaction_error(&self.ledger_directory, error)
+            })?;
         Ok(CycleFreeSessionOperation {
             operation,
             publication: prepared.publication,
@@ -1974,8 +2006,9 @@ impl LedgerTransaction {
             operation,
             publication,
         } = prepared;
-        let next_generation = next_projection_generation(self.replay.generation)
-            .map_err(LedgerTransactionError::LedgerUnreadable)?;
+        let next_generation =
+            next_projection_generation(self.replay.generation, &self.ledger_directory)
+                .map_err(LedgerTransactionError::LedgerUnreadable)?;
         let event = JournalEvent::for_operation(
             JournalActor {
                 repository: self.repo_instance_id,
@@ -1985,8 +2018,11 @@ impl LedgerTransaction {
             next_generation,
             operation.into_operation(),
         );
-        let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
-            .map_err(journal_append_transaction_error)?;
+        let records = PreparedJournalAppend::encode(
+            std::slice::from_ref(&event),
+            &self.ledger_directory.join(JOURNAL_FILE_NAME),
+        )
+        .map_err(journal_append_transaction_error)?;
         git::protect_claim(&self.repository_root, &event.operation)?;
         let kept_work = match &event.operation {
             JournalOperation::Release {
@@ -2094,6 +2130,7 @@ impl LedgerTransaction {
     }
 
     fn publish(&self, paths: &LedgerPaths) -> Result<(), LedgerError> {
+        let _step = GateStep::ProjectionPublication.enter();
         self.gate_policy.publish_projection(
             paths,
             self.repo_instance_id,
@@ -2109,13 +2146,17 @@ impl LedgerTransaction {
 /// Declaration verbs return correctable cycle refusals before reaching this safety boundary.
 /// An unchecked internal proposal still cannot append edges that make replay unreadable.
 fn ordering_declaration_transaction_error(
+    directory: &Path,
     error: OrderingDeclarationError,
 ) -> LedgerTransactionError {
     let replay_error = match error {
         OrderingDeclarationError::Cycle(_) => EdgeReplayError::Cycle,
         OrderingDeclarationError::Replay(error) => error,
     };
-    LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(replay_error))
+    LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
+        directory.join(JOURNAL_FILE_NAME),
+        replay_error,
+    ))
 }
 
 /// Repository policy resolved before the mutation lock is acquired.
@@ -2267,8 +2308,8 @@ pub(super) fn journal_append_transaction_error(
         JournalAppendError::Open(error) | JournalAppendError::AfterOpen(error) => {
             LedgerTransactionError::LedgerUnreadable(error)
         },
-        JournalAppendError::Serialization(error) => {
-            LedgerTransactionError::LedgerUnreadable(LedgerError::JournalEncoding(error))
+        JournalAppendError::Serialization(path, error) => {
+            LedgerTransactionError::LedgerUnreadable(LedgerError::JournalEncoding(path, error))
         },
     }
 }
@@ -2321,7 +2362,7 @@ fn retry_concurrent_projection_publication<Read>(
     for _ in 1..3 {
         if !matches!(
             result,
-            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
         ) {
             break;
         }
@@ -2332,12 +2373,15 @@ fn retry_concurrent_projection_publication<Read>(
 
 pub(super) fn next_projection_generation(
     current_generation: ProjectionGeneration,
+    directory: &Path,
 ) -> Result<ProjectionGeneration, LedgerError> {
     let current_generation: u64 = current_generation.into();
     current_generation
         .checked_add(1)
         .map(ProjectionGeneration::from)
-        .ok_or(LedgerError::ProjectionGenerationExhausted)
+        .ok_or_else(|| {
+            LedgerError::ProjectionGenerationExhausted(directory.join(PROJECTION_FILE_NAME))
+        })
 }
 
 #[cfg(test)]
@@ -2395,7 +2439,7 @@ impl Ledger {
         identity::validate_journal_repository(actor.repository, &replay)?;
         let event = JournalEvent::for_operation(
             actor,
-            next_projection_generation(replay.generation)?,
+            next_projection_generation(replay.generation, &self.paths.directory)?,
             operation,
         );
         journal
@@ -2409,6 +2453,9 @@ impl Ledger {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(super) use tests::check_before_append;
 
 #[cfg(test)]
 #[allow(
@@ -2478,6 +2525,114 @@ mod tests {
     use crate::reservation::ReservationLifecycle;
     use crate::reservation::ReservationRunStatus;
     use crate::session::PreparedSessionMappingPublication;
+
+    thread_local! {
+        static EXTRA_OPERATIONS: std::cell::RefCell<Vec<JournalOperation>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        static EXPECTED_HEADS: std::cell::RefCell<Vec<(String, GitObjectId)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn inject_replay_failure(
+        mut operations: Vec<JournalOperation>,
+    ) -> Vec<JournalOperation> {
+        operations.extend(EXTRA_OPERATIONS.take());
+        operations
+    }
+
+    pub(in crate::ledger) fn check_before_append(path: &Path) {
+        let heads = EXPECTED_HEADS.take();
+        if heads.is_empty() {
+            return;
+        }
+        assert_eq!(
+            fs::read(path).expect("read the journal before append"),
+            [] as [u8; 0]
+        );
+        let root = path.ancestors().nth(3).expect("repository root");
+        for (reference, tip) in heads {
+            assert_eq!(
+                git::reference_lookup(root, &reference).expect("read the recorded HEAD"),
+                ReferenceLookup::Present(tip)
+            );
+        }
+    }
+
+    impl Ledger {
+        // Add a bad operation after the caller accepts the initial replay.
+        pub(crate) fn check_failed_batch_heads(
+            run: impl FnOnce(&Path, &GitObjectId) -> Result<(), Box<dyn std::error::Error>>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let repository = test_support::scratch_repository();
+            let root = repository.path();
+            let tip = test_support::claim_base(root);
+            let rename = fixture_git_command()
+                .args(["branch", "-M", "main"])
+                .current_dir(root)
+                .bounded_output()?;
+            assert!(rename.status.success(), "{rename:?}");
+            Self::initialize(root)?;
+            let ledger = Self::open(root)?;
+            let claim = ReservationId::new();
+            let first = ReservationId::new();
+            let second = ReservationId::new();
+            let observed = |reservation_id| ObservedReservation {
+                reservation_id,
+                run_status: ReservationRunStatus::Editing,
+            };
+            let mut reservations = crate::ledger::ObservedReservationSet::from(observed(first));
+            reservations.push(observed(second));
+            let operations = vec![
+                JournalOperation::Renew {
+                    reservation_id: ReservationId::new(),
+                },
+                ordering_claim(root, claim, TestClaimOrdering::Unordered),
+                JournalOperation::HolderMergeExtentObserved {
+                    extent: MergeExtent::derived(
+                        MergeExtentKey {
+                            head: tip.clone(),
+                            ..empty_merge_extent_key()
+                        },
+                        Vec::new(),
+                    ),
+                    reservations,
+                },
+            ];
+            let reference = |id| format!("refs/cargo-berth/heads/{id}/{tip}");
+            let retained = reference(ReservationId::new());
+            let old = fixture_git_command()
+                .args(["update-ref", &retained, &tip.to_string()])
+                .current_dir(root)
+                .bounded_output()?;
+            assert!(old.status.success(), "{old:?}");
+            let mut heads = vec![(retained.clone(), tip.clone())];
+            for id in [claim, first, second] {
+                assert_eq!(
+                    git::reference_lookup(root, &reference(id))?,
+                    ReferenceLookup::Missing
+                );
+                heads.push((reference(id), tip.clone()));
+            }
+            EXPECTED_HEADS.set(heads);
+            EXTRA_OPERATIONS.set(operations);
+            run(root, &tip)?;
+            assert!(
+                EXPECTED_HEADS.take().is_empty(),
+                "the caller must reach the journal append"
+            );
+            assert!(ledger.journal_events_for_test()?.len() >= 3);
+            assert!(
+                Journal::replay_read_only(ledger.journal_path())?
+                    .reservations
+                    .is_err()
+            );
+            assert_eq!(
+                git::reference_lookup(root, &retained)?,
+                ReferenceLookup::Present(tip)
+            );
+            Ok(())
+        }
+    }
 
     #[test]
     fn session_publication_keeps_the_original_operation() -> Result<(), Box<dyn std::error::Error>>
@@ -2562,6 +2717,18 @@ mod tests {
     #[test]
     fn refused_head_update_blocks_reconciliation_until_the_lock_clears()
     -> Result<(), Box<dyn std::error::Error>> {
+        check_blocked_batch(Vec::new())
+    }
+
+    #[test]
+    fn failed_reference_write_stops_a_batch_that_cannot_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_blocked_batch(vec![JournalOperation::Renew {
+            reservation_id: ReservationId::new(),
+        }])
+    }
+
+    fn check_blocked_batch(extra: Vec<JournalOperation>) -> Result<(), Box<dyn std::error::Error>> {
         let repository = test_support::scratch_repository();
         let root = repository.path();
         let id = ReservationId::new();
@@ -2590,12 +2757,15 @@ mod tests {
                 |(), _, _| Ok::<_, std::io::Error>(()),
             )
         };
+        // Only the first attempt includes the operation that breaks replay.
+        EXTRA_OPERATIONS.set(extra);
         let Err(super::LedgerCommittedActionError::Transaction(
             LedgerTransactionError::LedgerUnreadable(error @ LedgerError::Reference(_)),
         )) = reconcile()
         else {
             return Err("expected the update to fail".into());
         };
+        assert_eq!(EXTRA_OPERATIONS.take(), Vec::<JournalOperation>::new());
         let message = error.to_string();
         let (age, details) = message
             .split_once("(age: ")
@@ -3401,25 +3571,27 @@ mod tests {
         let mut attempts = 0;
         let result = super::retry_concurrent_projection_publication::<()>(|| {
             attempts += 1;
-            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(
+                "/projection".into(),
+            )))
         });
         assert_eq!(attempts, 3);
         assert!(matches!(
             result,
-            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
         ));
         attempts = 0;
         let result = super::retry_concurrent_projection_publication::<()>(|| {
             attempts += 1;
             Err(LedgerError::Projection(
-                ProjectionError::JournalFingerprintMismatch,
+                ProjectionError::JournalFingerprintMismatch("/projection".into()),
             ))
         });
         assert_eq!(attempts, 1);
         assert!(matches!(
             result,
             Err(LedgerError::Projection(
-                ProjectionError::JournalFingerprintMismatch
+                ProjectionError::JournalFingerprintMismatch(_)
             ))
         ));
     }
@@ -3584,6 +3756,7 @@ mod tests {
             result,
             Err(super::LedgerCommittedActionError::Transaction(
                 LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
+                    _,
                     crate::edge::EdgeReplayError::Cycle
                 ))
             ))
@@ -4040,7 +4213,7 @@ mod tests {
                 ledger
                     .prepare_mutation(super::MUTATING_VERB_CONTENTION_TOLERANCE, |_| ())
                     .map(|(transaction, ())| transaction),
-                Err(LedgerError::Projection(ProjectionError::CacheAhead))
+                Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
             ));
         }
     }

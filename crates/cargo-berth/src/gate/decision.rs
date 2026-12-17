@@ -27,6 +27,7 @@ use crate::edge::IntegrationConstraintProjection;
 use crate::edge::IntegrationHold;
 use crate::edge::IntegrationReservationFacts;
 use crate::edge::IntegrationSubject;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::GitError;
 use crate::git::IntegrationProofRef;
@@ -51,7 +52,6 @@ use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerReconciliationOutcome;
-use crate::ledger::LedgerTransactionError;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::SkippedDeferral;
@@ -164,6 +164,7 @@ pub(super) fn hook_move_integration(
     repository_trunk: &IntegrationTarget,
     purpose: &GatePurpose,
 ) -> Result<HookMoveIntegration, GitError> {
+    let _step = GateStep::Reconciliation.enter();
     if !matches!(purpose, GatePurpose::Hook { .. }) || &update.target != repository_trunk {
         return Ok(HookMoveIntegration::SubjectToGatePolicy);
     }
@@ -413,6 +414,7 @@ fn update_history_is_complete(
     repository: &RepositorySnapshot,
     update: &ProposedTargetMove,
 ) -> bool {
+    let _step = GateStep::Reconciliation.enter();
     let root = repository.repository_root();
     match &update.previous {
         PreviousTargetTip::Existing(previous) => {
@@ -431,6 +433,7 @@ pub(super) fn prepare_gate_reconciliation(
     proposed_target_move: &ProposedTargetMove,
     gate_reconciliation_purpose: GateReconciliationPurpose,
 ) -> Result<GateReconciliation, GateTransactionRejection> {
+    let _step = GateStep::Reconciliation.enter();
     let rewrite_preflight = reconcile::prepare_rewrite_reconciliation(
         generation_bound_reconciliation.repository(),
         ledger,
@@ -459,8 +462,8 @@ pub(super) fn retry_rewrite_reconciliation<Output>(
         )
     })
     .map_err(|error| match error {
-        GateError::Planning(GateReconciliationError::RewriteSubjectChanged(_)) => {
-            GateError::Transaction(LedgerTransactionError::LockContention)
+        GateError::Planning(GateReconciliationError::RewriteSubjectChanged(id)) => {
+            GateError::RewriteSubjectChanged(id)
         },
         error => error,
     })
@@ -598,6 +601,7 @@ pub(super) fn newly_reachable_commits(
     repository_root: &Path,
     proposed_target_move: &ProposedTargetMove,
 ) -> Result<Vec<GitObjectId>, GitError> {
+    let _step = GateStep::Reconciliation.enter();
     match &proposed_target_move.previous {
         PreviousTargetTip::Existing(previous) => {
             git::newly_reachable_commits(repository_root, previous, &proposed_target_move.proposed)
@@ -896,9 +900,34 @@ mod tests {
     use super::GateError;
     use super::skipped_holds;
     use crate::ids::ReservationId;
-    use crate::ledger::LedgerTransactionError;
     use crate::reconcile::GateReconciliationError;
     use crate::reconcile::ReconcileError;
+
+    #[test]
+    fn gate_protects_batch_heads_before_a_failed_replay_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        super::Ledger::check_failed_batch_heads(|root, tip| {
+            let repository = super::RepositorySnapshot::discover(root)?;
+            let config = super::BerthConfig::default();
+            let target = config.repository_trunk()?;
+            let purpose = super::GatePurpose::Hook {
+                phase:             super::ReferenceTransactionPhase::Prepared,
+                issuing_directory: root.to_owned(),
+            };
+            let result = super::evaluate_updates::<()>(&repository, &config, &purpose, |_, _| {
+                Ok(super::ProposedTargetMove {
+                    target:   target.clone(),
+                    previous: super::PreviousTargetTip::Absent,
+                    proposed: tip.clone(),
+                })
+            });
+            assert!(matches!(
+                result,
+                Err(GateError::Reconciliation(ReconcileError::Replay(_)))
+            ));
+            Ok(())
+        })
+    }
 
     #[test]
     fn empty_forced_integration_holds_name_the_reservation() {
@@ -923,9 +952,7 @@ mod tests {
         assert_eq!(attempts, 3);
         assert!(matches!(
             result,
-            Err(GateError::Transaction(
-                LedgerTransactionError::LockContention
-            ))
+            Err(GateError::RewriteSubjectChanged(changed)) if changed == id
         ));
 
         attempts = 0;

@@ -1,5 +1,7 @@
 //! Repository facts owned by one observation pass, shared by its workers.
 
+const RESOLVE_WORKTREE_DIRECTORY: &str = "resolve the worktree directory";
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
@@ -94,7 +96,7 @@ pub(crate) struct RepositorySnapshot {
 
 fn canonical_checkout(checkout: &Path) -> Result<PathBuf, GitError> {
     std::fs::canonicalize(checkout)
-        .map_err(|error| GitError::file_io("resolve the worktree directory", checkout, error))
+        .map_err(|error| GitError::file_io(RESOLVE_WORKTREE_DIRECTORY, checkout, error))
 }
 
 impl RepositorySnapshot {
@@ -392,6 +394,8 @@ impl RepositorySnapshot {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Error;
+
     use super::RepositorySnapshot;
     use crate::git::HeadAttachment;
     use crate::git::fixture::FixtureResult;
@@ -411,8 +415,9 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Cannot resolve the worktree directory at {}: No such file or directory (os error 2)",
-                holder.display()
+                "Cannot resolve the worktree directory at {}: {}",
+                holder.display(),
+                Error::from_raw_os_error(libc::ENOENT),
             )
         );
         Ok(())
