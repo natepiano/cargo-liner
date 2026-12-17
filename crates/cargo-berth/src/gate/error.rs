@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use super::permit::ForcedIntegrationPermitReplayError;
 use crate::config::ConfigError;
 use crate::coordination_identity::CoordinationIdentityRejection;
-use crate::edge::MissingReadinessFact;
+use crate::edge::ReadinessError;
 use crate::git::GitError;
 use crate::ids::ReservationId;
 use crate::ledger::FullRefName;
@@ -29,7 +29,7 @@ pub(super) enum GateTransactionRejection {
     InvalidCanonicalWorktreeRoot(PathBuf),
     ReservationNotEntering(ReservationId),
     NoHoldToForce(ReservationId),
-    MissingConstraintFact(MissingReadinessFact),
+    MissingConstraintFact(ReadinessError),
 }
 
 /// A gate decision failed before it could establish safe integration facts.
@@ -47,7 +47,7 @@ pub(crate) enum GateError {
     CoordinationIdentity(CoordinationIdentityRejection),
     ReservationNotEntering(ReservationId),
     NoHoldToForce(ReservationId),
-    MissingConstraintFact(MissingReadinessFact),
+    MissingConstraintFact(ReadinessError),
     HookReportedNoIssuingDirectory(PathBuf),
     UnsupportedSymbolicTargetUpdate(IntegrationTarget),
     MultipleGatedReferences(Vec<FullRefName>),

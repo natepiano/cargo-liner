@@ -1,8 +1,4 @@
 //! The single failure type every git query in this module returns.
-//!
-//! Every git read here ends in one of two places: a `GitError`, or a completed
-//! [`Output`]. `completed_git_command` is the boundary between them, so it lives
-//! beside the error it produces rather than beside any one caller.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -14,18 +10,16 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Output;
-use std::string::FromUtf8Error;
+use std::str::Utf8Error;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::SystemTime;
 
-use super::command::GitCommandOutputAvailability;
+use super::command::GitReply;
 use super::constants::GIT_LOCK_EXTENSION;
 use super::constants::GIT_LOCK_REFUSAL_PREFIX;
 use super::constants::GIT_LOCK_REFUSAL_SUFFIX;
-use super::constants::GIT_UPDATE_REF_COMMAND;
 #[cfg(target_os = "linux")]
 use super::constants::PROCESS_DESCRIPTORS_DIRECTORY;
 #[cfg(target_os = "linux")]
@@ -33,7 +27,89 @@ use super::constants::PROCESS_DIRECTORY;
 use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::InvalidReservationScopePath;
+use crate::ids::ReservationScopePath;
+use crate::ledger::FullRefName;
 use crate::scope::PathCaseError;
+
+/// The Git query or file that supplied the field under inspection.
+/// Borrow the source until a parse error needs an owned diagnostic.
+#[derive(Clone, Copy)]
+pub(crate) enum GitOutputSource<'a> {
+    /// The running child's command description includes its working directory.
+    Child(&'a str),
+    /// An in-process read implements this Git query without a subprocess.
+    InProcess(&'static str, &'a Path),
+    /// A direct read of Git state has no associated command.
+    File(&'a Path),
+}
+
+/// Decoded Git text retains the reader for later field checks.
+pub(super) struct GitText {
+    pub(super) source: String,
+    pub(super) text:   String,
+}
+
+impl GitText {
+    pub(super) fn decode(source: String, bytes: Vec<u8>) -> Result<Self, GitError> {
+        let text = GitOutputSource::Child(&source).text(bytes)?;
+        Ok(Self { source, text })
+    }
+}
+
+impl GitOutputSource<'_> {
+    pub(super) fn description(self) -> Box<str> {
+        match self {
+            Self::Child(description) => description.into(),
+            Self::InProcess(command, root) => {
+                format!("git {command} at {} (in-process)", root.display()).into_boxed_str()
+            },
+            Self::File(path) => format!("Git file {}", path.display()).into_boxed_str(),
+        }
+    }
+
+    pub(super) fn reference(self, reference: &str) -> Result<FullRefName, GitError> {
+        reference
+            .parse()
+            .map_err(|_| GitError::InvalidReferenceName {
+                source:    self.description(),
+                reference: reference.to_owned(),
+            })
+    }
+
+    /// Decode a field that requires UTF-8.
+    pub(crate) fn text(self, bytes: Vec<u8>) -> Result<String, GitError> {
+        String::from_utf8(bytes)
+            .map_err(|error| GitError::InvalidOutput(self.description(), error.utf8_error()))
+    }
+
+    /// Parse one full object ID.
+    pub(crate) fn object_id(self, value: &str) -> Result<GitObjectId, GitError> {
+        value
+            .parse()
+            .map_err(|error| GitError::InvalidObjectId(self.description(), error))
+    }
+
+    /// Parse a list with one object ID per line.
+    pub(crate) fn commits(self, bytes: Vec<u8>) -> Result<Vec<GitObjectId>, GitError> {
+        self.text(bytes)?
+            .lines()
+            .map(|line| self.object_id(line))
+            .collect()
+    }
+
+    pub(crate) fn path(self, value: &str) -> Result<ReservationScopePath, GitError> {
+        value
+            .parse()
+            .map_err(|error| GitError::InvalidReservationPath(self.description(), error))
+    }
+
+    pub(super) fn invalid_record(self, line: String) -> GitError {
+        GitError::InvalidScopedHistoryLine {
+            source: self.description(),
+            line,
+        }
+    }
+}
 
 /// Every way a git query in this module can fail to produce a typed observation.
 ///
@@ -59,8 +135,8 @@ pub(crate) enum GitError {
     Io(std::io::Error),
     /// Git completed unsuccessfully.
     CommandFailed {
-        /// The git subcommand that failed.
-        command: &'static str,
+        /// The failed command and its working directory.
+        command: String,
         /// The diagnostic git reported.
         stderr:  String,
     },
@@ -69,19 +145,30 @@ pub(crate) enum GitError {
     /// The journal must wait for protection of the new commit.
     RecordedHeadUpdateBlocked(Box<GitLockRefusal>),
     /// Git printed non-UTF-8 output where the operation requires UTF-8.
-    InvalidOutput(FromUtf8Error),
+    InvalidOutput(Box<str>, Utf8Error),
     /// Git printed text that was not a full object id.
-    InvalidObjectId(InvalidGitObjectId),
+    InvalidObjectId(Box<str>, InvalidGitObjectId),
     /// Git printed a path that cannot identify a repository-relative reservation scope.
-    InvalidReservationPath(InvalidReservationScopePath),
+    InvalidReservationPath(Box<str>, InvalidReservationScopePath),
     /// A supplied or returned full reference name is invalid.
-    InvalidReferenceName { reference: String },
+    InvalidReferenceName {
+        source:    Box<str>,
+        reference: String,
+    },
     /// `cat-file --batch-check` did not classify every submitted object.
-    InvalidBatchObjectCount { expected: usize, actual: usize },
-    /// `cat-file --batch-check` printed a record without an object status or type.
-    InvalidBatchObjectLine { line: String },
+    InvalidBatchObjectCount {
+        root:     PathBuf,
+        expected: usize,
+        actual:   usize,
+    },
+    /// The query returned an incomplete record.
+    InvalidBatchObjectLine { source: Box<str>, line: String },
+    InvalidObjectExpression {
+        source:     Box<str>,
+        expression: String,
+    },
     /// A batched scoped-history query printed a record outside its typed grammar.
-    InvalidScopedHistoryLine { line: String },
+    InvalidScopedHistoryLine { source: Box<str>, line: String },
     /// The expected branch object is not an ancestor of the proposed object.
     NonFastForwardBranchUpdate {
         previous: GitObjectId,
@@ -94,26 +181,43 @@ pub(crate) enum GitError {
     },
     /// `rev-list --count` printed something that was not a commit total.
     UncountableCommitRange {
+        source: String,
         /// The range whose total could not be read.
-        range: String,
+        range:  String,
     },
     /// A path-limited first-parent walk returned a commit absent from the full walk.
-    ScopedCommitMissingFromTargetWalk { commit: GitObjectId },
+    ScopedCommitMissingFromTargetWalk {
+        root:   PathBuf,
+        commit: GitObjectId,
+    },
     /// A target-history read completed without identifying its requested tip.
-    MissingTargetCommitHistory { target: String },
+    MissingTargetCommitHistory { source: String, target: String },
     /// No object resolves from a required commit expression.
-    MissingCommitExpression { expression: String },
+    MissingCommitExpression {
+        root:       PathBuf,
+        expression: String,
+    },
     /// More than one object matches a required commit expression.
-    AmbiguousCommitExpression { expression: String },
+    AmbiguousCommitExpression {
+        root:       PathBuf,
+        expression: String,
+    },
     /// A required commit expression resolves to another object type.
     WrongCommitExpressionType {
+        root:        PathBuf,
         expression:  String,
         object_type: String,
     },
     /// One independent Git read ended before returning its typed observation.
-    ConcurrentReadWorkerPanicked { activity: &'static str },
+    ConcurrentReadWorkerPanicked {
+        root:     PathBuf,
+        activity: &'static str,
+    },
     /// One parallel scoped-proof worker ended before returning its typed observation.
-    ScopedPatchWorkerPanicked { activity: &'static str },
+    ScopedPatchWorkerPanicked {
+        root:     PathBuf,
+        activity: &'static str,
+    },
 }
 
 /// Redact Git stderr before applying the byte limit.
@@ -194,105 +298,118 @@ fn redact_git_stderr(stderr: &str) -> Cow<'_, str> {
     Cow::Owned(redacted)
 }
 
+fn lookup_failure(
+    f: &mut Formatter<'_>,
+    root: &Path,
+    expression: &str,
+    reason: impl Display,
+) -> fmt::Result {
+    write!(
+        f,
+        "Commit lookup at {}: expression {expression:?} {reason}",
+        root.display()
+    )
+}
+
+fn worker_panic(f: &mut Formatter<'_>, root: &Path, worker: &str, activity: &str) -> fmt::Result {
+    write!(
+        f,
+        "{worker} worker panicked while attempting to {activity} at {}",
+        root.display()
+    )
+}
+
 impl Display for GitError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SnapshotReadFailed(error) => Display::fmt(error, formatter),
-            Self::PathCase(error) => error.fmt(formatter),
+            Self::SnapshotReadFailed(error) => Display::fmt(error, f),
+            Self::PathCase(error) => error.fmt(f),
             Self::RepositoryReadFailed {
                 activity,
                 diagnostic,
-            } => write!(formatter, "could not {activity}: {diagnostic}"),
-            Self::Io(error) => error.fmt(formatter),
-            Self::CommandFailed { command, stderr } => write!(
-                formatter,
-                "git {command} failed: {}",
-                bounded_git_stderr(stderr)
+            } => write!(f, "could not {activity}: {diagnostic}"),
+            Self::Io(error) => error.fmt(f),
+            Self::CommandFailed { command, stderr } => {
+                write!(f, "{command} failed: {}", bounded_git_stderr(stderr))
+            },
+            Self::LockRefused(lock) => Display::fmt(lock, f),
+            Self::RecordedHeadUpdateBlocked(lock) => lock.fmt_blocked_update(f),
+            Self::InvalidOutput(source, error) => {
+                write!(f, "{source}: non-UTF-8 output: {error}")
+            },
+            Self::InvalidObjectId(source, error) => {
+                write!(f, "{source}: {error}")
+            },
+            Self::InvalidReservationPath(source, error) => {
+                write!(f, "{source}: {error}")
+            },
+            Self::InvalidReferenceName { source, reference } => {
+                write!(
+                    f,
+                    "{source}: invalid full git reference name: {reference:?}"
+                )
+            },
+            Self::InvalidBatchObjectCount {
+                root,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "Object lookup at {} classified {actual} objects when {expected} were submitted",
+                root.display()
             ),
-            Self::LockRefused(lock) => Display::fmt(lock, formatter),
-            Self::RecordedHeadUpdateBlocked(lock) => lock.fmt_blocked_update(formatter),
-            Self::InvalidOutput(error) => {
-                write!(formatter, "git printed non-UTF-8 output: {error}")
+            Self::InvalidBatchObjectLine { source, line } => {
+                write!(f, "{source}: invalid record: {line:?}")
             },
-            Self::InvalidObjectId(error) => {
-                write!(formatter, "git printed an invalid object id: {error}")
+            Self::InvalidObjectExpression { source, expression } => {
+                write!(f, "{source}: invalid object expression: {expression:?}")
             },
-            Self::InvalidReservationPath(error) => {
-                write!(
-                    formatter,
-                    "git printed an invalid reservation path: {error}"
-                )
-            },
-            Self::InvalidReferenceName { reference } => {
-                write!(formatter, "invalid full git reference name: {reference:?}")
-            },
-            Self::InvalidBatchObjectCount { expected, actual } => write!(
-                formatter,
-                "git cat-file classified {actual} objects when {expected} were submitted"
-            ),
-            Self::InvalidBatchObjectLine { line } => {
-                write!(
-                    formatter,
-                    "git cat-file printed an invalid object record: {line:?}"
-                )
-            },
-            Self::InvalidScopedHistoryLine { line } => {
-                write!(
-                    formatter,
-                    "git printed an invalid scoped-history record: {line:?}"
-                )
+            Self::InvalidScopedHistoryLine { source, line } => {
+                write!(f, "{source}: invalid scoped-history record: {line:?}")
             },
             Self::NonFastForwardBranchUpdate { previous, proposed } => write!(
-                formatter,
+                f,
                 "refusing non-fast-forward branch update from {previous} to {proposed}"
             ),
             Self::BranchUpdateObjectUnavailable { previous, proposed } => write!(
-                formatter,
+                f,
                 "could not verify a fast-forward branch update from {previous} to {proposed}"
             ),
-            Self::UncountableCommitRange { range } => {
-                write!(formatter, "git could not count the commits in {range}")
+            Self::UncountableCommitRange { source, range } => {
+                write!(f, "{source} could not count the commits in {range}")
             },
-            Self::ScopedCommitMissingFromTargetWalk { commit } => write!(
-                formatter,
-                "git returned scoped commit {commit} outside the target's first-parent walk"
+            Self::ScopedCommitMissingFromTargetWalk { root, commit } => write!(
+                f,
+                "Scoped commit {commit} is outside the target first-parent walk at {}",
+                root.display()
             ),
-            Self::MissingTargetCommitHistory { target } => {
+            Self::MissingTargetCommitHistory { source, target } => {
                 write!(
-                    formatter,
-                    "git returned an empty commit history for target {target}"
+                    f,
+                    "{source} returned an empty commit history for target {target}"
                 )
             },
-            Self::MissingCommitExpression { expression } => {
-                write!(
-                    formatter,
-                    "git commit expression {expression:?} does not resolve"
-                )
+            Self::MissingCommitExpression { root, expression } => {
+                lookup_failure(f, root, expression, "does not resolve")
             },
-            Self::AmbiguousCommitExpression { expression } => {
-                write!(
-                    formatter,
-                    "git commit expression {expression:?} is ambiguous"
-                )
+            Self::AmbiguousCommitExpression { root, expression } => {
+                lookup_failure(f, root, expression, "is ambiguous")
             },
             Self::WrongCommitExpressionType {
+                root,
                 expression,
                 object_type,
-            } => write!(
-                formatter,
-                "git commit expression {expression:?} resolves to a {object_type} object"
+            } => lookup_failure(
+                f,
+                root,
+                expression,
+                format_args!("resolves to a {object_type} object"),
             ),
-            Self::ConcurrentReadWorkerPanicked { activity } => {
-                write!(
-                    formatter,
-                    "git read worker panicked while attempting to {activity}"
-                )
+            Self::ConcurrentReadWorkerPanicked { activity, root } => {
+                worker_panic(f, root, "git read", activity)
             },
-            Self::ScopedPatchWorkerPanicked { activity } => {
-                write!(
-                    formatter,
-                    "scoped patch worker panicked while attempting to {activity}"
-                )
+            Self::ScopedPatchWorkerPanicked { activity, root } => {
+                worker_panic(f, root, "scoped patch", activity)
             },
         }
     }
@@ -313,15 +430,6 @@ impl GitError {
             source.kind(),
             crate::ledger::FileOperationError::new(operation, path, source),
         ))
-    }
-}
-
-pub(super) fn completed_git_command(
-    output_availability: GitCommandOutputAvailability,
-) -> Result<Output, GitError> {
-    match output_availability {
-        GitCommandOutputAvailability::Available(output) => Ok(output),
-        GitCommandOutputAvailability::Unavailable(error) => Err(GitError::Io(error)),
     }
 }
 
@@ -401,8 +509,17 @@ impl Display for GitLockRefusal {
 }
 
 /// Classify only Git's existing-lock refusal, preserving every other command failure.
-pub(super) fn ref_write_failure(repository_root: &Path, stderr: &[u8]) -> GitError {
-    let diagnostic = String::from_utf8_lossy(stderr).trim().to_owned();
+pub(super) fn ref_write_result(repository_root: &Path, reply: &GitReply) -> Result<(), GitError> {
+    if reply.output.status.success() {
+        return Ok(());
+    }
+    Err(ref_write_failure(repository_root, reply))
+}
+
+fn ref_write_failure(repository_root: &Path, reply: &GitReply) -> GitError {
+    let diagnostic = String::from_utf8_lossy(&reply.output.stderr)
+        .trim()
+        .to_owned();
     // Git quotes the pathname as a whole, so apostrophes within it are preserved.
     let lock_path = diagnostic
         .split_once(GIT_LOCK_REFUSAL_PREFIX)
@@ -428,7 +545,7 @@ pub(super) fn ref_write_failure(repository_root: &Path, stderr: &[u8]) -> GitErr
         }));
     }
     GitError::CommandFailed {
-        command: GIT_UPDATE_REF_COMMAND,
+        command: reply.source.clone(),
         stderr:  diagnostic,
     }
 }
@@ -514,14 +631,104 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::MetadataExt as _;
 
+    use tempfile::tempdir;
+
     use super::GitError;
     use super::GitLockHolders;
+    use super::GitOutputSource;
+    use super::Path;
     #[cfg(target_os = "linux")]
     use super::inspect_git_lock_holders;
     use crate::drift::DriftOutcome;
     use crate::git::RetentionMaintenance;
     use crate::output::CommandVerb;
     use crate::output::PostToolUseRendering;
+
+    #[test]
+    fn worker_and_write_errors_name_the_repository() -> Result<(), Box<dyn std::error::Error>> {
+        let error = GitError::ConcurrentReadWorkerPanicked {
+            root:     "/repo".into(),
+            activity: "read target commit history",
+        };
+        assert_eq!(
+            error.to_string(),
+            "git read worker panicked while attempting to read target commit history at /repo"
+        );
+        let error = super::ref_write_failure(
+            Path::new("/repo"),
+            &crate::git::command_fixture(Path::new("/repo"), "update-ref", 1, b"", b"refused")?,
+        );
+        assert_eq!(error.to_string(), "git update-ref at /repo failed: refused");
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_fields_name_the_git_query_and_directory() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempdir()?;
+        let root = directory.path();
+        let bytes = vec![b'a', 0xff];
+        let cause = String::from_utf8(bytes.clone())
+            .err()
+            .ok_or("expected invalid UTF-8")?;
+        let error = GitOutputSource::Child(&format!("git symbolic-ref at {}", root.display()))
+            .text(bytes)
+            .err()
+            .ok_or("expected invalid reference bytes")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git symbolic-ref at {}: non-UTF-8 output: {cause}",
+                root.display()
+            )
+        );
+        let error = GitOutputSource::Child(&format!("git rev-list at {}", root.display()))
+            .commits(b"bad-id\n".to_vec())
+            .err()
+            .ok_or("expected an invalid commit")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git rev-list at {}: invalid lowercase full git object identifier: bad-id",
+                root.display()
+            )
+        );
+        let error = GitOutputSource::Child(&format!("git diff at {}", root.display()))
+            .path("../outside")
+            .err()
+            .ok_or("expected an invalid path")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git diff at {}: invalid repository-relative reservation scope path: ../outside",
+                root.display()
+            )
+        );
+        let error = GitOutputSource::InProcess("diff", root)
+            .path("/outside")
+            .err()
+            .ok_or("expected an absolute path error")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git diff at {} (in-process): invalid repository-relative reservation scope path: /outside",
+                root.display()
+            )
+        );
+        let file = root.join("MERGE_HEAD");
+        let error = GitOutputSource::File(&file)
+            .object_id("broken")
+            .err()
+            .ok_or("expected an invalid merge parent")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Git file {}: invalid lowercase full git object identifier: broken",
+                file.display()
+            )
+        );
+        Ok(())
+    }
 
     fn blocked_update(holders: GitLockHolders) -> GitError {
         GitError::RecordedHeadUpdateBlocked(Box::new(super::GitLockRefusal {
@@ -552,19 +759,19 @@ mod tests {
     fn command_failure_bounds_stderr_at_a_character_boundary() {
         let prefix = "a".repeat(1004);
         let error = GitError::CommandFailed {
-            command: "merge-tree",
+            command: "git merge-tree at /repo".into(),
             stderr:  format!("{prefix}雪{}", "tail".repeat(12)),
         };
         assert_eq!(
             error.to_string(),
-            format!("git merge-tree failed: {prefix} [stderr truncated]")
+            format!("git merge-tree at /repo failed: {prefix} [stderr truncated]")
         );
     }
 
     #[test]
     fn command_failure_redacts_http_user_info() {
         let error = GitError::CommandFailed {
-            command: "fetch",
+            command: "git fetch at /repo".into(),
             stderr:  concat!(
                 "fatal: unable to access 'https://user:token@host/repo': ",
                 "redirected to http://user:token@other/repo"
@@ -573,26 +780,26 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "git fetch failed: fatal: unable to access 'https://***@host/repo': redirected to http://***@other/repo"
+            "git fetch at /repo failed: fatal: unable to access 'https://***@host/repo': redirected to http://***@other/repo"
         );
     }
 
     #[test]
     fn command_failure_redacts_a_token_in_the_http_user_name() {
         let error = GitError::CommandFailed {
-            command: "fetch",
+            command: "git fetch at /repo".into(),
             stderr:  "fatal: unable to access 'https://token@host'".to_owned(),
         };
         assert_eq!(
             error.to_string(),
-            "git fetch failed: fatal: unable to access 'https://***@host'"
+            "git fetch at /repo failed: fatal: unable to access 'https://***@host'"
         );
     }
 
     #[test]
     fn command_failure_keeps_ssh_user_names_and_redacts_passwords() {
         let error = GitError::CommandFailed {
-            command: "fetch",
+            command: "git fetch at /repo".into(),
             stderr:  concat!(
                 "ssh user@host ssh://user@host user@host:repo ",
                 "ssh://user:token@host user:token@host:repo"
@@ -602,7 +809,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             concat!(
-                "git fetch failed: ssh user@host ssh://user@host user@host:repo ",
+                "git fetch at /repo failed: ssh user@host ssh://user@host user@host:repo ",
                 "ssh://user:***@host user:***@host:repo"
             )
         );
@@ -612,12 +819,12 @@ mod tests {
     fn command_failure_redacts_user_info_for_other_schemes() {
         for scheme in ["ftp", "ftps", "custom"] {
             let error = GitError::CommandFailed {
-                command: "fetch",
+                command: "git fetch at /repo".into(),
                 stderr:  format!("fatal: '{scheme}://user:token@host'"),
             };
             assert_eq!(
                 error.to_string(),
-                format!("git fetch failed: fatal: '{scheme}://***@host'")
+                format!("git fetch at /repo failed: fatal: '{scheme}://***@host'")
             );
         }
     }
@@ -626,12 +833,12 @@ mod tests {
     fn command_failure_keeps_user_names_for_git_ssh_schemes() {
         for scheme in ["git+ssh", "ssh+git"] {
             let error = GitError::CommandFailed {
-                command: "fetch",
+                command: "git fetch at /repo".into(),
                 stderr:  format!("fatal: '{scheme}://user:token@host'"),
             };
             assert_eq!(
                 error.to_string(),
-                format!("git fetch failed: fatal: '{scheme}://user:***@host'")
+                format!("git fetch at /repo failed: fatal: '{scheme}://user:***@host'")
             );
         }
     }
@@ -639,25 +846,25 @@ mod tests {
     #[test]
     fn command_failure_redacts_each_url_in_a_comma_separated_list() {
         let error = GitError::CommandFailed {
-            command: "fetch",
+            command: "git fetch at /repo".into(),
             stderr:  "fatal: https://one,two@host/repo,git+ssh://user:token@other/repo".to_owned(),
         };
         assert_eq!(
             error.to_string(),
-            "git fetch failed: fatal: https://***@host/repo,git+ssh://user:***@other/repo"
+            "git fetch at /repo failed: fatal: https://***@host/repo,git+ssh://user:***@other/repo"
         );
     }
 
     #[test]
     fn command_failure_keeps_plain_urls() {
         let error = GitError::CommandFailed {
-            command: "fetch",
+            command: "git fetch at /repo".into(),
             stderr:  "fatal: unable to access 'https://host:8443/repo/user@team?contact=user@host'"
                 .to_owned(),
         };
         assert_eq!(
             error.to_string(),
-            "git fetch failed: fatal: unable to access 'https://host:8443/repo/user@team?contact=user@host'"
+            "git fetch at /repo failed: fatal: unable to access 'https://host:8443/repo/user@team?contact=user@host'"
         );
     }
 
@@ -665,23 +872,55 @@ mod tests {
     fn command_failure_redacts_user_info_before_truncation() {
         let token = "secret".repeat(200);
         let error = GitError::CommandFailed {
-            command: "fetch",
+            command: "git fetch at /repo".into(),
             stderr:  format!("fatal: unable to access 'https://{token}@host'"),
         };
         assert_eq!(
             error.to_string(),
-            "git fetch failed: fatal: unable to access 'https://***@host'"
+            "git fetch at /repo failed: fatal: unable to access 'https://***@host'"
         );
+    }
+
+    #[test]
+    fn history_and_batch_errors_name_the_read() -> Result<(), Box<dyn std::error::Error>> {
+        let commit = "1111111111111111111111111111111111111111".parse()?;
+        assert_eq!(
+            GitError::ScopedCommitMissingFromTargetWalk {
+                root: "/repo".into(),
+                commit
+            }
+            .to_string(),
+            "Scoped commit 1111111111111111111111111111111111111111 is outside the target first-parent walk at /repo"
+        );
+        assert_eq!(
+            GitError::UncountableCommitRange {
+                source: "git rev-list at /repo".into(),
+                range:  "a..b".into(),
+            }
+            .to_string(),
+            "git rev-list at /repo could not count the commits in a..b"
+        );
+        assert_eq!(
+            GitError::InvalidBatchObjectCount {
+                root:     "/repo".into(),
+                expected: 2,
+                actual:   1,
+            }
+            .to_string(),
+            "Object lookup at /repo classified 1 objects when 2 were submitted"
+        );
+        Ok(())
     }
 
     #[test]
     fn empty_target_history_names_the_target() {
         assert_eq!(
             GitError::MissingTargetCommitHistory {
+                source: "git rev-list at /repo".into(),
                 target: "refs/heads/landing".to_owned(),
             }
             .to_string(),
-            "git returned an empty commit history for target refs/heads/landing",
+            "git rev-list at /repo returned an empty commit history for target refs/heads/landing",
         );
     }
 
@@ -716,9 +955,16 @@ mod tests {
         let lock = scratch.path().join("packed-refs.lock");
         std::fs::write(&lock, b"")?;
         let diagnostic = format!("Unable to create '{}': File exists", lock.display());
-        let GitError::LockRefused(refusal) =
-            super::ref_write_failure(scratch.path(), diagnostic.as_bytes())
-        else {
+        let GitError::LockRefused(refusal) = super::ref_write_failure(
+            scratch.path(),
+            &crate::git::command_fixture(
+                scratch.path(),
+                "update-ref",
+                1,
+                b"",
+                diagnostic.as_bytes(),
+            )?,
+        ) else {
             return Err("expected a typed refusal".into());
         };
         let notice = refusal.maintenance_notice();

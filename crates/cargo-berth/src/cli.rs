@@ -2640,7 +2640,7 @@ fn compact_journal(repository_root: &Path) -> OutputEnvelope {
     {
         Ok(compaction) => OutputEnvelope::journal_compacted(compaction),
         Err(JournalCompactionError::Ledger(error)) => initialization_error(error),
-        Err(error @ JournalCompactionError::Refused(_)) => {
+        Err(error @ JournalCompactionError::Refused(..)) => {
             OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error)
         },
     }

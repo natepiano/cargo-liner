@@ -397,7 +397,9 @@ impl WorktreeRegistry {
             #[cfg(not(unix))]
             let root = String::from_utf8(root.to_vec())
                 .map(PathBuf::from)
-                .map_err(WorktreeRegistryError::InvalidPathEncoding)?;
+                .map_err(|error| {
+                    WorktreeRegistryError::InvalidPathEncoding(repository_root.to_owned(), error)
+                })?;
             let mut state = WorktreeRegistrationState::Available;
             let mut head = WorktreeHead::Unavailable;
             let mut attachment = WorktreeBranchAttachment::Unreported;
@@ -406,13 +408,15 @@ impl WorktreeRegistry {
                     break;
                 }
                 if let Some(head_field) = field.strip_prefix(HEAD_FIELD_PREFIX.as_bytes()) {
-                    let head_text = std::str::from_utf8(head_field)
-                        .map_err(WorktreeRegistryError::InvalidHeadEncoding)?;
-                    head = WorktreeHead::Resolved(
-                        head_text
-                            .parse()
-                            .map_err(WorktreeRegistryError::InvalidHead)?,
-                    );
+                    let head_text = std::str::from_utf8(head_field).map_err(|error| {
+                        WorktreeRegistryError::InvalidHeadEncoding(
+                            repository_root.to_owned(),
+                            error,
+                        )
+                    })?;
+                    head = WorktreeHead::Resolved(head_text.parse().map_err(|error| {
+                        WorktreeRegistryError::InvalidHead(repository_root.to_owned(), error)
+                    })?);
                 } else if let Some(branch) = field.strip_prefix(BRANCH_FIELD_PREFIX.as_bytes()) {
                     attachment = std::str::from_utf8(branch)
                         .ok()
@@ -489,12 +493,12 @@ pub(crate) enum WorktreeRegistryError {
     /// One porcelain record did not begin with its required worktree root.
     MissingRoot(PathBuf),
     /// A porcelain HEAD field was not UTF-8.
-    InvalidHeadEncoding(Utf8Error),
+    InvalidHeadEncoding(PathBuf, Utf8Error),
     /// A porcelain HEAD field was not a full git object id.
-    InvalidHead(InvalidGitObjectId),
+    InvalidHead(PathBuf, InvalidGitObjectId),
     /// A non-Unix platform could not decode git's worktree root representation.
     #[cfg(not(unix))]
-    InvalidPathEncoding(FromUtf8Error),
+    InvalidPathEncoding(PathBuf, FromUtf8Error),
 }
 
 impl Display for WorktreeRegistryError {
@@ -522,17 +526,22 @@ impl Display for WorktreeRegistryError {
                     root.display()
                 )
             },
-            Self::InvalidHeadEncoding(error) => {
-                write!(
-                    formatter,
-                    "git worktree porcelain returned a non-UTF-8 HEAD: {error}"
-                )
-            },
-            Self::InvalidHead(error) => error.fmt(formatter),
+            Self::InvalidHeadEncoding(root, error) => write!(
+                formatter,
+                "git worktree list at {} returned a non-UTF-8 HEAD: {error}",
+                root.display()
+            ),
+            Self::InvalidHead(root, error) => write!(
+                formatter,
+                "git worktree list at {} returned an invalid HEAD: {error}",
+                root.display()
+            ),
             #[cfg(not(unix))]
-            Self::InvalidPathEncoding(error) => {
-                write!(formatter, "git returned an invalid worktree path: {error}")
-            },
+            Self::InvalidPathEncoding(root, error) => write!(
+                formatter,
+                "git worktree list at {} returned an invalid worktree path: {error}",
+                root.display()
+            ),
         }
     }
 }
@@ -565,6 +574,30 @@ mod tests {
     #[test]
     fn registry_failures_name_the_repository() {
         let root = Path::new("/recorded/repository");
+        let bytes = u8::MAX.to_ne_bytes();
+        let cause = std::str::from_utf8(&bytes).expect_err("invalid HEAD");
+        for (field, expected) in [
+            (bytes.as_slice(), format!("git worktree list at /recorded/repository returned a non-UTF-8 HEAD: {cause}")),
+            (b"bad".as_slice(), "git worktree list at /recorded/repository returned an invalid HEAD: invalid lowercase full git object identifier: bad".to_owned())
+        ] {
+            let record = [b"worktree /repo\0HEAD ".as_slice(), field].concat();
+            assert_eq!(
+                WorktreeRegistry::parse(root, &record).err().map(|error| error.to_string()),
+                Some(expected)
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let cause = String::from_utf8(bytes.to_vec()).expect_err("invalid path");
+            assert_eq!(
+                WorktreeRegistry::parse(root, b"worktree \xff")
+                    .err()
+                    .map(|error| error.to_string()),
+                Some(format!(
+                    "git worktree list at /recorded/repository returned an invalid worktree path: {cause}"
+                ))
+            );
+        }
         let result = WorktreeRegistry::parse(root, b"HEAD unknown\0");
         assert_eq!(
             result.as_ref().err().map(ToString::to_string).as_deref(),

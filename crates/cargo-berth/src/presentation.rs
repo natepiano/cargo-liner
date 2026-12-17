@@ -196,11 +196,12 @@ pub(crate) fn replay_failure_block(
     summary: &str,
     reason: &str,
     subject: &str,
+    journal: &str,
 ) -> RenderedOutputBlock {
     RenderedOutputBlock {
         summary: summary.to_owned(),
         detail:  format!(
-            "REPLAY HARD STOP: {reason} for {subject}. Review the cargo-berth journal. If the retained order is invalid and may be discarded, run `cargo-berth init --reinitialize-after-review --json`."
+            "REPLAY HARD STOP: {reason} for {subject}. Review the cargo-berth journal at {journal}. If the retained order is invalid and may be discarded, run `cargo-berth init --reinitialize-after-review --json`."
         ),
     }
 }
@@ -454,6 +455,11 @@ mod tests {
             "Invalid history.",
             "unknown_reservation",
             "reservation reservation-a",
+            "/ledger/journal",
+        );
+        assert_eq!(
+            block.detail,
+            "REPLAY HARD STOP: unknown_reservation for reservation reservation-a. Review the cargo-berth journal at /ledger/journal. If the retained order is invalid and may be discarded, run `cargo-berth init --reinitialize-after-review --json`."
         );
         assert!(
             block
@@ -642,6 +648,7 @@ mod tests {
             "cargo-berth stopped on invalid reservation history after Bash.",
             "unknown_reservation",
             "reservation 01991f4d-77d8-7f5f-9a1f-000000000001",
+            "/ledger/journal",
         );
         assert_corpus_stdout_block(
             "test_typed_replay_failure_routes_without_message_in_every_consumer#2",

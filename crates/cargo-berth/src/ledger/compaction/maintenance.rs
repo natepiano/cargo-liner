@@ -942,6 +942,7 @@ mod tests {
             matches!(
                 refusal,
                 Err(JournalCompactionError::Refused(
+                    _,
                     CompactionRefusal::ReplayMismatch
                 ))
             ),

@@ -4,6 +4,7 @@ use super::EdgeReplayError;
 use super::OrderingCycle;
 use crate::answer::ConflictAuthorization;
 use crate::ids::EventId;
+use crate::ids::ReservationId;
 use crate::ledger::AnswerSubject;
 use crate::ledger::JournalOperation;
 use crate::ledger::ReplayedLedgerState;
@@ -34,11 +35,12 @@ impl CycleFreeOrderingOperation {
             .clone();
         let mut admitted = Vec::with_capacity(operations.len());
         for operation in operations {
+            let declaration = EventId::new();
             graph
-                .apply_operation(&operation, EventId::new())
+                .apply_operation(&operation, declaration)
                 .map_err(OrderingDeclarationError::Replay)?;
             if introduces_ordering(&operation) {
-                graph.check_acyclic()?;
+                graph.check_acyclic(declaration)?;
             }
             admitted.push(Self(operation));
         }
@@ -56,7 +58,11 @@ impl CycleFreeOrderingOperation {
 #[derive(Debug)]
 pub(crate) enum OrderingDeclarationError {
     /// The complete proposed edge set closes this cycle.
-    Cycle(OrderingCycle),
+    Cycle {
+        cycle:  OrderingCycle,
+        before: ReservationId,
+        after:  ReservationId,
+    },
     /// Existing facts or bindings do not replay.
     Replay(EdgeReplayError),
 }

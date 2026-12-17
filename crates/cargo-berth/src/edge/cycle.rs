@@ -68,6 +68,12 @@ pub(super) fn would_create_cycle(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OrderingCycle(Vec<ReservationId>);
 
+impl OrderingCycle {
+    pub(super) fn contains_edge(&self, before: ReservationId, after: ReservationId) -> bool {
+        self.0.windows(2).any(|edge| edge == [before, after])
+    }
+}
+
 impl Display for OrderingCycle {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         for (index, reservation) in self.0.iter().enumerate() {

@@ -73,7 +73,7 @@ pub(crate) enum JournalCompactionError {
     /// failure followed the rename that replaces it.
     Ledger(LedgerError),
     /// The journal's replay does not permit a rewrite, and the journal is untouched.
-    Refused(CompactionRefusal),
+    Refused(PathBuf, CompactionRefusal),
 }
 
 /// A journal that compaction declines to rewrite.
@@ -243,10 +243,16 @@ impl PreparedJournalCompaction {
             .extended_over(&appended)
             .map_err(JournalError::at(path))?;
         if complete_end != appended.len() {
-            return Err(CompactionRefusal::IncompleteFinalRecord.into());
+            return Err(JournalCompactionError::Refused(
+                path.to_owned(),
+                CompactionRefusal::IncompleteFinalRecord,
+            ));
         }
         if let Err(error) = &replay.reservations {
-            return Err(CompactionRefusal::ReservationReplay(error.clone()).into());
+            return Err(JournalCompactionError::Refused(
+                path.to_owned(),
+                CompactionRefusal::ReservationReplay(error.clone()),
+            ));
         }
         let mut replacement = OpenOptions::new()
             .append(true)
@@ -361,9 +367,10 @@ impl Ledger {
             MUTATING_VERB_CONTENTION_TOLERANCE,
             (),
             |()| match prepare() {
-                Err(JournalCompactionError::Refused(CompactionRefusal::IncompleteFinalRecord)) => {
-                    Ok(ExplicitCompactionPreparation::IncompleteFinalRecord)
-                },
+                Err(JournalCompactionError::Refused(
+                    _,
+                    CompactionRefusal::IncompleteFinalRecord,
+                )) => Ok(ExplicitCompactionPreparation::IncompleteFinalRecord),
                 result => result.map(ExplicitCompactionPreparation::Prepared),
             },
             |(), preparation| match preparation {
@@ -461,7 +468,10 @@ impl Ledger {
         ))?;
         let compacted = Journal::replay_read_only(&prepared.journal_path)?;
         if !agree(&plan.replay, &compacted) {
-            return Err(CompactionRefusal::ReplayMismatch.into());
+            return Err(JournalCompactionError::Refused(
+                path.to_owned(),
+                CompactionRefusal::ReplayMismatch,
+            ));
         }
         std::mem::drop(
             ReplayCheckpoint::new(&prepared.checkpoint_path, repo_instance_id)
@@ -550,12 +560,24 @@ impl CompactionPlan {
             })
             .map_err(JournalError::at(path))?;
         if let Err(error) = &replay.reservations {
-            return Err(CompactionRefusal::ReservationReplay(error.clone()).into());
+            return Err(JournalCompactionError::Refused(
+                path.to_owned(),
+                CompactionRefusal::ReservationReplay(error.clone()),
+            ));
         }
-        identity::validate_journal_repository(repo_instance_id, &replay)
-            .map_err(CompactionRefusal::RepositoryValidation)?;
+        identity::validate_journal_repository(path, repo_instance_id, &replay).map_err(
+            |error| {
+                JournalCompactionError::Refused(
+                    path.to_owned(),
+                    CompactionRefusal::RepositoryValidation(error),
+                )
+            },
+        )?;
         if complete_end != journal.len() {
-            return Err(CompactionRefusal::IncompleteFinalRecord.into());
+            return Err(JournalCompactionError::Refused(
+                path.to_owned(),
+                CompactionRefusal::IncompleteFinalRecord,
+            ));
         }
         let events = journal
             .split_inclusive(|byte| *byte == b'\n')
@@ -625,9 +647,10 @@ impl Display for JournalCompactionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ledger(error) => write!(formatter, "journal compaction failed: {error}"),
-            Self::Refused(refusal) => write!(
+            Self::Refused(path, refusal) => write!(
                 formatter,
-                "journal compaction refused: {refusal}. The journal is unchanged."
+                "journal compaction refused for {}: {refusal}. The journal is unchanged.",
+                path.display()
             ),
         }
     }
@@ -649,10 +672,6 @@ impl Display for CompactionRefusal {
                 .write_str("the compacted journal replays differently from the original journal"),
         }
     }
-}
-
-impl From<CompactionRefusal> for JournalCompactionError {
-    fn from(refusal: CompactionRefusal) -> Self { Self::Refused(refusal) }
 }
 
 impl From<LedgerError> for JournalCompactionError {
@@ -735,10 +754,35 @@ mod tests {
 
     #[test]
     fn refusal_reports_the_cause_and_journal_state() {
-        let error = JournalCompactionError::Refused(CompactionRefusal::ReplayMismatch);
+        let path = Path::new("/ledger/journal.ndjson");
+        let validation = super::LedgerError::InvalidRepositoryTrunk("empty".to_owned());
+        let expected = format!(
+            "journal compaction refused for {}: {validation}. The journal is unchanged.",
+            path.display()
+        );
+        assert_eq!(
+            JournalCompactionError::Refused(
+                path.to_owned(),
+                CompactionRefusal::RepositoryValidation(validation)
+            )
+            .to_string(),
+            expected
+        );
+        assert_eq!(
+            JournalCompactionError::Refused(
+                path.to_owned(),
+                CompactionRefusal::IncompleteFinalRecord
+            )
+            .to_string(),
+            "journal compaction refused for /ledger/journal.ndjson: bytes follow the journal's final newline. The journal is unchanged."
+        );
+        let error = JournalCompactionError::Refused(
+            "/ledger/journal.ndjson".into(),
+            CompactionRefusal::ReplayMismatch,
+        );
         assert_eq!(
             error.to_string(),
-            "journal compaction refused: the compacted journal replays differently from the original journal. The journal is unchanged."
+            "journal compaction refused for /ledger/journal.ndjson: the compacted journal replays differently from the original journal. The journal is unchanged."
         );
     }
 
@@ -1173,6 +1217,52 @@ mod tests {
     }
 
     #[test]
+    fn compaction_refusals_name_the_original_journal() -> Result<(), Box<dyn Error>> {
+        let fixture = CompactionFixture::round_trip()?;
+        let path = fixture.ledger.journal_path();
+        let original = fixture.journal()?;
+        let prepare = |id, agree| {
+            fixture
+                .ledger
+                .prepare_compaction(id, agree, &RecordedAt::now())
+                .err()
+                .ok_or("expected compaction refusal")
+        };
+        let validation = prepare(RepoInstanceId::new(), replays_agree)?;
+        let JournalCompactionError::Refused(_, CompactionRefusal::RepositoryValidation(cause)) =
+            &validation
+        else {
+            return Err("expected repository validation failure".into());
+        };
+        assert_eq!(
+            validation.to_string(),
+            format!(
+                "journal compaction refused for {}: {cause}. The journal is unchanged.",
+                path.display()
+            )
+        );
+        let mismatch = prepare(fixture.repo_instance_id, |_, _| false)?;
+        assert_eq!(
+            mismatch.to_string(),
+            format!(
+                "journal compaction refused for {}: the compacted journal replays differently from the original journal. The journal is unchanged.",
+                path.display()
+            )
+        );
+        assert_eq!(fixture.journal()?, original);
+        fs::write(path, [original.as_slice(), b"{"].concat())?;
+        let incomplete = prepare(fixture.repo_instance_id, replays_agree)?;
+        assert_eq!(
+            incomplete.to_string(),
+            format!(
+                "journal compaction refused for {}: bytes follow the journal's final newline. The journal is unchanged.",
+                path.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_journal_whose_replay_fails_is_never_compacted() -> Result<(), Box<dyn Error>> {
         let (events, rejected) = fixtures::recent_round_trip_events()?;
         assert!(fixtures::superseded_record_bytes(&events)? > 0);
@@ -1180,10 +1270,24 @@ mod tests {
         let original = fixture.journal()?;
 
         let refusal = fixture.ledger.compact_journal();
+        let Err(
+            error @ JournalCompactionError::Refused(_, CompactionRefusal::ReservationReplay(cause)),
+        ) = &refusal
+        else {
+            return Err(format!("expected reservation refusal: {refusal:?}").into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "journal compaction refused for {}: reservation replay rejects a record: {cause}. The journal is unchanged.",
+                fixture.ledger.paths.journal.display()
+            )
+        );
         assert!(
             matches!(
                 refusal,
                 Err(JournalCompactionError::Refused(
+                    _,
                     CompactionRefusal::ReservationReplay(_)
                 ))
             ),
@@ -1213,6 +1317,7 @@ mod tests {
                 Path::new("/ledger/journal.ndjson")
             ),
             Err(JournalCompactionError::Refused(
+                _,
                 CompactionRefusal::IncompleteFinalRecord
             ))
         ));
@@ -1225,6 +1330,7 @@ mod tests {
                 Path::new("/ledger/journal.ndjson")
             ),
             Err(JournalCompactionError::Refused(
+                _,
                 CompactionRefusal::RepositoryValidation(_)
             ))
         ));
@@ -1419,6 +1525,7 @@ mod tests {
         assert!(matches!(
             fixture.ledger.compact_journal(),
             Err(JournalCompactionError::Refused(
+                _,
                 CompactionRefusal::IncompleteFinalRecord
             ))
         ));

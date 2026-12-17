@@ -88,13 +88,11 @@ impl CommittedWriteSelection {
             return Ok(Self::Unclassified);
         }
         let invocation = git::incursion_path_log(repository.repository_root(), target, paths);
-        let output = git_output::completed_git_output(
-            invocation.output_availability,
-            &["log", "unit-authored paths"],
-        )?;
+        let output = git_output::completed_git_output(invocation)?;
         // Dense combined merge diffs name only paths changed relative to every parent:
         // the resolution is the unit's write, while a path copied from a parent is not.
-        let commits = git_output::parse_incursion_path_log(&output.stdout)?;
+        let commits = git_output::parse_incursion_path_log(&output.output.stdout)
+            .map_err(|error| error.output_at(&output.source))?;
         if no_new_target_history {
             return Ok(Self::writes_from_first_parent_intervals(
                 ancestry,

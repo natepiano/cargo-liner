@@ -33,8 +33,8 @@ impl From<ClaimRunValidationError> for ClaimRejection {
             ClaimRunValidationError::CoordinationIdentity(rejection) => {
                 Self::CoordinationIdentity(rejection)
             },
-            ClaimRunValidationError::InvalidCanonicalWorktreeRoot => {
-                Self::InvalidCanonicalWorktreeRoot
+            ClaimRunValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                Self::InvalidCanonicalWorktreeRoot(path)
             },
         }
     }
@@ -54,7 +54,7 @@ pub(super) enum ClaimRejection {
     NothingToReplace(Vec<ReservationId>),
     Replay(ReservationReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
     ReservationLimitReached(u32),
     OrderingEdgeLimitReached(u32),
     EdgeReplay(EdgeReplayError),
@@ -62,8 +62,8 @@ pub(super) enum ClaimRejection {
 
 #[derive(Debug)]
 pub(crate) enum ClaimError {
-    FullReconciliationRequired,
-    CapacityRecovery(PathBuf, Box<ReconcileError>),
+    FullReconciliationRequired(PathBuf),
+    CapacityRecovery(Box<ReconcileError>),
     InvalidTarget(TargetRefusal),
     InvalidRepositoryTrunk(String),
     Git(GitError),
@@ -72,19 +72,18 @@ pub(crate) enum ClaimError {
     PathCase(PathCaseError),
     Transaction(LedgerTransactionError),
     ReservationReplay(PathBuf, ReservationReplayError),
-    EdgeReplay(EdgeReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
     InvalidGitObjectId(InvalidGitObjectId),
-    InvalidHeadReference,
-    InvalidTrunkReference,
-    MissingReference(String),
-    InvalidStoredReference(String),
+    InvalidHeadReference(PathBuf, String),
+    MissingReference(PathBuf, String),
+    InvalidStoredReference(PathBuf, String),
     SymbolicReferenceDepthExceeded {
+        root:      PathBuf,
         reference: String,
         maximum:   u8,
     },
-    NonUtf8WorktreeRoot,
-    InvalidCanonicalWorktreeRoot,
+    NonUtf8WorktreeRoot(PathBuf),
+    InvalidCanonicalWorktreeRoot(PathBuf),
     IneligibleExplicitReservation(ReservationId),
     AmbiguousActiveRunReservations {
         /// The checkout in which these reservations are active.
@@ -96,10 +95,14 @@ pub(crate) enum ClaimError {
 impl Display for ClaimError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FullReconciliationRequired => {
-                formatter.write_str("this edit requires a complete repository observation")
+            Self::FullReconciliationRequired(root) => {
+                write!(
+                    formatter,
+                    "this edit requires a complete repository observation at {}",
+                    root.display()
+                )
             },
-            Self::CapacityRecovery(_, error) => Display::fmt(error, formatter),
+            Self::CapacityRecovery(error) => Display::fmt(error, formatter),
             Self::InvalidTarget(error) => formatter.write_str(&error.message()),
             Self::InvalidRepositoryTrunk(error) => formatter.write_str(error),
             Self::Git(error) => error.fmt(formatter),
@@ -114,33 +117,52 @@ impl Display for ClaimError {
                     path.display()
                 )
             },
-            Self::EdgeReplay(error) => write!(formatter, "ordering replay failed: {error}"),
+
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
             Self::InvalidGitObjectId(error) => error.fmt(formatter),
-            Self::InvalidHeadReference => {
-                formatter.write_str("git returned an invalid full HEAD reference")
-            },
-            Self::InvalidTrunkReference => {
-                formatter.write_str("the configured trunk is not a valid full git reference")
-            },
-            Self::MissingReference(reference) => {
-                write!(formatter, "git reference {reference} does not exist")
-            },
-            Self::InvalidStoredReference(reference) => {
+            Self::InvalidHeadReference(path, reference) => {
                 write!(
                     formatter,
-                    "git reference {reference} does not contain a full object id"
+                    "invalid HEAD reference in {}: {reference:?}",
+                    path.display()
                 )
             },
-            Self::SymbolicReferenceDepthExceeded { reference, maximum } => write!(
-                formatter,
-                "git symbolic reference resolution reached its maximum depth of {maximum} at {reference}"
-            ),
-            Self::NonUtf8WorktreeRoot => {
-                formatter.write_str("the canonical worktree root is not UTF-8")
+            Self::MissingReference(root, reference) => {
+                write!(
+                    formatter,
+                    "Reference lookup at {}: git reference {reference} does not exist",
+                    root.display()
+                )
             },
-            Self::InvalidCanonicalWorktreeRoot => {
-                formatter.write_str("the worktree root is not a canonical absolute path")
+            Self::InvalidStoredReference(root, reference) => {
+                write!(
+                    formatter,
+                    "Reference lookup at {}: git reference {reference} does not contain a full object id",
+                    root.display()
+                )
+            },
+            Self::SymbolicReferenceDepthExceeded {
+                root,
+                reference,
+                maximum,
+            } => write!(
+                formatter,
+                "git symbolic reference resolution reached its maximum depth of {maximum} at {reference} in {}",
+                root.display()
+            ),
+            Self::NonUtf8WorktreeRoot(path) => {
+                write!(
+                    formatter,
+                    "worktree root {} is not UTF-8",
+                    path.as_os_str().as_encoded_bytes().escape_ascii()
+                )
+            },
+            Self::InvalidCanonicalWorktreeRoot(path) => {
+                write!(
+                    formatter,
+                    "worktree root {} must be an absolute normalized UTF-8 path",
+                    path.as_os_str().as_encoded_bytes().escape_ascii()
+                )
             },
             Self::IneligibleExplicitReservation(reservation_id) => write!(
                 formatter,
@@ -164,7 +186,7 @@ impl Error for ClaimError {}
 impl ClaimError {
     pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
         match self {
-            Self::CapacityRecovery(directory, error) => error.into_output(command_verb, &directory),
+            Self::CapacityRecovery(error) => error.into_output(command_verb),
             Self::InvalidTarget(error) => {
                 OutputEnvelope::invalid_input(command_verb, &error.message())
             },
@@ -232,4 +254,47 @@ impl From<PathCaseError> for ClaimError {
 
 impl From<LedgerTransactionError> for ClaimError {
     fn from(error: LedgerTransactionError) -> Self { Self::Transaction(error) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::ClaimError;
+
+    #[test]
+    fn claim_names_invalid_references_and_roots() {
+        let event = crate::ids::EventId::new();
+        let error = ClaimError::Ledger(super::LedgerError::OrderingReplay(
+            "/ledger/journal.ndjson".into(),
+            super::EdgeReplayError::MissingDeclaration(event),
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+            )
+        );
+        assert_eq!(
+            ClaimError::InvalidHeadReference(
+                "/repo/.git/HEAD".into(),
+                "refs/heads/bad name".into()
+            )
+            .to_string(),
+            r#"invalid HEAD reference in /repo/.git/HEAD: "refs/heads/bad name""#
+        );
+        assert_eq!(
+            ClaimError::InvalidCanonicalWorktreeRoot("relative".into()).to_string(),
+            "worktree root relative must be an absolute normalized UTF-8 path"
+        );
+        #[cfg(unix)]
+        {
+            let root = std::ffi::OsStr::from_bytes(b"/repo/\xff");
+            assert_eq!(
+                ClaimError::NonUtf8WorktreeRoot(root.into()).to_string(),
+                r"worktree root /repo/\xff is not UTF-8"
+            );
+        }
+    }
 }

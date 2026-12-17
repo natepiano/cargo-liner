@@ -186,7 +186,7 @@ fn scoped_clean_live_head(
     if git::head_object_id(root)? != head {
         return Err(HolderIntegrationRefusal::CheckpointRequired);
     }
-    let changes = HolderScopeChanges::from_working_tree(&status.porcelain, &head)?;
+    let changes = HolderScopeChanges::from_working_tree(&status, &head)?;
     let path_case = PathCase::read(repository.common_directory()).map_err(GitError::PathCase)?;
     if matches!(
         changes.for_scopes(reservation.scopes(), path_case),

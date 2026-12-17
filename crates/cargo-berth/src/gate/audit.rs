@@ -26,6 +26,7 @@ pub(super) fn commit_forced_permit_audits(
     update: &ProposedTargetMove,
     issuing_directory: &Path,
 ) -> Result<(), GateError> {
+    let root = worktree_context.repository_root();
     let purpose = GatePurpose::Hook {
         phase:             ReferenceTransactionPhase::Committed,
         issuing_directory: issuing_directory.to_path_buf(),
@@ -62,10 +63,7 @@ pub(super) fn commit_forced_permit_audits(
                         Ok(prepared) => prepared,
                         Err(error) => return ReconciliationValidation::Reject(error),
                     };
-                    let newly_reachable = match decision::newly_reachable_commits(
-                        worktree_context.repository_root(),
-                        update,
-                    ) {
+                    let newly_reachable = match decision::newly_reachable_commits(root, update) {
                         Ok(newly_reachable) => newly_reachable,
                         Err(error) => {
                             return ReconciliationValidation::Reject(
@@ -80,6 +78,7 @@ pub(super) fn commit_forced_permit_audits(
                         &repository_trunk,
                     );
                     let (_, operations) = match decision::decide(
+                        root,
                         state.coordination_events(),
                         prepared.constraints(),
                         &entering,

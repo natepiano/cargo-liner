@@ -1266,7 +1266,8 @@ fn replay_failure_emits_a_fail_open_object() -> TestResult {
     let corpus_detail = corpus_expected_permission_reason(
         "test_typed_replay_failure_routes_without_message_in_every_consumer",
     )?;
-    assert!(reason.contains(&corpus_detail));
+    let journal = replay_journal(&repository)?;
+    assert!(reason.contains(&corpus_detail.replace(&journal.frozen, &journal.observed)));
     Ok(())
 }
 
@@ -1724,7 +1725,8 @@ fn ambiguity_and_replay_preserve_the_frozen_corpus_text() -> TestResult {
     let replay_expected = corpus_expected_permission_reason(
         "test_typed_replay_failure_routes_without_message_in_every_consumer",
     )?;
-    assert!(replay_reason.contains(&replay_expected));
+    let journal = replay_journal(&replay_repository)?;
+    assert!(replay_reason.contains(&replay_expected.replace(&journal.frozen, &journal.observed)));
     Ok(())
 }
 
@@ -1933,6 +1935,34 @@ fn create_stale_session_mapping(repository: &TempDir, session_id: &str) -> TestR
     require_success(&settled, "settle mapped reservation")?;
     fs::write(mapping_path, stale_mapping)?;
     Ok(())
+}
+
+#[test]
+fn board_names_the_journal_and_unknown_reservation() -> TestResult {
+    let repository = typed_replay_failure_repository()?;
+    let board = run_berth(repository.path(), &["board", "--json"])?;
+    assert_eq!(board.status.code(), Some(4));
+    let journal = repository.path().canonicalize()?.join(JOURNAL_PATH);
+    assert_eq!(
+        json_output(&board)?["message"],
+        format!(
+            "reservation replay failed for {}: journal operation names unknown reservation {UNKNOWN_RESERVATION_ID}",
+            journal.display()
+        )
+    );
+    Ok(())
+}
+
+fn replay_journal(repository: &TempDir) -> TestResult<CorpusIdentifier> {
+    Ok(CorpusIdentifier {
+        observed: repository
+            .path()
+            .canonicalize()?
+            .join(JOURNAL_PATH)
+            .display()
+            .to_string(),
+        frozen:   "/ledger/journal".to_owned(),
+    })
 }
 
 fn typed_replay_failure_repository() -> TestResult<TempDir> {
@@ -4072,7 +4102,11 @@ fn post_tool_use_states_the_replay_failure_route() -> TestResult {
         &bash_payload(repository.path(), REPLAY_DRIFT_SESSION),
     )?;
 
-    assert_post_tool_use_feedback_matches_corpus(&output, POST_TOOL_USE_REPLAY_ENTRY, &[])
+    assert_post_tool_use_feedback_matches_corpus(
+        &output,
+        POST_TOOL_USE_REPLAY_ENTRY,
+        &[replay_journal(&repository)?],
+    )
 }
 
 #[test]
@@ -4414,7 +4448,11 @@ fn session_start_states_the_replay_failure_route() -> TestResult {
         &AmbientHarnessSession::Absent,
     )?;
 
-    assert_session_start_feedback_matches_corpus(&output, SESSION_START_REPLAY_ENTRY, &[])
+    assert_session_start_feedback_matches_corpus(
+        &output,
+        SESSION_START_REPLAY_ENTRY,
+        &[replay_journal(&repository)?],
+    )
 }
 
 /// The board verb states this condition itself, rather than session-start restating it.
