@@ -1359,7 +1359,8 @@ mod tests {
         let parent = format!("{id}\0");
         for (input, subject, expected) in [
             (b"bad".to_vec(), "A", "omitted the commit record marker".to_owned()),
-            (prefix.to_vec(), "A", "omitted commit record field 0".to_owned()),
+            (b"cargo-berth-range-commit".to_vec(), "A", "omitted commit record field 0".to_owned()),
+            (prefix.to_vec(), "A", "omitted commit record field 1".to_owned()),
             ([prefix.as_slice(), b"bad\0"].concat(), "A", "returned invalid lowercase full git object identifier: bad".to_owned()),
             ([prefix.as_slice(), b"\xff\0"].concat(), "A", format!("returned invalid commit text: {cause}")),
             ([prefix.as_slice(), parent.as_bytes(), b"\xff"].concat(), id.as_str(), format!("returned invalid parent text: {cause}")),
