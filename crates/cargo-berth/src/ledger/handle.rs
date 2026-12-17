@@ -2515,10 +2515,9 @@ pub(super) mod tests {
         if heads.is_empty() {
             return;
         }
-        assert!(
-            fs::read(path)
-                .expect("read the journal before append")
-                .is_empty()
+        assert_eq!(
+            fs::read(path).expect("read the journal before append"),
+            [] as [u8; 0]
         );
         let root = path.ancestors().nth(3).expect("repository root");
         for (reference, tip) in heads {

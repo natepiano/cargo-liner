@@ -1643,73 +1643,7 @@ impl Display for ReleaseError {
                 reservation_id,
                 target,
                 refusal,
-            } => match refusal {
-                CheckpointRefusal::Ownership {
-                    unowned_paths,
-                    foreign_work,
-                } => {
-                    write!(
-                        formatter,
-                        "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
-                    )?;
-                    for finding in unowned_paths {
-                        write!(
-                            formatter,
-                            " Cannot prove ownership of path {:?} in commit {}.",
-                            finding.path.as_str(),
-                            finding.commit,
-                        )?;
-                        if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } =
-                            finding.check
-                        {
-                            write!(
-                                formatter,
-                                " Reservation {reservation_id} protects this path."
-                            )?;
-                        }
-                    }
-                    let mut has_open_owner = false;
-                    for finding in foreign_work {
-                        let Some(owner) = &finding.open_owner else {
-                            write!(
-                                formatter,
-                                " The checkpoint range shares unlanded commit {} with reservation {}.",
-                                finding.commit, finding.reservation_id,
-                            )?;
-                            continue;
-                        };
-                        has_open_owner = true;
-                        write!(
-                            formatter,
-                            " The checkpoint range shares unlanded commit {} with open reservation {} (",
-                            finding.commit, finding.reservation_id,
-                        )?;
-                        if let Some(unit) = &owner.unit {
-                            write!(formatter, "unit {unit}, ")?;
-                        }
-                        write!(formatter, "tip {}).", owner.tip)?;
-                    }
-                    if has_open_owner {
-                        write!(
-                            formatter,
-                            " Create a new branch from `{}` with only your own commits. Abandon the old claims. For this claim, run `cargo-berth release {reservation_id} --abandon --why 'Rebuilt on a new branch'`.",
-                            target.short_name(),
-                        )?;
-                    }
-                    Ok(())
-                },
-                CheckpointRefusal::UnavailableEvidence(evidence) => fmt_unavailable_evidence(
-                    formatter,
-                    reservation_id,
-                    evidence.step,
-                    &evidence.opening,
-                    &evidence.diagnostic,
-                ),
-                CheckpointRefusal::UnsupportedGit { version } => write!(
-                    formatter,
-                    "Git {version} cannot replay merges for the checkpoint of reservation {reservation_id}. The reservation remains active."
-                ),
-            },
+            } => fmt_checkpoint_refusal(formatter, reservation_id, target, refusal),
             Self::RequiresReconcileFirst(id) => {
                 write!(formatter, "reservation {id} requires reconciliation")
             },
@@ -1719,6 +1653,81 @@ impl Display for ReleaseError {
                 path.display()
             ),
         }
+    }
+}
+
+fn fmt_checkpoint_refusal(
+    formatter: &mut Formatter<'_>,
+    reservation_id: &ReservationId,
+    target: &IntegrationTarget,
+    refusal: &CheckpointRefusal,
+) -> fmt::Result {
+    match refusal {
+        CheckpointRefusal::Ownership {
+            unowned_paths,
+            foreign_work,
+        } => {
+            write!(
+                formatter,
+                "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
+            )?;
+            for finding in unowned_paths {
+                write!(
+                    formatter,
+                    " Cannot prove ownership of path {:?} in commit {}.",
+                    finding.path.as_str(),
+                    finding.commit,
+                )?;
+                if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } =
+                    finding.check
+                {
+                    write!(
+                        formatter,
+                        " Reservation {reservation_id} protects this path."
+                    )?;
+                }
+            }
+            let mut has_open_owner = false;
+            for finding in foreign_work {
+                let Some(owner) = &finding.open_owner else {
+                    write!(
+                        formatter,
+                        " The checkpoint range shares unlanded commit {} with reservation {}.",
+                        finding.commit, finding.reservation_id,
+                    )?;
+                    continue;
+                };
+                has_open_owner = true;
+                write!(
+                    formatter,
+                    " The checkpoint range shares unlanded commit {} with open reservation {} (",
+                    finding.commit, finding.reservation_id,
+                )?;
+                if let Some(unit) = &owner.unit {
+                    write!(formatter, "unit {unit}, ")?;
+                }
+                write!(formatter, "tip {}).", owner.tip)?;
+            }
+            if has_open_owner {
+                write!(
+                    formatter,
+                    " Create a new branch from `{}` with only your own commits. Abandon the old claims. For this claim, run `cargo-berth release {reservation_id} --abandon --why 'Rebuilt on a new branch'`.",
+                    target.short_name(),
+                )?;
+            }
+            Ok(())
+        },
+        CheckpointRefusal::UnavailableEvidence(evidence) => fmt_unavailable_evidence(
+            formatter,
+            reservation_id,
+            evidence.step,
+            &evidence.opening,
+            &evidence.diagnostic,
+        ),
+        CheckpointRefusal::UnsupportedGit { version } => write!(
+            formatter,
+            "Git {version} cannot replay merges for the checkpoint of reservation {reservation_id}. The reservation remains active."
+        ),
     }
 }
 

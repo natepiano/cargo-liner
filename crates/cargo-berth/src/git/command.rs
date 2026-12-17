@@ -81,7 +81,7 @@ impl From<io::Result<Output>> for GitCommandOutputAvailability {
     }
 }
 
-fn executable_error(root: &Path, source: Error) -> Error {
+fn executable_error(root: &Path, source: &Error) -> Error {
     Error::new(
         source.kind(),
         format!(
@@ -117,7 +117,7 @@ pub(super) fn git_command_with_hook_execution_policy(
             let executable = match std::env::var_os(BERTH_EXECUTABLE_ENVIRONMENT) {
                 Some(executable) if !executable.is_empty() => executable,
                 Some(_) | None => std::env::current_exe()
-                    .map_err(|source| executable_error(repository_root, source))?
+                    .map_err(|source| executable_error(repository_root, &source))?
                     .into_os_string(),
             };
             command.env(BERTH_EXECUTABLE_ENVIRONMENT, executable);
@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn executable_lookup_names_the_repository() {
         assert_eq!(
-            super::executable_error(super::Path::new("/repo"), std::io::Error::other("denied"))
+            super::executable_error(super::Path::new("/repo"), &std::io::Error::other("denied"))
                 .to_string(),
             "Cannot locate the cargo-berth executable for Git hooks in repository /repo: denied"
         );

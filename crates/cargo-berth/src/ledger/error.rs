@@ -219,134 +219,96 @@ impl LedgerError {
 }
 
 impl Display for LedgerError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotInitialized => formatter.write_str(
+            Self::NotInitialized => f.write_str(
                 "the cargo-berth ledger is not initialized; run cargo-berth init and retry",
             ),
-            Self::RepositoryNotFound(directory) => {
-                write!(
-                    formatter,
-                    "no containing git worktree could be found for {}",
-                    directory.display()
-                )
-            },
-            Self::InvalidGitDirectoryFile(path) => {
-                write!(
-                    formatter,
-                    "Worktree file {} has no valid gitdir locator.",
-                    path.display()
-                )
-            },
+            Self::RepositoryNotFound(directory) => write!(
+                f,
+                "no containing git worktree could be found for {}",
+                directory.display()
+            ),
+            Self::InvalidGitDirectoryFile(path) => write!(
+                f,
+                "Worktree file {} has no valid gitdir locator.",
+                path.display()
+            ),
             Self::InvalidCommonDirectoryFile(path) => write!(
-                formatter,
+                f,
                 "Worktree file {} has no common directory locator.",
                 path.display(),
             ),
             Self::AdministrativeDirectoryOutsideCommonGitDirectory {
                 administrative,
                 common,
-            } => format_directory_mismatch(formatter, administrative, common),
-            Self::NonUtf8GitPath(path) => {
-                write!(
-                    formatter,
-                    "Git path {} is not UTF-8",
-                    path.as_os_str().as_encoded_bytes().escape_ascii()
-                )
-            },
+            } => format_directory_mismatch(f, administrative, common),
+            Self::NonUtf8GitPath(path) => write!(
+                f,
+                "Git path {} is not UTF-8",
+                path.as_os_str().as_encoded_bytes().escape_ascii()
+            ),
             Self::InvalidAdministrativeLocator(locator) => {
-                write!(
-                    formatter,
-                    "invalid worktree administrative locator: {locator}"
-                )
+                write!(f, "invalid worktree administrative locator: {locator}")
             },
             Self::InvalidCanonicalWorktreeRoot(path) => write!(
-                formatter,
+                f,
                 "worktree root {} must be an absolute normalized UTF-8 path",
                 path.as_os_str().as_encoded_bytes().escape_ascii()
             ),
             Self::Git(path, error) => write!(
-                formatter,
+                f,
                 "Cannot locate the ledger from {}: {error}",
                 path.display()
             ),
-            Self::Reference(error) => error.fmt(formatter),
-            Self::KeptWorkCleanup { append, cleanup } => write!(formatter, "{append}. {cleanup}"),
-            Self::SessionPublication(diagnostic) => formatter.write_str(diagnostic),
-            Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(formatter),
-            Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
+            Self::Reference(error) => error.fmt(f),
+            Self::KeptWorkCleanup { append, cleanup } => write!(f, "{append}. {cleanup}"),
+            Self::SessionPublication(diagnostic) => f.write_str(diagnostic),
+            Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(f),
+            Self::Config(error) => write!(f, "ledger configuration failed: {error}"),
             Self::Io(error)
             | Self::Journal(JournalError::Io(error))
-            | Self::Projection(ProjectionError::Io(error)) => error.fmt(formatter),
-            Self::Journal(error) => write!(formatter, "journal replay failed: {error}"),
-            Self::ReservationReplay(error) => {
-                write!(
-                    formatter,
-                    "reservation replay failed for {JOURNAL_FILE_NAME}: {error}"
-                )
-            },
-            Self::OrderingReplay(error) => write!(
-                formatter,
-                "ordering replay failed for {JOURNAL_FILE_NAME}: {error}"
+            | Self::Projection(ProjectionError::Io(error)) => error.fmt(f),
+            Self::Journal(error) => write!(f, "journal replay failed: {error}"),
+            Self::ReservationReplay(error) => journal_failure(f, "reservation replay", error),
+            Self::OrderingReplay(error) => journal_failure(f, "ordering replay", error),
+            Self::InvalidRepositoryTrunk(error) => write!(
+                f,
+                "invalid repository trunk in .claude/config/berth.toml: {error}"
             ),
-            Self::InvalidRepositoryTrunk(error) => {
-                write!(
-                    formatter,
-                    "invalid repository trunk in .claude/config/berth.toml: {error}"
-                )
-            },
-            Self::JournalEncoding(error) => {
-                write!(
-                    formatter,
-                    "journal encoding failed for {JOURNAL_FILE_NAME}: {error}"
-                )
-            },
-            Self::Projection(error @ ProjectionError::Serialization(..)) => error.fmt(formatter),
-            Self::Projection(error) => write!(formatter, "projection validation failed: {error}"),
-            Self::SessionIdentityStore(error) => error.fmt(formatter),
-            Self::MutationLock(error) => write!(formatter, "ledger mutation lock failed: {error}"),
+            Self::JournalEncoding(error) => journal_failure(f, "journal encoding", error),
+            Self::Projection(error @ ProjectionError::Serialization(..)) => error.fmt(f),
+            Self::Projection(error) => write!(f, "projection validation failed: {error}"),
+            Self::SessionIdentityStore(error) => error.fmt(f),
+            Self::MutationLock(error) => write!(f, "ledger mutation lock failed: {error}"),
             Self::InvalidRepoInstanceId(path, error) => {
-                write!(
-                    formatter,
-                    "invalid stored repository identity at {}: {error}",
-                    path.display()
-                )
+                identity_error(f, "repository", path, error)
             },
-            Self::InvalidWorktreeId(path, error) => {
-                write!(
-                    formatter,
-                    "invalid stored worktree identity at {}: {error}",
-                    path.display()
-                )
-            },
+            Self::InvalidWorktreeId(path, error) => identity_error(f, "worktree", path, error),
             Self::WorktreeIdentityMismatch {
                 observed_id,
                 holder,
             } => write!(
-                formatter,
+                f,
                 "observed worktree ID {observed_id} does not match recorded holder ID {holder}"
             ),
             Self::WorktreeHolderUnverified { path, holder } => write!(
-                formatter,
+                f,
                 "cannot verify worktree at {} as recorded holder ID {holder}",
                 path.display()
             ),
             Self::RepositoryIdentityMismatch { recorded, expected } => write!(
-                formatter,
+                f,
                 "journal records repository instance {recorded}, but the ledger expects {expected}"
             ),
-            Self::ProjectionGenerationExhausted => {
-                write!(
-                    formatter,
-                    "projection generation counter is exhausted for {PROJECTION_FILE_NAME}"
-                )
-            },
-            Self::JournalSizeUnrepresentable => {
-                write!(
-                    formatter,
-                    "the size of {JOURNAL_FILE_NAME} cannot be represented for reinitialization"
-                )
-            },
+            Self::ProjectionGenerationExhausted => write!(
+                f,
+                "projection generation counter is exhausted for {PROJECTION_FILE_NAME}"
+            ),
+            Self::JournalSizeUnrepresentable => write!(
+                f,
+                "the size of {JOURNAL_FILE_NAME} cannot be represented for reinitialization"
+            ),
         }
     }
 }
@@ -500,6 +462,30 @@ impl Display for CorrectableTransactionInput {
 }
 
 impl Error for CorrectableTransactionInput {}
+
+fn journal_failure(
+    formatter: &mut Formatter<'_>,
+    operation: &str,
+    error: &impl Display,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "{operation} failed for {JOURNAL_FILE_NAME}: {error}"
+    )
+}
+
+fn identity_error(
+    formatter: &mut Formatter<'_>,
+    identity: &str,
+    path: &Path,
+    error: &InvalidUuidV7,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "invalid stored {identity} identity at {}: {error}",
+        path.display()
+    )
+}
 
 fn format_directory_mismatch(
     formatter: &mut Formatter<'_>,
