@@ -427,3 +427,65 @@ fn phase_selects_workers_from_the_ticket_and_the_pinned_rules() -> TestResult<()
     assert_eq!(ticket_work(&request)?["workers"], "two_writers");
     Ok(())
 }
+
+#[test]
+fn formatting_uses_cargo_visits_and_groups_remaining_files_by_edition() -> TestResult<()> {
+    let repository = fixture_tempdir("cargo-style-format-");
+    let root = repository.path().canonicalize()?;
+    git(&root, &["init", "--quiet"])?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace.package]\nedition = '2024'\n",
+    )?;
+    let mut request = json!({"operation":"format","repo":root});
+    assert_eq!(ticket_work(&request)?["next"], "pass");
+    write_package(&root, "old", "old")?;
+    fs::create_dir(root.join("new"))?;
+    fs::write(
+        root.join("new/Cargo.toml"),
+        "[package]\nedition.workspace = true\n",
+    )?;
+    for path in ["old/orphan.rs", "new/lib.rs", "new/skipped.rs"] {
+        fs::write(root.join(path), "fn  changed() {}\n")?;
+    }
+    assert_eq!(ticket_work(&request)?["command"][0], "cargo");
+    let lib = root.join("new/lib.rs");
+    request["cargo"] = json!({
+        "status":1, "stdout":format!("Formatting new/lib.rs\n{}\n", lib.display()), "stderr":"warning: old option"
+    });
+    assert_eq!(
+        ticket_work(&request)?["command"],
+        json!([
+            "rustfmt",
+            "+nightly",
+            "--check",
+            "--files-with-diff",
+            "--edition",
+            "2015",
+            root.join("old/orphan.rs")
+        ])
+    );
+    request["rustfmt"] = json!({"2015":{"status":0,"stdout":"notes","stderr":"info: nightly"}});
+    let skipped = root.join("new/skipped.rs");
+    assert_eq!(
+        ticket_work(&request)?["command"],
+        json!([
+            "rustfmt",
+            "+nightly",
+            "--check",
+            "--files-with-diff",
+            "--edition",
+            "2024",
+            skipped
+        ])
+    );
+    request["rustfmt"]["2024"] = json!({"status":1,"stdout":skipped,"stderr":""});
+    assert_eq!(
+        ticket_work(&request)?["messages"],
+        json!([
+            "review: not formatted (cargo +nightly fmt): new/lib.rs",
+            "review: not formatted (rustfmt +nightly): new/skipped.rs"
+        ])
+    );
+    Ok(())
+}

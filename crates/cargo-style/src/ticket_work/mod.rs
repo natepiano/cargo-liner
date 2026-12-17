@@ -2,6 +2,7 @@
 
 mod checkpoint;
 mod dispatch;
+mod formatting;
 mod gate;
 mod phase;
 mod verify;
@@ -17,6 +18,7 @@ use self::checkpoint::Checkpoint;
 use self::checkpoint::Recovery;
 use self::dispatch::Dispatch;
 use self::dispatch::Widen;
+use self::formatting::FormatCheck;
 use self::gate::GateInput;
 use self::phase::Phase;
 use self::verify::VerifyInput;
@@ -31,6 +33,7 @@ pub(crate) const SUBCOMMAND: &str = "ticket-work";
 enum Request {
     Checkpoint(Checkpoint),
     Dispatch(Dispatch),
+    Format(FormatCheck),
     GatePlan(GateInput),
     Phase(Box<Phase>),
     Recover(Recovery),
@@ -44,6 +47,10 @@ enum RequestError {
     Arguments,
     #[error("git status returned an incomplete path record")]
     Status,
+    #[error("{0}")]
+    Format(String),
+    #[error("cannot read formatting inputs")]
+    Read(#[from] io::Error),
     #[error("cannot decode the ticket-work request")]
     Decode(#[source] serde_json::Error),
     #[error("cannot write the ticket-work reply")]
@@ -76,6 +83,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
     match request {
         Request::Checkpoint(input) => reply(&input.next()?),
         Request::Dispatch(input) => reply(&input.paths()),
+        Request::Format(input) => reply(&input.next()?),
         Request::GatePlan(input) => reply(&input.plan()?),
         Request::Phase(input) => reply(&input.prepare()),
         Request::Recover(input) => reply(&input.plan()),

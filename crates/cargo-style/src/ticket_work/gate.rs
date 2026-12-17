@@ -71,13 +71,7 @@ impl GateInput {
                 references,
                 moves,
             } => {
-                let output = finding_source::git(
-                    repo,
-                    "status",
-                    &["--porcelain=v1", "-z", "--untracked-files=all"],
-                )?;
-                let bytes = finding_source::successful("status", output)?;
-                let paths = ChangedPaths::parse(finding_source::git_text("status", &bytes)?)?;
+                let paths = ChangedPaths::read(repo)?;
                 let refused: Vec<_> = paths
                     .changed
                     .iter()
@@ -105,12 +99,22 @@ impl GateInput {
     }
 }
 
-struct ChangedPaths {
-    changed:  BTreeSet<String>,
-    replaced: BTreeSet<String>,
+pub(super) struct ChangedPaths {
+    pub(super) changed: BTreeSet<String>,
+    replaced:           BTreeSet<String>,
 }
 
 impl ChangedPaths {
+    pub(super) fn read(repo: &Path) -> Result<Self, RequestError> {
+        let output = finding_source::git(
+            repo,
+            "status",
+            &["--porcelain=v1", "-z", "--untracked-files=all"],
+        )?;
+        let bytes = finding_source::successful("status", output)?;
+        Self::parse(finding_source::git_text("status", &bytes)?)
+    }
+
     /// Only an in-place edit can use an approved reference proof.
     fn parse(status: &str) -> Result<Self, RequestError> {
         let mut changed = BTreeSet::new();
