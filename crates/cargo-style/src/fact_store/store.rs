@@ -11,6 +11,7 @@ use std::time::Instant;
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
 use rusqlite::OptionalExtension;
+use tempfile::TempDir;
 
 use super::follow_memos;
 use crate::cache_constants::FACT_DATABASE_NAME;
@@ -99,7 +100,7 @@ pub(crate) struct FactReader {
 struct Snapshot {
     store:      FactStore,
     files:      DatabaseFiles,
-    _directory: Option<tempfile::TempDir>,
+    _directory: Option<TempDir>,
 }
 
 impl Snapshot {
@@ -119,7 +120,7 @@ impl Snapshot {
     fn connect(
         path: &Path,
         files: &DatabaseFiles,
-    ) -> Result<(FactStore, Option<tempfile::TempDir>), CacheFailure> {
+    ) -> Result<(FactStore, Option<TempDir>), CacheFailure> {
         let (database, directory) = if files.is_quiet() {
             (
                 sqlite_read::open_read_only(path, DatabaseReadMode::Immutable)?,
@@ -341,14 +342,17 @@ pub(super) fn enable_wal(database: &Connection) -> Result<(), CacheFailure> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::env;
     use std::error::Error;
     use std::path::Path;
 
     use cargo_berth_test_support::FixtureCommand;
+    use rusqlite::Connection;
 
     use super::CachedFact;
     use super::FactCache;
+    use super::FactReader;
     use super::expand_home;
     use crate::state_directory::STATE_DIRECTORY;
 
@@ -408,12 +412,6 @@ mod tests {
 
     #[test]
     fn retry_a_checkpoint_during_lookup() -> Result<(), Box<dyn Error>> {
-        use std::cell::Cell;
-
-        use rusqlite::Connection;
-
-        use super::FactReader;
-
         #[cfg(target_os = "linux")]
         let directory = tempfile::tempdir_in("/dev/shm")?;
         #[cfg(not(target_os = "linux"))]

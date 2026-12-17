@@ -7,10 +7,12 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use rusqlite::Connection;
 use rusqlite::Error as SqliteError;
 use rusqlite::OpenFlags;
+use rusqlite::ffi;
 use url::Url;
 
 const WAL_SUFFIX: &str = "-wal";
@@ -131,10 +133,6 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     reason = "SQLite exposes VFS registration through its C API"
 )]
 fn register_wal_vfs() -> Result<(), SqliteError> {
-    use std::sync::OnceLock;
-
-    use rusqlite::ffi;
-
     static REGISTERED: OnceLock<i32> = OnceLock::new();
     // SAFETY: SQLite owns unix-none for the process lifetime. The copy keeps its
     // file layout and methods. SQLite retains the new VFS pointer after registration.
@@ -160,14 +158,12 @@ fn register_wal_vfs() -> Result<(), SqliteError> {
 
 #[allow(unsafe_code, reason = "SQLite calls xOpen through the VFS ABI")]
 unsafe extern "C" fn open_wal_file(
-    _vfs: *mut rusqlite::ffi::sqlite3_vfs,
-    name: rusqlite::ffi::sqlite3_filename,
-    file: *mut rusqlite::ffi::sqlite3_file,
+    _vfs: *mut ffi::sqlite3_vfs,
+    name: ffi::sqlite3_filename,
+    file: *mut ffi::sqlite3_file,
     flags: std::ffi::c_int,
     output: *mut std::ffi::c_int,
 ) -> std::ffi::c_int {
-    use rusqlite::ffi;
-
     // SAFETY: SQLite supplies the file buffer and keeps the URI and its parameter
     // strings alive until xClose. Only a main database has a source parameter.
     unsafe {
