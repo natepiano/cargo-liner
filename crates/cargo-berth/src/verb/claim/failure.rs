@@ -251,6 +251,9 @@ impl From<LedgerTransactionError> for ClaimError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
     use super::ClaimError;
 
     #[test]
@@ -288,7 +291,6 @@ mod tests {
         );
         #[cfg(unix)]
         {
-            use std::os::unix::ffi::OsStrExt;
             let root = std::ffi::OsStr::from_bytes(b"/repo/\xff");
             assert_eq!(
                 ClaimError::NonUtf8WorktreeRoot(root.into()).to_string(),

@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -65,6 +66,7 @@ use crate::ledger::JournalRelease;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerCommittedActionOutcome;
+use crate::ledger::LedgerError;
 use crate::ledger::LedgerTransactionOutcome;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::RefusedVerb;
@@ -780,7 +782,7 @@ enum FirstTouchClaimRejection {
     },
     Replay(ReservationReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot(std::path::PathBuf),
+    InvalidCanonicalWorktreeRoot(PathBuf),
     ReservationLimitReached(u32),
     IneligibleExplicitReservation(ReservationId),
     AmbiguousActiveRunReservations {
@@ -1730,9 +1732,10 @@ fn claim_rejection_execution(
             worktree_context.journal_path(),
             error,
         )),
-        ClaimRejection::EdgeReplay(error) => Err(ClaimError::Ledger(
-            crate::ledger::LedgerError::OrderingReplay(worktree_context.journal_path(), error),
-        )),
+        ClaimRejection::EdgeReplay(error) => Err(ClaimError::Ledger(LedgerError::OrderingReplay(
+            worktree_context.journal_path(),
+            error,
+        ))),
         ClaimRejection::CoordinationIdentity(rejection) => {
             Err(ClaimError::CoordinationIdentity(rejection))
         },

@@ -5801,10 +5801,13 @@ mod tests {
     use serde_json::json;
 
     use super::CommandVerb;
+    use super::IntegrationEvidenceStatus;
     use super::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
     use super::OutputEnvelope;
     use super::OutputStatus;
     use super::PostCommitRendering;
+    use super::ReleaseDisposition;
+    use super::SessionIdentityMappingPublication;
     use crate::config::ConfigError;
     use crate::config::InitializationState;
     use crate::edge::EdgeHold;
@@ -5830,9 +5833,6 @@ mod tests {
 
     #[test]
     fn release_messages_describe_the_outcome() -> Result<(), Box<dyn std::error::Error>> {
-        use super::IntegrationEvidenceStatus;
-        use super::ReleaseDisposition;
-        use super::SessionIdentityMappingPublication;
         let id = ReservationId::new();
         let oid = "a".repeat(40);
         let evidence = IntegrationEvidenceStatus::Integrated {

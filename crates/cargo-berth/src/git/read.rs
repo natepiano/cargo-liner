@@ -856,6 +856,7 @@ pub(super) fn branches_at(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::process::Stdio;
@@ -890,7 +891,7 @@ mod tests {
     #[test]
     fn read_failure_names_the_step_and_directory() {
         let path = std::path::Path::new("/repo");
-        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let error = std::io::Error::from(ErrorKind::PermissionDenied);
         for activity in [
             "compare merge result tree",
             "configure status",

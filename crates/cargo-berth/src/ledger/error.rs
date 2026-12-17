@@ -16,6 +16,7 @@ use crate::edge::EdgeReplayError;
 use crate::git::GitError;
 use crate::ids::InvalidUuidV7;
 use crate::ids::RepoInstanceId;
+use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::reservation::ReservationReplayError;
 use crate::session::SessionIdentityStoreError;
@@ -149,7 +150,7 @@ pub(crate) enum LedgerError {
     /// Ordering relationships could not be replayed or repaired without losing other edges.
     OrderingReplay(PathBuf, EdgeReplayError),
     /// The proposed edge closes a cycle in the ordering graph.
-    ProposedOrderingCycle(crate::ids::ReservationId, crate::ids::ReservationId),
+    ProposedOrderingCycle(ReservationId, ReservationId),
     /// A Git reference transaction supplied an invalid target.
     InvalidRepositoryTrunk(String),
     /// A validated fact could not be encoded for the journal.

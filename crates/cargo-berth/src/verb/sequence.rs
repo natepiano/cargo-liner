@@ -304,6 +304,7 @@ mod tests {
 
     use super::SequenceError;
     use super::SequenceRejection;
+    use crate::edge::EdgeReplayError;
     use crate::ledger::LedgerError;
 
     #[test]
@@ -312,7 +313,7 @@ mod tests {
         let rejection =
             SequenceError::Rejected(SequenceRejection::Ledger(LedgerError::OrderingReplay(
                 "/ledger/journal.ndjson".into(),
-                crate::edge::EdgeReplayError::MissingDeclaration(event),
+                EdgeReplayError::MissingDeclaration(event),
             )));
         assert_eq!(
             rejection.to_string(),
