@@ -6037,6 +6037,8 @@ mod merge_extent {
                 .status
                 .success()
         );
+        // Advance the target so the board evaluates the missing checkpoint again.
+        commit(root, "trunk.rs", "independent trunk work\n");
         assert_eq!(
             snapshot(&board(root), &holder)["integration_evidence"]["status"]["status"],
             "object_unknown"
