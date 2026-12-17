@@ -204,13 +204,11 @@ impl Display for GitError {
                 diagnostic,
             } => write!(formatter, "could not {activity}: {diagnostic}"),
             Self::Io(error) => error.fmt(formatter),
-            Self::CommandFailed { command, stderr } => {
-                write!(
-                    formatter,
-                    "git {command} failed: {}",
-                    bounded_git_stderr(stderr)
-                )
-            },
+            Self::CommandFailed { command, stderr } => write!(
+                formatter,
+                "git {command} failed: {}",
+                bounded_git_stderr(stderr)
+            ),
             Self::LockRefused(lock) => Display::fmt(lock, formatter),
             Self::RecordedHeadUpdateBlocked(lock) => lock.fmt_blocked_update(formatter),
             Self::InvalidOutput(error) => {
