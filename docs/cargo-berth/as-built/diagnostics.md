@@ -18,7 +18,7 @@ Cannot read the merge bases of A and B (holder reservation H) for requesting res
 
 | Site | Missing information | Message now names |
 | --- | --- | --- |
-| `git/checkpoint_evidence.rs` | Git stderr had no limit. | The Git command and exit status. The stderr text uses at most 1,024 bytes, including the truncation marker. |
+| `git/checkpoint_evidence.rs` | Git stderr could expose credentials and had no limit. | The Git command and exit status. The diagnostic redacts URL credentials and limits stderr to 1,024 bytes, including the truncation marker. |
 | `git/paths.rs`, `revision_parents` | A failed Git query appeared as shared work. | The failed parent walk, the tip, and the Git diagnostic. |
 | `git/paths.rs`, `require_checkpoint_ancestry` | The message called the commits first and second. | The tip and the ancestor by object ID. |
 | `git/paths.rs`, `commit_range_touches_only` | A failed Git query appeared as a scope mismatch. | Both ends of the range and the Git diagnostic. |
@@ -53,7 +53,10 @@ Cannot read the merge bases of A and B (holder reservation H) for requesting res
 
 The nextest wrapper uses the test scratch root as `HOME` and `XDG_CONFIG_HOME`. The template builder uses a private directory.
 
-Both scripts clear inherited Git config overrides. Their private homes hide global config. System Git config remains available.
+Both scripts clear inherited Git config overrides. Their private homes hide global config. They set `GIT_CONFIG_SYSTEM=/dev/null` for Git and gix.
+The installation probe keeps this path. When a hook sets `GIT_DIR`, the reader denies gix access to all `GIT_` variables.
+The reader reads `GIT_CONFIG_SYSTEM` itself and passes the exact path `/dev/null` to `Options::system_config_path`.
+Other system config paths still require Git when the reader clears checkout selectors.
 
 The Git read routing tests give their child a private home. A test shim applies config isolation when it starts Git. This lets the tests select the read route.
 
@@ -72,7 +75,11 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 | `reconcile.rs`, `merge_extent.failure` | The unavailable integration target or holder worktree. The same failure text appears in the journal and board JSON. |
 | `worktree/liveness.rs` | The repository whose registry observer stopped or whose worktree list lacks a root. |
 
-General Git, checkpoint, and drift error messages limit Git stderr to 1,024 bytes, including the truncation marker.
+Cargo-berth redacts URL credentials in Git stderr before it writes diagnostic text.
+It checks each URL, including each URL in a comma-separated list.
+For `ssh`, `git+ssh`, `ssh+git`, and `user@host:path`, it keeps the user name and replaces the password with `***`.
+For all other schemes, including HTTP, HTTPS, FTP, and FTPS, it replaces all user-info before `@` with `***`.
+It preserves plain URLs and limits the redacted stderr to 1,024 bytes, including the truncation marker.
 
 ### Ledger and release failures
 

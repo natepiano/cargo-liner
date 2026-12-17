@@ -580,6 +580,7 @@ fn observe_merge_base(
                 })
         },
         GitCommandOutputAvailability::Available(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
             let reason = if output.status.code() == Some(MERGE_BASE_NO_COMMON_ANCESTOR_EXIT_CODE) {
                 WorktreeEnrollmentFailureReason::NoMergeBase
             } else {
@@ -588,10 +589,7 @@ fn observe_merge_base(
             Err(failure(
                 root,
                 reason,
-                format!(
-                    "{command}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
+                format!("{command}: {}", git::bounded_git_stderr(stderr.trim())),
             ))
         },
         GitCommandOutputAvailability::Unavailable(error) => Err(failure(
