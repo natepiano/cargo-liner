@@ -356,7 +356,7 @@ mod tests {
         else {
             return Err("expected refusal".into());
         };
-        let deferred = RetentionMaintenance::Deferred(lock);
+        let deferred = RetentionMaintenance::defer_retention(lock);
         let mut terminal = TerminalMaintenance {
             pending: RetentionMaintenance::Completed,
         };

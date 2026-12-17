@@ -44,6 +44,7 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::RepositorySnapshot;
+use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
 use crate::ids::ReservationId;
@@ -63,6 +64,7 @@ use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reconcile::ReconciledDriftPreflight;
+use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
@@ -180,7 +182,7 @@ pub(crate) fn execute(
             &repository,
             &ledger,
             prepared,
-            &reconciliation_report.repository_snapshot,
+            &reconciliation_report,
             recovery_command_line,
             &mut capacity_recovery,
         )
@@ -302,7 +304,7 @@ fn execute_inner(
     repository: &crate::git::RepositorySnapshot,
     ledger: &Ledger,
     prepared: PreparedDriftExecution,
-    repository_snapshot: &RepositorySnapshot,
+    reconciliation_report: &ReconciliationReport,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
@@ -323,7 +325,7 @@ fn execute_inner(
     };
     observation.changes.select_unit_writes(
         repository,
-        repository_snapshot,
+        &reconciliation_report.repository_snapshot,
         &initial_reservations,
     )?;
     if !observation
@@ -385,7 +387,7 @@ fn execute_inner(
         initial_subjects.reporting.as_slice(),
         &observation,
         acting_identity,
-        repository_snapshot,
+        &reconciliation_report.repository_snapshot,
         path_case,
     )?;
     let drift_mutation_context = DriftMutationContext {
@@ -400,7 +402,8 @@ fn execute_inner(
         pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
         acting_head_containment: &acting_head_containment,
     };
-    let mut report = transact_classification(&drift_mutation_context)?;
+    let (mut report, maintenance) = transact_classification(&drift_mutation_context)?;
+    maintenance.report_new_deletion(&reconciliation_report.retention_maintenance);
     provenance::name_incursion_commits(
         &initial_reservations,
         &observation.changes,
@@ -733,7 +736,7 @@ fn paths_from_scopes(
 /// Prepare classification before acquisition, then commit only against its journal generation.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
-) -> Result<DriftReport, DriftExecutionError> {
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
     let actor_run = context
         .acting_identity
         .run_for_mutation(context.request.reservation)?
@@ -824,10 +827,20 @@ fn transact_classification(
                 },
             }
         },
-        |report, _, _| Ok::<DriftReport, Infallible>(report),
+        |report, _, failures| Ok::<_, Infallible>((report, failures.head_maintenance.clone())),
     );
+    finish_classification(outcome)
+}
+
+/// Return pending deletions with the report.
+fn finish_classification(
+    outcome: Result<
+        LedgerReconciliationOutcome<DriftTransactionRejection, (DriftReport, RetentionMaintenance)>,
+        LedgerCommittedActionError<Infallible>,
+    >,
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
     match outcome {
-        Ok(LedgerReconciliationOutcome::Appended { output: report, .. }) => Ok(report),
+        Ok(LedgerReconciliationOutcome::Appended { output, .. }) => Ok(output),
         Ok(LedgerReconciliationOutcome::Rejected(rejection)) => Err(rejection.into()),
         Err(LedgerCommittedActionError::Transaction(error)) => {
             Err(DriftExecutionError::Transaction(error))

@@ -280,7 +280,8 @@ pub(super) const PROCESS_DESCRIPTORS_DIRECTORY: &str = "fd";
 #[cfg(target_os = "linux")]
 pub(super) const PROCESS_DIRECTORY: &str = "/proc";
 
-/// Only deferrable maintenance yields immediately when another ref writer holds a lock.
+/// Recorded HEAD edits and deferrable maintenance yield immediately when another ref writer holds a
+/// lock.
 pub(super) const RETENTION_MAINTENANCE_CONFIG: &[(&str, &str)] = &[
     ("core.hooksPath", "/dev/null"),
     ("core.packedRefsTimeout", "0"),

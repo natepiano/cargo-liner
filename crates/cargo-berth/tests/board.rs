@@ -6096,6 +6096,8 @@ fn orphan_recoverability_and_each_observed_git_query_are_explicit() {
         &trunk_oid,
     );
 
+    let recorded_head = format!("refs/cargo-berth/heads/{reservation_id}/{protected_tip}");
+    git(repository.path(), &["update-ref", "-d", &recorded_head]);
     git(
         repository.path(),
         &[

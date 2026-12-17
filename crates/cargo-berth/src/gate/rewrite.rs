@@ -557,14 +557,20 @@ pub(super) fn reanchor_rewritten_phases(
                     action:                 (),
                 }
             },
-            |(), _, _| Ok::<(), Infallible>(()),
+            |(), _, failures| Ok::<_, Infallible>(failures.head_maintenance.clone()),
         )
         .map_err(|error| match error {
             LedgerCommittedActionError::Transaction(error) => GateError::Transaction(error),
             LedgerCommittedActionError::Action(error) => match error {},
         })?;
     match outcome {
-        LedgerReconciliationOutcome::Appended { output: (), .. } => Ok(()),
+        LedgerReconciliationOutcome::Appended {
+            output: maintenance,
+            ..
+        } => {
+            maintenance.report();
+            Ok(())
+        },
         LedgerReconciliationOutcome::Rejected(rejection) => Err(rejection.into()),
     }
 }

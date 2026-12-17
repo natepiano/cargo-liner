@@ -6594,7 +6594,37 @@ fn incursion_report_survives_origin_classification_failure() {
 }
 
 #[test]
-fn deleting_the_retention_ref_leaves_no_hook_owned_reference() {
+fn claim_writes_the_recorded_head_in_process() {
+    let repository = initialized_repository();
+    let trace = trace_recorded_head_claim(repository.path());
+    assert_eq!(git_command_count(&trace, "update-ref"), 0, "{trace:#?}");
+}
+
+#[test]
+fn claim_uses_git_when_gix_cannot_lock_packed_refs() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    git(root, &["pack-refs", "--all"]);
+    let lock = root.join(".git/packed-refs.lock");
+    fs::write(&lock, "busy").expect("hold packed references");
+    let trace = trace_recorded_head_claim(root);
+    assert_one_suppressed_ref_transaction(&trace);
+    assert_eq!(fs::read_to_string(lock).expect("read the lock"), "busy");
+}
+
+fn trace_recorded_head_claim(root: &Path) -> Vec<RawGitInvocation> {
+    let (output, trace) =
+        run_berth_with_raw_git_trace(root, &["claim", "file:held", "--run", FIRST_RUN, "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let id = reservation_id(&output);
+    let tip = git_stdout(root, &["rev-parse", "HEAD"]);
+    let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+    assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
+    trace
+}
+
+#[test]
+fn deleting_the_retention_and_recorded_head_refs_leaves_no_hook_owned_reference() {
     let repository = initialized_repository();
     let worktrees = tempdir().expect("worktree parent should exist");
     let predecessor_root = add_worktree(repository.path(), worktrees.path(), "prunable");
@@ -6632,6 +6662,8 @@ fn deleting_the_retention_ref_leaves_no_hook_owned_reference() {
     );
     git(repository.path(), &["branch", "-D", "prunable"]);
     let retention_ref = format!("refs/cargo-berth/reservations/{predecessor_id}");
+    let recorded_head = format!("refs/cargo-berth/heads/{predecessor_id}/{protected_tip}");
+    git(repository.path(), &["update-ref", "-d", &recorded_head]);
     git(repository.path(), &["update-ref", "-d", &retention_ref]);
     assert!(!reference_exists(repository.path(), &retention_ref));
     git(

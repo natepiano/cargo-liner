@@ -60,7 +60,7 @@ use crate::gate::install::ManagedHookActivationOutcome;
 use crate::gate::install::ManagedHookInstallation;
 use crate::gate::permit::ForcedIntegrationPermitReplayError;
 use crate::git::CheckpointOwnershipCheck;
-use crate::git::GitLockRefusal;
+use crate::git::DeferredMaintenance;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::EventId;
@@ -413,7 +413,7 @@ impl Serialize for OutputEnvelope {
 enum MaintenanceNotice {
     #[default]
     None,
-    Deferred(Box<GitLockRefusal>),
+    Deferred(Box<DeferredMaintenance>),
 }
 
 /// Trusted rendering produced inside the installed `PostToolUse` engine process.

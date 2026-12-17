@@ -745,6 +745,14 @@ fn build_history_checkpoint_readiness(destination: &Path, readiness: CheckpointR
                 fixture.repository.path(),
                 &["update-ref", "-d", &reservation_ref(&pair.predecessor_id)],
             );
+            let recorded_head = format!(
+                "refs/cargo-berth/heads/{}/{protected_tip}",
+                pair.predecessor_id
+            );
+            git(
+                fixture.repository.path(),
+                &["update-ref", "-d", &recorded_head],
+            );
             git(
                 fixture.repository.path(),
                 &["update-ref", "-d", &reservation_ref(&pair.successor_id)],

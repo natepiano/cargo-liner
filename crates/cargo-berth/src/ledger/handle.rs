@@ -70,6 +70,7 @@ use crate::edge::EdgeReplayError;
 use crate::edge::OrderingDeclarationError;
 use crate::edge::OrderingGraph;
 use crate::git;
+use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::JournalByteOffset;
 use crate::ids::ProjectionGeneration;
@@ -610,9 +611,10 @@ pub(crate) struct CoverClaimActor {
     pub(crate) run:      CoordinationRunId,
 }
 
-/// Marker imports that reconciliation could not append after repairing any partial tail.
+/// Marker imports that failed and recorded HEAD deletions that need a retry.
 pub(crate) struct RecoverableReconciliationAppendFailures {
-    operations: Vec<JournalOperation>,
+    pub(crate) head_maintenance: RetentionMaintenance,
+    operations:                  Vec<JournalOperation>,
 }
 
 impl RecoverableReconciliationAppendFailures {
@@ -1057,6 +1059,7 @@ impl Ledger {
             .reservations
             .as_ref()
             .map_err(|error| LedgerError::ReservationReplay(error.clone()))?;
+        git::protect_claim(&self.paths.repository_root, &plan.operation)?;
         let append = Journal::open_existing(&self.paths.journal)
             .map_err(LedgerError::from)?
             .append_prepared(&plan.records)
@@ -1128,10 +1131,11 @@ impl Ledger {
             next_projection_generation(position.generation)?,
             operation,
         );
-        let records =
-            PreparedJournalAppend::encode(&[event]).map_err(journal_append_transaction_error)?;
+        let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
+            .map_err(journal_append_transaction_error)?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
         Ok(Some(ScopedClaimAppend {
+            operation: event.operation,
             action,
             records,
             publication,
@@ -1364,18 +1368,19 @@ impl Ledger {
                     recoverable_operations,
                     action,
                 } => {
-                    let batch_publication = transaction
+                    let (batch_publication, head_maintenance) = transaction
                         .append_prepared_reconciliation(
                             *batch.map_err(LedgerCommittedActionError::Transaction)?,
                         )
                         .map_err(LedgerCommittedActionError::Transaction)?;
-                    let (recoverable_publication, recoverable_failures) = transaction
+                    let (recoverable_publication, mut recoverable_failures) = transaction
                         .append_recoverable_operations(
                             worktree_id,
                             coordination_run_id,
                             recoverable_operations,
                         )
                         .map_err(LedgerCommittedActionError::Transaction)?;
+                    recoverable_failures.head_maintenance = head_maintenance;
                     let session_mapping_publication =
                         batch_publication.merge(recoverable_publication);
                     let committed_state = ReplayedLedgerState {
@@ -1925,16 +1930,24 @@ impl LedgerTransaction {
     fn append_prepared_reconciliation(
         &mut self,
         batch: PreparedReconciliationAppend,
-    ) -> Result<SessionIdentityMappingPublication, LedgerTransactionError> {
+    ) -> Result<(SessionIdentityMappingPublication, RetentionMaintenance), LedgerTransactionError>
+    {
+        let retire = match (&self.replay.reservations, &batch.replay.reservations) {
+            (Ok(before), Ok(after)) => {
+                git::RetireHeads::prepare(&self.repository_root, before, after)?
+            },
+            _ => git::RetireHeads::default(),
+        };
         let append = self
             .journal
             .append_prepared(&batch.records)
             .map_err(journal_append_transaction_error)?;
         self.retired_replays
             .push(std::mem::replace(&mut self.replay, batch.replay));
-        Ok(batch
+        let publication = batch
             .session_mapping
-            .publish_after_append(&self.ledger_directory, append))
+            .publish_after_append(&self.ledger_directory, append);
+        Ok((publication, retire.finish(&self.repository_root)))
     }
 
     fn admit(
@@ -1974,6 +1987,7 @@ impl LedgerTransaction {
         );
         let records = PreparedJournalAppend::encode(std::slice::from_ref(&event))
             .map_err(journal_append_transaction_error)?;
+        git::protect_claim(&self.repository_root, &event.operation)?;
         let kept_work = match &event.operation {
             JournalOperation::Release {
                 reservation_id,
@@ -2025,6 +2039,12 @@ impl LedgerTransaction {
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
         let session_mapping_publication =
             publication.publish_after_append(&self.ledger_directory, append);
+        if let JournalOperation::Release { reservation_id, .. }
+        | JournalOperation::IntegrateAbsentHolder { reservation_id, .. } = &event.operation
+            && let Ok(reservations) = &self.replay.reservations
+        {
+            git::release_recorded_heads(&self.repository_root, *reservation_id, reservations);
+        }
         Ok(JournalAppend {
             event,
             session_mapping_publication,
@@ -2046,7 +2066,8 @@ impl LedgerTransaction {
     > {
         let mut publication = SessionIdentityMappingPublication::Published;
         let mut failures = RecoverableReconciliationAppendFailures {
-            operations: Vec::new(),
+            head_maintenance: RetentionMaintenance::Completed,
+            operations:       Vec::new(),
         };
         for operation in operations {
             let retained_operation = operation.operation.clone();
@@ -2253,6 +2274,7 @@ pub(super) fn journal_append_transaction_error(
 }
 
 struct ScopedClaimAppend<Action> {
+    operation:   JournalOperation,
     action:      Action,
     records:     PreparedJournalAppend,
     publication: PreparedSessionMappingPublication,
@@ -2534,6 +2556,168 @@ mod tests {
             records[0].operation,
             JournalOperation::RebindSessionReservation { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn refused_head_update_blocks_reconciliation_until_the_lock_clears()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        let id = ReservationId::new();
+        let claim = ordering_claim(root, id, TestClaimOrdering::Unordered);
+        let tip = git::head_object_id(root)?;
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let before = fs::read(&ledger.paths.journal)?;
+        let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+        let lock = root
+            .canonicalize()?
+            .join(".git")
+            .join(format!("{reference}.lock"));
+        fs::create_dir_all(lock.parent().ok_or("lock directory")?)?;
+        fs::write(&lock, "busy")?;
+        let reconcile = || {
+            ledger.transact_reconciliation(
+                WorktreeId::new(),
+                CoordinationRunId::new(),
+                |_| super::ReconciliationValidation::<(), ()>::Apply {
+                    operations:             vec![claim.clone()],
+                    cover_actors:           std::collections::HashMap::new(),
+                    recoverable_operations: Vec::new(),
+                    action:                 (),
+                },
+                |(), _, _| Ok::<_, std::io::Error>(()),
+            )
+        };
+        let Err(super::LedgerCommittedActionError::Transaction(
+            LedgerTransactionError::LedgerUnreadable(error @ LedgerError::Reference(_)),
+        )) = reconcile()
+        else {
+            return Err("expected the update to fail".into());
+        };
+        let message = error.to_string();
+        let (age, details) = message
+            .split_once("(age: ")
+            .ok_or("missing age")?
+            .1
+            .split_once(" seconds; ")
+            .ok_or("missing holders")?;
+        let seconds = age.parse::<f64>()?;
+        let advice = if details.starts_with("no process holds it)") {
+            format!(
+                "no process holds it) exists. Remove {} and retry the command.",
+                lock.display()
+            )
+        } else {
+            String::from(
+                "process holders unavailable) exists. Retry the command when the lock is clear.",
+            )
+        };
+        assert_eq!(
+            message,
+            format!(
+                "Cannot write the recorded HEAD reference {reference} at {}: Git refused the update because {} (age: {seconds:.3} seconds; {advice}",
+                root.display(),
+                lock.display()
+            )
+        );
+        assert_eq!(fs::read(&ledger.paths.journal)?, before);
+        assert_eq!(fs::read_to_string(&lock)?, "busy");
+        assert_eq!(
+            git::reference_lookup(root, &reference)?,
+            ReferenceLookup::Missing
+        );
+        fs::remove_file(lock)?;
+        reconcile()?;
+        assert_eq!(
+            git::reference_lookup(root, &reference)?,
+            ReferenceLookup::Present(tip)
+        );
+        assert_eq!(
+            ledger
+                .read_validated_journal()?
+                .into_coordination_events()
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn blocked_claim_names_the_recorded_head_reference() -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        let id = ReservationId::new();
+        let claim = ordering_claim(root, id, TestClaimOrdering::Unordered);
+        let tip = git::head_object_id(root)?;
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let before = fs::read(&ledger.paths.journal)?;
+        let parent = format!("refs/cargo-berth/heads/{id}");
+        let blocker = fixture_git_command()
+            .args(["update-ref", &parent, "HEAD"])
+            .current_dir(root)
+            .bounded_output()?;
+        assert!(blocker.status.success(), "{blocker:?}");
+        let result = ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |_| {
+            TransactionValidation::<()>::Append(Box::new(claim.clone()))
+        });
+        let Err(LedgerTransactionError::LedgerUnreadable(error @ LedgerError::Reference(_))) =
+            result
+        else {
+            return Err("expected the claim ref write to fail".into());
+        };
+        let source = std::error::Error::source(&error).ok_or("missing Git error")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot write the recorded HEAD reference {parent}/{tip} at {}: {source}",
+                root.display()
+            )
+        );
+        assert_eq!(fs::read(&ledger.paths.journal)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_claim_leaves_a_ref_until_replay_confirms_no_record()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        let id = ReservationId::new();
+        let claim = ordering_claim(root, id, TestClaimOrdering::Unordered);
+        let tip = git::head_object_id(root)?;
+        let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let (mut transaction, ()) =
+            ledger.prepare_mutation_from_replay(std::time::Duration::ZERO, |_, _| ())?;
+        let operation = transaction.admit(PreparedOperationSessionChange {
+            operation:   claim,
+            publication: PreparedSessionMappingPublication::Unchanged,
+        })?;
+        let original = ledger.paths.journal.with_extension("original");
+        fs::rename(&ledger.paths.journal, &original)?;
+        fs::create_dir(&ledger.paths.journal)?;
+        assert!(
+            transaction
+                .append(WorktreeId::new(), CoordinationRunId::new(), operation)
+                .is_err()
+        );
+        assert_eq!(
+            git::reference_lookup(root, &reference)?,
+            ReferenceLookup::Present(tip)
+        );
+        fs::remove_dir(&ledger.paths.journal)?;
+        fs::rename(original, &ledger.paths.journal)?;
+        let reservations = Journal::replay_read_only(&ledger.paths.journal)?.reservations?;
+        assert!(reservations.reservation(id).is_err());
+        git::RetireHeads::prepare(root, &reservations, &reservations)?.finish(root);
+        assert_eq!(
+            git::reference_lookup(root, &reference)?,
+            ReferenceLookup::Missing
+        );
         Ok(())
     }
 
@@ -3436,6 +3620,7 @@ mod tests {
         id: ReservationId,
         ordering: TestClaimOrdering,
     ) -> JournalOperation {
+        let head = test_support::claim_base(root);
         let authorization = match ordering {
             TestClaimOrdering::Unordered => serde_json::json!({ "kind": "no_conflict" }),
             TestClaimOrdering::After(holder) => serde_json::json!({
@@ -3448,7 +3633,7 @@ mod tests {
             "op": "claim", "reservation_id": id, "scopes": [{ "path": "shared.rs", "kind": "file" }],
             "source": { "kind": "explicit" }, "purpose": { "kind": "not_provided_by_caller" },
             "trunk_at_claim": "1111111111111111111111111111111111111111",
-            "head_snapshot": { "kind": "branch", "full_ref": "refs/heads/lane", "head": "1111111111111111111111111111111111111111" },
+            "head_snapshot": { "kind": "branch", "full_ref": "refs/heads/lane", "head": head },
             "phase_start_head": "1111111111111111111111111111111111111111",
             "worktree_root": root, "worktree_administrative_locator": "main",
             "authorization": authorization, "coordination_identity_provenance": "not_presented",
