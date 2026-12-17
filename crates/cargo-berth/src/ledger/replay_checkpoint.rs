@@ -457,15 +457,12 @@ impl<'a> ReplayCheckpoint<'a> {
             && (growth >= self.interval.bytes
                 || replay.record_count - start_record_count >= self.interval.records);
         if rebuild || refresh {
-            if let Err(error) = journal_file.try_lock() {
-                if required {
-                    return Err(FileOperationError::new(
-                        "lock the journal for checkpoint publication",
-                        journal_path,
-                        error.into(),
-                    )
-                    .into());
-                }
+            if required {
+                journal_file.lock().map_err(FileOperationError::at(
+                    "lock the journal for checkpoint publication",
+                    journal_path,
+                ))?;
+            } else if journal_file.try_lock().is_err() {
                 return Ok((replay, JournalReplaySource::new(journal_file, journal)));
             }
             if matches!(
@@ -1820,6 +1817,35 @@ mod tests {
             2,
             "remove the temporary file"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn required_refresh_waits_for_the_journal_lock() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        let events = journal::fold_sequence_events()?;
+        let (prefix, tail) = events.split_at(events.len() / 2);
+        fixture.journal.append_events(prefix)?;
+        fixture.write_checkpoint()?;
+        fixture.journal.append_events(tail)?;
+        let holder = File::open(&fixture.journal_path)?;
+        holder.try_lock()?;
+
+        let (finished, completion) = std::sync::mpsc::channel::<()>();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let early = completion.recv_timeout(std::time::Duration::from_millis(50));
+                drop(holder);
+                assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            });
+            let replay = fixture
+                .rewritten_checkpoint()
+                .replay_with_policy(&fixture.journal_path, super::CheckpointPolicy::Required);
+            drop(finished);
+            replay
+        });
+        let (replay, _) = result?;
+        assert_eq!(fixture.header()?.end_offset, replay.end_offset);
         Ok(())
     }
 

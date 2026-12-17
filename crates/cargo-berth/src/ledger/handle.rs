@@ -106,7 +106,6 @@ pub(crate) struct Ledger {
     pub(super) paths:                      LedgerPaths,
     /// The superseded record bytes past which a transaction compacts the journal after it.
     pub(super) compaction_threshold_bytes: u64,
-    checkpoint_policy:                     CheckpointPolicy,
     automatic_compaction:                  AutomaticCompaction,
     replay_retention:                      ReplayRetention,
 }
@@ -689,8 +688,7 @@ impl Ledger {
     /// Resolve the shared ledger and initialize its journal, projection, and repository policy.
     pub(crate) fn initialize(repository_root: &Path) -> Result<LedgerInitialization, LedgerError> {
         let worktree_context = WorktreeContext::discover(repository_root)?;
-        let mut ledger = Self::locate(repository_root)?;
-        ledger.checkpoint_policy = CheckpointPolicy::Required;
+        let ledger = Self::locate(repository_root)?;
         fs::create_dir_all(&ledger.paths.directory).map_err(LedgerError::io_at(
             "create the ledger directory",
             &ledger.paths.directory,
@@ -896,7 +894,7 @@ impl Ledger {
         self.require_existing()?;
         let repo_instance_id = self.repository_identity()?;
         retry_concurrent_projection_publication(|| {
-            let prepared = self.prepare_journal(repo_instance_id)?;
+            let prepared = self.prepare_journal(repo_instance_id, CheckpointPolicy::BestEffort)?;
             projection::read_validated(&self.paths.projection, repo_instance_id, &prepared.replay)?;
             Ok(ValidatedJournal {
                 coordination_events: prepared.replay.coordination_events,
@@ -912,7 +910,11 @@ impl Ledger {
         let _step = GateStep::JournalReplay.enter();
         match self.take_retained_preparation() {
             Some(RetainedPreparation::Complete(mut prepared)) => {
-                self.refresh_preparation(repo_instance_id, &mut prepared)?;
+                self.refresh_preparation(
+                    repo_instance_id,
+                    &mut prepared,
+                    CheckpointPolicy::BestEffort,
+                )?;
                 Ok(RetainedPreparation::Complete(prepared))
             },
             Some(RetainedPreparation::Deferred(prepared)) => {
@@ -920,7 +922,11 @@ impl Ledger {
                     Ok(RetainedPreparation::Deferred(prepared))
                 } else {
                     let mut prepared = self.complete_deferred(repo_instance_id, prepared)?;
-                    self.refresh_preparation(repo_instance_id, &mut prepared)?;
+                    self.refresh_preparation(
+                        repo_instance_id,
+                        &mut prepared,
+                        CheckpointPolicy::BestEffort,
+                    )?;
                     Ok(RetainedPreparation::Complete(prepared))
                 }
             },
@@ -946,7 +952,7 @@ impl Ledger {
                         }));
                     }
                 }
-                self.prepare_journal(repo_instance_id)
+                self.prepare_journal(repo_instance_id, CheckpointPolicy::BestEffort)
                     .map(RetainedPreparation::Complete)
             },
         }
@@ -979,7 +985,7 @@ impl Ledger {
                 repo_instance_id,
             });
         }
-        self.prepare_journal(repo_instance_id)
+        self.prepare_journal(repo_instance_id, CheckpointPolicy::BestEffort)
     }
 
     fn validate_replay_source(
@@ -1363,6 +1369,7 @@ impl Ledger {
         let (transaction, validation) = self
             .prepare_mutation_from_replay(
                 MUTATING_VERB_CONTENTION_TOLERANCE,
+                CheckpointPolicy::BestEffort,
                 |replay, repository| {
                     PreparedReconciliationValidation::prepare(
                         validate(ReplayedLedgerState {
@@ -1648,7 +1655,6 @@ impl Ledger {
             },
             compaction_threshold_bytes,
             automatic_compaction: AutomaticCompaction::AfterTransaction,
-            checkpoint_policy: CheckpointPolicy::BestEffort,
             replay_retention: ReplayRetention::PerRead,
         }
     }
@@ -1775,19 +1781,24 @@ impl Ledger {
         contention_tolerance: Duration,
         mut validate: impl FnMut(ReplayedLedgerState<'_>) -> Decision,
     ) -> Result<(LedgerTransaction, Decision), LedgerError> {
-        self.prepare_mutation_from_replay(contention_tolerance, |replay, _| {
-            validate(ReplayedLedgerState {
-                coordination_events: &replay.coordination_events,
-                ordering_graph:      &OnceCell::new(),
-                reservations:        &replay.reservations,
-                position:            replay.into(),
-            })
-        })
+        self.prepare_mutation_from_replay(
+            contention_tolerance,
+            CheckpointPolicy::BestEffort,
+            |replay, _| {
+                validate(ReplayedLedgerState {
+                    coordination_events: &replay.coordination_events,
+                    ordering_graph:      &OnceCell::new(),
+                    reservations:        &replay.reservations,
+                    position:            replay.into(),
+                })
+            },
+        )
     }
 
     fn prepare_mutation_from_replay<Decision>(
         &self,
         contention_tolerance: Duration,
+        policy: CheckpointPolicy,
         mut validate: impl FnMut(&JournalReplay, RepoInstanceId) -> Decision,
     ) -> Result<(LedgerTransaction, Decision), LedgerError> {
         self.require_existing()?;
@@ -1799,7 +1810,7 @@ impl Ledger {
             Some(RetainedPreparation::Deferred(preparation)) => {
                 self.complete_deferred(repo_instance_id, preparation)?
             },
-            None => self.prepare_journal(repo_instance_id)?,
+            None => self.prepare_journal(repo_instance_id, policy)?,
         };
         let journal = Journal::open_existing(&self.paths.journal)?;
         let (lock, journal_preparation, (_, decision)) = preparation::prepare_with_lock(
@@ -1807,7 +1818,7 @@ impl Ledger {
             contention_tolerance,
             journal_preparation,
             |preparation| {
-                self.refresh_preparation(repo_instance_id, preparation)?;
+                self.refresh_preparation(repo_instance_id, preparation, policy)?;
                 let mappings = SessionMappingVersion::read(&self.paths.directory)?;
                 let decision = validate(&preparation.replay, repo_instance_id);
                 Ok::<_, LedgerError>((mappings, decision))
@@ -1875,6 +1886,7 @@ impl Ledger {
         &self,
         repo_instance_id: RepoInstanceId,
         preparation: &mut JournalPreparation,
+        policy: CheckpointPolicy,
     ) -> Result<(), LedgerError> {
         let _step = GateStep::JournalReplay.enter();
         if preparation.repo_instance_id == repo_instance_id
@@ -1893,7 +1905,7 @@ impl Ledger {
         {
             identity::validate_journal_repository(repo_instance_id, &preparation.replay)?;
         } else {
-            *preparation = self.prepare_journal(repo_instance_id)?;
+            *preparation = self.prepare_journal(repo_instance_id, policy)?;
         }
         Ok(())
     }
@@ -1901,12 +1913,12 @@ impl Ledger {
     fn prepare_journal(
         &self,
         repo_instance_id: RepoInstanceId,
+        policy: CheckpointPolicy,
     ) -> Result<JournalPreparation, LedgerError> {
         let _step = GateStep::JournalReplay.enter();
         retry_concurrent_projection_publication(|| {
             let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
-            let (replay, source) =
-                checkpoint.replay_with_policy(&self.paths.journal, self.checkpoint_policy)?;
+            let (replay, source) = checkpoint.replay_with_policy(&self.paths.journal, policy)?;
             self.validate_replay_source(&source, replay.end_offset)?;
             identity::validate_journal_repository(repo_instance_id, &replay)?;
             Ok(JournalPreparation {
@@ -1926,7 +1938,11 @@ impl Ledger {
         if journal_initialization == InitializationState::Existing {
             std::mem::drop(lock);
             return self
-                .prepare_mutation(MUTATING_VERB_CONTENTION_TOLERANCE, |_| ())
+                .prepare_mutation_from_replay(
+                    MUTATING_VERB_CONTENTION_TOLERANCE,
+                    CheckpointPolicy::Required,
+                    |_, _| (),
+                )
                 .map(|(transaction, ())| transaction);
         }
         Ok(LedgerTransaction {
@@ -2484,6 +2500,7 @@ mod tests {
     use cargo_berth_test_support::fixture_git_command;
     use serde_json::Value;
 
+    use super::CheckpointPolicy;
     use super::CommittedActionValidation;
     use super::CorrectableTransactionInput;
     use super::Journal;
@@ -2866,8 +2883,11 @@ mod tests {
         let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
         Ledger::initialize(root)?;
         let ledger = Ledger::open(root)?;
-        let (mut transaction, ()) =
-            ledger.prepare_mutation_from_replay(std::time::Duration::ZERO, |_, _| ())?;
+        let (mut transaction, ()) = ledger.prepare_mutation_from_replay(
+            std::time::Duration::ZERO,
+            CheckpointPolicy::BestEffort,
+            |_, _| (),
+        )?;
         let operation = transaction.admit(PreparedOperationSessionChange {
             operation:   claim,
             publication: PreparedSessionMappingPublication::Unchanged,
@@ -2950,8 +2970,11 @@ mod tests {
                 TestClaimOrdering::Unordered,
             )))
         })?;
-        let (mut transaction, ()) =
-            ledger.prepare_mutation_from_replay(std::time::Duration::ZERO, |_, _| ())?;
+        let (mut transaction, ()) = ledger.prepare_mutation_from_replay(
+            std::time::Duration::ZERO,
+            CheckpointPolicy::BestEffort,
+            |_, _| (),
+        )?;
         let operation = transaction.admit(PreparedOperationSessionChange {
             operation:   JournalOperation::Release {
                 reservation_id,
@@ -3240,6 +3263,7 @@ mod tests {
             .open(&ledger.paths.lock)?;
         let (transaction, batch) = ledger.prepare_mutation_from_replay(
             std::time::Duration::ZERO,
+            CheckpointPolicy::BestEffort,
             |replay, repository| {
                 competing
                     .try_lock()
