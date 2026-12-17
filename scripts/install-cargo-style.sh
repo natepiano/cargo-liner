@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 
-# Install cargo-style with a staged build and a recoverable binary backup.
+# Install cargo-style with a staged build and recoverable backups of both files.
 
-set -u
+set -eu
 
 repository_path=${1-}
 if [[ -z $repository_path || ! -f $repository_path/Cargo.toml ]]; then
@@ -30,38 +30,39 @@ staging_directory=$(mktemp -d "${TMPDIR:-/tmp}/cargo-style-install.XXXXXX") || {
     exit 1
 }
 
-previous_binary=Absent
+extension=libcargo_style_ticket.so
+if [[ $(uname -s) == Darwin ]]; then
+    extension=libcargo_style_ticket.dylib
+fi
+
+# Rename files on the destination volume. Existing processes can keep the old library open.
+publication_directory=
 publication=NotStarted
 rollback_installation() {
+    local file failed=0
     if [[ $publication == Started ]]; then
-        if [[ $previous_binary == BackedUp ]]; then
-            if ! cp -p -- "$staging_directory/previous-cargo-style" "$binary_path"; then
-                printf 'cargo-style rollback failed: cannot restore the previous binary\n' >&2
-                printf 'Staging folder: %s\nBackup file: %s\n' \
-                    "$staging_directory" "$staging_directory/previous-cargo-style" >&2
-                return
+        for file in cargo-style "$extension"; do
+            if [[ -e $publication_directory/previous-$file || -L $publication_directory/previous-$file ]]; then
+                mv -f -- "$publication_directory/previous-$file" "$binary_directory/$file" || failed=1
+            else
+                rm -f -- "$binary_directory/$file" || failed=1
             fi
-        elif ! rm -f -- "$binary_path"; then
-            printf 'cargo-style rollback failed: cannot remove the incomplete binary\n' >&2
-        fi
+        done
     fi
     rm -rf -- "$staging_directory"
+    if [[ $failed == 1 ]]; then
+        printf 'cargo-style rollback failed. Recover the backups in %s\n' "$publication_directory" >&2
+    elif [[ -n $publication_directory ]]; then
+        rm -rf -- "$publication_directory"
+    fi
 }
 trap rollback_installation EXIT
 trap 'exit 1' HUP INT TERM
 
-if [[ -f $binary_path ]]; then
-    cp -p -- "$binary_path" "$staging_directory/previous-cargo-style" || {
-        printf 'cargo-style install failed: cannot back up the previous binary\n' >&2
-        exit 1
-    }
-    previous_binary=BackedUp
-fi
-
 # The rustup shim consumes +stable before Cargo reads its arguments.
 # A direct Cargo installation has no shim and rejects +stable as an unknown command.
 # Select +stable only when rustup is available.
-# Use conditional expansion for Bash 3.2, which rejects empty arrays with set -u.
+# Use conditional expansion for Bash 3.2, which rejects empty arrays with set -eu.
 if command -v rustup >/dev/null 2>&1; then
     toolchain_argument=+stable
 else
@@ -77,21 +78,28 @@ if ! CARGO_TARGET_DIR=$staging_directory/target cargo ${toolchain_argument:+"$to
     exit 1
 fi
 
-# BSD install on macOS uses -S for a safe copy without an argument.
-# GNU install uses -S for a suffix and consumes the next argument.
-# Select -S only on macOS.
-if [[ $(uname -s) == Darwin ]]; then
-    safe_copy_argument=-S
-else
-    safe_copy_argument=
-fi
-
-publication=Started
-if ! install ${safe_copy_argument:+"$safe_copy_argument"} -m 755 \
-    "$staging_directory/target/release/cargo-style" "$binary_path"; then
-    printf 'cargo-style install failed during binary publication\n' >&2
+if ! CARGO_TARGET_DIR=$staging_directory/extension cargo ${toolchain_argument:+"$toolchain_argument"} build \
+    --manifest-path "$repository_path/crates/cargo-style/src/ticket/extension/Cargo.toml" \
+    --release --locked; then
+    printf 'cargo-style ticket extension build failed\n' >&2
     exit 1
 fi
 
+publication_directory=$(mktemp -d "$binary_directory/.cargo-style.XXXXXX")
+install -m 755 "$staging_directory/target/release/cargo-style" "$publication_directory/cargo-style"
+install -m 755 "$staging_directory/extension/release/$extension" "$publication_directory/$extension"
+for file in cargo-style "$extension"; do
+    if [[ -d $binary_directory/$file ]]; then
+        printf 'Cannot replace a directory at %s/%s\n' "$binary_directory" "$file" >&2
+        exit 1
+    fi
+    if [[ -f $binary_directory/$file || -L $binary_directory/$file ]]; then
+        cp -pP -- "$binary_directory/$file" "$publication_directory/previous-$file"
+    fi
+done
+
+publication=Started
+mv -f -- "$publication_directory/$extension" "$binary_directory/$extension"
+mv -f -- "$publication_directory/cargo-style" "$binary_path"
 publication=Complete
 printf 'Installed cargo-style from %s\n' "$repository_path"

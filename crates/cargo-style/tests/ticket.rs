@@ -167,16 +167,31 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let library = root.path().join("debug").join(format!(
-        "libcargo_style_ticket{}",
-        std::env::consts::DLL_SUFFIX
-    ));
-    let mut python = FixtureCommand::new(
-        Path::new(&std::env::var_os("HOME").ok_or("missing HOME")?).join(".claude/scripts/lib/py"),
+    let filename = format!("libcargo_style_ticket{}", std::env::consts::DLL_SUFFIX);
+    let library = root.path().join("debug").join(&filename);
+    let launcher =
+        Path::new(&std::env::var_os("HOME").ok_or("missing HOME")?).join(".claude/scripts/lib/py");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut install = FixtureCommand::new(&launcher);
+    install
+        .arg(manifest.join("tests/ticket_install.py"))
+        .arg(manifest.join("../.."))
+        .arg(env!("CARGO_BIN_EXE_cargo-style"))
+        .arg(&library)
+        .arg(&database)
+        .arg(draft().to_string())
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
+    println!("{}", String::from_utf8_lossy(&installed.stdout));
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
     );
+    let mut python = FixtureCommand::new(launcher);
     python
         .args(["-c", HOST_PROOF])
-        .arg(library)
+        .arg(root.path().join("cargo/bin").join(filename))
         .arg(database)
         .arg(draft().to_string());
     let output = python.output()?;
