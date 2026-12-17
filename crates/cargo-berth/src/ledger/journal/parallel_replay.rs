@@ -1,6 +1,6 @@
 //! Decode large journal tails concurrently. Only the caller applies events, in journal order.
 
-use std::io;
+use std::io::Error;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
@@ -64,7 +64,7 @@ impl JournalReplay {
             for receiver in receivers.iter().cycle().take(batches.len()) {
                 let batch = receiver
                     .recv()
-                    .map_err(|error| worker_error(io::Error::other(error)))?;
+                    .map_err(|error| worker_error(Error::other(error)))?;
                 let prior = usize::try_from(self.record_count).map_err(JournalError::too_large)?;
                 let events = batch.map_err(|mut error| {
                     if let JournalError::CorruptInteriorRecord { line, .. } = &mut error {
@@ -76,16 +76,16 @@ impl JournalReplay {
                     self.apply_record(event, bytes);
                 }
             }
-            let fingerprint = digest.join().map_err(|_| {
-                worker_error(io::Error::other("journal fingerprint worker stopped"))
-            })?;
+            let fingerprint = digest
+                .join()
+                .map_err(|_| worker_error(Error::other("journal fingerprint worker stopped")))?;
             self.cover_with_fingerprint(complete.len(), fingerprint)?;
             Ok((self, complete.len()))
         })
     }
 }
 
-fn worker_error(error: io::Error) -> JournalError {
+fn worker_error(error: Error) -> JournalError {
     FileOperationError::new(
         "decode journal records",
         Path::new(JOURNAL_FILE_NAME),
@@ -120,12 +120,12 @@ mod tests {
     use super::JournalError;
     use super::JournalReplay;
     use crate::ledger::constants::CURRENT_SCHEMA_VERSION;
-    use crate::ledger::journal::fold_sequence_events;
+    use crate::ledger::journal;
 
     #[test]
     fn batches_preserve_order_fingerprint_and_partial_tail() -> Result<(), Box<dyn Error>> {
         let mut bytes = Vec::new();
-        for event in fold_sequence_events()? {
+        for event in journal::fold_sequence_events()? {
             serde_json::to_writer(&mut bytes, &event)?;
             bytes.push(b'\n');
         }
@@ -137,7 +137,7 @@ mod tests {
 
     #[test]
     fn batches_report_first_bad_line_after_checkpoint() -> Result<(), Box<dyn Error>> {
-        let mut bytes = serde_json::to_vec(&fold_sequence_events()?[0])?;
+        let mut bytes = serde_json::to_vec(&journal::fold_sequence_events()?[0])?;
         bytes.push(b'\n');
         let (prefix, _) = JournalReplay::empty().extended_over(&bytes)?;
         bytes.extend_from_slice(b"\ninvalid\n");
