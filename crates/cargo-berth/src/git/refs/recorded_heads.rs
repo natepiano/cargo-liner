@@ -217,7 +217,8 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
                         "--format=%(refname) %(objectname)",
                         PREFIX,
                     ],
-                )?;
+                )
+                .map_err(GitError::Io)?;
                 if !output.status.success() {
                     return Err(GitError::CommandFailed {
                         command: GIT_FOR_EACH_REF_COMMAND,
