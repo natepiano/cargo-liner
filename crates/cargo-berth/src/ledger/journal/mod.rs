@@ -3850,7 +3850,7 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_complete_record_is_not_repaired_away() {
+    fn a_corrupt_complete_record_is_not_repaired_away() -> Result<(), &'static str> {
         let temporary_directory = tempdir().expect("temporary directory should exist");
         let journal_path = temporary_directory.path().join("journal.ndjson");
         fs::write(&journal_path, b"not-json\n{}\n").expect("test journal should write");
@@ -3859,7 +3859,7 @@ mod tests {
         let failure = journal.replay_repairing_tail();
         assert!(failure.is_err());
         let Err(cause) = serde_json::from_str::<JournalSchemaHeader>("not-json") else {
-            panic!("the invalid journal header decoded");
+            return Err("the invalid journal header decoded");
         };
         assert_eq!(
             failure.err().map(|error| error.to_string()),
@@ -3868,6 +3868,7 @@ mod tests {
                 journal_path.display()
             ))
         );
+        Ok(())
     }
 
     #[test]
