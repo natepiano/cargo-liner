@@ -1,5 +1,7 @@
 //! Register the ticket writer with the SQLite instance that owns the connection.
 
+#[path = "../assignment.rs"]
+mod assignment;
 #[path = "../create.rs"]
 mod create;
 #[path = "../store.rs"]

@@ -25,6 +25,11 @@ const SCHEMA: &str = "
         branch TEXT, checkpoint TEXT, created_at TEXT, updated_at TEXT, proposal TEXT,
         cells TEXT, finding_ids TEXT, base TEXT DEFAULT '');
     CREATE TABLE ticket_proposals(ticket TEXT, proposal TEXT, PRIMARY KEY(ticket, proposal));
+    CREATE TABLE ticket_reservations(ticket TEXT PRIMARY KEY, plan TEXT);
+    CREATE TABLE ticket_publications(ticket TEXT PRIMARY KEY);
+    CREATE TABLE ticket_predecessors(ticket TEXT, predecessor TEXT, PRIMARY KEY(ticket,predecessor));
+    CREATE TABLE blocked_finding_needs(finding_id TEXT, path TEXT, recorded_at TEXT);
+    CREATE TABLE finding_needs(finding_id TEXT, path TEXT, recorded_at TEXT);
     CREATE TABLE ticket_batch_owners(ticket TEXT PRIMARY KEY, batch TEXT);
     CREATE TABLE rule_texts(blob TEXT PRIMARY KEY, text BLOB);
     CREATE TABLE held_findings(finding_id TEXT PRIMARY KEY, rule TEXT, path TEXT, state TEXT,
@@ -227,3 +232,130 @@ for table in ("tickets", "ticket_proposals", "ticket_batch_owners", "rule_texts"
 other.close()
 db.close()
 "#;
+
+fn assignment(branch: &str) -> Value {
+    json!({
+        "id":"1", "branch":branch, "tip":"", "recorded_at":"now",
+        "plan":json!({"base":"start","paths":[["src/lib.rs","edit"]],"moves":[],
+                      "names":[],"attributes":false,"roots":[]}).to_string(),
+        "predecessors":{}
+    })
+}
+
+#[test]
+fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-assignment-");
+    let database = root.path().join("ledger.sqlite");
+    let ledger = Connection::open(&database)?;
+    ledger.execute_batch(SCHEMA)?;
+    successful(&call(&database, "add", &draft())?)?;
+    ledger.execute_batch(
+        "INSERT INTO blocked_finding_needs VALUES('finding','src/other.rs','before');
+         INSERT INTO tickets(id,unit,state,base) VALUES('2','names','assigned','');",
+    )?;
+    let mut request = assignment("refs/heads/first");
+    request["tip"] = json!("tip");
+    request["predecessors"] = json!({"2":"peer", "3":null});
+    assert!(!call(&database, "assign", &request)?.status.success());
+    let unchanged: (String, i64, i64) = ledger.query_row(
+        "SELECT base,(SELECT count(*) FROM ticket_reservations),
+         (SELECT count(*) FROM blocked_finding_needs) FROM tickets WHERE id='2'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(unchanged, (String::new(), 0, 1));
+    request["predecessors"] = json!({"2":"peer"});
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&database, "assign", &request)?)?["status"],
+            status
+        );
+    }
+    let rows: (String, String, String, String, String) = ledger.query_row(
+        "SELECT t.base,p.base,n.path,r.plan,h.predecessor FROM tickets t
+         JOIN ticket_predecessors h ON h.ticket=t.id JOIN tickets p ON p.id=h.predecessor
+         JOIN ticket_reservations r ON r.ticket=t.id CROSS JOIN finding_needs n",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    assert_eq!(
+        rows,
+        (
+            "tip".into(),
+            "peer".into(),
+            "src/other.rs".into(),
+            request["plan"].as_str().ok_or("missing plan")?.into(),
+            "2".into()
+        )
+    );
+    let mut release = json!({"id":"1","state":"assigned","batch":"wrong","recorded_at":"later"});
+    assert!(!call(&database, "recover", &release)?.status.success());
+    release["batch"] = json!("batch");
+    ledger.execute_batch("INSERT INTO ticket_publications VALUES('1')")?;
+    assert!(!call(&database, "recover", &release)?.status.success());
+    ledger.execute_batch("DELETE FROM ticket_publications")?;
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&database, "recover", &release)?)?["status"],
+            status
+        );
+    }
+    let owner: String = ledger.query_row("SELECT build_ticket FROM held_findings", [], |row| {
+        row.get(0)
+    })?;
+    assert!(owner.is_empty());
+    Ok(())
+}
+
+#[test]
+fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-race-");
+    let database = root.path().join("ledger.sqlite");
+    let ledger = Connection::open(&database)?;
+    ledger.execute_batch(SCHEMA)?;
+    successful(&call(&database, "add", &draft())?)?;
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command
+        .args(["ticket", "assign", "--repo", ".", "--ledger"])
+        .arg(&database);
+    let first = process::start(&mut command)?;
+    let second = process::start(&mut command)?;
+    let a = serde_json::to_vec(&assignment("refs/heads/a"))?;
+    let b = serde_json::to_vec(&assignment("refs/heads/b"))?;
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| first.output_with_input(&a));
+        let right = second.output_with_input(&b);
+        (left.join(), right)
+    });
+    let won = left
+        .map_err(|_| "assignment thread failed")??
+        .status
+        .success();
+    assert_ne!(won, right?.status.success());
+    let branch = if won { "refs/heads/a" } else { "refs/heads/b" };
+    let mut base =
+        json!({"id":"1","branch":"refs/heads/stale","base":"initial","recorded_at":"now"});
+    assert!(!call(&database, "base", &base)?.status.success());
+    base["branch"] = json!(branch);
+    for tip in ["initial", "later"] {
+        base["base"] = json!(tip);
+        assert_eq!(
+            successful(&call(&database, "base", &base)?)?["base"],
+            "initial"
+        );
+    }
+    let drop = json!({"id":"1","state":"assigned","recorded_at":"later"});
+    assert_eq!(
+        successful(&call(&database, "drop", &drop)?)?["status"],
+        "applied"
+    );
+    Ok(())
+}

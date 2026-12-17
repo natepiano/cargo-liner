@@ -1,5 +1,6 @@
 //! Write tickets in an existing style ledger.
 
+mod assignment;
 mod create;
 mod store;
 

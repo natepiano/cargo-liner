@@ -25,6 +25,8 @@ pub(super) enum Reply {
     Reserved { id: String },
     Queued,
     Matching,
+    Applied,
+    Base { base: String },
 }
 
 pub(super) fn write(
@@ -45,6 +47,9 @@ pub(super) fn write(
     match action {
         "reserve-id" => reserve_id(connection),
         "add" => serde_json::from_str::<TicketDraft>(input)?.insert(connection),
+        "assign" | "base" | "drop" | "recover" | "reservation" => {
+            super::assignment::write(connection, action, input)
+        },
         _ => Err(WriteError::Refused(format!(
             "unknown ticket operation {action}"
         ))),
