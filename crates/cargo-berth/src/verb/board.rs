@@ -136,7 +136,9 @@ pub(crate) fn execute(
             ));
         },
         Err(error) => {
-            return BoardDisplayOutcome::FactsUnavailable(error.into_output(CommandVerb::Board));
+            return BoardDisplayOutcome::FactsUnavailable(
+                error.into_output(CommandVerb::Board, &invocation_directory),
+            );
         },
     };
     let outcome = match output_selection {

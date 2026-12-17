@@ -9,6 +9,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -158,14 +159,18 @@ impl CommitObjectProcess {
         completion
             .check(self.child.command())
             .map_err(|error| self.child.git_error(error))?;
-        Err(GitError::CommandFailed {
-            command: GIT_CAT_FILE_COMMAND,
-            stderr:  if stderr.is_empty() {
-                format!("object reader ended with {status}")
-            } else {
-                String::from_utf8_lossy(&stderr).trim().to_owned()
-            },
-        })
+        Err(reader_failure(status, &stderr))
+    }
+}
+
+fn reader_failure(status: ExitStatus, stderr: &[u8]) -> GitError {
+    GitError::CommandFailed {
+        command: GIT_CAT_FILE_COMMAND,
+        stderr:  if stderr.is_empty() {
+            format!("object reader ended with {status}")
+        } else {
+            String::from_utf8_lossy(stderr).trim().to_owned()
+        },
     }
 }
 
@@ -362,6 +367,8 @@ impl OperationObjectReader {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt as _;
+
     use super::CommitObjectReader;
     use super::CommitObjectResolution;
     use super::GitError;
@@ -370,6 +377,19 @@ mod tests {
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
+
+    #[test]
+    fn object_reader_reports_the_exit_status() {
+        let status = std::process::ExitStatus::from_raw(23 << 8);
+        assert_eq!(
+            super::reader_failure(status, &[]).to_string(),
+            format!("git cat-file failed: object reader ended with {status}")
+        );
+        assert_eq!(
+            super::reader_failure(status, b"denied").to_string(),
+            "git cat-file failed: denied"
+        );
+    }
 
     #[test]
     fn concurrent_history_reads_finish_while_the_object_reader_remains_open() -> FixtureResult {

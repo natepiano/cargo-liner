@@ -868,8 +868,9 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Cannot read {}: Is a directory (os error 21)",
-                path.display()
+                "Cannot read {}: {}",
+                path.display(),
+                Error::from_raw_os_error(libc::EISDIR)
             )
         );
         Ok(())
@@ -1033,7 +1034,8 @@ mod tests {
                 format!("cargo-berth {name} failed. {expected}")
             );
         }
-        let output = ReconcileError::Config(error()).into_output(CommandVerb::Board);
+        let output =
+            ReconcileError::Config(error()).into_output(CommandVerb::Board, Path::new("/repo"));
         assert_eq!(
             serde_json::to_value(output)?["message"],
             format!("cargo-berth board failed. {expected}")

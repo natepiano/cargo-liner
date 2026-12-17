@@ -103,6 +103,7 @@ use std::error::Error;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Error as IoError;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::os::unix::fs::PermissionsExt;
@@ -690,12 +691,17 @@ fn a_contended_ledger_states_the_engine_message() -> TestResult {
     )?;
     drop(competing_lock);
 
-    assert_engine_authored_refusal(
-        &output,
-        LOCK_CONTENTION_SUMMARY,
-        "another cargo-berth operation is still running",
-        "lock contention refusal",
-    )
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    let lock = repository.path().canonicalize()?.join(MUTATION_LOCK_PATH);
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        format!(
+            "{LOCK_CONTENTION_SUMMARY}\n\nTimed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.\n",
+            lock.display()
+        )
+    );
+    Ok(())
 }
 
 #[test]
@@ -1158,8 +1164,9 @@ fn path_normalization_preserves_scope_and_filesystem_parent_semantics() -> TestR
             NormalizedEdit::Unresolvable => assert_refusal_states(
                 &output,
                 &format!(
-                    "cannot find an existing ancestor of edit target {:?}: No such file or directory (os error 2)",
-                    working_directory.join(path).as_os_str()
+                    "cannot find an existing ancestor of edit target {:?}: {}",
+                    working_directory.join(path).as_os_str(),
+                    IoError::from_raw_os_error(libc::ENOENT),
                 ),
                 session,
             )?,
@@ -1207,8 +1214,9 @@ fn pre_tool_use_names_the_edit_when_the_process_directory_disappears() -> TestRe
     assert_refusal_states(
         &output,
         &format!(
-            "cannot read the hook process working directory for {:?}: No such file or directory (os error 2)",
+            "cannot read the hook process working directory for {:?}: {}",
             edit.as_os_str(),
+            IoError::from_raw_os_error(libc::ENOENT),
         ),
         "a removed process directory",
     )
@@ -1595,7 +1603,7 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
     let ceiling = outside
         .path()
         .parent()
-        .ok_or_else(|| std::io::Error::other("temporary directory should have a parent"))?;
+        .ok_or_else(|| IoError::other("temporary directory should have a parent"))?;
     let payload = bash_payload(outside.path(), "outside-any-repository-session");
 
     let hook = spawn_hook_verb_with_ceiling(
@@ -4313,8 +4321,9 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
         assert_eq!(
             absent_feedback.additional_context,
             format!(
-                "STOP: cargo-berth could not enter {}: No such file or directory (os error 2).",
+                "STOP: cargo-berth could not enter {}: {}.",
                 absent_path.display(),
+                IoError::from_raw_os_error(libc::ENOENT),
             ),
             "a working directory the hook cannot enter should state the unavailable-directory \
          detail, which stops the reader and names the working directory"

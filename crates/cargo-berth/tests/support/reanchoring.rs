@@ -1,6 +1,7 @@
 //! Real-hook fixtures for checkpoint interval rewrites and durable marker recovery.
 
 use std::fs;
+use std::io::Error as IoError;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1372,9 +1373,10 @@ fn assert_capture_read_failure_writes_no_marker(failure: CaptureReadFailure) {
         continued.status.success(),
         "a committed hook cannot undo Git's completed rewrite"
     );
+    let denied = IoError::from_raw_os_error(libc::EACCES).to_string();
     let diagnostic = match failure {
         CaptureReadFailure::CreatedCommits => "injected created-commit capture read failure",
-        CaptureReadFailure::RebaseOnto => "Permission denied",
+        CaptureReadFailure::RebaseOnto => denied.as_str(),
     };
     assert!(
         String::from_utf8_lossy(&continued.stderr).contains(diagnostic),

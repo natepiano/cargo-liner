@@ -10,6 +10,7 @@ use std::fs::TryLockError;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
@@ -104,7 +105,9 @@ impl MutationLock {
                             lock_path,
                         ))
                         .map_err(MutationLockError::Io),
-                    Err(RecvTimeoutError::Timeout) => Err(MutationLockError::AcquisitionTimedOut),
+                    Err(RecvTimeoutError::Timeout) => {
+                        Err(MutationLockError::AcquisitionTimedOut(lock_path.to_owned()))
+                    },
                     Err(RecvTimeoutError::Disconnected) => {
                         Err(MutationLockError::Io(FileOperationError::new(
                             ACQUIRE_LEDGER_MUTATION_LOCK,
@@ -154,7 +157,7 @@ impl MutationLock {
             Err(TryLockError::WouldBlock) => {},
         }
         if acquisition_timeout.is_zero() {
-            return Err(MutationLockError::AcquisitionTimedOut);
+            return Err(MutationLockError::AcquisitionTimedOut(lock_path.to_owned()));
         }
         let (sender, receiver) = mpsc::sync_channel(1);
         #[cfg(test)]
@@ -197,7 +200,7 @@ pub(crate) enum MutationLockError {
         source:      std::io::Error,
     },
     /// Another live holder retained the descriptor for the full retry window.
-    AcquisitionTimedOut,
+    AcquisitionTimedOut(PathBuf),
 }
 
 impl Display for MutationLockError {
@@ -215,11 +218,17 @@ impl Display for MutationLockError {
                 formatter,
                 "Cannot send the ledger mutation lock wait notification to UDP destination {destination}: {source}"
             ),
-            Self::AcquisitionTimedOut => formatter.write_str(
-                "another cargo-berth operation is still running; wait for it to finish, then retry",
-            ),
+            Self::AcquisitionTimedOut(path) => format_timeout(formatter, path),
         }
     }
+}
+
+pub(super) fn format_timeout(formatter: &mut Formatter<'_>, path: &Path) -> fmt::Result {
+    write!(
+        formatter,
+        "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+        path.display(),
+    )
 }
 
 impl Error for MutationLockError {}
@@ -327,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_holder_times_out_with_an_actionable_fact_free_error() {
+    fn a_second_holder_times_out_with_the_lock_path() {
         let temporary_directory = tempdir().expect("temporary directory should exist");
         let lock_path = temporary_directory.path().join("mutation.lock");
         let first_holder = MutationLock::acquire(&lock_path, LOCK_ACQUISITION_TIMEOUT)
@@ -337,11 +346,17 @@ mod tests {
             .expect_err("second holder should time out");
         let message = error.to_string();
 
-        assert!(matches!(error, MutationLockError::AcquisitionTimedOut));
+        assert!(matches!(error, MutationLockError::AcquisitionTimedOut(_)));
         assert!(message.contains("wait for it to finish"));
         assert!(message.contains("retry"));
         assert!(!message.contains("delete"));
-        assert!(!message.contains(lock_path.to_string_lossy().as_ref()));
+        assert_eq!(
+            message,
+            format!(
+                "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+                lock_path.display()
+            )
+        );
         std::mem::drop(first_holder);
     }
 
@@ -376,7 +391,7 @@ mod tests {
             MutationLock::acquire(&path, LOCK_ACQUISITION_TIMEOUT).expect("initial holder");
         assert!(matches!(
             MutationLock::acquire(&path, Duration::from_millis(5)),
-            Err(MutationLockError::AcquisitionTimedOut)
+            Err(MutationLockError::AcquisitionTimedOut(_))
         ));
         std::mem::drop(holder);
         let next = MutationLock::acquire(&path, LOCK_ACQUISITION_TIMEOUT)

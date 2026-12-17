@@ -101,12 +101,12 @@ impl From<CoordinationIdentityValidationError> for CheckDecisionError {
 }
 
 impl CheckDecisionError {
-    fn into_output(self, repository_root: &Path) -> OutputEnvelope {
+    fn into_output(self, context: &WorktreeContext) -> OutputEnvelope {
         match self {
             Self::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Check, &error),
             Self::PathCase(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error),
             Self::ReservationReplay(error) => {
-                OutputEnvelope::replay_failure(CommandVerb::Check, &error)
+                OutputEnvelope::replay_failure(CommandVerb::Check, &context.journal_path(), &error)
             },
             Self::CoordinationIdentity(rejection) => {
                 OutputEnvelope::coordination_identity_rejected(CommandVerb::Check, rejection)
@@ -115,7 +115,7 @@ impl CheckDecisionError {
                 OutputEnvelope::ambiguous_active_run_reservations(
                     CommandVerb::Check,
                     &candidates,
-                    repository_root,
+                    context.repository_root(),
                 )
             },
         }
@@ -184,7 +184,7 @@ fn execute_with_capacity_recovery(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path);
         },
-        Err(error) => return error.into_output(repository.context().repository_root()),
+        Err(error) => return error.into_output(repository.context()),
     };
     if let CheckAcquisitionDecision::HeldBySelectedReservation(held) = first_decision.acquisition {
         let (acquisition, scopes) = held.publish(repository.context());
@@ -280,7 +280,7 @@ fn reconcile_and_retry(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path);
         },
-        Err(error) => return error.into_output(CommandVerb::Check),
+        Err(error) => return error.into_output(CommandVerb::Check, repository.repository_root()),
     };
     let retried_decision = match decide(
         ledger,
@@ -300,7 +300,7 @@ fn reconcile_and_retry(
         },
         Err(error) => {
             return error
-                .into_output(repository.context().repository_root())
+                .into_output(repository.context())
                 .with_alerts(reconciliation_report.alerts)
                 .with_retention_maintenance(&reconciliation_report.retention_maintenance)
                 .with_automatic_releases(&reconciliation_report.settlements);

@@ -270,7 +270,7 @@ pub(crate) fn execute(
 
 `decide` runs lock-free through `read_for_edit_check`; its only git processes are the containment reads, and target branch settings and tips come from loose ref, `packed-refs`, and config files. With no conflict, when the selected reservation's run already holds every requested path in this worktree, `check` answers `clear` / `already_held` from that snapshot: no lock, no reconcile, no write. When any reservation from another worktree is unreleased, `check` reconciles before it acquires. Otherwise, with no conflict, it calls `acquire_first_touch` with `FirstTouchConflictHandling::RefuseRequest` — a single `transact` that re-replays under the lock, re-validates against the same generation, and appends the `Claim` only if the answer is still clear. The decision and the record are one atomic step; there is no window between reading clear and writing the claim.
 
-If the answer is blocked, `reconcile_and_retry` runs reconciliation once and re-decides. A reconciliation failure answers through `ReconcileError::into_output(CommandVerb::Check)`: `contention`, exit 6, at the lock deadline, and `ledger_unreadable`, exit 4, on a git or marker failure. It never answers as an overlap with no holder, and a failure to prove a reservation dead is never grounds to treat it as dead.
+If the answer is blocked, `reconcile_and_retry` runs reconciliation once and checks the request again. If reconciliation fails, the caller returns `error.into_output(CommandVerb::Check, repository.repository_root())`. A lock timeout gives `contention` and exit code 6. A Git or marker failure gives `ledger_unreadable` and exit code 4. Neither failure reports an overlap without a holder. The caller must prove that a reservation is dead before it treats the reservation as dead.
 
 `claim` takes the explicit path, with `conflicts_for_claim`; `check` uses `conflicts_for_edit`, which additionally consults `EditAuthorization` so a run that already holds the path is not blocked by itself. The first-touch path must go through an authorization-filtering conflict query — one that ignores recorded overlap answers will refuse edits the answers already permitted.
 
@@ -646,9 +646,10 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - No domain-state `Option<T>` at a boundary. A state that could be absent is a named variant, named for what it means rather than for what a failure claimed.
 - The frozen front-end corpus is never shrunk to satisfy a coverage assertion, and its coverage is an asserted partition, never a count.
 
-## Known limits
+If reservation replay fails for a reconciliation batch, cargo-berth protects each new HEAD before the append. It keeps all existing references.
+A missing commit stops that batch. For an unchanged tip, `RetireHeads::prepare` warns about the missing commit and continues.
 
-If either reservation replay fails, reconciliation can append the batch without checking recorded HEAD references. A new HEAD in that batch can lack protection.
+## Known limits
 
 During deletion, gix reads `packed-refs` before it acquires the lock and can overwrite a concurrent change.
 

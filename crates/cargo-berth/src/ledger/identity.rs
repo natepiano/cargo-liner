@@ -31,7 +31,7 @@ pub(super) fn read_repo_instance_id(path: &Path) -> Result<RepoInstanceId, Ledge
         .map_err(LedgerError::io_at("read the repository identity", path))?
         .trim()
         .parse()
-        .map_err(LedgerError::InvalidRepoInstanceId)
+        .map_err(|error| LedgerError::InvalidRepoInstanceId(path.to_owned(), error))
 }
 
 pub(super) fn validate_journal_repository(
@@ -63,7 +63,7 @@ pub(super) fn read_or_create_repo_instance_id(path: &Path) -> Result<RepoInstanc
         Ok(identifier) => identifier
             .trim()
             .parse()
-            .map_err(LedgerError::InvalidRepoInstanceId),
+            .map_err(|error| LedgerError::InvalidRepoInstanceId(path.to_owned(), error)),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let repo_instance_id = RepoInstanceId::new();
             let mut identity_file = match OpenOptions::new().write(true).create_new(true).open(path)
@@ -126,7 +126,7 @@ fn create_or_read_worktree_id(administrative_directory: &Path) -> Result<Worktre
         Ok(identifier) => identifier
             .trim()
             .parse()
-            .map_err(LedgerError::InvalidWorktreeId),
+            .map_err(|error| LedgerError::InvalidWorktreeId(identity_path, error)),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let new_id = WorktreeId::new();
             let mut identity_file = match OpenOptions::new()
@@ -179,7 +179,7 @@ fn read_worktree_id(administrative_directory: &Path) -> Result<WorktreeId, Ledge
         .map_err(LedgerError::io_at("read the worktree identity", &path))?
         .trim()
         .parse()
-        .map_err(LedgerError::InvalidWorktreeId)
+        .map_err(|error| LedgerError::InvalidWorktreeId(path, error))
 }
 
 #[cfg(test)]

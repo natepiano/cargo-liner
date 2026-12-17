@@ -73,6 +73,7 @@ mod edges_templates;
 #[path = "support/lifecycle_templates.rs"]
 mod lifecycle_templates;
 use std::fs;
+use std::io::Error as IoError;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -1228,12 +1229,13 @@ fn unspawnable_git_preserves_the_complete_io_diagnostic() {
     assert_eq!(
         diagnostic,
         format!(
-            "cargo-berth init failed. Cannot run git worktree at {}: No such file or directory (os error 2)",
+            "cargo-berth init failed. Cannot run git worktree at {}: {}",
             repository
                 .path()
                 .canonicalize()
                 .expect("resolve repository")
-                .display()
+                .display(),
+            IoError::from_raw_os_error(libc::ENOENT),
         )
     );
 }
@@ -1495,7 +1497,7 @@ fn a_session_checks_its_held_path_without_waiting_for_the_mutation_lock() {
         session,
         HeldLockCheck::Wait(Duration::from_millis(100)),
     );
-    assert_check_contention(&unheld);
+    assert_check_contention(root, &unheld);
 }
 
 #[derive(Clone, Copy)]
@@ -1549,7 +1551,7 @@ fn check_at_held_mutation_lock(
 }
 
 /// A lock deadline must identify the busy ledger, without inventing an overlap holder.
-fn assert_check_contention(output: &Output) {
+fn assert_check_contention(root: &Path, output: &Output) {
     let envelope = json_output(output);
     assert_eq!(output.status.code(), Some(6), "{envelope}");
     assert_eq!(envelope["exit_code"], 6);
@@ -1557,12 +1559,15 @@ fn assert_check_contention(output: &Output) {
     assert_eq!(envelope["verb"], "check");
     assert_eq!(envelope["blocked_by"], serde_json::json!([]));
     assert_eq!(envelope["reservations"], serde_json::json!([]));
-    assert!(
-        envelope["message"]
-            .as_str()
-            .expect("busy diagnostic")
-            .contains("another cargo-berth operation is still running"),
-        "{envelope}"
+    assert_eq!(
+        envelope["message"],
+        format!(
+            "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+            root.canonicalize()
+                .expect("the worktree root should resolve")
+                .join(LOCK_PATH)
+                .display()
+        )
     );
 }
 
@@ -1617,7 +1622,7 @@ fn fast_path_declines_a_partially_covered_tree() {
         "tree-session",
         HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
-    assert_check_contention(&contended);
+    assert_check_contention(root, &contended);
     let checked = run_berth_with_session(root, &["check", "tree:src", "--json"], "tree-session");
     assert_success(&checked);
     assert_eq!(
@@ -1677,7 +1682,7 @@ fn fast_path_declines_an_unmapped_session_with_one_active_reservation() {
         "unmapped",
         HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
-    assert_check_contention(&contended);
+    assert_check_contention(root, &contended);
     let checked = run_berth_with_session(root, &["check", "file:held.rs", "--json"], "unmapped");
     assert_success(&checked);
     let acquisition = &json_output(&checked)["payload"]["data"]["acquisition"];
@@ -1741,7 +1746,7 @@ fn fast_path_explicit_selection_reuses_its_mapping_but_locks_before_remapping() 
         "explicit-session",
         HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
-    assert_check_contention(&contended);
+    assert_check_contention(root, &contended);
     assert_eq!(
         fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings"),
         mappings
@@ -1812,7 +1817,7 @@ fn fast_path_envelope_equals_the_locked_already_held_answer() {
         "comparison-session",
         HeldLockCheck::Wait(HELD_LOCK_TOLERANCE),
     );
-    assert_check_contention(&contended);
+    assert_check_contention(root, &contended);
     let locked = run_berth_with_session(root, &arguments, "comparison-session");
     assert_success(&locked);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
@@ -5987,6 +5992,86 @@ mod merge_extent {
     }
 
     #[test]
+    fn first_release_reports_a_missing_holder_checkpoint_commit() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        let holder = claim(&fixture.holder, "file:a.rs", FIRST_RUN);
+        commit(&fixture.holder, "a.rs", "holder work\n");
+        let missing = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        let checkpoint = berth(&fixture.holder, &["release", &holder, "--json"], FIRST_RUN);
+        succeed(&checkpoint);
+        assert_eq!(json(&checkpoint)["status"], "outstanding");
+
+        let requester = claim(&fixture.outsider, "file:b.rs", SECOND_RUN);
+        commit(&fixture.outsider, "b.rs", "requester work\n");
+        let tip = GIT.stdout(&fixture.outsider, ["rev-parse", "HEAD"]);
+
+        // Remove the holder's commit from Git but keep its checkpoint in the journal.
+        GIT.run(
+            root,
+            [
+                "worktree",
+                "remove",
+                "--force",
+                fixture.holder.to_str().expect("holder path"),
+            ],
+        );
+        GIT.run(root, ["branch", "-D", "holder"]);
+        GIT.run(
+            root,
+            [
+                "update-ref",
+                "-d",
+                &format!("{RETENTION_REF_PREFIX}{holder}"),
+            ],
+        );
+        GIT.run(
+            root,
+            [
+                "update-ref",
+                "-d",
+                &format!("refs/cargo-berth/heads/{holder}/{missing}"),
+            ],
+        );
+        GIT.run(root, ["reflog", "expire", "--expire=now", "--all"]);
+        GIT.run(root, ["prune", "--expire=now"]);
+        assert!(
+            !GIT.output(root, ["cat-file", "-e", &missing])
+                .status
+                .success()
+        );
+        // Advance the target so the board evaluates the missing checkpoint again.
+        commit(root, "trunk.rs", "independent trunk work\n");
+        assert_eq!(
+            snapshot(&board(root), &holder)["integration_evidence"]["status"]["status"],
+            "object_unknown"
+        );
+
+        let events_before = events(root).len();
+        let release = berth(
+            &fixture.outsider,
+            &["release", &requester, "--json"],
+            SECOND_RUN,
+        );
+        let response = json(&release);
+        assert_eq!(response["status"], "invalid_input", "{response}");
+        assert_eq!(response["payload"]["kind"], "no_facts");
+        assert!(
+            !response["message"]
+                .as_str()
+                .expect("release refusal")
+                .contains("Cannot read the evidence")
+        );
+        assert_unavailable_checkpoint_evidence(
+            &release,
+            &format!(
+                "Cannot read the merge bases of {tip} and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name {missing}. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+            ),
+        );
+        assert_no_checkpoint_or_release_after(root, events_before);
+    }
+
+    #[test]
     fn first_release_reports_an_unreadable_path_from_git_log() {
         let (repo, id, tip) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
         let root = repo.root();
@@ -6000,10 +6085,12 @@ mod merge_extent {
                 "printf '\\000cargo-berth-range-commit\\000{tip}\\000{parent}\\000\\nbad\\377.rs\\000'; exit 0"
             ),
         );
+        let cause = String::from_utf8(b"bad\xff.rs".to_vec())
+            .expect_err("the Git path contains an invalid byte");
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: invalid utf-8 sequence of 1 bytes from index 3. The reservation remains active."
+                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: {cause}. The reservation remains active."
             ),
         );
         assert_no_checkpoint_or_release_after(root, events_before);

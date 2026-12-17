@@ -8,6 +8,7 @@ use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -64,9 +65,9 @@ pub(super) fn read_position(
             Ok(JournalPosition::new(projection.generation, byte_offset))
         },
         Ok(ProjectionRead::Missing) => Ok(JournalPosition::Unpublished { byte_offset }),
-        Err(ProjectionError::Deserialization(_) | ProjectionError::UnsupportedSchemaVersion(_)) => {
-            Ok(JournalPosition::Undecodable { byte_offset })
-        },
+        Err(
+            ProjectionError::Deserialization(..) | ProjectionError::UnsupportedSchemaVersion(..),
+        ) => Ok(JournalPosition::Undecodable { byte_offset }),
         Err(error) => Err(error),
     }
 }
@@ -149,8 +150,8 @@ impl Projection {
         projection_path: &Path,
     ) -> Result<(), ProjectionError> {
         let temporary_path = ledger_directory.join(PROJECTION_TEMPORARY_FILE_NAME);
-        let serialized_projection =
-            serde_json::to_vec_pretty(self).map_err(ProjectionError::Serialization)?;
+        let serialized_projection = serde_json::to_vec_pretty(self)
+            .map_err(|error| ProjectionError::Serialization(projection_path.to_owned(), error))?;
         let mut temporary_file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -175,19 +176,24 @@ impl Projection {
     /// Verify that this cache does not claim facts the journal cannot replay.
     fn validate_against(
         &self,
+        projection_path: &Path,
         repo_instance_id: RepoInstanceId,
         replay: ReplayPosition,
     ) -> Result<(), ProjectionError> {
-        validate_projection_schema_version(self.schema_version)?;
+        validate_projection_schema_version(projection_path, self.schema_version)?;
         if self.repo_instance_id != repo_instance_id {
-            return Err(ProjectionError::RepositoryIdentityMismatch);
+            return Err(ProjectionError::RepositoryIdentityMismatch(
+                projection_path.to_owned(),
+            ));
         }
         if self.has_newer_generation_than(replay) || self.claims_more_journal_bytes_than(replay) {
-            return Err(ProjectionError::CacheAhead);
+            return Err(ProjectionError::CacheAhead(projection_path.to_owned()));
         }
         if self.matches_replay_point(replay) && self.has_different_journal_fingerprint_than(replay)
         {
-            return Err(ProjectionError::JournalFingerprintMismatch);
+            return Err(ProjectionError::JournalFingerprintMismatch(
+                projection_path.to_owned(),
+            ));
         }
         Ok(())
     }
@@ -253,7 +259,7 @@ pub(super) fn read_validated_at(
 ) -> Result<ProjectionSynchronization, ProjectionError> {
     match read_once(projection_path) {
         Ok(ProjectionRead::Present(projection)) => {
-            projection.validate_against(repo_instance_id, replay)?;
+            projection.validate_against(projection_path, repo_instance_id, replay)?;
             if projection.matches_replay_point(replay) && projection.uses_current_schema() {
                 Ok(ProjectionSynchronization::Current)
             } else {
@@ -261,9 +267,9 @@ pub(super) fn read_validated_at(
             }
         },
         Ok(ProjectionRead::Missing)
-        | Err(ProjectionError::UnsupportedSchemaVersion(_) | ProjectionError::Deserialization(_)) => {
-            Ok(ProjectionSynchronization::RebuildRequired)
-        },
+        | Err(
+            ProjectionError::UnsupportedSchemaVersion(..) | ProjectionError::Deserialization(..),
+        ) => Ok(ProjectionSynchronization::RebuildRequired),
         Err(error) => Err(error),
     }
 }
@@ -283,18 +289,22 @@ fn read_once(projection_path: &Path) -> Result<ProjectionRead, ProjectionError> 
         },
     };
     let schema_header = serde_json::from_slice::<ProjectionSchemaHeader>(&contents)
-        .map_err(ProjectionError::Deserialization)?;
-    validate_projection_schema_version(schema_header.schema_version)?;
+        .map_err(|error| ProjectionError::Deserialization(projection_path.to_owned(), error))?;
+    validate_projection_schema_version(projection_path, schema_header.schema_version)?;
     serde_json::from_slice(&contents)
         .map(ProjectionRead::Present)
-        .map_err(ProjectionError::Deserialization)
+        .map_err(|error| ProjectionError::Deserialization(projection_path.to_owned(), error))
 }
 
 fn validate_projection_schema_version(
+    projection_path: &Path,
     schema_version: SchemaVersion,
 ) -> Result<(), ProjectionError> {
     if schema_version != SchemaVersion::from(CURRENT_PROJECTION_SCHEMA_VERSION) {
-        return Err(ProjectionError::UnsupportedSchemaVersion(schema_version));
+        return Err(ProjectionError::UnsupportedSchemaVersion(
+            projection_path.to_owned(),
+            schema_version,
+        ));
     }
     Ok(())
 }
@@ -305,44 +315,63 @@ pub(crate) enum ProjectionError {
     /// Filesystem access failed.
     Io(FileOperationError),
     /// The projection could not be serialized.
-    Serialization(serde_json::Error),
+    Serialization(PathBuf, serde_json::Error),
     /// The projection could not be decoded.
-    Deserialization(serde_json::Error),
+    Deserialization(PathBuf, serde_json::Error),
     /// The projection names an unsupported cache schema.
-    UnsupportedSchemaVersion(SchemaVersion),
+    UnsupportedSchemaVersion(PathBuf, SchemaVersion),
     /// The projection belongs to a different repository instance.
-    RepositoryIdentityMismatch,
+    RepositoryIdentityMismatch(PathBuf),
     /// The projection is ahead of, or inconsistent with, the journal truth.
-    CacheAhead,
+    CacheAhead(PathBuf),
     /// The projection describes the current generation but not the journal bytes it claims to
     /// cache.
-    JournalFingerprintMismatch,
+    JournalFingerprintMismatch(PathBuf),
 }
 
 impl Display for ProjectionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(formatter),
-            Self::Serialization(error) => {
-                write!(formatter, "could not serialize projection: {error}")
-            },
-            Self::Deserialization(error) => {
-                write!(formatter, "could not decode projection: {error}")
-            },
-            Self::UnsupportedSchemaVersion(version) => {
+            Self::Serialization(path, error) => {
                 write!(
                     formatter,
-                    "projection schema version {version} is unsupported"
+                    "could not serialize projection at {}: {error}",
+                    path.display()
                 )
             },
-            Self::RepositoryIdentityMismatch => {
-                formatter.write_str("projection belongs to a different repository instance")
+            Self::Deserialization(path, error) => {
+                write!(
+                    formatter,
+                    "could not decode projection at {}: {error}",
+                    path.display()
+                )
             },
-            Self::CacheAhead => formatter.write_str(
-                "projection is ahead of the journal; run cargo-berth init --repair-projection to rebuild only the cache from journal truth",
+            Self::UnsupportedSchemaVersion(path, version) => {
+                write!(
+                    formatter,
+                    "projection schema version {version} at {} is unsupported",
+                    path.display()
+                )
+            },
+            Self::RepositoryIdentityMismatch(path) => {
+                write!(
+                    formatter,
+                    "projection at {} belongs to a different repository instance",
+                    path.display()
+                )
+            },
+            Self::CacheAhead(path) => write!(
+                formatter,
+                "projection at {} is ahead of the journal. Run cargo-berth init --repair-projection to rebuild the cache from the journal.",
+                path.display()
             ),
-            Self::JournalFingerprintMismatch => {
-                formatter.write_str("projection fingerprint does not match the current journal")
+            Self::JournalFingerprintMismatch(path) => {
+                write!(
+                    formatter,
+                    "projection fingerprint at {} does not match the current journal",
+                    path.display()
+                )
             },
         }
     }
@@ -392,7 +421,7 @@ mod tests {
 
         assert!(matches!(
             read_once(&projection_path),
-            Err(ProjectionError::UnsupportedSchemaVersion(version))
+            Err(ProjectionError::UnsupportedSchemaVersion(_,version))
                 if version == SchemaVersion::from(unsupported_schema_version)
         ));
         Ok(())

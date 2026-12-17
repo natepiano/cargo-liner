@@ -61,6 +61,8 @@ use crate::gate::ReferenceTransaction;
 use crate::gate::ReferenceTransactionParseError;
 use crate::gate::ReferenceTransactionPhase;
 use crate::gate::TrunkReferencePresence;
+use crate::gate::install::ManagedHookActivationOutcome;
+use crate::gate::install::ManagedHookInactivity;
 use crate::gate::permit::EnvironmentBypassRetentionOutcome;
 use crate::git;
 use crate::git::LocalBranchRenameTargetResolution;
@@ -1808,7 +1810,7 @@ fn execute_identity_command() -> OutputEnvelope {
 
 fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
     match error {
-        LedgerTransactionError::LockContention => {
+        LedgerTransactionError::LockContention(_) => {
             OutputEnvelope::contention(CommandVerb::Identity, &error.to_string())
         },
         LedgerTransactionError::LedgerUnreadable(error) => {
@@ -1902,9 +1904,11 @@ fn pin_unrecorded_targets(
         LedgerTransactionOutcome::Rejected(TargetPinRejection::NothingToPin) => {
             Ok((TargetPinOutcome::NothingToPin, target))
         },
-        LedgerTransactionOutcome::Rejected(TargetPinRejection::Replay(error)) => Err(
-            TargetPinFailure::Ledger(LedgerError::ReservationReplay(error).into()),
-        ),
+        LedgerTransactionOutcome::Rejected(TargetPinRejection::Replay(error)) => {
+            Err(TargetPinFailure::Ledger(
+                LedgerError::ReservationReplay(ledger.journal_path().to_owned(), error).into(),
+            ))
+        },
     }
 }
 
@@ -2068,10 +2072,18 @@ fn gate_total_deadline_diagnostic() -> String {
     )
 }
 
-fn gate_lock_deadline_diagnostic() -> String {
+fn gate_rewrite_diagnostic(id: ReservationId) -> String {
     format!(
-        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate: {} Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        GateError::RewriteSubjectChanged(id)
+    )
+}
+
+fn gate_lock_deadline_diagnostic(path: &Path) -> String {
+    format!(
+        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
         MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
+        path.display(),
     )
 }
 
@@ -2197,6 +2209,35 @@ fn replace_outdated_managed_hook(trunk_reference: &FullRefName) {
     }
 }
 
+fn missing_refresh_executable(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not locate its executable for the managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+    )
+}
+
+fn refresh_spawn_failure(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not start the managed-hook refresh worker after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+    )
+}
+
+fn refresh_directory_failure(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not determine the current directory for the managed-hook refresh after {deleted_reference} was deleted: {error}"
+    )
+}
+
+fn inactive_hook_message(reference: &impl Display, reason: &ManagedHookInactivity) -> String {
+    let cause = match reason {
+        ManagedHookInactivity::PreservedUnmanaged => "An unmanaged hook already exists.",
+        ManagedHookInactivity::InstallationFailed { diagnostic } => diagnostic.as_str(),
+    };
+    format!(
+        "The reference-transaction hook remains inactive after the trunk rename to {reference}. {}. Correct the installation problem and run cargo berth init.",
+        cause.trim_end_matches('.')
+    )
+}
+
 fn schedule_managed_hook_refresh_after_trunk_deletion(
     invocation_directory: &Path,
     deletion: ManagedTrunkDeletion,
@@ -2212,7 +2253,8 @@ fn schedule_managed_hook_refresh_after_trunk_deletion(
         Ok(executable) => executable,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth could not locate its executable for the managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+                "{}",
+                missing_refresh_executable(&deleted_reference, &error)
             ));
             return;
         },
@@ -2235,7 +2277,8 @@ fn schedule_managed_hook_refresh_after_trunk_deletion(
     }) {
         Ok(Ok(refresh_worker)) => drop(refresh_worker),
         Ok(Err(error)) | Err(error) => write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth could not start the managed-hook refresh worker after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+            "{}",
+            refresh_spawn_failure(&deleted_reference, &error)
         )),
     }
 }
@@ -2245,8 +2288,8 @@ fn run_managed_hook_refresh_worker(arguments: &ManagedHookRefreshArguments) -> E
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth could not determine the current directory for the managed-hook refresh after {} was deleted: {error}",
-                arguments.deleted_reference
+                "{}",
+                refresh_directory_failure(&arguments.deleted_reference, &error)
             ));
             return BerthExit::Clear.into();
         },
@@ -2334,19 +2377,15 @@ fn refresh_managed_hook_after_trunk_deletion(
         worktree_context.repository_root(),
         &renamed_reference.to_string(),
     );
-    let refresh_failed = installations.iter().find(|installation| {
-        installation.name() == "reference-transaction"
-            && !matches!(
-                installation.activation(),
-                gate::install::ManagedHookActivationOutcome::Active { .. }
-            )
-    });
-    if let Some(refresh_failed) = refresh_failed {
-        write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth could not refresh its {} hook after the trunk ref was renamed to {renamed_reference}: {:?}. The existing hook was left unchanged; rerun cargo berth init after correcting the installation failure.",
-            refresh_failed.name(),
-            refresh_failed.activation(),
-        ));
+    for installation in &installations {
+        if installation.name() == "reference-transaction"
+            && let ManagedHookActivationOutcome::Inactive { reason } = installation.activation()
+        {
+            write_reference_transaction_diagnostic(format_args!(
+                "{}",
+                inactive_hook_message(&renamed_reference, reason)
+            ));
+        }
     }
 }
 
@@ -2526,10 +2565,17 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
             ));
             BerthExit::Clear.into()
         },
-        GateError::Transaction(LedgerTransactionError::LockContention) => {
+        GateError::Transaction(LedgerTransactionError::LockContention(path)) => {
             write_reference_transaction_diagnostic(format_args!(
                 "{}",
-                gate_lock_deadline_diagnostic()
+                gate_lock_deadline_diagnostic(path)
+            ));
+            BerthExit::BlockedByContention.into()
+        },
+        GateError::RewriteSubjectChanged(id) => {
+            write_reference_transaction_diagnostic(format_args!(
+                "{}",
+                gate_rewrite_diagnostic(*id)
             ));
             BerthExit::BlockedByContention.into()
         },
@@ -2595,7 +2641,7 @@ fn repair_ordering_cycle(repository_root: &Path) -> OutputEnvelope {
     match Ledger::repair_ordering_cycle(repository_root) {
         Ok(repair) => OutputEnvelope::ordering_cycle_repaired(repair),
         Err(LedgerTransactionError::LedgerUnreadable(error)) => initialization_error(error),
-        Err(error @ LedgerTransactionError::LockContention) => {
+        Err(error @ LedgerTransactionError::LockContention(_)) => {
             OutputEnvelope::contention(CommandVerb::Init, &error.to_string())
         },
         Err(LedgerTransactionError::CorrectableInput(error)) => {
@@ -2609,10 +2655,9 @@ fn repair_ordering_cycle(repository_root: &Path) -> OutputEnvelope {
 
 fn initialization_error(error: LedgerError) -> OutputEnvelope {
     match LedgerTransactionError::from(error) {
-        LedgerTransactionError::LockContention => OutputEnvelope::contention(
-            CommandVerb::Init,
-            &LedgerTransactionError::LockContention.to_string(),
-        ),
+        error @ LedgerTransactionError::LockContention(_) => {
+            OutputEnvelope::contention(CommandVerb::Init, &error.to_string())
+        },
         LedgerTransactionError::LedgerUnreadable(error) => {
             OutputEnvelope::ledger_error(CommandVerb::Init, &error)
         },
@@ -2738,6 +2783,7 @@ mod tests {
     use super::command_response_rendering;
     use super::exit_for_parser_error;
     use super::gate_lock_deadline_diagnostic;
+    use super::gate_rewrite_diagnostic;
     use super::gate_total_deadline_diagnostic;
     use super::without_subcommand_name;
     use crate::answer::OrderingReplacement;
@@ -2748,6 +2794,7 @@ mod tests {
     use crate::answer::SequencedBlocker;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
+    use crate::gate::install::ManagedHookInactivity;
     use crate::ids::ReservationId;
     use crate::ledger::MUTATING_VERB_CONTENTION_TOLERANCE;
     use crate::ledger::OrderingDirection;
@@ -2944,6 +2991,40 @@ mod tests {
     }
 
     #[test]
+    fn hook_refresh_failures_explain_the_next_step() {
+        let error = std::io::Error::other("denied");
+        assert_eq!(
+            super::missing_refresh_executable(&"refs/heads/main", &error),
+            "cargo-berth could not locate its executable for the managed-hook refresh after refs/heads/main was deleted: denied. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+        );
+        assert_eq!(
+            super::refresh_spawn_failure(&"refs/heads/main", &error),
+            "cargo-berth could not start the managed-hook refresh worker after refs/heads/main was deleted: denied. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+        );
+        assert_eq!(
+            super::refresh_directory_failure(&"refs/heads/main", &error),
+            "cargo-berth could not determine the current directory for the managed-hook refresh after refs/heads/main was deleted: denied"
+        );
+
+        assert_eq!(
+            super::inactive_hook_message(
+                &"refs/heads/new",
+                &ManagedHookInactivity::PreservedUnmanaged
+            ),
+            "The reference-transaction hook remains inactive after the trunk rename to refs/heads/new. An unmanaged hook already exists. Correct the installation problem and run cargo berth init."
+        );
+        assert_eq!(
+            super::inactive_hook_message(
+                &"refs/heads/new",
+                &ManagedHookInactivity::InstallationFailed {
+                    diagnostic: "Access denied".into(),
+                }
+            ),
+            "The reference-transaction hook remains inactive after the trunk rename to refs/heads/new. Access denied. Correct the installation problem and run cargo berth init."
+        );
+    }
+
+    #[test]
     fn standard_input_error_names_the_reference_transaction() {
         let error = super::ReferenceTransactionInputError::StandardInputUnreadable(
             std::io::Error::other("denied"),
@@ -2986,10 +3067,17 @@ mod tests {
             )
         );
         assert_eq!(
-            gate_lock_deadline_diagnostic(),
+            gate_lock_deadline_diagnostic(Path::new("/ledger/mutation.lock")),
             format!(
-                "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+                "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: /ledger/mutation.lock. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
                 MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
+            )
+        );
+        let id = ReservationId::new();
+        assert_eq!(
+            gate_rewrite_diagnostic(id),
+            format!(
+                "cargo-berth trunk gate: Reservation {id} changed during rewrite acceptance. No integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
             )
         );
     }

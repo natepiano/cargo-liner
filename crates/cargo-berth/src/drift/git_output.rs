@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Output;
 use std::str::FromStr;
 
@@ -113,7 +115,7 @@ pub(super) enum DriftFingerprintError {
         command: String,
         stderr:  String,
     },
-    GitOperation(GitError),
+    GitOperation(&'static str, PathBuf, Box<GitError>),
     MalformedGitOutput(String),
     NonUtf8Path(String),
     InvalidPath(String),
@@ -135,8 +137,12 @@ impl Display for DriftFingerprintError {
                 "git {command} failed while computing drift: {}",
                 git::bounded_git_stderr(stderr)
             ),
-            Self::GitOperation(error) => {
-                write!(formatter, "git could not compute drift provenance: {error}")
+            Self::GitOperation(step, root, error) => {
+                write!(
+                    formatter,
+                    "Cannot {step} for drift at {}: {error}",
+                    root.display()
+                )
             },
             Self::MalformedGitOutput(diagnostic) => {
                 write!(
@@ -175,19 +181,17 @@ impl Display for DriftFingerprintError {
 
 impl std::error::Error for DriftFingerprintError {}
 
-impl From<std::io::Error> for DriftFingerprintError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
-}
-
-impl From<GitError> for DriftFingerprintError {
-    fn from(error: GitError) -> Self {
-        match error {
-            GitError::Io(error) => Self::Io(error),
+impl DriftFingerprintError {
+    pub(super) fn query_at<'root>(
+        query: &'static str,
+        root: &'root Path,
+    ) -> impl FnOnce(GitError) -> Self + 'root {
+        move |error| match error {
             GitError::CommandFailed { command, stderr } => Self::CommandFailed {
-                command: command.to_owned(),
+                command: format!("{command} at {}", root.display()),
                 stderr,
             },
-            error => Self::GitOperation(error),
+            error => Self::GitOperation(query, root.to_owned(), Box::new(error)),
         }
     }
 }
@@ -606,7 +610,10 @@ mod tests {
     fn drift_command_failure_bounds_git_stderr_at_a_character_boundary() {
         let prefix = "a".repeat(1004);
         let stderr = format!("{prefix}雪{}", "tail".repeat(12));
-        let from_git = DriftFingerprintError::from(GitError::CommandFailed {
+        let from_git = DriftFingerprintError::query_at(
+            "read commit history",
+            std::path::Path::new("/repo"),
+        )(GitError::CommandFailed {
             command: "log",
             stderr:  stderr.clone(),
         });
@@ -619,7 +626,28 @@ mod tests {
             &["log"],
         );
         let expected = format!("git log failed while computing drift: {prefix} [stderr truncated]");
-        assert_eq!(from_git.to_string(), expected);
+        assert_eq!(
+            from_git.to_string(),
+            format!("git log at /repo failed while computing drift: {prefix} [stderr truncated]")
+        );
+        let error = DriftFingerprintError::query_at(
+            "read commit history",
+            std::path::Path::new("/repo"),
+        )(GitError::MissingCommitExpression {
+            expression: "HEAD".into(),
+        });
+        assert_eq!(
+            error.to_string(),
+            "Cannot read commit history for drift at /repo: git commit expression \"HEAD\" does not resolve"
+        );
+        let status = DriftFingerprintError::query_at(
+            "read worktree changes",
+            std::path::Path::new("/repo"),
+        )(GitError::Io(std::io::Error::other("denied")));
+        assert_eq!(
+            status.to_string(),
+            "Cannot read worktree changes for drift at /repo: denied"
+        );
         assert_eq!(
             direct.as_ref().err().map(ToString::to_string),
             Some(expected)

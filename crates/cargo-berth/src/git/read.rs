@@ -1,6 +1,10 @@
 //! Repository reads whose supported forms need no Git child. Unsupported semantics
 //! retain a named subprocess route; an unsuccessful read is never a missing fact.
 
+const OPEN_GIT_REPOSITORY: &str = "open the Git repository";
+
+const COMPARE_GIT_TREES: &str = "compare Git trees";
+
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::env::VarError;
@@ -243,7 +247,7 @@ fn open_with_allowed_system_config(
     // an explicit, bounded command and gix receives the discovered file directly.
     work::record_repository_open();
     match command::with_spawn_lock(|| gix::open_opts(root, options))
-        .map_err(|error| GitError::file_io("open the Git repository", root, error))?
+        .map_err(|error| GitError::file_io(OPEN_GIT_REPOSITORY, root, error))?
     {
         Ok(repository) => match repository_format(repository.config_snapshot().plumbing()) {
             RepositoryRead::InProcess(()) => {
@@ -725,7 +729,7 @@ pub(super) fn merge_result_paths(
             .collect::<Result<Vec<_>, _>>()?;
         Ok(RepositoryRead::InProcess(paths))
     })
-    .map_err(|error| GitError::file_io("compare Git trees", root, error))?
+    .map_err(|error| GitError::file_io(COMPARE_GIT_TREES, root, error))?
 }
 
 /// Resolve configured tracking refs without treating an unconfigured upstream as a failed read.

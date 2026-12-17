@@ -51,7 +51,6 @@ use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerReconciliationOutcome;
-use crate::ledger::LedgerTransactionError;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::SkippedDeferral;
@@ -459,8 +458,8 @@ pub(super) fn retry_rewrite_reconciliation<Output>(
         )
     })
     .map_err(|error| match error {
-        GateError::Planning(GateReconciliationError::RewriteSubjectChanged(_)) => {
-            GateError::Transaction(LedgerTransactionError::LockContention)
+        GateError::Planning(GateReconciliationError::RewriteSubjectChanged(id)) => {
+            GateError::RewriteSubjectChanged(id)
         },
         error => error,
     })
@@ -896,9 +895,34 @@ mod tests {
     use super::GateError;
     use super::skipped_holds;
     use crate::ids::ReservationId;
-    use crate::ledger::LedgerTransactionError;
     use crate::reconcile::GateReconciliationError;
     use crate::reconcile::ReconcileError;
+
+    #[test]
+    fn gate_protects_batch_heads_before_a_failed_replay_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        super::Ledger::check_failed_batch_heads(|root, tip| {
+            let repository = super::RepositorySnapshot::discover(root)?;
+            let config = super::BerthConfig::default();
+            let target = config.repository_trunk()?;
+            let purpose = super::GatePurpose::Hook {
+                phase:             super::ReferenceTransactionPhase::Prepared,
+                issuing_directory: root.to_owned(),
+            };
+            let result = super::evaluate_updates::<()>(&repository, &config, &purpose, |_, _| {
+                Ok(super::ProposedTargetMove {
+                    target:   target.clone(),
+                    previous: super::PreviousTargetTip::Absent,
+                    proposed: tip.clone(),
+                })
+            });
+            assert!(matches!(
+                result,
+                Err(GateError::Reconciliation(ReconcileError::Replay(_)))
+            ));
+            Ok(())
+        })
+    }
 
     #[test]
     fn empty_forced_integration_holds_name_the_reservation() {
@@ -923,9 +947,7 @@ mod tests {
         assert_eq!(attempts, 3);
         assert!(matches!(
             result,
-            Err(GateError::Transaction(
-                LedgerTransactionError::LockContention
-            ))
+            Err(GateError::RewriteSubjectChanged(changed)) if changed == id
         ));
 
         attempts = 0;

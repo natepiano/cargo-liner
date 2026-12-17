@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use super::journal::JournalError;
+use super::lock;
 use super::lock::MutationLockError;
 use super::projection::ProjectionError;
 use crate::config::ConfigError;
@@ -126,8 +127,6 @@ pub(crate) enum LedgerError {
     InvalidAdministrativeLocator(String),
     /// A canonical worktree root could not be reconstructed during identity validation.
     InvalidCanonicalWorktreeRoot(PathBuf),
-    /// Git could not locate the common administrative directory.
-    Git(GitError),
     /// Ordinary filesystem access failed.
     Io(FileOperationError),
     /// A Git reference update failed in this repository.
@@ -143,14 +142,16 @@ pub(crate) enum LedgerError {
     Config(ConfigError),
     /// The append-only journal could not be replayed safely.
     Journal(JournalError),
+    /// The ledger could not decode a record before the append.
+    InvalidProposedRecord(PathBuf, usize, String),
     /// Recorded targets could not be reconstructed from the journal.
-    ReservationReplay(ReservationReplayError),
+    ReservationReplay(PathBuf, ReservationReplayError),
     /// Ordering relationships could not be replayed or repaired without losing other edges.
-    OrderingReplay(EdgeReplayError),
-    /// Repository policy named an invalid trunk branch.
+    OrderingReplay(PathBuf, EdgeReplayError),
+    /// A Git reference transaction supplied an invalid target.
     InvalidRepositoryTrunk(String),
     /// A validated fact could not be encoded for the journal.
-    JournalEncoding(serde_json::Error),
+    JournalEncoding(PathBuf, serde_json::Error),
     /// The projection cache could not be validated or published.
     Projection(ProjectionError),
     /// The disposable harness-session mapping could not be read or published.
@@ -158,9 +159,9 @@ pub(crate) enum LedgerError {
     /// The mutation lock could not be acquired.
     MutationLock(MutationLockError),
     /// The stored repository identity is not a UUID-v7 value.
-    InvalidRepoInstanceId(InvalidUuidV7),
+    InvalidRepoInstanceId(PathBuf, InvalidUuidV7),
     /// The stored worktree identity is not a UUID-v7 value.
-    InvalidWorktreeId(InvalidUuidV7),
+    InvalidWorktreeId(PathBuf, InvalidUuidV7),
     /// The observed worktree ID differs from the recorded holder ID.
     WorktreeIdentityMismatch {
         observed_id: WorktreeId,
@@ -174,9 +175,9 @@ pub(crate) enum LedgerError {
         expected: RepoInstanceId,
     },
     /// The projection counter can no longer advance.
-    ProjectionGenerationExhausted,
+    ProjectionGenerationExhausted(PathBuf),
     /// The journal size could not be represented by the public reinitialization result.
-    JournalSizeUnrepresentable,
+    JournalSizeUnrepresentable(PathBuf),
 }
 
 /// Resolve the process directory before worktree discovery.
@@ -217,103 +218,99 @@ impl LedgerError {
 }
 
 impl Display for LedgerError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotInitialized => formatter.write_str(
+            Self::NotInitialized => f.write_str(
                 "the cargo-berth ledger is not initialized; run cargo-berth init and retry",
             ),
-            Self::RepositoryNotFound(directory) => {
-                write!(
-                    formatter,
-                    "no containing git worktree could be found for {}",
-                    directory.display()
-                )
-            },
-            Self::InvalidGitDirectoryFile(path) => {
-                write!(
-                    formatter,
-                    "Worktree file {} has no valid gitdir locator.",
-                    path.display()
-                )
-            },
+            Self::RepositoryNotFound(directory) => write!(
+                f,
+                "no containing git worktree could be found for {}",
+                directory.display()
+            ),
+            Self::InvalidGitDirectoryFile(path) => write!(
+                f,
+                "Worktree file {} has no valid gitdir locator.",
+                path.display()
+            ),
             Self::InvalidCommonDirectoryFile(path) => write!(
-                formatter,
+                f,
                 "Worktree file {} has no common directory locator.",
                 path.display(),
             ),
             Self::AdministrativeDirectoryOutsideCommonGitDirectory {
                 administrative,
                 common,
-            } => format_directory_mismatch(formatter, administrative, common),
-            Self::NonUtf8GitPath(path) => {
-                write!(
-                    formatter,
-                    "Git path {} is not UTF-8",
-                    path.as_os_str().as_encoded_bytes().escape_ascii()
-                )
-            },
+            } => format_directory_mismatch(f, administrative, common),
+            Self::NonUtf8GitPath(path) => write!(
+                f,
+                "Git path {} is not UTF-8",
+                path.as_os_str().as_encoded_bytes().escape_ascii()
+            ),
             Self::InvalidAdministrativeLocator(locator) => {
-                write!(
-                    formatter,
-                    "invalid worktree administrative locator: {locator}"
-                )
+                write!(f, "invalid worktree administrative locator: {locator}")
             },
             Self::InvalidCanonicalWorktreeRoot(path) => write!(
-                formatter,
+                f,
                 "worktree root {} must be an absolute normalized UTF-8 path",
                 path.as_os_str().as_encoded_bytes().escape_ascii()
             ),
-            Self::Git(error) => write!(formatter, "could not locate ledger: {error}"),
-            Self::Reference(error) => error.fmt(formatter),
-            Self::KeptWorkCleanup { append, cleanup } => write!(formatter, "{append}. {cleanup}"),
-            Self::SessionPublication(diagnostic) => formatter.write_str(diagnostic),
-            Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(formatter),
-            Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
+            Self::Reference(error) => error.fmt(f),
+            Self::KeptWorkCleanup { append, cleanup } => write!(f, "{append}. {cleanup}"),
+            Self::SessionPublication(diagnostic) => f.write_str(diagnostic),
+            Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(f),
+            Self::Config(error) => write!(f, "ledger configuration failed: {error}"),
             Self::Io(error)
             | Self::Journal(JournalError::Io(error))
-            | Self::Projection(ProjectionError::Io(error)) => error.fmt(formatter),
-            Self::Journal(error) => write!(formatter, "journal replay failed: {error}"),
-            Self::ReservationReplay(error) => {
-                write!(formatter, "reservation replay failed: {error}")
+            | Self::Projection(ProjectionError::Io(error)) => error.fmt(f),
+            Self::InvalidProposedRecord(path, line, error) => write!(
+                f,
+                "proposed record {line} for {} is corrupt: {error}",
+                path.display()
+            ),
+            Self::Journal(error) => write!(f, "journal replay failed: {error}"),
+            Self::ReservationReplay(path, error) => {
+                journal_failure(f, path, "reservation replay", error)
             },
-            Self::OrderingReplay(error) => write!(formatter, "ordering replay failed: {error}"),
-            Self::InvalidRepositoryTrunk(error) => {
-                write!(formatter, "invalid repository trunk: {error}")
+            Self::OrderingReplay(path, error) => journal_failure(f, path, "ordering replay", error),
+            Self::InvalidRepositoryTrunk(error) => write!(
+                f,
+                "invalid target in the Git reference transaction: {error}"
+            ),
+            Self::JournalEncoding(path, error) => {
+                write!(f, "journal encoding failed for {}: {error}", path.display())
             },
-            Self::JournalEncoding(error) => {
-                write!(formatter, "journal encoding failed: {error}")
+            Self::Projection(error @ ProjectionError::Serialization(..)) => error.fmt(f),
+            Self::Projection(error) => write!(f, "projection validation failed: {error}"),
+            Self::SessionIdentityStore(error) => error.fmt(f),
+            Self::MutationLock(error) => write!(f, "ledger mutation lock failed: {error}"),
+            Self::InvalidRepoInstanceId(path, error) => {
+                identity_error(f, "repository", path, error)
             },
-            Self::Projection(error @ ProjectionError::Serialization(_)) => error.fmt(formatter),
-            Self::Projection(error) => write!(formatter, "projection validation failed: {error}"),
-            Self::SessionIdentityStore(error) => error.fmt(formatter),
-            Self::MutationLock(error) => write!(formatter, "ledger mutation lock failed: {error}"),
-            Self::InvalidRepoInstanceId(error) => {
-                write!(formatter, "invalid stored repository identity: {error}")
-            },
-            Self::InvalidWorktreeId(error) => {
-                write!(formatter, "invalid stored worktree identity: {error}")
-            },
+            Self::InvalidWorktreeId(path, error) => identity_error(f, "worktree", path, error),
             Self::WorktreeIdentityMismatch {
                 observed_id,
                 holder,
             } => write!(
-                formatter,
+                f,
                 "observed worktree ID {observed_id} does not match recorded holder ID {holder}"
             ),
             Self::WorktreeHolderUnverified { path, holder } => write!(
-                formatter,
+                f,
                 "cannot verify worktree at {} as recorded holder ID {holder}",
                 path.display()
             ),
             Self::RepositoryIdentityMismatch { recorded, expected } => write!(
-                formatter,
+                f,
                 "journal records repository instance {recorded}, but the ledger expects {expected}"
             ),
-            Self::ProjectionGenerationExhausted => {
-                formatter.write_str("projection generation counter is exhausted")
-            },
-            Self::JournalSizeUnrepresentable => {
-                formatter.write_str("journal size cannot be represented for reinitialization")
+            Self::ProjectionGenerationExhausted(path) => write!(
+                f,
+                "projection generation counter is exhausted for {}",
+                path.display()
+            ),
+            Self::JournalSizeUnrepresentable(path) => {
+                write!(f, "the size of {} cannot be represented", path.display())
             },
         }
     }
@@ -328,14 +325,6 @@ impl Error for LedgerError {
             _ => None,
         }
     }
-}
-
-impl From<GitError> for LedgerError {
-    fn from(error: GitError) -> Self { Self::Git(error) }
-}
-
-impl From<EdgeReplayError> for LedgerError {
-    fn from(error: EdgeReplayError) -> Self { Self::OrderingReplay(error) }
 }
 
 impl From<ConfigError> for LedgerError {
@@ -359,8 +348,8 @@ impl From<MutationLockError> for LedgerError {
 pub(crate) enum LedgerTransactionError {
     /// Durable state could not be read or published reliably.
     LedgerUnreadable(LedgerError),
-    /// Another live mutation retained the descriptor through the bounded retry window.
-    LockContention,
+    /// The lock deadline expired at this path.
+    LockContention(PathBuf),
     /// The proposal is validly classified as caller-correctable input.
     CorrectableInput(CorrectableTransactionInput),
     /// A record the engine derived from the repository exceeded its own ceiling.
@@ -379,8 +368,8 @@ pub(crate) enum LedgerTransactionError {
 impl LedgerTransactionError {
     pub(super) fn from_ledger_error(error: LedgerError) -> Self {
         match error {
-            LedgerError::MutationLock(MutationLockError::AcquisitionTimedOut) => {
-                Self::LockContention
+            LedgerError::MutationLock(MutationLockError::AcquisitionTimedOut(path)) => {
+                Self::LockContention(path)
             },
             ledger_error => Self::LedgerUnreadable(ledger_error),
         }
@@ -395,9 +384,7 @@ impl Display for LedgerTransactionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::LedgerUnreadable(error) => error.fmt(formatter),
-            Self::LockContention => formatter.write_str(
-                "another cargo-berth operation is still running; wait for it to finish, then retry",
-            ),
+            Self::LockContention(path) => lock::format_timeout(formatter, path),
             Self::CorrectableInput(error) => error.fmt(formatter),
             Self::DerivedRecordTooLarge {
                 bytes,
@@ -467,6 +454,32 @@ impl Display for CorrectableTransactionInput {
 
 impl Error for CorrectableTransactionInput {}
 
+fn journal_failure(
+    formatter: &mut Formatter<'_>,
+    path: &Path,
+    operation: &str,
+    error: &impl Display,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "{operation} failed for {}: {error}",
+        path.display()
+    )
+}
+
+fn identity_error(
+    formatter: &mut Formatter<'_>,
+    identity: &str,
+    path: &Path,
+    error: &InvalidUuidV7,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "invalid stored {identity} identity at {}: {error}",
+        path.display()
+    )
+}
+
 fn format_directory_mismatch(
     formatter: &mut Formatter<'_>,
     administrative: &Path,
@@ -487,6 +500,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::LedgerError;
+    use super::ProjectionError;
     use crate::git::GitError;
     use crate::ids::WorktreeId;
     use crate::ledger::constants::ACQUIRE_LEDGER_MUTATION_LOCK;
@@ -507,6 +521,114 @@ mod tests {
     use crate::ledger::constants::WRITE_LOCK_ACQUISITION_LOG;
     use crate::ledger::constants::WRITE_LOCK_WAIT_LOG;
     use crate::ledger::constants::WRITE_TEMPORARY_PROJECTION;
+
+    #[test]
+    fn ledger_errors_name_the_input_file() {
+        let id = crate::ids::ReservationId::new();
+        let event = crate::ids::EventId::new();
+        let invalid = || super::InvalidUuidV7::WrongVersion(uuid::Uuid::nil());
+        let json = || serde_json::Error::io(io::Error::other("denied"));
+        assert_eq!(
+            LedgerError::ReservationReplay(
+                "/ledger/journal.ndjson".into(),
+                super::ReservationReplayError::UnknownReservation(id)
+            )
+            .to_string(),
+            format!(
+                "reservation replay failed for /ledger/journal.ndjson: journal operation names unknown reservation {id}"
+            )
+        );
+        assert_eq!(
+            LedgerError::OrderingReplay(
+                "/ledger/journal.ndjson".into(),
+                super::EdgeReplayError::MissingDeclaration(event)
+            )
+            .to_string(),
+            format!(
+                "ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+            )
+        );
+        assert_eq!(
+            LedgerError::InvalidRepositoryTrunk("empty".into()).to_string(),
+            "invalid target in the Git reference transaction: empty"
+        );
+        assert_eq!(
+            LedgerError::JournalEncoding("/ledger/journal.ndjson".into(), json()).to_string(),
+            "journal encoding failed for /ledger/journal.ndjson: denied"
+        );
+        assert_eq!(
+            LedgerError::InvalidRepoInstanceId("/ledger/repo-instance-id".into(), invalid())
+                .to_string(),
+            "invalid stored repository identity at /ledger/repo-instance-id: 00000000-0000-0000-0000-000000000000 is not a UUID-v7 identifier"
+        );
+        assert_eq!(
+            LedgerError::InvalidWorktreeId("/git/cargo-berth-worktree-id".into(), invalid())
+                .to_string(),
+            "invalid stored worktree identity at /git/cargo-berth-worktree-id: 00000000-0000-0000-0000-000000000000 is not a UUID-v7 identifier"
+        );
+        assert_eq!(
+            LedgerError::ProjectionGenerationExhausted("/ledger/reservations.json".into())
+                .to_string(),
+            "projection generation counter is exhausted for /ledger/reservations.json"
+        );
+        assert_eq!(
+            LedgerError::JournalSizeUnrepresentable("/ledger/journal.ndjson".into()).to_string(),
+            "the size of /ledger/journal.ndjson cannot be represented"
+        );
+        assert_eq!(
+            LedgerError::MutationLock(super::MutationLockError::BindNotificationSocket(
+                io::Error::other("denied")
+            ))
+            .to_string(),
+            "ledger mutation lock failed: Cannot bind the ledger mutation lock wait socket at 127.0.0.1:0: denied"
+        );
+    }
+
+    #[test]
+    fn projection_failures_keep_the_path_through_the_ledger() {
+        let path = || PathBuf::from("/ledger/reservations.json");
+        let json = || serde_json::Error::io(io::Error::other("denied"));
+        let serialized = ProjectionError::Serialization(path(), json());
+        assert_eq!(
+            serialized.to_string(),
+            "could not serialize projection at /ledger/reservations.json: denied"
+        );
+        assert_eq!(
+            LedgerError::Projection(serialized).to_string(),
+            "could not serialize projection at /ledger/reservations.json: denied"
+        );
+        for (error, expected) in [
+            (
+                ProjectionError::Deserialization(path(), json()),
+                "could not decode projection at /ledger/reservations.json: denied",
+            ),
+            (
+                ProjectionError::UnsupportedSchemaVersion(
+                    path(),
+                    crate::ids::SchemaVersion::from(3),
+                ),
+                "projection schema version 3 at /ledger/reservations.json is unsupported",
+            ),
+            (
+                ProjectionError::RepositoryIdentityMismatch(path()),
+                "projection at /ledger/reservations.json belongs to a different repository instance",
+            ),
+            (
+                ProjectionError::CacheAhead(path()),
+                "projection at /ledger/reservations.json is ahead of the journal. Run cargo-berth init --repair-projection to rebuild the cache from the journal.",
+            ),
+            (
+                ProjectionError::JournalFingerprintMismatch(path()),
+                "projection fingerprint at /ledger/reservations.json does not match the current journal",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                LedgerError::Projection(error).to_string(),
+                format!("projection validation failed: {expected}")
+            );
+        }
+    }
 
     #[test]
     fn journal_operations_name_the_path_and_cause() {
@@ -570,13 +692,12 @@ mod tests {
                 "Cannot read the projection at /ledger/file: denied",
             ),
         ] {
-            let error = LedgerError::Projection(super::ProjectionError::Io(
-                super::FileOperationError::new(
+            let error =
+                LedgerError::Projection(ProjectionError::Io(super::FileOperationError::new(
                     operation,
                     Path::new("/ledger/file"),
                     io::Error::other("denied"),
-                ),
-            ));
+                )));
             assert_eq!(error.to_string(), expected);
         }
     }

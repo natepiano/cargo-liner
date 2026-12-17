@@ -8,6 +8,7 @@ use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -71,7 +72,7 @@ pub(crate) fn execute(
                 &expected_configuration_path,
             );
         },
-        Err(error) => return error.into_output(CommandVerb::Sequence),
+        Err(error) => return error.into_output(CommandVerb::Sequence, &invocation_directory),
     };
     let output_envelope = match execute_sequence(sequence_request, recovery_command_line) {
         Ok(Enrollment::Enrolled(edge)) => {
@@ -111,14 +112,11 @@ pub(crate) fn execute(
         Err(SequenceError::Rejected(SequenceRejection::CoordinationIdentity(rejection))) => {
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Sequence, rejection)
         },
-        Err(SequenceError::Rejected(SequenceRejection::ReservationReplay(error))) => {
-            OutputEnvelope::replay_failure(CommandVerb::Sequence, &error)
+        Err(SequenceError::Rejected(SequenceRejection::ReservationReplay(path, error))) => {
+            OutputEnvelope::replay_failure(CommandVerb::Sequence, &path, &error)
         },
-        Err(SequenceError::Transaction(LedgerTransactionError::LockContention)) => {
-            OutputEnvelope::contention(
-                CommandVerb::Sequence,
-                &LedgerTransactionError::LockContention.to_string(),
-            )
+        Err(SequenceError::Transaction(error @ LedgerTransactionError::LockContention(_))) => {
+            OutputEnvelope::contention(CommandVerb::Sequence, &error.to_string())
         },
         Err(SequenceError::Transaction(LedgerTransactionError::CorrectableInput(error))) => {
             OutputEnvelope::invalid_input(CommandVerb::Sequence, &error.to_string())
@@ -169,6 +167,7 @@ fn execute_sequence(
                 Ok(reservations) => reservations,
                 Err(error) => {
                     return TransactionValidation::Reject(SequenceRejection::ReservationReplay(
+                        ledger.journal_path().to_owned(),
                         error,
                     ));
                 },
@@ -236,7 +235,7 @@ enum PreparedEdgeState {
 
 #[derive(Debug)]
 enum SequenceRejection {
-    ReservationReplay(ReservationReplayError),
+    ReservationReplay(PathBuf, ReservationReplayError),
     EdgeReplay(EdgeReplayError),
     Declaration(EdgeDeclarationRejection),
     EdgeLimitReached(u32),
@@ -270,7 +269,7 @@ impl Display for SequenceError {
 impl Display for SequenceRejection {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ReservationReplay(error) => error.fmt(formatter),
+            Self::ReservationReplay(_, error) => error.fmt(formatter),
             Self::EdgeReplay(error) => error.fmt(formatter),
             Self::Declaration(error) => error.fmt(formatter),
             Self::EdgeLimitReached(maximum) => write!(
