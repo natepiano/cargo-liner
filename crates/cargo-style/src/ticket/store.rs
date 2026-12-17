@@ -46,6 +46,9 @@ pub(super) fn write(
     }
     match action {
         "reserve-id" => reserve_id(connection),
+        "yield-path" | "yield-findings" | "refuse" | "widen" => {
+            super::edits::write(connection, action, input)
+        },
         "add" => serde_json::from_str::<TicketDraft>(input)?.insert(connection),
         "assign" | "base" | "drop" | "recover" | "reservation" => {
             super::assignment::write(connection, action, input)

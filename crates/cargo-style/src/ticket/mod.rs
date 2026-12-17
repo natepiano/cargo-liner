@@ -2,6 +2,7 @@
 
 mod assignment;
 mod create;
+mod edits;
 mod store;
 
 use std::ffi::OsString;

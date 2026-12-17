@@ -359,3 +359,118 @@ fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
     );
     Ok(())
 }
+
+fn edit_fixture(database: &Path) -> TestResult<Connection> {
+    let db = Connection::open(database)?;
+    db.execute_batch(SCHEMA)?;
+    successful(&call(database, "add", &draft())?)?;
+    successful(&call(database, "assign", &assignment("refs/heads/test"))?)?;
+    db.execute_batch(r#"
+        CREATE TABLE ticket_yields(ticket,path,recorded_at,PRIMARY KEY(ticket,path));
+        CREATE TABLE ticket_finding_yields(ticket,finding_id,reason,recorded_at,PRIMARY KEY(ticket,finding_id));
+        CREATE TABLE ticket_widened_paths(ticket,path,reason,widened_by,widened_at,PRIMARY KEY(ticket,path));
+        CREATE TABLE judgments(ticket,path);
+        CREATE TABLE bulk_refusals(finding_id,ticket,reason,at,PRIMARY KEY(finding_id,ticket));
+        CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
+        ALTER TABLE held_findings ADD COLUMN ticket TEXT DEFAULT '';
+        INSERT INTO held_findings VALUES('b','rule','b.rs','filed','proposal.md','1','',''),
+        ('c','rule','c.rs','filed','proposal.md','1','',''),('d','other','d.rs','filed','other.md','1','','');
+        INSERT INTO ticket_proposals VALUES('1','other.md');
+        UPDATE tickets SET finding_ids='["finding","b","c","d"]', rules='["rule","other"]',
+            rule_blobs='{"rule":"one","other":"two"}';
+    "#)?;
+    Ok(db)
+}
+
+fn edit(edit: Value) -> Value {
+    json!({"id":"1","revision":1,"recorded_at":"now","edit":edit,
+        "plan":json!({"base":"start","paths":[["d.rs","edit"]]}).to_string()})
+}
+
+#[test]
+fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-closure-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let mut request = edit(json!({"action":"yield-findings","named":["finding"],
+        "paths":{"finding":["x"],"b":["x","y"],"c":["y"],"d":["y"]}}));
+    assert!(!call(&path, "yield-findings", &request)?.status.success());
+    request["edit"]["paths"]["d"] = json!(["z"]);
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "yield-findings", &request)?)?["status"],
+            status
+        );
+    }
+    let result: (String, String, String, String) = db.query_row(
+        "SELECT proposal,rules,rule_blobs,finding_ids FROM tickets",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(
+        result,
+        (
+            "other.md".into(),
+            r#"["other"]"#.into(),
+            r#"{"other":"two"}"#.into(),
+            r#"["d"]"#.into()
+        )
+    );
+    let reason: String = db.query_row(
+        "SELECT reason FROM ticket_finding_yields WHERE finding_id='c'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(reason, "coupled through y");
+    Ok(())
+}
+
+#[test]
+fn ticket_edit_widen_checks_approval_and_reservation() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-widen-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let mut request = edit(
+        json!({"action":"widen","paths":["extra.rs"],"reason":"test","by":"writer","approved":false,"allowed":[]}),
+    );
+    request["plan"] = json!(r#"{"base":"start","paths":[["extra.rs","edit"]]}"#);
+    assert!(!call(&path, "widen", &request)?.status.success());
+    request["edit"]["approved"] = json!(true);
+    request["revision"] = json!(0);
+    assert!(!call(&path, "widen", &request)?.status.success());
+    request["revision"] = json!(1);
+    assert_eq!(
+        successful(&call(&path, "widen", &request)?)?["status"],
+        "applied"
+    );
+    request["edit"]["reason"] = json!("different");
+    assert!(!call(&path, "widen", &request)?.status.success());
+    let plan: String = db.query_row("SELECT plan FROM ticket_reservations", [], |r| r.get(0))?;
+    assert_eq!(request["plan"], plan);
+    Ok(())
+}
+
+#[test]
+fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-refuse-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch("INSERT INTO judgments VALUES('1','b.rs');")?;
+    let request = edit(json!({"action":"yield-path","path":"b.rs"}));
+    successful(&call(&path, "yield-path", &request)?)?;
+    let mut release = edit(
+        json!({"action":"refuse","entries":[{"identity":"c","reason":"first"},{"identity":"finding","reason":"second"}],
+        "decision_rules":{"proposal.md":"rule","other.md":"other"}}),
+    );
+    assert!(!call(&path, "refuse", &release)?.status.success());
+    release["edit"]["decision_rules"] = Value::Null;
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "refuse", &release)?)?["status"],
+            status
+        );
+    }
+    let rows:(i64,i64,String)=db.query_row("SELECT (SELECT count(*) FROM judgments),(SELECT count(*) FROM held_findings WHERE build_ticket='1'),(SELECT group_concat(finding_id) FROM (SELECT finding_id FROM bulk_refusals ORDER BY finding_id))",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    assert_eq!(rows, (0, 1, "c,finding".into()));
+    Ok(())
+}

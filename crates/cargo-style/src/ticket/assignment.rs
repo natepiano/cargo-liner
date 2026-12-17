@@ -62,7 +62,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
     }
 }
 
-fn save(db: &Connection, id: &str, plan: &str) -> Result<(), WriteError> {
+pub(super) fn save(db: &Connection, id: &str, plan: &str) -> Result<(), WriteError> {
     let value: serde_json::Value = serde_json::from_str(plan)?;
     if !value["paths"].is_array() || !value["base"].is_string() {
         return Err(Refused(format!("{id}: invalid reservation")));
@@ -144,7 +144,7 @@ fn assign(db: &Connection, request: Assignment) -> Result<Reply, WriteError> {
     Ok(Reply::Applied)
 }
 
-fn check_publication(db: &Connection, id: &str) -> Result<(), WriteError> {
+pub(super) fn check_publication(db: &Connection, id: &str) -> Result<(), WriteError> {
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.ticket_publications WHERE ticket=?)",
         [id],
