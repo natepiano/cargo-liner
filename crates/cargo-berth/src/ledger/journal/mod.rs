@@ -62,6 +62,7 @@ use crate::config::InitializationState;
 use crate::coordination_identity::CoordinationIdentityProvenance;
 use crate::edge::CycleClosingEdge;
 use crate::edge::OrderingReason;
+use crate::gate_timing::GateStep;
 use crate::ids::CoordinationRunId;
 use crate::ids::EdgeId;
 use crate::ids::EventId;
@@ -2835,6 +2836,7 @@ impl Journal {
         &self,
         replay: &mut JournalReplay,
     ) -> Result<(), JournalError> {
+        let _step = GateStep::JournalReplay.enter();
         let mut journal_file =
             fs::File::open(&self.path).map_err(FileOperationError::at(OPEN_JOURNAL, &self.path))?;
         let replayed_length = u64::from(replay.end_offset);
@@ -2977,6 +2979,7 @@ impl Journal {
             return Ok(SessionJournalAppend::Empty);
         };
 
+        let _step = GateStep::JournalWrite.enter();
         let mut journal_file =
             OpenOptions::new()
                 .append(true)

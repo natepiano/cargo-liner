@@ -6349,6 +6349,7 @@ fn hook_outer_gate_deadline_expires_while_worker_waits_on_the_mutation_lock() {
             .contains("exhausted its 10-second total deadline; no integration decision was made"),
         "{diagnostic}"
     );
+    assert!(diagnostic.contains("active=LockWait"), "{diagnostic}");
     assert!(diagnostic.contains("CARGO_BERTH_BYPASS=1"));
 }
 

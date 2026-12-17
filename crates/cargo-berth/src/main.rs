@@ -29,6 +29,7 @@ mod drift;
 mod edge;
 mod exit;
 mod gate;
+mod gate_timing;
 mod git;
 mod hook;
 mod ids;

@@ -29,6 +29,7 @@ use super::constants::OPEN_LOCK_WAIT_LOG;
 use super::constants::START_WAITER_LEDGER_MUTATION_LOCK;
 use super::constants::WRITE_LOCK_ACQUISITION_LOG;
 use super::constants::WRITE_LOCK_WAIT_LOG;
+use crate::gate_timing::GateStep;
 #[cfg(test)]
 use crate::test_work;
 #[cfg(test)]
@@ -76,6 +77,7 @@ impl MutationLock {
         lock_path: &Path,
         acquisition_timeout: Duration,
     ) -> Result<Self, MutationLockError> {
+        let _step = GateStep::LockWait.enter();
         let acquisition_timeout = constants::shortened_by_environment(
             MUTATION_LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
             acquisition_timeout,

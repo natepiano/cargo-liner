@@ -27,6 +27,7 @@ use crate::edge::IntegrationConstraintProjection;
 use crate::edge::IntegrationHold;
 use crate::edge::IntegrationReservationFacts;
 use crate::edge::IntegrationSubject;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::GitError;
 use crate::git::IntegrationProofRef;
@@ -163,6 +164,7 @@ pub(super) fn hook_move_integration(
     repository_trunk: &IntegrationTarget,
     purpose: &GatePurpose,
 ) -> Result<HookMoveIntegration, GitError> {
+    let _step = GateStep::Reconciliation.enter();
     if !matches!(purpose, GatePurpose::Hook { .. }) || &update.target != repository_trunk {
         return Ok(HookMoveIntegration::SubjectToGatePolicy);
     }
@@ -412,6 +414,7 @@ fn update_history_is_complete(
     repository: &RepositorySnapshot,
     update: &ProposedTargetMove,
 ) -> bool {
+    let _step = GateStep::Reconciliation.enter();
     let root = repository.repository_root();
     match &update.previous {
         PreviousTargetTip::Existing(previous) => {
@@ -430,6 +433,7 @@ pub(super) fn prepare_gate_reconciliation(
     proposed_target_move: &ProposedTargetMove,
     gate_reconciliation_purpose: GateReconciliationPurpose,
 ) -> Result<GateReconciliation, GateTransactionRejection> {
+    let _step = GateStep::Reconciliation.enter();
     let rewrite_preflight = reconcile::prepare_rewrite_reconciliation(
         generation_bound_reconciliation.repository(),
         ledger,
@@ -597,6 +601,7 @@ pub(super) fn newly_reachable_commits(
     repository_root: &Path,
     proposed_target_move: &ProposedTargetMove,
 ) -> Result<Vec<GitObjectId>, GitError> {
+    let _step = GateStep::Reconciliation.enter();
     match &proposed_target_move.previous {
         PreviousTargetTip::Existing(previous) => {
             git::newly_reachable_commits(repository_root, previous, &proposed_target_move.proposed)

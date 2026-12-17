@@ -69,6 +69,7 @@ use crate::edge::CycleFreeOrderingOperation;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingDeclarationError;
 use crate::edge::OrderingGraph;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
@@ -853,7 +854,10 @@ impl Ledger {
         let repo_instance_id = self.repository_identity()?;
         retry_concurrent_projection_publication(|| {
             let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+            let replay_step = GateStep::JournalReplay.enter();
             let (replay, source) = checkpoint.replay_reservations(&self.paths.journal)?;
+            drop(replay_step);
+            let _validation = GateStep::Validation.enter();
             self.validate_replay_source(&source, replay.core.end_offset)?;
             identity::validate_repositories(repo_instance_id, &replay.core.repositories)?;
             projection::read_validated_at(
@@ -902,6 +906,7 @@ impl Ledger {
         &self,
         repo_instance_id: RepoInstanceId,
     ) -> Result<RetainedPreparation, LedgerError> {
+        let _step = GateStep::JournalReplay.enter();
         match self.take_retained_preparation() {
             Some(RetainedPreparation::Complete(mut prepared)) => {
                 self.refresh_preparation(repo_instance_id, &mut prepared)?;
@@ -949,6 +954,7 @@ impl Ledger {
         repo_instance_id: RepoInstanceId,
         preparation: DeferredPreparation,
     ) -> Result<JournalPreparation, LedgerError> {
+        let _step = GateStep::JournalReplay.enter();
         let DeferredPreparation {
             deferred,
             source,
@@ -1722,6 +1728,7 @@ impl Ledger {
         body: impl FnOnce(&mut LedgerTransaction) -> Concluded,
         finish: impl FnOnce(Concluded, ReplayedLedgerState<'_>) -> Output,
     ) -> Output {
+        let _validation = GateStep::Validation.enter();
         let concluded = body(&mut transaction);
         let LedgerTransaction {
             _lock: lock,
@@ -1782,6 +1789,7 @@ impl Ledger {
         self.require_existing()?;
         let repo_instance_id = self.repository_identity()?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
+        let _validation = GateStep::Validation.enter();
         let journal_preparation = match self.take_retained_preparation() {
             Some(RetainedPreparation::Complete(preparation)) => preparation,
             Some(RetainedPreparation::Deferred(preparation)) => {
@@ -1864,6 +1872,7 @@ impl Ledger {
         repo_instance_id: RepoInstanceId,
         preparation: &mut JournalPreparation,
     ) -> Result<(), LedgerError> {
+        let _step = GateStep::JournalReplay.enter();
         if preparation.repo_instance_id == repo_instance_id
             && Journal::advance_read_only_tail(
                 &self.paths.journal,
@@ -1889,6 +1898,7 @@ impl Ledger {
         &self,
         repo_instance_id: RepoInstanceId,
     ) -> Result<JournalPreparation, LedgerError> {
+        let _step = GateStep::JournalReplay.enter();
         retry_concurrent_projection_publication(|| {
             let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
             let (replay, source) = checkpoint.replay_journal(&self.paths.journal)?;
@@ -2120,6 +2130,7 @@ impl LedgerTransaction {
     }
 
     fn publish(&self, paths: &LedgerPaths) -> Result<(), LedgerError> {
+        let _step = GateStep::ProjectionPublication.enter();
         self.gate_policy.publish_projection(
             paths,
             self.repo_instance_id,

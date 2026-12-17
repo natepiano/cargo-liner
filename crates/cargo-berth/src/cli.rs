@@ -64,6 +64,8 @@ use crate::gate::TrunkReferencePresence;
 use crate::gate::install::ManagedHookActivationOutcome;
 use crate::gate::install::ManagedHookInactivity;
 use crate::gate::permit::EnvironmentBypassRetentionOutcome;
+use crate::gate_timing;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::LocalBranchRenameTargetResolution;
 use crate::git::ReferenceLookup;
@@ -2097,6 +2099,7 @@ fn run_reference_transaction(
     }
     let gate_deadline = GateDeadline::from_environment();
     let started_at = std::time::Instant::now();
+    gate_timing::start(started_at);
     let transaction = match read_reference_transaction(phase) {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -2110,6 +2113,7 @@ fn run_reference_transaction(
             .into();
         },
     };
+    let _discovery = GateStep::Discovery.enter();
     let managed_trunk_deletion = transaction.managed_trunk_deletion(&trunk_reference);
     let invocation_directory = match env::current_dir() {
         Ok(invocation_directory) => invocation_directory,
@@ -2158,8 +2162,9 @@ fn run_reference_transaction(
             Ok(GateWorkerEvent::Decided(Err(error))) => return reference_transaction_error(&error),
             Err(RecvTimeoutError::Timeout) => {
                 write_reference_transaction_diagnostic(format_args!(
-                    "{}",
-                    gate_total_deadline_diagnostic()
+                    "{}\n{}",
+                    gate_total_deadline_diagnostic(),
+                    gate_timing::report()
                 ));
                 return BerthExit::BlockedByContention.into();
             },
@@ -2567,8 +2572,9 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         },
         GateError::Transaction(LedgerTransactionError::LockContention(path)) => {
             write_reference_transaction_diagnostic(format_args!(
-                "{}",
-                gate_lock_deadline_diagnostic(path)
+                "{}\n{}",
+                gate_lock_deadline_diagnostic(path),
+                gate_timing::report()
             ));
             BerthExit::BlockedByContention.into()
         },
