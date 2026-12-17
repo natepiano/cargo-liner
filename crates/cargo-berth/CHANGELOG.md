@@ -43,6 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
 - Checkpoint, recovery, and forced integration refusals now name the failed
   operation and its inputs in the JSON `message` value. Reconciliation and
   resnapshot report failed evidence reads on stderr. Git diagnostics redact each
