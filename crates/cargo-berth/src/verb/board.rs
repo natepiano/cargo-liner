@@ -238,6 +238,7 @@ fn execute_complete_board(
                                 board,
                                 &alert_routing,
                                 rendering,
+                                invocation_directory,
                                 &failure.to_string(),
                             ),
                         )
@@ -245,6 +246,7 @@ fn execute_complete_board(
                     Err(BoardTerminalViewRunFailure::AfterOpening(failure)) => {
                         BoardDisplayOutcome::TerminalFailedAfterOpening(
                             OutputEnvelope::terminal_view_failed_after_board_opened(
+                                invocation_directory,
                                 &failure.to_string(),
                             )
                             .with_retention_maintenance(&source.maintenance.pending)

@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::Path;
 
 use super::identity::DriftActingIdentity;
 use super::identity::DriftActingRun;
@@ -270,6 +271,18 @@ pub(super) enum DriftSelectionError {
         run:            CoordinationRunId,
         worktree:       WorktreeId,
     },
+}
+
+impl DriftSelectionError {
+    pub(super) fn diagnostic(&self, root: &Path) -> String {
+        match self {
+            Self::NoPostCommitCandidate | Self::UnidentifiedActingRun => format!(
+                "Cannot select a reservation for drift in {}: {self}",
+                root.display()
+            ),
+            _ => self.to_string(),
+        }
+    }
 }
 
 impl Display for DriftSelectionError {

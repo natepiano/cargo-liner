@@ -199,6 +199,7 @@ pub(crate) fn execute(
         acquire(claim_request, recovery_command_line, &mut capacity_recovery),
         reservation_selection,
         &answer_recovery,
+        &invocation_directory,
     ));
     capacity_recovery.into_output(output)
 }
@@ -208,6 +209,7 @@ fn claim_acquisition_output(
     outcome: Result<Enrollment<ClaimExecution>, ClaimError>,
     reservation_selection: ClaimReservationSelection,
     answer_recovery: &ClaimRecoveryCommand,
+    directory: &Path,
 ) -> OutputEnvelope {
     match outcome {
         Ok(Enrollment::Enrolled(ClaimExecution::Selected {
@@ -284,10 +286,10 @@ fn claim_acquisition_output(
             )
         },
         Ok(Enrollment::Enrolled(ClaimExecution::ReservationLimitReached(maximum))) => {
-            OutputEnvelope::reservation_limit_reached(maximum)
+            OutputEnvelope::reservation_limit_reached(maximum, directory)
         },
         Ok(Enrollment::Enrolled(ClaimExecution::OrderingEdgeLimitReached(maximum))) => {
-            OutputEnvelope::claim_ordering_edge_limit_reached(maximum)
+            OutputEnvelope::claim_ordering_edge_limit_reached(maximum, directory)
         },
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,

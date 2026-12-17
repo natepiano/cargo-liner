@@ -2075,9 +2075,10 @@ fn gate_total_deadline_diagnostic() -> String {
     )
 }
 
-fn gate_rewrite_diagnostic(id: ReservationId) -> String {
+fn gate_rewrite_diagnostic(directory: &Path, id: ReservationId) -> String {
     format!(
-        "cargo-berth trunk gate: {} Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate at {}: {} Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        directory.display(),
         GateError::RewriteSubjectChanged(id)
     )
 }
@@ -2160,7 +2161,9 @@ fn run_reference_transaction(
                 }
             },
             Ok(GateWorkerEvent::Decided(Ok(results))) => break results,
-            Ok(GateWorkerEvent::Decided(Err(error))) => return reference_transaction_error(&error),
+            Ok(GateWorkerEvent::Decided(Err(error))) => {
+                return reference_transaction_error(&invocation_directory, &error);
+            },
             Err(RecvTimeoutError::Timeout) => {
                 write_reference_transaction_diagnostic(format_args!(
                     "{}\n{}",
@@ -2566,7 +2569,21 @@ fn observe_only_gate_line(target: &IntegrationTarget, held_reservations: usize) 
     )
 }
 
-fn reference_transaction_error(error: &GateError) -> ExitCode {
+fn gate_input_diagnostic(directory: &Path, error: &GateError) -> String {
+    format!(
+        "cargo-berth trunk gate at {} rejected invalid input: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1.",
+        directory.display()
+    )
+}
+
+fn gate_safety_diagnostic(directory: &Path, error: &GateError) -> String {
+    format!(
+        "cargo-berth trunk gate at {} could not prove this integration safe: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1.",
+        directory.display()
+    )
+}
+
+fn reference_transaction_error(directory: &Path, error: &GateError) -> ExitCode {
     match error {
         GateError::Config(_) => {
             write_reference_transaction_diagnostic(format_args!(
@@ -2585,7 +2602,7 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         GateError::RewriteSubjectChanged(id) => {
             write_reference_transaction_diagnostic(format_args!(
                 "{}",
-                gate_rewrite_diagnostic(*id)
+                gate_rewrite_diagnostic(directory, *id)
             ));
             BerthExit::BlockedByContention.into()
         },
@@ -2609,7 +2626,8 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         | GateError::NoHoldToForce(_)
         | GateError::Transaction(LedgerTransactionError::CorrectableInput(_)) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate rejected invalid input: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+                "{}",
+                gate_input_diagnostic(directory, error)
             ));
             BerthExit::UsageError.into()
         },
@@ -2625,7 +2643,8 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         | GateError::Git(_)
         | GateError::PermitReplay(_) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate could not prove this integration safe: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+                "{}",
+                gate_safety_diagnostic(directory, error)
             ));
             BerthExit::LedgerUnreadable.into()
         },
@@ -2804,8 +2823,11 @@ mod tests {
     use crate::answer::SequencedBlocker;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
+    use crate::gate::GateError;
     use crate::gate::install::ManagedHookInactivity;
     use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
+    use crate::ledger::LedgerError;
     use crate::ledger::MUTATING_VERB_CONTENTION_TOLERANCE;
     use crate::ledger::OrderingDirection;
     use crate::output;
@@ -3085,11 +3107,46 @@ mod tests {
         );
         let id = ReservationId::new();
         assert_eq!(
-            gate_rewrite_diagnostic(id),
+            gate_rewrite_diagnostic(Path::new("/repo"), id),
             format!(
-                "cargo-berth trunk gate: Reservation {id} changed during rewrite acceptance. No integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
+                "cargo-berth trunk gate at /repo: Reservation {id} changed during rewrite acceptance. No integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
             )
         );
+    }
+
+    #[test]
+    fn gate_refusals_name_the_invocation_directory() -> Result<(), Box<dyn std::error::Error>> {
+        let root = Path::new("/repo");
+        let id = ReservationId::new();
+        for (error, reason) in [
+            (GateError::ReservationNotEntering(id), format!("reservation {id} is not newly reachable in the proposed target update")),
+            (GateError::NoHoldToForce(id), format!("reservation {id} has no integration hold to force")),
+            (GateError::MultipleGatedReferences(vec!["refs/heads/main".parse()?, "refs/heads/next".parse()?]), "one transaction would move multiple gated refs (refs/heads/main, refs/heads/next); move them one at a time".to_owned()),
+        ] {
+            assert_eq!(super::gate_input_diagnostic(root, &error), format!("cargo-berth trunk gate at /repo rejected invalid input: {reason}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."));
+        }
+        for (error, reason) in [
+            (
+                GateError::UnsupportedSymbolicTargetUpdate(
+                    IntegrationTarget::from_branch_argument("main")?,
+                ),
+                "target main received a symbolic-ref update instead of a commit update",
+            ),
+            (
+                GateError::Ledger(LedgerError::InvalidRepositoryTrunk(
+                    "target `refs/tags/v1` is not a local branch".into(),
+                )),
+                "invalid target in the Git reference transaction: target `refs/tags/v1` is not a local branch",
+            ),
+        ] {
+            assert_eq!(
+                super::gate_safety_diagnostic(root, &error),
+                format!(
+                    "cargo-berth trunk gate at /repo could not prove this integration safe: {reason}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+                )
+            );
+        }
+        Ok(())
     }
 
     #[test]

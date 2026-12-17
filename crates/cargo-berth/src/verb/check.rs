@@ -394,7 +394,7 @@ fn render_acquisition(
             OutputEnvelope::blocked_check(scopes, conflicts, approver)
         },
         Ok(Enrollment::Enrolled(FirstTouchClaimExecution::ReservationLimitReached(maximum))) => {
-            OutputEnvelope::check_reservation_limit_reached(maximum)
+            OutputEnvelope::check_reservation_limit_reached(maximum, ledger.journal_path())
         },
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
@@ -1154,8 +1154,9 @@ mod cost_tests {
                     UNRESERVED_PATH,
                     CheckReservationSelection::SessionMappingOrSingleActive,
                 )?)?;
-                let expected =
-                    serde_json::to_value(OutputEnvelope::check_reservation_limit_reached(1))?;
+                let expected = serde_json::to_value(
+                    OutputEnvelope::check_reservation_limit_reached(1, ledger.journal_path()),
+                )?;
                 assert_eq!(edit["status"], expected["status"], "{edit}");
                 assert_eq!(
                     edit["payload"]["data"], expected["payload"]["data"],

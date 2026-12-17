@@ -1,6 +1,7 @@
 //! Enrollment of existing work into the shared reservation journal.
 
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -212,7 +213,7 @@ pub(crate) fn enroll_worktrees(
             report.failures.push(failure(
                 context.repository_root(),
                 WorktreeEnrollmentFailureReason::GitFailure,
-                format!("git worktree list --porcelain: {error}"),
+                EnrollmentRead::Registry.diagnostic(&error),
             ));
             report.overlaps = unresolved_enrollment_overlaps(&events);
             return Ok(report);
@@ -309,7 +310,7 @@ fn observe_footprint(
         failure(
             root,
             WorktreeEnrollmentFailureReason::GitFailure,
-            format!("git symbolic-ref HEAD: {error}"),
+            EnrollmentRead::Attachment.diagnostic(&error),
         )
     })?;
     let (target, trunk) = read_enrollment_target(&snapshot, &attachment, repository_trunk)?;
@@ -365,7 +366,7 @@ fn observe_target_footprint(
             failure(
                 root,
                 WorktreeEnrollmentFailureReason::GitFailure,
-                format!("git merge-tree {trunk} {head}: {error}"),
+                comparison_diagnostic(&trunk, &head, &error),
             )
         })?;
     let working_tree =
@@ -373,7 +374,7 @@ fn observe_target_footprint(
             failure(
                 root,
                 WorktreeEnrollmentFailureReason::GitFailure,
-                format!("git status --porcelain: {error}"),
+                EnrollmentRead::Status.diagnostic(&error),
             )
         })?;
     let paths = committed
@@ -560,6 +561,31 @@ fn resolution_failure(root: &Path, reference: &str, error: &GitError) -> Worktre
     )
 }
 
+enum EnrollmentRead {
+    Registry,
+    Attachment,
+    Status,
+}
+
+impl EnrollmentRead {
+    fn diagnostic(self, error: &dyn Display) -> String {
+        let subject = match self {
+            Self::Registry => "the registered worktrees",
+            Self::Attachment => "the HEAD attachment",
+            Self::Status => "the working tree status",
+        };
+        format!("Cannot read {subject}: {error}")
+    }
+}
+
+fn comparison_diagnostic(first: &GitObjectId, second: &GitObjectId, error: &dyn Display) -> String {
+    format!("Cannot compare {first} and {second}: {error}")
+}
+
+fn merge_base_diagnostic(trunk: &GitObjectId, head: &GitObjectId, error: &dyn Display) -> String {
+    format!("Cannot find the merge base of {trunk} and {head}: {error}")
+}
+
 fn observe_merge_base(
     root: &Path,
     trunk: &GitObjectId,
@@ -574,15 +600,17 @@ fn observe_merge_base(
             failure(
                 root,
                 WorktreeEnrollmentFailureReason::GitFailure,
-                error.to_string(),
+                merge_base_diagnostic(trunk, head, &error),
             )
         },
     )?;
-    enrollment_merge_base(root, reply)
+    enrollment_merge_base(root, trunk, head, reply)
 }
 
 fn enrollment_merge_base(
     root: &Path,
+    trunk: &GitObjectId,
+    head: &GitObjectId,
     reply: GitReply,
 ) -> Result<GitObjectId, WorktreeEnrollmentFailure> {
     let GitReply { source, output } = reply;
@@ -594,7 +622,7 @@ fn enrollment_merge_base(
                 failure(
                     root,
                     WorktreeEnrollmentFailureReason::GitFailure,
-                    format!("{source}: {error}"),
+                    merge_base_diagnostic(trunk, head, &format_args!("{source}: {error}")),
                 )
             });
     }
@@ -604,10 +632,17 @@ fn enrollment_merge_base(
         WorktreeEnrollmentFailureReason::GitFailure
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = match stderr.trim() {
+        "" if reason == WorktreeEnrollmentFailureReason::NoMergeBase => {
+            "no common ancestor".to_owned()
+        },
+        "" => format!("command failed with {}", output.status),
+        message => git::bounded_git_stderr(message).into_owned(),
+    };
     Err(failure(
         root,
         reason,
-        format!("{source}: {}", git::bounded_git_stderr(stderr.trim())),
+        merge_base_diagnostic(trunk, head, &format_args!("{source}: {detail}")),
     ))
 }
 
@@ -665,7 +700,7 @@ fn remaining_work(
             failure(
                 worktree.context.repository_root(),
                 WorktreeEnrollmentFailureReason::GitFailure,
-                format!("git merge-tree {other_head} {}: {error}", worktree.head),
+                comparison_diagnostic(other_head, &worktree.head, &error),
             )
         })?;
     paths.extend(worktree.working_tree.tracked_paths.iter().cloned());
@@ -861,6 +896,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use super::EnrollmentRead;
     use super::WorktreeEnrollmentFailureReason;
     use super::check_enrollment_operation;
     use crate::git;
@@ -878,18 +914,60 @@ mod tests {
             super::resolution_failure(root, "main", &error).diagnostic,
             "Cannot resolve main for enrollment: git cat-file at /repo failed: denied"
         );
-        for (code, expected) in [
-            (1, "git merge-base at /repo: denied"),
+        let trunk = "a".repeat(40).parse()?;
+        let head = "b".repeat(40).parse()?;
+        assert_eq!(
+            EnrollmentRead::Registry.diagnostic(&error),
+            "Cannot read the registered worktrees: git cat-file at /repo failed: denied"
+        );
+        assert_eq!(
+            EnrollmentRead::Attachment.diagnostic(&error),
+            "Cannot read the HEAD attachment: git cat-file at /repo failed: denied"
+        );
+        assert_eq!(
+            EnrollmentRead::Status.diagnostic(&error),
+            "Cannot read the working tree status: git cat-file at /repo failed: denied"
+        );
+        assert_eq!(
+            super::comparison_diagnostic(&trunk, &head, &error),
+            format!("Cannot compare {trunk} and {head}: git cat-file at /repo failed: denied")
+        );
+        assert_eq!(
+            super::merge_base_diagnostic(&trunk, &head, &error),
+            format!(
+                "Cannot find the merge base of {trunk} and {head}: git cat-file at /repo failed: denied"
+            )
+        );
+        let silent = git::command_fixture(root, "merge-base", 128, b"", b"")?;
+        let status = silent.output.status;
+        let failure = super::enrollment_merge_base(root, &trunk, &head, silent)
+            .err()
+            .ok_or("expected a silent failure")?;
+        assert_eq!(
+            failure.diagnostic,
+            format!(
+                "Cannot find the merge base of {trunk} and {head}: git merge-base at /repo: command failed with {status}"
+            )
+        );
+        for (code, stderr, expected) in [
+            (1, "denied", "denied"),
+            (1, "  ", "no common ancestor"),
             (
                 0,
-                "git merge-base at /repo: invalid lowercase full git object identifier: bad",
+                "denied",
+                "invalid lowercase full git object identifier: bad",
             ),
         ] {
-            let reply = git::command_fixture(root, "merge-base", code, b"bad", b"denied")?;
-            let failure = super::enrollment_merge_base(root, reply)
+            let reply = git::command_fixture(root, "merge-base", code, b"bad", stderr.as_bytes())?;
+            let failure = super::enrollment_merge_base(root, &trunk, &head, reply)
                 .err()
                 .ok_or("expected a merge failure")?;
-            assert_eq!(failure.diagnostic, expected);
+            assert_eq!(
+                failure.diagnostic,
+                format!(
+                    "Cannot find the merge base of {trunk} and {head}: git merge-base at /repo: {expected}"
+                )
+            );
         }
         Ok(())
     }
