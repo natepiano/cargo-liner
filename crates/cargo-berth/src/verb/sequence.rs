@@ -19,7 +19,6 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::EdgeDeclarationRejection;
-use crate::edge::EdgeReplayError;
 use crate::edge::OrderingEdge;
 use crate::edge::OrderingReason;
 use crate::edge::PreparedOrderingEdge;
@@ -72,7 +71,7 @@ pub(crate) fn execute(
                 &expected_configuration_path,
             );
         },
-        Err(error) => return error.into_output(CommandVerb::Sequence, &invocation_directory),
+        Err(error) => return error.into_output(CommandVerb::Sequence),
     };
     let output_envelope = match execute_sequence(sequence_request, recovery_command_line) {
         Ok(Enrollment::Enrolled(edge)) => {
@@ -189,7 +188,9 @@ fn execute_sequence(
             let ordering_graph = match state.ordering_graph() {
                 Ok(ordering_graph) => ordering_graph,
                 Err(error) => {
-                    return TransactionValidation::Reject(SequenceRejection::EdgeReplay(error));
+                    return TransactionValidation::Reject(SequenceRejection::Ledger(
+                        LedgerError::OrderingReplay(ledger.journal_path().to_owned(), error),
+                    ));
                 },
             };
             let edge = match ordering_graph.prepare_edge(
@@ -220,7 +221,9 @@ fn execute_sequence(
     match outcome {
         LedgerTransactionOutcome::Appended { event, .. } => {
             let PreparedEdgeState::Prepared(edge) = prepared_edge.into_inner() else {
-                return Err(SequenceError::MissingPreparedEdge);
+                return Err(SequenceError::MissingPreparedEdge(
+                    ledger.journal_path().to_owned(),
+                ));
             };
             Ok(Enrollment::Enrolled(edge.into_edge(event.event_id())))
         },
@@ -236,7 +239,7 @@ enum PreparedEdgeState {
 #[derive(Debug)]
 enum SequenceRejection {
     ReservationReplay(PathBuf, ReservationReplayError),
-    EdgeReplay(EdgeReplayError),
+
     Declaration(EdgeDeclarationRejection),
     EdgeLimitReached(u32),
     CoordinationIdentity(CoordinationIdentityRejection),
@@ -249,7 +252,7 @@ enum SequenceError {
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
     Rejected(SequenceRejection),
-    MissingPreparedEdge,
+    MissingPreparedEdge(PathBuf),
 }
 
 impl Display for SequenceError {
@@ -259,8 +262,12 @@ impl Display for SequenceError {
             Self::Ledger(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
             Self::Rejected(rejection) => rejection.fmt(formatter),
-            Self::MissingPreparedEdge => {
-                formatter.write_str("the appended sequence operation lost its prepared edge")
+            Self::MissingPreparedEdge(path) => {
+                write!(
+                    formatter,
+                    "the sequence operation appended to {} lost its prepared edge",
+                    path.display()
+                )
             },
         }
     }
@@ -270,7 +277,6 @@ impl Display for SequenceRejection {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::ReservationReplay(_, error) => error.fmt(formatter),
-            Self::EdgeReplay(error) => error.fmt(formatter),
             Self::Declaration(error) => error.fmt(formatter),
             Self::EdgeLimitReached(maximum) => write!(
                 formatter,
@@ -304,10 +310,27 @@ mod tests {
 
     use super::SequenceError;
     use super::SequenceRejection;
+    use crate::edge::EdgeReplayError;
     use crate::ledger::LedgerError;
 
     #[test]
     fn sequence_names_the_invalid_root_and_the_path_requirements() {
+        assert_eq!(
+            SequenceError::MissingPreparedEdge("/repo/journal".into()).to_string(),
+            "the sequence operation appended to /repo/journal lost its prepared edge"
+        );
+        let event = crate::ids::EventId::new();
+        let rejection =
+            SequenceError::Rejected(SequenceRejection::Ledger(LedgerError::OrderingReplay(
+                "/ledger/journal.ndjson".into(),
+                EdgeReplayError::MissingDeclaration(event),
+            )));
+        assert_eq!(
+            rejection.to_string(),
+            format!(
+                "ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+            )
+        );
         let path = PathBuf::from(OsStr::from_bytes(b"/repo/w\xff"));
         let error = SequenceError::Rejected(SequenceRejection::Ledger(
             LedgerError::InvalidCanonicalWorktreeRoot(path),

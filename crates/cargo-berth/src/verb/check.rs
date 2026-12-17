@@ -208,7 +208,7 @@ fn execute_with_capacity_recovery(
                 recovery_command_line,
                 capacity_recovery,
             );
-            if !matches!(acquisition, Err(ClaimError::FullReconciliationRequired)) {
+            if !matches!(acquisition, Err(ClaimError::FullReconciliationRequired(_))) {
                 return render_acquisition(
                     acquisition,
                     first_decision.approver,
@@ -280,7 +280,7 @@ fn reconcile_and_retry(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path);
         },
-        Err(error) => return error.into_output(CommandVerb::Check, repository.repository_root()),
+        Err(error) => return error.into_output(CommandVerb::Check),
     };
     let retried_decision = match decide(
         ledger,
@@ -394,7 +394,7 @@ fn render_acquisition(
             OutputEnvelope::blocked_check(scopes, conflicts, approver)
         },
         Ok(Enrollment::Enrolled(FirstTouchClaimExecution::ReservationLimitReached(maximum))) => {
-            OutputEnvelope::check_reservation_limit_reached(maximum)
+            OutputEnvelope::check_reservation_limit_reached(maximum, ledger.journal_path())
         },
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
@@ -1154,8 +1154,9 @@ mod cost_tests {
                     UNRESERVED_PATH,
                     CheckReservationSelection::SessionMappingOrSingleActive,
                 )?)?;
-                let expected =
-                    serde_json::to_value(OutputEnvelope::check_reservation_limit_reached(1))?;
+                let expected = serde_json::to_value(
+                    OutputEnvelope::check_reservation_limit_reached(1, ledger.journal_path()),
+                )?;
                 assert_eq!(edit["status"], expected["status"], "{edit}");
                 assert_eq!(
                     edit["payload"]["data"], expected["payload"]["data"],

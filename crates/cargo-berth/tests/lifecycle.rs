@@ -1189,8 +1189,14 @@ fn failed_reference_query_is_not_reported_as_a_missing_trunk() {
     assert_eq!(envelope["status"], "ledger_unreadable");
     assert!(
         envelope["message"].as_str().is_some_and(|message| {
-            message.contains("git rev-parse failed")
-                && message.contains(REFERENCE_FAILURE_DIAGNOSTIC)
+            message.contains(&format!(
+                "git rev-parse at {} failed",
+                repository
+                    .path()
+                    .canonicalize()
+                    .expect("repository root")
+                    .display()
+            )) && message.contains(REFERENCE_FAILURE_DIAGNOSTIC)
                 && !message.contains("does not exist")
         }),
         "reference query failure lost its diagnostic: {envelope}"
@@ -5963,7 +5969,11 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list exited 128: fatal: fixture revision walk failed. The reservation remains active."
+                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active.",
+                repo.recorded_lane(CHECKPOINT_LANE)
+                    .canonicalize()
+                    .expect("checkout root")
+                    .display()
             ),
         );
         assert_no_checkpoint_or_release_after(root, events_before);
@@ -5985,7 +5995,11 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the merge history of {tip} ^{start} ^{trunk} for reservation {id}: git rev-list exited 128. The reservation remains active."
+                "Cannot read the merge history of {tip} ^{start} ^{trunk} for reservation {id}: git rev-list at {} exited 128. The reservation remains active.",
+                repo.recorded_lane(CHECKPOINT_LANE)
+                    .canonicalize()
+                    .expect("checkout root")
+                    .display()
             ),
         );
         assert_no_checkpoint_or_release_after(root, events_before);
@@ -6065,7 +6079,12 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the merge bases of {tip} and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name {missing}. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+                "Cannot read the merge bases of {tip} and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base at {} exited 128: fatal: Not a valid commit name {missing}. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`.",
+                fixture
+                    .outsider
+                    .canonicalize()
+                    .expect("checkout root")
+                    .display()
             ),
         );
         assert_no_checkpoint_or_release_after(root, events_before);
@@ -6216,7 +6235,8 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the kept commit {kept_tip} for reservation {id}: git commit expression \"{kept_tip}\" does not resolve. The reservation remains active."
+                "Cannot read the kept commit {kept_tip} for reservation {id}: Commit lookup at {}: expression \"{kept_tip}\" does not resolve. The reservation remains active.",
+                holder.canonicalize().expect("checkout root").display()
             ),
         );
         assert_no_checkpoint_or_release_after(repo.root(), events_before);

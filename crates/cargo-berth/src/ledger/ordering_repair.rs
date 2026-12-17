@@ -60,7 +60,7 @@ pub(super) fn repair(
         .map_err(LedgerError::from)?;
     let journal = Journal::open_existing(&paths.journal).map_err(LedgerError::from)?;
     let mut replay = Journal::replay_read_only(&paths.journal).map_err(LedgerError::from)?;
-    identity::validate_journal_repository(actor.repository, &replay)?;
+    identity::validate_journal_repository(&paths.journal, actor.repository, &replay)?;
     replay
         .reservations
         .as_ref()

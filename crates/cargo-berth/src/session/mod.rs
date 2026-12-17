@@ -539,7 +539,10 @@ impl SessionIdentityStore {
 pub(crate) enum SessionIdentityStoreError {
     File(FileOperationError),
     /// The current session no longer selects the reservation proven by the check.
-    SelectionChanged,
+    SelectionChanged {
+        mapping:     PathBuf,
+        reservation: ReservationId,
+    },
 }
 
 /// A harness session id was empty, too long, or contained a control character.
@@ -703,7 +706,10 @@ pub(crate) fn republish_current_selection(
         let store: SessionIdentityStore = serde_json::from_slice(&bytes)
             .map_err(|error| SessionIdentityStoreError::decode(&mapping_path, error))?;
         if store.identities.get(&harness_session_id) != Some(&identity) {
-            return Err(SessionIdentityStoreError::SelectionChanged);
+            return Err(SessionIdentityStoreError::SelectionChanged {
+                mapping:     mapping_path,
+                reservation: identity.reservation_id,
+            });
         }
         publication.replace(&mapping_path, &bytes)
     })();
@@ -1373,9 +1379,14 @@ impl Display for SessionIdentityStoreError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::File(error) => Display::fmt(error, formatter),
-            Self::SelectionChanged => {
-                formatter.write_str("the harness session no longer selects this reservation")
-            },
+            Self::SelectionChanged {
+                mapping,
+                reservation,
+            } => write!(
+                formatter,
+                "the harness session in {} no longer selects reservation {reservation}",
+                mapping.display()
+            ),
         }
     }
 }
@@ -1397,6 +1408,23 @@ mod mapping_error_tests {
     use super::SessionIdentityStore;
     use super::SessionIdentityStoreError;
     use super::identity_mapping_path;
+    use crate::ids::ReservationId;
+
+    #[test]
+    fn changed_selection_names_the_mapping_and_reservation() {
+        let reservation = ReservationId::new();
+        let error = SessionIdentityStoreError::SelectionChanged {
+            mapping: "/ledger/session-identities.json".into(),
+            reservation,
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the harness session in /ledger/session-identities.json no longer selects reservation {reservation}"
+            )
+        );
+    }
+
     #[test]
     fn lock_and_journal_failures_name_the_file() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;

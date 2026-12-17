@@ -164,6 +164,7 @@ impl CallerJournalInput<'_> {
             .len();
         if bytes > MAXIMUM_JOURNAL_RECORD_BYTES {
             return Err(JournalAppendError::RecordTooLarge {
+                path: path.to_owned(),
                 bytes,
                 ceiling: RecordCeiling::Declared,
             });
@@ -221,6 +222,7 @@ impl DerivedJournalRecord {
         bytes.push(b'\n');
         if bytes.len() > MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES {
             return Err(JournalAppendError::RecordTooLarge {
+                path:    path.to_owned(),
                 bytes:   bytes.len(),
                 ceiling: RecordCeiling::Derived,
             });

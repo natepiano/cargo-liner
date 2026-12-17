@@ -44,6 +44,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
+
+- Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.
+  Release messages describe the outcome.
+  Commit and reference lookups name the directory. Checkpoint command failures include the Git command and its directory.
+  Replay hooks identify the journal, reason and subject.
+
 - Checkpoint, recovery, and forced integration refusals now name the failed
   operation and its inputs in the JSON `message` value. Reconciliation and
   resnapshot report failed evidence reads on stderr. Git diagnostics redact each
@@ -111,7 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Ledger failures identify the journal, projection or lock file. Drift errors from `GitOperation` name the failed step. List 2783 remains open.
+- Ledger failures identify the journal, projection or lock file. Drift errors from `GitOperation` name the failed step.
 - When reservation replay fails for a new batch, cargo-berth protects each new HEAD before it appends the batch. A failed reference write stops the append.
 
 - When Git cannot read the merge bases, `release` identifies the requesting

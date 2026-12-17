@@ -2767,6 +2767,7 @@ impl PreparedJournalAppend {
 }
 
 impl Journal {
+    pub(super) fn path(&self) -> &Path { &self.path }
     /// Open the append-only journal, creating its empty file when initialization needs it.
     pub(super) fn open_or_create(path: &Path) -> Result<(Self, InitializationState), JournalError> {
         let initialization_state = if path.exists() {
@@ -3360,6 +3361,7 @@ pub(super) enum JournalAppendError {
     Serialization(PathBuf, serde_json::Error),
     /// The proposed fact exceeds the bounded record format.
     RecordTooLarge {
+        path:    PathBuf,
         /// The serialized record length, including its newline.
         bytes:   usize,
         /// Which limit was exceeded, and so whether any caller can correct it.
@@ -3378,10 +3380,15 @@ impl Display for JournalAppendError {
                     path.display()
                 )
             },
-            Self::RecordTooLarge { bytes, ceiling } => {
+            Self::RecordTooLarge {
+                path,
+                bytes,
+                ceiling,
+            } => {
                 write!(
                     formatter,
-                    "proposed journal record is too large: {bytes} bytes, above the {}-byte limit",
+                    "proposed journal record for {} is too large: {bytes} bytes, above the {}-byte limit",
+                    path.display(),
                     ceiling.maximum_bytes()
                 )
             },
@@ -3429,6 +3436,7 @@ mod tests {
     use super::InvocationDirectoryAtMutation;
     use super::Journal;
     use super::JournalActor;
+    use super::JournalAppendError;
     use super::JournalError;
     use super::JournalEvent;
     use super::JournalMutationIdentityInputs;
@@ -3443,6 +3451,7 @@ mod tests {
     use super::OrderingDirection;
     use super::ProjectionGeneration;
     use super::ProtectedPhaseStartHead;
+    use super::RecordCeiling;
     use super::ReleaseSource;
     use super::ReservationPurpose;
     use super::ReservationReplayError;
@@ -3519,7 +3528,18 @@ mod tests {
                 format!("journal replay failed: {expected}")
             );
         }
-        let error = super::JournalAppendError::Serialization(
+        let error = JournalAppendError::RecordTooLarge {
+            path:    path(),
+            bytes:   20000,
+            ceiling: RecordCeiling::Declared,
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "proposed journal record for /ledger/journal.ndjson is too large: 20000 bytes, above the {MAXIMUM_JOURNAL_RECORD_BYTES}-byte limit"
+            )
+        );
+        let error = JournalAppendError::Serialization(
             path(),
             serde_json::Error::io(std::io::Error::other("denied")),
         );

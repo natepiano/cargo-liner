@@ -146,7 +146,7 @@ pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
                 &expected_configuration_path,
             );
         },
-        Err(error) => return error.into_output(CommandVerb::Release, &invocation_directory),
+        Err(error) => return error.into_output(CommandVerb::Release),
     };
     let maintenance = reconciliation_report.retention_maintenance.clone();
     release_reconciled_request(release_request, reconciliation_report)

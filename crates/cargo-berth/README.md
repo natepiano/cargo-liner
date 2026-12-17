@@ -92,7 +92,7 @@ Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 is outstanding at protected tip
 $ cargo berth integrate 01a0371f-ff36-75a3-ad13-b1dee3820f97
 Integrated reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97; the ordering gate was clear.
 $ cargo berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97
-Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 recorded disposition Integrated.
+Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 released. The work reached its integration target.
 $ cargo berth board --json | jq -c '{status, lifecycle: .payload.data.resolved.entries[0].lifecycle}'
 {"status":"board_ready","lifecycle":{"stage":"released","disposition":{"kind":"integrated"}}}
 ```

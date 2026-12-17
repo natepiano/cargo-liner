@@ -162,7 +162,7 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
                     &expected_configuration_path,
                 );
             },
-            Err(error) => return error.into_output(CommandVerb::Resolve, &invocation_directory),
+            Err(error) => return error.into_output(CommandVerb::Resolve),
         };
     let resolution = execute_resolution(
         resolve_request,
@@ -216,7 +216,7 @@ pub(crate) fn renew(renew_request: RenewRequest) -> OutputEnvelope {
                     &expected_configuration_path,
                 );
             },
-            Err(error) => return error.into_output(CommandVerb::Renew, &invocation_directory),
+            Err(error) => return error.into_output(CommandVerb::Renew),
         };
     let output_envelope = match execute_renewal(renew_request) {
         Ok(()) => OutputEnvelope::renewed(renew_request.reservation_id),
@@ -1288,7 +1288,10 @@ impl RecoveryRejection {
     ) -> OutputEnvelope {
         match self {
             Self::Replay(error) => OutputEnvelope::replay_failure(command_verb, path, &error),
-            Self::EdgeReplay(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
+            Self::EdgeReplay(error) => OutputEnvelope::ledger_error(
+                command_verb,
+                &LedgerError::OrderingReplay(path.to_owned(), error),
+            ),
             Self::IncursionIncidentAlreadyResolvedByDifferentCoordinationActor {
                 reservation_id,
                 incident_id,
@@ -1470,6 +1473,18 @@ mod tests {
 
     #[test]
     fn recovery_replay_rejection_preserves_reason_and_subject() {
+        let event = crate::ids::EventId::new();
+        let ordering = RecoveryError::rejected(
+            "/ledger/journal.ndjson".into(),
+            RecoveryRejection::EdgeReplay(super::EdgeReplayError::MissingDeclaration(event)),
+        )
+        .into_output(CommandVerb::Resolve, ReservationId::new());
+        assert_eq!(
+            serde_json::to_value(ordering).expect("ordering response")["message"],
+            format!(
+                "cargo-berth resolve failed. ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+            )
+        );
         let reservation_id = ReservationId::new();
         let output_envelope = RecoveryError::rejected(
             "/ledger/journal.ndjson".into(),

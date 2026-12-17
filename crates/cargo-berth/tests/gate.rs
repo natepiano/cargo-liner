@@ -1050,7 +1050,10 @@ fn board_reservation_snapshot<'board>(
         .expect("reservation should have a board row")
 }
 
-fn run_gate_with_blocked_mutation_lock(deadline_environment: &str, deadline: Duration) -> Output {
+fn run_gate_with_blocked_mutation_lock(
+    deadline_environment: &str,
+    deadline: Duration,
+) -> (Output, PathBuf) {
     let repository = HISTORY_LOCK_DEADLINE.instantiate();
     let gate_fixtures::LockDeadlineHistory { base, feature_head } =
         recorded_history::read(repository.path());
@@ -1121,7 +1124,14 @@ fn run_gate_with_blocked_mutation_lock(deadline_environment: &str, deadline: Dur
         "gate took too long: {elapsed:?}"
     );
     drop(lock_file);
-    blocked
+    (
+        blocked,
+        repository
+            .path()
+            .canonicalize()
+            .expect("repository root")
+            .join(LOCK_PATH),
+    )
 }
 
 fn run_installed_prepared_hook(repository_root: &Path, input: &str) -> Output {
@@ -6331,11 +6341,18 @@ fn hook_boundary_reports_missing_and_corrupt_ledgers_with_exit_four() {
 
 #[test]
 fn hook_lock_contention_uses_one_shortened_lock_deadline() {
-    let blocked = run_gate_with_blocked_mutation_lock(
+    let (blocked, lock) = run_gate_with_blocked_mutation_lock(
         LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
         LOCK_CONTENTION_TOLERANCE,
     );
     let diagnostic = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(
+        diagnostic.lines().next().expect("lock timeout"),
+        format!(
+            "cargo-berth trunk gate exhausted its 60-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+            lock.display()
+        )
+    );
     assert!(
         diagnostic.contains("lock deadline; the ledger was busy"),
         "{diagnostic}"
@@ -6347,7 +6364,8 @@ fn hook_lock_contention_uses_one_shortened_lock_deadline() {
 
 #[test]
 fn hook_outer_gate_deadline_expires_while_worker_waits_on_the_mutation_lock() {
-    let blocked = run_gate_with_blocked_mutation_lock(GATE_DEADLINE_ENVIRONMENT, GATE_DEADLINE);
+    let (blocked, _) =
+        run_gate_with_blocked_mutation_lock(GATE_DEADLINE_ENVIRONMENT, GATE_DEADLINE);
     let diagnostic = String::from_utf8_lossy(&blocked.stderr);
     assert!(
         diagnostic

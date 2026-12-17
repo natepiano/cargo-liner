@@ -17,6 +17,7 @@ use super::CommitAvailability;
 use super::GIT_FOR_EACH_REF_COMMAND;
 use super::GitError;
 use super::GitObjectId;
+use super::GitOutputSource;
 use super::OperationObjectReader;
 use super::RepositoryRead;
 use super::ReservationId;
@@ -151,14 +152,14 @@ fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(
     for &(reference, tip) in changes {
         let name = reference
             .try_into()
-            .map_err(|error| read::failure("parse recorded HEAD reference", error))?;
+            .map_err(|error| read::failure(root, "parse recorded HEAD reference", error))?;
         let change = if let Some(tip) = tip {
             let id = gix::ObjectId::from_hex(tip.to_string().as_bytes())
-                .map_err(|error| read::failure("parse recorded HEAD", error))?;
+                .map_err(|error| read::failure(root, "parse recorded HEAD", error))?;
             // Unlike git update-ref, gix can create a ref to a missing object.
             repository
                 .find_commit(id)
-                .map_err(|error| read::failure("verify recorded HEAD", error))?;
+                .map_err(|error| read::failure(root, "verify recorded HEAD", error))?;
             Change::Update {
                 log:      gix::refs::transaction::LogChange::default(),
                 expected: PreviousValue::Any,
@@ -234,23 +235,18 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => {
             return reason.execute(|| {
-                let output = command::git_output(
+                let reply = command::query(
                     root,
                     [
                         GIT_FOR_EACH_REF_COMMAND,
                         "--format=%(refname) %(objectname)",
                         PREFIX,
                     ],
-                )
-                .map_err(GitError::Io)?;
-                if !output.status.success() {
-                    return Err(GitError::CommandFailed {
-                        command: GIT_FOR_EACH_REF_COMMAND,
-                        stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                    });
-                }
-                Ok(String::from_utf8(output.stdout)
-                    .map_err(GitError::InvalidOutput)?
+                )?
+                .success()?;
+                let output = reply.output;
+                Ok(GitOutputSource::Child(&reply.source)
+                    .text(output.stdout)?
                     .lines()
                     .filter_map(|line| line.split_once(' '))
                     .map(|(reference, tip)| (reference.to_owned(), tip.to_owned()))
@@ -260,13 +256,14 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
     };
     let refs = repository
         .references()
-        .map_err(|error| read::failure("read retention reference", error))?;
+        .map_err(|error| read::failure(root, "open retention references", error))?;
     let mut current = BTreeMap::new();
     for entry in refs
         .prefixed(PREFIX)
-        .map_err(|error| read::failure("read retention reference", error))?
+        .map_err(|error| read::failure(root, "list retention references", error))?
     {
-        let reference = entry.map_err(|error| read::failure("read retention reference", error))?;
+        let reference =
+            entry.map_err(|error| read::failure(root, "read retention reference", error))?;
         if let Some(id) = reference.try_id() {
             current.insert(reference.name().as_bstr().to_string(), id.to_string());
         }
