@@ -3,6 +3,8 @@ use std::path::Path;
 use crate::constants::GIT_DIR;
 use crate::project::info::WorktreeHealth;
 use crate::project::paths::AbsolutePath;
+#[cfg(test)]
+use crate::test_support;
 
 /// Whether a project path lives inside a git repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +75,7 @@ pub(crate) fn git_repo_root(project_dir: &Path) -> GitRepositoryRoot {
     let mut ancestors = project_dir.ancestors();
     #[cfg(test)]
     let mut ancestors = {
-        let ceiling = crate::test_support::git_ceiling(project_dir);
+        let ceiling = test_support::git_ceiling(project_dir);
         ancestors.by_ref().take_while(move |dir| *dir != ceiling)
     };
     ancestors

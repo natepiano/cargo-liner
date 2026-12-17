@@ -17,6 +17,8 @@ use tui_pane::PERF_LOG_TARGET;
 use super::constants::GIT_BINARY;
 use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::measured_output;
+#[cfg(test)]
+use crate::test_support;
 
 /// Standard output of a git command that exited 0.
 #[derive(Debug)]
@@ -98,7 +100,7 @@ fn git_command(repo_root: &Path) -> Command {
     #[cfg(test)]
     command.env(
         "GIT_CEILING_DIRECTORIES",
-        crate::test_support::git_ceiling(repo_root),
+        test_support::git_ceiling(repo_root),
     );
     command
 }
