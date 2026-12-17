@@ -574,18 +574,21 @@ mod tests {
     #[test]
     fn registry_failures_name_the_repository() {
         let root = Path::new("/recorded/repository");
-        let bytes = vec![0xff];
+        let bytes = u8::MAX.to_ne_bytes();
         let cause = std::str::from_utf8(&bytes).expect_err("invalid HEAD");
         for (field, expected) in [
-            (b"\xff".as_slice(),format!("git worktree list at /recorded/repository returned a non-UTF-8 HEAD: {cause}")),
-            (b"bad".as_slice(),"git worktree list at /recorded/repository returned an invalid HEAD: invalid lowercase full git object identifier: bad".to_owned())
+            (bytes.as_slice(), format!("git worktree list at /recorded/repository returned a non-UTF-8 HEAD: {cause}")),
+            (b"bad".as_slice(), "git worktree list at /recorded/repository returned an invalid HEAD: invalid lowercase full git object identifier: bad".to_owned())
         ] {
             let record = [b"worktree /repo\0HEAD ".as_slice(), field].concat();
-            assert_eq!(WorktreeRegistry::parse(root,&record).err().map(|error|error.to_string()),Some(expected));
+            assert_eq!(
+                WorktreeRegistry::parse(root, &record).err().map(|error| error.to_string()),
+                Some(expected)
+            );
         }
         #[cfg(not(unix))]
         {
-            let cause = String::from_utf8(bytes).expect_err("invalid path");
+            let cause = String::from_utf8(bytes.to_vec()).expect_err("invalid path");
             assert_eq!(
                 WorktreeRegistry::parse(root, b"worktree \xff")
                     .err()

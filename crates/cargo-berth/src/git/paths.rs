@@ -584,7 +584,7 @@ fn record_merge_paths(
     proof.record(
         commit,
         CheckpointOwnershipCheck::MergeConflict,
-        merge_conflict_paths(commit, &inherited)?
+        merge_conflict_paths(process.source(), commit, &inherited)?
             .difference(&real_conflicts)
             .copied(),
     )?;
