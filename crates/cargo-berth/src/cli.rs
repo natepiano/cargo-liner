@@ -61,6 +61,7 @@ use crate::gate::ReferenceTransaction;
 use crate::gate::ReferenceTransactionParseError;
 use crate::gate::ReferenceTransactionPhase;
 use crate::gate::TrunkReferencePresence;
+use crate::gate::install::ManagedHookActivationOutcome;
 use crate::gate::permit::EnvironmentBypassRetentionOutcome;
 use crate::git;
 use crate::git::LocalBranchRenameTargetResolution;
@@ -2373,8 +2374,7 @@ fn refresh_managed_hook_after_trunk_deletion(
     );
     for installation in &installations {
         if installation.name() == "reference-transaction"
-            && let gate::install::ManagedHookActivationOutcome::Inactive { reason } =
-                installation.activation()
+            && let ManagedHookActivationOutcome::Inactive { reason } = installation.activation()
         {
             write_reference_transaction_diagnostic(format_args!(
                 "{}",
@@ -2782,6 +2782,7 @@ mod tests {
     use crate::answer::SequencedBlocker;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
+    use crate::gate::install::ManagedHookInactivity;
     use crate::ids::ReservationId;
     use crate::ledger::MUTATING_VERB_CONTENTION_TOLERANCE;
     use crate::ledger::OrderingDirection;
@@ -2979,7 +2980,6 @@ mod tests {
 
     #[test]
     fn hook_refresh_failures_explain_the_next_step() {
-        use crate::gate::install::ManagedHookInactivity;
         let error = std::io::Error::other("denied");
         assert_eq!(
             super::missing_refresh_executable(&"refs/heads/main", &error),

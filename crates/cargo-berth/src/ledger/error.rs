@@ -507,6 +507,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::LedgerError;
+    use super::ProjectionError;
     use crate::git::GitError;
     use crate::ids::WorktreeId;
     use crate::ledger::constants::ACQUIRE_LEDGER_MUTATION_LOCK;
@@ -591,7 +592,6 @@ mod tests {
 
     #[test]
     fn projection_failures_keep_the_path_through_the_ledger() {
-        use super::ProjectionError;
         let path = || PathBuf::from("/ledger/reservations.json");
         let json = || serde_json::Error::io(io::Error::other("denied"));
         let serialized = ProjectionError::Serialization(path(), json());

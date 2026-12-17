@@ -10,6 +10,7 @@ use std::fs::TryLockError;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
@@ -199,7 +200,7 @@ pub(crate) enum MutationLockError {
         source:      std::io::Error,
     },
     /// Another live holder retained the descriptor for the full retry window.
-    AcquisitionTimedOut(std::path::PathBuf),
+    AcquisitionTimedOut(PathBuf),
 }
 
 impl Display for MutationLockError {

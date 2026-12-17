@@ -2428,12 +2428,15 @@ impl Ledger {
 }
 
 #[cfg(test)]
+pub(super) use tests::check_before_append;
+
+#[cfg(test)]
 #[allow(
     clippy::expect_used,
     clippy::panic,
     reason = "tests should panic on unexpected values"
 )]
-pub(super) mod tests {
+mod tests {
     use std::fs;
     use std::fs::TryLockError;
     use std::path::Path;

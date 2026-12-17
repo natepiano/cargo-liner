@@ -5,6 +5,8 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Output;
 use std::str::FromStr;
 
@@ -113,7 +115,7 @@ pub(super) enum DriftFingerprintError {
         command: String,
         stderr:  String,
     },
-    GitOperation(&'static str, std::path::PathBuf, Box<GitError>),
+    GitOperation(&'static str, PathBuf, Box<GitError>),
     MalformedGitOutput(String),
     NonUtf8Path(String),
     InvalidPath(String),
@@ -182,7 +184,7 @@ impl std::error::Error for DriftFingerprintError {}
 impl DriftFingerprintError {
     pub(super) fn query_at<'root>(
         query: &'static str,
-        root: &'root std::path::Path,
+        root: &'root Path,
     ) -> impl FnOnce(GitError) -> Self + 'root {
         move |error| match error {
             GitError::CommandFailed { command, stderr } => Self::CommandFailed {

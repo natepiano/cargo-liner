@@ -15,6 +15,7 @@ use gix::open::Options;
 use super::child;
 use super::child::ChildProcess;
 use super::command;
+use super::constants::GIT_BINARY;
 
 static INSTALLATION_CONFIGURATION: OnceLock<GitInstallationConfiguration> = OnceLock::new();
 
@@ -106,7 +107,7 @@ fn discover() -> io::Result<GitInstallationConfiguration> {
 }
 
 fn probe(show_scope: bool) -> io::Result<Output> {
-    let mut command = Command::new(child::GIT_BINARY);
+    let mut command = Command::new(GIT_BINARY);
     command.args(["config", "-lz", "--show-origin", "--no-includes"]);
     if show_scope {
         command.arg("--show-scope");

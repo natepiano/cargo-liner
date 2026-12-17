@@ -49,6 +49,8 @@ use super::constants::SEEK_JOURNAL;
 use super::constants::SYNC_JOURNAL;
 use super::constants::TRUNCATE_JOURNAL;
 use super::error::LedgerError;
+#[cfg(test)]
+use super::handle;
 use super::history::FinishedHistory;
 #[cfg(test)]
 use super::replay_checkpoint::ReplayCheckpoint;
@@ -2970,7 +2972,7 @@ impl Journal {
         prepared: &PreparedJournalAppend,
     ) -> Result<SessionJournalAppend, JournalAppendError> {
         #[cfg(test)]
-        super::handle::tests::check_before_append(&self.path);
+        handle::check_before_append(&self.path);
         let EncodedJournalAppend::Records { bytes, generation } = &prepared.0 else {
             return Ok(SessionJournalAppend::Empty);
         };

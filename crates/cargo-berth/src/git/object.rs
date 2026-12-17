@@ -9,6 +9,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -162,7 +163,7 @@ impl CommitObjectProcess {
     }
 }
 
-fn reader_failure(status: std::process::ExitStatus, stderr: &[u8]) -> GitError {
+fn reader_failure(status: ExitStatus, stderr: &[u8]) -> GitError {
     GitError::CommandFailed {
         command: GIT_CAT_FILE_COMMAND,
         stderr:  if stderr.is_empty() {
@@ -366,6 +367,8 @@ impl OperationObjectReader {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt as _;
+
     use super::CommitObjectReader;
     use super::CommitObjectResolution;
     use super::GitError;
@@ -377,7 +380,6 @@ mod tests {
 
     #[test]
     fn object_reader_reports_the_exit_status() {
-        use std::os::unix::process::ExitStatusExt as _;
         let status = std::process::ExitStatus::from_raw(23 << 8);
         assert_eq!(
             super::reader_failure(status, &[]).to_string(),

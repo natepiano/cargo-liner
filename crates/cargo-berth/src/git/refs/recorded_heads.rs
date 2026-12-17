@@ -26,6 +26,7 @@ use super::command;
 use super::command::GitHookExecutionPolicy;
 use super::read;
 use crate::ledger::ClaimHeadSnapshot;
+use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
 use crate::reservation::KeptWork;
@@ -208,10 +209,7 @@ fn protect_head(root: &Path, id: ReservationId, tip: &GitObjectId) -> Result<(),
 }
 
 /// Replay stopped before it could identify all the new tips. Keep every existing ref.
-pub(crate) fn protect_batch_heads(
-    root: &Path,
-    events: &[crate::ledger::JournalEvent],
-) -> Result<(), LedgerError> {
+pub(crate) fn protect_batch_heads(root: &Path, events: &[JournalEvent]) -> Result<(), LedgerError> {
     for event in events {
         match &event.operation {
             JournalOperation::HolderMergeExtentObserved {
