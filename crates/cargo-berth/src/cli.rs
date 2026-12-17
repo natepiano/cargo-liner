@@ -103,6 +103,7 @@ use crate::output;
 use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
 use crate::output::PostCommitRendering;
+use crate::reconcile::ReconcileError;
 use crate::recovery;
 use crate::recovery::IncursionAnswerScope;
 use crate::recovery::RenewRequest;
@@ -2597,7 +2598,7 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
             BerthExit::UsageError.into()
         },
         GateError::Transaction(LedgerTransactionError::ProposedOrderingCycle(..))
-        | GateError::Reconciliation(crate::reconcile::ReconcileError::Transaction(
+        | GateError::Reconciliation(ReconcileError::Transaction(
             LedgerTransactionError::ProposedOrderingCycle(..),
         )) => {
             write_reference_transaction_diagnostic(format_args!("{error}"));

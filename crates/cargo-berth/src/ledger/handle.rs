@@ -2500,6 +2500,7 @@ mod tests {
     use cargo_berth_test_support::ChildDeadlineExt as _;
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use cargo_berth_test_support::fixture_git_command;
+    use serde_json::Error;
     use serde_json::Value;
 
     use super::CommittedActionValidation;
@@ -2518,6 +2519,8 @@ mod tests {
     use super::RetainedPreparation;
     use super::TransactionValidation;
     use crate::drift::WorkingTreeFingerprint;
+    use crate::edge::EdgeReplayError;
+    use crate::edge::OrderingDeclarationError;
     use crate::git;
     use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
@@ -2539,6 +2542,9 @@ mod tests {
     use crate::ledger::projection::ProjectionError;
     use crate::ledger::test_support;
     use crate::ledger::worktree_context::WorktreeContext;
+    use crate::output::CommandVerb;
+    use crate::output::OutputEnvelope;
+    use crate::reconcile::ReconcileError;
     use crate::reservation::HolderMergeExtentCoverage;
     use crate::reservation::KeptWork;
     use crate::reservation::KeptWorkRelease;
@@ -3726,15 +3732,12 @@ mod tests {
     }
 
     #[test]
-    fn recorded_ordering_cycle_remains_a_replay_failure() -> Result<(), serde_json::Error> {
+    fn recorded_ordering_cycle_remains_a_replay_failure() -> Result<(), Error> {
         let error = super::ordering_declaration_transaction_error(
-            std::path::Path::new("/ledger"),
-            crate::edge::OrderingDeclarationError::Replay(crate::edge::EdgeReplayError::Cycle),
+            Path::new("/ledger"),
+            OrderingDeclarationError::Replay(EdgeReplayError::Cycle),
         );
-        let output = crate::output::OutputEnvelope::transaction_error(
-            crate::output::CommandVerb::Sequence,
-            &error,
-        );
+        let output = OutputEnvelope::transaction_error(CommandVerb::Sequence, &error);
         let envelope = serde_json::to_value(output)?;
         assert_eq!(envelope["status"], "ledger_unreadable");
         assert_eq!(envelope["exit_code"], 4);
@@ -3809,8 +3812,7 @@ mod tests {
             ids[2], ids[0]
         );
         assert_eq!(error.to_string(), message);
-        let output = crate::reconcile::ReconcileError::Transaction(error)
-            .into_output(crate::output::CommandVerb::Sequence);
+        let output = ReconcileError::Transaction(error).into_output(CommandVerb::Sequence);
         let envelope = serde_json::to_value(output)?;
         assert_eq!(envelope["status"], "ordering_cycle");
         assert_eq!(envelope["exit_code"], 2);
