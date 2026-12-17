@@ -64,6 +64,7 @@ use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reconcile::ReconciledDriftPreflight;
+use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
@@ -303,7 +304,7 @@ fn execute_inner(
     repository: &crate::git::RepositorySnapshot,
     ledger: &Ledger,
     prepared: PreparedDriftExecution,
-    reconciliation_report: &reconcile::ReconciliationReport,
+    reconciliation_report: &ReconciliationReport,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
