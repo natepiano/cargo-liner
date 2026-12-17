@@ -2759,7 +2759,7 @@ impl OutputEnvelope {
         )
     }
 
-    fn limit_response(
+    const fn limit_response(
         verb: CommandVerb,
         message: String,
         presentation: EnvelopePresentation,
