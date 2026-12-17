@@ -1,5 +1,11 @@
 //! Branch rewrites and the phase-anchor re-anchoring one forces.
 
+const RESOLVE_REWRITE_ADMINISTRATIVE_DIRECTORY: &str =
+    "resolve the rewrite administrative directory";
+
+const NON_UTF8_REWRITE_PATH: &str = "path is not UTF-8";
+const ENCODE_REWRITE_ADMINISTRATIVE_DIRECTORY: &str = "encode the rewrite administrative directory";
+
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fs;
@@ -375,16 +381,16 @@ pub(crate) fn capture_rewrite_created_commits(
     // twice.
     let directory = fs::canonicalize(worktree_administrative_directory).map_err(|error| {
         GitError::file_io(
-            "resolve the rewrite administrative directory",
+            RESOLVE_REWRITE_ADMINISTRATIVE_DIRECTORY,
             worktree_administrative_directory,
             error,
         )
     })?;
     let directory = directory.to_str().ok_or_else(|| {
         GitError::file_io(
-            "encode the rewrite administrative directory",
+            ENCODE_REWRITE_ADMINISTRATIVE_DIRECTORY,
             &directory,
-            io::Error::new(ErrorKind::InvalidInput, "path is not UTF-8"),
+            io::Error::new(ErrorKind::InvalidInput, NON_UTF8_REWRITE_PATH),
         )
     })?;
     let mut arguments = vec![

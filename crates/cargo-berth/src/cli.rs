@@ -2197,6 +2197,41 @@ fn replace_outdated_managed_hook(trunk_reference: &FullRefName) {
     }
 }
 
+fn missing_refresh_executable(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not locate its executable for the managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+    )
+}
+
+fn refresh_spawn_failure(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not start the managed-hook refresh worker after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+    )
+}
+
+fn refresh_directory_failure(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not determine the current directory for the managed-hook refresh after {deleted_reference} was deleted: {error}"
+    )
+}
+
+fn inactive_hook_message(
+    reference: &impl Display,
+    reason: &gate::install::ManagedHookInactivity,
+) -> String {
+    let cause = match reason {
+        gate::install::ManagedHookInactivity::PreservedUnmanaged => {
+            "An unmanaged hook already exists."
+        },
+        gate::install::ManagedHookInactivity::InstallationFailed { diagnostic } => {
+            diagnostic.as_str()
+        },
+    };
+    format!(
+        "The reference-transaction hook remains inactive after the trunk rename to {reference}. {cause} Correct the installation problem and run cargo berth init."
+    )
+}
+
 fn schedule_managed_hook_refresh_after_trunk_deletion(
     invocation_directory: &Path,
     deletion: ManagedTrunkDeletion,
@@ -2212,7 +2247,8 @@ fn schedule_managed_hook_refresh_after_trunk_deletion(
         Ok(executable) => executable,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth could not locate its executable for the managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+                "{}",
+                missing_refresh_executable(&deleted_reference, &error)
             ));
             return;
         },
@@ -2235,7 +2271,8 @@ fn schedule_managed_hook_refresh_after_trunk_deletion(
     }) {
         Ok(Ok(refresh_worker)) => drop(refresh_worker),
         Ok(Err(error)) | Err(error) => write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth could not start the managed-hook refresh worker after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+            "{}",
+            refresh_spawn_failure(&deleted_reference, &error)
         )),
     }
 }
@@ -2245,8 +2282,8 @@ fn run_managed_hook_refresh_worker(arguments: &ManagedHookRefreshArguments) -> E
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth could not determine the current directory for the managed-hook refresh after {} was deleted: {error}",
-                arguments.deleted_reference
+                "{}",
+                refresh_directory_failure(&arguments.deleted_reference, &error)
             ));
             return BerthExit::Clear.into();
         },
@@ -2334,19 +2371,16 @@ fn refresh_managed_hook_after_trunk_deletion(
         worktree_context.repository_root(),
         &renamed_reference.to_string(),
     );
-    let refresh_failed = installations.iter().find(|installation| {
-        installation.name() == "reference-transaction"
-            && !matches!(
-                installation.activation(),
-                gate::install::ManagedHookActivationOutcome::Active { .. }
-            )
-    });
-    if let Some(refresh_failed) = refresh_failed {
-        write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth could not refresh its {} hook after the trunk ref was renamed to {renamed_reference}: {:?}. The existing hook was left unchanged; rerun cargo berth init after correcting the installation failure.",
-            refresh_failed.name(),
-            refresh_failed.activation(),
-        ));
+    for installation in &installations {
+        if installation.name() == "reference-transaction"
+            && let gate::install::ManagedHookActivationOutcome::Inactive { reason } =
+                installation.activation()
+        {
+            write_reference_transaction_diagnostic(format_args!(
+                "{}",
+                inactive_hook_message(&renamed_reference, reason)
+            ));
+        }
     }
 }
 
@@ -2941,6 +2975,41 @@ mod tests {
         Unquoted,
         SingleQuoted,
         DoubleQuoted,
+    }
+
+    #[test]
+    fn hook_refresh_failures_explain_the_next_step() {
+        use crate::gate::install::ManagedHookInactivity;
+        let error = std::io::Error::other("denied");
+        assert_eq!(
+            super::missing_refresh_executable(&"refs/heads/main", &error),
+            "cargo-berth could not locate its executable for the managed-hook refresh after refs/heads/main was deleted: denied. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+        );
+        assert_eq!(
+            super::refresh_spawn_failure(&"refs/heads/main", &error),
+            "cargo-berth could not start the managed-hook refresh worker after refs/heads/main was deleted: denied. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+        );
+        assert_eq!(
+            super::refresh_directory_failure(&"refs/heads/main", &error),
+            "cargo-berth could not determine the current directory for the managed-hook refresh after refs/heads/main was deleted: denied"
+        );
+
+        assert_eq!(
+            super::inactive_hook_message(
+                &"refs/heads/new",
+                &ManagedHookInactivity::PreservedUnmanaged
+            ),
+            "The reference-transaction hook remains inactive after the trunk rename to refs/heads/new. An unmanaged hook already exists. Correct the installation problem and run cargo berth init."
+        );
+        assert_eq!(
+            super::inactive_hook_message(
+                &"refs/heads/new",
+                &ManagedHookInactivity::InstallationFailed {
+                    diagnostic: "Access denied.".into(),
+                }
+            ),
+            "The reference-transaction hook remains inactive after the trunk rename to refs/heads/new. Access denied. Correct the installation problem and run cargo berth init."
+        );
     }
 
     #[test]

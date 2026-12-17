@@ -907,7 +907,7 @@ fn read_merge_reply(
     let status = read_merge_field(output)?;
     let tree = read_merge_field(output)?;
     if status.is_empty() || tree.is_empty() {
-        return Err(io::Error::other("incomplete merge-tree batch reply"));
+        return Err(io::Error::other("incomplete batch reply"));
     }
 
     let mut conflict_paths = Vec::new();
@@ -941,19 +941,19 @@ fn read_merge_messages(output: &mut impl BufRead) -> io::Result<Vec<MergeTreeMes
         let count: usize = str::from_utf8(&count)
             .ok()
             .and_then(|text| text.parse().ok())
-            .ok_or_else(|| io::Error::other("invalid merge-tree message path count"))?;
+            .ok_or_else(|| io::Error::other("invalid message path count"))?;
         let mut paths = Vec::new();
         for _ in 0..count {
             let path = read_merge_field(output)?;
             if path.is_empty() {
-                return Err(io::Error::other("empty merge-tree message path"));
+                return Err(io::Error::other("invalid empty message path"));
             }
             paths.push(path);
         }
         let kind = read_merge_field(output)?;
         let detail = read_merge_field(output)?;
         if kind.is_empty() || detail.is_empty() {
-            return Err(io::Error::other("incomplete merge-tree message"));
+            return Err(io::Error::other("incomplete message"));
         }
         messages.push(MergeTreeMessage { paths, kind });
     }
@@ -964,7 +964,7 @@ fn read_merge_field(output: &mut impl BufRead) -> io::Result<Vec<u8>> {
     if output.read_until(0, &mut field)? == 0 || field.pop() != Some(0) {
         return Err(io::Error::new(
             ErrorKind::UnexpectedEof,
-            "git merge-tree ended before its batch reply",
+            "incomplete batch reply field",
         ));
     }
     Ok(field)
@@ -1683,6 +1683,28 @@ mod tests {
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
+
+    #[test]
+    fn malformed_merge_replies_name_the_command_once() -> FixtureResult {
+        let mut command = command::git_command(super::Path::new("/repo"))?;
+        command.arg("merge-tree");
+        for (mut reply, expected) in [
+            (&b"\0tree\0"[..], "incomplete batch reply"),
+            (b"1\0tree\0\0bad\0", "invalid message path count"),
+            (b"1\0tree\0\x001\0\0", "invalid empty message path"),
+            (b"1\0tree\0\x000\0\0message\0", "incomplete message"),
+            (b"1\0tree", "incomplete batch reply field"),
+        ] {
+            let error = super::read_merge_reply(&mut reply, MergeTreeMessages::Include)
+                .err()
+                .ok_or("expected a malformed reply")?;
+            assert_eq!(
+                command::command_error(&command, error).to_string(),
+                format!("Cannot run git merge-tree at /repo: {expected}")
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn invalid_batch_status_names_the_merge_tree_directory() -> FixtureResult {

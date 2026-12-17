@@ -1,5 +1,7 @@
 //! Branch-owned index paths during a pending merge of the target branch.
 
+const READ_MERGE_STATE: &str = "read the merge state";
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -51,7 +53,7 @@ impl TrunkMergeIndex {
         let contents = match fs::read_to_string(&path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::Absent),
-            Err(error) => return Err(GitError::file_io("read the merge state", &path, error)),
+            Err(error) => return Err(GitError::file_io(READ_MERGE_STATE, &path, error)),
         };
         let parents = contents
             .split_whitespace()

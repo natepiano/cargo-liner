@@ -233,7 +233,7 @@ fn release_reconciled_request(
         release_request,
         ReleaseLifecycleAdmission::ActiveCheckpointOnly,
     ) {
-        Err(ReleaseError::RequiresReconcileFirst) => execute_release(
+        Err(ReleaseError::RequiresReconcileFirst(_)) => execute_release(
             release_request,
             ReleaseLifecycleAdmission::AnyRetainedLifecycle,
         ),
@@ -302,8 +302,8 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             OutputEnvelope::ledger_error(CommandVerb::Release, &LedgerError::Config(error))
         },
         ReleaseError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Release, &error),
-        ReleaseError::ReservationReplay(error) => {
-            OutputEnvelope::replay_failure(CommandVerb::Release, &error)
+        ref failure @ ReleaseError::ReservationReplay(_, ref error) => {
+            OutputEnvelope::release_replay_failure(failure.to_string(), error)
         },
         error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error),
     }
@@ -464,18 +464,18 @@ fn execute_release(
             target,
             refusal,
         }),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::RequiresReconcileFirst) => {
-            Err(ReleaseError::RequiresReconcileFirst)
-        },
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Replay(error)) => {
-            Err(ReleaseError::ReservationReplay(error))
-        },
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::RequiresReconcileFirst) => Err(
+            ReleaseError::RequiresReconcileFirst(release_request.reservation_id),
+        ),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Replay(error)) => Err(
+            ReleaseError::ReservationReplay(ledger.journal_path().to_owned(), error),
+        ),
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Git(error)) => {
             Err(ReleaseError::Git(error))
         },
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::EdgeReplay(error)) => {
-            Err(ReleaseError::EdgeReplay(error))
-        },
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::EdgeReplay(error)) => Err(
+            ReleaseError::EdgeReplay(ledger.journal_path().to_owned(), error),
+        ),
     }
 }
 
@@ -502,9 +502,10 @@ fn sweep_current_marker_against_active_reservations(
                         .map(|reservation| reservation.actor().run)
                         .collect::<Vec<_>>(),
                 ),
-                Err(error) => {
-                    CommittedActionValidation::Reject(ReleaseError::ReservationReplay(error))
-                },
+                Err(error) => CommittedActionValidation::Reject(ReleaseError::ReservationReplay(
+                    ledger.journal_path().to_owned(),
+                    error,
+                )),
             },
             |active_runs| {
                 worktree_context
@@ -1598,7 +1599,7 @@ enum ReleaseError {
     Git(GitError),
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
-    ReservationReplay(ReservationReplayError),
+    ReservationReplay(PathBuf, ReservationReplayError),
     UnknownReservation(ReservationId),
     AlreadyReleased(ReservationId),
     ForeignActiveReservation(ReservationId),
@@ -1607,8 +1608,8 @@ enum ReleaseError {
         target:         IntegrationTarget,
         refusal:        CheckpointRefusal,
     },
-    RequiresReconcileFirst,
-    EdgeReplay(EdgeReplayError),
+    RequiresReconcileFirst(ReservationId),
+    EdgeReplay(PathBuf, EdgeReplayError),
 }
 
 impl Display for ReleaseError {
@@ -1618,8 +1619,12 @@ impl Display for ReleaseError {
             Self::Git(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
-            Self::ReservationReplay(error) => {
-                write!(formatter, "reservation replay failed: {error}")
+            Self::ReservationReplay(path, error) => {
+                write!(
+                    formatter,
+                    "reservation replay failed for {}: {error}",
+                    path.display()
+                )
             },
             Self::UnknownReservation(reservation_id) => {
                 write!(formatter, "reservation {reservation_id} does not exist")
@@ -1705,10 +1710,14 @@ impl Display for ReleaseError {
                     "Git {version} cannot replay merges for the checkpoint of reservation {reservation_id}. The reservation remains active."
                 ),
             },
-            Self::RequiresReconcileFirst => {
-                formatter.write_str("reservation lifecycle requires reconciliation")
+            Self::RequiresReconcileFirst(id) => {
+                write!(formatter, "reservation {id} requires reconciliation")
             },
-            Self::EdgeReplay(error) => write!(formatter, "ordering replay failed: {error}"),
+            Self::EdgeReplay(path, error) => write!(
+                formatter,
+                "ordering replay failed for {}: {error}",
+                path.display()
+            ),
         }
     }
 }
@@ -1796,6 +1805,34 @@ mod tests {
     use crate::reservation::RewrittenIntegrationTrunkCommit;
     use crate::scope::PathCase;
     use crate::session::SessionIdentityMappingPublication;
+
+    #[test]
+    fn release_errors_name_the_journal_or_reservation() {
+        let id = crate::ids::ReservationId::new();
+        let event = crate::ids::EventId::new();
+        let error = super::ReservationReplayError::UnknownReservation(id);
+        assert_eq!(
+            super::ReleaseError::ReservationReplay("/ledger/journal.ndjson".into(), error)
+                .to_string(),
+            format!(
+                "reservation replay failed for /ledger/journal.ndjson: journal operation names unknown reservation {id}"
+            )
+        );
+        assert_eq!(
+            super::ReleaseError::EdgeReplay(
+                "/ledger/journal.ndjson".into(),
+                super::EdgeReplayError::MissingDeclaration(event)
+            )
+            .to_string(),
+            format!(
+                "ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+            )
+        );
+        assert_eq!(
+            super::ReleaseError::RequiresReconcileFirst(id).to_string(),
+            format!("reservation {id} requires reconciliation")
+        );
+    }
 
     #[test]
     fn resnapshot_warns_only_when_the_path_proof_fails() -> Result<(), Box<dyn Error>> {

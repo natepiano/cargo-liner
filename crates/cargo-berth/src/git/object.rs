@@ -158,14 +158,18 @@ impl CommitObjectProcess {
         completion
             .check(self.child.command())
             .map_err(|error| self.child.git_error(error))?;
-        Err(GitError::CommandFailed {
-            command: GIT_CAT_FILE_COMMAND,
-            stderr:  if stderr.is_empty() {
-                format!("object reader ended with {status}")
-            } else {
-                String::from_utf8_lossy(&stderr).trim().to_owned()
-            },
-        })
+        Err(reader_failure(status, &stderr))
+    }
+}
+
+fn reader_failure(status: std::process::ExitStatus, stderr: &[u8]) -> GitError {
+    GitError::CommandFailed {
+        command: GIT_CAT_FILE_COMMAND,
+        stderr:  if stderr.is_empty() {
+            format!("object reader ended with {status}")
+        } else {
+            String::from_utf8_lossy(stderr).trim().to_owned()
+        },
     }
 }
 
@@ -370,6 +374,20 @@ mod tests {
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
+
+    #[test]
+    fn object_reader_reports_the_exit_status() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let status = std::process::ExitStatus::from_raw(23 << 8);
+        assert_eq!(
+            super::reader_failure(status, &[]).to_string(),
+            "git cat-file failed: object reader ended with exit status: 23"
+        );
+        assert_eq!(
+            super::reader_failure(status, b"denied").to_string(),
+            "git cat-file failed: denied"
+        );
+    }
 
     #[test]
     fn concurrent_history_reads_finish_while_the_object_reader_remains_open() -> FixtureResult {

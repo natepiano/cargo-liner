@@ -404,7 +404,7 @@ impl DeferredMaintenance {
         match self {
             Self::Retention(lock) => lock.maintenance_notice(),
             Self::HeadDeletion { references, lock } => format!(
-                "Git deferred deletion of the recorded HEAD reference {}: {lock}. The next reconciliation will retry the deletion.",
+                "Git refused deletion of the recorded HEAD reference {}: {lock}. cargo-berth deferred deletion until the next reconciliation.",
                 references.join(", ")
             ),
             Self::Both {
@@ -676,6 +676,16 @@ impl PreparedRetentionRefTransaction {
         }
     }
 
+    fn check_start(response: &str) -> Result<(), GitError> {
+        if response != "start: ok\n" {
+            return Err(GitError::CommandFailed {
+                command: GIT_UPDATE_REF_COMMAND,
+                stderr:  format!("retention transaction did not acknowledge start: {response:?}"),
+            });
+        }
+        Ok(())
+    }
+
     fn start(repository_root: &Path, writes: Vec<RetentionRefMutation>) -> Result<Self, GitError> {
         if writes.is_empty() {
             return Ok(Self::empty());
@@ -711,14 +721,7 @@ impl PreparedRetentionRefTransaction {
                 child.read_startup_line()
             })()
             .map_err(|error| child.git_error(error))?;
-            if response != "start: ok\n" {
-                return Err(GitError::CommandFailed {
-                    command: GIT_UPDATE_REF_COMMAND,
-                    stderr:  format!(
-                        "retention transaction did not acknowledge start: {response:?}"
-                    ),
-                });
-            }
+            Self::check_start(&response)?;
         }
         Ok(transaction)
     }
@@ -859,6 +862,18 @@ mod tests {
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::ReservationId;
+
+    #[test]
+    fn retention_start_failure_names_the_command() -> FixtureResult {
+        let error = super::PreparedRetentionRefTransaction::check_start("bad\n")
+            .err()
+            .ok_or("expected a refused start")?;
+        assert_eq!(
+            error.to_string(),
+            "git update-ref failed: retention transaction did not acknowledge start: \"bad\\n\""
+        );
+        Ok(())
+    }
 
     #[test]
     fn retention_writer_starts_without_locking_refs_or_publishing_before_commit() -> FixtureResult {

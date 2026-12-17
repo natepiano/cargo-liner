@@ -39,6 +39,7 @@ use super::constants::GIT_COMMON_DIRECTORY_ENVIRONMENT;
 use super::constants::GIT_DIRECTORY_ENVIRONMENT;
 use super::constants::HARNESS_SESSION_ENVIRONMENT;
 use super::constants::INSPECT_JOURNAL;
+use super::constants::JOURNAL_FILE_NAME;
 use super::constants::MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES;
 use super::constants::MAXIMUM_JOURNAL_RECORD_BYTES;
 use super::constants::MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES;
@@ -985,8 +986,10 @@ pub(crate) fn read_session_journal(
     let complete = decode_complete_records(&bytes, 1, |event, _| {
         generation = event.projection_generation();
         apply(event);
-    })?;
-    let complete = u64::try_from(complete).map_err(JournalError::JournalTooLarge)?;
+    })
+    .map_err(JournalError::at(path))?;
+    let complete = u64::try_from(complete)
+        .map_err(|error| JournalError::JournalTooLarge(path.to_owned(), error))?;
     Ok(SessionJournalPosition {
         file: JournalFileIdentity::from(&metadata),
         end: start + complete,
@@ -2600,7 +2603,7 @@ impl ReservationReplay {
     ) -> Result<Option<Self>, JournalError> {
         let mut reservations = self.reservations.map(LiveReservationFacts::into_tail_fold);
         let replayed_lines =
-            usize::try_from(self.core.record_count).map_err(JournalError::JournalTooLarge)?;
+            usize::try_from(self.core.record_count).map_err(JournalError::too_large)?;
         let mut needs_incidents = false;
         let complete_end = decode_complete_records(appended, replayed_lines + 1, |event, _| {
             visit(&event);
@@ -2630,7 +2633,7 @@ impl ReservationReplay {
             },
             Err(error) => Err(error),
         };
-        let length = u64::try_from(complete_end).map_err(JournalError::JournalTooLarge)?;
+        let length = u64::try_from(complete_end).map_err(JournalError::too_large)?;
         self.core.end_offset = JournalByteOffset::from(u64::from(self.core.end_offset) + length);
         self.core.fingerprint = self.core.fingerprint.continued(&appended[..complete_end]);
         Ok(Some(self))
@@ -2811,7 +2814,8 @@ impl Journal {
     pub(super) fn replay_repairing_tail(&self) -> Result<JournalReplay, JournalError> {
         let bytes =
             fs::read(&self.path).map_err(FileOperationError::at(READ_JOURNAL, &self.path))?;
-        let (replay, complete_end) = replay_complete_records(&bytes)?;
+        let (replay, complete_end) =
+            replay_complete_records(&bytes).map_err(JournalError::at(&self.path))?;
 
         if complete_end != bytes.len() {
             self.truncate_to(replay.end_offset)?;
@@ -2849,7 +2853,9 @@ impl Journal {
             .read_to_end(&mut appended)
             .map_err(FileOperationError::at(READ_JOURNAL, &self.path))?;
 
-        let complete_end = replay.advance_over(&appended)?;
+        let complete_end = replay
+            .advance_over(&appended)
+            .map_err(JournalError::at(&self.path))?;
         if complete_end != appended.len() {
             self.truncate_to(replay.end_offset)?;
         }
@@ -2883,7 +2889,9 @@ impl Journal {
         journal_file
             .read_to_end(&mut appended)
             .map_err(FileOperationError::at(READ_JOURNAL, path))?;
-        replay.advance_over(&appended)?;
+        replay
+            .advance_over(&appended)
+            .map_err(JournalError::at(path))?;
         Ok(JournalReplaySourceStatus::Current)
     }
 
@@ -2905,7 +2913,9 @@ impl Journal {
     /// Replay complete records without opening the journal for mutation.
     pub(super) fn replay_read_only(path: &Path) -> Result<JournalReplay, JournalError> {
         let bytes = fs::read(path).map_err(FileOperationError::at(READ_JOURNAL, path))?;
-        replay_complete_records(&bytes).map(|(replay, _)| replay)
+        replay_complete_records(&bytes)
+            .map_err(JournalError::at(path))
+            .map(|(replay, _)| replay)
     }
 
     /// Replay complete records and keep their source file open.
@@ -2919,7 +2929,7 @@ impl Journal {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(FileOperationError::at(READ_JOURNAL, path))?;
-        let (replay, _) = replay_complete_records(&bytes)?;
+        let (replay, _) = replay_complete_records(&bytes).map_err(JournalError::at(path))?;
         let source = JournalReplaySource::new(file, JournalFileIdentity::from(&metadata));
         Ok((replay, source, metadata.len()))
     }
@@ -3063,8 +3073,7 @@ impl JournalReplay {
 
     /// Extend the replayed byte range over `complete_records`, the bytes that follow it.
     fn cover(&mut self, complete_records: &[u8]) -> Result<(), JournalError> {
-        let length =
-            u64::try_from(complete_records.len()).map_err(JournalError::JournalTooLarge)?;
+        let length = u64::try_from(complete_records.len()).map_err(JournalError::too_large)?;
         self.end_offset = JournalByteOffset::from(u64::from(self.end_offset) + length);
         self.fingerprint = self.fingerprint.continued(complete_records);
         Ok(())
@@ -3076,8 +3085,7 @@ impl JournalReplay {
     /// Returns the byte length of those complete records. A record that fails to decode leaves
     /// the replay unchanged, and its line number counts every record already replayed.
     fn advance_over(&mut self, appended: &[u8]) -> Result<usize, JournalError> {
-        let replayed_lines =
-            usize::try_from(self.record_count).map_err(JournalError::JournalTooLarge)?;
+        let replayed_lines = usize::try_from(self.record_count).map_err(JournalError::too_large)?;
         let mut records = Vec::new();
         let complete_end =
             decode_complete_records(appended, replayed_lines + 1, |event, bytes| {
@@ -3106,8 +3114,7 @@ impl JournalReplay {
         appended: &[u8],
         mut visit: impl FnMut(&JournalOperation),
     ) -> Result<(Self, usize), JournalError> {
-        let replayed_lines =
-            usize::try_from(self.record_count).map_err(JournalError::JournalTooLarge)?;
+        let replayed_lines = usize::try_from(self.record_count).map_err(JournalError::too_large)?;
         let complete_end =
             decode_complete_records(appended, replayed_lines + 1, |event, bytes| {
                 visit(&event.operation);
@@ -3147,14 +3154,15 @@ fn decode_complete_records(
                 continue;
             }
             return Err(JournalError::CorruptInteriorRecord {
+                path: JOURNAL_FILE_NAME.into(),
                 line,
                 error: "blank journal record".to_owned(),
             });
         }
-        let record_bytes =
-            u64::try_from(record.len() + 1).map_err(JournalError::JournalTooLarge)?;
+        let record_bytes = u64::try_from(record.len() + 1).map_err(JournalError::too_large)?;
         let record =
             std::str::from_utf8(record).map_err(|error| JournalError::CorruptInteriorRecord {
+                path: JOURNAL_FILE_NAME.into(),
                 line,
                 error: error.to_string(),
             })?;
@@ -3196,22 +3204,28 @@ fn decode_record(record: &str, line: usize) -> Result<JournalEvent, JournalError
     let current_schema_version = SchemaVersion::from(CURRENT_SCHEMA_VERSION);
     match serde_json::from_str::<JournalEvent>(record) {
         Ok(event) if event.schema_version == current_schema_version => Ok(event),
-        Ok(event) => Err(JournalError::UnsupportedSchemaVersion(event.schema_version)),
+        Ok(event) => Err(JournalError::UnsupportedSchemaVersion(
+            JOURNAL_FILE_NAME.into(),
+            event.schema_version,
+        )),
         Err(event_error) => {
             let schema_header =
                 serde_json::from_str::<JournalSchemaHeader>(record).map_err(|header_error| {
                     JournalError::CorruptInteriorRecord {
+                        path: JOURNAL_FILE_NAME.into(),
                         line,
                         error: header_error.to_string(),
                     }
                 })?;
             if schema_header.schema_version == current_schema_version {
                 Err(JournalError::CorruptInteriorRecord {
+                    path: JOURNAL_FILE_NAME.into(),
                     line,
                     error: event_error.to_string(),
                 })
             } else {
                 Err(JournalError::UnsupportedSchemaVersion(
+                    JOURNAL_FILE_NAME.into(),
                     schema_header.schema_version,
                 ))
             }
@@ -3242,28 +3256,60 @@ pub(crate) enum JournalError {
     Io(FileOperationError),
     /// A complete interior record could not be decoded.
     CorruptInteriorRecord {
+        path:  PathBuf,
         /// The one-based record number that is invalid.
         line:  usize,
         /// The decoding failure.
         error: String,
     },
     /// A record names a schema this binary cannot safely interpret.
-    UnsupportedSchemaVersion(SchemaVersion),
+    UnsupportedSchemaVersion(PathBuf, SchemaVersion),
     /// The journal length cannot fit in the stored offset type.
-    JournalTooLarge(TryFromIntError),
+    JournalTooLarge(PathBuf, TryFromIntError),
+}
+
+impl JournalError {
+    pub(super) fn too_large(error: TryFromIntError) -> Self {
+        Self::JournalTooLarge(JOURNAL_FILE_NAME.into(), error)
+    }
+
+    // In-memory replay knows the file name. File readers also know its directory.
+    pub(super) fn at(path: &Path) -> impl FnOnce(Self) -> Self + '_ {
+        move |mut error| {
+            match &mut error {
+                Self::Io(_) => {},
+                Self::CorruptInteriorRecord { path: source, .. }
+                | Self::UnsupportedSchemaVersion(source, _)
+                | Self::JournalTooLarge(source, _) => path.clone_into(source),
+            }
+            error
+        }
+    }
 }
 
 impl Display for JournalError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(error) => error.fmt(formatter),
-            Self::CorruptInteriorRecord { line, error } => {
-                write!(formatter, "journal record {line} is corrupt: {error}")
+            Self::CorruptInteriorRecord { path, line, error } => {
+                write!(
+                    formatter,
+                    "journal record {line} is corrupt at {}: {error}",
+                    path.display()
+                )
             },
-            Self::UnsupportedSchemaVersion(version) => {
-                write!(formatter, "journal schema version {version} is unsupported")
+            Self::UnsupportedSchemaVersion(path, version) => {
+                write!(
+                    formatter,
+                    "journal schema version {version} is unsupported at {}",
+                    path.display()
+                )
             },
-            Self::JournalTooLarge(error) => write!(formatter, "journal is too large: {error}"),
+            Self::JournalTooLarge(path, error) => write!(
+                formatter,
+                "journal at {} is too large: {error}",
+                path.display()
+            ),
         }
     }
 }
@@ -3297,7 +3343,10 @@ impl Display for JournalAppendError {
         match self {
             Self::Open(error) | Self::AfterOpen(error) => error.fmt(formatter),
             Self::Serialization(error) => {
-                write!(formatter, "could not serialize journal record: {error}")
+                write!(
+                    formatter,
+                    "could not serialize journal record for {JOURNAL_FILE_NAME}: {error}"
+                )
             },
             Self::RecordTooLarge { bytes, ceiling } => {
                 write!(
@@ -3400,6 +3449,43 @@ mod tests {
     use crate::reservation::ReleaseDisposition;
 
     const HOLDER_RESERVATION_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a20";
+
+    #[test]
+    fn journal_diagnostics_name_the_source() {
+        let path = || std::path::PathBuf::from("/ledger/journal.ndjson");
+        let size = u8::try_from(256).expect_err("256 exceeds a byte");
+        for (error, expected) in [
+            (
+                JournalError::CorruptInteriorRecord {
+                    path:  path(),
+                    line:  2,
+                    error: "blank journal record".into(),
+                },
+                "journal record 2 is corrupt at /ledger/journal.ndjson: blank journal record",
+            ),
+            (
+                JournalError::UnsupportedSchemaVersion(path(), SchemaVersion::from(3)),
+                "journal schema version 3 is unsupported at /ledger/journal.ndjson",
+            ),
+            (
+                JournalError::JournalTooLarge(path(), size),
+                "journal at /ledger/journal.ndjson is too large: out of range integral type conversion attempted",
+            ),
+        ] {
+            assert_eq!(error.to_string(), expected);
+            assert_eq!(
+                super::LedgerError::Journal(error).to_string(),
+                format!("journal replay failed: {expected}")
+            );
+        }
+        let error = super::JournalAppendError::Serialization(serde_json::Error::io(
+            std::io::Error::other("denied"),
+        ));
+        assert_eq!(
+            error.to_string(),
+            "could not serialize journal record for journal.ndjson: denied"
+        );
+    }
 
     #[test]
     fn journal_read_error_names_the_path() -> Result<(), Box<dyn std::error::Error>> {
@@ -3764,7 +3850,15 @@ mod tests {
         fs::write(&journal_path, b"not-json\n{}\n").expect("test journal should write");
         let (journal, _) = Journal::open_or_create(&journal_path).expect("journal should open");
 
-        assert!(journal.replay_repairing_tail().is_err());
+        let failure = journal.replay_repairing_tail();
+        assert!(failure.is_err());
+        assert_eq!(
+            failure.err().map(|error| error.to_string()),
+            Some(format!(
+                "journal record 1 is corrupt at {}: expected ident at line 1 column 2",
+                journal_path.display()
+            ))
+        );
     }
 
     #[test]
@@ -3773,7 +3867,7 @@ mod tests {
 
         assert!(matches!(
             replay_complete_records(future_record),
-            Err(JournalError::UnsupportedSchemaVersion(version))
+            Err(JournalError::UnsupportedSchemaVersion(_,version))
                 if version == SchemaVersion::from(3)
         ));
     }
@@ -3794,7 +3888,7 @@ mod tests {
 
         assert!(matches!(
             replay_complete_records(record.as_bytes()),
-            Err(JournalError::UnsupportedSchemaVersion(version))
+            Err(JournalError::UnsupportedSchemaVersion(_,version))
                 if version == SchemaVersion::from(other_schema_version)
         ));
     }
@@ -3805,7 +3899,7 @@ mod tests {
 
         assert!(matches!(
             replay_complete_records(record),
-            Err(JournalError::CorruptInteriorRecord { line: 1, error })
+            Err(JournalError::CorruptInteriorRecord { line: 1, error,.. })
                 if error.contains("schema_version")
         ));
     }

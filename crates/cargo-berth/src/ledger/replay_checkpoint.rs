@@ -422,7 +422,9 @@ impl<'a> ReplayCheckpoint<'a> {
             .read_to_end(&mut appended)
             .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
 
-        let (replay, complete_end) = start.extended_over(&appended)?;
+        let (replay, complete_end) = start
+            .extended_over(&appended)
+            .map_err(JournalError::at(journal_path))?;
         let growth = u64::from(replay.end_offset) - start_offset;
         let write_budget = replay_start.write_budget(growth, self.interval.maximum_write_ratio);
         if !matches!(write_budget, WriteBudget::Exceeded)
@@ -486,7 +488,11 @@ impl<'a> ReplayCheckpoint<'a> {
                 .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
             file.read_to_end(&mut appended)
                 .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
-            if appended.last() != Some(&b'\n') || start.should_refresh(&appended, self.interval)? {
+            if appended.last() != Some(&b'\n')
+                || start
+                    .should_refresh(&appended, self.interval)
+                    .map_err(JournalError::at(journal_path))?
+            {
                 return Ok(None);
             }
         }
@@ -494,7 +500,8 @@ impl<'a> ReplayCheckpoint<'a> {
             return Ok(None);
         };
         Ok(replay
-            .extend(appended)?
+            .extend(appended)
+            .map_err(JournalError::at(journal_path))?
             .map(|replay| (replay, JournalReplaySource::new(file, identity))))
     }
 
@@ -779,7 +786,7 @@ impl ReplayStart {
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |index| index + 1);
-        let growth = u64::try_from(complete_end).map_err(JournalError::JournalTooLarge)?;
+        let growth = u64::try_from(complete_end).map_err(JournalError::too_large)?;
         let records = usize::try_from(interval.records).unwrap_or(usize::MAX);
         Ok(!matches!(
             self.write_budget(growth, interval.maximum_write_ratio),

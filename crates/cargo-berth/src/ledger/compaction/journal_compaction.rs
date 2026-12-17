@@ -1471,7 +1471,7 @@ mod tests {
         // The reverse order would pair the compacted journal with the original projection.
         assert!(matches!(
             projection::read_validated(&original_projection, fixture.repo_instance_id, &replays[2]),
-            Err(ProjectionError::CacheAhead)
+            Err(ProjectionError::CacheAhead(_))
         ));
         Ok(())
     }

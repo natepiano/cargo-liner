@@ -678,7 +678,12 @@ pub(crate) fn observe_merge_working_tree(
 fn observe_working_tree_status(
     repository: &RepositorySnapshot,
 ) -> Result<WorkingTreeChangePartition, DriftFingerprintError> {
-    let status = repository.working_tree_status()?;
+    let status = repository
+        .working_tree_status()
+        .map_err(DriftFingerprintError::query_at(
+            "status",
+            repository.repository_root(),
+        ))?;
     git_output::parse_working_tree_status(&status.porcelain)
 }
 
@@ -702,7 +707,9 @@ fn observe_phase_history(
             head_commit:         HeadCommitOwnAttribution::CommittedHistoryNotRead,
         });
     }
-    let observation = git::head_commit_reachability(repository, anchors)?;
+    let observation = git::head_commit_reachability(repository, anchors).map_err(
+        DriftFingerprintError::query_at("rev-list", repository.repository_root()),
+    )?;
     let (target, reachability) = match observation.reachability {
         CommitTargetReachability::Resolved { target, candidates } => (target, candidates),
         CommitTargetReachability::Missing => {

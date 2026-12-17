@@ -118,7 +118,8 @@ fn record_released_sibling_checkpoints(
             repository_root,
             std::slice::from_ref(sibling.phase_start_head().as_ref()),
             tip.as_ref(),
-        )?;
+        )
+        .map_err(DriftFingerprintError::query_at("rev-list", repository_root))?;
         for anchor in anchors.values_mut() {
             anchor.released_checkpoints.extend(
                 interval
@@ -680,6 +681,7 @@ fn attribution_batch(
         });
         let commit_graph_worker = scope.spawn(|| {
             git::incursion_range_commits(repository_root, &subject_anchor_ids, &subjects.target)
+                .map_err(DriftFingerprintError::query_at("rev-list", repository_root))
         });
         let commits = path_log_worker.join().map_err(|_| {
             DriftFingerprintError::IncursionAttributionWorkerPanicked {

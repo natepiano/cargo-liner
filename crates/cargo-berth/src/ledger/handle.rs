@@ -671,6 +671,8 @@ pub(crate) enum LedgerCommittedActionOutcome<Rejection, CommittedActionOutput> {
 }
 
 impl Ledger {
+    pub(crate) fn journal_path(&self) -> &Path { &self.paths.journal }
+
     /// Resolve the shared ledger and initialize its journal, projection, and repository policy.
     pub(crate) fn initialize(repository_root: &Path) -> Result<LedgerInitialization, LedgerError> {
         let worktree_context = WorktreeContext::discover(repository_root)?;
@@ -976,7 +978,9 @@ impl Ledger {
         {
             Ok(())
         } else {
-            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(
+                self.paths.projection.clone(),
+            )))
         }
     }
 
@@ -2321,7 +2325,7 @@ fn retry_concurrent_projection_publication<Read>(
     for _ in 1..3 {
         if !matches!(
             result,
-            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
         ) {
             break;
         }
@@ -3401,25 +3405,27 @@ mod tests {
         let mut attempts = 0;
         let result = super::retry_concurrent_projection_publication::<()>(|| {
             attempts += 1;
-            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(
+                "/projection".into(),
+            )))
         });
         assert_eq!(attempts, 3);
         assert!(matches!(
             result,
-            Err(LedgerError::Projection(ProjectionError::CacheAhead))
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
         ));
         attempts = 0;
         let result = super::retry_concurrent_projection_publication::<()>(|| {
             attempts += 1;
             Err(LedgerError::Projection(
-                ProjectionError::JournalFingerprintMismatch,
+                ProjectionError::JournalFingerprintMismatch("/projection".into()),
             ))
         });
         assert_eq!(attempts, 1);
         assert!(matches!(
             result,
             Err(LedgerError::Projection(
-                ProjectionError::JournalFingerprintMismatch
+                ProjectionError::JournalFingerprintMismatch(_)
             ))
         ));
     }
@@ -4040,7 +4046,7 @@ mod tests {
                 ledger
                     .prepare_mutation(super::MUTATING_VERB_CONTENTION_TOLERANCE, |_| ())
                     .map(|(transaction, ())| transaction),
-                Err(LedgerError::Projection(ProjectionError::CacheAhead))
+                Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
             ));
         }
     }

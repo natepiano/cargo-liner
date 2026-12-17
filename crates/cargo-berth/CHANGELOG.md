@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- List 2783 is closed. Diagnostics identify the command, file, worktree or reservation that needs attention.
+
 ### Added
 
 - Refused `check` and `claim` requests append an `overlap_refused` journal

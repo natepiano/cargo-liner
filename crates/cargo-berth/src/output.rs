@@ -2259,6 +2259,12 @@ impl OutputEnvelope {
     }
 
     /// Build a typed hard-stop response for a rejected reservation replay.
+    pub(crate) fn release_replay_failure(message: String, error: &ReservationReplayError) -> Self {
+        let mut output = Self::replay_failure(CommandVerb::Release, error);
+        output.message = message;
+        output
+    }
+
     pub(crate) fn replay_failure(
         command_verb: CommandVerb,
         error: &ReservationReplayError,

@@ -1496,7 +1496,7 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
         .split_once(": ")
         .expect("lock diagnostic")
         .1
-        .strip_suffix(". The next reconciliation will retry the deletion.")
+        .strip_suffix(". cargo-berth deferred deletion until the next reconciliation.")
         .expect("retry");
     assert!(diagnostic.starts_with(&format!(
         "git ref write refused by lock {} (age: ",
@@ -1505,10 +1505,10 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
     assert_eq!(
         notice,
         format!(
-            "Git deferred deletion of the recorded HEAD reference {reference}: {diagnostic}. The next reconciliation will retry the deletion."
+            "Git refused deletion of the recorded HEAD reference {reference}: {diagnostic}. cargo-berth deferred deletion until the next reconciliation."
         )
     );
-    assert_eq!(notice.matches("Git deferred deletion").count(), 1);
+    assert_eq!(notice.matches("Git refused deletion").count(), 1);
     assert_eq!(board.stderr, b"");
     assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
     fs::remove_file(lock).expect("allow the retry");
