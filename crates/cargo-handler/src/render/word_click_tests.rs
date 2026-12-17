@@ -41,6 +41,10 @@ const WIDTH: u16 = 200;
 const HEIGHT: u16 = 70;
 const ACCOUNT: &str = "claude1";
 const CONFIG_REPLACEMENTS: usize = 16;
+const EMPHASIS_CYCLE: [(&str, WordHighlightEmphasis); 2] = [
+    ("strong", WordHighlightEmphasis::Strong),
+    ("subtle", WordHighlightEmphasis::Subtle),
+];
 
 pub(super) fn session(pid: u32, name: &str, work: &str) -> TestResult<AgentRow> {
     Ok(serde_json::from_value(serde_json::json!({
@@ -865,6 +869,23 @@ fn replace_emphasis(path: &Path, value: &str) -> TestResult {
     Ok(())
 }
 
+/// Rewrites the emphasis in place with one write call and no truncate, so a watcher
+/// reads either the old text or the new text, never an empty or partial file.
+fn overwrite_emphasis(path: &Path, value: &str) -> TestResult {
+    let text = format!("[word_highlight]\nemphasis = '{value}'\n");
+    let current_len = std::fs::metadata(path)?.len();
+    let new_len = u64::try_from(text.len())?;
+    if current_len != new_len {
+        return Err(format!("config has {current_len} bytes but new text has {new_len}").into());
+    }
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    let written = std::os::unix::fs::FileExt::write_at(&file, text.as_bytes(), 0)?;
+    if written != text.len() {
+        return Err(format!("wrote {written} of {new_len} config bytes").into());
+    }
+    Ok(())
+}
+
 #[test]
 fn config_reader_reports_an_atomic_replacement_after_a_rename_event() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -894,10 +915,11 @@ fn config_watcher_reports_each_atomic_replacement_and_a_later_in_place_write() -
     let updates = WordHighlightUpdates::spawn(path.clone());
     check_config_replacements(&updates, &path, CONFIG_REPLACEMENTS)?;
 
-    std::fs::write(&path, "[word_highlight]\nemphasis = 'clear'\n")?;
+    let (value, expected) = EMPHASIS_CYCLE[CONFIG_REPLACEMENTS % EMPHASIS_CYCLE.len()];
+    overwrite_emphasis(&path, value)?;
     assert!(matches!(
         updates.receive_for_test("in-place write after the final replacement")?,
-        WordHighlightUpdate::Valid(WordHighlightEmphasis::Clear)
+        WordHighlightUpdate::Valid(emphasis) if emphasis == expected
     ));
     Ok(())
 }
@@ -933,7 +955,7 @@ fn config_watcher_rearms_after_its_symlink_target_returns() -> TestResult {
         WordHighlightUpdate::Valid(WordHighlightEmphasis::Subtle)
     ));
 
-    std::fs::write(&config.target, "[word_highlight]\nemphasis = 'strong'\n")?;
+    overwrite_emphasis(&config.target, "strong")?;
     assert!(matches!(
         updates.receive_for_test("in-place write after linked target restored")?,
         WordHighlightUpdate::Valid(WordHighlightEmphasis::Strong)
@@ -975,11 +997,8 @@ fn check_config_replacements(
         updates.receive_for_test("watcher startup with subtle emphasis")?,
         WordHighlightUpdate::Valid(WordHighlightEmphasis::Subtle)
     ));
-    let cases = [
-        ("strong", WordHighlightEmphasis::Strong),
-        ("subtle", WordHighlightEmphasis::Subtle),
-    ];
-    for (index, (value, expected)) in cases.into_iter().cycle().take(replacements).enumerate() {
+    let cases = EMPHASIS_CYCLE.into_iter().cycle().take(replacements);
+    for (index, (value, expected)) in cases.enumerate() {
         replace_emphasis(path, value)?;
         let step = format!("atomic replacement {} with {value} emphasis", index + 1);
         let received = updates.receive_for_test(&step)?;
