@@ -353,6 +353,7 @@ mod tests {
     use super::read_claim_head;
     use super::read_packed_reference;
     use super::read_reference_from_files;
+    use crate::git::RepositorySnapshot;
 
     #[test]
     fn invalid_head_names_the_file_and_reference() -> Result<(), Box<dyn Error>> {
@@ -363,7 +364,7 @@ mod tests {
         fs::create_dir(admin.join("refs"))?;
         let path = admin.join("HEAD");
         fs::write(&path, "ref: refs/heads/bad name\n")?;
-        let repository = crate::git::RepositorySnapshot::discover(&root)?;
+        let repository = RepositorySnapshot::discover(&root)?;
         let error = super::read_head_snapshot_from_files(&repository)
             .err()
             .ok_or("expected an invalid HEAD")?;

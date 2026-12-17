@@ -196,6 +196,7 @@ fn append_worktree_head(
 
 #[cfg(test)]
 mod tests {
+    use super::LinkedWorktree;
     use super::worktrees;
     use crate::git::RepositorySnapshot;
     use crate::git::command;
@@ -327,7 +328,7 @@ mod tests {
     fn empty_registration_names_the_linked_worktree() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join("gitdir"), "")?;
-        let error = super::LinkedWorktree::read(directory.path())
+        let error = LinkedWorktree::read(directory.path())
             .err()
             .ok_or("expected an empty registration")?;
         assert_eq!(

@@ -472,6 +472,7 @@ mod tests {
     use super::parse_phase_committed_paths;
     use super::parse_working_tree_status;
     use crate::git::GitError;
+    use crate::git::GitReply;
     use crate::git::INCURSION_ATTRIBUTION_RECORD_MARKER;
     use crate::git::Reachability;
     use crate::ids::GitObjectId;
@@ -789,7 +790,7 @@ mod tests {
             command: "git log at /repo".into(),
             stderr:  stderr.clone(),
         });
-        let direct = completed_git_output(Ok(crate::git::GitReply {
+        let direct = completed_git_output(Ok(GitReply {
             source: "git log at /repo".into(),
             output: Output {
                 status: ExitStatus::from_raw(1 << 8),
@@ -855,7 +856,7 @@ mod tests {
         ))));
         assert!(matches!(unavailable, Err(DriftFingerprintError::Io(_))));
 
-        let unsuccessful = completed_git_output(Ok(crate::git::GitReply {
+        let unsuccessful = completed_git_output(Ok(GitReply {
             source: "git log at /repo".into(),
             output: Output {
                 status: ExitStatus::from_raw(1 << 8),

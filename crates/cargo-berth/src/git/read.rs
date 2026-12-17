@@ -7,6 +7,7 @@ const COMPARE_GIT_TREES: &str = "compare Git trees";
 
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::env::VarError;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
@@ -444,7 +445,7 @@ pub(super) fn status_for_pathspecs(
         )
         .map_err(|error| failure(root, "read status", error))?;
     let mut paths: BTreeMap<Vec<u8>, [u8; 2]> = BTreeMap::new();
-    let mut untracked = std::collections::BTreeSet::new();
+    let mut untracked = BTreeSet::new();
     let rename_error = |step| failure(root, step, "rename tracking remained enabled");
     for change in changes {
         let change = change.map_err(|error| failure(root, "read status entry", error))?;
@@ -503,7 +504,7 @@ pub(super) fn status_for_pathspecs(
 fn checkout_status(
     root: &Path,
     paths: BTreeMap<Vec<u8>, [u8; 2]>,
-    untracked: std::collections::BTreeSet<Vec<u8>>,
+    untracked: BTreeSet<Vec<u8>>,
 ) -> CheckoutStatus {
     let mut bytes = porcelain_status(paths);
     bytes.extend(porcelain_status(
@@ -898,6 +899,7 @@ mod tests {
     use gix::config::Source;
 
     use super::CommitRepositoryReader;
+    use super::GitOutputSource;
     use super::GitReadRequirement;
     use super::RepositoryRead;
     use super::status;
@@ -909,6 +911,7 @@ mod tests {
     use crate::git::object::BranchUpstream;
     use crate::git::object::CommitObjectResolution;
     use crate::git::object::OperationObjectReader;
+    use crate::git::refs::IntegrationProofRef;
     use crate::git::refs::ReferenceLookup;
     use crate::git::snapshot::RepositorySnapshot;
     use crate::git::worktree;
@@ -998,7 +1001,7 @@ esac"#,
             )
         );
         let objects = OperationObjectReader::new(root);
-        let error = crate::git::refs::IntegrationProofRef::resolve(&objects, "bad name")
+        let error = IntegrationProofRef::resolve(&objects, "bad name")
             .err()
             .ok_or("invalid branch")?;
         assert_eq!(
@@ -1765,7 +1768,7 @@ esac"#,
         assert_eq!(
             objects.upstream_references()?["refs/heads/main"],
             BranchUpstream::from_reference(
-                super::GitOutputSource::Command("for-each-ref", fixture.root()),
+                GitOutputSource::Command("for-each-ref", fixture.root()),
                 expected.trim()
             )?
         );

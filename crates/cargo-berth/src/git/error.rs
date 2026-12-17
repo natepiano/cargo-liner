@@ -28,6 +28,7 @@ use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::InvalidReservationScopePath;
 use crate::ids::ReservationScopePath;
+use crate::ledger::FullRefName;
 use crate::scope::PathCaseError;
 
 /// The Git query or file that supplied the field under inspection.
@@ -73,7 +74,7 @@ impl GitOutputSource<'_> {
         }
     }
 
-    pub(super) fn reference(self, reference: &str) -> Result<crate::ledger::FullRefName, GitError> {
+    pub(super) fn reference(self, reference: &str) -> Result<FullRefName, GitError> {
         reference
             .parse()
             .map_err(|_| GitError::InvalidReferenceName {

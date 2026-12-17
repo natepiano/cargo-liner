@@ -562,6 +562,7 @@ mod tests {
     use super::CoordinationRunMarkerAtRetirement;
     use super::CoordinationRunMarkerRemoval;
     use super::DiscoveryCeilings;
+    use super::GIT_DIRECTORY_NAME;
     use super::WorktreeContext;
     use super::read_git_administrative_layout;
     use super::read_git_directory_file;

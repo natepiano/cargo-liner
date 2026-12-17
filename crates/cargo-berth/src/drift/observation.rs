@@ -830,7 +830,13 @@ pub(crate) fn working_tree_changed_paths(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use super::DriftComparisonMode;
     use super::RepositorySnapshot;
+    use super::ReservationId;
+    use super::RetainedReservationSet;
     use crate::git;
 
     #[test]
@@ -839,13 +845,13 @@ mod tests {
         let root = directory.path().canonicalize()?;
         git::query(&root, ["init", "--quiet"])?.success()?;
         let repository = RepositorySnapshot::discover(&root)?;
-        let id = super::ReservationId::new();
-        let reservations = super::RetainedReservationSet::replay(&[])?;
+        let id = ReservationId::new();
+        let reservations = RetainedReservationSet::replay(&[])?;
         let error = super::observe_full(
             &repository,
             &reservations,
             &[id],
-            super::DriftComparisonMode::FullPhaseStart,
+            DriftComparisonMode::FullPhaseStart,
         )
         .err()
         .ok_or("expected unknown reservation")?;
@@ -873,7 +879,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn unsupported_name_identifies_the_status_reader() -> Result<(), Box<dyn std::error::Error>> {
-        use std::os::unix::ffi::OsStrExt as _;
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         git::query(&root, ["init", "--quiet"])?.success()?;
