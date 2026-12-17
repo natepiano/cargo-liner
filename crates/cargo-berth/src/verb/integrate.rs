@@ -280,12 +280,10 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
             CommandVerb::Integrate,
             &format!("{error} Run cargo-berth integrate {reservation_id} again."),
         ),
-        GateError::Transaction(LedgerTransactionError::CorrectableInput(error)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Integrate, &error.to_string())
-        },
-        GateError::Transaction(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error)
-        },
+        GateError::Transaction(error)
+        | GateError::Reconciliation(ReconcileError::Transaction(
+            error @ LedgerTransactionError::ProposedOrderingCycle(..),
+        )) => OutputEnvelope::transaction_error(CommandVerb::Integrate, &error),
         GateError::CoordinationIdentity(rejection) => {
             OutputEnvelope::integration_rejected(reservation_id, rejection)
         },
@@ -297,10 +295,7 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
         GateError::Config(error) => {
             OutputEnvelope::ledger_error(CommandVerb::Integrate, &LedgerError::Config(error))
         },
-        GateError::Ledger(error)
-        | GateError::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
-            OutputEnvelope::ledger_error(CommandVerb::Integrate, &error)
-        },
+        GateError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Integrate, &error),
         GateError::Reconciliation(ReconcileError::Replay(journal, error)) => {
             OutputEnvelope::replay_failure(CommandVerb::Integrate, &journal, &error)
         },

@@ -83,6 +83,7 @@ use crate::ledger::JournalCompaction;
 use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerInitialization;
+use crate::ledger::LedgerTransactionError;
 use crate::ledger::MUTATING_VERB_CONTENTION_TOLERANCE;
 use crate::ledger::OrderingClaimOrigin;
 use crate::ledger::OrderingCycleRepair;
@@ -2242,6 +2243,31 @@ impl OutputEnvelope {
                     pending_environment_bypasses,
                 },
             )),
+        }
+    }
+
+    /// Give each transaction failure the same status across commands.
+    pub(crate) fn transaction_error(verb: CommandVerb, error: &LedgerTransactionError) -> Self {
+        match error {
+            LedgerTransactionError::ProposedOrderingCycle(..) => {
+                let message = error.to_string();
+                let mut output = Self::invalid_input(verb, &message);
+                output.status = OutputStatus::OrderingCycle;
+                output.exit_code = BerthExit::BlockedByOrdering;
+                output.presentation = engine_result_presentation(
+                    "cargo-berth did not record the requested ordering.",
+                    &message,
+                );
+                output
+            },
+            LedgerTransactionError::LedgerUnreadable(error) => Self::ledger_error(verb, error),
+            LedgerTransactionError::LockContention(_) => Self::contention(verb, &error.to_string()),
+            LedgerTransactionError::CorrectableInput(error) => {
+                Self::invalid_input(verb, &error.to_string())
+            },
+            LedgerTransactionError::DerivedRecordTooLarge { .. } => {
+                Self::ledger_unreadable(verb, error)
+            },
         }
     }
 

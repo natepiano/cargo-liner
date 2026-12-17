@@ -927,12 +927,18 @@ code `5`.
 
 ## Ordering cycle refusal
 
-A `claim`, including one that widens a reservation, or a `sequence` whose new
-ordering edges would close a cycle with the live edges returns
-`status = "ordering_cycle"` and exit code `2`, and appends nothing. One claim checks all its new edges together. The
-`message` names the cycle in order as reservation ids joined by ` -> `. A
-`claim` carries `payload.kind = "no_facts"`; a `sequence` keeps its rejected
-sequence payload.
+A `claim` or `sequence` that would close a cycle returns `ordering_cycle` and
+exit code `2`. The command appends nothing. A claim checks all new edges
+together, including edges that widen a reservation.
+
+During command validation, `message` lists the reservation IDs in cycle order
+with ` -> ` between them. A `claim` returns `payload.kind = "no_facts"`.
+A `sequence` keeps its rejected sequence payload.
+
+If transaction validation detects the proposed cycle, it returns the same
+status and exit code with `payload.kind = "no_facts"`. The message reads
+`proposed ordering edge X -> Y creates a cycle`. A cycle already in the
+journal causes a replay failure with `ledger_unreadable` and exit code `4`.
 
 `cargo-berth init --repair-ordering-cycle --json` returns `verb = "init"`,
 `status = "clear"`, exit code `0`, and `payload.kind = "no_facts"`. It appends

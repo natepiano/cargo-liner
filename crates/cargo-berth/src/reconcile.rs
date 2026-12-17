@@ -6526,23 +6526,12 @@ impl ReconcileError {
     /// Convert a failed prerequisite into the requesting verb's public response.
     pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
         match self {
-            Self::Transaction(error @ LedgerTransactionError::LockContention(_)) => {
-                OutputEnvelope::contention(command_verb, &error.to_string())
-            },
-            Self::Transaction(LedgerTransactionError::CorrectableInput(error)) => {
-                OutputEnvelope::invalid_input(command_verb, &error.to_string())
-            },
-            Self::Transaction(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-                OutputEnvelope::ledger_unreadable(command_verb, &error)
-            },
+            Self::Transaction(error) => OutputEnvelope::transaction_error(command_verb, &error),
             Self::Config(error) => {
                 OutputEnvelope::ledger_error(command_verb, &LedgerError::Config(error))
             },
             Self::Git(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
-            Self::Ledger(error)
-            | Self::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
-                OutputEnvelope::ledger_error(command_verb, &error)
-            },
+            Self::Ledger(error) => OutputEnvelope::ledger_error(command_verb, &error),
             Self::Replay(path, error) => {
                 OutputEnvelope::replay_failure(command_verb, &path, &error)
             },

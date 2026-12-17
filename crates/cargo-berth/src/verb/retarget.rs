@@ -8,7 +8,6 @@ use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
-use crate::ledger::LedgerTransactionError;
 use crate::ledger::LedgerTransactionOutcome;
 use crate::ledger::TargetRefusal;
 use crate::ledger::TargetSource;
@@ -137,17 +136,6 @@ fn execute_after_reconciliation(
         Ok(LedgerTransactionOutcome::Rejected(RetargetRejection::Replay(error))) => {
             OutputEnvelope::replay_failure(CommandVerb::Retarget, ledger.journal_path(), &error)
         },
-        Err(error @ LedgerTransactionError::LockContention(_)) => {
-            OutputEnvelope::contention(CommandVerb::Retarget, &error.to_string())
-        },
-        Err(LedgerTransactionError::CorrectableInput(error)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Retarget, &error.to_string())
-        },
-        Err(LedgerTransactionError::LedgerUnreadable(error)) => {
-            OutputEnvelope::ledger_error(CommandVerb::Retarget, &error)
-        },
-        Err(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Retarget, &error)
-        },
+        Err(error) => OutputEnvelope::transaction_error(CommandVerb::Retarget, &error),
     }
 }

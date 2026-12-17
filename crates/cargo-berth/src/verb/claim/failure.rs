@@ -193,20 +193,7 @@ impl ClaimError {
             Self::InvalidRepositoryTrunk(error) => {
                 OutputEnvelope::invalid_input(command_verb, &error)
             },
-            Self::Transaction(error) => match error {
-                LedgerTransactionError::CorrectableInput(error) => {
-                    OutputEnvelope::invalid_input(command_verb, &error.to_string())
-                },
-                LedgerTransactionError::LockContention(_) => {
-                    OutputEnvelope::contention(command_verb, &error.to_string())
-                },
-                LedgerTransactionError::LedgerUnreadable(error) => {
-                    OutputEnvelope::ledger_error(command_verb, &error)
-                },
-                error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-                    OutputEnvelope::ledger_unreadable(command_verb, &error)
-                },
-            },
+            Self::Transaction(error) => OutputEnvelope::transaction_error(command_verb, &error),
             Self::CoordinationIdentity(rejection) => {
                 OutputEnvelope::coordination_identity_rejected(command_verb, rejection)
             },

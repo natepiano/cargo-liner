@@ -203,16 +203,12 @@ pub(crate) fn execute(
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
         },
         Err(DriftExecutionError::Claim(error)) => error.into_output(CommandVerb::Drift),
-        Err(DriftExecutionError::Transaction(
-            error @ LedgerTransactionError::LockContention(_),
-        )) => OutputEnvelope::contention(CommandVerb::Drift, &error.to_string()),
-        Err(DriftExecutionError::Transaction(LedgerTransactionError::CorrectableInput(error))) => {
-            OutputEnvelope::invalid_input(CommandVerb::Drift, &error.to_string())
+        Err(DriftExecutionError::Transaction(error)) => {
+            OutputEnvelope::transaction_error(CommandVerb::Drift, &error)
         },
-        Err(
-            DriftExecutionError::Ledger(error)
-            | DriftExecutionError::Transaction(LedgerTransactionError::LedgerUnreadable(error)),
-        ) => OutputEnvelope::ledger_error(CommandVerb::Drift, &error),
+        Err(DriftExecutionError::Ledger(error)) => {
+            OutputEnvelope::ledger_error(CommandVerb::Drift, &error)
+        },
         Err(DriftExecutionError::Replay(error)) => {
             OutputEnvelope::replay_failure(CommandVerb::Drift, ledger.journal_path(), &error)
         },
