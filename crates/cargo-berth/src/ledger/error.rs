@@ -418,7 +418,7 @@ impl Display for LedgerTransactionError {
         match self {
             Self::LedgerUnreadable(error) => error.fmt(formatter),
             Self::ProposedOrderingCycle(before, after) => write!(
-                f,
+                formatter,
                 "proposed ordering edge {before} -> {after} creates a cycle"
             ),
             Self::LockContention(path) => lock::format_timeout(formatter, path),
