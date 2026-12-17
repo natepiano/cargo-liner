@@ -3,7 +3,12 @@
 use rusqlite::Connection;
 use serde::Serialize;
 
+use super::assignment;
 use super::create::TicketDraft;
+use super::edits;
+use super::maintenance;
+use super::merge;
+use super::publication;
 
 pub(super) const PROTOCOL: i64 = 1;
 const LEDGER_SCHEMA: i64 = 54;
@@ -45,20 +50,18 @@ pub(super) fn write(
         )));
     }
     match action {
-        "withdraw-superseded" | "finding-need" => super::maintenance::write(connection, action, input),
-        "merge" | "share-checkpoint" | "release-berth" => {
-            super::merge::write(connection, action, input)
-        },
+        "withdraw-superseded" | "finding-need" => maintenance::write(connection, action, input),
+        "merge" | "share-checkpoint" | "release-berth" => merge::write(connection, action, input),
         "reserve-id" => reserve_id(connection),
         "prepare-publication" | "finish-publication" | "checkpoint" | "restore-checkpoint" => {
-            super::publication::write(connection, action, input)
+            publication::write(connection, action, input)
         },
         "yield-path" | "yield-findings" | "refuse" | "widen" => {
-            super::edits::write(connection, action, input)
+            edits::write(connection, action, input)
         },
         "add" => serde_json::from_str::<TicketDraft>(input)?.insert(connection),
         "assign" | "base" | "drop" | "recover" | "reservation" => {
-            super::assignment::write(connection, action, input)
+            assignment::write(connection, action, input)
         },
         _ => Err(WriteError::Refused(format!(
             "unknown ticket operation {action}"

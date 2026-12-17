@@ -6,6 +6,7 @@ use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::params;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::store::Reply;
 use super::store::WriteError;
@@ -14,37 +15,37 @@ use super::store::WriteError::Refused;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Assignment {
-    id: String,
-    branch: String,
-    tip: String,
-    plan: String,
+    id:           String,
+    branch:       String,
+    tip:          String,
+    plan:         String,
     // Only assigned peers without a base need a resolved commit.
     predecessors: BTreeMap<String, Option<String>>,
-    recorded_at: String,
+    recorded_at:  String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevisionInput {
-    id: String,
-    branch: String,
-    base: String,
+    id:          String,
+    branch:      String,
+    base:        String,
     recorded_at: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
-    id: String,
-    state: String,
-    batch: Option<String>,
+    id:          String,
+    state:       String,
+    batch:       Option<String>,
     recorded_at: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Reservation {
-    id: String,
+    id:   String,
     plan: String,
 }
 
@@ -63,7 +64,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
 }
 
 pub(super) fn save(db: &Connection, id: &str, plan: &str) -> Result<(), WriteError> {
-    let value: serde_json::Value = serde_json::from_str(plan)?;
+    let value: Value = serde_json::from_str(plan)?;
     if !value["paths"].is_array() || !value["base"].is_string() {
         return Err(Refused(format!("{id}: invalid reservation")));
     }

@@ -1,60 +1,63 @@
 //! Record a verified candidate before the caller moves the Git branch.
 
-use rusqlite::{Connection, OptionalExtension as _, params};
+use rusqlite::Connection;
+use rusqlite::OptionalExtension as _;
+use rusqlite::params;
 use serde::Deserialize;
 
-use super::assignment::{check_publication, save};
+use super::assignment;
+use super::store::Reply;
+use super::store::WriteError;
 use super::store::WriteError::Refused;
-use super::store::{Reply, WriteError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CheckpointInput {
-    id: String,
-    branch: String,
-    candidate: String,
+    id:          String,
+    branch:      String,
+    candidate:   String,
     session_dir: String,
-    phase: String,
-    revision: i64,
-    plan: String,
+    phase:       String,
+    revision:    i64,
+    plan:        String,
 }
 
 #[derive(Deserialize)]
 struct Preparation {
     #[serde(flatten)]
-    candidate: CheckpointInput,
-    parent: String,
+    candidate:   CheckpointInput,
+    parent:      String,
     index_paths: String,
 }
 
 #[derive(Deserialize)]
 struct Checkpoint {
     #[serde(flatten)]
-    candidate: CheckpointInput,
+    candidate:   CheckpointInput,
     recorded_at: String,
-    restamps: Vec<Restamp>,
+    restamps:    Vec<Restamp>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Restamp {
     judgment_id: i64,
-    scope: String,
+    scope:       String,
     fingerprint: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Finish {
-    id: String,
+    id:        String,
     candidate: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Restore {
-    id: String,
-    revision: i64,
+    id:          String,
+    revision:    i64,
     recorded_at: String,
 }
 
@@ -108,9 +111,9 @@ fn validate(db: &Connection, c: &CheckpointInput) -> Result<(), WriteError> {
 fn prepare(db: &Connection, request: Preparation) -> Result<Reply, WriteError> {
     let c = request.candidate;
     let _: Vec<String> = serde_json::from_str(&request.index_paths)?;
-    check_publication(db, &c.id)?;
+    assignment::check_publication(db, &c.id)?;
     validate(db, &c)?;
-    save(db, &c.id, &c.plan)?;
+    assignment::save(db, &c.id, &c.plan)?;
     if db.execute(
         "INSERT INTO main.ticket_publications(ticket,branch,parent,candidate,index_paths,session_dir,phase)
          SELECT id,branch,?3,?4,?5,?6,?7 FROM main.tickets
@@ -161,7 +164,7 @@ fn checkpoint(db: &Connection, request: Checkpoint) -> Result<Reply, WriteError>
         "UPDATE main.tickets SET state='checkpointed',checkpoint=?,updated_at=? WHERE id=?",
         [&c.candidate, &request.recorded_at, id],
     )?;
-    save(db, id, &c.plan)?;
+    assignment::save(db, id, &c.plan)?;
     if !c.session_dir.is_empty() {
         db.execute(
             "UPDATE main.tickets SET reservation_session_dir=?,reservation_phase=? WHERE id=?",

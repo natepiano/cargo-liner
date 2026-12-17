@@ -1,29 +1,32 @@
 //! Apply the caller's withdrawal and overlap checks at the observed ledger revision.
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
+use rusqlite::params;
 use serde::Deserialize;
+use serde_json::Value;
 
-use super::assignment::{check_publication, save};
-use super::publication::check_revision;
+use super::assignment;
+use super::publication;
+use super::store::Reply;
+use super::store::WriteError;
 use super::store::WriteError::Refused;
-use super::store::{Reply, WriteError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Withdrawal {
-    revision: i64,
+    revision:    i64,
     recorded_at: String,
-    cancelled: Vec<String>,
+    cancelled:   Vec<String>,
     generations: Vec<GenerationInput>,
-    withdrawn: Vec<Finding>,
+    withdrawn:   Vec<Finding>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenerationInput {
-    rule: String,
-    generation: i64,
-    current_blob: String,
+    rule:            String,
+    generation:      i64,
+    current_blob:    String,
     fresh_judgments: Vec<i64>,
 }
 
@@ -31,7 +34,7 @@ struct GenerationInput {
 #[serde(deny_unknown_fields)]
 struct Finding {
     identity: String,
-    reason: Reason,
+    reason:   Reason,
 }
 
 #[derive(Deserialize)]
@@ -44,12 +47,12 @@ enum Reason {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Need {
-    revision: i64,
-    identity: String,
-    path: String,
+    revision:    i64,
+    identity:    String,
+    path:        String,
     recorded_at: String,
-    blocked: bool,
-    plan: Option<String>,
+    blocked:     bool,
+    plan:        Option<String>,
 }
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
@@ -61,10 +64,10 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
 }
 
 fn withdraw(db: &Connection, request: Withdrawal) -> Result<Reply, WriteError> {
-    check_revision(db, request.revision)?;
+    publication::check_revision(db, request.revision)?;
     let now = &request.recorded_at;
     for id in &request.cancelled {
-        check_publication(db, id)?;
+        assignment::check_publication(db, id)?;
         if db.execute(
             "UPDATE main.tickets SET state='dropped',updated_at=? WHERE id=? AND state IN ('queued','assigned')",
             [now,id],
@@ -128,7 +131,7 @@ fn advance(db: &Connection, change: GenerationInput) -> Result<(), WriteError> {
 }
 
 fn need(db: &Connection, request: Need) -> Result<Reply, WriteError> {
-    check_revision(db, request.revision)?;
+    publication::check_revision(db, request.revision)?;
     let id = &request.identity;
     let path = &request.path;
     let (ticket, state): (String, Option<String>) = db.query_row(
@@ -138,7 +141,7 @@ fn need(db: &Connection, request: Need) -> Result<Reply, WriteError> {
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     if !ticket.is_empty() {
-        check_publication(db, &ticket)?;
+        assignment::check_publication(db, &ticket)?;
     }
     if request.blocked {
         db.execute(
@@ -162,7 +165,7 @@ fn need(db: &Connection, request: Need) -> Result<Reply, WriteError> {
         let plan = request
             .plan
             .ok_or_else(|| Refused(format!("{ticket}: missing reservation")))?;
-        let value: serde_json::Value = serde_json::from_str(&plan)?;
+        let value: Value = serde_json::from_str(&plan)?;
         let entry = serde_json::json!([path, "recorded need"]);
         if !value["paths"]
             .as_array()
@@ -170,7 +173,7 @@ fn need(db: &Connection, request: Need) -> Result<Reply, WriteError> {
         {
             return Err(Refused(format!("{ticket}: missing need for {path}")));
         }
-        save(db, &ticket, &plan)?;
+        assignment::save(db, &ticket, &plan)?;
     }
     db.execute(
         "DELETE FROM main.blocked_finding_needs WHERE finding_id=? AND path=?",

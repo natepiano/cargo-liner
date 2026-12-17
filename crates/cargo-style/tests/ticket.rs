@@ -533,7 +533,9 @@ fn ticket_publication_recovers_before_and_after_branch_move() -> TestResult<()> 
     prepare["revision"] = json!(2);
     successful(&call(&path, "prepare-publication", &prepare)?)?;
     let mut checkpoint = prepare;
-    let fields = checkpoint.as_object_mut().ok_or("missing candidate object")?;
+    let fields = checkpoint
+        .as_object_mut()
+        .ok_or("missing candidate object")?;
     fields.remove("parent");
     fields.remove("index_paths");
     checkpoint["restamps"] = json!([]);

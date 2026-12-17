@@ -1,42 +1,46 @@
 //! Apply the caller's Git proofs to the ledger revision that supplied their inputs.
 
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
+use rusqlite::params;
 use serde::Deserialize;
 
-use super::assignment::check_publication;
-use super::edits::{Disposition, save_disposition};
-use super::publication::{Restamp, check_revision, restamp};
+use super::assignment;
+use super::edits;
+use super::edits::Disposition;
+use super::publication;
+use super::publication::Restamp;
+use super::store::Reply;
+use super::store::WriteError;
 use super::store::WriteError::Refused;
-use super::store::{Reply, WriteError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Merge {
-    id: String,
-    checkpoint: String,
-    revision: i64,
+    id:          String,
+    checkpoint:  String,
+    revision:    i64,
     recorded_at: String,
-    restamps: Vec<Restamp>,
-    moves: Vec<Move>,
-    checks: Vec<Check>,
+    restamps:    Vec<Restamp>,
+    moves:       Vec<Move>,
+    checks:      Vec<Check>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Move {
-    identity: String,
-    path: String,
-    old_line: i64,
+    identity:    String,
+    path:        String,
+    old_line:    i64,
     from_commit: String,
-    line: i64,
-    text: String,
+    line:        i64,
+    text:        String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Check {
     identity: String,
-    outcome: Outcome,
+    outcome:  Outcome,
 }
 
 #[derive(Deserialize)]
@@ -51,9 +55,9 @@ enum Outcome {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
-    id: String,
+    id:          String,
     session_dir: String,
-    phase: String,
+    phase:       String,
 }
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
@@ -68,7 +72,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
 fn merge(db: &Connection, request: Merge) -> Result<Reply, WriteError> {
     let id = &request.id;
     let now = &request.recorded_at;
-    check_publication(db, id)?;
+    assignment::check_publication(db, id)?;
     let (state, kind): (String, String) = db.query_row(
         "SELECT state,kind FROM main.tickets WHERE id=? AND checkpoint=? AND checkpoint!=''",
         [id, &request.checkpoint],
@@ -77,7 +81,7 @@ fn merge(db: &Connection, request: Merge) -> Result<Reply, WriteError> {
     if state == "merged" {
         return Ok(Reply::Matching);
     }
-    check_revision(db, request.revision)?;
+    publication::check_revision(db, request.revision)?;
     if state != "checkpointed"
         || db.query_row(
             "SELECT EXISTS(SELECT 1 FROM main.ticket_predecessors p JOIN main.tickets t
@@ -106,7 +110,7 @@ fn merge(db: &Connection, request: Merge) -> Result<Reply, WriteError> {
             "{id}: build evidence does not match the filed findings"
         )));
     }
-    restamp(db, &request.restamps, &request.checkpoint, now)?;
+    publication::restamp(db, &request.restamps, &request.checkpoint, now)?;
     for item in request.moves {
         if db.execute("UPDATE main.held_findings SET line=?1,text=?2,followed_from=path,
             followed_from_line=line,followed_from_commit=?3,followed_at=?4,updated_at=?5
@@ -141,7 +145,7 @@ fn record(db: &Connection, check: Check, now: &str) -> Result<(), WriteError> {
         Outcome::Unchecked => (),
         outcome => {
             if let Outcome::Blocked(disposition) = outcome {
-                save_disposition(db, identity, &disposition)?;
+                edits::save_disposition(db, identity, &disposition)?;
             }
             db.execute(
                 "UPDATE main.held_findings SET build_ticket='',updated_at=? WHERE finding_id=?",

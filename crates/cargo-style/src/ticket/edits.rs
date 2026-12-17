@@ -1,21 +1,27 @@
 //! Apply edits after the caller checks the Git inputs and approval under the ledger lock.
 
-use rusqlite::{Connection, OptionalExtension as _, params};
-use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::collections::VecDeque;
 
-use super::assignment::{check_publication, save};
+use rusqlite::Connection;
+use rusqlite::OptionalExtension as _;
+use rusqlite::params;
+use serde::Deserialize;
+
+use super::assignment;
+use super::store::Reply;
+use super::store::WriteError;
 use super::store::WriteError::Refused;
-use super::store::{Reply, WriteError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    id: String,
-    revision: i64,
+    id:          String,
+    revision:    i64,
     recorded_at: String,
-    plan: Option<String>,
-    edit: Edit,
+    plan:        Option<String>,
+    edit:        Edit,
 }
 
 #[derive(Deserialize)]
@@ -29,7 +35,7 @@ enum Edit {
         paths: BTreeMap<String, Vec<String>>,
     },
     Refuse {
-        entries: Vec<Refusal>,
+        entries:        Vec<Refusal>,
         decision_rules: Option<BTreeMap<String, String>>,
     },
     Widen(Widening),
@@ -38,37 +44,37 @@ enum Edit {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Widening {
-    paths: Vec<String>,
-    reason: String,
-    by: String,
+    paths:    Vec<String>,
+    reason:   String,
+    by:       String,
     approved: bool,
-    allowed: BTreeSet<String>,
+    allowed:  BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Refusal {
-    identity: String,
-    reason: String,
+    identity:    String,
+    reason:      String,
     disposition: Option<Disposition>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Disposition {
-    name: String,
-    line: i64,
-    text: String,
-    kind: String,
+    name:   String,
+    line:   i64,
+    text:   String,
+    kind:   String,
     reason: String,
 }
 
 struct Member {
     identity: String,
-    rule: String,
-    path: String,
+    rule:     String,
+    path:     String,
     proposal: String,
-    state: String,
+    state:    String,
 }
 
 fn members(db: &Connection, id: &str, ids: &str) -> Result<Vec<Member>, WriteError> {
@@ -81,10 +87,10 @@ fn members(db: &Connection, id: &str, ids: &str) -> Result<Vec<Member>, WriteErr
         result.push(query.query_row([&identity, id], |row| {
             Ok(Member {
                 identity: row.get(0)?,
-                rule: row.get(1)?,
-                path: row.get(2)?,
+                rule:     row.get(1)?,
+                path:     row.get(2)?,
                 proposal: row.get(3)?,
-                state: row.get(4)?,
+                state:    row.get(4)?,
             })
         })?);
     }
@@ -95,7 +101,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
     let request: Request = serde_json::from_str(input)?;
     let id = &request.id;
     let now = &request.recorded_at;
-    check_publication(db, id)?;
+    assignment::check_publication(db, id)?;
     let (state,kind,ids,files,revision):(String,String,String,String,i64)=db.query_row(
         "SELECT state,kind,finding_ids,files,(SELECT revision FROM main.ledger_revision) FROM main.tickets WHERE id=?",
         [id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
@@ -151,7 +157,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
         release_members(db, id, now, action, &mut kept, &released)?;
     }
     if action != "refuse" && state != "queued" {
-        save(
+        assignment::save(
             db,
             id,
             request
