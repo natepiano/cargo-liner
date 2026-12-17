@@ -1189,8 +1189,14 @@ fn failed_reference_query_is_not_reported_as_a_missing_trunk() {
     assert_eq!(envelope["status"], "ledger_unreadable");
     assert!(
         envelope["message"].as_str().is_some_and(|message| {
-            message.contains("git rev-parse failed")
-                && message.contains(REFERENCE_FAILURE_DIAGNOSTIC)
+            message.contains(&format!(
+                "git rev-parse at {} failed",
+                repository
+                    .path()
+                    .canonicalize()
+                    .expect("repository root")
+                    .display()
+            )) && message.contains(REFERENCE_FAILURE_DIAGNOSTIC)
                 && !message.contains("does not exist")
         }),
         "reference query failure lost its diagnostic: {envelope}"

@@ -5,7 +5,6 @@ const RESOLVE_WORKTREE_DIRECTORY: &str = "resolve the worktree directory";
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Output;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -37,6 +36,7 @@ use crate::scope::PathCase;
 /// Successful staged, unstaged and untracked path observations in porcelain format.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CheckoutStatus {
+    pub(crate) source:    Box<str>,
     pub(crate) porcelain: Vec<u8>,
 }
 
@@ -150,16 +150,17 @@ impl RepositorySnapshot {
         self.worktrees
             .read(|| {
                 worktree::worktrees(self.repository_root())?.or_git(|| {
-                    self.successful_output(
-                        GIT_WORKTREE_COMMAND,
-                        &[
+                    let reply = command::query(
+                        self.repository_root(),
+                        [
                             GIT_WORKTREE_COMMAND,
                             GIT_WORKTREE_LIST_ARG,
                             GIT_PORCELAIN_ARG,
                             GIT_NUL_TERMINATED_ARG,
                         ],
-                    )
-                    .map(|output| output.stdout)
+                    )?
+                    .success()?;
+                    Ok(reply.output.stdout)
                 })
             })
             .map(Vec::as_slice)
@@ -215,32 +216,25 @@ impl RepositorySnapshot {
         checkout: &Path,
         pathspecs: &[String],
     ) -> Result<CheckoutStatus, GitError> {
-        read::status_for_pathspecs(checkout, pathspecs)?
-            .or_git(|| {
-                let output = command::command_output(
-                    command::git_command(checkout)
-                        .map_err(GitError::Io)?
-                        .args([
-                            "status",
-                            "--porcelain",
-                            "-z",
-                            "--no-renames",
-                            "--untracked-files=all",
-                            "--",
-                        ])
-                        .args(pathspecs),
-                )
-                .map_err(GitError::Io)?;
-                if output.status.success() {
-                    Ok(output.stdout)
-                } else {
-                    Err(GitError::CommandFailed {
-                        command: "status",
-                        stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                    })
-                }
+        read::status_for_pathspecs(checkout, pathspecs)?.or_git(|| {
+            let args = [
+                "status",
+                "--porcelain",
+                "-z",
+                "--no-renames",
+                "--untracked-files=all",
+                "--",
+            ];
+            let reply = command::query(
+                checkout,
+                args.into_iter().chain(pathspecs.iter().map(String::as_str)),
+            )?
+            .success()?;
+            Ok(CheckoutStatus {
+                source:    reply.source.into_boxed_str(),
+                porcelain: reply.output.stdout,
             })
-            .map(|porcelain| CheckoutStatus { porcelain })
+        })
     }
 
     /// Keep immutable branch-path evidence across generation retries and holders sharing an
@@ -330,28 +324,21 @@ impl RepositorySnapshot {
     /// Resolve HEAD attachment once with Git's symbolic-ref and backend semantics.
     fn read_head_attachment(&self) -> Result<HeadAttachment, GitError> {
         read::attachment(self.repository_root())?.or_git(|| {
-            let output = command::git_output(
+            let reply = command::query(
                 self.repository_root(),
                 [GIT_SYMBOLIC_REF_COMMAND, "--quiet", GIT_HEAD_REVISION],
-            )
-            .map_err(GitError::Io)?;
-            if output.status.success() {
-                let reference =
-                    GitOutputSource::Command(GIT_SYMBOLIC_REF_COMMAND, self.repository_root())
-                        .text(output.stdout)?;
-                return reference
-                    .trim()
-                    .parse()
-                    .map(|full_ref| HeadAttachment::Branch { full_ref })
-                    .map_err(|_| GitError::InvalidReferenceName { reference });
+            )?;
+            if reply.output.status.success() {
+                let source = GitOutputSource::Child(&reply.source);
+                let reference = source.text(reply.output.stdout)?;
+                return source
+                    .reference(reference.trim())
+                    .map(|full_ref| HeadAttachment::Branch { full_ref });
             }
-            if output.status.code() == Some(1) {
+            if reply.output.status.code() == Some(1) {
                 return Ok(HeadAttachment::Detached);
             }
-            Err(GitError::CommandFailed {
-                command: "symbolic-ref",
-                stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            })
+            Err(reply.failure())
         })
     }
 
@@ -371,27 +358,6 @@ impl RepositorySnapshot {
 
     /// Retain this operation's object child through a prepared journal action.
     pub(crate) fn object_reader(&self) -> OperationObjectReader { self.objects.clone() }
-
-    fn successful_output(
-        &self,
-        command: &'static str,
-        arguments: &[&str],
-    ) -> Result<Output, GitError> {
-        let output = command::command_output(
-            command::git_command(self.repository_root())
-                .map_err(GitError::Io)?
-                .args(arguments),
-        )
-        .map_err(GitError::Io)?;
-        if output.status.success() {
-            Ok(output)
-        } else {
-            Err(GitError::CommandFailed {
-                command,
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            })
-        }
-    }
 }
 
 #[cfg(test)]

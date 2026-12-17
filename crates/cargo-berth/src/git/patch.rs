@@ -49,6 +49,7 @@ use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::constants::GIT_WRITE_TREE_ARG;
 use super::error::GitError;
 use super::error::GitOutputSource;
+use super::error::GitText;
 use super::reachability::PhaseStartTargetFirstParentHistories;
 use crate::ids::GitObjectId;
 use crate::ledger::ReservationScopeSet;
@@ -275,7 +276,11 @@ impl ScopedSymmetricDifference {
                 ),
                 format!("{GIT_EXCLUDE_REVISION_PREFIX}{phase_start_head}"),
             ]);
-            let (source, merged_commits) = rev_list(repository_root, &arguments)?;
+            let GitText {
+                source: description,
+                text: merged_commits,
+            } = rev_list(repository_root, &arguments)?;
+            let source = GitOutputSource::Child(&description);
             let carries_equivalent = merged_commits
                 .lines()
                 .map(|id| source.object_id(id))
@@ -341,11 +346,15 @@ fn commit_count(repository_root: &Path, range: &str) -> Result<usize, GitError> 
         GIT_COUNT_ARG.to_owned(),
         range.to_owned(),
     ];
-    let (_, output) = rev_list(repository_root, &arguments)?;
+    let GitText {
+        source,
+        text: output,
+    } = rev_list(repository_root, &arguments)?;
     output
         .trim()
         .parse()
         .map_err(|_| GitError::UncountableCommitRange {
+            source,
             range: range.to_owned(),
         })
 }
@@ -377,7 +386,11 @@ fn phase_equivalent_commits(
             arguments.extend(scope_pathspecs(scopes));
         },
     }
-    let (source, output) = rev_list(repository_root, &arguments)?;
+    let GitText {
+        source: description,
+        text: output,
+    } = rev_list(repository_root, &arguments)?;
+    let source = GitOutputSource::Child(&description);
     output
         .lines()
         .filter_map(|line| line.strip_prefix(GIT_EQUIVALENT_COMMIT_MARK))
@@ -397,7 +410,11 @@ fn first_parent_commits(
         format!("{GIT_MAX_COUNT_ARG_PREFIX}{limit}"),
         tip.to_string(),
     ];
-    let (source, output) = rev_list(repository_root, &arguments)?;
+    let GitText {
+        source: description,
+        text: output,
+    } = rev_list(repository_root, &arguments)?;
+    let source = GitOutputSource::Child(&description);
     output
         .lines()
         .map(|commit| source.object_id(commit))
@@ -405,19 +422,9 @@ fn first_parent_commits(
 }
 
 /// Run one `rev-list` invocation and return its standard output.
-fn rev_list<'root>(
-    repository_root: &'root Path,
-    arguments: &[String],
-) -> Result<(GitOutputSource<'root>, String), GitError> {
-    let output = command::git_output_dynamic(repository_root, arguments).map_err(GitError::Io)?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_LIST_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let source = GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root);
-    Ok((source, source.text(output.stdout)?))
+fn rev_list(repository_root: &Path, arguments: &[String]) -> Result<GitText, GitError> {
+    let reply = command::query(repository_root, arguments)?.success()?;
+    GitText::decode(reply.source, reply.output.stdout)
 }
 
 fn scoped_patch_command_output(
@@ -804,6 +811,7 @@ fn target_scoped_change_position(
                 .iter()
                 .position(|target_commit| target_commit == scoped_commit)
                 .ok_or_else(|| GitError::ScopedCommitMissingFromTargetWalk {
+                    root:   repository_root.to_owned(),
                     commit: scoped_commit.clone(),
                 })
         })
@@ -882,7 +890,11 @@ fn scoped_symmetric_difference(
             .iter()
             .map(|path| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{path}")),
     );
-    let (source, output) = rev_list(repository_root, &arguments)?;
+    let GitText {
+        source: description,
+        text: output,
+    } = rev_list(repository_root, &arguments)?;
+    let source = GitOutputSource::Child(&description);
     let mut protected_unmatched_commit = ProtectedUnmatchedCommit::Absent;
     let mut target_unmatched_commits = HashSet::new();
     let mut equivalent_commits = HashSet::new();
@@ -930,18 +942,10 @@ fn target_first_parent_history(
         format!("{GIT_EXCLUDE_REVISION_PREFIX}{excluded_ancestor}"),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
     ];
-    let output = scoped_patch_command_output(
-        command::git_output_dynamic(repository_root, &arguments).into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_LOG_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        }
-        .into());
-    }
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let output = reply.output;
     parse_target_first_parent_history(
-        GitOutputSource::Command(GIT_LOG_COMMAND, repository_root),
+        GitOutputSource::Child(&reply.source),
         &output.stdout,
         affected_paths,
     )
@@ -1066,18 +1070,9 @@ fn protected_scoped_changes(
         GIT_PATHSPEC_SEPARATOR.to_owned(),
     ];
     arguments.extend(scope_pathspecs(scopes));
-    let output = scoped_patch_command_output(
-        command::git_output_dynamic(repository_root, &arguments).into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_DIFF_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        }
-        .into());
-    }
-    let output_text =
-        GitOutputSource::Command(GIT_DIFF_COMMAND, repository_root).text(output.stdout)?;
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let output = reply.output;
+    let output_text = GitOutputSource::Child(&reply.source).text(output.stdout)?;
     let mut fields = output_text.split('\0');
     let mut affected_paths = Vec::new();
     let mut scoped_replay_rename_detection =

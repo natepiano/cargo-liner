@@ -42,6 +42,7 @@ use super::constants::GIT_CONFIG_ZERO_VALUE;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_FILE_TYPE_MASK;
 use super::constants::GIT_FILESYSTEM_MONITOR_KEY;
+use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_GC_AUTO_KEY;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_INHERITED_READ_ENVIRONMENT;
@@ -56,14 +57,18 @@ use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_SHA256_OBJECT_FORMAT_VALUE;
 use super::constants::GIT_SPARSE_CHECKOUT_KEY;
 use super::constants::GIT_SPLIT_INDEX_KEY;
+use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::error::GitError;
 use super::error::GitOutputSource;
+use super::error::GitText;
 use super::installation;
 use super::object::BranchUpstream;
 use super::object::CommitObjectResolution;
+use super::refs::GIT_SHOW_REF_COMMAND;
 use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
 use super::refs::RetentionRefMutation;
+use super::snapshot::CheckoutStatus;
 use super::work;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -199,7 +204,7 @@ impl RetentionRefReader {
             let current = match reference {
                 Some(reference) => match reference.target.try_id() {
                     Some(id) => ReferenceLookup::Present(
-                        GitOutputSource::InProcess("show-ref", repository.git_dir())
+                        GitOutputSource::InProcess(GIT_SHOW_REF_COMMAND, repository.git_dir())
                             .object_id(&id.to_string())?,
                     ),
                     None => {
@@ -386,14 +391,17 @@ fn status_configuration(config: &File) -> RepositoryRead<()> {
 
 #[cfg(test)]
 fn status(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError> {
-    status_for_pathspecs(root, &[])
+    Ok(match status_for_pathspecs(root, &[])? {
+        RepositoryRead::InProcess(status) => RepositoryRead::InProcess(status.porcelain),
+        RepositoryRead::GitRequired(reason) => RepositoryRead::GitRequired(reason),
+    })
 }
 
 /// Read the no-renames porcelain columns that drift uses.
 pub(super) fn status_for_pathspecs(
     root: &Path,
     pathspecs: &[String],
-) -> Result<RepositoryRead<Vec<u8>>, GitError> {
+) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
     let repository = match open(root)? {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
@@ -487,11 +495,24 @@ pub(super) fn status_for_pathspecs(
             },
         }
     }
+    Ok(RepositoryRead::InProcess(checkout_status(
+        root, paths, untracked,
+    )))
+}
+
+fn checkout_status(
+    root: &Path,
+    paths: BTreeMap<Vec<u8>, [u8; 2]>,
+    untracked: std::collections::BTreeSet<Vec<u8>>,
+) -> CheckoutStatus {
     let mut bytes = porcelain_status(paths);
     bytes.extend(porcelain_status(
         untracked.into_iter().map(|path| (path, *b"??")).collect(),
     ));
-    Ok(RepositoryRead::InProcess(bytes))
+    CheckoutStatus {
+        source:    GitOutputSource::InProcess("status", root).description(),
+        porcelain: bytes,
+    }
 }
 
 /// Serialize tracked changes before untracked paths in Git's NUL-delimited format.
@@ -552,9 +573,8 @@ pub(super) fn attachment(root: &Path) -> Result<RepositoryRead<HeadAttachment>, 
         Some(name) => {
             let reference = name.as_bstr().to_string();
             HeadAttachment::Branch {
-                full_ref: reference
-                    .parse()
-                    .map_err(|_| GitError::InvalidReferenceName { reference })?,
+                full_ref: GitOutputSource::InProcess(GIT_SYMBOLIC_REF_COMMAND, root)
+                    .reference(&reference)?,
             }
         },
         None => HeadAttachment::Detached,
@@ -801,12 +821,18 @@ pub(super) fn upstreams(
                         GitReadRequirement::LocalUpstreamHead,
                     ));
                 },
-                Some(name) => BranchUpstream::from_reference(&name.to_string())?,
+                Some(name) => BranchUpstream::from_reference(
+                    GitOutputSource::InProcess(GIT_FOR_EACH_REF_COMMAND, root),
+                    &name.to_string(),
+                )?,
                 None => BranchUpstream::Unconfigured,
             }
         } else {
             match branch.remote_tracking_ref_name(Direction::Fetch) {
-                Some(Ok(name)) => BranchUpstream::from_reference(&name.as_bstr().to_string())?,
+                Some(Ok(name)) => BranchUpstream::from_reference(
+                    GitOutputSource::InProcess(GIT_FOR_EACH_REF_COMMAND, root),
+                    &name.as_bstr().to_string(),
+                )?,
                 Some(Err(error)) => return Err(failure(root, "read tracking reference", error)),
                 None => BranchUpstream::Unconfigured,
             }
@@ -820,7 +846,7 @@ pub(super) fn upstreams(
 pub(super) fn branches_at(
     root: &Path,
     tip: &GitObjectId,
-) -> Result<RepositoryRead<Vec<u8>>, GitError> {
+) -> Result<RepositoryRead<GitText>, GitError> {
     let repository = match open(root)? {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
@@ -853,7 +879,8 @@ pub(super) fn branches_at(
             bytes.push(b'\n');
         }
     }
-    Ok(RepositoryRead::InProcess(bytes))
+    let source = GitOutputSource::InProcess(GIT_FOR_EACH_REF_COMMAND, root);
+    GitText::decode(source.description().into_string(), bytes).map(RepositoryRead::InProcess)
 }
 
 #[cfg(test)]
@@ -889,6 +916,116 @@ mod tests {
     enum EnvironmentTestRole {
         Child,
         ParentFinished,
+    }
+
+    #[test]
+    fn malformed_replies_name_the_running_command() -> FixtureResult {
+        const ROOT: &str = "CARGO_BERTH_INVALID_OUTPUT_ROOT";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = Path::new(&root);
+            let snapshot = RepositorySnapshot::discover(root)?;
+            let head = snapshot
+                .head_attachment()
+                .err()
+                .ok_or("expected invalid reference")?;
+            assert_eq!(
+                head.to_string(),
+                format!(
+                    r#"git symbolic-ref at {}: invalid full git reference name: "refs/heads/bad name""#,
+                    root.display()
+                )
+            );
+            let objects = snapshot.object_reader();
+            let error = objects
+                .upstream_references()
+                .err()
+                .ok_or("expected invalid record")?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    r#"git for-each-ref at {}: invalid record: "broken""#,
+                    root.display()
+                )
+            );
+            let error = crate::git::head_object_id(root)
+                .err()
+                .ok_or("expected command failure")?;
+            assert_eq!(
+                error.to_string(),
+                format!("git rev-parse at {} failed: refused", root.display())
+            );
+            return Ok(());
+        }
+        let fixture = PatchEquivalenceFixture::new()?;
+        let shim = tempfile::tempdir()?;
+        let path = git_shim_path(
+            shim.path(),
+            r#"case "$2" in
+symbolic-ref) echo 'refs/heads/bad name'; exit 0 ;;
+for-each-ref) echo broken; exit 0 ;;
+rev-parse) echo refused >&2; exit 1 ;;
+esac"#,
+        )?;
+        let output = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
+            .arg("malformed_replies_name_the_running_command")
+            .arg("--nocapture")
+            .env(ROOT, fixture.root().canonicalize()?)
+            .env("PATH", path)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.ignorecase")
+            .env("GIT_CONFIG_VALUE_0", "false")
+            .bounded_output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{output:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_reference_inputs_name_the_operation() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        let error = crate::git::reference_lookup(root, "bad name")
+            .err()
+            .ok_or("invalid reference")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r#"Reference lookup at {}: invalid full git reference name: "bad name""#,
+                root.display()
+            )
+        );
+        let objects = OperationObjectReader::new(root);
+        let error = crate::git::refs::IntegrationProofRef::resolve(&objects, "bad name")
+            .err()
+            .ok_or("invalid branch")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r#"Integration branch selection at {}: invalid full git reference name: "refs/heads/bad name""#,
+                root.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_discovery_names_the_requested_checkout() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().join("absent");
+        let cause = gix::discover::upwards(&root)
+            .err()
+            .ok_or("expected discovery failure")?;
+        let error = super::open(&root)
+            .err()
+            .ok_or("expected repository failure")?;
+        assert_eq!(
+            error.to_string(),
+            format!("could not discover repository: {}: {cause}", root.display())
+        );
+        Ok(())
     }
 
     #[test]
@@ -1627,7 +1764,10 @@ mod tests {
         let objects = OperationObjectReader::new(fixture.root());
         assert_eq!(
             objects.upstream_references()?["refs/heads/main"],
-            BranchUpstream::from_reference(expected.trim())?
+            BranchUpstream::from_reference(
+                super::GitOutputSource::Command("for-each-ref", fixture.root()),
+                expected.trim()
+            )?
         );
         assert!(matches!(
             super::upstreams(fixture.root())?,
@@ -1675,7 +1815,9 @@ mod tests {
             in_process(super::branches_at(
                 fixture.root(),
                 &fixture.phase_start_head
-            )?)?,
+            )?)?
+            .text
+            .as_bytes(),
             expected.stdout
         );
         assert!(matches!(

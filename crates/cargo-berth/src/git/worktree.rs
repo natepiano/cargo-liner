@@ -323,4 +323,20 @@ mod tests {
         assert_eq!(in_process(worktrees(fixture.root())?)?, expected.stdout);
         Ok(())
     }
+    #[test]
+    fn empty_registration_names_the_linked_worktree() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("gitdir"), "")?;
+        let error = super::LinkedWorktree::read(directory.path())
+            .err()
+            .ok_or("expected an empty registration")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "could not read linked worktree path: {}: empty gitdir",
+                directory.path().display()
+            )
+        );
+        Ok(())
+    }
 }

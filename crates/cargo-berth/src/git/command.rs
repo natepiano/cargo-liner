@@ -1,5 +1,6 @@
 //! Git command construction.
 
+use std::ffi::OsStr;
 use std::io;
 use std::io::Error;
 use std::path::Path;
@@ -151,6 +152,54 @@ fn append_config_overlay(command: &mut Command, entries: &[(&str, &str)]) {
         GIT_CONFIG_COUNT_ENVIRONMENT,
         (inherited_config_count + entries.len()).to_string(),
     );
+}
+
+/// Keep the command description with the bytes it produced.
+pub(crate) struct GitReply {
+    pub(crate) source: String,
+    pub(crate) output: Output,
+}
+
+impl GitReply {
+    pub(super) fn failure(&self) -> GitError {
+        GitError::CommandFailed {
+            command: self.source.clone(),
+            stderr:  String::from_utf8_lossy(&self.output.stderr)
+                .trim()
+                .to_owned(),
+        }
+    }
+
+    pub(crate) fn success(self) -> Result<Self, GitError> {
+        if self.output.status.success() {
+            Ok(self)
+        } else {
+            Err(self.failure())
+        }
+    }
+}
+
+pub(crate) fn query(
+    root: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<GitReply, GitError> {
+    let mut command = git_command(root).map_err(GitError::Io)?;
+    command.args(args);
+    let source = child::description(&command);
+    let output = command_output(&mut command).map_err(GitError::Io)?;
+    Ok(GitReply { source, output })
+}
+
+pub(super) fn query_with_input(
+    root: &Path,
+    args: &[String],
+    input: &[u8],
+) -> Result<GitReply, GitError> {
+    let mut command = git_command(root).map_err(GitError::Io)?;
+    command.args(args);
+    let source = child::description(&command);
+    let output = command_output_with_input(command, input).map_err(GitError::Io)?;
+    Ok(GitReply { source, output })
 }
 
 /// Run one git operation and return its complete output.

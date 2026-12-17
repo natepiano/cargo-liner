@@ -7,13 +7,11 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Output;
 use std::str::FromStr;
 
 use super::constants::INCURSION_RECORD_FIELDS;
 use super::ordering;
 use crate::git;
-use crate::git::GitCommandOutputAvailability;
 use crate::git::GitError;
 use crate::git::INCURSION_ATTRIBUTION_RECORD_MARKER;
 use crate::git::MarkedLogError;
@@ -117,7 +115,7 @@ pub(super) enum DriftFingerprintError {
     },
     GitOperation(&'static str, PathBuf, Box<GitError>),
     MalformedGitOutput(String),
-
+    History(PathBuf, String),
     Reservation(String),
     WorkerPanicked {
         activity: FullDriftObservationActivity,
@@ -133,7 +131,7 @@ impl Display for DriftFingerprintError {
             Self::Io(error) => write!(formatter, "Cannot compute drift. {error}"),
             Self::CommandFailed { command, stderr } => write!(
                 formatter,
-                "git {command} failed while computing drift: {}",
+                "{command} failed while computing drift: {}",
                 git::bounded_git_stderr(stderr)
             ),
             Self::GitOperation(step, root, error) => {
@@ -143,6 +141,11 @@ impl Display for DriftFingerprintError {
                     root.display()
                 )
             },
+            Self::History(root, reason) => write!(
+                formatter,
+                "Cannot compare phase history at {}: {reason}",
+                root.display()
+            ),
             Self::MalformedGitOutput(diagnostic) | Self::Reservation(diagnostic) => {
                 formatter.write_str(diagnostic)
             },
@@ -165,11 +168,8 @@ impl Display for DriftFingerprintError {
 impl std::error::Error for DriftFingerprintError {}
 
 impl DriftFingerprintError {
-    pub(super) fn output_at(self, command: &str, root: &Path) -> Self {
-        Self::MalformedGitOutput(format!(
-            "git {command} at {} returned malformed drift output: {self}",
-            root.display()
-        ))
+    pub(super) fn output_at(self, source: &str) -> Self {
+        Self::MalformedGitOutput(format!("Cannot parse drift paths from {source}: {self}"))
     }
 
     pub(super) fn query_at<'root>(
@@ -177,37 +177,24 @@ impl DriftFingerprintError {
         root: &'root Path,
     ) -> impl FnOnce(GitError) -> Self + 'root {
         move |error| match error {
-            GitError::CommandFailed { command, stderr } => Self::CommandFailed {
-                command: format!("{command} at {}", root.display()),
-                stderr,
-            },
+            GitError::CommandFailed { command, stderr } => Self::CommandFailed { command, stderr },
             error => Self::GitOperation(query, root.to_owned(), Box::new(error)),
         }
     }
 }
 
 pub(super) fn completed_git_output(
-    output_availability: GitCommandOutputAvailability,
-    arguments: &[impl AsRef<str>],
-) -> Result<Output, DriftFingerprintError> {
-    let output = match output_availability {
-        GitCommandOutputAvailability::Available(output) => output,
-        GitCommandOutputAvailability::Unavailable(error) => {
-            return Err(DriftFingerprintError::Io(error));
-        },
-    };
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(DriftFingerprintError::CommandFailed {
-            command: arguments
-                .iter()
-                .map(AsRef::as_ref)
-                .collect::<Vec<_>>()
-                .join(" "),
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+    execution: Result<git::GitReply, GitError>,
+) -> Result<git::GitReply, DriftFingerprintError> {
+    execution
+        .and_then(git::GitReply::success)
+        .map_err(|error| match error {
+            GitError::CommandFailed { command, stderr } => {
+                DriftFingerprintError::CommandFailed { command, stderr }
+            },
+            GitError::Io(error) => DriftFingerprintError::Io(error),
+            error => DriftFingerprintError::MalformedGitOutput(error.to_string()),
         })
-    }
 }
 
 pub(super) fn parse_incursion_path_log(
@@ -403,11 +390,10 @@ pub(super) fn parse_working_tree_status(
 
 /// Read changed path bytes so scope checks can include paths outside UTF-8.
 pub(crate) fn unparsed_working_tree_changed_paths(
-    root: &Path,
-    bytes: &[u8],
+    checkout: &git::CheckoutStatus,
 ) -> Result<Vec<Vec<u8>>, GitError> {
     let mut paths = Vec::new();
-    visit_working_tree_status(bytes, |status, path| {
+    visit_working_tree_status(&checkout.porcelain, |status, path| {
         if !matches!(status, b"!!" | b"  ") {
             paths.push(path.to_vec());
         }
@@ -415,7 +401,7 @@ pub(crate) fn unparsed_working_tree_changed_paths(
     })
     .map_err(|error| GitError::RepositoryReadFailed {
         activity:   "read working tree status paths",
-        diagnostic: error.output_at("status", root).to_string(),
+        diagnostic: error.output_at(&checkout.source).to_string(),
     })?;
     Ok(paths)
 }
@@ -459,7 +445,7 @@ fn nul_fields(bytes: &[u8]) -> Vec<&[u8]> {
 fn parse_path(bytes: &[u8]) -> Result<ReservationScopePath, DriftFingerprintError> {
     let path = std::str::from_utf8(bytes).map_err(|error| {
         DriftFingerprintError::MalformedGitOutput(format!(
-            "non-UTF-8 path {}: {error}",
+            "unsupported non-UTF-8 path {}: {error}",
             bytes.escape_ascii()
         ))
     })?;
@@ -485,7 +471,6 @@ mod tests {
     use super::parse_incursion_path_log;
     use super::parse_phase_committed_paths;
     use super::parse_working_tree_status;
-    use crate::git::GitCommandOutputAvailability;
     use crate::git::GitError;
     use crate::git::INCURSION_ATTRIBUTION_RECORD_MARKER;
     use crate::git::Reachability;
@@ -513,28 +498,21 @@ mod tests {
                     .err()
                     .ok_or("invalid diff")?;
             assert_eq!(
-                error.output_at("diff-tree", root).to_string(),
-                format!("git diff-tree at /repo returned malformed drift output: {reason}")
+                error.output_at("git diff-tree at /repo").to_string(),
+                format!("Cannot parse drift paths from git diff-tree at /repo: {reason}")
             );
         }
-        for (command, reason) in [
-            ("cat-file", "HEAD did not resolve to an object".to_owned()),
-            ("cat-file", "HEAD resolved ambiguously".to_owned()),
-            ("cat-file", "HEAD resolved to blob, not a commit".to_owned()),
-            (
-                "cat-file",
-                format!("phase reachability omitted requested anchor {anchor}"),
-            ),
-            (
-                "diff-tree",
-                format!("phase comparison omitted requested anchor {anchor}"),
-            ),
+        for reason in [
+            "HEAD did not resolve to an object".to_owned(),
+            "HEAD resolved ambiguously".to_owned(),
+            "HEAD resolved to blob, not a commit".to_owned(),
+            format!("phase reachability omitted requested anchor {anchor}"),
+            format!("phase comparison omitted requested anchor {anchor}"),
         ] {
-            let error =
-                DriftFingerprintError::MalformedGitOutput(reason.clone()).output_at(command, root);
+            let error = DriftFingerprintError::History(root.to_owned(), reason.clone());
             assert_eq!(
                 error.to_string(),
-                format!("git {command} at /repo returned malformed drift output: {reason}")
+                format!("Cannot compare phase history at /repo: {reason}")
             );
         }
         Ok(())
@@ -542,7 +520,6 @@ mod tests {
 
     #[test]
     fn drift_errors_keep_invalid_fields() -> Result<(), Box<dyn std::error::Error>> {
-        let root = std::path::Path::new("/repo");
         let invalid = "bad";
         let cause = invalid
             .parse::<GitObjectId>()
@@ -552,9 +529,9 @@ mod tests {
             .err()
             .ok_or("invalid anchor")?;
         assert_eq!(
-            error.output_at("diff-tree", root).to_string(),
+            error.output_at("git diff-tree at /repo").to_string(),
             format!(
-                "git diff-tree at /repo returned malformed drift output: invalid anchor bad: {cause}"
+                "Cannot parse drift paths from git diff-tree at /repo: invalid anchor bad: {cause}"
             )
         );
         let marker = INCURSION_ATTRIBUTION_RECORD_MARKER;
@@ -563,8 +540,8 @@ mod tests {
             .err()
             .ok_or("invalid commit")?;
         assert_eq!(
-            error.output_at("log", root).to_string(),
-            format!("git log at /repo returned malformed drift output: bad: {cause}")
+            error.output_at("git log at /repo").to_string(),
+            format!("Cannot parse drift paths from git log at /repo: bad: {cause}")
         );
         let log = format!("{marker}\0{COMMIT_OBJECT_ID}\0bad\0subject\0");
         let cause = invalid
@@ -575,16 +552,16 @@ mod tests {
             .err()
             .ok_or("invalid log time")?;
         assert_eq!(
-            error.output_at("log", root).to_string(),
-            format!("git log at /repo returned malformed drift output: bad: {cause}")
+            error.output_at("git log at /repo").to_string(),
+            format!("Cannot parse drift paths from git log at /repo: bad: {cause}")
         );
         let error = parse_incursion_path_log(marker.as_bytes())
             .err()
             .ok_or("missing field")?;
         assert_eq!(
-            error.output_at("log", root).to_string(),
+            error.output_at("git log at /repo").to_string(),
             format!(
-                "git log at /repo returned malformed drift output: incursion log ended before its commit near {}",
+                "Cannot parse drift paths from git log at /repo: incursion log ended before its commit near {}",
                 marker.as_bytes().escape_ascii()
             )
         );
@@ -596,9 +573,9 @@ mod tests {
             .err()
             .ok_or("invalid status path")?;
         assert_eq!(
-            error.output_at("status", root).to_string(),
+            error.output_at("git status at /repo").to_string(),
             format!(
-                "git status at /repo returned malformed drift output: invalid path ../bad: {cause}"
+                "Cannot parse drift paths from git status at /repo: invalid path ../bad: {cause}"
             )
         );
         Ok(())
@@ -607,7 +584,6 @@ mod tests {
     #[test]
     fn malformed_drift_records_name_the_query_and_value() -> Result<(), Box<dyn std::error::Error>>
     {
-        let root = std::path::Path::new("/repo");
         for (record, reason) in [
             (
                 "bad",
@@ -622,8 +598,8 @@ mod tests {
                 .err()
                 .ok_or("invalid status")?;
             assert_eq!(
-                error.output_at("status", root).to_string(),
-                format!("git status at /repo returned malformed drift output: {reason}")
+                error.output_at("git status at /repo").to_string(),
+                format!("Cannot parse drift paths from git status at /repo: {reason}")
             );
         }
         let anchor = COMMIT_OBJECT_ID.parse()?;
@@ -640,8 +616,8 @@ mod tests {
                     .err()
                     .ok_or("invalid diff")?;
             assert_eq!(
-                error.output_at("diff-tree", root).to_string(),
-                format!("git diff-tree at /repo returned malformed drift output: {reason}")
+                error.output_at("git diff-tree at /repo").to_string(),
+                format!("Cannot parse drift paths from git diff-tree at /repo: {reason}")
             );
         }
         let invalid = b"?? \xff";
@@ -652,17 +628,17 @@ mod tests {
             .err()
             .ok_or("invalid status path")?;
         assert_eq!(
-            error.output_at("status", root).to_string(),
+            error.output_at("git status at /repo").to_string(),
             format!(
-                "git status at /repo returned malformed drift output: non-UTF-8 path \\xff: {cause}"
+                "Cannot parse drift paths from git status at /repo: unsupported non-UTF-8 path \\xff: {cause}"
             )
         );
         let error = parse_incursion_path_log(b"bad")
             .err()
             .ok_or("invalid log")?;
         assert_eq!(
-            error.output_at("log", root).to_string(),
-            "git log at /repo returned malformed drift output: missing incursion log marker near bad"
+            error.output_at("git log at /repo").to_string(),
+            "Cannot parse drift paths from git log at /repo: missing incursion log marker near bad"
         );
         Ok(())
     }
@@ -810,18 +786,19 @@ mod tests {
             "read commit history",
             std::path::Path::new("/repo"),
         )(GitError::CommandFailed {
-            command: "log",
+            command: "git log at /repo".into(),
             stderr:  stderr.clone(),
         });
-        let direct = completed_git_output(
-            GitCommandOutputAvailability::Available(Output {
+        let direct = completed_git_output(Ok(crate::git::GitReply {
+            source: "git log at /repo".into(),
+            output: Output {
                 status: ExitStatus::from_raw(1 << 8),
                 stdout: Vec::new(),
                 stderr: stderr.into_bytes(),
-            }),
-            &["log"],
-        );
-        let expected = format!("git log failed while computing drift: {prefix} [stderr truncated]");
+            },
+        }));
+        let expected =
+            format!("git log at /repo failed while computing drift: {prefix} [stderr truncated]");
         assert_eq!(
             from_git.to_string(),
             format!("git log at /repo failed while computing drift: {prefix} [stderr truncated]")
@@ -855,8 +832,8 @@ mod tests {
         let root = tempfile::tempdir()?;
         let directory = root.path().join("absent");
         let arguments = ["log", "HEAD"];
-        let execution = crate::git::execute_read_only_git(&directory, &arguments);
-        let result = completed_git_output(execution, &arguments);
+        let execution = crate::git::query(&directory, arguments);
+        let result = completed_git_output(execution);
         let cause = std::fs::metadata(&directory)
             .err()
             .ok_or_else(|| std::io::Error::other("expected an absent directory"))?;
@@ -872,23 +849,20 @@ mod tests {
 
     #[test]
     fn unavailable_and_unsuccessful_git_executions_remain_distinct() {
-        let unavailable = completed_git_output(
-            GitCommandOutputAvailability::Unavailable(std::io::Error::new(
-                ErrorKind::NotFound,
-                "git missing",
-            )),
-            &["log"],
-        );
+        let unavailable = completed_git_output(Err(GitError::Io(std::io::Error::new(
+            ErrorKind::NotFound,
+            "git missing",
+        ))));
         assert!(matches!(unavailable, Err(DriftFingerprintError::Io(_))));
 
-        let unsuccessful = completed_git_output(
-            GitCommandOutputAvailability::Available(Output {
+        let unsuccessful = completed_git_output(Ok(crate::git::GitReply {
+            source: "git log at /repo".into(),
+            output: Output {
                 status: ExitStatus::from_raw(1 << 8),
                 stdout: Vec::new(),
                 stderr: b"rejected".to_vec(),
-            }),
-            &["log"],
-        );
+            },
+        }));
         assert!(matches!(
             unsuccessful,
             Err(DriftFingerprintError::CommandFailed { .. })

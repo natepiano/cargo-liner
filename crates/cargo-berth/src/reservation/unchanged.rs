@@ -8,11 +8,10 @@ use serde::Serialize;
 
 use crate::drift;
 use crate::git;
-use crate::git::GitCommandOutputAvailability;
 use crate::git::GitError;
+use crate::git::GitOutputSource;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
-use crate::ids::InvalidReservationScopePath;
 use crate::ids::ReservationScopePath;
 use crate::ledger::ReservationScopeSet;
 use crate::scope::PathCase;
@@ -69,7 +68,7 @@ impl HolderScopeChanges {
         let status = repository
             .working_tree_status_at(root)
             .map_err(|error| error.to_string())?;
-        paths.extend(drift::working_tree_changed_paths(root, &status.porcelain)?);
+        paths.extend(drift::working_tree_changed_paths(&status)?);
         Ok(Self {
             target_commit: target.clone(),
             paths:         paths
@@ -81,33 +80,25 @@ impl HolderScopeChanges {
 
     /// Read the changed paths in a worktree whose commit was checked separately.
     pub(crate) fn from_working_tree(
-        root: &Path,
-        porcelain: &[u8],
+        status: &git::CheckoutStatus,
         head: &GitObjectId,
     ) -> Result<Self, GitError> {
         Ok(Self {
             target_commit: head.clone(),
-            paths:         drift::unparsed_working_tree_changed_paths(root, porcelain)?,
+            paths:         drift::unparsed_working_tree_changed_paths(status)?,
         })
     }
 
     fn git_paths(root: &Path, arguments: &[&str]) -> Result<Vec<ReservationScopePath>, String> {
-        let GitCommandOutputAvailability::Available(output) =
-            git::execute_read_only_git(root, arguments)
-        else {
-            return Err("could not read scope changes".to_owned());
-        };
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(git::bounded_git_stderr(stderr.trim()).into_owned());
-        }
-        String::from_utf8(output.stdout)
+        let reply = git::query(root, arguments)
+            .and_then(git::GitReply::success)
+            .map_err(|error| error.to_string())?;
+        let source = GitOutputSource::Child(&reply.source);
+        source
+            .text(reply.output.stdout)
             .map_err(|error| error.to_string())?
             .split_terminator('\0')
-            .map(|path| {
-                path.parse()
-                    .map_err(|error: InvalidReservationScopePath| error.to_string())
-            })
+            .map(|path| source.path(path).map_err(|error| error.to_string()))
             .collect()
     }
 

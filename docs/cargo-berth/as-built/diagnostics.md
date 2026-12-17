@@ -93,7 +93,7 @@ Hook installation errors name the operation and the file or directory.
 Git process I/O errors name the subcommand and working directory for regular and drift queries.
 This includes the installation probe and the persistent `cat-file`, `merge-tree` and `update-ref` processes.
 Timeouts omit revision and path arguments.
-A nonzero Git exit can still report the subcommand and stderr without the working directory.
+A `GitError::CommandFailed` message gives the subcommand, working directory and bounded stderr.
 A failed read from standard input identifies the Git reference transaction.
 
 The checkpoint uses the path policy error's operation, configuration path and cause.
@@ -106,11 +106,11 @@ Linux also checks an untracked non-UTF-8 path. macOS rejects that file name with
 - Configuration errors identify the file and the invalid line, key or value.
 - Release and resolution messages describe the outcome. They include the recorded reason or commit when available.
 - Reservation and ordering replay errors use the original journal path. Reconciliation does not search for the worktree again.
-- Drift errors identify the Git query, directory and malformed field. The parser escapes invalid path bytes.
+- Drift errors identify the reader and directory. The parser escapes unsupported path bytes. Phase history errors describe the HEAD state.
 - Compaction refusals identify the journal and explain why it remains unchanged.
 - Claim errors name the HEAD file, trunk configuration file or worktree root and the invalid value.
 - Invalid administrative locators identify the worktree’s .git file.
 - A proposed cycle names the edge that closes it.
 - Command tests check the journal path during reservation replay and the lock path when the gate deadline expires.
 - Git output errors name the command and directory for invalid UTF-8, object IDs, reservation paths and scoped history records.
-- In-process reads name the equivalent Git command. Direct reads of MERGE_HEAD name the file.
+- In-process reads mark the equivalent Git query with `(in-process)`. Direct reads of `MERGE_HEAD` name the file.

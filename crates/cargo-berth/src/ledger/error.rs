@@ -792,12 +792,12 @@ mod tests {
             (
                 "write the kept-work reference",
                 "refs/cargo-berth/kept-work/123",
-                "Cannot write the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref failed: locked",
+                "Cannot write the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref at /repo failed: locked",
             ),
             (
                 "update the validated integration branch",
                 "refs/heads/main",
-                "Cannot update the validated integration branch refs/heads/main at /repo: git update-ref failed: locked",
+                "Cannot update the validated integration branch refs/heads/main at /repo: git update-ref at /repo failed: locked",
             ),
         ] {
             let error = LedgerError::reference(
@@ -805,7 +805,7 @@ mod tests {
                 Path::new("/repo"),
                 reference.to_owned(),
                 GitError::CommandFailed {
-                    command: "update-ref",
+                    command: "git update-ref at /repo".into(),
                     stderr:  "locked".to_owned(),
                 },
             );
@@ -829,7 +829,7 @@ mod tests {
                 Path::new("/repo"),
                 "refs/cargo-berth/kept-work/123".to_owned(),
                 GitError::CommandFailed {
-                    command: "update-ref",
+                    command: "git update-ref at /repo".into(),
                     stderr:  "locked".to_owned(),
                 },
             );
@@ -840,7 +840,7 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "Cannot {operation} at /repo/.git/cargo-berth/journal.ndjson: permission denied. Cannot remove the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref failed: locked"
+                    "Cannot {operation} at /repo/.git/cargo-berth/journal.ndjson: permission denied. Cannot remove the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref at /repo failed: locked"
                 )
             );
         }

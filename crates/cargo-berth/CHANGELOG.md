@@ -43,9 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- List 2783 is complete. Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.
+- Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.
   Release messages describe the outcome.
-  Malformed Git output messages name the command and working directory.
+  Git errors identify the command or in-process reader and the working directory.
+  The replay hook summary still gives the reason and subject without the journal path.
 
 - Checkpoint, recovery, and forced integration refusals now name the failed
   operation and its inputs in the JSON `message` value. Reconciliation and

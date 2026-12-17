@@ -294,11 +294,6 @@ impl BerthConfig {
         }
     }
 
-    /// Return the source of the trunk setting for a claim diagnostic.
-    pub(crate) fn trunk_source(&self, root: &Path) -> PathBuf {
-        self.trunk_path.clone().unwrap_or_else(|| Self::path(root))
-    }
-
     /// The local branch selected as repository trunk.
     pub(crate) fn repository_trunk(&self) -> Result<IntegrationTarget, String> {
         IntegrationTarget::from_branch_argument(&self.trunk).map_err(|reason| {

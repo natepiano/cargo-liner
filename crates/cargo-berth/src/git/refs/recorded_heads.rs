@@ -235,22 +235,17 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => {
             return reason.execute(|| {
-                let output = command::git_output(
+                let reply = command::query(
                     root,
                     [
                         GIT_FOR_EACH_REF_COMMAND,
                         "--format=%(refname) %(objectname)",
                         PREFIX,
                     ],
-                )
-                .map_err(GitError::Io)?;
-                if !output.status.success() {
-                    return Err(GitError::CommandFailed {
-                        command: GIT_FOR_EACH_REF_COMMAND,
-                        stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                    });
-                }
-                Ok(GitOutputSource::Command(GIT_FOR_EACH_REF_COMMAND, root)
+                )?
+                .success()?;
+                let output = reply.output;
+                Ok(GitOutputSource::Child(&reply.source)
                     .text(output.stdout)?
                     .lines()
                     .filter_map(|line| line.split_once(' '))

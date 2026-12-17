@@ -19,7 +19,6 @@ use serde::Serialize;
 use super::checkpoint_evidence::CheckpointEvidence;
 use super::checkpoint_evidence::CheckpointEvidenceStep;
 use super::command;
-use super::command::GitCommandOutputAvailability;
 use super::constants::GIT_DENSE_COMBINED_ARG;
 use super::constants::GIT_DIFF_TREE_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
@@ -46,6 +45,7 @@ use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_REVERSE_ARG;
 use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
+use super::error::GitError;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
 use super::reachability;
@@ -1144,7 +1144,7 @@ pub(crate) fn phase_committed_path_diffs(
     repository_root: &Path,
     anchors: &[GitObjectId],
     target: &GitObjectId,
-) -> GitCommandOutputAvailability {
+) -> Result<command::GitReply, GitError> {
     let mut input = anchors.iter().filter(|anchor| *anchor != target).fold(
         String::new(),
         |mut input, anchor| {
@@ -1163,7 +1163,7 @@ pub(crate) fn phase_committed_path_diffs(
         GIT_DENSE_COMBINED_ARG.to_owned(),
         GIT_ROOT_ARG.to_owned(),
     ];
-    command::git_output_dynamic_with_input(repository_root, &arguments, input.as_bytes()).into()
+    command::query_with_input(repository_root, &arguments, input.as_bytes())
 }
 
 /// Read every selected path's commits for later per-anchor membership filtering.
@@ -1174,7 +1174,7 @@ pub(crate) fn incursion_path_log(
     repository_root: &Path,
     target: &GitObjectId,
     reservation_scope_paths: &[ReservationScopePath],
-) -> IncursionPathLogInvocation {
+) -> Result<command::GitReply, GitError> {
     let record_format =
         format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s");
     let mut arguments = Vec::with_capacity(reservation_scope_paths.len() + 8);
@@ -1193,24 +1193,11 @@ pub(crate) fn incursion_path_log(
             .iter()
             .map(|path| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{path}")),
     );
-    let git_command_output_availability =
-        command::git_output_dynamic(repository_root, &arguments).into();
-    IncursionPathLogInvocation {
-        arguments,
-        output_availability: git_command_output_availability,
-    }
+    command::query(repository_root, arguments)
 }
 
 /// The record boundary emitted by the batched incursion-attribution log.
 pub(crate) const INCURSION_ATTRIBUTION_RECORD_MARKER: &str = "cargo-berth-incursion-commit";
-
-/// One incursion path-log invocation and the exact arguments supplied to git.
-pub(crate) struct IncursionPathLogInvocation {
-    /// The arguments supplied after the git binary.
-    pub(crate) arguments:           Vec<String>,
-    /// Whether that invocation left a process output available.
-    pub(crate) output_availability: GitCommandOutputAvailability,
-}
 
 #[cfg(test)]
 mod tests {

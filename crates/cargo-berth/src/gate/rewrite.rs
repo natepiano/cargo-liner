@@ -23,7 +23,6 @@ use super::reference_transaction::ReferenceUpdate;
 use super::rewrite_map::PhaseRewriteMapping;
 use super::rewrite_map::RewriteMapPair;
 use crate::git;
-use crate::git::GitCommandOutputAvailability;
 use crate::git::GitError;
 use crate::git::GitOutputSource;
 use crate::git::Reachability;
@@ -248,23 +247,13 @@ fn branch_reflog_tip(
     reference: &FullRefName,
     entry: usize,
 ) -> Result<GitObjectId, GitError> {
-    let output = match git::execute_read_only_git(
+    let reply = git::query(
         repository_root,
-        &["rev-parse", "--verify", &format!("{reference}@{{{entry}}}")],
-    ) {
-        GitCommandOutputAvailability::Available(output) => output,
-        GitCommandOutputAvailability::Unavailable(error) => {
-            return Err(GitError::Io(error));
-        },
-    };
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: "rev-parse",
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let source = GitOutputSource::Command("rev-parse", repository_root);
-    source.object_id(source.text(output.stdout)?.trim())
+        ["rev-parse", "--verify", &format!("{reference}@{{{entry}}}")],
+    )?
+    .success()?;
+    let source = GitOutputSource::Child(&reply.source);
+    source.object_id(source.text(reply.output.stdout)?.trim())
 }
 
 /// One branch's immutable rewrite facts, shared by marker persistence and active re-anchoring.
@@ -407,13 +396,7 @@ pub(crate) fn capture_rewrite_created_commits(
             .map(|rewrite_map_pair| rewrite_map_pair.old.to_string()),
     );
     arguments.push(previous_tip.to_string());
-    let mut created = decode_rewrite_history(
-        GitOutputSource::Command("rev-list", repository_root),
-        git::execute_read_only_git(
-            repository_root,
-            &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
-        ),
-    )?;
+    let mut created = decode_rewrite_history(git::query(repository_root, arguments)?)?;
     if *base == RewriteBase::RecordedDestinations {
         let destinations = pairs
             .iter()
@@ -430,30 +413,12 @@ fn read_rewrite_history(
     revisions: &[&str],
 ) -> Result<Vec<GitObjectId>, GitError> {
     let arguments = [&["rev-list"], revisions].concat();
-    decode_rewrite_history(
-        GitOutputSource::Command("rev-list", repository_root),
-        git::execute_read_only_git(repository_root, &arguments),
-    )
+    decode_rewrite_history(git::query(repository_root, arguments)?)
 }
 
-/// Decode complete commit ids while preserving unavailable or failed Git reads.
-fn decode_rewrite_history(
-    source: GitOutputSource<'_>,
-    output: GitCommandOutputAvailability,
-) -> Result<Vec<GitObjectId>, GitError> {
-    let output = match output {
-        GitCommandOutputAvailability::Available(output) => output,
-        GitCommandOutputAvailability::Unavailable(error) => {
-            return Err(GitError::Io(error));
-        },
-    };
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: "rev-list",
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    source.commits(output.stdout)
+fn decode_rewrite_history(reply: git::GitReply) -> Result<Vec<GitObjectId>, GitError> {
+    let reply = reply.success()?;
+    GitOutputSource::Child(&reply.source).commits(reply.output.stdout)
 }
 
 /// Read either rebase backend's map, or nominate tip replacement for an amend/reset.

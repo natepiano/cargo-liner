@@ -73,7 +73,7 @@ pub(crate) fn execute(
 `reconcile_and_retry(invocation_directory, repository, declared_scopes, reservation_selection, recovery_command_line, capacity_recovery)`:
 
 1. Runs `reconcile::reconcile_for_check(repository)`.
-2. If reconciliation fails, return `error.into_output(CommandVerb::Check, repository.repository_root())`.
+2. If reconciliation fails, return `error.into_output(CommandVerb::Check)`.
 3. Otherwise calls `decide` again.
 4. With no conflicts, or a configured `default_answer`, runs the locked `acquire_first_touch`; otherwise records the refusal through `refusal::record` and answers `blocked_check`. Reconcile alerts, retention maintenance and automatic releases are attached to either answer.
 
@@ -139,7 +139,7 @@ The fold that follows walks unreleased reservations in replay order, looks each 
 
 ```rust
 impl ReconcileError {
-    pub(crate) fn into_output(self, command_verb: CommandVerb, directory: &Path) -> OutputEnvelope
+    pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope
 }
 ```
 
@@ -147,7 +147,7 @@ impl ReconcileError {
 | --- | --- |
 | `Transaction(LockContention(path))` | The response has status `contention`, exit code 6 and empty `blocked_by` and `reservations` arrays. The timeout message names the lock path and tells the caller to retry. |
 | `RewriteSubjectChanged` | `contention` |
-| `Git`, `WorktreeRegistry`, `EdgeReplay`, `MissingReadinessFact` | `ledger_unreadable`, exit 4 |
+| `Git`, `WorktreeRegistry`, `Ledger(LedgerError::OrderingReplay(..))`, `MissingReadinessFact` | `ledger_unreadable`, exit 4 |
 | `Config`, `Ledger` | `ledger_error` |
 | `Replay` | `replay_failure` |
 | `CorrectableInput` | `invalid_input` |

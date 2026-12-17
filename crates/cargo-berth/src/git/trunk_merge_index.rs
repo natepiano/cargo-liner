@@ -67,7 +67,7 @@ impl TrunkMergeIndex {
             return Ok(Self::Absent);
         }
         let parent = parent.to_string();
-        let output = command::git_output(
+        let reply = command::query(
             root,
             [
                 GIT_DIFF_COMMAND,
@@ -78,15 +78,10 @@ impl TrunkMergeIndex {
                 &parent,
                 GIT_PATHSPEC_SEPARATOR,
             ],
-        )
-        .map_err(GitError::Io)?;
-        if !output.status.success() {
-            return Err(GitError::CommandFailed {
-                command: GIT_DIFF_COMMAND,
-                stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
-        }
-        let source = GitOutputSource::Command(GIT_DIFF_COMMAND, root);
+        )?
+        .success()?;
+        let output = reply.output;
+        let source = GitOutputSource::Child(&reply.source);
         let own_paths = source
             .text(output.stdout)?
             .split_terminator('\0')

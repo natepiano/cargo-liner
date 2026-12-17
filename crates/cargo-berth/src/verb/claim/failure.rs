@@ -75,7 +75,6 @@ pub(crate) enum ClaimError {
     CoordinationIdentity(CoordinationIdentityRejection),
     InvalidGitObjectId(InvalidGitObjectId),
     InvalidHeadReference(PathBuf, String),
-    InvalidTrunkReference(PathBuf, String),
     MissingReference(String),
     InvalidStoredReference(String),
     SymbolicReferenceDepthExceeded {
@@ -120,13 +119,6 @@ impl Display for ClaimError {
                 write!(
                     formatter,
                     "invalid HEAD reference in {}: {reference:?}",
-                    path.display()
-                )
-            },
-            Self::InvalidTrunkReference(path, trunk) => {
-                write!(
-                    formatter,
-                    "invalid trunk reference in {}: {trunk:?}",
                     path.display()
                 )
             },
@@ -276,14 +268,6 @@ mod tests {
             )
             .to_string(),
             r#"invalid HEAD reference in /repo/.git/HEAD: "refs/heads/bad name""#
-        );
-        assert_eq!(
-            ClaimError::InvalidTrunkReference(
-                "/repo/.claude/config/berth.toml".into(),
-                "bad name".into()
-            )
-            .to_string(),
-            r#"invalid trunk reference in /repo/.claude/config/berth.toml: "bad name""#
         );
         assert_eq!(
             ClaimError::InvalidCanonicalWorktreeRoot("relative".into()).to_string(),

@@ -28,7 +28,6 @@ use super::writes::PhaseCommitOrigin;
 use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
 use crate::git;
-use crate::git::IncursionPathLogInvocation;
 use crate::git::LocalTargetUpstream;
 use crate::ids::CommitterTime;
 use crate::ids::GitObjectId;
@@ -679,14 +678,13 @@ fn attribution_batch(
     let subject_anchor_ids = attribution_anchor_ids(subjects);
     let (commits, range_commits_by_anchor) = thread::scope(|scope| {
         let path_log_worker = scope.spawn(|| {
-            let path_log_invocation: IncursionPathLogInvocation =
-                git::incursion_path_log(repository_root, &subjects.target, &subjects.paths);
-            let path_log = git_output::completed_git_output(
-                path_log_invocation.output_availability,
-                &path_log_invocation.arguments,
-            )?;
-            git_output::parse_incursion_path_log(&path_log.stdout)
-                .map_err(|error| error.output_at("log", repository_root))
+            let path_log = git_output::completed_git_output(git::incursion_path_log(
+                repository_root,
+                &subjects.target,
+                &subjects.paths,
+            ))?;
+            git_output::parse_incursion_path_log(&path_log.output.stdout)
+                .map_err(|error| error.output_at(&path_log.source))
         });
         let commit_graph_worker = scope.spawn(|| {
             git::incursion_range_commits(repository_root, &subject_anchor_ids, &subjects.target)

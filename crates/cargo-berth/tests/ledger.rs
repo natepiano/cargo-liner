@@ -2227,7 +2227,13 @@ fn retention_maintenance_does_not_hide_a_non_lock_git_failure() {
         json(&output)["message"]
             .as_str()
             .expect("message")
-            .contains("git update-ref failed")
+            .contains(&format!(
+                "git update-ref at {} failed",
+                repo.root()
+                    .canonicalize()
+                    .expect("repository root")
+                    .display()
+            ))
     );
     assert_eq!(
         repo.journal()

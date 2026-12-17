@@ -3788,6 +3788,24 @@ mod tests {
         )?;
         let events = ledger.read_validated_journal()?.into_coordination_events();
         assert_eq!(crate::edge::OrderingGraph::replay(&events)?.edge_count(), 2);
+        let JournalOperation::Sequence { edge_id, .. } = &operations[0] else {
+            return Err("expected a sequence".into());
+        };
+        let repeated = ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |_| {
+            TransactionValidation::<()>::Append(Box::new(operations[0].clone()))
+        });
+        let Err(LedgerTransactionError::LedgerUnreadable(error @ LedgerError::OrderingReplay(..))) =
+            repeated
+        else {
+            return Err("expected duplicate edge rejection".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "ordering replay failed for {}: ordering edge id {edge_id} appears more than once",
+                ledger.journal_path().display()
+            )
+        );
         Ok(())
     }
 

@@ -5,7 +5,6 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::constants::HEADS_REF_PREFIX;
 use super::failure::ClaimError;
 use super::request::ClaimRunValidation;
 use crate::config::BerthConfig;
@@ -118,21 +117,11 @@ fn read_live_head_snapshot(
 
 fn read_trunk_commit(
     worktree_context: &WorktreeContext,
-    trunk: &str,
-    config: &BerthConfig,
+    trunk: &FullRefName,
 ) -> Result<TrunkObservationAtClaim, ClaimError> {
-    let trunk_ref = format!("{HEADS_REF_PREFIX}{trunk}");
-    match read_reference(worktree_context, &trunk_ref) {
+    match read_reference(worktree_context, trunk.as_str()) {
         Ok(trunk_commit) => Ok(TrunkObservationAtClaim::from(trunk_commit)),
-        Err(ClaimError::MissingReference(reference)) => reference
-            .parse::<FullRefName>()
-            .map(TrunkObservationAtClaim::from)
-            .map_err(|_| {
-                ClaimError::InvalidTrunkReference(
-                    config.trunk_source(worktree_context.repository_root()),
-                    trunk.to_owned(),
-                )
-            }),
+        Err(ClaimError::MissingReference(_)) => Ok(TrunkObservationAtClaim::from(trunk.clone())),
         Err(error) => Err(error),
     }
 }
@@ -144,7 +133,7 @@ pub(super) fn selected_target_and_tip(
     berth_config: &BerthConfig,
 ) -> Result<(ClaimTarget, TrunkObservationAtClaim), ClaimError> {
     let target = select_target(worktree_context, head_snapshot, request, berth_config)?;
-    let tip = read_trunk_commit(worktree_context, target.target.short_name(), berth_config)?;
+    let tip = read_trunk_commit(worktree_context, target.target.reference())?;
     Ok((target, tip))
 }
 
@@ -364,6 +353,29 @@ mod tests {
     use super::read_claim_head;
     use super::read_packed_reference;
     use super::read_reference_from_files;
+
+    #[test]
+    fn invalid_head_names_the_file_and_reference() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let admin = root.join(".git");
+        fs::create_dir_all(admin.join("objects"))?;
+        fs::create_dir(admin.join("refs"))?;
+        let path = admin.join("HEAD");
+        fs::write(&path, "ref: refs/heads/bad name\n")?;
+        let repository = crate::git::RepositorySnapshot::discover(&root)?;
+        let error = super::read_head_snapshot_from_files(&repository)
+            .err()
+            .ok_or("expected an invalid HEAD")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r#"invalid HEAD reference in {}: "refs/heads/bad name""#,
+                path.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn claim_reads_name_the_git_file_and_operation() -> Result<(), Box<dyn Error>> {

@@ -42,6 +42,7 @@ use super::error;
 use super::error::GitError;
 use super::error::GitLockRefusal;
 use super::error::GitOutputSource;
+use super::error::GitText;
 use super::object;
 use super::object::BranchUpstream;
 use super::object::CommitAvailability;
@@ -57,7 +58,7 @@ use crate::ids::ReservationId;
 use crate::ledger::FullRefName;
 
 const GIT_MISSING_REFERENCE_EXIT_CODE: i32 = 2;
-const GIT_SHOW_REF_COMMAND: &str = "show-ref";
+pub(super) const GIT_SHOW_REF_COMMAND: &str = "show-ref";
 const GIT_SHOW_REF_EXISTS_ARG: &str = "--exists";
 
 /// The branch ref permitted to prove integration, selected from invocation-cached config.
@@ -76,7 +77,14 @@ impl IntegrationProofRef {
             Some(BranchUpstream::Unconfigured) | None => reference
                 .parse()
                 .map(Self::LocalOnly)
-                .map_err(|_| GitError::InvalidReferenceName { reference }),
+                .map_err(|_| GitError::InvalidReferenceName {
+                    source: format!(
+                        "Integration branch selection at {}",
+                        objects.root().display()
+                    )
+                    .into(),
+                    reference,
+                }),
         }
     }
 
@@ -154,35 +162,26 @@ pub(crate) fn reference_lookup(
     reference
         .parse::<FullRefName>()
         .map_err(|_| GitError::InvalidReferenceName {
+            source:    format!("Reference lookup at {}", repository_root.display()).into(),
             reference: reference.to_owned(),
         })?;
     read::reference(repository_root, reference)?.or_git(|| {
-        let existence_output = command::git_output(
+        let existence = command::query(
             repository_root,
             [GIT_SHOW_REF_COMMAND, GIT_SHOW_REF_EXISTS_ARG, reference],
-        )
-        .map_err(GitError::Io)?;
+        )?;
+        let existence_output = &existence.output;
         if !existence_output.status.success() {
             if existence_output.status.code() == Some(GIT_MISSING_REFERENCE_EXIT_CODE) {
                 return Ok(ReferenceLookup::Missing);
             }
-            return Err(GitError::CommandFailed {
-                command: GIT_SHOW_REF_COMMAND,
-                stderr:  String::from_utf8_lossy(&existence_output.stderr)
-                    .trim()
-                    .to_owned(),
-            });
+            return Err(existence.failure());
         }
 
-        let output = command::git_output(repository_root, [GIT_REV_PARSE_COMMAND, reference])
-            .map_err(GitError::Io)?;
-        if !output.status.success() {
-            return Err(GitError::CommandFailed {
-                command: GIT_REV_PARSE_COMMAND,
-                stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
-        }
-        let source = GitOutputSource::Command(GIT_REV_PARSE_COMMAND, repository_root);
+        let reply =
+            command::query(repository_root, [GIT_REV_PARSE_COMMAND, reference])?.success()?;
+        let output = reply.output;
+        let source = GitOutputSource::Child(&reply.source);
         source
             .object_id(source.text(output.stdout)?.trim())
             .map(ReferenceLookup::Present)
@@ -256,33 +255,24 @@ pub(crate) fn local_branch_rename_target_resolution(
     tip: &GitObjectId,
     deleted_reference: &FullRefName,
 ) -> Result<LocalBranchRenameTargetResolution, GitError> {
-    let bytes = read::branches_at(repository_root, tip)?.or_git(|| {
-        let arguments = vec![
-            GIT_FOR_EACH_REF_COMMAND.to_owned(),
-            GIT_FULL_REF_FORMAT_ARG.to_owned(),
-            format!("{GIT_POINTS_AT_ARG_PREFIX}{tip}"),
-            GIT_LOCAL_BRANCH_REF_PREFIX.to_owned(),
-        ];
-        let output =
-            command::git_output_dynamic(repository_root, &arguments).map_err(GitError::Io)?;
-        if !output.status.success() {
-            return Err(GitError::CommandFailed {
-                command: GIT_FOR_EACH_REF_COMMAND,
-                stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
-        }
-        Ok(output.stdout)
+    let listing = read::branches_at(repository_root, tip)?.or_git(|| {
+        let reply = command::query(
+            repository_root,
+            [
+                GIT_FOR_EACH_REF_COMMAND,
+                GIT_FULL_REF_FORMAT_ARG,
+                &format!("{GIT_POINTS_AT_ARG_PREFIX}{tip}"),
+                GIT_LOCAL_BRANCH_REF_PREFIX,
+            ],
+        )?
+        .success()?;
+        GitText::decode(reply.source, reply.output.stdout)
     })?;
-    let references = GitOutputSource::Command(GIT_FOR_EACH_REF_COMMAND, repository_root)
-        .text(bytes)?
+    let source = GitOutputSource::Child(&listing.source);
+    let references = listing
+        .text
         .lines()
-        .map(|reference| {
-            reference
-                .parse::<FullRefName>()
-                .map_err(|_| GitError::InvalidReferenceName {
-                    reference: reference.to_owned(),
-                })
-        })
+        .map(|reference| source.reference(reference))
         .filter(|reference| {
             reference
                 .as_ref()
@@ -314,7 +304,7 @@ fn local_branch_rename_proof(
     candidate_reference: &FullRefName,
 ) -> Result<LocalBranchRenameProof, GitError> {
     let candidate_reference = candidate_reference.to_string();
-    let output = command::git_output(
+    let reply = command::query(
         repository_root,
         [
             GIT_REFLOG_COMMAND,
@@ -323,16 +313,10 @@ fn local_branch_rename_proof(
             GIT_REFLOG_SUBJECT_FORMAT_ARG,
             &candidate_reference,
         ],
-    )
-    .map_err(GitError::Io)?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REFLOG_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let subject =
-        GitOutputSource::Command(GIT_REFLOG_COMMAND, repository_root).text(output.stdout)?;
+    )?
+    .success()?;
+    let output = reply.output;
+    let subject = GitOutputSource::Child(&reply.source).text(output.stdout)?;
     let expected_subject = format!("Branch: renamed {deleted_reference} to {candidate_reference}");
     Ok(match subject.lines().next() {
         Some(subject) if subject == expected_subject => LocalBranchRenameProof::Recorded,
@@ -677,10 +661,10 @@ impl PreparedRetentionRefTransaction {
         }
     }
 
-    fn check_start(response: &str) -> Result<(), GitError> {
+    fn check_start(command: &str, response: &str) -> Result<(), GitError> {
         if response != "start: ok\n" {
             return Err(GitError::CommandFailed {
-                command: GIT_UPDATE_REF_COMMAND,
+                command: command.to_owned(),
                 stderr:  format!("retention transaction did not acknowledge start: {response:?}"),
             });
         }
@@ -722,7 +706,7 @@ impl PreparedRetentionRefTransaction {
                 child.read_startup_line()
             })()
             .map_err(|error| child.git_error(error))?;
-            Self::check_start(&response)?;
+            Self::check_start(child.command(), &response)?;
         }
         Ok(transaction)
     }
@@ -866,12 +850,13 @@ mod tests {
 
     #[test]
     fn retention_start_failure_names_the_command() -> FixtureResult {
-        let error = super::PreparedRetentionRefTransaction::check_start("bad\n")
-            .err()
-            .ok_or("expected a refused start")?;
+        let error =
+            super::PreparedRetentionRefTransaction::check_start("git update-ref at /repo", "bad\n")
+                .err()
+                .ok_or("expected a refused start")?;
         assert_eq!(
             error.to_string(),
-            "git update-ref failed: retention transaction did not acknowledge start: \"bad\\n\""
+            "git update-ref at /repo failed: retention transaction did not acknowledge start: \"bad\\n\""
         );
         Ok(())
     }

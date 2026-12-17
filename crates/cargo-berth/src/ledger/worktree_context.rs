@@ -258,7 +258,10 @@ impl WorktreeContext {
         };
         let administrative_locator =
             WorktreeAdministrativeLocator::from_str(&locator).map_err(|_| {
-                LedgerError::InvalidAdministrativeLocator(repository_root.join(".git"), locator)
+                LedgerError::InvalidAdministrativeLocator(
+                    repository_root.join(GIT_DIRECTORY_NAME),
+                    locator,
+                )
             })?;
         let shared_ledger_directory =
             SharedLedgerDirectory(common_git_directory.join(LEDGER_DIRECTORY_NAME));
@@ -298,7 +301,10 @@ impl WorktreeContext {
         };
         let administrative_locator =
             WorktreeAdministrativeLocator::from_str(&locator).map_err(|_| {
-                LedgerError::InvalidAdministrativeLocator(repository_root.join(".git"), locator)
+                LedgerError::InvalidAdministrativeLocator(
+                    repository_root.join(GIT_DIRECTORY_NAME),
+                    locator,
+                )
             })?;
         let shared_ledger_directory =
             SharedLedgerDirectory(common_git_directory.join(LEDGER_DIRECTORY_NAME));
@@ -590,6 +596,27 @@ mod tests {
     }
 
     #[test]
+    fn linked_locator_names_the_checkout_file() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let admin = root.join("admin");
+        fs::create_dir(&admin)?;
+        fs::write(root.join(".git"), "gitdir: admin")?;
+        fs::write(admin.join("commondir"), ".")?;
+        let error = WorktreeContext::discover(&root)
+            .err()
+            .ok_or("expected an empty locator")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid worktree administrative locator in {}: ",
+                root.join(".git").display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn malformed_worktree_locators_name_the_files() -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempdir()?;
         let dot_git = directory.path().join(".git");
@@ -766,7 +793,7 @@ mod tests {
         fs::create_dir(&repository_root).expect("worktree directory should exist");
         fs::create_dir(&administrative_directory).expect("administrative directory should exist");
         fs::write(
-            repository_root.join(".git"),
+            repository_root.join(GIT_DIRECTORY_NAME),
             format!("gitdir: {}\n", administrative_directory.display()),
         )
         .expect("git directory file should write");

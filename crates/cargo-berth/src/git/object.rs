@@ -24,9 +24,9 @@ use super::constants::GIT_BATCH_CHECK_OBJECT_FORMAT_ARG;
 use super::constants::GIT_CAT_FILE_COMMAND;
 use super::constants::GIT_COMMIT_OBJECT_TYPE;
 use super::constants::GIT_COMMIT_PEEL_SUFFIX;
+use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_MISSING_OBJECT_SUFFIX;
 use super::constants::GIT_REV_PARSE_COMMAND;
-use super::error;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::protocol::LineExchange;
@@ -50,16 +50,9 @@ pub(super) enum CommitAvailability {
 }
 
 pub(super) fn object_id(repository_root: &Path, revision: &str) -> Result<GitObjectId, GitError> {
-    let output = error::completed_git_command(
-        command::git_output(repository_root, [GIT_REV_PARSE_COMMAND, revision]).into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_PARSE_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let source = GitOutputSource::Command(GIT_REV_PARSE_COMMAND, repository_root);
+    let reply = command::query(repository_root, [GIT_REV_PARSE_COMMAND, revision])?.success()?;
+    let output = reply.output;
+    let source = GitOutputSource::Child(&reply.source);
     source.object_id(source.text(output.stdout)?.trim())
 }
 
@@ -124,8 +117,9 @@ impl CommitObjectProcess {
     fn resolve(&mut self, expression: &str) -> Result<CommitObjectResolution, GitError> {
         // A newline is the batch protocol boundary, never part of an expression.
         if expression.contains(['\n', '\r']) || expression.contains("@{") {
-            return Err(GitError::InvalidBatchObjectLine {
-                line: expression.to_owned(),
+            return Err(GitError::InvalidObjectExpression {
+                source:     self.child.command().into(),
+                expression: expression.to_owned(),
             });
         }
         let line = match self
@@ -162,13 +156,13 @@ impl CommitObjectProcess {
         completion
             .check(self.child.command())
             .map_err(|error| self.child.git_error(error))?;
-        Err(reader_failure(status, &stderr))
+        Err(reader_failure(self.child.command(), status, &stderr))
     }
 }
 
-fn reader_failure(status: ExitStatus, stderr: &[u8]) -> GitError {
+fn reader_failure(command: &str, status: ExitStatus, stderr: &[u8]) -> GitError {
     GitError::CommandFailed {
-        command: GIT_CAT_FILE_COMMAND,
+        command: command.to_owned(),
         stderr:  if stderr.is_empty() {
             format!("object reader ended with {status}")
         } else {
@@ -189,7 +183,8 @@ pub(super) fn commit_object_resolution(
     }
     let Some((object_id, object_type)) = line.split_once(' ') else {
         return Err(GitError::InvalidBatchObjectLine {
-            line: line.to_owned(),
+            source: source.description(),
+            line:   line.to_owned(),
         });
     };
     if object_type != GIT_COMMIT_OBJECT_TYPE {
@@ -210,16 +205,14 @@ pub(super) enum BranchUpstream {
 }
 
 impl BranchUpstream {
-    pub(super) fn from_reference(reference: &str) -> Result<Self, GitError> {
+    pub(super) fn from_reference(
+        source: GitOutputSource<'_>,
+        reference: &str,
+    ) -> Result<Self, GitError> {
         if reference.is_empty() {
             Ok(Self::Unconfigured)
         } else {
-            reference
-                .parse()
-                .map(Self::Configured)
-                .map_err(|_| GitError::InvalidReferenceName {
-                    reference: reference.to_owned(),
-                })
+            source.reference(reference).map(Self::Configured)
         }
     }
 }
@@ -244,6 +237,8 @@ impl OperationObjectReader {
         }
     }
 
+    pub(super) fn root(&self) -> &Path { &self.repository_root }
+
     /// Resolve includes, remote fetch mappings and packed references once per operation.
     /// Optional upstream selectors must never enter the persistent batch protocol:
     /// Git treats an unconfigured selector as fatal, rather than a missing object.
@@ -258,31 +253,27 @@ impl OperationObjectReader {
 
     fn read_upstream_references(&self) -> Result<BTreeMap<String, BranchUpstream>, GitError> {
         read::upstreams(&self.repository_root)?.or_git(|| {
-            let output = command::git_output(
+            let reply = command::query(
                 &self.repository_root,
                 [
-                    "for-each-ref",
+                    GIT_FOR_EACH_REF_COMMAND,
                     "--format=%(refname)%00%(upstream)",
                     "refs/heads/",
                 ],
-            )
-            .map_err(GitError::Io)?;
-            if !output.status.success() {
-                return Err(GitError::CommandFailed {
-                    command: "for-each-ref",
-                    stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                });
-            }
-            let text = GitOutputSource::Command("for-each-ref", &self.repository_root)
-                .text(output.stdout)?;
+            )?
+            .success()?;
+            let output = reply.output;
+            let source = GitOutputSource::Child(&reply.source);
+            let text = source.text(output.stdout)?;
             text.lines()
                 .map(|line| {
                     line.split_once('\0')
                         .ok_or_else(|| GitError::InvalidBatchObjectLine {
-                            line: line.to_owned(),
+                            source: source.description(),
+                            line:   line.to_owned(),
                         })
                         .and_then(|(branch, upstream)| {
-                            BranchUpstream::from_reference(upstream)
+                            BranchUpstream::from_reference(source, upstream)
                                 .map(|upstream| (branch.to_owned(), upstream))
                         })
                 })
@@ -336,6 +327,7 @@ impl OperationObjectReader {
                 })
             },
             None => Err(GitError::InvalidBatchObjectCount {
+                root:     self.repository_root.clone(),
                 expected: 1,
                 actual:   0,
             }),
@@ -393,12 +385,12 @@ mod tests {
     fn object_reader_reports_the_exit_status() {
         let status = std::process::ExitStatus::from_raw(23 << 8);
         assert_eq!(
-            super::reader_failure(status, &[]).to_string(),
-            format!("git cat-file failed: object reader ended with {status}")
+            super::reader_failure("git cat-file at /repo", status, &[]).to_string(),
+            format!("git cat-file at /repo failed: object reader ended with {status}")
         );
         assert_eq!(
-            super::reader_failure(status, b"denied").to_string(),
-            "git cat-file failed: denied"
+            super::reader_failure("git cat-file at /repo", status, b"denied").to_string(),
+            "git cat-file at /repo failed: denied"
         );
     }
 
@@ -681,7 +673,25 @@ mod tests {
             .err()
             .ok_or("expected the repository failure")?;
         assert!(
-            matches!(error, GitError::CommandFailed { command: "cat-file", stderr } if stderr.contains("invalid gitfile format"))
+            matches!(error, GitError::CommandFailed { command, stderr } if command == format!("git cat-file at {}",directory.path().display()) && stderr.contains("invalid gitfile format"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_batch_input_names_the_reader() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let reader = CommitObjectReader::open(fixture.root())?;
+        let error = reader
+            .resolve(&["bad\ninput".to_owned()])
+            .err()
+            .ok_or("expected invalid expression")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r#"git cat-file at {}: invalid object expression: "bad\ninput""#,
+                fixture.root().display()
+            )
         );
         Ok(())
     }
@@ -692,6 +702,16 @@ mod tests {
         let mut query = command::git_command(directory.path())?;
         let description = child::description(query.arg("cat-file"));
         let source = GitOutputSource::Child(&description);
+        let incomplete = commit_object_resolution(source, "bad")
+            .err()
+            .ok_or("expected invalid record")?;
+        assert_eq!(
+            incomplete.to_string(),
+            format!(
+                r#"git cat-file at {}: invalid record: "bad""#,
+                directory.path().display()
+            )
+        );
         let error = commit_object_resolution(source, "bad-id commit")
             .err()
             .ok_or("expected invalid batch id")?;

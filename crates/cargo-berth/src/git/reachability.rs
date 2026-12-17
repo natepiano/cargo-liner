@@ -51,7 +51,6 @@ use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_WRITE_TREE_ARG;
-use super::error;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::history;
@@ -512,6 +511,7 @@ pub(crate) fn reservation_checkpoint_commits(
         .resolve_commit_objects(&expressions)?
         .try_into()
         .map_err(|resolutions: Vec<_>| GitError::InvalidBatchObjectCount {
+            root:     repository_snapshot.repository_root().to_owned(),
             expected: expressions.len(),
             actual:   resolutions.len(),
         })?;
@@ -632,17 +632,9 @@ fn merge_result_paths(
             result_tree.to_string(),
             GIT_PATHSPEC_SEPARATOR.to_owned(),
         ];
-        let diff_output =
-            command::git_output_dynamic(repository_root, &diff_arguments).map_err(GitError::Io)?;
-        if !diff_output.status.success() {
-            return Err(GitError::CommandFailed {
-                command: GIT_DIFF_COMMAND,
-                stderr:  String::from_utf8_lossy(&diff_output.stderr)
-                    .trim()
-                    .to_owned(),
-            });
-        }
-        let source = GitOutputSource::Command(GIT_DIFF_COMMAND, repository_root);
+        let reply = command::query(repository_root, diff_arguments)?.success()?;
+        let diff_output = reply.output;
+        let source = GitOutputSource::Child(&reply.source);
         source
             .text(diff_output.stdout)?
             .split_terminator('\0')
@@ -687,24 +679,25 @@ impl BranchMergeSession {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<UnmergedBranchPaths, GitError> {
-        let (result, starts) = match self {
-            Self::NotStarted => {
-                let mut process = Box::new(MergeTreeProcess::open(root, MergeTreeMessages::Omit)?);
-                let result = process.merge(trunk, head);
-                *self = Self::Running(process);
-                (result, 1)
-            },
-            Self::Running(process) => (process.merge(trunk, head), 0),
-        };
-        let result = result.and_then(|reply| {
-            let source = GitOutputSource::Command(GIT_MERGE_TREE_COMMAND, root);
+        let merge = |process: &mut MergeTreeProcess| {
+            let reply = process.merge(trunk, head)?;
+            let source = GitOutputSource::Child(process.child.command());
             let paths = reply
                 .conflict_paths
                 .into_iter()
                 .map(|field| source.path(&source.text(field)?))
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok((reply.tree, paths))
-        });
+            Ok::<_, GitError>((reply.tree, paths))
+        };
+        let (result, starts) = match self {
+            Self::NotStarted => {
+                let mut process = Box::new(MergeTreeProcess::open(root, MergeTreeMessages::Omit)?);
+                let result = merge(&mut process);
+                *self = Self::Running(process);
+                (result, 1)
+            },
+            Self::Running(process) => (merge(process), 0),
+        };
         if result.is_err() {
             // A fatal `merge-tree --stdin` error ends the batch. A later pair starts a new batch.
             *self = Self::NotStarted;
@@ -851,7 +844,7 @@ impl MergeTreeProcess {
                 let stderr = String::from_utf8_lossy(&diagnostics);
                 let stderr = stderr.trim();
                 return Err(GitError::CommandFailed {
-                    command: GIT_MERGE_TREE_COMMAND,
+                    command: self.child.command().to_owned(),
                     stderr:  if stderr.is_empty() {
                         status.to_string()
                     } else {
@@ -868,9 +861,10 @@ impl MergeTreeProcess {
             b"1" => MergeTreeStatus::Clean,
             b"0" => MergeTreeStatus::Conflicted,
             _ => {
-                return Err(self
-                    .child
-                    .git_error(io::Error::other("invalid batch status")));
+                return Err(self.child.git_error(io::Error::other(format!(
+                    "invalid batch status: {}",
+                    records.status.escape_ascii()
+                ))));
             },
         };
         let source = GitOutputSource::Child(self.child.command());
@@ -964,14 +958,9 @@ pub(crate) fn newly_reachable_commits(
         proposed.to_string(),
         format!("{GIT_EXCLUDE_REVISION_PREFIX}{previous}"),
     ];
-    let output = command::git_output_dynamic(repository_root, &arguments).map_err(GitError::Io)?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_LIST_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root).commits(output.stdout)
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let output = reply.output;
+    GitOutputSource::Child(&reply.source).commits(output.stdout)
 }
 
 /// Return every commit reachable from a proposed initial trunk object.
@@ -980,14 +969,9 @@ pub(crate) fn reachable_commits(
     proposed: &GitObjectId,
 ) -> Result<Vec<GitObjectId>, GitError> {
     let arguments = vec![GIT_REV_LIST_COMMAND.to_owned(), proposed.to_string()];
-    let output = command::git_output_dynamic(repository_root, &arguments).map_err(GitError::Io)?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_LIST_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root).commits(output.stdout)
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let output = reply.output;
+    GitOutputSource::Child(&reply.source).commits(output.stdout)
 }
 
 /// Compute every worktree head's live relationship to trunk with one parent walk.
@@ -1134,6 +1118,7 @@ fn sole_commit_target(
         .resolve_commit_objects(&[target_expression.to_owned()])?
         .try_into()
         .map_err(|resolutions: Vec<_>| GitError::InvalidBatchObjectCount {
+            root:     repository_snapshot.repository_root().to_owned(),
             expected: 1,
             actual:   resolutions.len(),
         })?;
@@ -1339,22 +1324,16 @@ fn target_commit_history(
         GIT_PARENTS_ARG.to_owned(),
         target_expression.to_owned(),
     ];
-    let output = error::completed_git_command(
-        command::git_output_dynamic(repository_root, &arguments).into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_LIST_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let source = GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root);
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let output = reply.output;
+    let source = GitOutputSource::Child(&reply.source);
     let output_text = source.text(output.stdout)?;
     let target = output_text
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().next())
         .ok_or_else(|| GitError::MissingTargetCommitHistory {
+            source: reply.source.clone(),
             target: target_expression.to_owned(),
         })?;
     let target = source.object_id(target)?;
@@ -1379,6 +1358,7 @@ pub(crate) fn reachability_to_target(
         object_availability.split_last()
     else {
         return Err(GitError::InvalidBatchObjectCount {
+            root:     repository_snapshot.repository_root().to_owned(),
             expected: queried_objects.len(),
             actual:   0,
         });
@@ -1449,9 +1429,8 @@ pub(crate) fn commits_outside_origin_basis(
     if let LocalTargetUpstream::Available(upstream) = local_target_upstream {
         arguments.push(format!("{GIT_EXCLUDE_REVISION_PREFIX}{upstream}"));
     }
-    let output = error::completed_git_command(
-        command::git_output_dynamic(repository_root, &arguments).into(),
-    )?;
+    let reply = command::query(repository_root, arguments)?;
+    let output = &reply.output;
     match (output.status.success(), local_target_upstream) {
         (true, _) => {},
         (false, LocalTargetUpstream::Available(_)) => {
@@ -1465,14 +1444,11 @@ pub(crate) fn commits_outside_origin_basis(
             );
         },
         (false, LocalTargetUpstream::Unavailable) => {
-            return Err(GitError::CommandFailed {
-                command: GIT_REV_LIST_COMMAND,
-                stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
+            return Err(reply.failure());
         },
     }
-    let source = GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root);
-    let output_text = source.text(output.stdout)?;
+    let source = GitOutputSource::Child(&reply.source);
+    let output_text = source.text(reply.output.stdout)?;
     output_text
         .lines()
         .map(|line| source.object_id(line))
@@ -1563,17 +1539,10 @@ fn git_tip_ancestry_graph(
         GIT_PARENTS_ARG.to_owned(),
         GIT_STDIN_ARG.to_owned(),
     ];
-    let output = error::completed_git_command(
-        command::git_output_dynamic_with_input(repository_root, &arguments, input.as_bytes())
-            .into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_LIST_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let source = GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root);
+    let reply =
+        command::query_with_input(repository_root, &arguments, input.as_bytes())?.success()?;
+    let output = reply.output;
+    let source = GitOutputSource::Child(&reply.source);
     let output_text = source.text(output.stdout)?;
     CommitAncestryGraph::parse(source, &output_text)
 }
@@ -1707,7 +1676,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "Cannot run git merge-tree at {}: invalid batch status",
+                "Cannot run git merge-tree at {}: invalid batch status: bad",
                 directory.path().display()
             )
         );
@@ -1721,6 +1690,7 @@ mod tests {
                 .args(["-c", "read -r request; printf '1\\000tree'; exit 23"])
                 .stdin(Stdio::piped()),
         )?;
+        let description = child.command().to_owned();
         let mut process = MergeTreeProcess::start(child, MergeTreeMessages::Include)?;
         let object = UNAVAILABLE_OBJECT_ID.parse()?;
         let error = process
@@ -1728,10 +1698,7 @@ mod tests {
             .err()
             .ok_or("expected a partial reply")?;
         let status = ExitStatus::from_raw(23 << 8);
-        assert_eq!(
-            error.to_string(),
-            format!("git merge-tree failed: {status}")
-        );
+        assert_eq!(error.to_string(), format!("{description} failed: {status}"));
         Ok(())
     }
 
@@ -1745,15 +1712,13 @@ mod tests {
                     .args(["-c", "read -r request; exit 23"])
                     .stdin(Stdio::piped()),
             )?;
+            let description = child.command().to_owned();
             let mut process = MergeTreeProcess::start(child, messages)?;
             let Err(error @ GitError::CommandFailed { .. }) = process.merge(&object, &object)
             else {
                 return Err("expected a merge-tree command failure".into());
             };
-            assert_eq!(
-                error.to_string(),
-                format!("git merge-tree failed: {status}")
-            );
+            assert_eq!(error.to_string(), format!("{description} failed: {status}"));
         }
         Ok(())
     }

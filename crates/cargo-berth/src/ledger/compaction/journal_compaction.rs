@@ -1215,6 +1215,52 @@ mod tests {
     }
 
     #[test]
+    fn compaction_refusals_name_the_original_journal() -> Result<(), Box<dyn Error>> {
+        let fixture = CompactionFixture::round_trip()?;
+        let path = fixture.ledger.journal_path();
+        let original = fixture.journal()?;
+        let prepare = |id, agree| {
+            fixture
+                .ledger
+                .prepare_compaction(id, agree, &RecordedAt::now())
+                .err()
+                .ok_or("expected compaction refusal")
+        };
+        let validation = prepare(RepoInstanceId::new(), replays_agree)?;
+        let JournalCompactionError::Refused(_, CompactionRefusal::RepositoryValidation(cause)) =
+            &validation
+        else {
+            return Err("expected repository validation failure".into());
+        };
+        assert_eq!(
+            validation.to_string(),
+            format!(
+                "journal compaction refused for {}: {cause}. The journal is unchanged.",
+                path.display()
+            )
+        );
+        let mismatch = prepare(fixture.repo_instance_id, |_, _| false)?;
+        assert_eq!(
+            mismatch.to_string(),
+            format!(
+                "journal compaction refused for {}: the compacted journal replays differently from the original journal. The journal is unchanged.",
+                path.display()
+            )
+        );
+        assert_eq!(fixture.journal()?, original);
+        fs::write(path, [original.as_slice(), b"{"].concat())?;
+        let incomplete = prepare(fixture.repo_instance_id, replays_agree)?;
+        assert_eq!(
+            incomplete.to_string(),
+            format!(
+                "journal compaction refused for {}: bytes follow the journal's final newline. The journal is unchanged.",
+                path.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_journal_whose_replay_fails_is_never_compacted() -> Result<(), Box<dyn Error>> {
         let (events, rejected) = fixtures::recent_round_trip_events()?;
         assert!(fixtures::superseded_record_bytes(&events)? > 0);
@@ -1222,18 +1268,19 @@ mod tests {
         let original = fixture.journal()?;
 
         let refusal = fixture.ledger.compact_journal();
-        if let Err(
+        let Err(
             error @ JournalCompactionError::Refused(_, CompactionRefusal::ReservationReplay(cause)),
         ) = &refusal
-        {
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "journal compaction refused for {}: reservation replay rejects a record: {cause}. The journal is unchanged.",
-                    fixture.ledger.paths.journal.display()
-                )
-            );
-        }
+        else {
+            return Err(format!("expected reservation refusal: {refusal:?}").into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "journal compaction refused for {}: reservation replay rejects a record: {cause}. The journal is unchanged.",
+                fixture.ledger.paths.journal.display()
+            )
+        );
         assert!(
             matches!(
                 refusal,

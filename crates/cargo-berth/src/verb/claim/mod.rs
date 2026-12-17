@@ -2,7 +2,6 @@
 
 mod acquisition;
 mod authorization;
-mod constants;
 mod failure;
 mod incomplete_answer;
 mod phase_candidate;
