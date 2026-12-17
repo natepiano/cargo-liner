@@ -5,7 +5,9 @@ use std::path::Path;
 
 use gix::ObjectId;
 
+use super::constants::GIT_REV_LIST_COMMAND;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::object::CommitObjectResolution;
 use super::read;
 use super::read::CommitRepositoryReader;
@@ -110,6 +112,7 @@ fn walk_parents(
         .all()
         .map_err(|error| read::failure(repository.git_dir(), "prepare history walk", error))?;
     let mut parents = HashMap::new();
+    let source = GitOutputSource::InProcess(GIT_REV_LIST_COMMAND, repository.git_dir());
     for commit in walk {
         let commit = commit
             .map_err(|error| read::failure(repository.git_dir(), "read history parents", error))?;
@@ -117,15 +120,11 @@ fn walk_parents(
         if commit.generation.is_none() {
             test_work::record(Work::HistoryObjectDecode);
         }
-        let id = commit
-            .id
-            .to_string()
-            .parse()
-            .map_err(GitError::InvalidObjectId)?;
+        let id = source.object_id(&commit.id.to_string())?;
         let links = commit
             .parent_ids
             .iter()
-            .map(|id| id.to_string().parse().map_err(GitError::InvalidObjectId))
+            .map(|id| source.object_id(&id.to_string()))
             .collect::<Result<Vec<GitObjectId>, _>>()?;
         parents.insert(id, links);
     }

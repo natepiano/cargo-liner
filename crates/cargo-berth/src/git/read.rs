@@ -31,6 +31,7 @@ use super::command;
 use super::constants::GIT_BRANCH_CONFIGURATION_SECTION;
 use super::constants::GIT_BRANCH_MERGE_KEY;
 use super::constants::GIT_BRANCH_REMOTE_KEY;
+use super::constants::GIT_CAT_FILE_COMMAND;
 use super::constants::GIT_COMMIT_PEEL_SUFFIX;
 use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_FALSE_VALUE;
@@ -38,6 +39,7 @@ use super::constants::GIT_CONFIG_KEY_PREFIX;
 use super::constants::GIT_CONFIG_PARAMETERS_ENVIRONMENT;
 use super::constants::GIT_CONFIG_VALUE_PREFIX;
 use super::constants::GIT_CONFIG_ZERO_VALUE;
+use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_FILE_TYPE_MASK;
 use super::constants::GIT_FILESYSTEM_MONITOR_KEY;
 use super::constants::GIT_GC_AUTO_KEY;
@@ -50,10 +52,12 @@ use super::constants::GIT_OBJECT_FORMAT_KEY;
 use super::constants::GIT_REF_STORAGE_KEY;
 use super::constants::GIT_REFTABLE_STORAGE_VALUE;
 use super::constants::GIT_REPOSITORY_ENVIRONMENT;
+use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_SHA256_OBJECT_FORMAT_VALUE;
 use super::constants::GIT_SPARSE_CHECKOUT_KEY;
 use super::constants::GIT_SPLIT_INDEX_KEY;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::installation;
 use super::object::BranchUpstream;
 use super::object::CommitObjectResolution;
@@ -195,7 +199,8 @@ impl RetentionRefReader {
             let current = match reference {
                 Some(reference) => match reference.target.try_id() {
                     Some(id) => ReferenceLookup::Present(
-                        id.to_string().parse().map_err(GitError::InvalidObjectId)?,
+                        GitOutputSource::InProcess("show-ref", repository.git_dir())
+                            .object_id(&id.to_string())?,
                     ),
                     None => {
                         return Ok(RepositoryRead::GitRequired(
@@ -571,7 +576,8 @@ pub(super) fn reference(
     match reference {
         Some(reference) => match reference.try_id() {
             Some(id) => Ok(RepositoryRead::InProcess(ReferenceLookup::Present(
-                id.to_string().parse().map_err(GitError::InvalidObjectId)?,
+                GitOutputSource::InProcess(GIT_REV_PARSE_COMMAND, root)
+                    .object_id(&id.to_string())?,
             ))),
             None => Ok(RepositoryRead::GitRequired(
                 GitReadRequirement::SymbolicReference,
@@ -675,7 +681,8 @@ impl<'root> CommitRepositoryReader<'root> {
         };
         let resolution = match object.kind {
             Kind::Commit => CommitObjectResolution::Resolved(
-                id.to_string().parse().map_err(GitError::InvalidObjectId)?,
+                GitOutputSource::InProcess(GIT_CAT_FILE_COMMAND, self.root)
+                    .object_id(&id.to_string())?,
             ),
             Kind::Tag => {
                 return Ok(RepositoryRead::GitRequired(
@@ -732,14 +739,10 @@ pub(super) fn merge_result_paths(
                 Ok(ControlFlow::Continue(()))
             })
             .map_err(|error| failure(root, "compare merge result tree", error))?;
+        let source = GitOutputSource::InProcess(GIT_DIFF_COMMAND, root);
         let paths = names
             .into_iter()
-            .map(|name| {
-                String::from_utf8(name)
-                    .map_err(GitError::InvalidOutput)?
-                    .parse()
-                    .map_err(GitError::InvalidReservationPath)
-            })
+            .map(|name| source.path(&source.text(name)?))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(RepositoryRead::InProcess(paths))
     })

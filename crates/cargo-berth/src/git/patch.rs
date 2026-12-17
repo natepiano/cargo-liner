@@ -48,6 +48,7 @@ use super::constants::GIT_STRATEGY_OPTION_NO_RENAMES_ARG;
 use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::constants::GIT_WRITE_TREE_ARG;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::reachability::PhaseStartTargetFirstParentHistories;
 use crate::ids::GitObjectId;
 use crate::ledger::ReservationScopeSet;
@@ -274,12 +275,11 @@ impl ScopedSymmetricDifference {
                 ),
                 format!("{GIT_EXCLUDE_REVISION_PREFIX}{phase_start_head}"),
             ]);
-            let merged_commits = scoped_rev_list(repository_root, &arguments)?;
+            let (source, merged_commits) = rev_list(repository_root, &arguments)?;
             let carries_equivalent = merged_commits
                 .lines()
-                .map(str::parse::<GitObjectId>)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(GitError::InvalidObjectId)?
+                .map(|id| source.object_id(id))
+                .collect::<Result<Vec<_>, _>>()?
                 .iter()
                 .any(|merged_commit| self.equivalent_commits.contains(merged_commit));
             if carries_equivalent {
@@ -341,7 +341,7 @@ fn commit_count(repository_root: &Path, range: &str) -> Result<usize, GitError> 
         GIT_COUNT_ARG.to_owned(),
         range.to_owned(),
     ];
-    let output = rev_list(repository_root, &arguments)?;
+    let (_, output) = rev_list(repository_root, &arguments)?;
     output
         .trim()
         .parse()
@@ -377,10 +377,11 @@ fn phase_equivalent_commits(
             arguments.extend(scope_pathspecs(scopes));
         },
     }
-    rev_list(repository_root, &arguments)?
+    let (source, output) = rev_list(repository_root, &arguments)?;
+    output
         .lines()
         .filter_map(|line| line.strip_prefix(GIT_EQUIVALENT_COMMIT_MARK))
-        .map(|commit| commit.parse().map_err(GitError::InvalidObjectId))
+        .map(|commit| source.object_id(commit))
         .collect()
 }
 
@@ -396,14 +397,18 @@ fn first_parent_commits(
         format!("{GIT_MAX_COUNT_ARG_PREFIX}{limit}"),
         tip.to_string(),
     ];
-    rev_list(repository_root, &arguments)?
+    let (source, output) = rev_list(repository_root, &arguments)?;
+    output
         .lines()
-        .map(|commit| commit.parse().map_err(GitError::InvalidObjectId))
+        .map(|commit| source.object_id(commit))
         .collect()
 }
 
 /// Run one `rev-list` invocation and return its standard output.
-fn rev_list(repository_root: &Path, arguments: &[String]) -> Result<String, GitError> {
+fn rev_list<'root>(
+    repository_root: &'root Path,
+    arguments: &[String],
+) -> Result<(GitOutputSource<'root>, String), GitError> {
     let output = command::git_output_dynamic(repository_root, arguments).map_err(GitError::Io)?;
     if !output.status.success() {
         return Err(GitError::CommandFailed {
@@ -411,7 +416,8 @@ fn rev_list(repository_root: &Path, arguments: &[String]) -> Result<String, GitE
             stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)
+    let source = GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root);
+    Ok((source, source.text(output.stdout)?))
 }
 
 fn scoped_patch_command_output(
@@ -876,7 +882,7 @@ fn scoped_symmetric_difference(
             .iter()
             .map(|path| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{path}")),
     );
-    let output = scoped_rev_list(repository_root, &arguments)?;
+    let (source, output) = rev_list(repository_root, &arguments)?;
     let mut protected_unmatched_commit = ProtectedUnmatchedCommit::Absent;
     let mut target_unmatched_commits = HashSet::new();
     let mut equivalent_commits = HashSet::new();
@@ -885,10 +891,7 @@ fn scoped_symmetric_difference(
         let Some(commit_mark) = characters.next() else {
             continue;
         };
-        let commit = characters
-            .as_str()
-            .parse()
-            .map_err(GitError::InvalidObjectId)?;
+        let commit = source.object_id(characters.as_str())?;
         match commit_mark {
             GIT_LEFT_COMMIT_MARK => protected_unmatched_commit = ProtectedUnmatchedCommit::Present,
             GIT_RIGHT_COMMIT_MARK => {
@@ -898,10 +901,7 @@ fn scoped_symmetric_difference(
                 equivalent_commits.insert(commit);
             },
             _ => {
-                return Err(GitError::InvalidScopedHistoryLine {
-                    line: line.to_owned(),
-                }
-                .into());
+                return Err(source.invalid_record(line.to_owned()).into());
             },
         }
     }
@@ -940,10 +940,15 @@ fn target_first_parent_history(
         }
         .into());
     }
-    parse_target_first_parent_history(&output.stdout, affected_paths)
+    parse_target_first_parent_history(
+        GitOutputSource::Command(GIT_LOG_COMMAND, repository_root),
+        &output.stdout,
+        affected_paths,
+    )
 }
 
 fn parse_target_first_parent_history(
+    source: GitOutputSource<'_>,
     output: &[u8],
     affected_paths: &[String],
 ) -> Result<TargetFirstParentHistory, ScopedPatchComparisonError> {
@@ -960,33 +965,27 @@ fn parse_target_first_parent_history(
             break;
         }
         if fields[index] != TARGET_FIRST_PARENT_RECORD_MARKER.as_bytes() {
-            return Err(GitError::InvalidScopedHistoryLine {
-                line: String::from_utf8_lossy(fields[index]).into_owned(),
-            }
-            .into());
+            return Err(source
+                .invalid_record(String::from_utf8_lossy(fields[index]).into_owned())
+                .into());
         }
         index += 1;
         let Some(commit_field) = fields.get(index) else {
-            return Err(GitError::InvalidScopedHistoryLine {
-                line: "target history ended before its commit".to_owned(),
-            }
-            .into());
+            return Err(source
+                .invalid_record("target history ended before its commit".to_owned())
+                .into());
         };
         index += 1;
         let mut commit_and_parents = str::from_utf8(commit_field)
-            .map_err(|_| GitError::InvalidScopedHistoryLine {
-                line: String::from_utf8_lossy(commit_field).into_owned(),
-            })?
+            .map_err(|_| source.invalid_record(String::from_utf8_lossy(commit_field).into_owned()))?
             .split_whitespace()
-            .map(str::parse::<GitObjectId>)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(GitError::InvalidObjectId)?
+            .map(|id| source.object_id(id))
+            .collect::<Result<Vec<_>, _>>()?
             .into_iter();
         let Some(commit) = commit_and_parents.next() else {
-            return Err(GitError::InvalidScopedHistoryLine {
-                line: "target history record named no commit".to_owned(),
-            }
-            .into());
+            return Err(source
+                .invalid_record("target history record named no commit".to_owned())
+                .into());
         };
         let parents = commit_and_parents.collect::<Vec<_>>();
         let mut affects_scope = false;
@@ -1077,7 +1076,8 @@ fn protected_scoped_changes(
         }
         .into());
     }
-    let output_text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
+    let output_text =
+        GitOutputSource::Command(GIT_DIFF_COMMAND, repository_root).text(output.stdout)?;
     let mut fields = output_text.split('\0');
     let mut affected_paths = Vec::new();
     let mut scoped_replay_rename_detection =
@@ -1149,24 +1149,6 @@ fn scope_pathspecs(scopes: &ReservationScopeSet) -> impl Iterator<Item = String>
         .map(|scope| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{}", scope.path))
 }
 
-/// Run one `rev-list` invocation and return its standard output.
-fn scoped_rev_list(
-    repository_root: &Path,
-    arguments: &[String],
-) -> Result<String, ScopedPatchComparisonError> {
-    let output = scoped_patch_command_output(
-        command::git_output_dynamic(repository_root, arguments).into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_LIST_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        }
-        .into());
-    }
-    Ok(String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?)
-}
-
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -1176,13 +1158,17 @@ mod tests {
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use cargo_berth_test_support::FixtureCommand as Command;
+    use tempfile::tempdir;
 
+    use super::GitOutputSource;
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::ScopedPatchComparison;
     use super::ScopedPatchComparisonError;
     use super::ScopedPatchTargetHistory;
+    use super::TARGET_FIRST_PARENT_RECORD_MARKER;
     use super::concurrent_scoped_patch_reads;
     use super::discover_historical_integration_candidate;
+    use super::parse_target_first_parent_history;
     use super::scoped_patch_command_output;
     use super::scoped_patch_equivalence;
     use super::scoped_patch_equivalence_with_target_history;
@@ -1212,6 +1198,35 @@ mod tests {
     use crate::reservation::IntegrationWitness;
     use crate::reservation::PriorIntegrationStatus;
     use crate::reservation::ProtectedReservationTip;
+
+    #[test]
+    fn malformed_scoped_history_names_the_log_directory_and_record() -> FixtureResult {
+        let directory = tempdir()?;
+        let source = GitOutputSource::Command("log", directory.path());
+        let marker = TARGET_FIRST_PARENT_RECORD_MARKER;
+        for (output, record) in [
+            ("bad-record\0".to_owned(), "bad-record"),
+            (marker.to_owned(), "target history ended before its commit"),
+            (
+                format!("{marker}\0 "),
+                "target history record named no commit",
+            ),
+        ] {
+            let Err(ScopedPatchComparisonError::Git(error)) =
+                parse_target_first_parent_history(source, output.as_bytes(), &[])
+            else {
+                return Err("expected an invalid scoped history record".into());
+            };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "git log at {}: invalid scoped-history record: {record:?}",
+                    directory.path().display()
+                )
+            );
+        }
+        Ok(())
+    }
 
     /// Exercise both the retained graph and the bounded fallback with the same repository.
     fn historical_candidate(

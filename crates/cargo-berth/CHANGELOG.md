@@ -43,9 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- List 2783 now identifies failed reads, journal operations, invalid claims and proposed ordering cycles.
+- List 2783 is complete. Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.
   Release messages describe the outcome.
-  The remaining row covers the command and directory for malformed Git output in git/error.rs.
+  Malformed Git output messages name the command and working directory.
 
 - Checkpoint, recovery, and forced integration refusals now name the failed
   operation and its inputs in the JSON `message` value. Reconciliation and
@@ -114,7 +114,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Ledger failures identify the journal, projection or lock file. Drift errors from `GitOperation` name the failed step. List 2783 remains open.
+- Ledger failures identify the journal, projection or lock file. Drift errors from `GitOperation` name the failed step.
 - When reservation replay fails for a new batch, cargo-berth protects each new HEAD before it appends the batch. A failed reference write stops the append.
 
 - When Git cannot read the merge bases, `release` identifies the requesting

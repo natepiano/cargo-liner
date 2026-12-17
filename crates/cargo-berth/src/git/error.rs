@@ -15,7 +15,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
-use std::string::FromUtf8Error;
+use std::str::Utf8Error;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -33,7 +33,71 @@ use super::constants::PROCESS_DIRECTORY;
 use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::InvalidReservationScopePath;
+use crate::ids::ReservationScopePath;
 use crate::scope::PathCaseError;
+
+/// The Git query or file that supplied the field under inspection.
+/// Borrow the source until a parse error needs an owned diagnostic.
+#[derive(Clone, Copy)]
+pub(crate) enum GitOutputSource<'a> {
+    /// The subcommand and its working directory.
+    Command(&'static str, &'a Path),
+    /// The running child's command description includes its working directory.
+    Child(&'a str),
+    /// An in-process read implements this Git query without a subprocess.
+    InProcess(&'static str, &'a Path),
+    /// A direct read of Git state has no associated command.
+    File(&'a Path),
+}
+
+impl GitOutputSource<'_> {
+    fn description(self) -> Box<str> {
+        match self {
+            Self::Command(command, root) => {
+                format!("git {command} at {}", root.display()).into_boxed_str()
+            },
+            Self::Child(description) => description.into(),
+            Self::InProcess(command, root) => {
+                format!("git {command} at {} (in-process)", root.display()).into_boxed_str()
+            },
+            Self::File(path) => format!("Git file {}", path.display()).into_boxed_str(),
+        }
+    }
+
+    /// Decode a field that requires UTF-8.
+    pub(crate) fn text(self, bytes: Vec<u8>) -> Result<String, GitError> {
+        String::from_utf8(bytes)
+            .map_err(|error| GitError::InvalidOutput(self.description(), error.utf8_error()))
+    }
+
+    /// Parse one full object ID.
+    pub(crate) fn object_id(self, value: &str) -> Result<GitObjectId, GitError> {
+        value
+            .parse()
+            .map_err(|error| GitError::InvalidObjectId(self.description(), error))
+    }
+
+    /// Parse a list with one object ID per line.
+    pub(crate) fn commits(self, bytes: Vec<u8>) -> Result<Vec<GitObjectId>, GitError> {
+        self.text(bytes)?
+            .lines()
+            .map(|line| self.object_id(line))
+            .collect()
+    }
+
+    pub(super) fn path(self, value: &str) -> Result<ReservationScopePath, GitError> {
+        value
+            .parse()
+            .map_err(|error| GitError::InvalidReservationPath(self.description(), error))
+    }
+
+    pub(super) fn invalid_record(self, line: String) -> GitError {
+        GitError::InvalidScopedHistoryLine {
+            source: self.description(),
+            line,
+        }
+    }
+}
 
 /// Every way a git query in this module can fail to produce a typed observation.
 ///
@@ -69,11 +133,11 @@ pub(crate) enum GitError {
     /// The journal must wait for protection of the new commit.
     RecordedHeadUpdateBlocked(Box<GitLockRefusal>),
     /// Git printed non-UTF-8 output where the operation requires UTF-8.
-    InvalidOutput(FromUtf8Error),
+    InvalidOutput(Box<str>, Utf8Error),
     /// Git printed text that was not a full object id.
-    InvalidObjectId(InvalidGitObjectId),
+    InvalidObjectId(Box<str>, InvalidGitObjectId),
     /// Git printed a path that cannot identify a repository-relative reservation scope.
-    InvalidReservationPath(InvalidReservationScopePath),
+    InvalidReservationPath(Box<str>, InvalidReservationScopePath),
     /// A supplied or returned full reference name is invalid.
     InvalidReferenceName { reference: String },
     /// `cat-file --batch-check` did not classify every submitted object.
@@ -81,7 +145,7 @@ pub(crate) enum GitError {
     /// `cat-file --batch-check` printed a record without an object status or type.
     InvalidBatchObjectLine { line: String },
     /// A batched scoped-history query printed a record outside its typed grammar.
-    InvalidScopedHistoryLine { line: String },
+    InvalidScopedHistoryLine { source: Box<str>, line: String },
     /// The expected branch object is not an ancestor of the proposed object.
     NonFastForwardBranchUpdate {
         previous: GitObjectId,
@@ -211,17 +275,14 @@ impl Display for GitError {
             ),
             Self::LockRefused(lock) => Display::fmt(lock, formatter),
             Self::RecordedHeadUpdateBlocked(lock) => lock.fmt_blocked_update(formatter),
-            Self::InvalidOutput(error) => {
-                write!(formatter, "git printed non-UTF-8 output: {error}")
+            Self::InvalidOutput(source, error) => {
+                write!(formatter, "{source}: non-UTF-8 output: {error}")
             },
-            Self::InvalidObjectId(error) => {
-                write!(formatter, "git printed an invalid object id: {error}")
+            Self::InvalidObjectId(source, error) => {
+                write!(formatter, "{source}: {error}")
             },
-            Self::InvalidReservationPath(error) => {
-                write!(
-                    formatter,
-                    "git printed an invalid reservation path: {error}"
-                )
+            Self::InvalidReservationPath(source, error) => {
+                write!(formatter, "{source}: {error}")
             },
             Self::InvalidReferenceName { reference } => {
                 write!(formatter, "invalid full git reference name: {reference:?}")
@@ -236,10 +297,10 @@ impl Display for GitError {
                     "git cat-file printed an invalid object record: {line:?}"
                 )
             },
-            Self::InvalidScopedHistoryLine { line } => {
+            Self::InvalidScopedHistoryLine { source, line } => {
                 write!(
                     formatter,
-                    "git printed an invalid scoped-history record: {line:?}"
+                    "{source}: invalid scoped-history record: {line:?}"
                 )
             },
             Self::NonFastForwardBranchUpdate { previous, proposed } => write!(
@@ -514,14 +575,85 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::os::unix::fs::MetadataExt as _;
 
+    use tempfile::tempdir;
+
     use super::GitError;
     use super::GitLockHolders;
+    use super::GitOutputSource;
     #[cfg(target_os = "linux")]
     use super::inspect_git_lock_holders;
     use crate::drift::DriftOutcome;
     use crate::git::RetentionMaintenance;
     use crate::output::CommandVerb;
     use crate::output::PostToolUseRendering;
+
+    #[test]
+    fn malformed_fields_name_the_git_query_and_directory() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempdir()?;
+        let root = directory.path();
+        let bytes = vec![b'a', 0xff];
+        let cause = String::from_utf8(bytes.clone())
+            .err()
+            .ok_or("expected invalid UTF-8")?;
+        let error = GitOutputSource::Command("symbolic-ref", root)
+            .text(bytes)
+            .err()
+            .ok_or("expected invalid reference bytes")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git symbolic-ref at {}: non-UTF-8 output: {cause}",
+                root.display()
+            )
+        );
+        let error = GitOutputSource::Command("rev-list", root)
+            .commits(b"bad-id\n".to_vec())
+            .err()
+            .ok_or("expected an invalid commit")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git rev-list at {}: invalid lowercase full git object identifier: bad-id",
+                root.display()
+            )
+        );
+        let error = GitOutputSource::Command("diff", root)
+            .path("../outside")
+            .err()
+            .ok_or("expected an invalid path")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git diff at {}: invalid repository-relative reservation scope path: ../outside",
+                root.display()
+            )
+        );
+        let error = GitOutputSource::InProcess("diff", root)
+            .path("/outside")
+            .err()
+            .ok_or("expected an absolute path error")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git diff at {} (in-process): invalid repository-relative reservation scope path: /outside",
+                root.display()
+            )
+        );
+        let file = root.join("MERGE_HEAD");
+        let error = GitOutputSource::File(&file)
+            .object_id("broken")
+            .err()
+            .ok_or("expected an invalid merge parent")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Git file {}: invalid lowercase full git object identifier: broken",
+                file.display()
+            )
+        );
+        Ok(())
+    }
 
     fn blocked_update(holders: GitLockHolders) -> GitError {
         GitError::RecordedHeadUpdateBlocked(Box::new(super::GitLockRefusal {

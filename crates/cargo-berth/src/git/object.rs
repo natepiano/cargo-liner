@@ -11,7 +11,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::process::Stdio;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -29,6 +28,7 @@ use super::constants::GIT_MISSING_OBJECT_SUFFIX;
 use super::constants::GIT_REV_PARSE_COMMAND;
 use super::error;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::protocol::LineExchange;
 use super::read;
 use super::read::RepositoryRead;
@@ -59,8 +59,8 @@ pub(super) fn object_id(repository_root: &Path, revision: &str) -> Result<GitObj
             stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    let object_id = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
-    GitObjectId::from_str(object_id.trim()).map_err(GitError::InvalidObjectId)
+    let source = GitOutputSource::Command(GIT_REV_PARSE_COMMAND, repository_root);
+    source.object_id(source.text(output.stdout)?.trim())
 }
 
 /// One operation's object classifier. The child is owned until the operation ends;
@@ -141,7 +141,10 @@ impl CommitObjectProcess {
         if line.is_empty() {
             return self.ended_reader();
         }
-        commit_object_resolution(line.trim_end_matches('\n'))
+        commit_object_resolution(
+            GitOutputSource::Child(self.child.command()),
+            line.trim_end_matches('\n'),
+        )
     }
 
     fn ended_reader(&mut self) -> Result<CommitObjectResolution, GitError> {
@@ -174,7 +177,10 @@ fn reader_failure(status: ExitStatus, stderr: &[u8]) -> GitError {
     }
 }
 
-pub(super) fn commit_object_resolution(line: &str) -> Result<CommitObjectResolution, GitError> {
+pub(super) fn commit_object_resolution(
+    source: GitOutputSource<'_>,
+    line: &str,
+) -> Result<CommitObjectResolution, GitError> {
     if line.ends_with(GIT_MISSING_OBJECT_SUFFIX) {
         return Ok(CommitObjectResolution::Missing);
     }
@@ -191,10 +197,9 @@ pub(super) fn commit_object_resolution(line: &str) -> Result<CommitObjectResolut
             object_type: object_type.to_owned(),
         });
     }
-    object_id
-        .parse()
+    source
+        .object_id(object_id)
         .map(CommitObjectResolution::Resolved)
-        .map_err(GitError::InvalidObjectId)
 }
 
 /// A branch's configured tracking reference, or its explicit lack of an upstream.
@@ -268,7 +273,8 @@ impl OperationObjectReader {
                     stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
                 });
             }
-            let text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
+            let text = GitOutputSource::Command("for-each-ref", &self.repository_root)
+                .text(output.stdout)?;
             text.lines()
                 .map(|line| {
                     line.split_once('\0')
@@ -369,9 +375,14 @@ impl OperationObjectReader {
 mod tests {
     use std::os::unix::process::ExitStatusExt as _;
 
+    use tempfile::tempdir;
+
     use super::CommitObjectReader;
     use super::CommitObjectResolution;
     use super::GitError;
+    use super::GitOutputSource;
+    use super::child;
+    use super::command;
     use super::commit_object_resolution;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -677,21 +688,35 @@ mod tests {
 
     #[test]
     fn batch_object_records_preserve_every_resolution_failure() -> FixtureResult {
+        let directory = tempdir()?;
+        let mut query = command::git_command(directory.path())?;
+        let description = child::description(query.arg("cat-file"));
+        let source = GitOutputSource::Child(&description);
+        let error = commit_object_resolution(source, "bad-id commit")
+            .err()
+            .ok_or("expected invalid batch id")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git cat-file at {}: invalid lowercase full git object identifier: bad-id",
+                directory.path().display()
+            )
+        );
         let object_id = UNAVAILABLE_OBJECT_ID.parse::<GitObjectId>()?;
         assert_eq!(
-            commit_object_resolution(&format!("{object_id} commit"))?,
+            commit_object_resolution(source, &format!("{object_id} commit"))?,
             CommitObjectResolution::Resolved(object_id.clone())
         );
         assert_eq!(
-            commit_object_resolution("missing-expression missing")?,
+            commit_object_resolution(source, "missing-expression missing")?,
             CommitObjectResolution::Missing
         );
         assert_eq!(
-            commit_object_resolution("ambiguous-expression ambiguous")?,
+            commit_object_resolution(source, "ambiguous-expression ambiguous")?,
             CommitObjectResolution::Ambiguous
         );
         assert_eq!(
-            commit_object_resolution(&format!("{object_id} tree"))?,
+            commit_object_resolution(source, &format!("{object_id} tree"))?,
             CommitObjectResolution::WrongType {
                 object_type: "tree".to_owned(),
             }

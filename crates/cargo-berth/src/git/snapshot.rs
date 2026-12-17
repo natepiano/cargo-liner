@@ -19,6 +19,7 @@ use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::GIT_WORKTREE_COMMAND;
 use super::constants::GIT_WORKTREE_LIST_ARG;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
@@ -336,7 +337,8 @@ impl RepositorySnapshot {
             .map_err(GitError::Io)?;
             if output.status.success() {
                 let reference =
-                    String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
+                    GitOutputSource::Command(GIT_SYMBOLIC_REF_COMMAND, self.repository_root())
+                        .text(output.stdout)?;
                 return reference
                     .trim()
                     .parse()

@@ -53,6 +53,7 @@ use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_WRITE_TREE_ARG;
 use super::error;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::history;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
@@ -470,25 +471,15 @@ impl CommitAncestryGraph {
         }
         commits
     }
-}
 
-impl TryFrom<&str> for CommitAncestryGraph {
-    type Error = GitError;
-
-    fn try_from(output: &str) -> Result<Self, Self::Error> {
+    fn parse(source: GitOutputSource<'_>, output: &str) -> Result<Self, GitError> {
         let mut parents_by_commit = HashMap::new();
         for line in output.lines() {
-            let mut object_ids = line.split_whitespace().map(str::parse::<GitObjectId>);
-            let Some(commit) = object_ids
-                .next()
-                .transpose()
-                .map_err(GitError::InvalidObjectId)?
-            else {
+            let mut object_ids = line.split_whitespace().map(|id| source.object_id(id));
+            let Some(commit) = object_ids.next().transpose()? else {
                 continue;
             };
-            let parents = object_ids
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(GitError::InvalidObjectId)?;
+            let parents = object_ids.collect::<Result<Vec<_>, _>>()?;
             parents_by_commit.insert(commit, parents);
         }
         Ok(Self {
@@ -651,10 +642,11 @@ fn merge_result_paths(
                     .to_owned(),
             });
         }
-        String::from_utf8(diff_output.stdout)
-            .map_err(GitError::InvalidOutput)?
+        let source = GitOutputSource::Command(GIT_DIFF_COMMAND, repository_root);
+        source
+            .text(diff_output.stdout)?
             .split_terminator('\0')
-            .map(|path| path.parse().map_err(GitError::InvalidReservationPath))
+            .map(|path| source.path(path))
             .collect::<Result<Vec<_>, _>>()
     })?;
     paths.extend(changed);
@@ -705,15 +697,11 @@ impl BranchMergeSession {
             Self::Running(process) => (process.merge(trunk, head), 0),
         };
         let result = result.and_then(|reply| {
+            let source = GitOutputSource::Command(GIT_MERGE_TREE_COMMAND, root);
             let paths = reply
                 .conflict_paths
                 .into_iter()
-                .map(|field| {
-                    String::from_utf8(field)
-                        .map_err(GitError::InvalidOutput)?
-                        .parse()
-                        .map_err(GitError::InvalidReservationPath)
-                })
+                .map(|field| source.path(&source.text(field)?))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((reply.tree, paths))
         });
@@ -885,10 +873,8 @@ impl MergeTreeProcess {
                     .git_error(io::Error::other("invalid batch status")));
             },
         };
-        let tree = String::from_utf8(records.tree)
-            .map_err(GitError::InvalidOutput)?
-            .parse()
-            .map_err(GitError::InvalidObjectId)?;
+        let source = GitOutputSource::Child(self.child.command());
+        let tree = source.object_id(&source.text(records.tree)?)?;
         Ok(MergeTreeReply {
             tree,
             status,
@@ -985,11 +971,7 @@ pub(crate) fn newly_reachable_commits(
             stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    String::from_utf8(output.stdout)
-        .map_err(GitError::InvalidOutput)?
-        .lines()
-        .map(|line| line.parse().map_err(GitError::InvalidObjectId))
-        .collect()
+    GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root).commits(output.stdout)
 }
 
 /// Return every commit reachable from a proposed initial trunk object.
@@ -1005,11 +987,7 @@ pub(crate) fn reachable_commits(
             stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    String::from_utf8(output.stdout)
-        .map_err(GitError::InvalidOutput)?
-        .lines()
-        .map(|line| line.parse().map_err(GitError::InvalidObjectId))
-        .collect()
+    GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root).commits(output.stdout)
 }
 
 /// Compute every worktree head's live relationship to trunk with one parent walk.
@@ -1370,17 +1348,17 @@ fn target_commit_history(
             stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    let output_text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
+    let source = GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root);
+    let output_text = source.text(output.stdout)?;
     let target = output_text
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().next())
         .ok_or_else(|| GitError::MissingTargetCommitHistory {
             target: target_expression.to_owned(),
-        })?
-        .parse()
-        .map_err(GitError::InvalidObjectId)?;
-    let graph = CommitAncestryGraph::try_from(output_text.as_str())?;
+        })?;
+    let target = source.object_id(target)?;
+    let graph = CommitAncestryGraph::parse(source, &output_text)?;
     Ok(ResolvedTargetCommitHistory { target, graph })
 }
 
@@ -1493,12 +1471,12 @@ pub(crate) fn commits_outside_origin_basis(
             });
         },
     }
-    let output_text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
+    let source = GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root);
+    let output_text = source.text(output.stdout)?;
     output_text
         .lines()
-        .map(str::parse)
-        .collect::<Result<HashSet<_>, _>>()
-        .map_err(GitError::InvalidObjectId)
+        .map(|line| source.object_id(line))
+        .collect()
 }
 
 /// Classify successor heads against every protected predecessor tip in one revision walk.
@@ -1595,8 +1573,9 @@ fn git_tip_ancestry_graph(
             stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    let output_text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
-    CommitAncestryGraph::try_from(output_text.as_str())
+    let source = GitOutputSource::Command(GIT_REV_LIST_COMMAND, repository_root);
+    let output_text = source.text(output.stdout)?;
+    CommitAncestryGraph::parse(source, &output_text)
 }
 
 /// The three outcomes of `git merge-base --is-ancestor`.

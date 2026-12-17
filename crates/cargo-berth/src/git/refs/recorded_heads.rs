@@ -17,6 +17,7 @@ use super::CommitAvailability;
 use super::GIT_FOR_EACH_REF_COMMAND;
 use super::GitError;
 use super::GitObjectId;
+use super::GitOutputSource;
 use super::OperationObjectReader;
 use super::RepositoryRead;
 use super::ReservationId;
@@ -249,8 +250,8 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
                         stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
                     });
                 }
-                Ok(String::from_utf8(output.stdout)
-                    .map_err(GitError::InvalidOutput)?
+                Ok(GitOutputSource::Command(GIT_FOR_EACH_REF_COMMAND, root)
+                    .text(output.stdout)?
                     .lines()
                     .filter_map(|line| line.split_once(' '))
                     .map(|(reference, tip)| (reference.to_owned(), tip.to_owned()))

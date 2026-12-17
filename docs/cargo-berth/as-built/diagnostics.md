@@ -112,11 +112,5 @@ Linux also checks an untracked non-UTF-8 path. macOS rejects that file name with
 - Invalid administrative locators identify the worktree’s .git file.
 - A proposed cycle names the edge that closes it.
 - Command tests check the journal path during reservation replay and the lock path when the gate deadline expires.
-
-## Next change
-
-List 2783 remains open until the remaining row is complete.
-
-| Site | Required change |
-| --- | --- |
-| `git/error.rs:215,218,223,242` | Name the Git command and directory for invalid UTF-8, object IDs, reservation paths and scoped history records. |
+- Git output errors name the command and directory for invalid UTF-8, object IDs, reservation paths and scoped history records.
+- In-process reads name the equivalent Git command. Direct reads of MERGE_HEAD name the file.

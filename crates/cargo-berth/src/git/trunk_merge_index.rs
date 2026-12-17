@@ -16,6 +16,7 @@ use super::constants::GIT_NO_RENAMES_ARG;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::reachability;
 use super::reachability::Reachability;
 use super::worktree_operation::WorktreeOperation;
@@ -57,7 +58,7 @@ impl TrunkMergeIndex {
         };
         let parents = contents
             .split_whitespace()
-            .map(|parent| parent.parse().map_err(GitError::InvalidObjectId))
+            .map(|parent| GitOutputSource::File(&path).object_id(parent))
             .collect::<Result<Vec<GitObjectId>, _>>()?;
         let [parent] = parents.as_slice() else {
             return Ok(Self::Absent);
@@ -85,10 +86,11 @@ impl TrunkMergeIndex {
                 stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
             });
         }
-        let own_paths = String::from_utf8(output.stdout)
-            .map_err(GitError::InvalidOutput)?
+        let source = GitOutputSource::Command(GIT_DIFF_COMMAND, root);
+        let own_paths = source
+            .text(output.stdout)?
             .split_terminator('\0')
-            .map(|path| path.parse().map_err(GitError::InvalidReservationPath))
+            .map(|path| source.path(path))
             .collect::<Result<HashSet<_>, _>>()?;
         Ok(Self::Pending { own_paths })
     }

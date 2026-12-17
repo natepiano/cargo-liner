@@ -9,6 +9,7 @@ use super::constants::GIT_PATH_ARG;
 use super::constants::GIT_PATH_FORMAT_ABSOLUTE_ARG;
 use super::constants::GIT_REV_PARSE_COMMAND;
 use super::error::GitError;
+use super::error::GitOutputSource;
 
 /// Resolve the hook directory Git uses after applying `core.hooksPath`.
 pub(crate) fn hooks_directory(repository_root: &Path) -> Result<PathBuf, GitError> {
@@ -28,6 +29,7 @@ pub(crate) fn hooks_directory(repository_root: &Path) -> Result<PathBuf, GitErro
             stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    let hooks_directory = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
+    let hooks_directory =
+        GitOutputSource::Command(GIT_REV_PARSE_COMMAND, repository_root).text(output.stdout)?;
     Ok(PathBuf::from(hooks_directory.trim()))
 }

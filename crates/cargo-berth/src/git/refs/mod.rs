@@ -41,6 +41,7 @@ use super::constants::RESERVATION_RETENTION_REF_PREFIX;
 use super::error;
 use super::error::GitError;
 use super::error::GitLockRefusal;
+use super::error::GitOutputSource;
 use super::object;
 use super::object::BranchUpstream;
 use super::object::CommitAvailability;
@@ -181,12 +182,10 @@ pub(crate) fn reference_lookup(
                 stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
             });
         }
-        let object_id = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
-        object_id
-            .trim()
-            .parse()
+        let source = GitOutputSource::Command(GIT_REV_PARSE_COMMAND, repository_root);
+        source
+            .object_id(source.text(output.stdout)?.trim())
             .map(ReferenceLookup::Present)
-            .map_err(GitError::InvalidObjectId)
     })
 }
 
@@ -274,8 +273,8 @@ pub(crate) fn local_branch_rename_target_resolution(
         }
         Ok(output.stdout)
     })?;
-    let references = String::from_utf8(bytes)
-        .map_err(GitError::InvalidOutput)?
+    let references = GitOutputSource::Command(GIT_FOR_EACH_REF_COMMAND, repository_root)
+        .text(bytes)?
         .lines()
         .map(|reference| {
             reference
@@ -332,7 +331,8 @@ fn local_branch_rename_proof(
             stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
         });
     }
-    let subject = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
+    let subject =
+        GitOutputSource::Command(GIT_REFLOG_COMMAND, repository_root).text(output.stdout)?;
     let expected_subject = format!("Branch: renamed {deleted_reference} to {candidate_reference}");
     Ok(match subject.lines().next() {
         Some(subject) if subject == expected_subject => LocalBranchRenameProof::Recorded,
