@@ -511,9 +511,12 @@ enum ReplayFailureEffect {
 }
 
 /// A typed ledger replay failure that does not require parsing `message`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "replay_failure")]
 pub(crate) struct ReplayFailurePayload {
+    /// The hook uses the journal path before serialization.
+    #[serde(skip)]
+    journal: String,
     /// The exact replay invariant that rejected the journal.
     reason:  ReplayFailureReason,
     /// The reservation or incursion incident identified by that invariant.
@@ -593,8 +596,8 @@ macro_rules! declare_output_contract_metadata {
             $($permit_failure,)+
         }
 
-        impl From<&ReservationReplayError> for ReplayFailurePayload {
-            fn from(error: &ReservationReplayError) -> Self {
+        impl From<(&Path, &ReservationReplayError)> for ReplayFailurePayload {
+            fn from((path, error): (&Path, &ReservationReplayError)) -> Self {
                 let (reason, subject) = match error {
                     $(
                         ReservationReplayError::$reservation_failure(reservation_id) => (
@@ -625,13 +628,14 @@ macro_rules! declare_output_contract_metadata {
                 Self {
                     reason,
                     subject,
+                    journal: path.display().to_string(),
                     effect: ReplayFailureEffect::HardStop,
                 }
             }
         }
 
-        impl From<&ForcedIntegrationPermitReplayError> for ReplayFailurePayload {
-            fn from(error: &ForcedIntegrationPermitReplayError) -> Self {
+        impl From<(&Path, &ForcedIntegrationPermitReplayError)> for ReplayFailurePayload {
+            fn from((path, error): (&Path, &ForcedIntegrationPermitReplayError)) -> Self {
                 let (reason, permit_id) = match error {
                     $(
                         ForcedIntegrationPermitReplayError::$permit_failure(permit_id) => (
@@ -643,6 +647,7 @@ macro_rules! declare_output_contract_metadata {
                 Self {
                     reason,
                     subject: ReplayFailureSubject::ForcedIntegrationPermit(permit_id),
+                    journal: path.display().to_string(),
                     effect: ReplayFailureEffect::HardStop,
                 }
             }
@@ -2304,7 +2309,7 @@ impl OutputEnvelope {
             message,
             presentation: EnvelopePresentation::NotProvided,
             payload: OutputPayload::from_facts(OutputFacts::ReplayFailure(
-                ReplayFailurePayload::from(error),
+                ReplayFailurePayload::from((path, error)),
             )),
         };
         output_envelope.refresh_post_tool_use_presentation();
@@ -2331,7 +2336,7 @@ impl OutputEnvelope {
             ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::ReplayFailure(
-                ReplayFailurePayload::from(error),
+                ReplayFailurePayload::from((path, error)),
             )),
         };
         output_envelope.refresh_post_tool_use_presentation();
@@ -3940,6 +3945,7 @@ impl OutputEnvelope {
                     summary,
                     &failure.rendered_reason(),
                     &failure.rendered_subject(),
+                    &failure.journal,
                 );
                 PostToolUseRendering::Feedback {
                     summary: block.summary,

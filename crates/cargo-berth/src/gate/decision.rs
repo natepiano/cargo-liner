@@ -27,6 +27,7 @@ use crate::edge::IntegrationConstraintProjection;
 use crate::edge::IntegrationHold;
 use crate::edge::IntegrationReservationFacts;
 use crate::edge::IntegrationSubject;
+use crate::edge::ReadinessError;
 use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::GitError;
@@ -390,6 +391,7 @@ fn prepare_selected_update(
         )
     };
     let (decision, operations) = decide(
+        repository.repository_root(),
         observation.state().coordination_events(),
         prepared.constraints(),
         &entering,
@@ -545,6 +547,7 @@ fn entering_for_purpose(
 }
 
 pub(super) fn decide(
+    repository_root: &Path,
     events: &[JournalEvent],
     integration_constraint_projection: &IntegrationConstraintProjection,
     entering: &[ReservationId],
@@ -563,10 +566,19 @@ pub(super) fn decide(
         }
         let reservation = integration_constraint_projection
             .reservation(*reservation_id)
-            .map_err(GateTransactionRejection::MissingConstraintFact)?
+            .map_err(|fact| {
+                GateTransactionRejection::MissingConstraintFact(ReadinessError::at(
+                    repository_root,
+                    fact,
+                ))
+            })?
             .clone();
-        let blocking_reservations =
-            blocking_reservations(integration_constraint_projection, *reservation_id, &holds)?;
+        let blocking_reservations = blocking_reservations(
+            repository_root,
+            integration_constraint_projection,
+            *reservation_id,
+            &holds,
+        )?;
         violations.push(IntegrationViolation {
             reservation,
             blocking_reservations,
@@ -613,6 +625,7 @@ pub(super) fn newly_reachable_commits(
 }
 
 fn blocking_reservations(
+    repository_root: &Path,
     integration_constraint_projection: &IntegrationConstraintProjection,
     subject: ReservationId,
     holds: &[IntegrationHold],
@@ -636,7 +649,12 @@ fn blocking_reservations(
             integration_constraint_projection
                 .reservation(blocker_id)
                 .cloned()
-                .map_err(GateTransactionRejection::MissingConstraintFact)
+                .map_err(|fact| {
+                    GateTransactionRejection::MissingConstraintFact(ReadinessError::at(
+                        repository_root,
+                        fact,
+                    ))
+                })
         })
         .collect()
 }

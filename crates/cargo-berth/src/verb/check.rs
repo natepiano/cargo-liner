@@ -208,7 +208,7 @@ fn execute_with_capacity_recovery(
                 recovery_command_line,
                 capacity_recovery,
             );
-            if !matches!(acquisition, Err(ClaimError::FullReconciliationRequired)) {
+            if !matches!(acquisition, Err(ClaimError::FullReconciliationRequired(_))) {
                 return render_acquisition(
                     acquisition,
                     first_decision.approver,

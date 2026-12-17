@@ -10,7 +10,6 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write;
 use std::path::Path;
-use std::process::Output;
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -47,6 +46,7 @@ use super::constants::GIT_REVERSE_ARG;
 use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
 use super::error::GitError;
+use super::error::GitText;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
 use super::reachability;
@@ -67,7 +67,7 @@ pub(crate) fn commit_range_touches_only(
 ) -> Result<bool, CheckpointRefusal> {
     let range = format!("{start}..{end}");
     let step = CheckpointEvidenceStep::CommitPaths;
-    let output = command::git_output(
+    let output = command::query(
         repository_root,
         [
             GIT_LOG_COMMAND,
@@ -80,14 +80,11 @@ pub(crate) fn commit_range_touches_only(
             GIT_PATHSPEC_SEPARATOR,
         ],
     );
-    let output = step.git_output(&range, GIT_LOG_COMMAND, output)?;
-    if output.stdout.is_empty() {
+    let reply = step.git_output(&range, output)?;
+    if reply.output.stdout.is_empty() {
         return Ok(false);
     }
-    let paths = output
-        .stdout
-        .strip_suffix(&[0])
-        .ok_or_else(|| step.refusal(&range, "git log omitted the final path terminator"))?;
+    let paths = terminated_paths(step, &range, &reply)?;
     for path in paths.split(|byte| *byte == 0) {
         if !owns_path(path)? {
             return Ok(false);
@@ -185,6 +182,18 @@ pub(crate) enum CheckpointPathOwnership {
     },
 }
 
+fn require_changes(
+    source: &str,
+    range: &str,
+    commits: &[CommitPaths],
+) -> Result<(), CheckpointRefusal> {
+    if commits.iter().all(|commit| commit.paths.is_empty()) {
+        return Err(CheckpointEvidenceStep::CommitPaths
+            .refusal(range, format_args!("{source} reported no changed paths")));
+    }
+    Ok(())
+}
+
 impl CheckpointPathOwnership {
     /// Check each commit's paths, including merge changes against the first parent.
     pub(crate) fn prove_commit_diffs(
@@ -195,11 +204,8 @@ impl CheckpointPathOwnership {
         assess: impl Fn(&[u8]) -> Result<Self, CheckpointRefusal>,
     ) -> Result<(), CheckpointRefusal> {
         let range = format!("{start}..{end}");
-        let commits = read_commit_paths(repository_root, &range, [range.as_str()])?;
-        if commits.iter().all(|commit| commit.paths.is_empty()) {
-            return Err(CheckpointEvidenceStep::CommitPaths
-                .refusal(&range, "git log reported no changed paths"));
-        }
+        let (source, commits) = read_commit_paths(repository_root, &range, [range.as_str()])?;
+        require_changes(&source, &range, &commits)?;
         let mut proof = CheckpointPathProof {
             assess:        &assess,
             unowned_paths: Vec::new(),
@@ -298,14 +304,14 @@ enum InheritedTree<'history> {
 
 fn record_merge_history(
     repository_root: &Path,
-    history: &str,
+    history: &GitText,
     revisions: &str,
     proof: &mut CheckpointPathProof<'_>,
 ) -> Result<(), CheckpointRefusal> {
     let step = CheckpointEvidenceStep::MergeHistory;
     let mut inherited_trees = HashMap::new();
     let mut merge_process = None;
-    for line in history.lines() {
+    for line in history.text.lines() {
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
         match fields.as_slice() {
             [commit, _, parent] => {
@@ -318,7 +324,7 @@ fn record_merge_history(
             [commit, tree, first, second] => {
                 let commit_id = commit
                     .parse()
-                    .map_err(|error| git_returned(step, commit, GIT_REV_LIST_COMMAND, error))?;
+                    .map_err(|error| git_returned(step, commit, &history.source, error))?;
                 let process = if let Some(process) = &mut merge_process {
                     process
                 } else {
@@ -349,7 +355,7 @@ fn record_merge_history(
             _ => {
                 return Err(step.refusal(
                     revisions,
-                    format_args!("git rev-list returned an invalid record {line:?}"),
+                    format_args!("{} returned an invalid record {line:?}", history.source),
                 ));
             },
         }
@@ -363,15 +369,19 @@ fn open_checkpoint_merge(
 ) -> Result<MergeTreeProcess, CheckpointRefusal> {
     let step = CheckpointEvidenceStep::GitVersion;
     let root = repository_root.display();
-    let output = step.git_output(
-        &root,
-        "--version",
-        command::git_output(repository_root, ["--version"]),
-    )?;
-    let version = std::str::from_utf8(&output.stdout)
+    let reply = step.git_output(&root, command::query(repository_root, ["--version"]))?;
+    check_version(repository_root, &reply)?;
+    MergeTreeProcess::open(repository_root, MergeTreeMessages::Include)
+        .map_err(|error| CheckpointEvidenceStep::MergeReplay.refusal(commit, error))
+}
+
+fn check_version(repository_root: &Path, reply: &GitReply) -> Result<(), CheckpointRefusal> {
+    let step = CheckpointEvidenceStep::GitVersion;
+    let root = repository_root.display();
+    let version = std::str::from_utf8(&reply.output.stdout)
         .ok()
         .and_then(|line| line.trim().strip_prefix("git version "))
-        .ok_or_else(|| step.refusal(&root, "git --version returned no version"))?;
+        .ok_or_else(|| step.refusal(&root, format_args!("{} returned no version", reply.source)))?;
     let mut components = version.split('.');
     let major = components
         .next()
@@ -382,7 +392,7 @@ fn open_checkpoint_merge(
     let (Some(major), Some(minor)) = (major, minor) else {
         return Err(step.refusal(
             root,
-            format_args!("git --version returned an invalid version {version:?}"),
+            format_args!("{} returned an invalid version {version:?}", reply.source),
         ));
     };
     // Git 2.39 added merge-tree --stdin.
@@ -391,8 +401,7 @@ fn open_checkpoint_merge(
             version: version.to_owned(),
         });
     }
-    MergeTreeProcess::open(repository_root, MergeTreeMessages::Include)
-        .map_err(|error| CheckpointEvidenceStep::MergeReplay.refusal(commit, error))
+    Ok(())
 }
 
 fn record_ordinary_commit_paths(
@@ -420,16 +429,12 @@ fn record_ordinary_commit_paths(
     .collect();
     let step = CheckpointEvidenceStep::CommitPaths;
     let subject = revisions.join(" ");
-    let output = step.git_output(
-        &subject,
-        GIT_LOG_COMMAND,
-        command::git_output_dynamic(repository_root, &arguments),
-    )?;
-    let records = marked_log_records::<1>(&output.stdout, GIT_RANGE_COMMIT_RECORD_MARKER)
-        .map_err(|error| step.refusal(&subject, error))?;
+    let reply = step.git_output(&subject, command::query(repository_root, &arguments))?;
+    let records = marked_log_records::<1>(&reply.output.stdout, GIT_RANGE_COMMIT_RECORD_MARKER)
+        .map_err(|error| step.refusal(&subject, format_args!("{} {error}", reply.source)))?;
     for record in records {
         let [commit] = record.fields;
-        let commit = parse_log_object_id(commit, &subject)?;
+        let commit = parse_log_object_id(commit, &subject, &reply.source)?;
         proof.record(
             &commit,
             CheckpointOwnershipCheck::OrdinaryCommit,
@@ -449,10 +454,9 @@ fn read_tree_changes(
     }
     let step = CheckpointEvidenceStep::TreeChanges;
     let subject = format_args!("{before} and {after}");
-    let output = step.git_output(
+    let reply = step.git_output(
         subject,
-        GIT_DIFF_TREE_COMMAND,
-        command::git_output(
+        command::query(
             repository_root,
             [
                 GIT_DIFF_TREE_COMMAND,
@@ -467,18 +471,39 @@ fn read_tree_changes(
             ],
         ),
     )?;
-    if output.stdout.is_empty() {
+    tree_changes(subject, &reply)
+}
+
+fn terminated_paths(
+    step: CheckpointEvidenceStep,
+    subject: impl Display,
+    reply: &GitReply,
+) -> Result<&[u8], CheckpointRefusal> {
+    reply.output.stdout.strip_suffix(&[0]).ok_or_else(|| {
+        step.refusal(
+            subject,
+            format_args!("{} omitted the final path terminator", reply.source),
+        )
+    })
+}
+
+fn tree_changes(
+    subject: impl Display + Copy,
+    reply: &GitReply,
+) -> Result<Vec<Vec<u8>>, CheckpointRefusal> {
+    let step = CheckpointEvidenceStep::TreeChanges;
+    if reply.output.stdout.is_empty() {
         return Ok(Vec::new());
     }
-    let paths = output
-        .stdout
-        .strip_suffix(&[0])
-        .ok_or_else(|| step.refusal(subject, "git diff-tree omitted the final path terminator"))?;
+    let paths = terminated_paths(step, subject, reply)?;
     paths
         .split(|byte| *byte == 0)
         .map(|path| {
             if path.is_empty() {
-                return Err(step.refusal(subject, "git diff-tree returned an empty path"));
+                return Err(step.refusal(
+                    subject,
+                    format_args!("{} returned an empty path", reply.source),
+                ));
             }
             Ok(path.to_vec())
         })
@@ -520,7 +545,7 @@ fn record_merge_paths(
                 error,
             )
         })?;
-    let real_conflicts = merge_conflict_paths(commit, &expected)?;
+    let real_conflicts = merge_conflict_paths(process.source(), commit, &expected)?;
     proof.record(
         commit,
         CheckpointOwnershipCheck::MergeConflict,
@@ -580,8 +605,7 @@ impl MergeParent<'_> {
                 read_object_id(
                     CheckpointEvidenceStep::InheritedTree,
                     &expression,
-                    GIT_REV_PARSE_COMMAND,
-                    command::git_output(
+                    command::query(
                         repository_root,
                         [GIT_REV_PARSE_COMMAND, "--verify", &expression],
                     ),
@@ -598,8 +622,7 @@ impl MergeParent<'_> {
         read_object_id(
             CheckpointEvidenceStep::InheritedCommit,
             format_args!("parent {parent} and tree {tree}"),
-            command,
-            command::git_output_dynamic_with_input(repository_root, &arguments, content.as_bytes()),
+            command::query_with_input(repository_root, &arguments, content.as_bytes()),
         )
     }
 }
@@ -607,11 +630,11 @@ impl MergeParent<'_> {
 fn read_object_id(
     step: CheckpointEvidenceStep,
     subject: impl Display + Copy,
-    command: &str,
-    output: std::io::Result<Output>,
+    output: Result<GitReply, GitError>,
 ) -> Result<GitObjectId, CheckpointRefusal> {
-    let output = step.git_output(subject, command, output)?;
-    let text = std::str::from_utf8(&output.stdout)
+    let reply = step.git_output(subject, output)?;
+    let command = &reply.source;
+    let text = std::str::from_utf8(&reply.output.stdout)
         .map_err(|error| git_returned(step, subject, command, error))?;
     text.trim()
         .parse()
@@ -624,11 +647,12 @@ fn git_returned(
     command: &str,
     error: impl Display,
 ) -> CheckpointRefusal {
-    step.refusal(subject, format_args!("git {command} returned {error}"))
+    step.refusal(subject, format_args!("{command} returned {error}"))
 }
 
 /// Require an owned file for each conflict message. A directory conflict can omit staged files.
 fn merge_conflict_paths<'reply>(
+    source: &str,
     commit: &GitObjectId,
     expected: &'reply MergeTreeReply,
 ) -> Result<BTreeSet<&'reply [u8]>, CheckpointRefusal> {
@@ -642,12 +666,15 @@ fn merge_conflict_paths<'reply>(
             .ok_or_else(|| {
                 step.refusal(
                     subject,
-                    "git merge-tree reported conflict paths for a clean merge",
+                    format_args!("{source} reported conflict paths for a clean merge"),
                 )
             });
     }
     if expected.conflict_paths.is_empty() {
-        return Err(step.refusal(subject, "git merge-tree reported a conflict without paths"));
+        return Err(step.refusal(
+            subject,
+            format_args!("{source} reported a conflict without paths"),
+        ));
     }
     let mut paths = expected
         .conflict_paths
@@ -660,7 +687,7 @@ fn merge_conflict_paths<'reply>(
         .filter(|message| message.kind.starts_with(b"CONFLICT"))
         .collect::<Vec<_>>();
     if conflicts.is_empty() {
-        return Err(step.refusal(subject, "git merge-tree omitted conflict messages"));
+        return Err(step.refusal(subject, format_args!("{source} omitted conflict messages")));
     }
     for message in conflicts {
         if !message
@@ -671,7 +698,7 @@ fn merge_conflict_paths<'reply>(
             return Err(step.refusal(
                 subject,
                 format_args!(
-                    "git merge-tree reported {} without a matching conflict path",
+                    "{source} reported {} without a matching conflict path",
                     message.kind.escape_ascii(),
                 ),
             ));
@@ -703,7 +730,7 @@ pub(crate) fn first_parent_commit_paths(
 ) -> Result<Vec<CommitPaths>, CheckpointRefusal> {
     let range = format!("{start}..{end}");
     let excluded_target = format!("{GIT_EXCLUDE_REVISION_PREFIX}{target}");
-    let commits = read_commit_paths(
+    let (_, commits) = read_commit_paths(
         repository_root,
         &format!("{range} {excluded_target}"),
         [GIT_FIRST_PARENT_ARG, &range, &excluded_target],
@@ -720,7 +747,7 @@ fn read_commit_paths<'argument>(
     repository_root: &Path,
     subject: &str,
     range_arguments: impl IntoIterator<Item = &'argument str>,
-) -> Result<Vec<CommitPaths>, CheckpointRefusal> {
+) -> Result<(String, Vec<CommitPaths>), CheckpointRefusal> {
     let record_format = format!("--format=%x00{GIT_RANGE_COMMIT_RECORD_MARKER}%x00%H%x00%P");
     let arguments: Vec<_> = [
         GIT_LOG_COMMAND,
@@ -736,28 +763,30 @@ fn read_commit_paths<'argument>(
     .chain(range_arguments.into_iter().map(str::to_owned))
     .chain([GIT_PATHSPEC_SEPARATOR.to_owned()])
     .collect();
-    let output = CheckpointEvidenceStep::CommitPaths.git_output(
-        subject,
-        GIT_LOG_COMMAND,
-        command::git_output_dynamic(repository_root, &arguments),
-    )?;
-    parse_commit_paths(&output.stdout, subject)
+    let reply = CheckpointEvidenceStep::CommitPaths
+        .git_output(subject, command::query(repository_root, &arguments))?;
+    let commits = parse_commit_paths(&reply.output.stdout, subject, &reply.source)?;
+    Ok((reply.source, commits))
 }
 
 /// Parse the range log into commits, each with its first parent.
-fn parse_commit_paths(bytes: &[u8], subject: &str) -> Result<Vec<CommitPaths>, CheckpointRefusal> {
+fn parse_commit_paths(
+    bytes: &[u8],
+    subject: &str,
+    source: &str,
+) -> Result<Vec<CommitPaths>, CheckpointRefusal> {
     let step = CheckpointEvidenceStep::CommitPaths;
     marked_log_records::<2>(bytes, GIT_RANGE_COMMIT_RECORD_MARKER)
-        .map_err(|error| step.refusal(subject, error))?
+        .map_err(|error| step.refusal(subject, format_args!("{source} {error}")))?
         .into_iter()
         .map(|record| {
             let [id, parents] = record.fields;
-            let id = parse_log_object_id(id, subject)?;
+            let id = parse_log_object_id(id, subject, source)?;
             let mut parents = std::str::from_utf8(parents)
                 .map_err(|error| {
                     step.refusal(
                         &id,
-                        format_args!("git log returned invalid parent text: {error}"),
+                        format_args!("{source} returned invalid parent text: {error}"),
                     )
                 })?
                 .split_ascii_whitespace();
@@ -768,7 +797,7 @@ fn parse_commit_paths(bytes: &[u8], subject: &str) -> Result<Vec<CommitPaths>, C
                 .map_err(|error| {
                     step.refusal(
                         &id,
-                        format_args!("git log returned an invalid first parent: {error}"),
+                        format_args!("{source} returned an invalid first parent: {error}"),
                     )
                 })?;
             let check = if parents.next().is_some() {
@@ -787,16 +816,20 @@ fn parse_commit_paths(bytes: &[u8], subject: &str) -> Result<Vec<CommitPaths>, C
         .collect()
 }
 
-fn parse_log_object_id(bytes: &[u8], subject: &str) -> Result<GitObjectId, CheckpointRefusal> {
+fn parse_log_object_id(
+    bytes: &[u8],
+    subject: &str,
+    source: &str,
+) -> Result<GitObjectId, CheckpointRefusal> {
     let step = CheckpointEvidenceStep::CommitPaths;
     let id = std::str::from_utf8(bytes).map_err(|error| {
         step.refusal(
             subject,
-            format_args!("git log returned invalid commit text: {error}"),
+            format_args!("{source} returned invalid commit text: {error}"),
         )
     })?;
     id.parse()
-        .map_err(|error| git_returned(step, subject, GIT_LOG_COMMAND, error))
+        .map_err(|error| git_returned(step, subject, source, error))
 }
 
 /// One record of a `git log -z --name-only` output whose format starts with a marker.
@@ -818,9 +851,9 @@ pub(crate) enum MarkedLogError {
 impl Display for MarkedLogError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingMarker => formatter.write_str("git log omitted the commit record marker"),
+            Self::MissingMarker => formatter.write_str("omitted the commit record marker"),
             Self::MissingField { index } => {
-                write!(formatter, "git log omitted commit record field {index}")
+                write!(formatter, "omitted commit record field {index}")
             },
         }
     }
@@ -906,17 +939,19 @@ fn merge_bases(
     holder: ReservationId,
 ) -> Result<String, CheckpointRefusal> {
     let subject = format_args!("{left} and {right}");
-    let bases = command::git_output(
+    let bases = command::query(
         repository_root,
         [GIT_MERGE_BASE_COMMAND, "--all", left, right],
     );
     if bases
         .as_ref()
-        .is_ok_and(|output| output.status.code() == Some(GIT_NO_MERGE_BASE_EXIT_CODE))
+        .is_ok_and(|reply| reply.output.status.code() == Some(GIT_NO_MERGE_BASE_EXIT_CODE))
     {
         return Ok(String::new());
     }
-    let step = if bases.as_ref().is_ok_and(|output| !output.status.success())
+    let step = if bases
+        .as_ref()
+        .is_ok_and(|reply| !reply.output.status.success())
         && matches!(
             OperationObjectReader::new(repository_root)
                 .resolve(&[right.to_owned()])
@@ -927,12 +962,20 @@ fn merge_bases(
     } else {
         CheckpointEvidenceStep::MergeBases { holder }
     };
-    let bases = step.git_output(subject, GIT_MERGE_BASE_COMMAND, bases)?;
-    if bases.stdout.is_empty() {
-        return Err(step.refusal(subject, "git merge-base returned no commit"));
+    let bases = step.git_output(subject, bases)?;
+    decode_bases(step, subject, bases)
+}
+
+fn decode_bases(
+    step: CheckpointEvidenceStep,
+    subject: impl Display + Copy,
+    bases: GitReply,
+) -> Result<String, CheckpointRefusal> {
+    if bases.output.stdout.is_empty() {
+        return Err(step.refusal(subject, format_args!("{} returned no commit", bases.source)));
     }
-    String::from_utf8(bases.stdout)
-        .map_err(|error| git_returned(step, subject, GIT_MERGE_BASE_COMMAND, error))
+    String::from_utf8(bases.output.stdout)
+        .map_err(|error| git_returned(step, subject, &bases.source, error))
 }
 
 /// Refuse a checkpoint when Git cannot prove the required ancestry.
@@ -963,13 +1006,13 @@ pub(crate) fn checkpoint_ancestry(
     let subject = format_args!("{tip} from {ancestor}");
     let output =
         reachability::ancestry_output(repository_root, &ancestor.to_string(), &tip.to_string());
-    if let Ok(output) = &output
-        && output.status.code() == Some(GIT_NOT_ANCESTOR_EXIT_CODE)
-        && output.stderr.is_empty()
+    if let Ok(reply) = &output
+        && reply.output.status.code() == Some(GIT_NOT_ANCESTOR_EXIT_CODE)
+        && reply.output.stderr.is_empty()
     {
         return Ok(false);
     }
-    step.git_output(subject, "merge-base --is-ancestor", output)?;
+    step.git_output(subject, output)?;
     Ok(true)
 }
 
@@ -1000,17 +1043,16 @@ fn unlanded_commit<'commit>(
             .iter()
             .map(|commit| format!("{GIT_EXCLUDE_REVISION_PREFIX}{commit}")),
     );
-    let output = command::git_output_dynamic(repository_root, &arguments);
+    let output = command::query(repository_root, &arguments);
     if output
         .as_ref()
-        .is_ok_and(|output| output.status.success() && output.stdout.is_empty())
+        .is_ok_and(|reply| reply.output.status.success() && reply.output.stdout.is_empty())
     {
         return Ok(CheckpointRangeIntersection::Disjoint);
     }
     read_object_id(
         CheckpointEvidenceStep::UnlandedCommit,
         &arguments[2..].join(" "),
-        GIT_REV_LIST_COMMAND,
         output,
     )
     .map(CheckpointRangeIntersection::SharedUnlandedCommit)
@@ -1111,6 +1153,7 @@ fn revision_parents(
         CheckpointEvidenceStep::MergeHistory,
         tip,
     )
+    .map(|history| history.text)
 }
 
 fn revision_lines(
@@ -1118,14 +1161,14 @@ fn revision_lines(
     arguments: &[String],
     step: CheckpointEvidenceStep,
     subject: impl Display + Copy,
-) -> Result<String, CheckpointRefusal> {
-    let output = step.git_output(
-        subject,
-        GIT_REV_LIST_COMMAND,
-        command::git_output_dynamic(repository_root, arguments),
-    )?;
-    String::from_utf8(output.stdout)
-        .map_err(|error| git_returned(step, subject, GIT_REV_LIST_COMMAND, error))
+) -> Result<GitText, CheckpointRefusal> {
+    let reply = step.git_output(subject, command::query(repository_root, arguments))?;
+    let text = String::from_utf8(reply.output.stdout)
+        .map_err(|error| git_returned(step, subject, &reply.source, error))?;
+    Ok(GitText {
+        source: reply.source,
+        text,
+    })
 }
 
 /// Compare every readable phase start with one target, and read what the target itself
@@ -1202,16 +1245,21 @@ pub(crate) const INCURSION_ATTRIBUTION_RECORD_MARKER: &str = "cargo-berth-incurs
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::CheckpointEvidenceStep;
     use super::CheckpointOwnershipCheck;
     use super::CheckpointPathOwnership;
+    use super::CheckpointPathProof;
     use super::CheckpointRefusal;
+    use super::GitText;
     use super::checkout_imported_linear_candidate;
     use super::commit_range_touches_only;
     use super::merge_bases;
     use super::merge_conflict_paths;
     use super::require_checkpoint_ancestry;
     use super::unlanded_commit_paths_fit;
+    use crate::git::command_fixture;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1222,6 +1270,111 @@ mod tests {
     use crate::git::refs;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
+
+    fn diagnostic<T>(result: Result<T, CheckpointRefusal>) -> FixtureResult<String> {
+        let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = result else {
+            return Err("expected unavailable evidence".into());
+        };
+        Ok(evidence.to_string())
+    }
+
+    #[test]
+    fn checkpoint_queries_identify_malformed_replies() -> FixtureResult {
+        let root = Path::new("/repo");
+        for (bytes, expected) in [
+            (b"".as_slice(), "no version"),
+            (b"git version bad".as_slice(), r#"an invalid version "bad""#),
+        ] {
+            let reply = command_fixture(root, "--version", 0, bytes, b"")?;
+            assert_eq!(
+                diagnostic(super::check_version(root, &reply))?,
+                format!(
+                    "Cannot read the Git version in /repo: git --version at /repo returned {expected}"
+                )
+            );
+        }
+        for (bytes, expected) in [
+            (b"bad".as_slice(), "omitted the final path terminator"),
+            (b"\0".as_slice(), "returned an empty path"),
+        ] {
+            let reply = command_fixture(root, "diff-tree", 0, bytes, b"")?;
+            assert_eq!(
+                diagnostic(super::tree_changes("A and B", &reply))?,
+                format!(
+                    "Cannot read the tree changes between A and B: git diff-tree at /repo {expected}"
+                )
+            );
+        }
+        let reply = command_fixture(root, "merge-base", 0, b"", b"")?;
+        let step = CheckpointEvidenceStep::MergeBases {
+            holder: ReservationId::new(),
+        };
+        assert_eq!(
+            diagnostic(super::decode_bases(step, "A and B", reply))?,
+            "Cannot read the merge bases of A and B: git merge-base at /repo returned no commit"
+        );
+        let reply = command_fixture(root, "merge-base", 0, b"\xff", b"")?;
+        let cause = String::from_utf8(reply.output.stdout.clone())
+            .err()
+            .ok_or("expected invalid bytes")?;
+        assert_eq!(
+            diagnostic(super::decode_bases(step, "A and B", reply))?,
+            format!(
+                "Cannot read the merge bases of A and B: git merge-base at /repo returned {cause}"
+            )
+        );
+        let reply = command_fixture(root, "rev-parse", 0, b"bad", b"")?;
+        assert_eq!(
+            diagnostic(super::read_object_id(
+                CheckpointEvidenceStep::InheritedTree,
+                "HEAD",
+                Ok(reply)
+            ))?,
+            "Cannot read the inherited tree of HEAD: git rev-parse at /repo returned invalid lowercase full git object identifier: bad"
+        );
+        let mut proof = CheckpointPathProof {
+            assess:        &|_| Ok(CheckpointPathOwnership::Owned),
+            unowned_paths: Vec::new(),
+        };
+        let history = GitText {
+            source: "git rev-list at /repo".into(),
+            text:   "bad".into(),
+        };
+        assert_eq!(
+            diagnostic(super::record_merge_history(root, &history, "A", &mut proof))?,
+            r#"Cannot read the merge history of A: git rev-list at /repo returned an invalid record "bad""#
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn log_failures_name_the_record_and_directory() -> FixtureResult {
+        let source = "git log at /repo";
+        let id = "a".repeat(40);
+        let bytes = u8::MAX.to_ne_bytes();
+        let cause = std::str::from_utf8(&bytes)
+            .err()
+            .ok_or("expected invalid bytes")?;
+        let prefix = b"cargo-berth-range-commit\0";
+        let parent = format!("{id}\0");
+        for (input, subject, expected) in [
+            (b"bad".to_vec(), "A", "omitted the commit record marker".to_owned()),
+            (prefix.to_vec(), "A", "omitted commit record field 0".to_owned()),
+            ([prefix.as_slice(), b"bad\0"].concat(), "A", "returned invalid lowercase full git object identifier: bad".to_owned()),
+            ([prefix.as_slice(), b"\xff\0"].concat(), "A", format!("returned invalid commit text: {cause}")),
+            ([prefix.as_slice(), parent.as_bytes(), b"\xff"].concat(), id.as_str(), format!("returned invalid parent text: {cause}")),
+            ([prefix.as_slice(), parent.as_bytes(), b"bad"].concat(), id.as_str(), "returned an invalid first parent: invalid lowercase full git object identifier: bad".to_owned()),
+        ] {
+            assert_eq!(
+                diagnostic(super::parse_commit_paths(&input, "A", source))?,
+                format!("Cannot read the changed paths in {subject}: git log at /repo {expected}"));
+        }
+        assert_eq!(
+            diagnostic(super::require_changes(source, "A", &[]))?,
+            "Cannot read the changed paths in A: git log at /repo reported no changed paths"
+        );
+        Ok(())
+    }
 
     #[test]
     fn merge_base_failure_identifies_only_a_missing_holder_commit() -> FixtureResult {
@@ -1289,7 +1442,8 @@ mod tests {
         assert_eq!(
             evidence.to_string(),
             format!(
-                "Cannot read the merge history of {missing}: git rev-list exited 128: fatal: bad object {missing}"
+                "Cannot read the merge history of {missing}: git rev-list at {} exited 128: fatal: bad object {missing}",
+                fixture.root().display()
             )
         );
         Ok(())
@@ -1309,7 +1463,8 @@ mod tests {
         assert_eq!(
             evidence.to_string(),
             format!(
-                "Cannot read the changed paths in {range}: git log exited 128: fatal: Invalid revision range {range}"
+                "Cannot read the changed paths in {range}: git log at {} exited 128: fatal: Invalid revision range {range}",
+                fixture.root().display()
             )
         );
         Ok(())
@@ -1368,14 +1523,40 @@ mod tests {
             }],
         };
         let Err(CheckpointRefusal::UnavailableEvidence(evidence)) =
-            merge_conflict_paths(&commit, &reply)
+            merge_conflict_paths("git merge-tree at /repo", &commit, &reply)
         else {
             return Err("expected a refusal for the unmatched conflict message".into());
         };
         assert_eq!(
             evidence.diagnostic,
-            "git merge-tree reported CONFLICT (fixture \\xff) without a matching conflict path"
+            "git merge-tree at /repo reported CONFLICT (fixture \\xff) without a matching conflict path"
         );
+        let mut reply = reply;
+        reply.messages.clear();
+        let source = "git merge-tree at /repo";
+        for (status, reason) in [
+            (
+                MergeTreeStatus::Clean,
+                "reported conflict paths for a clean merge",
+            ),
+            (MergeTreeStatus::Conflicted, "omitted conflict messages"),
+            (
+                MergeTreeStatus::Conflicted,
+                "reported a conflict without paths",
+            ),
+        ] {
+            reply.status = status;
+            assert_eq!(
+                diagnostic(merge_conflict_paths(source, &commit, &reply))?,
+                format!(
+                    "Cannot verify merge conflict paths for {commit} and replay tree {}: {source} {reason}",
+                    reply.tree
+                )
+            );
+            if matches!(reply.status, MergeTreeStatus::Conflicted) {
+                reply.conflict_paths.clear();
+            }
+        }
         Ok(())
     }
 }

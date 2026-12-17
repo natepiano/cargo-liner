@@ -15,7 +15,6 @@ use std::io::BufReader;
 use std::io::ErrorKind;
 use std::io::Write as _;
 use std::path::Path;
-use std::process::Output;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -33,6 +32,7 @@ use super::child;
 use super::child::ChildDeadline;
 use super::child::ChildProcess;
 use super::command;
+use super::command::GitReply;
 use super::constants::GIT_ANCESTOR_RANGE_INFIX;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
@@ -516,30 +516,10 @@ pub(crate) fn reservation_checkpoint_commits(
             actual:   resolutions.len(),
         })?;
     Ok(ReservationCheckpointCommits {
-        protected_tip: required_commit_expression(GIT_HEAD_REVISION, protected_tip)?,
-        trunk:         required_commit_expression(&trunk_expression, trunk)?,
+        protected_tip: protected_tip
+            .required(repository_snapshot.repository_root(), GIT_HEAD_REVISION)?,
+        trunk:         trunk.required(repository_snapshot.repository_root(), &trunk_expression)?,
     })
-}
-
-fn required_commit_expression(
-    expression: &str,
-    commit_object_resolution: CommitObjectResolution,
-) -> Result<GitObjectId, GitError> {
-    match commit_object_resolution {
-        CommitObjectResolution::Resolved(object_id) => Ok(object_id),
-        CommitObjectResolution::Missing => Err(GitError::MissingCommitExpression {
-            expression: expression.to_owned(),
-        }),
-        CommitObjectResolution::Ambiguous => Err(GitError::AmbiguousCommitExpression {
-            expression: expression.to_owned(),
-        }),
-        CommitObjectResolution::WrongType { object_type } => {
-            Err(GitError::WrongCommitExpressionType {
-                expression: expression.to_owned(),
-                object_type,
-            })
-        },
-    }
 }
 
 /// Resolve `HEAD` and classify every candidate ancestor through one object batch.
@@ -751,6 +731,8 @@ pub(super) struct MergeTreeProcess {
 }
 
 impl MergeTreeProcess {
+    pub(super) fn source(&self) -> &str { self.child.command() }
+
     pub(super) fn open(root: &Path, messages: MergeTreeMessages) -> Result<Self, GitError> {
         let message_flag = match messages {
             MergeTreeMessages::Omit => GIT_NO_MESSAGES_ARG,
@@ -1032,8 +1014,8 @@ pub(crate) fn reachability(
         repository_root,
         &ancestor.to_string(),
         &descendant.to_string(),
-    )
-    .map_err(GitError::Io)?;
+    )?
+    .output;
     if output.status.success() {
         Ok(Reachability::Ancestor)
     } else if output.status.code() == Some(GIT_NOT_ANCESTOR_EXIT_CODE) {
@@ -1047,8 +1029,8 @@ pub(super) fn ancestry_output(
     repository_root: &Path,
     ancestor: &str,
     descendant: &str,
-) -> io::Result<Output> {
-    command::git_output(
+) -> Result<GitReply, GitError> {
+    command::query(
         repository_root,
         [
             GIT_MERGE_BASE_COMMAND,
@@ -1160,10 +1142,12 @@ fn read_target_history_and_candidates(
             target_history_worker
                 .join()
                 .map_err(|_| GitError::ConcurrentReadWorkerPanicked {
+                    root:     repository_snapshot.repository_root().to_owned(),
                     activity: "read target commit history",
                 })?;
         let candidate_resolutions = candidate_resolution_worker.join().map_err(|_| {
             GitError::ConcurrentReadWorkerPanicked {
+                root:     repository_snapshot.repository_root().to_owned(),
                 activity: "resolve candidate commit objects",
             }
         })??;

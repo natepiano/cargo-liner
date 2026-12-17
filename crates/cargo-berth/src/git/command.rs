@@ -3,8 +3,12 @@
 use std::ffi::OsStr;
 use std::io;
 use std::io::Error;
+#[cfg(test)]
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::Command;
+#[cfg(test)]
+use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
 
@@ -179,6 +183,27 @@ impl GitReply {
     }
 }
 
+/// Construct a reply from the same command builder without starting Git.
+#[cfg(test)]
+pub(crate) fn command_fixture(
+    root: &Path,
+    operation: &str,
+    code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> io::Result<GitReply> {
+    let mut command = git_command(root)?;
+    command.arg(operation);
+    Ok(GitReply {
+        source: child::description(&command),
+        output: Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        },
+    })
+}
+
 pub(crate) fn query(
     root: &Path,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -210,16 +235,6 @@ pub(super) fn git_output<const ARGUMENT_COUNT: usize>(
     command_output(git_command(repository_root)?.args(arguments))
 }
 
-/// Run one read-only git operation through the typed process-execution boundary.
-pub(crate) fn git_execution(
-    repository_root: &Path,
-    arguments: &[&str],
-) -> GitCommandOutputAvailability {
-    git_command(repository_root)
-        .and_then(|mut command| command_output(command.args(arguments)))
-        .into()
-}
-
 /// Run one git operation whose revision arguments are assembled at runtime.
 pub(super) fn git_output_dynamic(
     repository_root: &Path,
@@ -229,6 +244,7 @@ pub(super) fn git_output_dynamic(
 }
 
 /// Run one dynamically assembled git operation with complete standard input.
+#[cfg(test)]
 pub(super) fn git_output_dynamic_with_input(
     repository_root: &Path,
     arguments: &[String],
@@ -240,28 +256,37 @@ pub(super) fn git_output_dynamic_with_input(
 }
 
 /// Run one dynamically assembled git operation with a repository-hook execution policy.
-pub(super) fn git_output_dynamic_with_hook_execution_policy(
+pub(super) fn query_with_policy(
     repository_root: &Path,
     arguments: &[String],
     hook_execution_policy: GitHookExecutionPolicy,
-) -> io::Result<Output> {
-    command_output(
-        git_command_with_hook_execution_policy(repository_root, hook_execution_policy)?
-            .args(arguments),
-    )
+) -> io::Result<GitReply> {
+    let mut command =
+        git_command_with_hook_execution_policy(repository_root, hook_execution_policy)?;
+    command.args(arguments);
+    let source = child::description(&command);
+    let output = command_output(&mut command)?;
+    Ok(GitReply { source, output })
 }
 
-/// Run one dynamically assembled git operation with a repository-hook execution policy.
-pub(super) fn git_output_dynamic_with_hook_execution_policy_and_input(
+/// Run a hook-aware command with input and keep its source.
+pub(super) fn query_with_policy_and_input(
     repository_root: &Path,
     arguments: &[String],
     hook_execution_policy: GitHookExecutionPolicy,
     input: &[u8],
-) -> io::Result<Output> {
+) -> io::Result<GitReply> {
     let mut command =
         git_command_with_hook_execution_policy(repository_root, hook_execution_policy)?;
     command.args(arguments);
-    command_output_with_input(command, input)
+    let child = spawn_with_piped_output(command.stdin(Stdio::piped()))?;
+    child_reply(child, input)
+}
+
+pub(super) fn child_reply(child: ChildProcess, input: &[u8]) -> io::Result<GitReply> {
+    let source = child.command().to_owned();
+    let output = child_output_with_input(child, input)?;
+    Ok(GitReply { source, output })
 }
 
 /// Run a configured git command while writing its complete standard input concurrently.

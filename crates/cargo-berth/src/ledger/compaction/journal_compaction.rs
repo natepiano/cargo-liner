@@ -565,12 +565,14 @@ impl CompactionPlan {
                 CompactionRefusal::ReservationReplay(error.clone()),
             ));
         }
-        identity::validate_journal_repository(repo_instance_id, &replay).map_err(|error| {
-            JournalCompactionError::Refused(
-                path.to_owned(),
-                CompactionRefusal::RepositoryValidation(error),
-            )
-        })?;
+        identity::validate_journal_repository(path, repo_instance_id, &replay).map_err(
+            |error| {
+                JournalCompactionError::Refused(
+                    path.to_owned(),
+                    CompactionRefusal::RepositoryValidation(error),
+                )
+            },
+        )?;
         if complete_end != journal.len() {
             return Err(JournalCompactionError::Refused(
                 path.to_owned(),

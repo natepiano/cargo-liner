@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use super::command;
+use super::command::GitReply;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_NUL_TERMINATED_ARG;
@@ -36,7 +37,7 @@ use crate::scope::PathCase;
 /// Successful staged, unstaged and untracked path observations in porcelain format.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CheckoutStatus {
-    pub(crate) source:    Box<str>,
+    pub(crate) source:    String,
     pub(crate) porcelain: Vec<u8>,
 }
 
@@ -231,7 +232,7 @@ impl RepositorySnapshot {
             )?
             .success()?;
             Ok(CheckoutStatus {
-                source:    reply.source.into_boxed_str(),
+                source:    reply.source,
                 porcelain: reply.output.stdout,
             })
         })
@@ -328,18 +329,22 @@ impl RepositorySnapshot {
                 self.repository_root(),
                 [GIT_SYMBOLIC_REF_COMMAND, "--quiet", GIT_HEAD_REVISION],
             )?;
-            if reply.output.status.success() {
-                let source = GitOutputSource::Child(&reply.source);
-                let reference = source.text(reply.output.stdout)?;
-                return source
-                    .reference(reference.trim())
-                    .map(|full_ref| HeadAttachment::Branch { full_ref });
-            }
-            if reply.output.status.code() == Some(1) {
-                return Ok(HeadAttachment::Detached);
-            }
-            Err(reply.failure())
+            Self::decode_attachment(reply)
         })
+    }
+
+    pub(super) fn decode_attachment(reply: GitReply) -> Result<HeadAttachment, GitError> {
+        if reply.output.status.success() {
+            let source = GitOutputSource::Child(&reply.source);
+            let reference = source.text(reply.output.stdout)?;
+            return source
+                .reference(reference.trim())
+                .map(|full_ref| HeadAttachment::Branch { full_ref });
+        }
+        if reply.output.status.code() == Some(1) {
+            return Ok(HeadAttachment::Detached);
+        }
+        Err(reply.failure())
     }
 
     pub(super) fn resolve_commit_objects(

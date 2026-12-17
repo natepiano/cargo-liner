@@ -677,6 +677,26 @@ mod tests {
     use crate::ids::GitObjectId;
 
     #[test]
+    fn malformed_pair_names_the_rebase_map() -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let backend = root.path().join("rebase-apply");
+        fs::create_dir(&backend)?;
+        let map = backend.join("rewritten");
+        fs::write(&map, "incomplete")?;
+        let error = read_rewrite_map(root.path(), &[])
+            .err()
+            .ok_or("expected a malformed pair")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot decode the rebase map at {}: invalid Git rewrite map pair",
+                map.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn capture_preserves_many_to_one_pairs_from_both_rebase_backends() -> Result<(), Box<dyn Error>>
     {
         let old = "1111111111111111111111111111111111111111";

@@ -144,7 +144,7 @@ pub(crate) fn execute(
             execute_complete_board(&invocation_directory, &report, output_format)
         },
         BoardOutputSelection::ReservationLifecycleFor(reservation_id) => {
-            execute_reservation_lifecycle(&report, reservation_id)
+            execute_reservation_lifecycle(&invocation_directory, &report, reservation_id)
         },
     };
     match outcome {
@@ -258,6 +258,7 @@ fn execute_complete_board(
 }
 
 fn execute_reservation_lifecycle(
+    invocation_directory: &Path,
     report: &ReconciliationReport,
     reservation_id: ReservationId,
 ) -> BoardDisplayOutcome {
@@ -274,7 +275,7 @@ fn execute_reservation_lifecycle(
         ),
         Err(error) => BoardDisplayOutcome::FactsUnavailable(OutputEnvelope::ledger_unreadable(
             CommandVerb::Board,
-            &error,
+            &error.at(invocation_directory),
         )),
     }
 }

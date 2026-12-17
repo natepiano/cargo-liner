@@ -511,7 +511,9 @@ fn checkout_status(
         untracked.into_iter().map(|path| (path, *b"??")).collect(),
     ));
     CheckoutStatus {
-        source:    GitOutputSource::InProcess("status", root).description(),
+        source:    GitOutputSource::InProcess("status", root)
+            .description()
+            .into_string(),
         porcelain: bytes,
     }
 }
@@ -923,66 +925,71 @@ mod tests {
 
     #[test]
     fn malformed_replies_name_the_running_command() -> FixtureResult {
-        const ROOT: &str = "CARGO_BERTH_INVALID_OUTPUT_ROOT";
-        if let Some(root) = std::env::var_os(ROOT) {
-            let root = Path::new(&root);
-            let snapshot = RepositorySnapshot::discover(root)?;
-            let head = snapshot
-                .head_attachment()
-                .err()
-                .ok_or("expected invalid reference")?;
-            assert_eq!(
-                head.to_string(),
-                format!(
-                    r#"git symbolic-ref at {}: invalid full git reference name: "refs/heads/bad name""#,
-                    root.display()
-                )
-            );
-            let objects = snapshot.object_reader();
-            let error = objects
-                .upstream_references()
-                .err()
-                .ok_or("expected invalid record")?;
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    r#"git for-each-ref at {}: invalid record: "broken""#,
-                    root.display()
-                )
-            );
-            let error = crate::git::head_object_id(root)
-                .err()
-                .ok_or("expected command failure")?;
-            assert_eq!(
-                error.to_string(),
-                format!("git rev-parse at {} failed: refused", root.display())
-            );
-            return Ok(());
-        }
-        let fixture = PatchEquivalenceFixture::new()?;
-        let shim = tempfile::tempdir()?;
-        let path = git_shim_path(
-            shim.path(),
-            r#"case "$2" in
-symbolic-ref) echo 'refs/heads/bad name'; exit 0 ;;
-for-each-ref) echo broken; exit 0 ;;
-rev-parse) echo refused >&2; exit 1 ;;
-esac"#,
-        )?;
-        let output = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
-            .arg("malformed_replies_name_the_running_command")
-            .arg("--nocapture")
-            .env(ROOT, fixture.root().canonicalize()?)
-            .env("PATH", path)
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "core.ignorecase")
-            .env("GIT_CONFIG_VALUE_0", "false")
-            .bounded_output()?;
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
-            "{output:?}"
+        let root = Path::new("/repo");
+        let head = RepositorySnapshot::decode_attachment(command::command_fixture(
+            root,
+            "symbolic-ref",
+            0,
+            b"refs/heads/bad name\n",
+            b"",
+        )?)
+        .err()
+        .ok_or("expected invalid reference")?;
+        assert_eq!(
+            head.to_string(),
+            format!(
+                r#"git symbolic-ref at {}: invalid full git reference name: "refs/heads/bad name""#,
+                root.display()
+            )
         );
+        let error = OperationObjectReader::decode_upstreams(command::command_fixture(
+            root,
+            "for-each-ref",
+            0,
+            b"broken\n",
+            b"",
+        )?)
+        .err()
+        .ok_or("expected invalid record")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r#"git for-each-ref at {}: invalid record: "broken""#,
+                root.display()
+            )
+        );
+        let error = command::command_fixture(root, "rev-parse", 1, b"", b"refused\n")?
+            .success()
+            .err()
+            .ok_or("expected command failure")?;
+        assert_eq!(
+            error.to_string(),
+            format!("git rev-parse at {} failed: refused", root.display())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn required_commit_names_the_lookup_directory() -> FixtureResult {
+        for (resolution, expected) in [
+            (CommitObjectResolution::Missing, "does not resolve"),
+            (CommitObjectResolution::Ambiguous, "is ambiguous"),
+            (
+                CommitObjectResolution::WrongType {
+                    object_type: "tree".into(),
+                },
+                "resolves to a tree object",
+            ),
+        ] {
+            let error = resolution
+                .required(Path::new("/repo"), "HEAD")
+                .err()
+                .ok_or("expected a failed lookup")?;
+            assert_eq!(
+                error.to_string(),
+                format!(r#"Commit lookup at /repo: expression "HEAD" {expected}"#)
+            );
+        }
         Ok(())
     }
 
@@ -1768,7 +1775,10 @@ esac"#,
         assert_eq!(
             objects.upstream_references()?["refs/heads/main"],
             BranchUpstream::from_reference(
-                GitOutputSource::Command("for-each-ref", fixture.root()),
+                GitOutputSource::Child(&format!(
+                    "git for-each-ref at {}",
+                    fixture.root().display()
+                )),
                 expected.trim()
             )?
         );

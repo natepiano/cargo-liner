@@ -62,7 +62,7 @@ pub(super) enum ClaimRejection {
 
 #[derive(Debug)]
 pub(crate) enum ClaimError {
-    FullReconciliationRequired,
+    FullReconciliationRequired(PathBuf),
     CapacityRecovery(Box<ReconcileError>),
     InvalidTarget(TargetRefusal),
     InvalidRepositoryTrunk(String),
@@ -75,9 +75,10 @@ pub(crate) enum ClaimError {
     CoordinationIdentity(CoordinationIdentityRejection),
     InvalidGitObjectId(InvalidGitObjectId),
     InvalidHeadReference(PathBuf, String),
-    MissingReference(String),
-    InvalidStoredReference(String),
+    MissingReference(PathBuf, String),
+    InvalidStoredReference(PathBuf, String),
     SymbolicReferenceDepthExceeded {
+        root:      PathBuf,
         reference: String,
         maximum:   u8,
     },
@@ -94,8 +95,12 @@ pub(crate) enum ClaimError {
 impl Display for ClaimError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FullReconciliationRequired => {
-                formatter.write_str("this edit requires a complete repository observation")
+            Self::FullReconciliationRequired(root) => {
+                write!(
+                    formatter,
+                    "this edit requires a complete repository observation at {}",
+                    root.display()
+                )
             },
             Self::CapacityRecovery(error) => Display::fmt(error, formatter),
             Self::InvalidTarget(error) => formatter.write_str(&error.message()),
@@ -122,18 +127,28 @@ impl Display for ClaimError {
                     path.display()
                 )
             },
-            Self::MissingReference(reference) => {
-                write!(formatter, "git reference {reference} does not exist")
-            },
-            Self::InvalidStoredReference(reference) => {
+            Self::MissingReference(root, reference) => {
                 write!(
                     formatter,
-                    "git reference {reference} does not contain a full object id"
+                    "Reference lookup at {}: git reference {reference} does not exist",
+                    root.display()
                 )
             },
-            Self::SymbolicReferenceDepthExceeded { reference, maximum } => write!(
+            Self::InvalidStoredReference(root, reference) => {
+                write!(
+                    formatter,
+                    "Reference lookup at {}: git reference {reference} does not contain a full object id",
+                    root.display()
+                )
+            },
+            Self::SymbolicReferenceDepthExceeded {
+                root,
+                reference,
+                maximum,
+            } => write!(
                 formatter,
-                "git symbolic reference resolution reached its maximum depth of {maximum} at {reference}"
+                "git symbolic reference resolution reached its maximum depth of {maximum} at {reference} in {}",
+                root.display()
             ),
             Self::NonUtf8WorktreeRoot(path) => {
                 write!(

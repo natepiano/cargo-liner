@@ -118,15 +118,21 @@ impl From<GitError> for ScopedPatchComparisonError {
 }
 
 fn join_scoped_patch_worker<T>(
+    root: &Path,
     worker: ScopedJoinHandle<'_, Result<T, ScopedPatchComparisonError>>,
     activity: &'static str,
 ) -> Result<T, ScopedPatchComparisonError> {
-    worker
-        .join()
-        .unwrap_or_else(|_| Err(GitError::ScopedPatchWorkerPanicked { activity }.into()))
+    worker.join().unwrap_or_else(|_| {
+        Err(GitError::ScopedPatchWorkerPanicked {
+            root: root.to_owned(),
+            activity,
+        }
+        .into())
+    })
 }
 
 fn concurrent_scoped_patch_reads<T, U, F, G>(
+    root: &Path,
     first_read: F,
     first_activity: &'static str,
     second_read: G,
@@ -145,8 +151,8 @@ where
         let first_worker = scope.spawn(first_read);
         let second_worker = scope.spawn(second_read);
         (
-            join_scoped_patch_worker(first_worker, first_activity),
-            join_scoped_patch_worker(second_worker, second_activity),
+            join_scoped_patch_worker(root, first_worker, first_activity),
+            join_scoped_patch_worker(root, second_worker, second_activity),
         )
     })
 }
@@ -552,6 +558,7 @@ fn compare_scoped_patch(
                 ScopedReplayRenameDetection::RequiredForProtectedRename,
                 ProtectedScopedReplayState::EvaluatedAssumingNoRename(_),
             ) => concurrent_scoped_patch_reads(
+                repository_root,
                 locate_target_scoped_commits,
                 "locate target scoped commits",
                 || {
@@ -570,6 +577,7 @@ fn compare_scoped_patch(
                 scoped_replay_rename_detection,
                 ProtectedScopedReplayState::RequiredAfterRenameClassification,
             ) => concurrent_scoped_patch_reads(
+                repository_root,
                 locate_target_scoped_commits,
                 "locate target scoped commits",
                 || {
@@ -609,6 +617,7 @@ fn initial_scoped_patch_evidence(
         ScopedPatchTargetHistory::ProvenFirstParentInterval { commits } => {
             debug_assert!(commits.iter().all(|commit| commit != phase_start_head));
             let (protected_scoped_changes, protected_scoped_replay) = concurrent_scoped_patch_reads(
+                repository_root,
                 || {
                     protected_scoped_changes(
                         repository_root,
@@ -641,6 +650,7 @@ fn initial_scoped_patch_evidence(
         ScopedPatchTargetHistory::NeedsGitQueries
         | ScopedPatchTargetHistory::MappedDestinations { .. } => {
             let (history_relationship, protected_scoped_changes) = concurrent_scoped_patch_reads(
+                repository_root,
                 || history_relationship(repository_root, phase_start_head, target),
                 "compare scoped history",
                 || {
@@ -773,6 +783,7 @@ fn target_scoped_change_position(
     affected_paths: &[String],
 ) -> Result<TargetScopedChangePosition, ScopedPatchComparisonError> {
     let (target_history, symmetric_difference) = concurrent_scoped_patch_reads(
+        repository_root,
         || target_first_parent_history(repository_root, phase_start_head, target, affected_paths),
         "walk target first-parent history",
         || {
@@ -1197,7 +1208,8 @@ mod tests {
     #[test]
     fn malformed_scoped_history_names_the_log_directory_and_record() -> FixtureResult {
         let directory = tempdir()?;
-        let source = GitOutputSource::Command("log", directory.path());
+        let description = format!("git log at {}", directory.path().display());
+        let source = GitOutputSource::Child(&description);
         let marker = TARGET_FIRST_PARENT_RECORD_MARKER;
         for (output, record) in [
             ("bad-record\0".to_owned(), "bad-record"),
@@ -1820,7 +1832,9 @@ mod tests {
 
     #[test]
     fn concurrent_scoped_patch_read_maps_a_worker_panic_to_git_error() {
+        let repository_root = Path::new("/repo");
         let (panicked_read, completed_read) = concurrent_scoped_patch_reads(
+            repository_root,
             || -> Result<(), ScopedPatchComparisonError> {
                 std::panic::resume_unwind(Box::new("scoped patch worker fixture"))
             },
@@ -1829,11 +1843,22 @@ mod tests {
             "read completed fixture",
         );
 
+        assert_eq!(
+            panicked_read
+                .as_ref()
+                .err()
+                .map(|ScopedPatchComparisonError::Git(error)| error.to_string())
+                .as_deref(),
+            Some(
+                "scoped patch worker panicked while attempting to read panicking fixture at /repo"
+            )
+        );
         assert!(matches!(
             panicked_read,
             Err(ScopedPatchComparisonError::Git(
                 GitError::ScopedPatchWorkerPanicked {
                     activity: "read panicking fixture",
+                    ..
                 }
             ))
         ));

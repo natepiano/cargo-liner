@@ -120,9 +120,11 @@ pub(super) enum DriftFingerprintError {
     History(PathBuf, String),
     Reservation(String),
     WorkerPanicked {
+        root:     PathBuf,
         activity: FullDriftObservationActivity,
     },
     IncursionAttributionWorkerPanicked {
+        root:     PathBuf,
         activity: IncursionAttributionActivity,
     },
 }
@@ -151,16 +153,18 @@ impl Display for DriftFingerprintError {
             Self::MalformedGitOutput(diagnostic) | Self::Reservation(diagnostic) => {
                 formatter.write_str(diagnostic)
             },
-            Self::WorkerPanicked { activity } => {
+            Self::WorkerPanicked { root, activity } => {
                 write!(
                     formatter,
-                    "drift observation worker panicked while attempting to {activity}"
+                    "drift observation worker panicked while attempting to {activity} at {}",
+                    root.display()
                 )
             },
-            Self::IncursionAttributionWorkerPanicked { activity } => {
+            Self::IncursionAttributionWorkerPanicked { root, activity } => {
                 write!(
                     formatter,
-                    "drift attribution worker panicked while attempting to {activity}"
+                    "drift attribution worker panicked while attempting to {activity} at {}",
+                    root.display()
                 )
             },
         }
@@ -468,6 +472,8 @@ mod tests {
     use std::process::Output;
 
     use super::DriftFingerprintError;
+    use super::FullDriftObservationActivity;
+    use super::IncursionAttributionActivity;
     use super::IncursionAttributionAnchorState;
     use super::completed_git_output;
     use super::parse_incursion_path_log;
@@ -481,6 +487,26 @@ mod tests {
 
     const COMMIT_OBJECT_ID: &str = "0000000000000000000000000000000000000000";
     const SECOND_COMMIT_OBJECT_ID: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn drift_workers_name_the_checkout() {
+        let error = DriftFingerprintError::WorkerPanicked {
+            root:     "/repo".into(),
+            activity: FullDriftObservationActivity::PhaseHistory,
+        };
+        assert_eq!(
+            error.to_string(),
+            "drift observation worker panicked while attempting to compare phase history at /repo"
+        );
+        let error = DriftFingerprintError::IncursionAttributionWorkerPanicked {
+            root:     "/repo".into(),
+            activity: IncursionAttributionActivity::PathLog,
+        };
+        assert_eq!(
+            error.to_string(),
+            "drift attribution worker panicked while attempting to read incursion path history at /repo"
+        );
+    }
 
     #[test]
     fn drift_names_the_missing_or_unexpected_commit() -> Result<(), Box<dyn std::error::Error>> {
@@ -810,11 +836,12 @@ mod tests {
             "read commit history",
             std::path::Path::new("/repo"),
         )(GitError::MissingCommitExpression {
+            root:       "/repo".into(),
             expression: "HEAD".into(),
         });
         assert_eq!(
             error.to_string(),
-            "Cannot read commit history for drift at /repo: git commit expression \"HEAD\" does not resolve"
+            "Cannot read commit history for drift at /repo: Commit lookup at /repo: expression \"HEAD\" does not resolve"
         );
         let status = DriftFingerprintError::query_at(
             "read worktree changes",

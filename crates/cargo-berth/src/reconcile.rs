@@ -27,9 +27,9 @@ use crate::edge::CrossTargetPredecessorReachability;
 use crate::edge::EdgeReplayError;
 use crate::edge::IntegrationConstraintProjection;
 use crate::edge::JudgedTargetTip;
-use crate::edge::MissingReadinessFact;
 use crate::edge::OrderingGraph;
 use crate::edge::PredecessorSuccessorIncorporation;
+use crate::edge::ReadinessError;
 use crate::edge::RepositoryReservationEvidence;
 use crate::edge::RepositoryReservationSnapshot;
 use crate::edge::RepositorySnapshot;
@@ -1792,9 +1792,11 @@ where
                         stale_scope_releases:         StaleScopeReleases::Defer,
                     },
                 );
-                let observation = observation_worker
-                    .join()
-                    .map_err(|_| ReconcileError::ConcurrentObservationWorkerPanicked);
+                let observation = observation_worker.join().map_err(|_| {
+                    ReconcileError::ConcurrentObservationWorkerPanicked(
+                        worktree_context.repository_root().to_owned(),
+                    )
+                });
                 (report, observation)
             });
             Ok(Enrollment::Enrolled(ReconciledDriftPreflight {
@@ -1854,9 +1856,9 @@ fn drift_observation_reservations_after_current_marker_sweep(
     match outcome {
         LedgerCommittedActionOutcome::AlreadySatisfied { output, .. } => Ok(output),
         LedgerCommittedActionOutcome::Rejected(error) => Err(error),
-        LedgerCommittedActionOutcome::Appended { .. } => {
-            Err(ReconcileError::UnexpectedDriftPreflightMutation)
-        },
+        LedgerCommittedActionOutcome::Appended { .. } => Err(
+            ReconcileError::UnexpectedDriftPreflightMutation(worktree_context.journal_path()),
+        ),
     }
 }
 
@@ -4172,7 +4174,12 @@ pub(crate) fn prepare_gate_reconciliation(
             &proposed_observation.snapshot,
             state.generation(),
         )
-        .map_err(GateReconciliationError::MissingReadinessFact)?;
+        .map_err(|fact| {
+            GateReconciliationError::MissingReadinessFact(ReadinessError::at(
+                worktree_context.repository_root(),
+                fact,
+            ))
+        })?;
     Ok(GateReconciliation {
         reconciliation,
         constraints,
@@ -4242,12 +4249,14 @@ fn observe_proposed_target(
         .collect::<Result<Vec<_>, GateReconciliationError>>()?;
     indexed_evidence.sort_by_key(|(index, _, _)| *index);
     let mut operations = Vec::new();
+    let root = worktree_context.repository_root();
+    let missing =
+        |fact| GateReconciliationError::MissingReadinessFact(ReadinessError::at(root, fact));
+    let observed = |id| actual_snapshot.reservation(id).map_err(missing);
     let mut reservation_snapshots = indexed_evidence
         .into_iter()
         .map(|(_, reservation, repository_evidence_observation)| {
-            let actual_reservation = actual_snapshot
-                .reservation(reservation.id())
-                .map_err(GateReconciliationError::MissingReadinessFact)?;
+            let actual_reservation = observed(reservation.id())?;
             append_scoped_patch_journal_update(
                 reservation,
                 &repository_evidence_observation.scoped_patch_comparison,
@@ -4265,12 +4274,7 @@ fn observe_proposed_target(
         .iter()
         .filter(|reservation| !selected.contains(&reservation.id()))
     {
-        reservation_snapshots.push(
-            actual_snapshot
-                .reservation(reservation.id())
-                .map_err(GateReconciliationError::MissingReadinessFact)?
-                .clone(),
-        );
+        reservation_snapshots.push(observed(reservation.id())?.clone());
     }
     let successor_incorporation = successor_incorporation_evidence(
         worktree_context.repository_root(),
@@ -4521,7 +4525,7 @@ pub(crate) enum GateReconciliationError {
     /// The repository's worktree registry could not be observed.
     WorktreeRegistry(WorktreeRegistryError),
     /// A derived readiness value lacked a required repository fact.
-    MissingReadinessFact(MissingReadinessFact),
+    MissingReadinessFact(ReadinessError),
     /// A concurrent transaction changed an accepted rewrite subject.
     RewriteSubjectChanged(ReservationId),
 }
@@ -6385,7 +6389,12 @@ impl ReconciliationAction {
             .map_err(|error| LedgerError::OrderingReplay(self.journal.clone(), error))?;
         let constraints = ordering_graph
             .integration_constraints(reservations, &self.repository_snapshot, state.generation())
-            .map_err(ReconcileError::MissingReadinessFact)?;
+            .map_err(|fact| {
+                ReconcileError::MissingReadinessFact(ReadinessError::at(
+                    &self.repository_root,
+                    fact,
+                ))
+            })?;
         let mut alerts = reservation_alerts(
             &self.journal,
             reservations,
@@ -6412,7 +6421,12 @@ impl ReconciliationAction {
                     &self
                         .repository_snapshot
                         .reservation(alert_subject.reservation_id)
-                        .map_err(ReconcileError::MissingReadinessFact)?
+                        .map_err(|fact| {
+                            ReconcileError::MissingReadinessFact(ReadinessError::at(
+                                &self.repository_root,
+                                fact,
+                            ))
+                        })?
                         .evidence,
                 ),
             )?);
@@ -6499,11 +6513,11 @@ pub(crate) enum ReconcileError {
     Git(GitError),
     Ledger(LedgerError),
     Replay(PathBuf, ReservationReplayError),
-    MissingReadinessFact(MissingReadinessFact),
+    MissingReadinessFact(ReadinessError),
     Transaction(LedgerTransactionError),
     WorktreeRegistry(WorktreeRegistryError),
-    ConcurrentObservationWorkerPanicked,
-    UnexpectedDriftPreflightMutation,
+    ConcurrentObservationWorkerPanicked(PathBuf),
+    UnexpectedDriftPreflightMutation(PathBuf),
     /// A concurrent mutation requires rewrite acceptance to be evaluated again.
     RewriteSubjectChanged(ReservationId),
 }
@@ -6544,8 +6558,8 @@ impl ReconcileError {
                     "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
                 ),
             ),
-            error @ (Self::ConcurrentObservationWorkerPanicked
-            | Self::UnexpectedDriftPreflightMutation) => {
+            error @ (Self::ConcurrentObservationWorkerPanicked(_)
+            | Self::UnexpectedDriftPreflightMutation(_)) => {
                 OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
         }
@@ -6566,15 +6580,23 @@ impl Display for ReconcileError {
             Self::MissingReadinessFact(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
             Self::WorktreeRegistry(error) => error.fmt(formatter),
-            Self::ConcurrentObservationWorkerPanicked => {
-                formatter.write_str("concurrent drift observation worker panicked")
+            Self::ConcurrentObservationWorkerPanicked(path) => {
+                write!(
+                    formatter,
+                    "concurrent drift observation worker panicked at {}",
+                    path.display()
+                )
             },
             Self::RewriteSubjectChanged(reservation_id) => write!(
                 formatter,
                 "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
             ),
-            Self::UnexpectedDriftPreflightMutation => {
-                formatter.write_str("drift marker preflight unexpectedly appended a journal event")
+            Self::UnexpectedDriftPreflightMutation(path) => {
+                write!(
+                    formatter,
+                    "drift marker preflight unexpectedly appended a journal event at {}",
+                    path.display()
+                )
             },
         }
     }
@@ -6635,6 +6657,7 @@ mod tests {
 
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::HistoricalIntegrationCandidateDiscovery as Discovery;
+    use super::ReconcileError;
     use super::ReconciliationScopedPatchEvaluationBudget;
     use super::RewriteTargetJudgment;
     use super::ScopedPatchComparisonDestination;
@@ -6696,7 +6719,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let id = ReservationId::new();
-        let error = super::ReconcileError::Replay(
+        let error = ReconcileError::Replay(
             root.join("journal.ndjson"),
             super::ReservationReplayError::UnknownReservation(id),
         );
@@ -6724,7 +6747,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::ledger::Ledger::check_failed_batch_heads(|root, _| {
             let result = super::reconcile(root, super::RecoveredBypassReporting::Defer);
-            assert!(matches!(result, Err(super::ReconcileError::Replay(..))));
+            assert!(matches!(result, Err(ReconcileError::Replay(..))));
             Ok(())
         })
     }
@@ -7802,15 +7825,14 @@ mod tests {
     fn rewrite_subject_races_retry_but_other_failures_do_not()
     -> Result<(), Box<dyn std::error::Error>> {
         let id = RESERVATION_ID.parse::<ReservationId>()?;
-        let changed = |error: &super::ReconcileError| {
-            matches!(error, super::ReconcileError::RewriteSubjectChanged(_))
-        };
+        let changed =
+            |error: &ReconcileError| matches!(error, ReconcileError::RewriteSubjectChanged(_));
         let mut attempts = 0;
         super::retry_rewrite_reconciliation(
             || {
                 attempts += 1;
                 if attempts < 3 {
-                    Err(super::ReconcileError::RewriteSubjectChanged(id))
+                    Err(ReconcileError::RewriteSubjectChanged(id))
                 } else {
                     Ok(())
                 }
@@ -7822,14 +7844,24 @@ mod tests {
         let result = super::retry_rewrite_reconciliation::<(), _>(
             || {
                 attempts += 1;
-                Err(super::ReconcileError::UnexpectedDriftPreflightMutation)
+                Err(ReconcileError::UnexpectedDriftPreflightMutation(
+                    "/repo/journal".into(),
+                ))
             },
             changed,
         );
         assert_eq!(attempts, 1);
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+            Some("drift marker preflight unexpectedly appended a journal event at /repo/journal")
+        );
+        assert_eq!(
+            ReconcileError::ConcurrentObservationWorkerPanicked("/repo".into()).to_string(),
+            "concurrent drift observation worker panicked at /repo"
+        );
         assert!(matches!(
             result,
-            Err(super::ReconcileError::UnexpectedDriftPreflightMutation)
+            Err(ReconcileError::UnexpectedDriftPreflightMutation(_))
         ));
         Ok(())
     }
@@ -7842,9 +7874,9 @@ mod tests {
         let result = super::retry_rewrite_reconciliation::<(), _>(
             || {
                 attempts += 1;
-                Err(super::ReconcileError::RewriteSubjectChanged(id))
+                Err(ReconcileError::RewriteSubjectChanged(id))
             },
-            |error| matches!(error, super::ReconcileError::RewriteSubjectChanged(_)),
+            |error| matches!(error, ReconcileError::RewriteSubjectChanged(_)),
         );
         assert_eq!(attempts, 3);
         let Err(error) = result else {

@@ -221,7 +221,9 @@ fn execute_sequence(
     match outcome {
         LedgerTransactionOutcome::Appended { event, .. } => {
             let PreparedEdgeState::Prepared(edge) = prepared_edge.into_inner() else {
-                return Err(SequenceError::MissingPreparedEdge);
+                return Err(SequenceError::MissingPreparedEdge(
+                    ledger.journal_path().to_owned(),
+                ));
             };
             Ok(Enrollment::Enrolled(edge.into_edge(event.event_id())))
         },
@@ -250,7 +252,7 @@ enum SequenceError {
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
     Rejected(SequenceRejection),
-    MissingPreparedEdge,
+    MissingPreparedEdge(PathBuf),
 }
 
 impl Display for SequenceError {
@@ -260,8 +262,12 @@ impl Display for SequenceError {
             Self::Ledger(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
             Self::Rejected(rejection) => rejection.fmt(formatter),
-            Self::MissingPreparedEdge => {
-                formatter.write_str("the appended sequence operation lost its prepared edge")
+            Self::MissingPreparedEdge(path) => {
+                write!(
+                    formatter,
+                    "the sequence operation appended to {} lost its prepared edge",
+                    path.display()
+                )
             },
         }
     }
@@ -309,6 +315,10 @@ mod tests {
 
     #[test]
     fn sequence_names_the_invalid_root_and_the_path_requirements() {
+        assert_eq!(
+            SequenceError::MissingPreparedEdge("/repo/journal".into()).to_string(),
+            "the sequence operation appended to /repo/journal lost its prepared edge"
+        );
         let event = crate::ids::EventId::new();
         let rejection =
             SequenceError::Rejected(SequenceRejection::Ledger(LedgerError::OrderingReplay(

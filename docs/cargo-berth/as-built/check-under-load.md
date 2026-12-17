@@ -147,7 +147,7 @@ impl ReconcileError {
 | --- | --- |
 | `Transaction(LockContention(path))` | The response has status `contention`, exit code 6 and empty `blocked_by` and `reservations` arrays. The timeout message names the lock path and tells the caller to retry. |
 | `RewriteSubjectChanged` | `contention` |
-| `Git`, `WorktreeRegistry`, `Ledger(LedgerError::OrderingReplay(..))`, `MissingReadinessFact` | `ledger_unreadable`, exit 4 |
+| `Git`, `WorktreeRegistry`, `MissingReadinessFact` | `ledger_unreadable`, exit 4 |
 | `Config`, `Ledger` | `ledger_error` |
 | `Replay` | `replay_failure` |
 | `CorrectableInput` | `invalid_input` |

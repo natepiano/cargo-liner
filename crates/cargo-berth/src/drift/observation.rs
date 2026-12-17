@@ -567,10 +567,12 @@ fn observe_full(
         let working_tree_status_worker = scope.spawn(|| observe_working_tree_status(repository));
         (
             join_full_observation_worker(
+                repository.repository_root(),
                 phase_history_worker,
                 FullDriftObservationActivity::PhaseHistory,
             ),
             join_full_observation_worker(
+                repository.repository_root(),
                 working_tree_status_worker,
                 FullDriftObservationActivity::WorkingTreeStatus,
             ),
@@ -698,12 +700,16 @@ fn observe_working_tree_status(
 }
 
 fn join_full_observation_worker<T>(
+    root: &Path,
     worker: ScopedJoinHandle<'_, Result<T, DriftFingerprintError>>,
     activity: FullDriftObservationActivity,
 ) -> Result<T, DriftFingerprintError> {
     worker
         .join()
-        .map_err(|_| DriftFingerprintError::WorkerPanicked { activity })?
+        .map_err(|_| DriftFingerprintError::WorkerPanicked {
+            activity,
+            root: root.to_owned(),
+        })?
 }
 
 fn observe_phase_history(

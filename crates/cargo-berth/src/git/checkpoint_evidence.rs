@@ -3,11 +3,11 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::io;
 use std::process::ExitStatus;
-use std::process::Output;
 
+use super::command::GitReply;
 use super::error;
+use super::error::GitError;
 use super::paths::CheckpointRefusal;
 use crate::ids::ReservationId;
 use crate::scope::PathCaseError;
@@ -83,14 +83,13 @@ impl CheckpointEvidenceStep {
     pub(super) fn git_output(
         self,
         subject: impl Display,
-        command: &str,
-        output: io::Result<Output>,
-    ) -> Result<Output, CheckpointRefusal> {
+        output: Result<GitReply, GitError>,
+    ) -> Result<GitReply, CheckpointRefusal> {
         match output {
-            Ok(output) if output.status.success() => Ok(output),
-            Ok(output) => Err(self.refusal(
+            Ok(reply) if reply.output.status.success() => Ok(reply),
+            Ok(reply) => Err(self.refusal(
                 subject,
-                git_exit_diagnostic(command, output.status, &output.stderr),
+                git_exit_diagnostic(&reply.source, reply.output.status, &reply.output.stderr),
             )),
             Err(error) => Err(self.refusal(subject, error)),
         }
@@ -121,12 +120,9 @@ fn git_exit_diagnostic(command: &str, status: ExitStatus, stderr: &[u8]) -> Stri
     let stderr = String::from_utf8_lossy(stderr);
     let stderr = stderr.trim();
     if stderr.is_empty() {
-        format!("git {command} {exit}")
+        format!("{command} {exit}")
     } else {
-        format!(
-            "git {command} {exit}: {}",
-            error::bounded_git_stderr(stderr)
-        )
+        format!("{command} {exit}: {}", error::bounded_git_stderr(stderr))
     }
 }
 
@@ -136,19 +132,17 @@ mod tests {
     use std::os::unix::process::ExitStatusExt as _;
     use std::process::ExitStatus;
 
+    use super::CheckpointEvidenceStep;
+    use super::CheckpointRefusal;
     use super::git_exit_diagnostic;
 
     #[test]
     fn ancestry_refusal_names_the_command_once() -> Result<(), Box<dyn std::error::Error>> {
         let missing = tempfile::tempdir()?.path().join("removed");
         let output =
-            crate::git::command::git_output(&missing, ["merge-base", "--is-ancestor", "A", "B"]);
-        let Err(super::CheckpointRefusal::UnavailableEvidence(evidence)) =
-            super::CheckpointEvidenceStep::Ancestry.git_output(
-                "A and B",
-                "merge-base --is-ancestor",
-                output,
-            )
+            crate::git::command::query(&missing, ["merge-base", "--is-ancestor", "A", "B"]);
+        let Err(CheckpointRefusal::UnavailableEvidence(evidence)) =
+            CheckpointEvidenceStep::Ancestry.git_output("A and B", output)
         else {
             return Err("expected unavailable evidence".into());
         };
@@ -168,15 +162,15 @@ mod tests {
         let status = ExitStatus::from_raw(128 << 8);
         let stderr = format!(" {}雪{} ", "a".repeat(1004), "tail".repeat(10));
         assert_eq!(
-            git_exit_diagnostic("rev-list", status, stderr.as_bytes()),
+            git_exit_diagnostic("git rev-list at /repo", status, stderr.as_bytes()),
             format!(
-                "git rev-list exited 128: {} [stderr truncated]",
+                "git rev-list at /repo exited 128: {} [stderr truncated]",
                 "a".repeat(1004)
             )
         );
         assert_eq!(
-            git_exit_diagnostic("rev-list", status, b" \n "),
-            "git rev-list exited 128"
+            git_exit_diagnostic("git rev-list at /repo", status, b" \n "),
+            "git rev-list at /repo exited 128"
         );
     }
 }

@@ -1045,11 +1045,13 @@ impl FirstTouchRepositoryObservation<'_> {
         else {
             return Ok(None);
         };
+        let required =
+            || ClaimError::FullReconciliationRequired(repository.repository_root().to_owned());
         let [scope] = edit_scopes.as_slice() else {
-            return Err(ClaimError::FullReconciliationRequired);
+            return Err(required());
         };
         if scope.kind != ScopeKind::File {
-            return Err(ClaimError::FullReconciliationRequired);
+            return Err(required());
         }
         let acting_worktree = ledger::resolve_identity(repository.context())?.worktree_id;
         let proof = ledger.with_validated_reservation_facts(|reservations, position| {
@@ -1071,9 +1073,7 @@ impl FirstTouchRepositoryObservation<'_> {
                 position,
             )
         })?;
-        proof
-            .map(Some)
-            .ok_or(ClaimError::FullReconciliationRequired)
+        proof.map(Some).ok_or_else(required)
     }
 
     fn read_facts(
@@ -1543,7 +1543,9 @@ fn first_touch_execution_from_outcome(
         }),
         LedgerCommittedActionOutcome::Rejected(
             FirstTouchClaimRejection::FullReconciliationRequired,
-        ) => Err(ClaimError::FullReconciliationRequired),
+        ) => Err(ClaimError::FullReconciliationRequired(
+            worktree_context.repository_root().to_owned(),
+        )),
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::Replay(error)) => Err(
             ClaimError::ReservationReplay(worktree_context.journal_path(), error),
         ),

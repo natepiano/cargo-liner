@@ -45,8 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.
   Release messages describe the outcome.
-  Git errors identify the command or in-process reader and the working directory.
-  The replay hook summary still gives the reason and subject without the journal path.
+  Commit and reference lookups name the directory. Checkpoint command failures include the Git command and its directory.
+  Replay hooks identify the journal, reason and subject.
 
 - Checkpoint, recovery, and forced integration refusals now name the failed
   operation and its inputs in the JSON `message` value. Reconciliation and

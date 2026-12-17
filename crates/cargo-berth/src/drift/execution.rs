@@ -269,8 +269,12 @@ fn prepare_drift_execution(
         worktree_context,
         recovery_command_line,
     );
-    let acting_identity =
-        validated_drift_identity(worktree_id, &initial_reservations, &identity_validation)?;
+    let acting_identity = validated_drift_identity(
+        worktree_context.repository_root(),
+        worktree_id,
+        &initial_reservations,
+        &identity_validation,
+    )?;
     let initial_subjects = request
         .reservation
         .resolve(&initial_reservations, acting_identity)?;
@@ -506,6 +510,7 @@ fn classify_foreign_paths_before_lock(
 }
 
 fn validated_drift_identity(
+    root: &Path,
     worktree_id: WorktreeId,
     reservations: &RetainedReservationSet,
     identity_validation: &CoordinationIdentityValidationContext,
@@ -514,6 +519,7 @@ fn validated_drift_identity(
     if resolved_edit_authorization.worktree_id != worktree_id {
         return Err(DriftExecutionError::Ledger(
             LedgerError::WorktreeIdentityMismatch {
+                path:        root.to_owned(),
                 observed_id: worktree_id,
                 holder:      resolved_edit_authorization.worktree_id,
             },

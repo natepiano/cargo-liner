@@ -6,6 +6,8 @@ use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::Path;
+use std::path::PathBuf;
 
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -428,6 +430,35 @@ impl Display for MissingReadinessFact {
 
 impl Error for MissingReadinessFact {}
 
+/// A missing readiness fact at the checkout that requested the decision.
+#[derive(Debug)]
+pub(crate) struct ReadinessError {
+    root: PathBuf,
+    fact: MissingReadinessFact,
+}
+
+impl ReadinessError {
+    pub(crate) fn at(root: &Path, fact: MissingReadinessFact) -> Self {
+        Self {
+            root: root.to_owned(),
+            fact,
+        }
+    }
+}
+
+impl Display for ReadinessError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Cannot determine readiness at {}: {}",
+            self.root.display(),
+            self.fact
+        )
+    }
+}
+
+impl Error for ReadinessError {}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -436,11 +467,50 @@ mod tests {
 
     use super::CrossTargetPredecessorEvidence;
     use super::EdgeJudgingTarget;
+    use super::MissingReadinessFact;
+    use super::Path;
+    use super::ReadinessError;
     use super::RepositorySnapshot;
     use super::TargetObservation;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;
+
+    #[test]
+    fn readiness_errors_name_the_checkout_and_missing_fact() {
+        let predecessor = ReservationId::new();
+        let successor = ReservationId::new();
+        for (fact, expected) in [
+            (
+                MissingReadinessFact::Reservation(predecessor),
+                format!("reservation {predecessor}"),
+            ),
+            (
+                MissingReadinessFact::CrossTargetPredecessor(predecessor),
+                format!("trunk evidence for predecessor {predecessor}"),
+            ),
+            (
+                MissingReadinessFact::PredecessorIncorporation(predecessor),
+                format!("successor-incorporation evidence for {predecessor}"),
+            ),
+            (
+                MissingReadinessFact::SuccessorIncorporation {
+                    predecessor,
+                    successor,
+                },
+                format!(
+                    "incorporation evidence from predecessor {predecessor} to successor {successor}"
+                ),
+            ),
+        ] {
+            assert_eq!(
+                ReadinessError::at(Path::new("/repo"), fact).to_string(),
+                format!(
+                    "Cannot determine readiness at /repo: repository snapshot has no {expected}"
+                )
+            );
+        }
+    }
 
     #[test]
     fn judging_target_uses_branch_identity_and_missing_target_fallback()

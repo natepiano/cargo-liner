@@ -648,6 +648,10 @@ impl BoardModel {
         repository_root: &Path,
         report: &ReconciliationReport,
     ) -> Result<Self, BoardError> {
+        Self::project(repository_root, report).map_err(|error| error.at(repository_root))
+    }
+
+    fn project(repository_root: &Path, report: &ReconciliationReport) -> Result<Self, BoardError> {
         let position = BoardJournalPosition {
             generation:          report.journal_snapshot.generation(),
             journal_byte_offset: report.journal_snapshot.journal_end_offset(),

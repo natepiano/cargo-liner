@@ -695,11 +695,13 @@ fn attribution_batch(
         });
         let commits = path_log_worker.join().map_err(|_| {
             DriftFingerprintError::IncursionAttributionWorkerPanicked {
+                root:     repository_root.to_owned(),
                 activity: IncursionAttributionActivity::PathLog,
             }
         })??;
         let range_commits_by_anchor = commit_graph_worker.join().map_err(|_| {
             DriftFingerprintError::IncursionAttributionWorkerPanicked {
+                root:     repository_root.to_owned(),
                 activity: IncursionAttributionActivity::CommitGraph,
             }
         })??;

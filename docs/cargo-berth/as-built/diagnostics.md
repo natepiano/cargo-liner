@@ -11,7 +11,7 @@ Other merge-base failures omit the command.
 For example, Git cannot find commit `B` for holder `H` during a release request for `R`.
 
 ```text
-Cannot read the merge bases of A and B (holder reservation H) for requesting reservation R: git merge-base exited 128: fatal: Not a valid commit name B. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve H --retire-orphan --why <why>`.
+Cannot read the merge bases of A and B (holder reservation H) for requesting reservation R: git merge-base at /repo exited 128: fatal: Not a valid commit name B. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve H --retire-orphan --why <why>`.
 ```
 
 ## Message audit for List 2783
@@ -69,7 +69,7 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 | `ledger/error.rs` | The discovery directory, the administrative directories, the invalid Git path, or the worktree and recorded holder ID. |
 | `gate/error.rs` | The directory where the reference-transaction hook ran. |
 | `git/error.rs` | The target whose history is empty. |
-| `ledger/identity.rs` | The journal's repository ID and the expected repository ID. |
+| `ledger/identity.rs` | The journal path, recorded repository ID and expected repository ID. |
 | `worktree/identity.rs` | The path that failed canonical root validation. |
 | `gate/permit.rs` | The journal and pending marker errors when both bypass audit writes fail. |
 | `reconcile.rs`, `merge_extent.failure` | The unavailable integration target or holder worktree. The same failure text appears in the journal and board JSON. |
@@ -105,7 +105,7 @@ Linux also checks an untracked non-UTF-8 path. macOS rejects that file name with
 - Repository reads identify the directory and the failed Git operation.
 - Configuration errors identify the file and the invalid line, key or value.
 - Release and resolution messages describe the outcome. They include the recorded reason or commit when available.
-- Reservation and ordering replay errors use the original journal path. Reconciliation does not search for the worktree again.
+- Reservation and ordering replay errors use the original journal path. Replay hooks show the journal path without adding a field to the JSON payload. Reconciliation does not search for the worktree again.
 - Drift errors identify the reader and directory. The parser escapes unsupported path bytes. Phase history errors describe the HEAD state.
 - Compaction refusals identify the journal and explain why it remains unchanged.
 - Claim errors name the HEAD file, trunk configuration file or worktree root and the invalid value.

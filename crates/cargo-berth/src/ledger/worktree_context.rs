@@ -610,7 +610,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "invalid worktree administrative locator in {}: ",
+                "invalid worktree administrative locator in {}: \"\"",
                 root.join(".git").display()
             )
         );

@@ -213,7 +213,7 @@ pub(crate) fn update_local_branch(
     let reference = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
     let proposed = proposed.to_string();
     let expected_previous = expected_previous.to_string();
-    let output = command::git_output(
+    let output = command::query(
         repository_root,
         [
             GIT_UPDATE_REF_COMMAND,
@@ -221,13 +221,8 @@ pub(crate) fn update_local_branch(
             &proposed,
             &expected_previous,
         ],
-    )
-    .map_err(GitError::Io)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(error::ref_write_failure(repository_root, &output.stderr))
-    }
+    )?;
+    error::ref_write_result(repository_root, &output)
 }
 
 /// Whether one rename target was proven for a deleted local branch's object tip.
@@ -489,17 +484,13 @@ fn write_retention_ref(
         retention_ref,
         protected_tip,
     ];
-    let output = command::git_output_dynamic_with_hook_execution_policy(
+    let output = command::query_with_policy(
         repository_root,
         &arguments,
         GitHookExecutionPolicy::SuppressedForRetentionRef,
     )
     .map_err(GitError::Io)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(error::ref_write_failure(repository_root, &output.stderr))
-    }
+    error::ref_write_result(repository_root, &output)
 }
 
 /// A ref transaction whose object availability was established before ledger acquisition.
@@ -777,12 +768,8 @@ fn commit_retention_writes(
         write.encode(&mut input);
     }
     input.push_str("commit\n");
-    let output = command::child_output_with_input(child, input.as_bytes()).map_err(GitError::Io)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(error::ref_write_failure(repository_root, &output.stderr))
-    }
+    let output = command::child_reply(child, input.as_bytes()).map_err(GitError::Io)?;
+    error::ref_write_result(repository_root, &output)
 }
 
 /// Retire private references without resolving any object.
@@ -815,18 +802,10 @@ fn apply_transaction_with_policy(
     policy: GitHookExecutionPolicy,
 ) -> Result<(), GitError> {
     let arguments = [GIT_UPDATE_REF_COMMAND.to_owned(), GIT_STDIN_ARG.to_owned()];
-    let output = command::git_output_dynamic_with_hook_execution_policy_and_input(
-        repository_root,
-        &arguments,
-        policy,
-        input.as_bytes(),
-    )
-    .map_err(GitError::Io)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(error::ref_write_failure(repository_root, &output.stderr))
-    }
+    let output =
+        command::query_with_policy_and_input(repository_root, &arguments, policy, input.as_bytes())
+            .map_err(GitError::Io)?;
+    error::ref_write_result(repository_root, &output)
 }
 
 #[cfg(test)]

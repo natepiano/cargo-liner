@@ -19,6 +19,7 @@ use std::sync::mpsc::Receiver;
 use super::child;
 use super::child::ChildProcess;
 use super::command;
+use super::command::GitReply;
 use super::constants::GIT_AMBIGUOUS_OBJECT_SUFFIX;
 use super::constants::GIT_BATCH_CHECK_OBJECT_FORMAT_ARG;
 use super::constants::GIT_CAT_FILE_COMMAND;
@@ -41,6 +42,27 @@ pub(super) enum CommitObjectResolution {
     Missing,
     Ambiguous,
     WrongType { object_type: String },
+}
+
+impl CommitObjectResolution {
+    pub(super) fn required(self, root: &Path, expression: &str) -> Result<GitObjectId, GitError> {
+        match self {
+            Self::Resolved(object_id) => Ok(object_id),
+            Self::Missing => Err(GitError::MissingCommitExpression {
+                root:       root.to_owned(),
+                expression: expression.to_owned(),
+            }),
+            Self::Ambiguous => Err(GitError::AmbiguousCommitExpression {
+                root:       root.to_owned(),
+                expression: expression.to_owned(),
+            }),
+            Self::WrongType { object_type } => Err(GitError::WrongCommitExpressionType {
+                root: root.to_owned(),
+                expression: expression.to_owned(),
+                object_type,
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -262,23 +284,29 @@ impl OperationObjectReader {
                 ],
             )?
             .success()?;
-            let output = reply.output;
-            let source = GitOutputSource::Child(&reply.source);
-            let text = source.text(output.stdout)?;
-            text.lines()
-                .map(|line| {
-                    line.split_once('\0')
-                        .ok_or_else(|| GitError::InvalidBatchObjectLine {
-                            source: source.description(),
-                            line:   line.to_owned(),
-                        })
-                        .and_then(|(branch, upstream)| {
-                            BranchUpstream::from_reference(source, upstream)
-                                .map(|upstream| (branch.to_owned(), upstream))
-                        })
-                })
-                .collect()
+            Self::decode_upstreams(reply)
         })
+    }
+
+    pub(super) fn decode_upstreams(
+        reply: GitReply,
+    ) -> Result<BTreeMap<String, BranchUpstream>, GitError> {
+        let output = reply.output;
+        let source = GitOutputSource::Child(&reply.source);
+        let text = source.text(output.stdout)?;
+        text.lines()
+            .map(|line| {
+                line.split_once('\0')
+                    .ok_or_else(|| GitError::InvalidBatchObjectLine {
+                        source: source.description(),
+                        line:   line.to_owned(),
+                    })
+                    .and_then(|(branch, upstream)| {
+                        BranchUpstream::from_reference(source, upstream)
+                            .map(|upstream| (branch.to_owned(), upstream))
+                    })
+            })
+            .collect()
     }
 
     pub(super) fn resolve(
@@ -313,19 +341,7 @@ impl OperationObjectReader {
     pub(crate) fn commit(&self, expression: &str) -> Result<GitObjectId, GitError> {
         let resolutions = self.resolve(&[expression.to_owned()])?;
         match resolutions.into_iter().next() {
-            Some(CommitObjectResolution::Resolved(object_id)) => Ok(object_id),
-            Some(CommitObjectResolution::Missing) => Err(GitError::MissingCommitExpression {
-                expression: expression.to_owned(),
-            }),
-            Some(CommitObjectResolution::Ambiguous) => Err(GitError::AmbiguousCommitExpression {
-                expression: expression.to_owned(),
-            }),
-            Some(CommitObjectResolution::WrongType { object_type }) => {
-                Err(GitError::WrongCommitExpressionType {
-                    expression: expression.to_owned(),
-                    object_type,
-                })
-            },
+            Some(resolution) => resolution.required(self.root(), expression),
             None => Err(GitError::InvalidBatchObjectCount {
                 root:     self.repository_root.clone(),
                 expected: 1,

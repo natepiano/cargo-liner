@@ -16,10 +16,10 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use super::command::GitReply;
 use super::constants::GIT_LOCK_EXTENSION;
 use super::constants::GIT_LOCK_REFUSAL_PREFIX;
 use super::constants::GIT_LOCK_REFUSAL_SUFFIX;
-use super::constants::GIT_UPDATE_REF_COMMAND;
 #[cfg(target_os = "linux")]
 use super::constants::PROCESS_DESCRIPTORS_DIRECTORY;
 #[cfg(target_os = "linux")]
@@ -35,9 +35,6 @@ use crate::scope::PathCaseError;
 /// Borrow the source until a parse error needs an owned diagnostic.
 #[derive(Clone, Copy)]
 pub(crate) enum GitOutputSource<'a> {
-    #[cfg(test)]
-    /// The subcommand and its working directory.
-    Command(&'static str, &'a Path),
     /// The running child's command description includes its working directory.
     Child(&'a str),
     /// An in-process read implements this Git query without a subprocess.
@@ -60,12 +57,8 @@ impl GitText {
 }
 
 impl GitOutputSource<'_> {
-    pub(crate) fn description(self) -> Box<str> {
+    pub(super) fn description(self) -> Box<str> {
         match self {
-            #[cfg(test)]
-            Self::Command(command, root) => {
-                format!("git {command} at {}", root.display()).into_boxed_str()
-            },
             Self::Child(description) => description.into(),
             Self::InProcess(command, root) => {
                 format!("git {command} at {} (in-process)", root.display()).into_boxed_str()
@@ -200,18 +193,31 @@ pub(crate) enum GitError {
     /// A target-history read completed without identifying its requested tip.
     MissingTargetCommitHistory { source: String, target: String },
     /// No object resolves from a required commit expression.
-    MissingCommitExpression { expression: String },
+    MissingCommitExpression {
+        root:       PathBuf,
+        expression: String,
+    },
     /// More than one object matches a required commit expression.
-    AmbiguousCommitExpression { expression: String },
+    AmbiguousCommitExpression {
+        root:       PathBuf,
+        expression: String,
+    },
     /// A required commit expression resolves to another object type.
     WrongCommitExpressionType {
+        root:        PathBuf,
         expression:  String,
         object_type: String,
     },
     /// One independent Git read ended before returning its typed observation.
-    ConcurrentReadWorkerPanicked { activity: &'static str },
+    ConcurrentReadWorkerPanicked {
+        root:     PathBuf,
+        activity: &'static str,
+    },
     /// One parallel scoped-proof worker ended before returning its typed observation.
-    ScopedPatchWorkerPanicked { activity: &'static str },
+    ScopedPatchWorkerPanicked {
+        root:     PathBuf,
+        activity: &'static str,
+    },
 }
 
 /// Redact Git stderr before applying the byte limit.
@@ -292,6 +298,27 @@ fn redact_git_stderr(stderr: &str) -> Cow<'_, str> {
     Cow::Owned(redacted)
 }
 
+fn lookup_failure(
+    f: &mut Formatter<'_>,
+    root: &Path,
+    expression: &str,
+    reason: impl Display,
+) -> fmt::Result {
+    write!(
+        f,
+        "Commit lookup at {}: expression {expression:?} {reason}",
+        root.display()
+    )
+}
+
+fn worker_panic(f: &mut Formatter<'_>, root: &Path, worker: &str, activity: &str) -> fmt::Result {
+    write!(
+        f,
+        "{worker} worker panicked while attempting to {activity} at {}",
+        root.display()
+    )
+}
+
 impl Display for GitError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -362,27 +389,27 @@ impl Display for GitError {
                     "{source} returned an empty commit history for target {target}"
                 )
             },
-            Self::MissingCommitExpression { expression } => {
-                write!(f, "git commit expression {expression:?} does not resolve")
+            Self::MissingCommitExpression { root, expression } => {
+                lookup_failure(f, root, expression, "does not resolve")
             },
-            Self::AmbiguousCommitExpression { expression } => {
-                write!(f, "git commit expression {expression:?} is ambiguous")
+            Self::AmbiguousCommitExpression { root, expression } => {
+                lookup_failure(f, root, expression, "is ambiguous")
             },
             Self::WrongCommitExpressionType {
+                root,
                 expression,
                 object_type,
-            } => write!(
+            } => lookup_failure(
                 f,
-                "git commit expression {expression:?} resolves to a {object_type} object"
+                root,
+                expression,
+                format_args!("resolves to a {object_type} object"),
             ),
-            Self::ConcurrentReadWorkerPanicked { activity } => {
-                write!(f, "git read worker panicked while attempting to {activity}")
+            Self::ConcurrentReadWorkerPanicked { activity, root } => {
+                worker_panic(f, root, "git read", activity)
             },
-            Self::ScopedPatchWorkerPanicked { activity } => {
-                write!(
-                    f,
-                    "scoped patch worker panicked while attempting to {activity}"
-                )
+            Self::ScopedPatchWorkerPanicked { activity, root } => {
+                worker_panic(f, root, "scoped patch", activity)
             },
         }
     }
@@ -482,8 +509,17 @@ impl Display for GitLockRefusal {
 }
 
 /// Classify only Git's existing-lock refusal, preserving every other command failure.
-pub(super) fn ref_write_failure(repository_root: &Path, stderr: &[u8]) -> GitError {
-    let diagnostic = String::from_utf8_lossy(stderr).trim().to_owned();
+pub(super) fn ref_write_result(repository_root: &Path, reply: &GitReply) -> Result<(), GitError> {
+    if reply.output.status.success() {
+        return Ok(());
+    }
+    Err(ref_write_failure(repository_root, reply))
+}
+
+fn ref_write_failure(repository_root: &Path, reply: &GitReply) -> GitError {
+    let diagnostic = String::from_utf8_lossy(&reply.output.stderr)
+        .trim()
+        .to_owned();
     // Git quotes the pathname as a whole, so apostrophes within it are preserved.
     let lock_path = diagnostic
         .split_once(GIT_LOCK_REFUSAL_PREFIX)
@@ -509,10 +545,7 @@ pub(super) fn ref_write_failure(repository_root: &Path, stderr: &[u8]) -> GitErr
         }));
     }
     GitError::CommandFailed {
-        command: format!(
-            "git {GIT_UPDATE_REF_COMMAND} at {}",
-            repository_root.display()
-        ),
+        command: reply.source.clone(),
         stderr:  diagnostic,
     }
 }
@@ -603,12 +636,31 @@ mod tests {
     use super::GitError;
     use super::GitLockHolders;
     use super::GitOutputSource;
+    use super::Path;
     #[cfg(target_os = "linux")]
     use super::inspect_git_lock_holders;
     use crate::drift::DriftOutcome;
     use crate::git::RetentionMaintenance;
     use crate::output::CommandVerb;
     use crate::output::PostToolUseRendering;
+
+    #[test]
+    fn worker_and_write_errors_name_the_repository() -> Result<(), Box<dyn std::error::Error>> {
+        let error = GitError::ConcurrentReadWorkerPanicked {
+            root:     "/repo".into(),
+            activity: "read target commit history",
+        };
+        assert_eq!(
+            error.to_string(),
+            "git read worker panicked while attempting to read target commit history at /repo"
+        );
+        let error = super::ref_write_failure(
+            Path::new("/repo"),
+            &crate::git::command_fixture(Path::new("/repo"), "update-ref", 1, b"", b"refused")?,
+        );
+        assert_eq!(error.to_string(), "git update-ref at /repo failed: refused");
+        Ok(())
+    }
 
     #[test]
     fn malformed_fields_name_the_git_query_and_directory() -> Result<(), Box<dyn std::error::Error>>
@@ -619,7 +671,7 @@ mod tests {
         let cause = String::from_utf8(bytes.clone())
             .err()
             .ok_or("expected invalid UTF-8")?;
-        let error = GitOutputSource::Command("symbolic-ref", root)
+        let error = GitOutputSource::Child(&format!("git symbolic-ref at {}", root.display()))
             .text(bytes)
             .err()
             .ok_or("expected invalid reference bytes")?;
@@ -630,7 +682,7 @@ mod tests {
                 root.display()
             )
         );
-        let error = GitOutputSource::Command("rev-list", root)
+        let error = GitOutputSource::Child(&format!("git rev-list at {}", root.display()))
             .commits(b"bad-id\n".to_vec())
             .err()
             .ok_or("expected an invalid commit")?;
@@ -641,7 +693,7 @@ mod tests {
                 root.display()
             )
         );
-        let error = GitOutputSource::Command("diff", root)
+        let error = GitOutputSource::Child(&format!("git diff at {}", root.display()))
             .path("../outside")
             .err()
             .ok_or("expected an invalid path")?;
@@ -903,9 +955,16 @@ mod tests {
         let lock = scratch.path().join("packed-refs.lock");
         std::fs::write(&lock, b"")?;
         let diagnostic = format!("Unable to create '{}': File exists", lock.display());
-        let GitError::LockRefused(refusal) =
-            super::ref_write_failure(scratch.path(), diagnostic.as_bytes())
-        else {
+        let GitError::LockRefused(refusal) = super::ref_write_failure(
+            scratch.path(),
+            &crate::git::command_fixture(
+                scratch.path(),
+                "update-ref",
+                1,
+                b"",
+                diagnostic.as_bytes(),
+            )?,
+        ) else {
             return Err("expected a typed refusal".into());
         };
         let notice = refusal.maintenance_notice();
