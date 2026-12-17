@@ -262,7 +262,7 @@ The accepted values are `subtle`, `clear`, and `strong`.
 `strong` also adds bold to the matched text.
 The default is `clear`.
 
-`config_watch.rs` watches the configuration directory on a background thread.
+The `config_watch` module watches the configuration on a background thread.
 It reads and parses `config.toml` after a file change.
 It retains the directory watch across atomic file replacements.
 The reader sends a checked emphasis through a channel.
@@ -277,3 +277,15 @@ The reader owns the parse status.
 A save failure keeps its separate notice until a save succeeds.
 The application stops and joins the reader before it releases the configuration directory.
 Other configuration sections retain their existing application rules.
+
+#### In-place writes in watcher tests
+
+On macOS, truncation can wake the watcher before the next write.
+The watcher reads an empty file as the default emphasis, `clear`.
+In `render/word_click_tests.rs`, `overwrite_emphasis` makes one `FileExt::write_at` call without truncating the file.
+It rejects a change in byte length and reports a short write as an error.
+
+The replacement test writes and expects the next value in `EMPHASIS_CYCLE` after the last atomic replacement.
+The cycle alternates between `strong` and `subtle`, which have the same byte length.
+The symlink test writes `strong` after the target returns with `subtle`.
+Both tests reject an update with the default emphasis.
