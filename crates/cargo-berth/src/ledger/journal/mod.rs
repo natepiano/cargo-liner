@@ -2969,6 +2969,8 @@ impl Journal {
         &self,
         prepared: &PreparedJournalAppend,
     ) -> Result<SessionJournalAppend, JournalAppendError> {
+        #[cfg(test)]
+        super::handle::tests::check_before_append(&self.path);
         let EncodedJournalAppend::Records { bytes, generation } = &prepared.0 else {
             return Ok(SessionJournalAppend::Empty);
         };

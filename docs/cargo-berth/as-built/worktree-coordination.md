@@ -646,9 +646,9 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - No domain-state `Option<T>` at a boundary. A state that could be absent is a named variant, named for what it means rather than for what a failure claimed.
 - The frozen front-end corpus is never shrunk to satisfy a coverage assertion, and its coverage is an asserted partition, never a count.
 
-## Known limits
+If a reconciliation batch breaks reservation replay, cargo-berth protects each new HEAD from the batch before the append. It keeps all existing references.
 
-If either reservation replay fails, reconciliation can append the batch without checking recorded HEAD references. A new HEAD in that batch can lack protection.
+## Known limits
 
 During deletion, gix reads `packed-refs` before it acquires the lock and can overwrite a concurrent change.
 

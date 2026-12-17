@@ -901,6 +901,32 @@ mod tests {
     use crate::reconcile::ReconcileError;
 
     #[test]
+    fn gate_protects_batch_heads_before_a_failed_replay_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        super::Ledger::check_failed_batch_heads(|root, tip| {
+            let repository = super::RepositorySnapshot::discover(root)?;
+            let config = super::BerthConfig::default();
+            let target = config.repository_trunk()?;
+            let purpose = super::GatePurpose::Hook {
+                phase:             super::ReferenceTransactionPhase::Prepared,
+                issuing_directory: root.to_owned(),
+            };
+            let result = super::evaluate_updates::<()>(&repository, &config, &purpose, |_, _| {
+                Ok(super::ProposedTargetMove {
+                    target:   target.clone(),
+                    previous: super::PreviousTargetTip::Absent,
+                    proposed: tip.clone(),
+                })
+            });
+            assert!(matches!(
+                result,
+                Err(GateError::Reconciliation(ReconcileError::Replay(_)))
+            ));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn empty_forced_integration_holds_name_the_reservation() {
         let reservation = ReservationId::new();
         let result = skipped_holds(reservation, &[]).map_err(GateError::from);

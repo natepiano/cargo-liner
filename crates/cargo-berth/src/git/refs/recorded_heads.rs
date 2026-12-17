@@ -196,10 +196,36 @@ pub(crate) fn protect_claim(root: &Path, operation: &JournalOperation) -> Result
     {
         let (ClaimHeadSnapshot::Branch { head, .. } | ClaimHeadSnapshot::Detached { head }) =
             head_snapshot;
-        let reference = name(*reservation_id, head.as_ref());
-        let tip: &GitObjectId = head.as_ref();
-        edit_heads(root, &[(&reference, Some(tip))])
-            .map_err(|error| write_error(root, reference, error))?;
+        protect_head(root, *reservation_id, head.as_ref())?;
+    }
+    Ok(())
+}
+
+fn protect_head(root: &Path, id: ReservationId, tip: &GitObjectId) -> Result<(), LedgerError> {
+    let reference = name(id, tip);
+    edit_heads(root, &[(&reference, Some(tip))])
+        .map_err(|error| write_error(root, reference, error))
+}
+
+/// Replay stopped before it could identify all the new tips. Keep every existing ref.
+pub(crate) fn protect_batch_heads(
+    root: &Path,
+    events: &[crate::ledger::JournalEvent],
+) -> Result<(), LedgerError> {
+    for event in events {
+        match &event.operation {
+            JournalOperation::HolderMergeExtentObserved {
+                extent,
+                reservations,
+            } => {
+                if let Some(key) = extent.last_observed_key() {
+                    for observed in reservations.as_slice() {
+                        protect_head(root, observed.reservation_id, &key.head)?;
+                    }
+                }
+            },
+            operation => protect_claim(root, operation)?,
+        }
     }
     Ok(())
 }

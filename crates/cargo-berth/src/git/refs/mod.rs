@@ -17,6 +17,7 @@ use std::process::Stdio;
 
 pub(crate) use recorded_heads::RetireHeads;
 pub(crate) use recorded_heads::capture_head_warnings;
+pub(crate) use recorded_heads::protect_batch_heads;
 pub(crate) use recorded_heads::protect_claim;
 pub(crate) use recorded_heads::release as release_recorded_heads;
 

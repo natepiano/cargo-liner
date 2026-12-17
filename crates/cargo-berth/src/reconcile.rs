@@ -6670,6 +6670,16 @@ mod tests {
     const SUCCESSOR_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f";
 
     #[test]
+    fn reconciliation_protects_batch_heads_before_a_failed_replay_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        crate::ledger::Ledger::check_failed_batch_heads(|root, _| {
+            let result = super::reconcile(root, super::RecoveredBypassReporting::Defer);
+            assert!(matches!(result, Err(super::ReconcileError::Replay(_))));
+            Ok(())
+        })
+    }
+
+    #[test]
     fn a_checkpoint_release_keeps_shared_phase_reservations_active()
     -> Result<(), Box<dyn std::error::Error>> {
         assert_shared_checkpoint_preserves_siblings(2)

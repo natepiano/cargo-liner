@@ -537,9 +537,11 @@ impl<Rejection, Action> PreparedReconciliationValidation<Rejection, Action> {
 
 /// Encoded reconciliation records and their replay bound to the source generation.
 struct PreparedReconciliationAppend {
-    records:         PreparedJournalAppend,
-    session_mapping: PreparedSessionMappingPublication,
-    replay:          JournalReplay,
+    // Only a failed replay needs the original events under the lock.
+    unreplayed_events: Vec<JournalEvent>,
+    records:           PreparedJournalAppend,
+    session_mapping:   PreparedSessionMappingPublication,
+    replay:            JournalReplay,
 }
 
 impl PreparedReconciliationAppend {
@@ -550,6 +552,8 @@ impl PreparedReconciliationAppend {
         cover_actors: &HashMap<ReservationId, CoverClaimActor>,
         ledger_directory: &Path,
     ) -> Result<Self, LedgerTransactionError> {
+        #[cfg(test)]
+        let operations = tests::inject_replay_failure(operations);
         let mut generation = replay.generation;
         let mut events = Vec::with_capacity(operations.len());
         let ordering_graph = OnceCell::new();
@@ -599,6 +603,11 @@ impl PreparedReconciliationAppend {
                 ledger_directory,
                 &events,
             ),
+            unreplayed_events: if replay.reservations.is_err() {
+                events
+            } else {
+                Vec::new()
+            },
             replay,
         })
     }
@@ -1940,7 +1949,11 @@ impl LedgerTransaction {
             (Ok(before), Ok(after)) => {
                 git::RetireHeads::prepare(&self.repository_root, before, after)?
             },
-            _ => git::RetireHeads::default(),
+            (Ok(_), Err(_)) => {
+                git::protect_batch_heads(&self.repository_root, &batch.unreplayed_events)?;
+                git::RetireHeads::default()
+            },
+            (Err(_), _) => git::RetireHeads::default(),
         };
         let append = self
             .journal
@@ -2420,7 +2433,7 @@ impl Ledger {
     clippy::panic,
     reason = "tests should panic on unexpected values"
 )]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     use std::fs::TryLockError;
     use std::path::Path;
@@ -2482,6 +2495,115 @@ mod tests {
     use crate::reservation::ReservationLifecycle;
     use crate::reservation::ReservationRunStatus;
     use crate::session::PreparedSessionMappingPublication;
+
+    thread_local! {
+        static EXTRA_OPERATIONS: std::cell::RefCell<Vec<JournalOperation>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        static EXPECTED_HEADS: std::cell::RefCell<Vec<(String, GitObjectId)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn inject_replay_failure(
+        mut operations: Vec<JournalOperation>,
+    ) -> Vec<JournalOperation> {
+        operations.extend(EXTRA_OPERATIONS.take());
+        operations
+    }
+
+    pub(in crate::ledger) fn check_before_append(path: &Path) {
+        let heads = EXPECTED_HEADS.take();
+        if heads.is_empty() {
+            return;
+        }
+        assert!(
+            fs::read(path)
+                .expect("read the journal before append")
+                .is_empty()
+        );
+        let root = path.ancestors().nth(3).expect("repository root");
+        for (reference, tip) in heads {
+            assert_eq!(
+                git::reference_lookup(root, &reference).expect("read the recorded HEAD"),
+                ReferenceLookup::Present(tip)
+            );
+        }
+    }
+
+    impl Ledger {
+        // Add a bad operation after the caller accepts the initial replay.
+        pub(crate) fn check_failed_batch_heads(
+            run: impl FnOnce(&Path, &GitObjectId) -> Result<(), Box<dyn std::error::Error>>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            let repository = test_support::scratch_repository();
+            let root = repository.path();
+            let tip = test_support::claim_base(root);
+            let rename = fixture_git_command()
+                .args(["branch", "-M", "main"])
+                .current_dir(root)
+                .bounded_output()?;
+            assert!(rename.status.success(), "{rename:?}");
+            Self::initialize(root)?;
+            let ledger = Self::open(root)?;
+            let claim = ReservationId::new();
+            let first = ReservationId::new();
+            let second = ReservationId::new();
+            let observed = |reservation_id| ObservedReservation {
+                reservation_id,
+                run_status: ReservationRunStatus::Editing,
+            };
+            let mut reservations = crate::ledger::ObservedReservationSet::from(observed(first));
+            reservations.push(observed(second));
+            let operations = vec![
+                JournalOperation::Renew {
+                    reservation_id: ReservationId::new(),
+                },
+                ordering_claim(root, claim, TestClaimOrdering::Unordered),
+                JournalOperation::HolderMergeExtentObserved {
+                    extent: MergeExtent::derived(
+                        MergeExtentKey {
+                            head: tip.clone(),
+                            ..empty_merge_extent_key()
+                        },
+                        Vec::new(),
+                    ),
+                    reservations,
+                },
+            ];
+            let reference = |id| format!("refs/cargo-berth/heads/{id}/{tip}");
+            let retained = reference(ReservationId::new());
+            let old = fixture_git_command()
+                .args(["update-ref", &retained, &tip.to_string()])
+                .current_dir(root)
+                .bounded_output()?;
+            assert!(old.status.success(), "{old:?}");
+            let mut heads = vec![(retained.clone(), tip.clone())];
+            for id in [claim, first, second] {
+                assert_eq!(
+                    git::reference_lookup(root, &reference(id))?,
+                    ReferenceLookup::Missing
+                );
+                heads.push((reference(id), tip.clone()));
+            }
+            EXPECTED_HEADS.set(heads);
+            EXTRA_OPERATIONS.set(operations);
+            run(root, &tip)?;
+            assert!(
+                EXPECTED_HEADS.take().is_empty(),
+                "the caller must reach the journal append"
+            );
+            assert!(ledger.journal_events_for_test()?.len() >= 3);
+            assert!(
+                Journal::replay_read_only(ledger.journal_path())?
+                    .reservations
+                    .is_err()
+            );
+            assert_eq!(
+                git::reference_lookup(root, &retained)?,
+                ReferenceLookup::Present(tip)
+            );
+            Ok(())
+        }
+    }
 
     #[test]
     fn session_publication_keeps_the_original_operation() -> Result<(), Box<dyn std::error::Error>>
