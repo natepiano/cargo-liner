@@ -77,34 +77,69 @@ An append advances the transaction's replay instead of replaying the journal aga
 
 ### The replay checkpoint
 
-The journal is the source of truth. The gate uses `ReplayCheckpoint::replay_journal` in `ledger/replay_checkpoint.rs` to resume from the last valid checkpoint.
-The checkpoint contains a header and seven JSON parts. The reader checks these facts before it accepts a checkpoint.
+The journal is the source of truth. The checkpoint and projection are disposable caches.
+Deleting a valid checkpoint leaves the result unchanged. If the next full replay publishes a replacement, deletion costs one replay from byte 0.
+`ledger/replay_checkpoint.rs` stores the state of `JournalReplay` through `end_offset` in `replay-checkpoint.json`.
+That offset follows the newline of the last complete record in the checkpoint. The gate decodes only records after that offset.
 
-1. The header matches the fold format and repository ID.
-2. The journal device and inode match the header.
-3. The journal contains at least `end_offset` bytes.
-4. All seven part lengths are positive and account for the file length with the header.
-5. The FNV-1a digest of the last complete record, including its newline, matches the header.
-6. The required parts decode and the replay offset matches the header.
+Both mutation preparation and lock-free reads can resume from the checkpoint.
+`Ledger::prepare_mutation_from_replay` uses `prepare_journal` when it has no retained preparation.
+It checks the prepared state under the mutation lock and uses `Journal::advance_repairing_tail` to repair any incomplete tail.
+`Ledger::read_validated_journal` calls `prepare_journal` without the mutation lock.
+Both paths use `ReplayCheckpoint::replay_journal`.
+Edit checks use `with_validated_reservation_facts` and `prepare_reservation_read`.
+`ReplayCheckpoint::deferred_edit_start` can load only the required parts and defer the rest.
 
-The gate reads only the tail after the checkpoint. A missing, stale or unreadable checkpoint forces replay from byte zero.
+The first JSON line contains a `CheckpointHeader`. Seven more JSON lines store the replay parts.
+`ReplayCheckpoint::load` calls `open_parts` to check the header before decoding the larger body.
+
+1. The reader opens the file and decodes the first line.
+2. `fold_format_version` matches this build's `FOLD_FORMAT_VERSION`.
+3. `repo_instance_id` matches this ledger.
+4. The journal device and inode match the header. A replacement file with identical bytes fails this check.
+5. The journal contains at least `end_offset` bytes.
+6. The header length and the seven positive lengths in `part_lengths` sum to the checkpoint file length.
+7. The FNV-1a digest of bytes in `[last_record_offset, end_offset)`, including the newline, matches `last_record_digest`.
+8. The replay core has the same `end_offset` as the header. A full replay decodes all seven parts.
+
+A missing checkpoint or a failed check causes replay from byte 0. The checkpoint failure alone does not fail replay.
+The body decoder checks individual values and scoped patch retention limits.
+Only `apply` enforces all rules across records. The header checks reject a checkpoint from another journal.
+`RetainedReservationSet` omits `facts.acting_head_containment` from serialization.
+Every replay starts with `ForeignProtectionPolicy::FullProtection`. Callers can narrow protection after replay.
+
 For tails of at least 16 MiB, up to eight workers decode complete records in batches of about 256 KiB.
 Each worker can queue three batches. A separate worker computes the fingerprint over the complete bytes.
 The caller applies events in journal order and reports the first invalid record with its original line number.
 Both paths use the same schema checks and reservation rules. Replay excludes the incomplete final record.
 
-A replay can refresh the checkpoint after 256 KiB or 256 records. The first write after a full replay has no size budget.
-Later refreshes must fit the budget of eight bytes per appended byte.
+A replay measures growth from the loaded checkpoint or byte 0.
+It can refresh the checkpoint after `REPLAY_CHECKPOINT_INTERVAL_BYTES` (256 KiB) or `REPLAY_CHECKPOINT_INTERVAL_RECORDS` (256 records).
+Both mutation preparation and lock-free reads can refresh it. Advancing an append alone does not refresh it.
+The first write after a full replay has no size budget. Later refreshes must fit the budget of eight bytes per appended byte.
 The writer takes a nonblocking journal lock and checks the journal identity and published header again.
-It publishes a temporary file by rename. A failed write leaves the replay result intact.
-Projection repair and reinitialization remove the checkpoint. Compaction prepares a checkpoint for the replacement journal.
+It creates and locks `replay-checkpoint.json.<uuid v7>.tmp`, then calls `File::write_all`.
+It renames the temporary file into place without `fsync`. Concurrent readers cannot open a partial write at the published path.
+After a crash, readers ignore an abandoned temporary file. A partial published file fails validation and triggers a rebuild.
+If publication fails, the writer attempts to remove the temporary file. The replay result remains valid.
+
+`init --repair-projection` replays from byte 0 without using the checkpoint.
+It validates the preparation under the mutation lock, removes the checkpoint and publishes the repaired projection.
+`init --reinitialize-after-review` removes the checkpoint before replacing the journal with an empty file.
+Compaction attempts to store a checkpoint for the compacted file. If available, it publishes that checkpoint before renaming the compacted journal into place.
+The next replay can resume from that checkpoint. A copied ledger has a different journal identity.
+Its first full replay starts at byte 0 and can write a checkpoint for the copy.
 
 The gate reports times in microseconds on deadline refusals. Set `CARGO_BERTH_GATE_TIMINGS=1` to print times after a decision.
 `JournalReplay` includes `CheckpointLoad`, `JournalRead` and `RecordDecode`. The last measurement includes event application and fingerprint calculation.
 Run `python3 crates/cargo-berth/scripts/gate-load.py target/release/cargo-berth` on Linux after a release build.
 The script measures three gates with a checkpoint and three without one in a temporary repository.
 
-Only the last checkpointed record is compared with the journal. An edit to, or corruption of, an earlier record inside the checkpointed prefix is not detected until the checkpoint is deleted or fails a header check, and until then the replay's fingerprint continues from the checkpointed fingerprint instead of covering the edited bytes, so the projection's fingerprint check does not see the edit either. A periodic rewrite resumes from the checkpoint it loaded and does not re-read the prefix; `init --repair-projection` forces a replay from byte 0.
+The reader compares only the last checkpointed record with the journal.
+An earlier edit or corruption can escape detection until the reader discards the checkpoint.
+The replay continues the saved fingerprint, so the projection fingerprint check also misses that change.
+A periodic refresh resumes from the loaded checkpoint without reading the entire prefix again.
+Use `init --repair-projection` to force replay from byte 0.
 
 ### Journal compaction
 
