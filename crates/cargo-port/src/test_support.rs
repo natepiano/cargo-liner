@@ -10,6 +10,7 @@ use std::alloc::Layout;
 use std::alloc::System;
 use std::cell::Cell;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -108,6 +109,20 @@ fn install_git_seed(dir: &Path, branch: &str) {
         git_dir.join("config"),
         format!("[core]\nrepositoryformatversion = 0\nbare = false\nfilemode = {}\nlogallrefupdates = true\n", cfg!(unix)),
     ).expect("fixture configuration");
+}
+
+/// Stop Git discovery at the temporary directory, even when a test resolves symlinks.
+pub(crate) fn git_ceiling(directory: &Path) -> &'static Path {
+    static TEMP_DIR: OnceLock<PathBuf> = OnceLock::new();
+    static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
+    let temp = TEMP_DIR.get_or_init(std::env::temp_dir);
+    if directory.starts_with(temp) {
+        return temp;
+    }
+    RESOLVED.get_or_init(|| {
+        temp.canonicalize()
+            .expect("resolve the temporary directory")
+    })
 }
 
 pub(crate) fn git_binary() -> &'static str {
