@@ -641,7 +641,8 @@ fn merge_result_paths(
             result_tree.to_string(),
             GIT_PATHSPEC_SEPARATOR.to_owned(),
         ];
-        let diff_output = command::git_output_dynamic(repository_root, &diff_arguments)?;
+        let diff_output =
+            command::git_output_dynamic(repository_root, &diff_arguments).map_err(GitError::Io)?;
         if !diff_output.status.success() {
             return Err(GitError::CommandFailed {
                 command: GIT_DIFF_COMMAND,
@@ -775,7 +776,8 @@ impl MergeTreeProcess {
             MergeTreeMessages::Include => "--messages",
         };
         let child = command::spawn_with_piped_output(
-            command::git_command(root)?
+            command::git_command(root)
+                .map_err(GitError::Io)?
                 .args([
                     GIT_MERGE_TREE_COMMAND,
                     GIT_WRITE_TREE_ARG,
@@ -785,7 +787,8 @@ impl MergeTreeProcess {
                     GIT_STDIN_ARG,
                 ])
                 .stdin(Stdio::piped()),
-        )?;
+        )
+        .map_err(GitError::Io)?;
         Self::start(child, messages)
     }
 
@@ -794,7 +797,7 @@ impl MergeTreeProcess {
         let (Some(mut input), Some(output), Some(diagnostics)) =
             (pipes.stdin.take(), pipes.stdout.take(), pipes.stderr.take())
         else {
-            return Err(io::Error::other("git merge-tree omitted a piped stream").into());
+            return Err(child.git_error(io::Error::other("missing pipe for the batch reader")));
         };
         let (requests, pending) = mpsc::channel::<String>();
         let (completed, responses) = mpsc::channel();
@@ -813,12 +816,13 @@ impl MergeTreeProcess {
                         break;
                     }
                 }
-            })?;
+            })
+            .map_err(|error| child.git_error(error))?;
         Ok(Self {
-            child,
             requests,
             responses,
-            diagnostics: child::drain(Some(diagnostics))?,
+            diagnostics: child::drain(Some(diagnostics)).map_err(|error| child.git_error(error))?,
+            child,
         })
     }
 
@@ -829,7 +833,7 @@ impl MergeTreeProcess {
     ) -> Result<MergeTreeReply, GitError> {
         let deadline = ChildDeadline::new(
             self.child.command(),
-            "merge-tree batch reply",
+            "batch reply",
             child::GIT_COMMAND_DEADLINE,
         );
         let response = self
@@ -845,9 +849,17 @@ impl MergeTreeProcess {
                     io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
                 ) =>
             {
-                let status = self.child.wait(child::GIT_COMMAND_DEADLINE)?;
+                let status = self
+                    .child
+                    .wait(child::GIT_COMMAND_DEADLINE)
+                    .map_err(|error| self.child.git_error(error))?;
                 self.child.stop();
-                let diagnostics = self.diagnostics.recv().map_err(io::Error::other)??;
+                let diagnostics = self
+                    .diagnostics
+                    .recv()
+                    .map_err(io::Error::other)
+                    .flatten()
+                    .map_err(|error| self.child.git_error(error))?;
                 let stderr = String::from_utf8_lossy(&diagnostics);
                 let stderr = stderr.trim();
                 return Err(GitError::CommandFailed {
@@ -861,13 +873,17 @@ impl MergeTreeProcess {
             },
             Err(error) => {
                 self.child.stop();
-                return Err(error.into());
+                return Err(self.child.git_error(error));
             },
         };
         let status = match records.status.as_slice() {
             b"1" => MergeTreeStatus::Clean,
             b"0" => MergeTreeStatus::Conflicted,
-            _ => return Err(io::Error::other("invalid merge-tree batch status").into()),
+            _ => {
+                return Err(self
+                    .child
+                    .git_error(io::Error::other("invalid batch status")));
+            },
         };
         let tree = String::from_utf8(records.tree)
             .map_err(GitError::InvalidOutput)?
@@ -965,7 +981,7 @@ pub(crate) fn newly_reachable_commits(
         proposed.to_string(),
         format!("{GIT_EXCLUDE_REVISION_PREFIX}{previous}"),
     ];
-    let output = command::git_output_dynamic(repository_root, &arguments)?;
+    let output = command::git_output_dynamic(repository_root, &arguments).map_err(GitError::Io)?;
     if !output.status.success() {
         return Err(GitError::CommandFailed {
             command: GIT_REV_LIST_COMMAND,
@@ -985,7 +1001,7 @@ pub(crate) fn reachable_commits(
     proposed: &GitObjectId,
 ) -> Result<Vec<GitObjectId>, GitError> {
     let arguments = vec![GIT_REV_LIST_COMMAND.to_owned(), proposed.to_string()];
-    let output = command::git_output_dynamic(repository_root, &arguments)?;
+    let output = command::git_output_dynamic(repository_root, &arguments).map_err(GitError::Io)?;
     if !output.status.success() {
         return Err(GitError::CommandFailed {
             command: GIT_REV_LIST_COMMAND,
@@ -1057,7 +1073,8 @@ pub(crate) fn reachability(
         repository_root,
         &ancestor.to_string(),
         &descendant.to_string(),
-    )?;
+    )
+    .map_err(GitError::Io)?;
     if output.status.success() {
         Ok(Reachability::Ancestor)
     } else if output.status.code() == Some(GIT_NOT_ANCESTOR_EXIT_CODE) {
@@ -1640,6 +1657,7 @@ pub(crate) enum ProtectedTipSuccessorHeadClassification {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::path::Path;
     use std::process::Command;
     use std::process::Stdio;
@@ -1665,6 +1683,37 @@ mod tests {
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
+
+    #[test]
+    fn invalid_batch_status_names_the_merge_tree_directory() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        let git = directory.path().join("git");
+        std::fs::write(
+            &git,
+            "#!/bin/sh\nread -r request\nprintf 'bad\\000tree\\000\\000'\n",
+        )?;
+        std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755))?;
+        let child = command::spawn_with_piped_output(
+            command::git_command(directory.path())?
+                .env("PATH", directory.path())
+                .args(["merge-tree", "--stdin"])
+                .stdin(Stdio::piped()),
+        )?;
+        let mut process = MergeTreeProcess::start(child, MergeTreeMessages::Omit)?;
+        let object = UNAVAILABLE_OBJECT_ID.parse()?;
+        let error = process
+            .merge(&object, &object)
+            .err()
+            .ok_or("expected invalid batch status")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot run git merge-tree at {}: invalid batch status",
+                directory.path().display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn silent_merge_tree_failure_names_the_exit_status_in_both_modes() -> FixtureResult {

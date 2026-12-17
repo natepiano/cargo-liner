@@ -28,7 +28,6 @@ pub(crate) enum CheckpointEvidenceStep {
     MergeConflicts,
     MergeHistory,
     MergeReplay,
-    PathCase,
     PathScope,
     RecoveryCommand,
     TargetBranch,
@@ -40,7 +39,7 @@ pub(crate) enum CheckpointEvidenceStep {
 /// The failed operation, its input, and the reason it failed.
 #[derive(Debug)]
 pub(crate) struct CheckpointEvidence {
-    pub(crate) step:       CheckpointEvidenceStep,
+    pub(crate) step:       Option<CheckpointEvidenceStep>,
     pub(crate) opening:    String,
     pub(crate) diagnostic: String,
 }
@@ -60,7 +59,6 @@ impl CheckpointEvidenceStep {
             Self::MergeConflicts => "verify merge conflict paths for",
             Self::MergeHistory => "read the merge history of",
             Self::MergeReplay => "replay merge",
-            Self::PathCase => "read the path case policy in",
             Self::PathScope => "read the reservation scope for path",
             Self::RecoveryCommand => "render the recovery command for path",
             Self::TargetBranch => "verify the checkpoint against target branch",
@@ -76,7 +74,7 @@ impl CheckpointEvidenceStep {
         diagnostic: impl Display,
     ) -> CheckpointRefusal {
         CheckpointRefusal::UnavailableEvidence(CheckpointEvidence {
-            step:       self,
+            step:       Some(self),
             opening:    format!("Cannot {} {subject}", self.action()),
             diagnostic: diagnostic.to_string(),
         })
@@ -94,10 +92,7 @@ impl CheckpointEvidenceStep {
                 subject,
                 git_exit_diagnostic(command, output.status, &output.stderr),
             )),
-            Err(error) => Err(self.refusal(
-                subject,
-                format_args!("could not run git {command}: {error}"),
-            )),
+            Err(error) => Err(self.refusal(subject, error)),
         }
     }
 }
@@ -105,7 +100,7 @@ impl CheckpointEvidenceStep {
 impl CheckpointRefusal {
     pub(crate) fn path_case(error: &PathCaseError) -> Self {
         Self::UnavailableEvidence(CheckpointEvidence {
-            step:       CheckpointEvidenceStep::PathCase,
+            step:       None,
             opening:    error.opening().to_string(),
             diagnostic: error.cause().to_string(),
         })
@@ -141,6 +136,30 @@ mod tests {
     use std::process::ExitStatus;
 
     use super::git_exit_diagnostic;
+
+    #[test]
+    fn ancestry_refusal_names_the_command_once() -> Result<(), Box<dyn std::error::Error>> {
+        let missing = tempfile::tempdir()?.path().join("removed");
+        let output =
+            crate::git::command::git_output(&missing, ["merge-base", "--is-ancestor", "A", "B"]);
+        let Err(super::CheckpointRefusal::UnavailableEvidence(evidence)) =
+            super::CheckpointEvidenceStep::Ancestry.git_output(
+                "A and B",
+                "merge-base --is-ancestor",
+                output,
+            )
+        else {
+            return Err("expected unavailable evidence".into());
+        };
+        assert_eq!(
+            evidence.to_string(),
+            format!(
+                "Cannot verify the ancestry of A and B: Cannot run git merge-base at {}: No such file or directory (os error 2)",
+                missing.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn git_exit_diagnostic_bounds_rendered_stderr_at_a_character_boundary() {

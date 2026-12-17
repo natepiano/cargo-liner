@@ -18,6 +18,27 @@ pub(super) const REPLAY_CHECKPOINT_FILE_NAME: &str = "replay-checkpoint.json";
 pub(super) const REPO_INSTANCE_ID_FILE_NAME: &str = "repo-instance-id";
 pub(super) const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 
+// file operations
+pub(super) const ACQUIRE_LEDGER_MUTATION_LOCK: &str = "acquire the ledger mutation lock";
+pub(super) const CREATE_JOURNAL: &str = "create the journal";
+pub(super) const CREATE_TEMPORARY_PROJECTION: &str = "create the temporary projection";
+pub(super) const INSPECT_JOURNAL: &str = "inspect the journal";
+pub(super) const OPEN_JOURNAL: &str = "open the journal";
+pub(super) const OPEN_LEDGER_MUTATION_LOCK: &str = "open the ledger mutation lock";
+pub(super) const OPEN_LOCK_ACQUISITION_LOG: &str = "open the lock acquisition log";
+pub(super) const OPEN_LOCK_WAIT_LOG: &str = "open the lock wait log";
+pub(super) const READ_JOURNAL: &str = "read the journal";
+pub(super) const READ_PROJECTION: &str = "read the projection";
+pub(super) const REPLACE_PROJECTION: &str = "replace the projection";
+pub(super) const SEEK_JOURNAL: &str = "seek in the journal";
+pub(super) const START_WAITER_LEDGER_MUTATION_LOCK: &str =
+    "start the waiter for the ledger mutation lock";
+pub(super) const SYNC_JOURNAL: &str = "sync the journal";
+pub(super) const TRUNCATE_JOURNAL: &str = "truncate the journal";
+pub(super) const WRITE_LOCK_ACQUISITION_LOG: &str = "write the lock acquisition log";
+pub(super) const WRITE_LOCK_WAIT_LOG: &str = "write the lock wait log";
+pub(super) const WRITE_TEMPORARY_PROJECTION: &str = "write the temporary projection";
+
 // git reference validation
 pub(super) const DELETE_CONTROL_BYTE: u8 = 0x7f;
 

@@ -32,14 +32,21 @@ use super::FileOperationError;
 use super::compaction::SupersededExtents;
 use super::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use super::constants::COORDINATION_RUN_ENVIRONMENT;
+use super::constants::CREATE_JOURNAL;
 use super::constants::CURRENT_SCHEMA_VERSION;
 use super::constants::DELETE_CONTROL_BYTE;
 use super::constants::GIT_COMMON_DIRECTORY_ENVIRONMENT;
 use super::constants::GIT_DIRECTORY_ENVIRONMENT;
 use super::constants::HARNESS_SESSION_ENVIRONMENT;
+use super::constants::INSPECT_JOURNAL;
 use super::constants::MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES;
 use super::constants::MAXIMUM_JOURNAL_RECORD_BYTES;
 use super::constants::MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES;
+use super::constants::OPEN_JOURNAL;
+use super::constants::READ_JOURNAL;
+use super::constants::SEEK_JOURNAL;
+use super::constants::SYNC_JOURNAL;
+use super::constants::TRUNCATE_JOURNAL;
 use super::error::LedgerError;
 use super::history::FinishedHistory;
 #[cfg(test)]
@@ -958,10 +965,10 @@ pub(crate) fn read_session_journal(
     mut apply: impl FnMut(JournalEvent),
 ) -> Result<SessionJournalPosition, JournalError> {
     let path = &directory.join(super::constants::JOURNAL_FILE_NAME);
-    let mut journal = File::open(path).map_err(FileOperationError::at("open the journal", path))?;
+    let mut journal = File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
     let metadata = journal
         .metadata()
-        .map_err(FileOperationError::at("inspect the journal", path))?;
+        .map_err(FileOperationError::at(INSPECT_JOURNAL, path))?;
     let position = position.filter(|position| position.matches_prefix(&mut journal, &metadata));
     let start = position.map_or(0, |position| position.end);
     let mut generation = position.map_or_else(
@@ -970,11 +977,11 @@ pub(crate) fn read_session_journal(
     );
     journal
         .seek(SeekFrom::Start(start))
-        .map_err(FileOperationError::at("seek in the journal", path))?;
+        .map_err(FileOperationError::at(SEEK_JOURNAL, path))?;
     let mut bytes = Vec::new();
     journal
         .read_to_end(&mut bytes)
-        .map_err(FileOperationError::at("read the journal", path))?;
+        .map_err(FileOperationError::at(READ_JOURNAL, path))?;
     let complete = decode_complete_records(&bytes, 1, |event, _| {
         generation = event.projection_generation();
         apply(event);
@@ -2669,12 +2676,11 @@ pub(super) struct JournalReplaySource {
 
 impl JournalReplaySource {
     pub(super) fn open(path: &Path) -> Result<Self, JournalError> {
-        let file =
-            fs::File::open(path).map_err(FileOperationError::at("open the journal", path))?;
+        let file = fs::File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
         let identity = JournalFileIdentity::from(
             &file
                 .metadata()
-                .map_err(FileOperationError::at("inspect the journal", path))?,
+                .map_err(FileOperationError::at(INSPECT_JOURNAL, path))?,
         );
         Ok(Self::new(file, identity))
     }
@@ -2764,9 +2770,9 @@ impl Journal {
                 .write(true)
                 .create_new(true)
                 .open(path)
-                .map_err(FileOperationError::at("create the journal", path))?;
+                .map_err(FileOperationError::at(CREATE_JOURNAL, path))?;
             file.sync_all()
-                .map_err(FileOperationError::at("sync the journal", path))?;
+                .map_err(FileOperationError::at(SYNC_JOURNAL, path))?;
             InitializationState::Created
         };
         Ok((
@@ -2785,7 +2791,7 @@ impl Journal {
             .read(true)
             .write(true)
             .open(path)
-            .map_err(FileOperationError::at("open the journal", path))?;
+            .map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
         Ok(Self {
             path:                     path.to_owned(),
             #[cfg(test)]
@@ -2804,7 +2810,7 @@ impl Journal {
     /// Replay every complete record and repair one incomplete final record.
     pub(super) fn replay_repairing_tail(&self) -> Result<JournalReplay, JournalError> {
         let bytes =
-            fs::read(&self.path).map_err(FileOperationError::at("read the journal", &self.path))?;
+            fs::read(&self.path).map_err(FileOperationError::at(READ_JOURNAL, &self.path))?;
         let (replay, complete_end) = replay_complete_records(&bytes)?;
 
         if complete_end != bytes.len() {
@@ -2823,12 +2829,12 @@ impl Journal {
         &self,
         replay: &mut JournalReplay,
     ) -> Result<(), JournalError> {
-        let mut journal_file = fs::File::open(&self.path)
-            .map_err(FileOperationError::at("open the journal", &self.path))?;
+        let mut journal_file =
+            fs::File::open(&self.path).map_err(FileOperationError::at(OPEN_JOURNAL, &self.path))?;
         let replayed_length = u64::from(replay.end_offset);
         if journal_file
             .metadata()
-            .map_err(FileOperationError::at("inspect the journal", &self.path))?
+            .map_err(FileOperationError::at(INSPECT_JOURNAL, &self.path))?
             .len()
             < replayed_length
         {
@@ -2837,11 +2843,11 @@ impl Journal {
         }
         journal_file
             .seek(SeekFrom::Start(replayed_length))
-            .map_err(FileOperationError::at("seek in the journal", &self.path))?;
+            .map_err(FileOperationError::at(SEEK_JOURNAL, &self.path))?;
         let mut appended = Vec::new();
         journal_file
             .read_to_end(&mut appended)
-            .map_err(FileOperationError::at("read the journal", &self.path))?;
+            .map_err(FileOperationError::at(READ_JOURNAL, &self.path))?;
 
         let complete_end = replay.advance_over(&appended)?;
         if complete_end != appended.len() {
@@ -2860,10 +2866,10 @@ impl Journal {
         expected_source: &JournalReplaySource,
     ) -> Result<JournalReplaySourceStatus, JournalError> {
         let mut journal_file =
-            fs::File::open(path).map_err(FileOperationError::at("open the journal", path))?;
+            fs::File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
         let metadata = journal_file
             .metadata()
-            .map_err(FileOperationError::at("inspect the journal", path))?;
+            .map_err(FileOperationError::at(INSPECT_JOURNAL, path))?;
         let replayed_length = u64::from(replay.end_offset);
         if expected_source.status(&metadata, replay.end_offset)
             == JournalReplaySourceStatus::ReplacedOrShortened
@@ -2872,11 +2878,11 @@ impl Journal {
         }
         journal_file
             .seek(SeekFrom::Start(replayed_length))
-            .map_err(FileOperationError::at("seek in the journal", path))?;
+            .map_err(FileOperationError::at(SEEK_JOURNAL, path))?;
         let mut appended = Vec::new();
         journal_file
             .read_to_end(&mut appended)
-            .map_err(FileOperationError::at("read the journal", path))?;
+            .map_err(FileOperationError::at(READ_JOURNAL, path))?;
         replay.advance_over(&appended)?;
         Ok(JournalReplaySourceStatus::Current)
     }
@@ -2886,19 +2892,19 @@ impl Journal {
         let journal_file = OpenOptions::new()
             .write(true)
             .open(&self.path)
-            .map_err(FileOperationError::at("open the journal", &self.path))?;
+            .map_err(FileOperationError::at(OPEN_JOURNAL, &self.path))?;
         journal_file
             .set_len(u64::from(length))
-            .map_err(FileOperationError::at("truncate the journal", &self.path))?;
+            .map_err(FileOperationError::at(TRUNCATE_JOURNAL, &self.path))?;
         journal_file
             .sync_all()
-            .map_err(FileOperationError::at("sync the journal", &self.path))?;
+            .map_err(FileOperationError::at(SYNC_JOURNAL, &self.path))?;
         Ok(())
     }
 
     /// Replay complete records without opening the journal for mutation.
     pub(super) fn replay_read_only(path: &Path) -> Result<JournalReplay, JournalError> {
-        let bytes = fs::read(path).map_err(FileOperationError::at("read the journal", path))?;
+        let bytes = fs::read(path).map_err(FileOperationError::at(READ_JOURNAL, path))?;
         replay_complete_records(&bytes).map(|(replay, _)| replay)
     }
 
@@ -2906,14 +2912,13 @@ impl Journal {
     pub(super) fn replay_read_only_with_source(
         path: &Path,
     ) -> Result<(JournalReplay, JournalReplaySource, u64), JournalError> {
-        let mut file =
-            fs::File::open(path).map_err(FileOperationError::at("open the journal", path))?;
+        let mut file = fs::File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
         let metadata = file
             .metadata()
-            .map_err(FileOperationError::at("inspect the journal", path))?;
+            .map_err(FileOperationError::at(INSPECT_JOURNAL, path))?;
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
-            .map_err(FileOperationError::at("read the journal", path))?;
+            .map_err(FileOperationError::at(READ_JOURNAL, path))?;
         let (replay, _) = replay_complete_records(&bytes)?;
         let source = JournalReplaySource::new(file, JournalFileIdentity::from(&metadata));
         Ok((replay, source, metadata.len()))
@@ -2943,9 +2948,9 @@ impl Journal {
         let file = File::options()
             .write(true)
             .open(&self.path)
-            .map_err(FileOperationError::at("open the journal", &self.path))?;
+            .map_err(FileOperationError::at(OPEN_JOURNAL, &self.path))?;
         file.sync_all()
-            .map_err(FileOperationError::at("sync the journal", &self.path))?;
+            .map_err(FileOperationError::at(SYNC_JOURNAL, &self.path))?;
         Ok(())
     }
 

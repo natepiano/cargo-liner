@@ -13,8 +13,12 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::FileOperationError;
+use super::constants::CREATE_TEMPORARY_PROJECTION;
 use super::constants::CURRENT_PROJECTION_SCHEMA_VERSION;
 use super::constants::PROJECTION_TEMPORARY_FILE_NAME;
+use super::constants::READ_PROJECTION;
+use super::constants::REPLACE_PROJECTION;
+use super::constants::WRITE_TEMPORARY_PROJECTION;
 use super::journal::JournalFingerprint;
 use super::journal::JournalReplay;
 use super::journal::ReplayCore;
@@ -153,20 +157,18 @@ impl Projection {
             .truncate(true)
             .open(&temporary_path)
             .map_err(FileOperationError::at(
-                "create the temporary projection",
+                CREATE_TEMPORARY_PROJECTION,
                 &temporary_path,
             ))?;
         temporary_file
             .write_all(&serialized_projection)
             .and_then(|()| temporary_file.write_all(b"\n"))
             .map_err(FileOperationError::at(
-                "write the temporary projection",
+                WRITE_TEMPORARY_PROJECTION,
                 &temporary_path,
             ))?;
-        fs::rename(temporary_path, projection_path).map_err(FileOperationError::at(
-            "replace the projection",
-            projection_path,
-        ))?;
+        fs::rename(temporary_path, projection_path)
+            .map_err(FileOperationError::at(REPLACE_PROJECTION, projection_path))?;
         Ok(())
     }
 
@@ -274,7 +276,7 @@ fn read_once(projection_path: &Path) -> Result<ProjectionRead, ProjectionError> 
         },
         Err(error) => {
             return Err(ProjectionError::Io(FileOperationError::new(
-                "read the projection",
+                READ_PROJECTION,
                 projection_path,
                 error,
             )));

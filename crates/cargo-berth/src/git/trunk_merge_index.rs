@@ -45,14 +45,13 @@ impl TrunkMergeIndex {
         {
             return Ok(Self::Absent);
         }
-        let contents = match fs::read_to_string(
-            worktree_context
-                .administrative_directory()
-                .join(GIT_MERGE_STATE_PATH),
-        ) {
+        let path = worktree_context
+            .administrative_directory()
+            .join(GIT_MERGE_STATE_PATH);
+        let contents = match fs::read_to_string(&path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::Absent),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(GitError::file_io("read the merge state", &path, error)),
         };
         let parents = contents
             .split_whitespace()
@@ -76,7 +75,8 @@ impl TrunkMergeIndex {
                 &parent,
                 GIT_PATHSPEC_SEPARATOR,
             ],
-        )?;
+        )
+        .map_err(GitError::Io)?;
         if !output.status.success() {
             return Err(GitError::CommandFailed {
                 command: GIT_DIFF_COMMAND,

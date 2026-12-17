@@ -97,7 +97,14 @@ struct LinkedWorktree {
 
 impl LinkedWorktree {
     fn read(administration: &Path) -> Result<Self, GitError> {
-        let gitdir = std::fs::read(administration.join("gitdir"))?;
+        let registration = administration.join("gitdir");
+        let gitdir = std::fs::read(&registration).map_err(|error| {
+            GitError::file_io(
+                "read the linked worktree registration",
+                &registration,
+                error,
+            )
+        })?;
         let path = gix::path::from_bstr(gitdir.trim_ascii_end().as_bstr())
             .map_err(|error| read::failure("read linked worktree path", error))?;
         if path.as_os_str().is_empty() {

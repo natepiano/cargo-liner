@@ -405,16 +405,29 @@ enum ReferenceTransactionInputError {
     MalformedHookInput(ReferenceTransactionParseError),
 }
 
+impl ReferenceTransactionInputError {
+    fn operation_and_cause(&self) -> (&'static str, &dyn Display) {
+        match self {
+            Self::StandardInputUnreadable(error) => ("read", error),
+            Self::MalformedHookInput(error) => ("parse", error),
+        }
+    }
+
+    fn gate_refusal(&self) -> String {
+        let (operation, cause) = self.operation_and_cause();
+        format!(
+            "cargo-berth trunk gate cannot {operation} the Git reference transaction from standard input: {cause}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+        )
+    }
+}
+
 impl Display for ReferenceTransactionInputError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StandardInputUnreadable(error) => {
-                write!(formatter, "standard input was unreadable: {error}")
-            },
-            Self::MalformedHookInput(error) => {
-                write!(formatter, "hook input was malformed: {error}")
-            },
-        }
+        let (operation, cause) = self.operation_and_cause();
+        write!(
+            formatter,
+            "Cannot {operation} the Git reference transaction from standard input: {cause}"
+        )
     }
 }
 
@@ -2074,17 +2087,15 @@ fn run_reference_transaction(
     let started_at = std::time::Instant::now();
     let transaction = match read_reference_transaction(phase) {
         Ok(transaction) => transaction,
-        Err(ReferenceTransactionInputError::StandardInputUnreadable(error)) => {
-            write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate could not read git's transaction: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
-            ));
-            return BerthExit::LedgerUnreadable.into();
-        },
-        Err(ReferenceTransactionInputError::MalformedHookInput(error)) => {
-            write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate rejected malformed hook input: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
-            ));
-            return BerthExit::UsageError.into();
+        Err(error) => {
+            write_reference_transaction_diagnostic(format_args!("{}", error.gate_refusal()));
+            return match error {
+                ReferenceTransactionInputError::StandardInputUnreadable(_) => {
+                    BerthExit::LedgerUnreadable
+                },
+                ReferenceTransactionInputError::MalformedHookInput(_) => BerthExit::UsageError,
+            }
+            .into();
         },
     };
     let managed_trunk_deletion = transaction.managed_trunk_deletion(&trunk_reference);
@@ -2201,7 +2212,7 @@ fn schedule_managed_hook_refresh_after_trunk_deletion(
         Ok(executable) => executable,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth could not schedule its managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+                "cargo-berth could not locate its executable for the managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
             ));
             return;
         },
@@ -2224,7 +2235,7 @@ fn schedule_managed_hook_refresh_after_trunk_deletion(
     }) {
         Ok(Ok(refresh_worker)) => drop(refresh_worker),
         Ok(Err(error)) | Err(error) => write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth could not schedule its managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+            "cargo-berth could not start the managed-hook refresh worker after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
         )),
     }
 }
@@ -2234,7 +2245,7 @@ fn run_managed_hook_refresh_worker(arguments: &ManagedHookRefreshArguments) -> E
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth could not refresh its managed hook after {} was deleted: {error}",
+                "cargo-berth could not determine the current directory for the managed-hook refresh after {} was deleted: {error}",
                 arguments.deleted_reference
             ));
             return BerthExit::Clear.into();
@@ -2402,7 +2413,7 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
                 },
                 EnvironmentBypassAuditBasis::UnconfirmedTrunkReference(input_error) => {
                     write_reference_transaction_diagnostic(format_args!(
-                        "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}. It also could not resolve its invocation directory: {error}. The override could not be recorded here; this ref transaction remains permitted, and a marker is being left to report it later. Enter the repository from an existing directory, then rerun cargo berth init."
+                        "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference. {input_error}. It also could not resolve its invocation directory: {error}. The override could not be recorded here; this ref transaction remains permitted, and a marker is being left to report it later. Enter the repository from an existing directory, then rerun cargo berth init."
                     ));
                 },
             }
@@ -2433,7 +2444,7 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
             | EnvironmentBypassRetentionOutcome::PendingMarker,
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}. The audit fact was retained without confirming the ref; this ref transaction remains permitted."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference. {input_error}. The audit fact was retained without confirming the ref; this ref transaction remains permitted."
             ));
             BerthExit::Clear.into()
         },
@@ -2442,7 +2453,7 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
             EnvironmentBypassRetentionOutcome::Unenrolled,
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}. The repository is not enrolled, so no shared audit destination applies; this ref transaction remains permitted."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference. {input_error}. The repository is not enrolled, so no shared audit destination applies; this ref transaction remains permitted."
             ));
             BerthExit::Clear.into()
         },
@@ -2451,7 +2462,7 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
             EnvironmentBypassRetentionOutcome::Unrecorded { cause },
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}. Neither the journal nor a pending marker retained the audit fact. {cause}. This ref transaction remains permitted. Restore repository write access, then rerun cargo berth init."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference. {input_error}. Neither the journal nor a pending marker retained the audit fact. {cause}. This ref transaction remains permitted. Restore repository write access, then rerun cargo berth init."
             ));
             BerthExit::LedgerUnreadable.into()
         },
@@ -2930,6 +2941,39 @@ mod tests {
         Unquoted,
         SingleQuoted,
         DoubleQuoted,
+    }
+
+    #[test]
+    fn standard_input_error_names_the_reference_transaction() {
+        let error = super::ReferenceTransactionInputError::StandardInputUnreadable(
+            std::io::Error::other("denied"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Cannot read the Git reference transaction from standard input: denied"
+        );
+    }
+
+    #[test]
+    fn gate_refusal_names_unreadable_input() {
+        let error = super::ReferenceTransactionInputError::StandardInputUnreadable(
+            std::io::Error::other("denied"),
+        );
+        assert_eq!(
+            error.gate_refusal(),
+            "cargo-berth trunk gate cannot read the Git reference transaction from standard input: denied. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+        );
+    }
+
+    #[test]
+    fn gate_refusal_names_malformed_input() {
+        let error = super::ReferenceTransactionInputError::MalformedHookInput(
+            super::ReferenceTransactionParseError::FieldCount { line_number: 1 },
+        );
+        assert_eq!(
+            error.gate_refusal(),
+            "cargo-berth trunk gate cannot parse the Git reference transaction from standard input: reference-transaction line 1 must have exactly three fields. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+        );
     }
 
     #[test]

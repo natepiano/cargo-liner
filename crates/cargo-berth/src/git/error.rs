@@ -201,7 +201,7 @@ impl Display for GitError {
                 activity,
                 diagnostic,
             } => write!(formatter, "could not {activity}: {diagnostic}"),
-            Self::Io(error) => write!(formatter, "could not run git: {error}"),
+            Self::Io(error) => error.fmt(formatter),
             Self::CommandFailed { command, stderr } => {
                 write!(
                     formatter,
@@ -306,8 +306,13 @@ impl std::error::Error for GitError {
     }
 }
 
-impl From<std::io::Error> for GitError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+impl GitError {
+    pub(crate) fn file_io(operation: &'static str, path: &Path, source: std::io::Error) -> Self {
+        Self::Io(std::io::Error::new(
+            source.kind(),
+            crate::ledger::FileOperationError::new(operation, path, source),
+        ))
+    }
 }
 
 pub(super) fn completed_git_command(

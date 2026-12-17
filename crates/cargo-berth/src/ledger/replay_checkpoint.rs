@@ -43,9 +43,13 @@ use uuid::Uuid;
 use super::FileOperationError;
 use super::compaction::SupersededExtents;
 use super::constants::FOLD_FORMAT_VERSION;
+use super::constants::INSPECT_JOURNAL;
+use super::constants::OPEN_JOURNAL;
+use super::constants::READ_JOURNAL;
 use super::constants::REPLAY_CHECKPOINT_INTERVAL_BYTES;
 use super::constants::REPLAY_CHECKPOINT_INTERVAL_RECORDS;
 use super::constants::REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO;
+use super::constants::SEEK_JOURNAL;
 use super::history::FinishedHistory;
 use super::journal::CheckpointCoordinationRecord;
 use super::journal::CheckpointOrderingRecord;
@@ -401,22 +405,22 @@ impl<'a> ReplayCheckpoint<'a> {
         &self,
         journal_path: &Path,
     ) -> Result<(JournalReplay, JournalReplaySource), JournalError> {
-        let mut journal_file = File::open(journal_path)
-            .map_err(FileOperationError::at("open the journal", journal_path))?;
+        let mut journal_file =
+            File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
         let metadata = journal_file
             .metadata()
-            .map_err(FileOperationError::at("inspect the journal", journal_path))?;
+            .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
         let journal = JournalFileIdentity::from(&metadata);
         let (start, replay_start) = self.load(&mut journal_file, journal, metadata.len());
         let start_offset = u64::from(start.end_offset);
         let start_record_count = start.record_count;
         journal_file
             .seek(SeekFrom::Start(start_offset))
-            .map_err(FileOperationError::at("seek in the journal", journal_path))?;
+            .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
         let mut appended = Vec::new();
         journal_file
             .read_to_end(&mut appended)
-            .map_err(FileOperationError::at("read the journal", journal_path))?;
+            .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
 
         let (replay, complete_end) = start.extended_over(&appended)?;
         let growth = u64::from(replay.end_offset) - start_offset;
@@ -466,11 +470,11 @@ impl<'a> ReplayCheckpoint<'a> {
         &self,
         journal_path: &Path,
     ) -> Result<Option<(DeferredReplay, JournalReplaySource)>, JournalError> {
-        let mut file = File::open(journal_path)
-            .map_err(FileOperationError::at("open the journal", journal_path))?;
+        let mut file =
+            File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
         let metadata = file
             .metadata()
-            .map_err(FileOperationError::at("inspect the journal", journal_path))?;
+            .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
         let identity = JournalFileIdentity::from(&metadata);
         let (body, start) = self.open_parts(&mut file, identity, metadata.len());
         let (Some(body), ReplayStart::Checkpoint { header, .. }) = (body, &start) else {
@@ -479,9 +483,9 @@ impl<'a> ReplayCheckpoint<'a> {
         let mut appended = Vec::new();
         if metadata.len() > u64::from(header.end_offset) {
             file.seek(SeekFrom::Start(u64::from(header.end_offset)))
-                .map_err(FileOperationError::at("seek in the journal", journal_path))?;
+                .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
             file.read_to_end(&mut appended)
-                .map_err(FileOperationError::at("read the journal", journal_path))?;
+                .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
             if appended.last() != Some(&b'\n') || start.should_refresh(&appended, self.interval)? {
                 return Ok(None);
             }

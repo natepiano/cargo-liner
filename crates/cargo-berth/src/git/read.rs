@@ -230,7 +230,7 @@ fn open_with_allowed_system_config(
     if let RepositoryRead::GitRequired(reason) = configuration_overlay() {
         return Ok(RepositoryRead::GitRequired(reason));
     }
-    let mut options = installation::open_options()?;
+    let mut options = installation::open_options().map_err(GitError::Io)?;
     if clear_checkout_environment {
         // Deny checkout selectors as command::git_command does. This also hides
         // GIT_CONFIG_SYSTEM from gix, so supply the accepted path directly.
@@ -242,7 +242,9 @@ fn open_with_allowed_system_config(
     // Preserve phase 24's spawn boundary even though installation discovery now has
     // an explicit, bounded command and gix receives the discovered file directly.
     work::record_repository_open();
-    match command::with_spawn_lock(|| gix::open_opts(root, options))? {
+    match command::with_spawn_lock(|| gix::open_opts(root, options))
+        .map_err(|error| GitError::file_io("open the Git repository", root, error))?
+    {
         Ok(repository) => match repository_format(repository.config_snapshot().plumbing()) {
             RepositoryRead::InProcess(()) => {
                 // gix 0.89 does not enable Git's default replacement refs. Delegate
@@ -722,7 +724,8 @@ pub(super) fn merge_result_paths(
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(RepositoryRead::InProcess(paths))
-    })?
+    })
+    .map_err(|error| GitError::file_io("compare Git trees", root, error))?
 }
 
 /// Resolve configured tracking refs without treating an unconfigured upstream as a failed read.
