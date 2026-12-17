@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use super::journal::JournalError;
+use super::lock;
 use super::lock::MutationLockError;
 use super::projection::ProjectionError;
 use crate::config::ConfigError;
@@ -383,7 +384,7 @@ impl Display for LedgerTransactionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::LedgerUnreadable(error) => error.fmt(formatter),
-            Self::LockContention(Some(path)) => super::lock::format_timeout(formatter, path),
+            Self::LockContention(Some(path)) => lock::format_timeout(formatter, path),
             Self::LockContention(None) => formatter.write_str(
                 "another cargo-berth operation is still running; wait for it to finish, then retry",
             ),

@@ -629,6 +629,22 @@ fn committed_incursion_paths(
         .collect()
 }
 
+fn attribution_anchor_ids(subjects: &IncursionAttributionSubjects) -> Vec<GitObjectId> {
+    let mut subject_anchor_ids = subjects
+        .anchors
+        .iter()
+        .map(|anchor| anchor.object_id.clone())
+        .collect::<Vec<_>>();
+    for anchor in subjects.covers.holders.values() {
+        if let CoveredBranchAnchor::Resolved(tip) = anchor
+            && !subject_anchor_ids.contains(tip)
+        {
+            subject_anchor_ids.push(tip.clone());
+        }
+    }
+    subject_anchor_ids
+}
+
 fn attribution_batch(
     repository_root: &Path,
     subjects: &IncursionAttributionSubjects,
@@ -660,18 +676,7 @@ fn attribution_batch(
             covered_integration: CoveredIntegrationHistory::default(),
         });
     }
-    let mut subject_anchor_ids = subjects
-        .anchors
-        .iter()
-        .map(|anchor| anchor.object_id.clone())
-        .collect::<Vec<_>>();
-    for anchor in subjects.covers.holders.values() {
-        if let CoveredBranchAnchor::Resolved(tip) = anchor
-            && !subject_anchor_ids.contains(tip)
-        {
-            subject_anchor_ids.push(tip.clone());
-        }
-    }
+    let subject_anchor_ids = attribution_anchor_ids(subjects);
     let (commits, range_commits_by_anchor) = thread::scope(|scope| {
         let path_log_worker = scope.spawn(|| {
             let path_log_invocation: IncursionPathLogInvocation =

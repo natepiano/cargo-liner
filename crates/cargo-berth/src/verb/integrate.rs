@@ -11,6 +11,7 @@ use crate::gate::GateDecision;
 use crate::gate::GateError;
 use crate::gate::IntegrationRequest;
 use crate::git;
+use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger;
 use crate::ledger::IntegrationTarget;
@@ -75,14 +76,8 @@ fn execute_for_target(
             return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
         },
     };
-    let previous = match git::branch_object_id(&repository.object_reader(), target.short_name()) {
-        Ok(previous) => previous,
-        Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
-        },
-    };
-    let proposed = match repository.head_object_id().cloned() {
-        Ok(proposed) => proposed,
+    let (previous, proposed) = match integration_tips(&repository, &target) {
+        Ok(tips) => tips,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
         },
@@ -174,6 +169,15 @@ fn execute_for_target(
         gate,
     })
     .with_alerts(result.alerts)
+}
+
+fn integration_tips(
+    repository: &git::RepositorySnapshot,
+    target: &IntegrationTarget,
+) -> Result<(GitObjectId, GitObjectId), git::GitError> {
+    let previous = git::branch_object_id(&repository.object_reader(), target.short_name())?;
+    let proposed = repository.head_object_id()?.clone();
+    Ok((previous, proposed))
 }
 
 fn integration_target(

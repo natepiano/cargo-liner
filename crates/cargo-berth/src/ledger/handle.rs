@@ -2754,7 +2754,7 @@ mod tests {
         else {
             return Err("expected the update to fail".into());
         };
-        assert!(EXTRA_OPERATIONS.take().is_empty());
+        assert_eq!(EXTRA_OPERATIONS.take(), Vec::<JournalOperation>::new());
         let message = error.to_string();
         let (age, details) = message
             .split_once("(age: ")
