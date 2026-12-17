@@ -307,7 +307,6 @@ fn execute_inner(
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
-    let repository_snapshot = &reconciliation_report.repository_snapshot;
     let worktree_context = repository.context();
     let ObservedDriftExecution {
         initial_reservations,
@@ -325,7 +324,7 @@ fn execute_inner(
     };
     observation.changes.select_unit_writes(
         repository,
-        repository_snapshot,
+        &reconciliation_report.repository_snapshot,
         &initial_reservations,
     )?;
     if !observation
@@ -387,7 +386,7 @@ fn execute_inner(
         initial_subjects.reporting.as_slice(),
         &observation,
         acting_identity,
-        repository_snapshot,
+        &reconciliation_report.repository_snapshot,
         path_case,
     )?;
     let drift_mutation_context = DriftMutationContext {
