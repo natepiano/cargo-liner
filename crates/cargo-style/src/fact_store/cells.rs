@@ -35,16 +35,9 @@ pub(crate) struct CellRow<'a> {
 
 impl FactCache {
     pub(crate) fn lookup_cells(&mut self, request: &str, key: &str) -> CachedCells {
-        let Self::Open(store) = self else {
-            return CachedCells::Unavailable;
-        };
-        match store.lookup_cells(request, key) {
-            Ok(found) => found,
-            Err(reason) => {
-                *self = Self::Unavailable(reason);
-                CachedCells::Unavailable
-            },
-        }
+        self.lookup(CachedCells::Unavailable, |store| {
+            store.lookup_cells(request, key)
+        })
     }
 
     pub(crate) fn store_cells(&mut self, row: &CellRow<'_>) {
@@ -61,7 +54,6 @@ impl FactStore {
         if matches!(self.tables.cells, StoreTable::Absent) {
             return Ok(CachedCells::Missing);
         }
-        self.access.verify()?;
         let stored = self
             .database
             .prepare_cached(SELECT_CELLS)?
@@ -72,7 +64,6 @@ impl FactStore {
                 })
             })
             .optional()?;
-        self.access.verify()?;
         Ok(stored.map_or(CachedCells::Missing, CachedCells::Found))
     }
 

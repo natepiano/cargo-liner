@@ -37,16 +37,9 @@ pub(crate) struct AnswerRow<'a> {
 
 impl FactCache {
     pub(crate) fn lookup_answer(&mut self, unit: &str, key: &str) -> CachedAnswer {
-        let Self::Open(store) = self else {
-            return CachedAnswer::Unavailable;
-        };
-        match store.lookup_answer(unit, key) {
-            Ok(found) => found,
-            Err(reason) => {
-                *self = Self::Unavailable(reason);
-                CachedAnswer::Unavailable
-            },
-        }
+        self.lookup(CachedAnswer::Unavailable, |store| {
+            store.lookup_answer(unit, key)
+        })
     }
 
     pub(crate) fn store_answer(&mut self, row: &AnswerRow<'_>) {
@@ -63,7 +56,6 @@ impl FactStore {
         if matches!(self.tables.answers, StoreTable::Absent) {
             return Ok(CachedAnswer::Missing);
         }
-        self.access.verify()?;
         let stored = self
             .database
             .prepare_cached(SELECT_ANSWER)?
@@ -75,7 +67,6 @@ impl FactStore {
                 })
             })
             .optional()?;
-        self.access.verify()?;
         Ok(stored.map_or(CachedAnswer::Missing, CachedAnswer::Found))
     }
 

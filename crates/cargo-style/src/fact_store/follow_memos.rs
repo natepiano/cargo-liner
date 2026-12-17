@@ -123,16 +123,7 @@ impl PendingMemos {
 
 impl FactCache {
     pub(crate) fn lookup_memo(&mut self, unit: &str, finding: &str) -> Option<StoredMemo> {
-        let Self::Open(store) = self else {
-            return None;
-        };
-        match store.lookup_memo(unit, finding) {
-            Ok(found) => found,
-            Err(reason) => {
-                *self = Self::Unavailable(reason);
-                None
-            },
-        }
+        self.lookup(None, |store| store.lookup_memo(unit, finding))
     }
 
     pub(crate) fn store_memos(&mut self, unit: &str, pending: &PendingMemos) {
@@ -149,7 +140,6 @@ impl FactStore {
         if matches!(self.tables.memos, StoreTable::Absent) {
             return Ok(None);
         }
-        self.access.verify()?;
         let memos = self
             .database
             .prepare_cached(SELECT_MEMO)?
@@ -163,7 +153,6 @@ impl FactStore {
                 })
             })
             .optional()?;
-        self.access.verify()?;
         Ok(memos)
     }
 

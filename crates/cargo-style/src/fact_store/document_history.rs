@@ -15,16 +15,9 @@ use crate::constants::SELECT_HISTORY;
 
 impl FactCache {
     pub(crate) fn lookup_history(&mut self, document: &str, refs: &str) -> CachedFact {
-        let Self::Open(store) = self else {
-            return CachedFact::Unavailable;
-        };
-        match store.lookup_history(document, refs) {
-            Ok(found) => found,
-            Err(reason) => {
-                *self = Self::Unavailable(reason);
-                CachedFact::Unavailable
-            },
-        }
+        self.lookup(CachedFact::Unavailable, |store| {
+            store.lookup_history(document, refs)
+        })
     }
 
     pub(crate) fn store_history(&mut self, document: &str, refs: &str, folders: &str) {
@@ -41,7 +34,6 @@ impl FactStore {
         if matches!(self.tables.histories, StoreTable::Absent) {
             return Ok(CachedFact::Missing);
         }
-        self.access.verify()?;
         let folders = self
             .database
             .prepare_cached(SELECT_HISTORY)?
@@ -49,7 +41,6 @@ impl FactStore {
                 row.get::<_, String>(0)
             })
             .optional()?;
-        self.access.verify()?;
         Ok(folders.map_or(CachedFact::Missing, CachedFact::Found))
     }
 

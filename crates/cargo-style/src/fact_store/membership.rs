@@ -15,16 +15,9 @@ use crate::constants::SELECT_MEMBERSHIP;
 
 impl FactCache {
     pub(crate) fn lookup_membership(&mut self, key: &str) -> CachedFact {
-        let Self::Open(store) = self else {
-            return CachedFact::Unavailable;
-        };
-        match store.lookup_membership(key) {
-            Ok(found) => found,
-            Err(reason) => {
-                *self = Self::Unavailable(reason);
-                CachedFact::Unavailable
-            },
-        }
+        self.lookup(CachedFact::Unavailable, |store| {
+            store.lookup_membership(key)
+        })
     }
 
     pub(crate) fn store_membership(&mut self, key: &str, membership: &str) {
@@ -41,7 +34,6 @@ impl FactStore {
         if matches!(self.tables.membership, StoreTable::Absent) {
             return Ok(CachedFact::Missing);
         }
-        self.access.verify()?;
         let membership = self
             .database
             .prepare_cached(SELECT_MEMBERSHIP)?
@@ -49,7 +41,6 @@ impl FactStore {
                 row.get::<_, String>(0)
             })
             .optional()?;
-        self.access.verify()?;
         Ok(membership.map_or(CachedFact::Missing, CachedFact::Found))
     }
 
