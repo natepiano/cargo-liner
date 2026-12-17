@@ -8,6 +8,8 @@ mod create;
 mod edits;
 #[path = "../merge.rs"]
 mod merge;
+#[path = "../maintenance.rs"]
+mod maintenance;
 #[path = "../publication.rs"]
 mod publication;
 #[path = "../store.rs"]

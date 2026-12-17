@@ -45,6 +45,7 @@ pub(super) fn write(
         )));
     }
     match action {
+        "withdraw-superseded" | "finding-need" => super::maintenance::write(connection, action, input),
         "merge" | "share-checkpoint" | "release-berth" => {
             super::merge::write(connection, action, input)
         },

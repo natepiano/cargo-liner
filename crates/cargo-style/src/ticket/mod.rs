@@ -4,6 +4,7 @@ mod assignment;
 mod create;
 mod edits;
 mod merge;
+mod maintenance;
 mod publication;
 mod store;
 
