@@ -123,6 +123,12 @@ It renames the temporary file into place without `fsync`. Concurrent readers can
 After a crash, readers ignore an abandoned temporary file. A partial published file fails validation and triggers a rebuild.
 If publication fails, the writer attempts to remove the temporary file. The replay result remains valid.
 
+Plain `init` requires a usable checkpoint when the existing journal contains complete records.
+If the reader cannot load a checkpoint, `init` writes one even below the refresh interval.
+It reads the published checkpoint again under the journal file lock.
+A lock, write or verification failure returns `ledger_unreadable`.
+An empty journal needs no checkpoint.
+
 `init --repair-projection` replays from byte 0 without using the checkpoint.
 It validates the preparation under the mutation lock, removes the checkpoint and publishes the repaired projection.
 `init --reinitialize-after-review` removes the checkpoint before replacing the journal with an empty file.

@@ -56,6 +56,7 @@ use super::projection::ProjectionError;
 use super::projection::ProjectionSynchronization;
 use super::projection::ReplayPosition;
 use super::replay_checkpoint;
+use super::replay_checkpoint::CheckpointPolicy;
 use super::replay_checkpoint::DeferredReplay;
 use super::replay_checkpoint::ReplayCheckpoint;
 use super::target::IntegrationTarget;
@@ -105,6 +106,7 @@ pub(crate) struct Ledger {
     pub(super) paths:                      LedgerPaths,
     /// The superseded record bytes past which a transaction compacts the journal after it.
     pub(super) compaction_threshold_bytes: u64,
+    checkpoint_policy:                     CheckpointPolicy,
     automatic_compaction:                  AutomaticCompaction,
     replay_retention:                      ReplayRetention,
 }
@@ -687,7 +689,8 @@ impl Ledger {
     /// Resolve the shared ledger and initialize its journal, projection, and repository policy.
     pub(crate) fn initialize(repository_root: &Path) -> Result<LedgerInitialization, LedgerError> {
         let worktree_context = WorktreeContext::discover(repository_root)?;
-        let ledger = Self::locate(repository_root)?;
+        let mut ledger = Self::locate(repository_root)?;
+        ledger.checkpoint_policy = CheckpointPolicy::Required;
         fs::create_dir_all(&ledger.paths.directory).map_err(LedgerError::io_at(
             "create the ledger directory",
             &ledger.paths.directory,
@@ -1645,6 +1648,7 @@ impl Ledger {
             },
             compaction_threshold_bytes,
             automatic_compaction: AutomaticCompaction::AfterTransaction,
+            checkpoint_policy: CheckpointPolicy::BestEffort,
             replay_retention: ReplayRetention::PerRead,
         }
     }
@@ -1901,7 +1905,8 @@ impl Ledger {
         let _step = GateStep::JournalReplay.enter();
         retry_concurrent_projection_publication(|| {
             let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
-            let (replay, source) = checkpoint.replay_journal(&self.paths.journal)?;
+            let (replay, source) =
+                checkpoint.replay_with_policy(&self.paths.journal, self.checkpoint_policy)?;
             self.validate_replay_source(&source, replay.end_offset)?;
             identity::validate_journal_repository(repo_instance_id, &replay)?;
             Ok(JournalPreparation {

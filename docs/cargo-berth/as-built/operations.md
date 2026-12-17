@@ -217,6 +217,9 @@ way when it is invoked directly.
 
 `init` has four branches:
 
+- After installing the binary, run `cargo berth init` in each enrolled repository before the next gate.
+  This step can replay the full journal outside the gate deadline.
+  If `init` reports `ledger_unreadable` for the checkpoint, correct the reported problem and run `init` again.
 - Plain `cargo berth init` creates a missing ledger and main-worktree config,
   ensures the configuration is excluded through the common Git `info/exclude`,
   installs or refreshes each managed hook without replacing an unmanaged hook,

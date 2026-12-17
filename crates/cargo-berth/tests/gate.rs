@@ -5023,6 +5023,73 @@ fn managed_hook_fails_open_and_marks_a_bypass_for_an_unavailable_binary() {
     );
 }
 
+fn repository_with_bypass_record() -> (TempDir, String) {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let base = git_stdout(root, &["rev-parse", "main"]);
+    let input = format!("{} {base} refs/heads/main\n", "0".repeat(40));
+    let bypass = run_hook_script(root, "prepared", &input, ReleaseValve::Set);
+    assert!(bypass.status.success());
+    (repository, input)
+}
+
+#[test]
+fn init_prepares_a_missing_checkpoint_below_the_refresh_interval() {
+    let (repository, _) = repository_with_bypass_record();
+    let root = repository.path();
+    let checkpoint = root
+        .join(JOURNAL_PATH)
+        .with_file_name("replay-checkpoint.json");
+    assert!(!checkpoint.exists());
+    let result = run_berth(root, &["init"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(checkpoint.is_file());
+}
+
+#[test]
+fn init_reports_a_failed_checkpoint_write() {
+    let (repository, _) = repository_with_bypass_record();
+    let root = repository.path();
+    let checkpoint = root
+        .join(JOURNAL_PATH)
+        .with_file_name("replay-checkpoint.json");
+    fs::create_dir(checkpoint).expect("block checkpoint publication");
+    let result = run_berth(root, &["init", "--json"]);
+    assert!(!result.status.success());
+    let envelope = json_output(&result);
+    assert_eq!(envelope["status"], "ledger_unreadable");
+    assert!(
+        envelope["message"]
+            .as_str()
+            .expect("diagnostic")
+            .contains("store the replay checkpoint")
+    );
+}
+
+#[test]
+fn init_after_install_replaces_an_invalid_checkpoint_before_the_next_gate() {
+    let (repository, input) = repository_with_bypass_record();
+    let root = repository.path();
+    let journal = root.join(JOURNAL_PATH);
+    let length = fs::metadata(&journal).expect("journal metadata").len();
+    assert!(length > 0);
+    let checkpoint = journal.with_file_name("replay-checkpoint.json");
+    fs::write(&checkpoint, "invalid").expect("damage the checkpoint");
+
+    let installed = run_berth(root, &["init"]);
+    assert!(installed.status.success(), "{installed:?}");
+    let contents = fs::read_to_string(&checkpoint).expect("read the checkpoint");
+    let header: serde_json::Value =
+        serde_json::from_str(contents.lines().next().expect("checkpoint header"))
+            .expect("init must replace the invalid checkpoint");
+    assert_eq!(header["end_offset"], length);
+
+    let start = Instant::now();
+    let gate = run_private_hook(root, "prepared", &input);
+    assert!(gate.status.success(), "{gate:?}");
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
 #[test]
 fn managed_hook_journals_an_environment_bypass_when_the_journal_is_writable() {
     let repository = initialized_repository();
