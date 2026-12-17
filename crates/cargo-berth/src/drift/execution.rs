@@ -167,7 +167,7 @@ pub(crate) fn execute(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path);
         },
-        Err(error) => return error.into_output(CommandVerb::Drift, &invocation_directory),
+        Err(error) => return error.into_output(CommandVerb::Drift),
     };
     let ReconciledDriftPreflight {
         repository,

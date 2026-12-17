@@ -686,6 +686,7 @@ fn attribution_batch(
                 &path_log_invocation.arguments,
             )?;
             git_output::parse_incursion_path_log(&path_log.stdout)
+                .map_err(|error| error.output_at("log", repository_root))
         });
         let commit_graph_worker = scope.spawn(|| {
             git::incursion_range_commits(repository_root, &subject_anchor_ids, &subjects.target)

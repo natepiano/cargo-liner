@@ -923,7 +923,7 @@ mod tests {
             });
             assert!(matches!(
                 result,
-                Err(GateError::Reconciliation(ReconcileError::Replay(_)))
+                Err(GateError::Reconciliation(ReconcileError::Replay(..)))
             ));
             Ok(())
         })

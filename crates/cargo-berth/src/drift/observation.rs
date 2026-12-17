@@ -595,12 +595,14 @@ fn observe_full(
                             DriftFingerprintError::MalformedGitOutput(format!(
                                 "phase comparison omitted requested anchor {anchor}"
                             ))
+                            .output_at("diff-tree", repository.repository_root())
                         })?,
                     )),
                     None => {
                         return Err(DriftFingerprintError::MalformedGitOutput(format!(
                             "phase reachability omitted requested anchor {anchor}"
-                        )));
+                        ))
+                        .output_at("cat-file", repository.repository_root()));
                     },
                 };
                 Ok((reservation_id, phase_history))
@@ -652,7 +654,7 @@ pub(crate) fn observe_merge_working_tree(
         .working_tree_status_at(repository_root)
         .map_err(|error| error.to_string())?;
     let mut status = git_output::parse_working_tree_status(&output.porcelain)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.output_at("status", repository_root).to_string())?;
     if !status.staged.is_empty()
         && let TrunkMergeIndex::Pending { own_paths } =
             git::TrunkMergeIndex::observe(repository_root, trunk)
@@ -685,6 +687,7 @@ fn observe_working_tree_status(
             repository.repository_root(),
         ))?;
     git_output::parse_working_tree_status(&status.porcelain)
+        .map_err(|error| error.output_at("status", repository.repository_root()))
 }
 
 fn join_full_observation_worker<T>(
@@ -715,17 +718,20 @@ fn observe_phase_history(
         CommitTargetReachability::Missing => {
             return Err(DriftFingerprintError::MalformedGitOutput(
                 "HEAD did not resolve to an object".to_owned(),
-            ));
+            )
+            .output_at("cat-file", repository.repository_root()));
         },
         CommitTargetReachability::Ambiguous => {
             return Err(DriftFingerprintError::MalformedGitOutput(
                 "HEAD resolved ambiguously".to_owned(),
-            ));
+            )
+            .output_at("cat-file", repository.repository_root()));
         },
         CommitTargetReachability::WrongType { object_type } => {
             return Err(DriftFingerprintError::MalformedGitOutput(format!(
                 "HEAD resolved to {object_type}, not a commit"
-            )));
+            ))
+            .output_at("cat-file", repository.repository_root()));
         },
     };
     let anchor_states = anchors
@@ -758,7 +764,8 @@ fn observe_phase_history(
     let output =
         git_output::completed_git_output(execution, &["diff-tree", "batched phase starts"])?;
     let mut committed_by_anchor =
-        git_output::parse_phase_committed_paths(&output.stdout, &requested_anchors)?;
+        git_output::parse_phase_committed_paths(&output.stdout, &requested_anchors)
+            .map_err(|error| error.output_at("diff-tree", repository.repository_root()))?;
     // The record keyed by the target answers what `HEAD` introduced on its own, not what any
     // range carries. A phase start already standing at the target has an empty range by
     // construction, so swapping that empty range in leaves both answers correct whether or not
@@ -807,10 +814,11 @@ fn symmetric_difference(
 
 /// All dirty paths, including configuration, for a scope-emptiness proof.
 pub(crate) fn working_tree_changed_paths(
+    root: &Path,
     porcelain: &[u8],
 ) -> Result<Vec<ReservationScopePath>, String> {
-    let status =
-        git_output::parse_working_tree_status(porcelain).map_err(|error| error.to_string())?;
+    let status = git_output::parse_working_tree_status(porcelain)
+        .map_err(|error| error.output_at("status", root).to_string())?;
     let mut paths = status.tracked();
     paths.extend(status.untracked);
     Ok(paths)

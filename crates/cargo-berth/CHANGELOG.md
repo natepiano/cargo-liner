@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- List 2783 now identifies failed reads, journal operations, invalid claims and proposed ordering cycles.
+  Release messages describe the outcome.
+  The remaining row covers the command and directory for malformed Git output in git/error.rs.
+
 - Checkpoint, recovery, and forced integration refusals now name the failed
   operation and its inputs in the JSON `message` value. Reconciliation and
   resnapshot report failed evidence reads on stderr. Git diagnostics redact each

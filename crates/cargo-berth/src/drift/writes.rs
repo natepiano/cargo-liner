@@ -94,7 +94,8 @@ impl CommittedWriteSelection {
         )?;
         // Dense combined merge diffs name only paths changed relative to every parent:
         // the resolution is the unit's write, while a path copied from a parent is not.
-        let commits = git_output::parse_incursion_path_log(&output.stdout)?;
+        let commits = git_output::parse_incursion_path_log(&output.stdout)
+            .map_err(|error| error.output_at("log", repository.repository_root()))?;
         if no_new_target_history {
             return Ok(Self::writes_from_first_parent_intervals(
                 ancestry,

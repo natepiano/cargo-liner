@@ -69,7 +69,7 @@ impl HolderScopeChanges {
         let status = repository
             .working_tree_status_at(root)
             .map_err(|error| error.to_string())?;
-        paths.extend(drift::working_tree_changed_paths(&status.porcelain)?);
+        paths.extend(drift::working_tree_changed_paths(root, &status.porcelain)?);
         Ok(Self {
             target_commit: target.clone(),
             paths:         paths
@@ -81,12 +81,13 @@ impl HolderScopeChanges {
 
     /// Read the changed paths in a worktree whose commit was checked separately.
     pub(crate) fn from_working_tree(
+        root: &Path,
         porcelain: &[u8],
         head: &GitObjectId,
     ) -> Result<Self, GitError> {
         Ok(Self {
             target_commit: head.clone(),
-            paths:         drift::unparsed_working_tree_changed_paths(porcelain)?,
+            paths:         drift::unparsed_working_tree_changed_paths(root, porcelain)?,
         })
     }
 

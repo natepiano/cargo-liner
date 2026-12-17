@@ -1935,6 +1935,22 @@ fn create_stale_session_mapping(repository: &TempDir, session_id: &str) -> TestR
     Ok(())
 }
 
+#[test]
+fn board_names_the_journal_and_unknown_reservation() -> TestResult {
+    let repository = typed_replay_failure_repository()?;
+    let board = run_berth(repository.path(), &["board", "--json"])?;
+    assert_eq!(board.status.code(), Some(4));
+    let journal = repository.path().canonicalize()?.join(JOURNAL_PATH);
+    assert_eq!(
+        json_output(&board)?["message"],
+        format!(
+            "reservation replay failed for {}: journal operation names unknown reservation {UNKNOWN_RESERVATION_ID}",
+            journal.display()
+        )
+    );
+    Ok(())
+}
+
 fn typed_replay_failure_repository() -> TestResult<TempDir> {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     let seed = run_berth(

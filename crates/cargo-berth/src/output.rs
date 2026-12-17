@@ -1773,6 +1773,33 @@ const fn integration_evidence_status(evidence: &IntegrationEvidenceStatus) -> Ou
     }
 }
 
+fn release_outcome(disposition: &ReleaseDisposition) -> String {
+    match disposition {
+        ReleaseDisposition::Integrated => "The work reached its integration target".to_owned(),
+        ReleaseDisposition::RewrittenIntegration(commit) => {
+            format!("Commit {} contains the rewritten work", commit.as_ref())
+        },
+        ReleaseDisposition::UnchangedScopes(evidence) => format!(
+            "The reserved paths match target commit {}",
+            evidence.target_commit()
+        ),
+        ReleaseDisposition::KeptOnBranch(reason) => {
+            format!("The work remains on its branch: {reason}")
+        },
+        ReleaseDisposition::Abandoned(reason) => format!("The owner abandoned the work: {reason}"),
+        ReleaseDisposition::RetiredOrphan(reason) => {
+            format!("cargo-berth retired the orphaned reservation: {reason}")
+        },
+    }
+}
+
+fn release_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
+    format!(
+        "Reservation {id} released. {}.",
+        release_outcome(disposition)
+    )
+}
+
 const fn release_disposition_status(disposition: &ReleaseDisposition) -> OutputStatus {
     match disposition {
         ReleaseDisposition::Integrated | ReleaseDisposition::RewrittenIntegration(_) => {
@@ -2264,18 +2291,7 @@ impl OutputEnvelope {
         path: &Path,
         error: &ReservationReplayError,
     ) -> Self {
-        Self::replay_failure_message(
-            command_verb,
-            format!("reservation replay failed for {}: {error}", path.display()),
-            error,
-        )
-    }
-
-    pub(crate) fn replay_failure_message(
-        command_verb: CommandVerb,
-        message: String,
-        error: &ReservationReplayError,
-    ) -> Self {
+        let message = format!("reservation replay failed for {}: {error}", path.display());
         let mut output_envelope = Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -3428,14 +3444,15 @@ impl OutputEnvelope {
         disposition: ReleaseDisposition,
         evidence: IntegrationEvidenceStatus,
     ) -> Self {
+        let outcome = release_outcome(&disposition);
         let message = match &evidence {
             IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
-                "Reservation {reservation_id} was already released with disposition {disposition:?}; integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing."
+                "Reservation {reservation_id} was already released. {outcome}. Integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing."
             ),
             IntegrationEvidenceStatus::NotIntegrated
             | IntegrationEvidenceStatus::TrunkRewritten
             | IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} was already released with disposition {disposition:?}. This release changed nothing."
+                "Reservation {reservation_id} was already released. {outcome}. This release changed nothing."
             ),
         };
         Self::released_with_message(
@@ -3455,7 +3472,7 @@ impl OutputEnvelope {
         session_mapping_publication: SessionIdentityMappingPublication,
     ) -> Self {
         let message = message_with_session_mapping_publication(
-            format!("Reservation {reservation_id} recorded disposition {disposition:?}."),
+            release_message(reservation_id, &disposition),
             &session_mapping_publication,
         );
         Self::released_with_message(
@@ -3624,9 +3641,9 @@ impl OutputEnvelope {
                         | ReleaseDisposition::RewrittenIntegration(_)
                         | ReleaseDisposition::Abandoned(_)
                         | ReleaseDisposition::RetiredOrphan(_)
-                        | ReleaseDisposition::UnchangedScopes(_) => format!(
-                            "Reservation {reservation_id} recorded disposition {disposition:?}."
-                        ),
+                        | ReleaseDisposition::UnchangedScopes(_) => {
+                            release_message(*reservation_id, disposition)
+                        },
                     },
                     session_mapping_publication,
                 ),
@@ -5810,6 +5827,78 @@ mod tests {
     use crate::reservation::ReservationReplayError;
 
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
+
+    #[test]
+    fn release_messages_describe_the_outcome() -> Result<(), Box<dyn std::error::Error>> {
+        use super::IntegrationEvidenceStatus;
+        use super::ReleaseDisposition;
+        use super::SessionIdentityMappingPublication;
+        let id = ReservationId::new();
+        let oid = "a".repeat(40);
+        let evidence = IntegrationEvidenceStatus::Integrated {
+            trunk_oid: oid.parse()?,
+            proof:     crate::reservation::IntegrationProof::default(),
+            witness:   crate::reservation::IntegrationWitness::default(),
+        };
+        let settled =
+            OutputEnvelope::release_already_settled(id, ReleaseDisposition::Integrated, evidence);
+        assert_eq!(
+            settled.message,
+            format!(
+                "Reservation {id} was already released. The work reached its integration target. Integration target commit {oid} still carries its integration evidence. This release changed nothing."
+            )
+        );
+        let settled = OutputEnvelope::release_already_settled(
+            id,
+            ReleaseDisposition::KeptOnBranch("later".parse()?),
+            IntegrationEvidenceStatus::NotIntegrated,
+        );
+        assert_eq!(
+            settled.message,
+            format!(
+                "Reservation {id} was already released. The work remains on its branch: later. This release changed nothing."
+            )
+        );
+        let unchanged = serde_json::from_value(serde_json::json!({"target_commit":oid}))?;
+        for (disposition, outcome) in [
+            (
+                ReleaseDisposition::Integrated,
+                "The work reached its integration target".to_owned(),
+            ),
+            (
+                ReleaseDisposition::RewrittenIntegration(oid.parse()?),
+                format!("Commit {oid} contains the rewritten work"),
+            ),
+            (
+                ReleaseDisposition::UnchangedScopes(unchanged),
+                format!("The reserved paths match target commit {oid}"),
+            ),
+            (
+                ReleaseDisposition::Abandoned("obsolete".parse()?),
+                "The owner abandoned the work: obsolete".to_owned(),
+            ),
+            (
+                ReleaseDisposition::RetiredOrphan("gone".parse()?),
+                "cargo-berth retired the orphaned reservation: gone".to_owned(),
+            ),
+        ] {
+            let expected = format!("Reservation {id} released. {outcome}.");
+            let released = OutputEnvelope::released(
+                id,
+                disposition.clone(),
+                super::CoordinationRunMarkerRetirement::Removed,
+                SessionIdentityMappingPublication::Published,
+            );
+            assert_eq!(released.message, expected);
+            let resolved = OutputEnvelope::resolved(super::ResolvePayload::Released {
+                reservation_id: id,
+                disposition,
+                session_mapping_publication: SessionIdentityMappingPublication::Published,
+            });
+            assert_eq!(resolved.message, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn object_unknown_ordering_refusal_names_object_repair()

@@ -26,14 +26,14 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     };
     let main = repository
         .main_repo()
-        .map_err(|error| read::failure("read main worktree", error))?;
+        .map_err(|error| read::failure(root, "read main worktree", error))?;
     let main_root = std::fs::canonicalize(main.workdir().unwrap_or_else(|| main.git_dir()))
-        .map_err(|error| read::failure("resolve main worktree", error))?;
+        .map_err(|error| read::failure(root, "resolve main worktree", error))?;
     // Reuse the packed refs from the replacement-ref check in `read::open`.
     let snapshot = repository
         .refs
         .cached_packed_buffer()
-        .map_err(|error| read::failure("read packed worktree refs", error))?;
+        .map_err(|error| read::failure(root, "read packed worktree refs", error))?;
     let packed = snapshot.as_deref().map(|snapshot| &**snapshot);
 
     let mut bytes = Vec::new();
@@ -52,7 +52,7 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     let mut linked = Vec::new();
     for proxy in main
         .worktrees()
-        .map_err(|error| read::failure("read worktree registry", error))?
+        .map_err(|error| read::failure(root, "read worktree registry", error))?
     {
         let Ok(registration) = LinkedWorktree::read(proxy.git_dir()) else {
             return Ok(RepositoryRead::GitRequired(
@@ -65,7 +65,7 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     for (registration, proxy) in linked {
         let id = proxy
             .id()
-            .map_err(|error| read::failure("read worktree registration name", error))?;
+            .map_err(|error| read::failure(root, "read worktree registration name", error))?;
         let mut head_name = b"worktrees/".to_vec();
         head_name.extend_from_slice(id.as_ref());
         head_name.extend_from_slice(b"/HEAD");
@@ -104,9 +104,13 @@ impl LinkedWorktree {
             GitError::file_io(READ_LINKED_WORKTREE_REGISTRATION, &registration, error)
         })?;
         let path = gix::path::from_bstr(gitdir.trim_ascii_end().as_bstr())
-            .map_err(|error| read::failure("read linked worktree path", error))?;
+            .map_err(|error| read::failure(administration, "read linked worktree path", error))?;
         if path.as_os_str().is_empty() {
-            return Err(read::failure("read linked worktree path", "empty gitdir"));
+            return Err(read::failure(
+                administration,
+                "read linked worktree path",
+                "empty gitdir",
+            ));
         }
         let root = if path.file_name() == Some(OsStr::new(".git")) {
             path.parent().unwrap_or_else(|| path.as_ref())
@@ -120,8 +124,9 @@ impl LinkedWorktree {
             });
         }
         let resolve = |path: &Path| {
-            gix::path::realpath(administration.join(path))
-                .map_err(|error| read::failure("resolve relative worktree path", error))
+            gix::path::realpath(administration.join(path)).map_err(|error| {
+                read::failure(administration, "resolve relative worktree path", error)
+            })
         };
         Ok(Self {
             root:    resolve(root)?,
@@ -146,7 +151,7 @@ fn append_worktree_head(
     let Some(head) = main
         .refs
         .try_find_packed(head_name, packed)
-        .map_err(|error| read::failure("read worktree HEAD", error))?
+        .map_err(|error| read::failure(main.git_dir(), "read worktree HEAD", error))?
     else {
         return Ok(RepositoryRead::GitRequired(
             GitReadRequirement::ExtendedWorktreeRegistration,
@@ -166,7 +171,7 @@ fn append_worktree_head(
             let reference = main
                 .refs
                 .try_find_packed(&branch, packed)
-                .map_err(|error| read::failure("read worktree branch", error))?;
+                .map_err(|error| read::failure(main.git_dir(), "read worktree branch", error))?;
             let head_id = match reference.map(|reference| reference.target) {
                 Some(Target::Object(id)) => id,
                 Some(Target::Symbolic(_)) => {

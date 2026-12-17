@@ -173,16 +173,25 @@ impl RetentionRefReader {
                 return Ok(RepositoryRead::GitRequired(*requirement));
             },
         };
-        let packed = repository
-            .refs
-            .open_packed_buffer()
-            .map_err(|error| failure("read current packed retention refs", error))?;
+        let packed = repository.refs.open_packed_buffer().map_err(|error| {
+            failure(
+                repository.git_dir(),
+                "read current packed retention refs",
+                error,
+            )
+        })?;
         let mut required = Vec::new();
         for write in writes {
             let reference = repository
                 .refs
                 .try_find_packed(write.reference(), packed.as_ref())
-                .map_err(|error| failure("read retention reference", error))?;
+                .map_err(|error| {
+                    failure(
+                        repository.git_dir(),
+                        "look up packed retention reference",
+                        error,
+                    )
+                })?;
             let current = match reference {
                 Some(reference) => match reference.target.try_id() {
                     Some(id) => ReferenceLookup::Present(
@@ -255,10 +264,10 @@ fn open_with_allowed_system_config(
                 // object semantics whenever replacement history could be selected.
                 let references = repository
                     .references()
-                    .map_err(|error| failure("read replacement references", error))?;
+                    .map_err(|error| failure(root, "open replacement references", error))?;
                 let mut replacements = references
                     .prefixed("refs/replace/")
-                    .map_err(|error| failure("read replacement references", error))?;
+                    .map_err(|error| failure(root, "list replacement references", error))?;
                 if std::env::var_os("GIT_REPLACE_REF_BASE").is_some()
                     || replacements.next().is_some()
                 {
@@ -274,20 +283,20 @@ fn open_with_allowed_system_config(
         },
         Err(error) => {
             // SHA-256 is rejected during open, before a repository snapshot exists.
-            let (path, _) =
-                gix::discover::upwards(root).map_err(|_| failure("open repository", &error))?;
+            let (path, _) = gix::discover::upwards(root)
+                .map_err(|cause| failure(root, "discover repository", cause))?;
             let (git_dir, _) = path.into_repository_and_work_tree_directories();
             let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
                 Ok(relative) => git_dir.join(relative.trim()),
                 Err(error) if error.kind() == ErrorKind::NotFound => git_dir,
-                Err(error) => return Err(failure("read common directory", error)),
+                Err(error) => return Err(failure(root, "read common directory", error)),
             };
             let config =
                 gix::config::File::from_path_no_includes(common_dir.join("config"), Source::Local)
-                    .map_err(|error| failure("read repository format", error))?;
+                    .map_err(|error| failure(root, "read repository format", error))?;
             match repository_format(&config) {
                 RepositoryRead::GitRequired(reason) => Ok(RepositoryRead::GitRequired(reason)),
-                RepositoryRead::InProcess(()) => Err(failure("open repository", error)),
+                RepositoryRead::InProcess(()) => Err(failure(root, "open repository", error)),
             }
         },
     }
@@ -339,10 +348,14 @@ fn repository_format(config: &File) -> RepositoryRead<()> {
 }
 
 /// Convert backend failures at the boundary, retaining the failed operation.
-pub(super) fn failure(activity: &'static str, error: impl std::fmt::Display) -> GitError {
+pub(super) fn failure(
+    root: &Path,
+    activity: &'static str,
+    error: impl std::fmt::Display,
+) -> GitError {
     GitError::RepositoryReadFailed {
         activity,
-        diagnostic: error.to_string(),
+        diagnostic: format!("{}: {error}", root.display()),
     }
 }
 
@@ -386,7 +399,7 @@ pub(super) fn status_for_pathspecs(
     }
     let index = repository
         .index_or_empty()
-        .map_err(|error| failure("read index", error))?;
+        .map_err(|error| failure(root, "read index", error))?;
     if index.entries().iter().any(|entry| entry.stage_raw() != 0) {
         return Ok(RepositoryRead::GitRequired(
             GitReadRequirement::UnmergedIndex,
@@ -403,10 +416,10 @@ pub(super) fn status_for_pathspecs(
     }
     let dirwalk = repository
         .dirwalk_options()
-        .map_err(|error| failure("configure untracked files", error))?;
+        .map_err(|error| failure(root, "configure untracked files", error))?;
     let changes = repository
         .status(Discard)
-        .map_err(|error| failure("configure status", error))?
+        .map_err(|error| failure(root, "configure status", error))?
         .index_worktree_options_mut(|options| options.dirwalk_options = Some(dirwalk))
         .untracked_files(UntrackedFiles::Files)
         .index_worktree_rewrites(None)
@@ -416,11 +429,11 @@ pub(super) fn status_for_pathspecs(
                 .iter()
                 .map(|pathspec| gix::bstr::BString::from(pathspec.as_bytes())),
         )
-        .map_err(|error| failure("read status", error))?;
+        .map_err(|error| failure(root, "read status", error))?;
     let mut paths: BTreeMap<Vec<u8>, [u8; 2]> = BTreeMap::new();
     let mut untracked = std::collections::BTreeSet::new();
     for change in changes {
-        let change = change.map_err(|error| failure("read status entry", error))?;
+        let change = change.map_err(|error| failure(root, "read status entry", error))?;
         let path = change.location().to_vec();
         let columns = paths.entry(path.clone()).or_insert(*b"  ");
         match change {
@@ -442,7 +455,11 @@ pub(super) fn status_for_pathspecs(
                         }
                     },
                     Change::Rewrite { .. } => {
-                        return Err(failure("read status", "rename tracking remained enabled"));
+                        return Err(failure(
+                            root,
+                            "read index changes",
+                            "rename tracking remained enabled",
+                        ));
                     },
                 };
             },
@@ -462,7 +479,11 @@ pub(super) fn status_for_pathspecs(
                     return Ok(RepositoryRead::GitRequired(GitReadRequirement::IntentToAdd));
                 },
                 Some(Summary::Renamed | Summary::Copied) => {
-                    return Err(failure("read status", "rename tracking remained enabled"));
+                    return Err(failure(
+                        root,
+                        "read worktree changes",
+                        "rename tracking remained enabled",
+                    ));
                 },
                 None => {},
             },
@@ -522,7 +543,7 @@ pub(super) fn attachment(root: &Path) -> Result<RepositoryRead<HeadAttachment>, 
     };
     let head = repository
         .head()
-        .map_err(|error| failure("read HEAD attachment", error))?;
+        .map_err(|error| failure(root, "read HEAD attachment", error))?;
     if matches!(&head.kind, gix::head::Kind::Symbolic(reference) if reference.target.try_id().is_none())
     {
         return Ok(RepositoryRead::GitRequired(
@@ -553,7 +574,7 @@ pub(super) fn reference(
     };
     let reference = repository
         .try_find_reference(name)
-        .map_err(|error| failure("read reference", error))?;
+        .map_err(|error| failure(root, "read reference", error))?;
     match reference {
         Some(reference) => match reference.try_id() {
             Some(id) => Ok(RepositoryRead::InProcess(ReferenceLookup::Present(
@@ -621,12 +642,12 @@ impl<'root> CommitRepositoryReader<'root> {
         let id = if let Some(id) = exact_object {
             Some(
                 gix::ObjectId::from_hex(id.to_string().as_bytes())
-                    .map_err(|error| failure("read exact object id", error))?,
+                    .map_err(|error| failure(self.root, "read exact object id", error))?,
             )
         } else if reference_name == GIT_HEAD_REVISION {
             let head = repository
                 .head()
-                .map_err(|error| failure("read HEAD", error))?;
+                .map_err(|error| failure(self.root, "read HEAD", error))?;
             if matches!(&head.kind, gix::head::Kind::Symbolic(reference) if reference.target.try_id().is_none())
             {
                 return Ok(RepositoryRead::GitRequired(
@@ -637,7 +658,7 @@ impl<'root> CommitRepositoryReader<'root> {
         } else {
             match repository
                 .try_find_reference(reference_name)
-                .map_err(|error| failure("read commit reference", error))?
+                .map_err(|error| failure(self.root, "read commit reference", error))?
             {
                 Some(reference) => match reference.try_id() {
                     Some(id) => Some(id.detach()),
@@ -655,7 +676,7 @@ impl<'root> CommitRepositoryReader<'root> {
         };
         let Some(object) = repository
             .try_find_object(id)
-            .map_err(|error| failure("read referenced object", error))?
+            .map_err(|error| failure(self.root, "read referenced object", error))?
         else {
             return Ok(RepositoryRead::InProcess(CommitObjectResolution::Missing));
         };
@@ -692,22 +713,22 @@ pub(super) fn merge_result_paths(
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
     command::with_spawn_lock(|| {
-        let object_id = |id: &GitObjectId| {
+        let object_id = |id: &GitObjectId, activity| {
             gix::ObjectId::from_hex(id.to_string().as_bytes())
-                .map_err(|error| failure("read tree object id", error))
+                .map_err(|error| failure(root, activity, error))
         };
         let trunk = repository
-            .find_commit(object_id(trunk)?)
-            .map_err(|error| failure("read trunk commit", error))?
+            .find_commit(object_id(trunk, "parse trunk commit id")?)
+            .map_err(|error| failure(root, "read trunk commit", error))?
             .tree()
-            .map_err(|error| failure("read trunk tree", error))?;
+            .map_err(|error| failure(root, "read trunk tree", error))?;
         let result = repository
-            .find_tree(object_id(result_tree)?)
-            .map_err(|error| failure("read merge result tree", error))?;
+            .find_tree(object_id(result_tree, "parse merge result tree id")?)
+            .map_err(|error| failure(root, "read merge result tree", error))?;
         let mut names = Vec::new();
         trunk
             .changes()
-            .map_err(|error| failure("prepare tree comparison", error))?
+            .map_err(|error| failure(root, "prepare tree comparison", error))?
             .options(|options| {
                 options.track_path().track_rewrites(None);
             })
@@ -717,7 +738,7 @@ pub(super) fn merge_result_paths(
                 }
                 Ok(ControlFlow::Continue(()))
             })
-            .map_err(|error| failure("compare merge result tree", error))?;
+            .map_err(|error| failure(root, "compare merge result tree", error))?;
         let paths = names
             .into_iter()
             .map(|name| {
@@ -743,13 +764,13 @@ pub(super) fn upstreams(
     let config = repository.config_snapshot();
     let platform = repository
         .references()
-        .map_err(|error| failure("read branches", error))?;
+        .map_err(|error| failure(root, "read branches for upstreams", error))?;
     let branches = platform
         .prefixed(GIT_LOCAL_BRANCH_REF_PREFIX)
-        .map_err(|error| failure("list branches", error))?;
+        .map_err(|error| failure(root, "list branches for upstreams", error))?;
     let mut upstreams = BTreeMap::new();
     for branch in branches {
-        let branch = branch.map_err(|error| failure("read branch", error))?;
+        let branch = branch.map_err(|error| failure(root, "read branch for upstreams", error))?;
         let short = branch.name().shorten();
         if config
             .plumbing()
@@ -790,7 +811,7 @@ pub(super) fn upstreams(
         } else {
             match branch.remote_tracking_ref_name(Direction::Fetch) {
                 Some(Ok(name)) => BranchUpstream::from_reference(&name.as_bstr().to_string())?,
-                Some(Err(error)) => return Err(failure("read tracking reference", error)),
+                Some(Err(error)) => return Err(failure(root, "read tracking reference", error)),
                 None => BranchUpstream::Unconfigured,
             }
         };
@@ -810,13 +831,14 @@ pub(super) fn branches_at(
     };
     let platform = repository
         .references()
-        .map_err(|error| failure("read branches", error))?;
+        .map_err(|error| failure(root, "read branches for tip matching", error))?;
     let branches = platform
         .prefixed(GIT_LOCAL_BRANCH_REF_PREFIX)
-        .map_err(|error| failure("list branches", error))?;
+        .map_err(|error| failure(root, "list branches for tip matching", error))?;
     let mut bytes = Vec::new();
     for branch in branches {
-        let branch = branch.map_err(|error| failure("read branch", error))?;
+        let branch =
+            branch.map_err(|error| failure(root, "read branch for tip matching", error))?;
         let Some(id) = branch.try_id() else {
             return Ok(RepositoryRead::GitRequired(
                 GitReadRequirement::SymbolicReference,
@@ -824,7 +846,7 @@ pub(super) fn branches_at(
         };
         let object = id
             .object()
-            .map_err(|error| failure("read branch object", error))?;
+            .map_err(|error| failure(root, "read branch object", error))?;
         if object.kind == Kind::Tag {
             return Ok(RepositoryRead::GitRequired(
                 GitReadRequirement::AnnotatedTag,
@@ -870,6 +892,74 @@ mod tests {
     enum EnvironmentTestRole {
         Child,
         ParentFinished,
+    }
+
+    #[test]
+    fn read_failure_names_the_step_and_directory() {
+        let path = std::path::Path::new("/repo");
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        for activity in [
+            "compare merge result tree",
+            "configure status",
+            "configure untracked files",
+            "discover repository",
+            "list branches for upstreams",
+            "list branches for tip matching",
+            "list replacement references",
+            "list retention references",
+            "look up packed retention reference",
+            "open replacement references",
+            "open repository",
+            "open retention references",
+            "parse recorded HEAD",
+            "parse recorded HEAD reference",
+            "prepare history walk",
+            "prepare tree comparison",
+            "read HEAD",
+            "read HEAD attachment",
+            "read branch for upstreams",
+            "read branch for tip matching",
+            "read branch object",
+            "read branches for upstreams",
+            "read branches for tip matching",
+            "read commit reference",
+            "read common directory",
+            "read current packed retention refs",
+            "read exact object id",
+            "read history object id",
+            "read history parents",
+            "read index",
+            "read index changes",
+            "read linked worktree path",
+            "read main worktree",
+            "read merge result tree",
+            "read packed worktree refs",
+            "read reference",
+            "read referenced object",
+            "read repository format",
+            "read retention reference",
+            "read shallow boundary",
+            "read status",
+            "read status entry",
+            "read tracking reference",
+            "parse trunk commit id",
+            "parse merge result tree id",
+            "read trunk commit",
+            "read trunk tree",
+            "read worktree HEAD",
+            "read worktree branch",
+            "read worktree changes",
+            "read worktree registration name",
+            "read worktree registry",
+            "resolve main worktree",
+            "resolve relative worktree path",
+            "verify recorded HEAD",
+        ] {
+            assert_eq!(
+                super::failure(path, activity, &error).to_string(),
+                format!("could not {activity}: {}: {error}", path.display())
+            );
+        }
     }
 
     fn git_shim_path(directory: &Path, setup: &str) -> FixtureResult<OsString> {

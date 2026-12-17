@@ -117,8 +117,7 @@ pub(super) enum DriftFingerprintError {
     },
     GitOperation(&'static str, PathBuf, Box<GitError>),
     MalformedGitOutput(String),
-    NonUtf8Path(String),
-    InvalidPath(String),
+
     Reservation(String),
     WorkerPanicked {
         activity: FullDriftObservationActivity,
@@ -144,24 +143,7 @@ impl Display for DriftFingerprintError {
                     root.display()
                 )
             },
-            Self::MalformedGitOutput(diagnostic) => {
-                write!(
-                    formatter,
-                    "git returned malformed drift output: {diagnostic}"
-                )
-            },
-            Self::NonUtf8Path(diagnostic) => {
-                write!(
-                    formatter,
-                    "git reported a non-UTF-8 drift path: {diagnostic}"
-                )
-            },
-            Self::InvalidPath(diagnostic) => {
-                write!(
-                    formatter,
-                    "git reported an invalid drift path: {diagnostic}"
-                )
-            },
+            Self::MalformedGitOutput(diagnostic) => formatter.write_str(diagnostic),
             Self::Reservation(diagnostic) => formatter.write_str(diagnostic),
             Self::WorkerPanicked { activity } => {
                 write!(
@@ -182,6 +164,13 @@ impl Display for DriftFingerprintError {
 impl std::error::Error for DriftFingerprintError {}
 
 impl DriftFingerprintError {
+    pub(super) fn output_at(self, command: &str, root: &Path) -> Self {
+        Self::MalformedGitOutput(format!(
+            "git {command} at {} returned malformed drift output: {self}",
+            root.display()
+        ))
+    }
+
     pub(super) fn query_at<'root>(
         query: &'static str,
         root: &'root Path,
@@ -231,12 +220,16 @@ pub(super) fn parse_incursion_path_log(
     .map_err(|error| {
         malformed(match error {
             MarkedLogError::MissingMarker => {
-                "incursion log record omitted its boundary marker".to_owned()
+                format!(
+                    "missing incursion log marker near {}",
+                    bytes[..bytes.len().min(80)].escape_ascii()
+                )
             },
             MarkedLogError::MissingField { index } => {
                 format!(
-                    "incursion log ended before its {}",
-                    INCURSION_RECORD_FIELDS[index]
+                    "incursion log ended before its {} near {}",
+                    INCURSION_RECORD_FIELDS[index],
+                    bytes[bytes.len().saturating_sub(80)..].escape_ascii()
                 )
             },
         })
@@ -246,15 +239,19 @@ pub(super) fn parse_incursion_path_log(
         .map(|record| {
             let [commit_field, committed_at_field, subject_field] = record.fields;
             let commit = std::str::from_utf8(commit_field)
-                .map_err(|error| malformed(error.to_string()))?
+                .map_err(|error| malformed(format!("{}: {error}", commit_field.escape_ascii())))?
                 .parse::<GitObjectId>()
-                .map_err(|error| malformed(error.to_string()))?;
+                .map_err(|error| malformed(format!("{}: {error}", commit_field.escape_ascii())))?;
             let committed_at = std::str::from_utf8(committed_at_field)
-                .map_err(|error| malformed(error.to_string()))?
+                .map_err(|error| {
+                    malformed(format!("{}: {error}", committed_at_field.escape_ascii()))
+                })?
                 .parse::<CommitterTime>()
-                .map_err(|error| malformed(error.to_string()))?;
+                .map_err(|error| {
+                    malformed(format!("{}: {error}", committed_at_field.escape_ascii()))
+                })?;
             let subject = std::str::from_utf8(subject_field)
-                .map_err(|error| malformed(error.to_string()))?
+                .map_err(|error| malformed(format!("{}: {error}", subject_field.escape_ascii())))?
                 .to_owned();
             let paths = record
                 .paths
@@ -285,9 +282,19 @@ pub(super) fn parse_phase_committed_paths(
     let mut index = 0;
     while index < fields.len() {
         let anchor = std::str::from_utf8(fields[index])
-            .map_err(|error| DriftFingerprintError::MalformedGitOutput(error.to_string()))?
+            .map_err(|error| {
+                DriftFingerprintError::MalformedGitOutput(format!(
+                    "invalid anchor {}: {error}",
+                    fields[index].escape_ascii()
+                ))
+            })?
             .parse::<GitObjectId>()
-            .map_err(|error| DriftFingerprintError::MalformedGitOutput(error.to_string()))?;
+            .map_err(|error| {
+                DriftFingerprintError::MalformedGitOutput(format!(
+                    "invalid anchor {}: {error}",
+                    fields[index].escape_ascii()
+                ))
+            })?;
         if !anchor_set.contains(&anchor) {
             return Err(DriftFingerprintError::MalformedGitOutput(format!(
                 "phase diff named an unrequested anchor {anchor}"
@@ -343,17 +350,19 @@ fn parse_phase_name_status_path<'output>(
             )
         })
     {
-        return Err(DriftFingerprintError::MalformedGitOutput(
-            "phase name-status output contained an invalid status".to_owned(),
-        ));
+        return Err(DriftFingerprintError::MalformedGitOutput(format!(
+            "phase name-status output contained an invalid status: {}",
+            status.escape_ascii()
+        )));
     }
     if let Some(path) = inline_path {
         return Ok(path);
     }
     let Some(path) = fields.get(*index) else {
-        return Err(DriftFingerprintError::MalformedGitOutput(
-            "phase name-status output ended before its path".to_owned(),
-        ));
+        return Err(DriftFingerprintError::MalformedGitOutput(format!(
+            "phase name-status output ended before its path: {}",
+            status.escape_ascii()
+        )));
     };
     *index += 1;
     Ok(path)
@@ -392,7 +401,10 @@ pub(super) fn parse_working_tree_status(
 }
 
 /// Read changed path bytes so scope checks can include paths outside UTF-8.
-pub(crate) fn unparsed_working_tree_changed_paths(bytes: &[u8]) -> Result<Vec<Vec<u8>>, GitError> {
+pub(crate) fn unparsed_working_tree_changed_paths(
+    root: &Path,
+    bytes: &[u8],
+) -> Result<Vec<Vec<u8>>, GitError> {
     let mut paths = Vec::new();
     visit_working_tree_status(bytes, |status, path| {
         if !matches!(status, b"!!" | b"  ") {
@@ -402,7 +414,7 @@ pub(crate) fn unparsed_working_tree_changed_paths(bytes: &[u8]) -> Result<Vec<Ve
     })
     .map_err(|error| GitError::RepositoryReadFailed {
         activity:   "read working tree status paths",
-        diagnostic: error.to_string(),
+        diagnostic: error.output_at("status", root).to_string(),
     })?;
     Ok(paths)
 }
@@ -416,17 +428,19 @@ fn visit_working_tree_status<'status>(
         .filter(|field| !field.is_empty());
     while let Some(record) = fields.next() {
         let [index_status, worktree_status, b' ', _, ..] = record else {
-            return Err(DriftFingerprintError::MalformedGitOutput(
-                "porcelain status record did not contain XY and a path".to_owned(),
-            ));
+            return Err(DriftFingerprintError::MalformedGitOutput(format!(
+                "porcelain status record did not contain XY and a path: {}",
+                record.escape_ascii()
+            )));
         };
         let status = [*index_status, *worktree_status];
         visit(&status, &record[3..])?;
         if status.iter().any(|column| matches!(column, b'R' | b'C')) {
             let Some(previous_path) = fields.next() else {
-                return Err(DriftFingerprintError::MalformedGitOutput(
-                    "porcelain rename or copy ended before its second path".to_owned(),
-                ));
+                return Err(DriftFingerprintError::MalformedGitOutput(format!(
+                    "porcelain rename or copy ended before its second path: {}",
+                    record.escape_ascii()
+                )));
             };
             visit(&status, previous_path)?;
         }
@@ -442,10 +456,18 @@ fn nul_fields(bytes: &[u8]) -> Vec<&[u8]> {
 }
 
 fn parse_path(bytes: &[u8]) -> Result<ReservationScopePath, DriftFingerprintError> {
-    let path = std::str::from_utf8(bytes)
-        .map_err(|error| DriftFingerprintError::NonUtf8Path(error.to_string()))?;
-    ReservationScopePath::from_str(path)
-        .map_err(|error| DriftFingerprintError::InvalidPath(error.to_string()))
+    let path = std::str::from_utf8(bytes).map_err(|error| {
+        DriftFingerprintError::MalformedGitOutput(format!(
+            "non-UTF-8 path {}: {error}",
+            bytes.escape_ascii()
+        ))
+    })?;
+    ReservationScopePath::from_str(path).map_err(|error| {
+        DriftFingerprintError::MalformedGitOutput(format!(
+            "invalid path {}: {error}",
+            bytes.escape_ascii()
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -470,6 +492,179 @@ mod tests {
 
     const COMMIT_OBJECT_ID: &str = "0000000000000000000000000000000000000000";
     const SECOND_COMMIT_OBJECT_ID: &str = "1111111111111111111111111111111111111111";
+
+    #[test]
+    fn drift_names_the_missing_or_unexpected_commit() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::path::Path::new("/repo");
+        let anchor = COMMIT_OBJECT_ID.parse::<GitObjectId>()?;
+        for (record, reason) in [
+            (
+                SECOND_COMMIT_OBJECT_ID.to_owned(),
+                format!("phase diff named an unrequested anchor {SECOND_COMMIT_OBJECT_ID}"),
+            ),
+            (
+                format!("{anchor}\0M\0file\0{anchor}\0"),
+                format!("phase diff repeated anchor {anchor}"),
+            ),
+        ] {
+            let error =
+                parse_phase_committed_paths(record.as_bytes(), std::slice::from_ref(&anchor))
+                    .err()
+                    .ok_or("invalid diff")?;
+            assert_eq!(
+                error.output_at("diff-tree", root).to_string(),
+                format!("git diff-tree at /repo returned malformed drift output: {reason}")
+            );
+        }
+        for (command, reason) in [
+            ("cat-file", "HEAD did not resolve to an object".to_owned()),
+            ("cat-file", "HEAD resolved ambiguously".to_owned()),
+            ("cat-file", "HEAD resolved to blob, not a commit".to_owned()),
+            (
+                "cat-file",
+                format!("phase reachability omitted requested anchor {anchor}"),
+            ),
+            (
+                "diff-tree",
+                format!("phase comparison omitted requested anchor {anchor}"),
+            ),
+        ] {
+            let error =
+                DriftFingerprintError::MalformedGitOutput(reason.clone()).output_at(command, root);
+            assert_eq!(
+                error.to_string(),
+                format!("git {command} at /repo returned malformed drift output: {reason}")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn drift_errors_keep_invalid_fields() -> Result<(), Box<dyn std::error::Error>> {
+        let root = std::path::Path::new("/repo");
+        let invalid = "bad";
+        let cause = invalid
+            .parse::<GitObjectId>()
+            .err()
+            .ok_or("invalid commit")?;
+        let error = parse_phase_committed_paths(invalid.as_bytes(), &[])
+            .err()
+            .ok_or("invalid anchor")?;
+        assert_eq!(
+            error.output_at("diff-tree", root).to_string(),
+            format!(
+                "git diff-tree at /repo returned malformed drift output: invalid anchor bad: {cause}"
+            )
+        );
+        let marker = INCURSION_ATTRIBUTION_RECORD_MARKER;
+        let log = format!("{marker}\0bad\x001700000000\0subject\0");
+        let error = parse_incursion_path_log(log.as_bytes())
+            .err()
+            .ok_or("invalid commit")?;
+        assert_eq!(
+            error.output_at("log", root).to_string(),
+            format!("git log at /repo returned malformed drift output: bad: {cause}")
+        );
+        let log = format!("{marker}\0{COMMIT_OBJECT_ID}\0bad\0subject\0");
+        let cause = invalid
+            .parse::<super::CommitterTime>()
+            .err()
+            .ok_or("invalid time")?;
+        let error = parse_incursion_path_log(log.as_bytes())
+            .err()
+            .ok_or("invalid log time")?;
+        assert_eq!(
+            error.output_at("log", root).to_string(),
+            format!("git log at /repo returned malformed drift output: bad: {cause}")
+        );
+        let error = parse_incursion_path_log(marker.as_bytes())
+            .err()
+            .ok_or("missing field")?;
+        assert_eq!(
+            error.output_at("log", root).to_string(),
+            format!(
+                "git log at /repo returned malformed drift output: incursion log ended before its commit near {}",
+                marker.as_bytes().escape_ascii()
+            )
+        );
+        let cause = "../bad"
+            .parse::<super::ReservationScopePath>()
+            .err()
+            .ok_or("invalid path")?;
+        let error = parse_working_tree_status(b"?? ../bad")
+            .err()
+            .ok_or("invalid status path")?;
+        assert_eq!(
+            error.output_at("status", root).to_string(),
+            format!(
+                "git status at /repo returned malformed drift output: invalid path ../bad: {cause}"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_drift_records_name_the_query_and_value() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let root = std::path::Path::new("/repo");
+        for (record, reason) in [
+            (
+                "bad",
+                "porcelain status record did not contain XY and a path: bad",
+            ),
+            (
+                "R  new",
+                "porcelain rename or copy ended before its second path: R  new",
+            ),
+        ] {
+            let error = parse_working_tree_status(record.as_bytes())
+                .err()
+                .ok_or("invalid status")?;
+            assert_eq!(
+                error.output_at("status", root).to_string(),
+                format!("git status at /repo returned malformed drift output: {reason}")
+            );
+        }
+        let anchor = COMMIT_OBJECT_ID.parse()?;
+        for (status, reason) in [
+            (
+                "Z",
+                "phase name-status output contained an invalid status: Z",
+            ),
+            ("M", "phase name-status output ended before its path: M"),
+        ] {
+            let record = format!("{anchor}\0{status}\0");
+            let error =
+                parse_phase_committed_paths(record.as_bytes(), std::slice::from_ref(&anchor))
+                    .err()
+                    .ok_or("invalid diff")?;
+            assert_eq!(
+                error.output_at("diff-tree", root).to_string(),
+                format!("git diff-tree at /repo returned malformed drift output: {reason}")
+            );
+        }
+        let invalid = b"?? \xff";
+        let cause = std::str::from_utf8(&invalid[3..])
+            .err()
+            .ok_or("invalid bytes")?;
+        let error = parse_working_tree_status(invalid)
+            .err()
+            .ok_or("invalid status path")?;
+        assert_eq!(
+            error.output_at("status", root).to_string(),
+            format!(
+                "git status at /repo returned malformed drift output: non-UTF-8 path \\xff: {cause}"
+            )
+        );
+        let error = parse_incursion_path_log(b"bad")
+            .err()
+            .ok_or("invalid log")?;
+        assert_eq!(
+            error.output_at("log", root).to_string(),
+            "git log at /repo returned malformed drift output: missing incursion log marker near bad"
+        );
+        Ok(())
+    }
 
     #[test]
     fn phase_diff_parser_keeps_empty_and_pathological_anchor_results_distinct()

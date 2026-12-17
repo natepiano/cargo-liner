@@ -2150,7 +2150,11 @@ fn ordering_declaration_transaction_error(
     error: OrderingDeclarationError,
 ) -> LedgerTransactionError {
     let replay_error = match error {
-        OrderingDeclarationError::Cycle(_) => EdgeReplayError::Cycle,
+        OrderingDeclarationError::Cycle { before, after, .. } => {
+            return LedgerTransactionError::LedgerUnreadable(LedgerError::ProposedOrderingCycle(
+                before, after,
+            ));
+        },
         OrderingDeclarationError::Replay(error) => error,
     };
     LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
@@ -3752,15 +3756,21 @@ mod tests {
             },
             |(), _, _| Ok::<_, std::io::Error>(()),
         );
-        assert!(matches!(
-            result,
-            Err(super::LedgerCommittedActionError::Transaction(
-                LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
-                    _,
-                    crate::edge::EdgeReplayError::Cycle
-                ))
-            ))
-        ));
+        let Err(super::LedgerCommittedActionError::Transaction(
+            LedgerTransactionError::LedgerUnreadable(
+                error @ LedgerError::ProposedOrderingCycle(..),
+            ),
+        )) = result
+        else {
+            panic!("expected a proposed ordering cycle")
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "proposed ordering edge {} -> {} creates a cycle",
+                ids[2], ids[0]
+            )
+        );
         let after = crate::edge::ordering_work();
         assert_eq!(after.graph_replays - before.graph_replays, 1);
         assert_eq!(after.cycle_checks - before.cycle_checks, operations.len());

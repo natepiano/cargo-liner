@@ -82,9 +82,15 @@ impl ClaimRepositoryFacts {
         let worktree_root = worktree_context
             .repository_root()
             .to_str()
-            .ok_or(ClaimError::NonUtf8WorktreeRoot)?
+            .ok_or_else(|| {
+                ClaimError::NonUtf8WorktreeRoot(worktree_context.repository_root().to_owned())
+            })?
             .parse()
-            .map_err(|_| ClaimError::InvalidCanonicalWorktreeRoot)?;
+            .map_err(|_| {
+                ClaimError::InvalidCanonicalWorktreeRoot(
+                    worktree_context.repository_root().to_owned(),
+                )
+            })?;
         Ok(Self {
             repository,
             head_snapshot,
@@ -113,6 +119,7 @@ fn read_live_head_snapshot(
 fn read_trunk_commit(
     worktree_context: &WorktreeContext,
     trunk: &str,
+    config: &BerthConfig,
 ) -> Result<TrunkObservationAtClaim, ClaimError> {
     let trunk_ref = format!("{HEADS_REF_PREFIX}{trunk}");
     match read_reference(worktree_context, &trunk_ref) {
@@ -120,7 +127,12 @@ fn read_trunk_commit(
         Err(ClaimError::MissingReference(reference)) => reference
             .parse::<FullRefName>()
             .map(TrunkObservationAtClaim::from)
-            .map_err(|_| ClaimError::InvalidTrunkReference),
+            .map_err(|_| {
+                ClaimError::InvalidTrunkReference(
+                    config.trunk_source(worktree_context.repository_root()),
+                    trunk.to_owned(),
+                )
+            }),
         Err(error) => Err(error),
     }
 }
@@ -132,7 +144,7 @@ pub(super) fn selected_target_and_tip(
     berth_config: &BerthConfig,
 ) -> Result<(ClaimTarget, TrunkObservationAtClaim), ClaimError> {
     let target = select_target(worktree_context, head_snapshot, request, berth_config)?;
-    let tip = read_trunk_commit(worktree_context, target.target.short_name())?;
+    let tip = read_trunk_commit(worktree_context, target.target.short_name(), berth_config)?;
     Ok((target, tip))
 }
 
@@ -175,7 +187,9 @@ fn read_head_snapshot_from_files(
             .parse()
             .or_else(|_| match repository.head_attachment() {
                 Ok(HeadAttachment::Branch { full_ref }) => Ok(full_ref.clone()),
-                Ok(HeadAttachment::Detached) | Err(_) => Err(ClaimError::InvalidHeadReference),
+                Ok(HeadAttachment::Detached) | Err(_) => {
+                    Err(ClaimError::InvalidHeadReference(path, reference.to_owned()))
+                },
             })?;
         let current_head = read_reference(worktree_context, &full_ref.to_string())?;
         return Ok((

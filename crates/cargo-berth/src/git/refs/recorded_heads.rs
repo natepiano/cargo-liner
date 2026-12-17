@@ -151,14 +151,14 @@ fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(
     for &(reference, tip) in changes {
         let name = reference
             .try_into()
-            .map_err(|error| read::failure("parse recorded HEAD reference", error))?;
+            .map_err(|error| read::failure(root, "parse recorded HEAD reference", error))?;
         let change = if let Some(tip) = tip {
             let id = gix::ObjectId::from_hex(tip.to_string().as_bytes())
-                .map_err(|error| read::failure("parse recorded HEAD", error))?;
+                .map_err(|error| read::failure(root, "parse recorded HEAD", error))?;
             // Unlike git update-ref, gix can create a ref to a missing object.
             repository
                 .find_commit(id)
-                .map_err(|error| read::failure("verify recorded HEAD", error))?;
+                .map_err(|error| read::failure(root, "verify recorded HEAD", error))?;
             Change::Update {
                 log:      gix::refs::transaction::LogChange::default(),
                 expected: PreviousValue::Any,
@@ -260,13 +260,14 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
     };
     let refs = repository
         .references()
-        .map_err(|error| read::failure("read retention reference", error))?;
+        .map_err(|error| read::failure(root, "open retention references", error))?;
     let mut current = BTreeMap::new();
     for entry in refs
         .prefixed(PREFIX)
-        .map_err(|error| read::failure("read retention reference", error))?
+        .map_err(|error| read::failure(root, "list retention references", error))?
     {
-        let reference = entry.map_err(|error| read::failure("read retention reference", error))?;
+        let reference =
+            entry.map_err(|error| read::failure(root, "read retention reference", error))?;
         if let Some(id) = reference.try_id() {
             current.insert(reference.name().as_bstr().to_string(), id.to_string());
         }

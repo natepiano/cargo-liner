@@ -301,8 +301,8 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
         | GateError::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
             OutputEnvelope::ledger_error(CommandVerb::Integrate, &error)
         },
-        GateError::Reconciliation(ReconcileError::Replay(error)) => {
-            OutputEnvelope::replay_failure(CommandVerb::Integrate, path, &error)
+        GateError::Reconciliation(ReconcileError::Replay(journal, error)) => {
+            OutputEnvelope::replay_failure(CommandVerb::Integrate, &journal, &error)
         },
         GateError::PermitReplay(error) => {
             OutputEnvelope::forced_integration_permit_replay_failure(path, &error)
@@ -374,6 +374,7 @@ mod tests {
             reservation_id,
             super::Path::new("/ledger/journal.ndjson"),
             GateError::Reconciliation(ReconcileError::Replay(
+                "/ledger/journal.ndjson".into(),
                 ReservationReplayError::UnknownReservation(reservation_id),
             )),
         );

@@ -124,7 +124,7 @@ pub(crate) enum LedgerError {
     /// A discovered administrative path was not UTF-8.
     NonUtf8GitPath(PathBuf),
     /// The derived administrative locator did not satisfy the journal contract.
-    InvalidAdministrativeLocator(String),
+    InvalidAdministrativeLocator(PathBuf, String),
     /// A canonical worktree root could not be reconstructed during identity validation.
     InvalidCanonicalWorktreeRoot(PathBuf),
     /// Ordinary filesystem access failed.
@@ -148,6 +148,8 @@ pub(crate) enum LedgerError {
     ReservationReplay(PathBuf, ReservationReplayError),
     /// Ordering relationships could not be replayed or repaired without losing other edges.
     OrderingReplay(PathBuf, EdgeReplayError),
+    /// The proposed edge closes a cycle in the ordering graph.
+    ProposedOrderingCycle(crate::ids::ReservationId, crate::ids::ReservationId),
     /// A Git reference transaction supplied an invalid target.
     InvalidRepositoryTrunk(String),
     /// A validated fact could not be encoded for the journal.
@@ -247,8 +249,12 @@ impl Display for LedgerError {
                 "Git path {} is not UTF-8",
                 path.as_os_str().as_encoded_bytes().escape_ascii()
             ),
-            Self::InvalidAdministrativeLocator(locator) => {
-                write!(f, "invalid worktree administrative locator: {locator}")
+            Self::InvalidAdministrativeLocator(path, locator) => {
+                write!(
+                    f,
+                    "invalid worktree administrative locator in {}: {locator}",
+                    path.display()
+                )
             },
             Self::InvalidCanonicalWorktreeRoot(path) => write!(
                 f,
@@ -272,6 +278,10 @@ impl Display for LedgerError {
             Self::ReservationReplay(path, error) => {
                 journal_failure(f, path, "reservation replay", error)
             },
+            Self::ProposedOrderingCycle(before, after) => write!(
+                f,
+                "proposed ordering edge {before} -> {after} creates a cycle"
+            ),
             Self::OrderingReplay(path, error) => journal_failure(f, path, "ordering replay", error),
             Self::InvalidRepositoryTrunk(error) => write!(
                 f,
@@ -521,6 +531,15 @@ mod tests {
     use crate::ledger::constants::WRITE_LOCK_ACQUISITION_LOG;
     use crate::ledger::constants::WRITE_LOCK_WAIT_LOG;
     use crate::ledger::constants::WRITE_TEMPORARY_PROJECTION;
+
+    #[test]
+    fn invalid_locator_names_the_git_file() {
+        assert_eq!(
+            LedgerError::InvalidAdministrativeLocator("/wt/.git".into(), "../bad".into())
+                .to_string(),
+            "invalid worktree administrative locator in /wt/.git: ../bad"
+        );
+    }
 
     #[test]
     fn ledger_errors_name_the_input_file() {

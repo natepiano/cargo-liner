@@ -1392,6 +1392,7 @@ enum CoverCreation {
 }
 
 struct ReconciliationAction {
+    journal:                       PathBuf,
     active_holders:                Vec<ActiveHolder>,
     cover_marker_publications:     Vec<(WorktreeContext, CoordinationRunId)>,
     cover_creation:                CoverCreation,
@@ -1827,7 +1828,10 @@ fn drift_observation_reservations_after_current_marker_sweep(
                 Ok(reservations) => {
                     CommittedActionValidation::AlreadySatisfied(reservations.clone())
                 },
-                Err(error) => CommittedActionValidation::Reject(ReconcileError::Replay(error)),
+                Err(error) => CommittedActionValidation::Reject(ReconcileError::Replay(
+                    worktree_context.journal_path(),
+                    error,
+                )),
             },
             |reservations| {
                 worktree_context
@@ -1964,7 +1968,12 @@ fn reconcile_with_open_ledger_once(
                                     .state()
                                     .reservations()
                                     .cloned()
-                                    .map_err(ReconcileError::Replay)
+                                    .map_err(|error| {
+                                        ReconcileError::Replay(
+                                            worktree_context.journal_path(),
+                                            error,
+                                        )
+                                    })
                             }) {
                                 Ok(preflight) => PreparedRewriteReconciliation {
                                     repository: rewrite_repository,
@@ -1985,17 +1994,18 @@ fn reconcile_with_open_ledger_once(
                                 recoverable_operations: prepared.recoverable_operations,
                                 action:                 prepared.action,
                             },
-                            Err(error) => {
-                                ReconciliationValidation::Reject(ReconcileError::from(error))
-                            },
+                            Err(error) => ReconciliationValidation::Reject(
+                                ReconcileError::planning(worktree_context, error),
+                            ),
                         }
                     },
                     |mut action: ReconciliationAction, state, recoverable_failures| {
                         // Rebuild action.active_holders from committed lifecycles before
                         // finish_cover_markers sweeps the markers.
-                        action.active_holders = active_reservation_holders(
-                            state.reservations().map_err(ReconcileError::Replay)?,
-                        );
+                        action.active_holders =
+                            active_reservation_holders(state.reservations().map_err(|error| {
+                                ReconcileError::Replay(worktree_context.journal_path(), error)
+                            })?);
                         action.commit_repairs(recoverable_failures)
                     },
                     |action, state, _| action.finish(state, journal_mutation_actor.worktree_id),
@@ -2296,7 +2306,7 @@ fn rewrite_target_tip_for_reservation<'cache>(
     let repository_root = repository.repository_root();
     let target = reservations
         .target_of(reservation_id, repository_trunk)
-        .map_err(ReconcileError::Replay)?;
+        .map_err(|error| ReconcileError::Replay(repository.context().journal_path(), error))?;
     let RewriteTargetJudgment::Available(judging_target) =
         rewrite_target_judgment(&mut observations.judgments, &target, |target| {
             target
@@ -2328,7 +2338,7 @@ pub(crate) fn prepare_rewrite_reconciliation<'operation>(
             ledger
                 .read_validated_journal()?
                 .into_reservations()
-                .map_err(ReconcileError::Replay)
+                .map_err(|error| ReconcileError::Replay(repository.context().journal_path(), error))
         })?,
     })
 }
@@ -2412,7 +2422,7 @@ fn read_rewrite_preflight(
         subject.validation = RewriteSubjectValidation::capture(
             reservations
                 .reservation(subject.validation.reservation_id)
-                .map_err(ReconcileError::Replay)?,
+                .map_err(|error| ReconcileError::Replay(worktree_context.journal_path(), error))?,
         );
     }
     Ok(preflight)
@@ -2505,7 +2515,7 @@ fn import_rewrite_candidates(
     for reservation_id in candidates {
         let reservation = reservations
             .reservation(reservation_id)
-            .map_err(ReconcileError::Replay)?;
+            .map_err(|error| ReconcileError::Replay(repository.context().journal_path(), error))?;
         let ReservationLifecycle::Outstanding { protected_tip } = reservation.lifecycle() else {
             continue;
         };
@@ -2572,7 +2582,9 @@ fn import_rewrite_candidates(
                     .push(RewriteSubjectValidation::capture(reservation));
                 *reservations = reservations
                     .with_pending_resnapshots(std::slice::from_ref(&operation))
-                    .map_err(ReconcileError::Replay)?;
+                    .map_err(|error| {
+                        ReconcileError::Replay(repository.context().journal_path(), error)
+                    })?;
                 preflight.operations.push(operation);
             },
             ScopedPatchComparisonObservation::Observed(
@@ -3169,6 +3181,7 @@ fn build_plan(
         operations:   changes.operations,
         cover_actors: HashMap::new(),
         action:       ReconciliationAction {
+            journal: worktree_context.journal_path(),
             active_holders: active_reservation_holders(reservations),
             cover_marker_publications: Vec::new(),
             cover_creation: CoverCreation::NoneCreated,
@@ -6244,6 +6257,7 @@ fn record_successor_scoped_patch_verdict(
 
 /// Collect every alert the retained reservations raise against the observed repository.
 fn reservation_alerts(
+    journal: &Path,
     reservations: &RetainedReservationSet,
     repository_snapshot: &RepositorySnapshot,
     confirmed_lost_evidence: &[ReservationId],
@@ -6258,7 +6272,7 @@ fn reservation_alerts(
                     reservation,
                     repository_snapshot.target_for(reservation.id()),
                 )
-                .map_err(ReconcileError::Replay)?,
+                .map_err(|error| ReconcileError::Replay(journal.to_owned(), error))?,
             );
         }
         // Released reservations no longer refresh merge extents, but their integration
@@ -6364,13 +6378,16 @@ impl ReconciliationAction {
         state: &ReplayedLedgerState<'_>,
         invoking_worktree: WorktreeId,
     ) -> Result<ReconciliationReport, ReconcileError> {
-        let reservations = state.reservations().map_err(ReconcileError::Replay)?;
+        let reservations = state
+            .reservations()
+            .map_err(|error| ReconcileError::Replay(self.journal.clone(), error))?;
         let ordering_graph = OrderingGraph::replay(state.coordination_events())
-            .map_err(ReconcileError::EdgeReplay)?;
+            .map_err(|error| LedgerError::OrderingReplay(self.journal.clone(), error))?;
         let constraints = ordering_graph
             .integration_constraints(reservations, &self.repository_snapshot, state.generation())
             .map_err(ReconcileError::MissingReadinessFact)?;
         let mut alerts = reservation_alerts(
+            &self.journal,
             reservations,
             &self.repository_snapshot,
             &self.confirmed_lost_evidence,
@@ -6389,7 +6406,7 @@ impl ReconciliationAction {
                 &self.object_reader,
                 reservations
                     .reservation(alert_subject.reservation_id)
-                    .map_err(ReconcileError::Replay)?,
+                    .map_err(|error| ReconcileError::Replay(self.journal.clone(), error))?,
                 alert_subject.worktree_liveness,
                 OrphanIntegrationEvidence::from(
                     &self
@@ -6481,8 +6498,7 @@ pub(crate) enum ReconcileError {
     Config(ConfigError),
     Git(GitError),
     Ledger(LedgerError),
-    Replay(ReservationReplayError),
-    EdgeReplay(EdgeReplayError),
+    Replay(PathBuf, ReservationReplayError),
     MissingReadinessFact(MissingReadinessFact),
     Transaction(LedgerTransactionError),
     WorktreeRegistry(WorktreeRegistryError),
@@ -6494,7 +6510,7 @@ pub(crate) enum ReconcileError {
 
 impl ReconcileError {
     /// Convert a failed prerequisite into the requesting verb's public response.
-    pub(crate) fn into_output(self, command_verb: CommandVerb, directory: &Path) -> OutputEnvelope {
+    pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
         match self {
             Self::Transaction(error @ LedgerTransactionError::LockContention(_)) => {
                 OutputEnvelope::contention(command_verb, &error.to_string())
@@ -6513,20 +6529,9 @@ impl ReconcileError {
             | Self::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
                 OutputEnvelope::ledger_error(command_verb, &error)
             },
-            Self::Replay(error) => match WorktreeContext::discover(directory) {
-                Ok(context) => {
-                    OutputEnvelope::replay_failure(command_verb, &context.journal_path(), &error)
-                },
-                Err(discovery) => OutputEnvelope::replay_failure_message(
-                    command_verb,
-                    format!(
-                        "Cannot locate the journal from {}: {discovery}. Reservation replay failed: {error}",
-                        directory.display()
-                    ),
-                    &error,
-                ),
+            Self::Replay(path, error) => {
+                OutputEnvelope::replay_failure(command_verb, &path, &error)
             },
-            Self::EdgeReplay(error) => OutputEnvelope::ledger_unreadable(command_verb, &error),
             Self::MissingReadinessFact(error) => {
                 OutputEnvelope::ledger_unreadable(command_verb, &error)
             },
@@ -6553,8 +6558,11 @@ impl Display for ReconcileError {
             Self::Config(error) => error.fmt(formatter),
             Self::Git(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
-            Self::Replay(error) => error.fmt(formatter),
-            Self::EdgeReplay(error) => error.fmt(formatter),
+            Self::Replay(path, error) => write!(
+                formatter,
+                "reservation replay failed for {}: {error}",
+                path.display()
+            ),
             Self::MissingReadinessFact(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
             Self::WorktreeRegistry(error) => error.fmt(formatter),
@@ -6590,13 +6598,17 @@ impl From<WorktreeRegistryError> for ReconcileError {
     fn from(error: WorktreeRegistryError) -> Self { Self::WorktreeRegistry(error) }
 }
 
-impl From<ReconciliationPlanningError> for ReconcileError {
-    fn from(error: ReconciliationPlanningError) -> Self {
+impl ReconcileError {
+    fn planning(context: &WorktreeContext, error: ReconciliationPlanningError) -> Self {
         match error {
             ReconciliationPlanningError::Git(error) => Self::Git(error),
             ReconciliationPlanningError::Config(error) => Self::Config(error),
-            ReconciliationPlanningError::Reservation(error) => Self::Replay(error),
-            ReconciliationPlanningError::Edge(error) => Self::EdgeReplay(error),
+            ReconciliationPlanningError::Reservation(error) => {
+                Self::Replay(context.journal_path(), error)
+            },
+            ReconciliationPlanningError::Edge(error) => {
+                Self::Ledger(LedgerError::OrderingReplay(context.journal_path(), error))
+            },
             ReconciliationPlanningError::WorktreeRegistry(error) => Self::WorktreeRegistry(error),
             ReconciliationPlanningError::RewriteSubjectChanged(reservation_id) => {
                 Self::RewriteSubjectChanged(reservation_id)
@@ -6679,19 +6691,28 @@ mod tests {
     const SUCCESSOR_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2f";
 
     #[test]
-    fn replay_failure_keeps_the_cause_when_discovery_fails()
+    fn replay_failure_keeps_the_original_journal_outside_a_worktree()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         let id = ReservationId::new();
-        let error =
-            super::ReconcileError::Replay(super::ReservationReplayError::UnknownReservation(id));
-        let output = serde_json::to_value(error.into_output(CommandVerb::Board, &root))?;
+        let error = super::ReconcileError::Replay(
+            root.join("journal.ndjson"),
+            super::ReservationReplayError::UnknownReservation(id),
+        );
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "reservation replay failed for {}/journal.ndjson: journal operation names unknown reservation {id}",
+                root.display()
+            )
+        );
+        let output = serde_json::to_value(error.into_output(CommandVerb::Board))?;
         assert_eq!(output["payload"]["kind"], "replay_failure");
         assert_eq!(
             output["message"],
             format!(
-                "Cannot locate the journal from {0}: no containing git worktree could be found for {0}. Reservation replay failed: journal operation names unknown reservation {id}",
+                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}",
                 root.display()
             )
         );
@@ -6703,7 +6724,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         crate::ledger::Ledger::check_failed_batch_heads(|root, _| {
             let result = super::reconcile(root, super::RecoveredBypassReporting::Defer);
-            assert!(matches!(result, Err(super::ReconcileError::Replay(_))));
+            assert!(matches!(result, Err(super::ReconcileError::Replay(..))));
             Ok(())
         })
     }
@@ -7829,8 +7850,7 @@ mod tests {
         let Err(error) = result else {
             return Err("persistent subject changes must remain retryable errors".into());
         };
-        let output =
-            serde_json::to_value(error.into_output(CommandVerb::Board, Path::new("/repo")))?;
+        let output = serde_json::to_value(error.into_output(CommandVerb::Board))?;
         assert_eq!(output["status"], "contention");
         assert!(
             output["message"]

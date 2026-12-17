@@ -127,14 +127,8 @@ impl ClaimCapacityRecovery {
         ledger: &Ledger,
         config: &BerthConfig,
     ) -> Result<(), ClaimError> {
-        let report = reconcile::reconcile_for_claim_capacity(repository, ledger, config).map_err(
-            |error| {
-                ClaimError::CapacityRecovery(
-                    repository.repository_root().to_owned(),
-                    Box::new(error),
-                )
-            },
-        )?;
+        let report = reconcile::reconcile_for_claim_capacity(repository, ledger, config)
+            .map_err(|error| ClaimError::CapacityRecovery(Box::new(error)))?;
         self.reports.push(report);
         Ok(())
     }
@@ -183,7 +177,7 @@ pub(crate) fn execute(
                     &expected_configuration_path,
                 );
             },
-            Err(error) => return error.into_output(CommandVerb::Claim, &invocation_directory),
+            Err(error) => return error.into_output(CommandVerb::Claim),
         };
     let ClaimRequest {
         reservation_selection,
@@ -786,7 +780,7 @@ enum FirstTouchClaimRejection {
     },
     Replay(ReservationReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(std::path::PathBuf),
     ReservationLimitReached(u32),
     IneligibleExplicitReservation(ReservationId),
     AmbiguousActiveRunReservations {
@@ -1555,8 +1549,8 @@ fn first_touch_execution_from_outcome(
             rejection,
         )) => Err(ClaimError::CoordinationIdentity(rejection)),
         LedgerCommittedActionOutcome::Rejected(
-            FirstTouchClaimRejection::InvalidCanonicalWorktreeRoot,
-        ) => Err(ClaimError::InvalidCanonicalWorktreeRoot),
+            FirstTouchClaimRejection::InvalidCanonicalWorktreeRoot(path),
+        ) => Err(ClaimError::InvalidCanonicalWorktreeRoot(path)),
         LedgerCommittedActionOutcome::Rejected(
             FirstTouchClaimRejection::ReservationLimitReached(maximum),
         ) => Ok(FirstTouchClaimExecution::ReservationLimitReached(maximum)),
@@ -1736,12 +1730,14 @@ fn claim_rejection_execution(
             worktree_context.journal_path(),
             error,
         )),
-        ClaimRejection::EdgeReplay(error) => Err(ClaimError::EdgeReplay(error)),
+        ClaimRejection::EdgeReplay(error) => Err(ClaimError::Ledger(
+            crate::ledger::LedgerError::OrderingReplay(worktree_context.journal_path(), error),
+        )),
         ClaimRejection::CoordinationIdentity(rejection) => {
             Err(ClaimError::CoordinationIdentity(rejection))
         },
-        ClaimRejection::InvalidCanonicalWorktreeRoot => {
-            Err(ClaimError::InvalidCanonicalWorktreeRoot)
+        ClaimRejection::InvalidCanonicalWorktreeRoot(path) => {
+            Err(ClaimError::InvalidCanonicalWorktreeRoot(path))
         },
         ClaimRejection::ReservationLimitReached(maximum) => {
             Ok(ClaimExecution::ReservationLimitReached(maximum))
@@ -3026,8 +3022,8 @@ fn validate_first_touch_run(
         Err(ClaimRunValidationError::CoordinationIdentity(rejection)) => {
             Err(FirstTouchClaimRejection::CoordinationIdentity(rejection))
         },
-        Err(ClaimRunValidationError::InvalidCanonicalWorktreeRoot) => {
-            Err(FirstTouchClaimRejection::InvalidCanonicalWorktreeRoot)
+        Err(ClaimRunValidationError::InvalidCanonicalWorktreeRoot(path)) => {
+            Err(FirstTouchClaimRejection::InvalidCanonicalWorktreeRoot(path))
         },
     }
 }
@@ -3038,7 +3034,7 @@ fn checked_claim_operation(
     operation: JournalOperation,
 ) -> Result<CycleFreeOrderingOperation, ClaimRejection> {
     CycleFreeOrderingOperation::check(state, operation).map_err(|error| match error {
-        OrderingDeclarationError::Cycle(cycle) => ClaimRejection::OrderingCycle(cycle),
+        OrderingDeclarationError::Cycle { cycle, .. } => ClaimRejection::OrderingCycle(cycle),
         OrderingDeclarationError::Replay(error) => ClaimRejection::EdgeReplay(error),
     })
 }

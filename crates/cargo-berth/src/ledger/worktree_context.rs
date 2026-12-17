@@ -256,8 +256,10 @@ impl WorktreeContext {
                 })?
                 .to_owned(),
         };
-        let administrative_locator = WorktreeAdministrativeLocator::from_str(&locator)
-            .map_err(|_| LedgerError::InvalidAdministrativeLocator(locator))?;
+        let administrative_locator =
+            WorktreeAdministrativeLocator::from_str(&locator).map_err(|_| {
+                LedgerError::InvalidAdministrativeLocator(repository_root.join(".git"), locator)
+            })?;
         let shared_ledger_directory =
             SharedLedgerDirectory(common_git_directory.join(LEDGER_DIRECTORY_NAME));
         Ok(Self {
@@ -294,8 +296,10 @@ impl WorktreeContext {
                 })?
                 .to_owned(),
         };
-        let administrative_locator = WorktreeAdministrativeLocator::from_str(&locator)
-            .map_err(|_| LedgerError::InvalidAdministrativeLocator(locator))?;
+        let administrative_locator =
+            WorktreeAdministrativeLocator::from_str(&locator).map_err(|_| {
+                LedgerError::InvalidAdministrativeLocator(repository_root.join(".git"), locator)
+            })?;
         let shared_ledger_directory =
             SharedLedgerDirectory(common_git_directory.join(LEDGER_DIRECTORY_NAME));
         Ok(Self {

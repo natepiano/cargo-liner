@@ -43,12 +43,14 @@ pub(super) fn read(
         },
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
-    Ok(match walk_parents(&reader, vec![object_id(&target)?])? {
-        RepositoryRead::InProcess(parents) => {
-            RepositoryRead::InProcess(CommitHistory { target, parents })
+    Ok(
+        match walk_parents(&reader, vec![object_id(root, &target)?])? {
+            RepositoryRead::InProcess(parents) => {
+                RepositoryRead::InProcess(CommitHistory { target, parents })
+            },
+            RepositoryRead::GitRequired(reason) => RepositoryRead::GitRequired(reason),
         },
-        RepositoryRead::GitRequired(reason) => RepositoryRead::GitRequired(reason),
-    })
+    )
 }
 
 /// Read the parent links reachable from exact commit tips. A missing tip is skipped, as
@@ -64,7 +66,7 @@ pub(super) fn read_tips(
     for tip in tips {
         match reader.commit(&tip.to_string())? {
             RepositoryRead::InProcess(CommitObjectResolution::Resolved(commit)) => {
-                object_ids.push(object_id(&commit)?);
+                object_ids.push(object_id(root, &commit)?);
             },
             RepositoryRead::InProcess(CommitObjectResolution::Missing) => {},
             // Git reports a tip that names no commit; keep its error.
@@ -81,9 +83,9 @@ pub(super) fn read_tips(
     walk_parents(&reader, object_ids)
 }
 
-fn object_id(commit: &GitObjectId) -> Result<ObjectId, GitError> {
+fn object_id(root: &Path, commit: &GitObjectId) -> Result<ObjectId, GitError> {
     ObjectId::from_hex(commit.to_string().as_bytes())
-        .map_err(|error| read::failure("read history object id", error))
+        .map_err(|error| read::failure(root, "read history object id", error))
 }
 
 fn walk_parents(
@@ -96,7 +98,7 @@ fn walk_parents(
     };
     if repository
         .is_shallow()
-        .map_err(|error| read::failure("read shallow boundary", error))?
+        .map_err(|error| read::failure(repository.git_dir(), "read shallow boundary", error))?
         || repository.common_dir().join("info/grafts").exists()
     {
         return Ok(RepositoryRead::GitRequired(
@@ -106,10 +108,11 @@ fn walk_parents(
     let walk = repository
         .rev_walk(object_ids)
         .all()
-        .map_err(|error| read::failure("prepare history walk", error))?;
+        .map_err(|error| read::failure(repository.git_dir(), "prepare history walk", error))?;
     let mut parents = HashMap::new();
     for commit in walk {
-        let commit = commit.map_err(|error| read::failure("read history parents", error))?;
+        let commit = commit
+            .map_err(|error| read::failure(repository.git_dir(), "read history parents", error))?;
         #[cfg(test)]
         if commit.generation.is_none() {
             test_work::record(Work::HistoryObjectDecode);

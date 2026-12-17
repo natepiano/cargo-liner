@@ -280,7 +280,7 @@ fn reconcile_and_retry(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path);
         },
-        Err(error) => return error.into_output(CommandVerb::Check, repository.repository_root()),
+        Err(error) => return error.into_output(CommandVerb::Check),
     };
     let retried_decision = match decide(
         ledger,
