@@ -6,6 +6,7 @@ from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+import hashlib
 import json
 from pathlib import Path
 import resource
@@ -110,6 +111,7 @@ class SharedConnectionTests(StylePlanFixture):
         rule = self.rule("prototype")
         self.sync()
         issue = self.held_proposal(rule, self.sources[0])
+        self.proposals_field(issue.parent)
         finding, = ledger.held_findings(style_ledger.AllHeldFindings())
         definition = next(item for item in rules.load_rules(self.repo) if item.rule_id == rule)
         owner = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
@@ -123,8 +125,17 @@ class SharedConnectionTests(StylePlanFixture):
         observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, owner.branch)
         refill = style_plan.RustRefill(ledger, owner, config, self.doc, self.plan, self.repo,
                                      self.plan.read_text(), frozenset(), 1)
+        reads: list[style_next_adapter.DecisionInput] = []
+        style_plan._refill_decisions(style_config.proposals_folder(self.doc), ledger.unit_name(draft.unit), reads=reads)
+        self.assertIn(issue, [decision.path for decision in reads])
         reply = {
             "status": "selected",
+            "decisions_read": [
+                {"path": str(decision.path), "store": None if decision.store is None else str(decision.store),
+                 "production": None if decision.production is None else str(decision.production),
+                 "source": decision.source, "sha256": hashlib.sha256(decision.path.read_bytes()).hexdigest()}
+                for decision in reads
+            ],
             "ticket": {"id": draft.reserved_id, "phase": {
                 "rule_texts": [{"rule": finding.rule, "blob": expected_pin}],
                 "read_windows": {}, "proposal_cells": [{"rule": finding.rule, "path": finding.path}],

@@ -1,0 +1,814 @@
+//! Check independent ticket writes and writes in the caller's transaction.
+
+#[path = "support/process.rs"]
+mod process;
+
+use std::path::Path;
+use std::process::Output;
+use std::time::Duration;
+
+use cargo_berth_test_support::FixtureCommand;
+use cargo_berth_test_support::fixture_output_with_deadline;
+use cargo_berth_test_support::fixture_tempdir;
+use process::TestResult;
+use rusqlite::Connection;
+use serde_json::Value;
+use serde_json::json;
+
+const SCHEMA: &str = "
+    CREATE TABLE schema_version(version INTEGER NOT NULL);
+    INSERT INTO schema_version VALUES(54);
+    CREATE TABLE ticket_counter(id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
+    INSERT INTO ticket_counter VALUES(1, 0);
+    CREATE TABLE tickets(id TEXT PRIMARY KEY, unit TEXT, kind TEXT, family TEXT, rule TEXT,
+        crate TEXT, files TEXT, sites TEXT, rules TEXT, rule_blobs TEXT, state TEXT,
+        branch TEXT, checkpoint TEXT, created_at TEXT, updated_at TEXT, proposal TEXT,
+        cells TEXT, finding_ids TEXT, base TEXT DEFAULT '');
+    CREATE TABLE ticket_proposals(ticket TEXT, proposal TEXT, PRIMARY KEY(ticket, proposal));
+    CREATE TABLE ticket_reservations(ticket TEXT PRIMARY KEY, plan TEXT);
+    CREATE TABLE ticket_publications(ticket TEXT PRIMARY KEY);
+    CREATE TABLE ticket_predecessors(ticket TEXT, predecessor TEXT, PRIMARY KEY(ticket,predecessor));
+    CREATE TABLE blocked_finding_needs(finding_id TEXT, path TEXT, PRIMARY KEY(finding_id,path));
+    CREATE TABLE finding_needs(finding_id TEXT, path TEXT, recorded_at TEXT, PRIMARY KEY(finding_id,path));
+    CREATE TABLE ticket_batch_owners(ticket TEXT PRIMARY KEY, batch TEXT);
+    CREATE TABLE rule_texts(blob TEXT PRIMARY KEY, text BLOB);
+    CREATE TABLE held_findings(finding_id TEXT PRIMARY KEY, rule TEXT, path TEXT, state TEXT,
+        proposal TEXT, build_ticket TEXT, updated_at TEXT);
+    INSERT INTO held_findings VALUES('finding','rule','src/lib.rs','filed','proposal.md','','');
+    CREATE TABLE ledger_revision(revision INTEGER);
+    INSERT INTO ledger_revision VALUES(0);
+    CREATE TRIGGER ticket_revision AFTER INSERT ON tickets BEGIN
+        UPDATE ledger_revision SET revision=revision+1;
+    END;";
+
+fn draft() -> Value {
+    let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
+    json!({
+        "id": "1", "unit": "names", "kind": "proposal", "family": "names", "member": ".",
+        "files": "[\"src/lib.rs\"]", "rules": "[\"rule\"]", "rule": "", "sites": "[]",
+        "cells": "[]", "proposal": "proposal.md", "decisions": ["proposal.md"],
+        "batch": "batch", "recorded_at": "stamp", "finding_ids": "[\"finding\"]",
+        "pins": [{"rule": "rule", "text": [], "blob": blob}],
+        "rule_blobs": format!("{{\"rule\": \"{blob}\"}}")
+    })
+}
+
+fn call(database: &Path, action: &str, request: &Value) -> TestResult<Output> {
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command
+        .args(["ticket", action, "--repo", ".", "--ledger"])
+        .arg(database);
+    Ok(process::start(&mut command)?.output_with_input(&serde_json::to_vec(request)?)?)
+}
+
+fn successful(output: &Output) -> TestResult<Value> {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[test]
+fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-add-");
+    let database = root.path().join("ledger.sqlite");
+    let ledger = Connection::open(&database)?;
+    ledger.execute_batch(SCHEMA)?;
+    let mut request = draft();
+    assert_eq!(
+        successful(&call(&database, "add", &request)?)?["status"],
+        "queued"
+    );
+    assert_eq!(
+        successful(&call(&database, "add", &request)?)?["status"],
+        "matching"
+    );
+    assert_eq!(
+        successful(&call(&database, "reserve-id", &Value::Null)?)?["id"],
+        "2"
+    );
+    request["id"] = json!("2");
+    let conflict = call(&database, "add", &request)?;
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("build ticket 1 already holds finding")
+    );
+    let rows: (String, String, String, Vec<u8>, i64) = ledger.query_row(
+        "SELECT h.build_ticket,b.batch,p.proposal,r.text,l.revision FROM held_findings h
+         JOIN ticket_batch_owners b ON b.ticket=h.build_ticket
+         JOIN ticket_proposals p ON p.ticket=b.ticket CROSS JOIN rule_texts r CROSS JOIN ledger_revision l",
+        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+    )?;
+    assert_eq!(
+        rows,
+        (
+            "1".into(),
+            "batch".into(),
+            "proposal.md".into(),
+            Vec::new(),
+            1
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-counter-");
+    let database = root.path().join("ledger.sqlite");
+    let ledger = Connection::open(&database)?;
+    ledger.execute_batch(SCHEMA)?;
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command
+        .args(["ticket", "reserve-id", "--repo", ".", "--ledger"])
+        .arg(&database);
+    let first = process::start(&mut command)?;
+    let second = process::start(&mut command)?;
+    let mut numbers = [
+        successful(&first.output_with_input(&[])?)?["id"].to_string(),
+        successful(&second.output_with_input(&[])?)?["id"].to_string(),
+    ];
+    numbers.sort();
+    assert_eq!(numbers, ["\"1\"", "\"2\""]);
+    ledger.execute_batch("UPDATE schema_version SET version=53")?;
+    let refused = call(&database, "reserve-id", &Value::Null)?;
+    assert!(!refused.status.success());
+    assert_eq!(
+        ledger.query_row("SELECT value FROM ticket_counter", [], |row| row
+            .get::<_, i64>(0))?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the host Python with SQLite extension support and the offline Cargo cache"]
+fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-host-");
+    let database = root.path().join("ledger.sqlite");
+    Connection::open(&database)?.execute_batch(SCHEMA)?;
+    let mut build = FixtureCommand::new(env!("CARGO"));
+    build
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "build",
+            "--offline",
+            "--locked",
+            "--manifest-path",
+            "src/ticket/extension/Cargo.toml",
+            "--target-dir",
+        ])
+        .arg(root.path());
+    let build_output = fixture_output_with_deadline(&mut build, Duration::from_secs(180))?;
+    assert!(
+        build_output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build_output.stderr)
+    );
+    let filename = format!("libcargo_style_ticket{}", std::env::consts::DLL_SUFFIX);
+    let library = root.path().join("debug").join(&filename);
+    let launcher =
+        Path::new(&std::env::var_os("HOME").ok_or("missing HOME")?).join(".claude/scripts/lib/py");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut install = FixtureCommand::new(&launcher);
+    install
+        .arg(manifest.join("tests/ticket_install.py"))
+        .arg(manifest.join("../.."))
+        .arg(env!("CARGO_BIN_EXE_cargo-style"))
+        .arg(&library)
+        .arg(&database)
+        .arg(draft().to_string())
+        .env("PYTHONDONTWRITEBYTECODE", "1");
+    let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
+    println!("{}", String::from_utf8_lossy(&installed.stdout));
+    assert!(
+        installed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&installed.stderr)
+    );
+    let mut python = FixtureCommand::new(launcher);
+    python
+        .args(["-c", HOST_PROOF])
+        .arg(root.path().join("cargo/bin").join(filename))
+        .arg(database)
+        .arg(draft().to_string());
+    let output = python.output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+const HOST_PROOF: &str = r#"
+import json, sqlite3, sys
+library, ledger, draft = sys.argv[1:]
+db = sqlite3.connect(ledger)
+db.enable_load_extension(True)
+try:
+    db.load_extension(library, entrypoint="sqlite3_styleticket_init")
+finally:
+    db.enable_load_extension(False)
+
+def write(action, request):
+    return json.loads(db.execute("SELECT style_ticket_write(?,?)", (action, request)).fetchone()[0])
+
+assert db.execute("SELECT style_ticket_protocol()").fetchone() == (1,)
+try:
+    write("reserve-id", "{}")
+except sqlite3.OperationalError as error:
+    assert "write transaction" in str(error), error
+else:
+    raise AssertionError("The extension accepted a write outside the caller's transaction")
+db.execute("BEGIN IMMEDIATE")
+assert write("reserve-id", "{}")["id"] == "1"
+db.execute("SAVEPOINT add_ticket")
+assert write("add", draft)["status"] == "queued"
+assert write("add", draft)["status"] == "matching"
+assert db.execute("SELECT build_ticket FROM held_findings").fetchone() == ("1",)
+other = sqlite3.connect(ledger, timeout=0)
+try:
+    other.execute("BEGIN IMMEDIATE")
+except sqlite3.OperationalError as error:
+    assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
+else:
+    raise AssertionError("A second writer acquired the write lock")
+db.execute("ROLLBACK TO add_ticket")
+db.execute("RELEASE add_ticket")
+db.commit()
+assert other.execute("SELECT value FROM ticket_counter").fetchone() == (1,)
+assert other.execute("SELECT revision FROM ledger_revision").fetchone() == (0,)
+assert other.execute("SELECT build_ticket FROM held_findings").fetchone() == ("",)
+for table in ("tickets", "ticket_proposals", "ticket_batch_owners", "rule_texts"):
+    assert not other.execute("SELECT * FROM " + table).fetchall(), table
+other.close()
+db.close()
+"#;
+
+fn assignment(branch: &str) -> Value {
+    json!({
+        "id":"1", "branch":branch, "tip":"", "recorded_at":"now",
+        "plan":json!({"base":"start","paths":[["src/lib.rs","edit"]],"moves":[],
+                      "names":[],"attributes":false,"roots":[]}).to_string(),
+        "predecessors":{}
+    })
+}
+
+#[test]
+fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-assignment-");
+    let database = root.path().join("ledger.sqlite");
+    let ledger = Connection::open(&database)?;
+    ledger.execute_batch(SCHEMA)?;
+    successful(&call(&database, "add", &draft())?)?;
+    ledger.execute_batch(
+        "INSERT INTO blocked_finding_needs VALUES('finding','src/other.rs');
+         INSERT INTO tickets(id,unit,state,base) VALUES('2','names','assigned','');",
+    )?;
+    let mut request = assignment("refs/heads/first");
+    request["tip"] = json!("tip");
+    request["predecessors"] = json!({"2":"peer", "3":null});
+    assert!(!call(&database, "assign", &request)?.status.success());
+    let unchanged: (String, i64, i64) = ledger.query_row(
+        "SELECT base,(SELECT count(*) FROM ticket_reservations),
+         (SELECT count(*) FROM blocked_finding_needs) FROM tickets WHERE id='2'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(unchanged, (String::new(), 0, 1));
+    request["predecessors"] = json!({"2":"peer"});
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&database, "assign", &request)?)?["status"],
+            status
+        );
+    }
+    let rows: (String, String, String, String, String) = ledger.query_row(
+        "SELECT t.base,p.base,n.path,r.plan,h.predecessor FROM tickets t
+         JOIN ticket_predecessors h ON h.ticket=t.id JOIN tickets p ON p.id=h.predecessor
+         JOIN ticket_reservations r ON r.ticket=t.id CROSS JOIN finding_needs n",
+        [],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+    assert_eq!(
+        rows,
+        (
+            "tip".into(),
+            "peer".into(),
+            "src/other.rs".into(),
+            request["plan"].as_str().ok_or("missing plan")?.into(),
+            "2".into()
+        )
+    );
+    let mut release = json!({"id":"1","state":"assigned","batch":"wrong","recorded_at":"later"});
+    assert!(!call(&database, "recover", &release)?.status.success());
+    release["batch"] = json!("batch");
+    ledger.execute_batch("INSERT INTO ticket_publications VALUES('1')")?;
+    assert!(!call(&database, "recover", &release)?.status.success());
+    ledger.execute_batch("DELETE FROM ticket_publications")?;
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&database, "recover", &release)?)?["status"],
+            status
+        );
+    }
+    let owner: String = ledger.query_row("SELECT build_ticket FROM held_findings", [], |row| {
+        row.get(0)
+    })?;
+    assert_eq!(owner, "");
+    Ok(())
+}
+
+#[test]
+fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-race-");
+    let database = root.path().join("ledger.sqlite");
+    let ledger = Connection::open(&database)?;
+    ledger.execute_batch(SCHEMA)?;
+    successful(&call(&database, "add", &draft())?)?;
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command
+        .args(["ticket", "assign", "--repo", ".", "--ledger"])
+        .arg(&database);
+    let first = process::start(&mut command)?;
+    let second = process::start(&mut command)?;
+    let a = serde_json::to_vec(&assignment("refs/heads/a"))?;
+    let b = serde_json::to_vec(&assignment("refs/heads/b"))?;
+    let (left, right) = std::thread::scope(|scope| {
+        let left = scope.spawn(|| first.output_with_input(&a));
+        let right = second.output_with_input(&b);
+        (left.join(), right)
+    });
+    let won = left
+        .map_err(|_| "assignment thread failed")??
+        .status
+        .success();
+    assert_ne!(won, right?.status.success());
+    let branch = if won { "refs/heads/a" } else { "refs/heads/b" };
+    let mut base =
+        json!({"id":"1","branch":"refs/heads/stale","base":"initial","recorded_at":"now"});
+    assert!(!call(&database, "base", &base)?.status.success());
+    base["branch"] = json!(branch);
+    for tip in ["initial", "later"] {
+        base["base"] = json!(tip);
+        assert_eq!(
+            successful(&call(&database, "base", &base)?)?["base"],
+            "initial"
+        );
+    }
+    let drop = json!({"id":"1","state":"assigned","recorded_at":"later"});
+    assert_eq!(
+        successful(&call(&database, "drop", &drop)?)?["status"],
+        "applied"
+    );
+    Ok(())
+}
+
+fn edit_fixture(database: &Path) -> TestResult<Connection> {
+    let db = Connection::open(database)?;
+    db.execute_batch(SCHEMA)?;
+    successful(&call(database, "add", &draft())?)?;
+    successful(&call(database, "assign", &assignment("refs/heads/test"))?)?;
+    db.execute_batch(r#"
+        CREATE TABLE ticket_yields(ticket,path,recorded_at,PRIMARY KEY(ticket,path));
+        CREATE TABLE ticket_finding_yields(ticket,finding_id,reason,recorded_at,PRIMARY KEY(ticket,finding_id));
+        CREATE TABLE ticket_widened_paths(ticket,path,reason,widened_by,widened_at,PRIMARY KEY(ticket,path));
+        CREATE TABLE judgments(ticket,path);
+        CREATE TABLE bulk_refusals(finding_id,ticket,reason,at,PRIMARY KEY(finding_id,ticket));
+        CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
+        ALTER TABLE held_findings ADD COLUMN ticket TEXT DEFAULT '';
+        INSERT INTO held_findings VALUES('b','rule','b.rs','filed','proposal.md','1','',''),
+        ('c','rule','c.rs','filed','proposal.md','1','',''),('d','other','d.rs','filed','other.md','1','','');
+        INSERT INTO ticket_proposals VALUES('1','other.md');
+        UPDATE tickets SET finding_ids='["finding","b","c","d"]', rules='["rule","other"]',
+            rule_blobs='{"rule":"one","other":"two"}';
+    "#)?;
+    Ok(db)
+}
+
+fn edit(edit: &Value) -> Value {
+    json!({"id":"1","revision":1,"recorded_at":"now","edit":edit,
+        "plan":json!({"base":"start","paths":[["d.rs","edit"]]}).to_string()})
+}
+
+#[test]
+fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-closure-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let mut request = edit(&json!({"action":"yield-findings","named":["finding"],
+        "paths":{"finding":["x"],"b":["x","y"],"c":["y"],"d":["y"]}}));
+    assert!(!call(&path, "yield-findings", &request)?.status.success());
+    request["edit"]["paths"]["d"] = json!(["z"]);
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "yield-findings", &request)?)?["status"],
+            status
+        );
+    }
+    let result: (String, String, String, String) = db.query_row(
+        "SELECT proposal,rules,rule_blobs,finding_ids FROM tickets",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    assert_eq!(
+        result,
+        (
+            "other.md".into(),
+            r#"["other"]"#.into(),
+            r#"{"other":"two"}"#.into(),
+            r#"["d"]"#.into()
+        )
+    );
+    let reason: String = db.query_row(
+        "SELECT reason FROM ticket_finding_yields WHERE finding_id='c'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(reason, "coupled through y");
+    Ok(())
+}
+
+#[test]
+fn ticket_edit_widen_checks_approval_and_reservation() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-widen-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let mut request = edit(
+        &json!({"action":"widen","paths":["extra.rs"],"reason":"test","by":"writer","approved":false,"allowed":[]}),
+    );
+    request["plan"] = json!(r#"{"base":"start","paths":[["extra.rs","edit"]]}"#);
+    assert!(!call(&path, "widen", &request)?.status.success());
+    request["edit"]["approved"] = json!(true);
+    request["revision"] = json!(0);
+    assert!(!call(&path, "widen", &request)?.status.success());
+    request["revision"] = json!(1);
+    assert_eq!(
+        successful(&call(&path, "widen", &request)?)?["status"],
+        "applied"
+    );
+    request["edit"]["reason"] = json!("different");
+    assert!(!call(&path, "widen", &request)?.status.success());
+    let plan: String = db.query_row("SELECT plan FROM ticket_reservations", [], |r| r.get(0))?;
+    assert_eq!(request["plan"], plan);
+    Ok(())
+}
+
+#[test]
+fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-refuse-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch("INSERT INTO judgments VALUES('1','b.rs');")?;
+    let request = edit(&json!({"action":"yield-path","path":"b.rs"}));
+    successful(&call(&path, "yield-path", &request)?)?;
+    let mut release = edit(
+        &json!({"action":"refuse","entries":[{"identity":"c","reason":"first"},{"identity":"finding","reason":"second"}],
+        "decision_rules":{"proposal.md":"rule","other.md":"other"}}),
+    );
+    assert!(!call(&path, "refuse", &release)?.status.success());
+    release["edit"]["decision_rules"] = Value::Null;
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "refuse", &release)?)?["status"],
+            status
+        );
+    }
+    let rows:(i64,i64,String)=db.query_row("SELECT (SELECT count(*) FROM judgments),(SELECT count(*) FROM held_findings WHERE build_ticket='1'),(SELECT group_concat(finding_id) FROM (SELECT finding_id FROM bulk_refusals ORDER BY finding_id))",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    assert_eq!(rows, (0, 1, "c,finding".into()));
+    Ok(())
+}
+
+fn publication_fixture(path: &Path) -> TestResult<Connection> {
+    let db = Connection::open(path)?;
+    db.execute_batch(SCHEMA)?;
+    successful(&call(path, "add", &draft())?)?;
+    successful(&call(path, "assign", &assignment("refs/heads/test"))?)?;
+    db.execute_batch("
+        DROP TABLE ticket_publications;
+        CREATE TABLE ticket_publications(ticket PRIMARY KEY,branch UNIQUE,parent,candidate,index_paths,session_dir,phase);
+        ALTER TABLE tickets ADD COLUMN reservation_session_dir TEXT DEFAULT '';
+        ALTER TABLE tickets ADD COLUMN reservation_phase TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN withdrawn_by INTEGER DEFAULT 0;
+        ALTER TABLE held_findings ADD COLUMN duplicate_of TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN declaration_gone_at TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
+        CREATE TABLE rule_body_withdrawals(finding_id PRIMARY KEY,rule_blob);
+        CREATE TRIGGER publication_revision AFTER INSERT ON ticket_publications BEGIN
+            UPDATE ledger_revision SET revision=revision+1;
+        END;
+    ")?;
+    Ok(db)
+}
+
+#[test]
+fn ticket_publication_recovers_before_and_after_branch_move() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-publication-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    let mut prepare = json!({
+        "id":"1","branch":"refs/heads/test","candidate":"new","parent":"old",
+        "index_paths":"[\"src/lib.rs\"]","session_dir":"run","phase":"phase",
+        "revision":1,"plan":assignment("refs/heads/test")["plan"]
+    });
+    let finish = json!({"id":"1","candidate":"new"});
+    successful(&call(&path, "prepare-publication", &prepare)?)?;
+    assert!(
+        !call(&path, "prepare-publication", &prepare)?
+            .status
+            .success()
+    );
+    successful(&call(&path, "finish-publication", &finish)?)?;
+    prepare["revision"] = json!(2);
+    successful(&call(&path, "prepare-publication", &prepare)?)?;
+    let mut checkpoint = prepare;
+    let fields = checkpoint
+        .as_object_mut()
+        .ok_or("missing candidate object")?;
+    fields.remove("parent");
+    fields.remove("index_paths");
+    checkpoint["restamps"] = json!([]);
+    checkpoint["recorded_at"] = json!("now");
+    assert!(!call(&path, "checkpoint", &checkpoint)?.status.success());
+    checkpoint["revision"] = json!(3);
+    checkpoint["phase"] = json!("foreign");
+    assert!(!call(&path, "checkpoint", &checkpoint)?.status.success());
+    checkpoint["phase"] = json!("phase");
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "checkpoint", &checkpoint)?)?["status"],
+            status
+        );
+    }
+    let old = json!({"id":"1","candidate":"old"});
+    successful(&call(&path, "finish-publication", &old)?)?;
+    let values: (String,String,String,String) = db.query_row(
+        "SELECT state,checkpoint,reservation_phase,candidate FROM tickets JOIN ticket_publications ON ticket=id",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    )?;
+    assert_eq!(
+        values,
+        (
+            "checkpointed".into(),
+            "new".into(),
+            "phase".into(),
+            "new".into()
+        )
+    );
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "finish-publication", &finish)?)?["status"],
+            status
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ticket_publication_restore_requires_the_same_withdrawal() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-restore-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    db.execute_batch(
+        "
+        UPDATE tickets SET state='dropped',checkpoint='new',updated_at='dropped';
+        UPDATE held_findings SET state='withdrawn',build_ticket='',updated_at='other';
+    ",
+    )?;
+    let restore = json!({"id":"1","revision":1,"recorded_at":"restored"});
+    assert!(
+        !call(&path, "restore-checkpoint", &restore)?
+            .status
+            .success()
+    );
+    db.execute_batch("UPDATE held_findings SET updated_at='dropped'")?;
+    assert!(
+        !call(&path, "restore-checkpoint", &restore)?
+            .status
+            .success()
+    );
+    db.execute_batch("INSERT INTO rule_body_withdrawals VALUES('finding','blob')")?;
+    successful(&call(&path, "restore-checkpoint", &restore)?)?;
+    let result: (String,String,String) = db.query_row(
+        "SELECT t.state,h.state,h.build_ticket FROM tickets t JOIN held_findings h ON h.build_ticket=t.id",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    )?;
+    assert_eq!(result, ("checkpointed".into(), "filed".into(), "1".into()));
+    Ok(())
+}
+
+#[test]
+fn ticket_merge_checks_evidence_and_releases_only_the_confirmed_phase() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-merge-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    db.execute_batch(r#"
+        UPDATE tickets SET state='checkpointed',checkpoint='tip',reservation_session_dir='run',reservation_phase='phase';
+        ALTER TABLE held_findings ADD COLUMN person_read_by TEXT DEFAULT 'reader';
+        ALTER TABLE held_findings ADD COLUMN line INTEGER DEFAULT 5;
+        ALTER TABLE held_findings ADD COLUMN text TEXT;
+        ALTER TABLE held_findings ADD COLUMN followed_from TEXT;
+        ALTER TABLE held_findings ADD COLUMN followed_from_line INTEGER;
+        ALTER TABLE held_findings ADD COLUMN followed_from_commit TEXT;
+        ALTER TABLE held_findings ADD COLUMN followed_at TEXT;
+        CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
+        INSERT INTO held_findings(finding_id,path,state) VALUES('types','src/lib.rs','unfiled');
+        INSERT INTO held_findings(finding_id,state,build_ticket) VALUES('rename','filed','1');
+        CREATE TABLE judgments(id INTEGER PRIMARY KEY,rule,rule_blob,input_scope,input_fingerprint,path,
+            "commit",verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation,
+            UNIQUE(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker));
+        CREATE VIEW active_judgments AS SELECT * FROM judgments;
+        INSERT INTO judgments VALUES(1,'rule','blob','scope','old','src/lib.rs','base','ok','','1','worker','then','file','[]',1);
+    "#)?;
+    let mut request = json!({
+        "id":"1","checkpoint":"tip","revision":0,"recorded_at":"now",
+        "restamps":[{"judgment_id":1,"scope":"scope","fingerprint":"new"}],
+        "moves":[{"identity":"types","path":"src/lib.rs","old_line":5,"line":8,"text":"new","from_commit":"base"}],
+        "checks":[{"identity":"finding","outcome":"applied"},
+                  {"identity":"rename","outcome":{"blocked":{"kind":"invalid","reason":"outer","name":"n","line":1,"text":"t"}}}]
+    });
+    assert!(!call(&path, "merge", &request)?.status.success());
+    request["revision"] = json!(1);
+    assert!(!call(&path, "merge", &request)?.status.success());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM judgments", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    request["checks"][1]["outcome"]["blocked"]["kind"] = json!("blocked");
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "merge", &request)?)?["status"],
+            status
+        );
+    }
+    let count: i64 = db.query_row(
+        r#"SELECT count(*) FROM tickets t, judgments j, held_findings f,
+        held_findings m, held_findings r JOIN rename_dispositions d ON d.finding_id=r.finding_id
+        WHERE t.state='merged' AND j."commit"='tip' AND j.input_fingerprint='new'
+        AND f.finding_id='finding' AND f.state='built' AND f.person_read_by='' AND f.built_at='now'
+        AND m.finding_id='types' AND m.line=8 AND m.followed_from_line=5 AND m.followed_at='tip'
+        AND r.finding_id='rename' AND r.build_ticket='' AND d.kind='blocked'"#,
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(count, 1);
+    let mut release = json!({"id":"1","session_dir":"run","phase":"other"});
+    assert!(!call(&path, "release-berth", &release)?.status.success());
+    release["phase"] = json!("phase");
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "release-berth", &release)?)?["status"],
+            status
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ticket_merge_shares_only_complete_workspace_proofs() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-share-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    db.execute_batch(
+        "
+        CREATE TABLE bulk_workspace_tickets(ticket TEXT PRIMARY KEY,batch TEXT);
+        UPDATE tickets SET state='merged',base='base',checkpoint='tip';
+        INSERT INTO tickets(id,kind,family,crate,rules,state,base,branch,checkpoint)
+            SELECT '2',kind,family,crate,rules,'checkpointed',base,branch,'other' FROM tickets;
+    ",
+    )?;
+    let group = json!(["2", "1", "1"]);
+    assert!(!call(&path, "share-checkpoint", &group)?.status.success());
+    db.execute_batch("UPDATE tickets SET checkpoint='tip'")?;
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "share-checkpoint", &group)?)?["status"],
+            status
+        );
+    }
+    assert!(
+        !call(&path, "share-checkpoint", &json!(["2"]))?
+            .status
+            .success()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM bulk_workspace_tickets WHERE batch='1'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn ticket_maintenance_protects_accepted_builds_and_rolls_back_stale_evidence() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-withdraw-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    db.execute_batch(
+        "
+        CREATE TABLE rule_generations(rule PRIMARY KEY,rule_blob,generation);
+        INSERT INTO rule_generations VALUES('rule','old',2);
+        CREATE TABLE judgments(id INTEGER PRIMARY KEY,rule,verdict,generation);
+        INSERT INTO judgments VALUES(7,'rule#uncovered','ok',2);
+        UPDATE tickets SET state='checkpointed';
+    ",
+    )?;
+    let mut request = json!({
+        "revision":1,"recorded_at":"now","cancelled":["1"],
+        "generations":[{"rule":"rule","generation":2,"current_blob":"new","fresh_judgments":[7]}],
+        "withdrawn":[{"identity":"finding","reason":{"rule_body_changed":"new"}}]
+    });
+    assert!(
+        !call(&path, "withdraw-superseded", &request)?
+            .status
+            .success()
+    );
+    request["cancelled"] = json!([]);
+    assert!(
+        !call(&path, "withdraw-superseded", &request)?
+            .status
+            .success()
+    );
+    db.execute_batch("UPDATE tickets SET state='assigned'")?;
+    request["cancelled"] = json!(["1"]);
+    request["withdrawn"][0]["identity"] = json!("missing");
+    assert!(
+        !call(&path, "withdraw-superseded", &request)?
+            .status
+            .success()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM tickets t,held_findings f,rule_generations g,judgments j
+         WHERE t.state='assigned' AND f.build_ticket=t.id AND g.generation=2 AND j.generation=2",
+            [],
+            |row| row.get::<_, i64>(0)
+        )?,
+        1
+    );
+    request["withdrawn"][0]["identity"] = json!("finding");
+    successful(&call(&path, "withdraw-superseded", &request)?)?;
+    assert_eq!(db.query_row(
+        "SELECT count(*) FROM tickets t,held_findings f,rule_generations g,judgments j,rule_body_withdrawals w
+         WHERE t.state='dropped' AND t.updated_at=f.updated_at AND f.build_ticket='' AND f.state='withdrawn'
+         AND w.finding_id=f.finding_id AND w.rule_blob='new' AND g.rule_blob=w.rule_blob
+         AND g.generation=3 AND j.generation=3", [], |row| row.get::<_,i64>(0))?,1);
+    Ok(())
+}
+
+#[test]
+fn ticket_maintenance_acquires_a_blocked_need_with_its_reservation() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-need-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    let mut request = json!({
+        "revision":1,"identity":"finding","path":"src/new.rs","recorded_at":"now","blocked":true
+    });
+    successful(&call(&path, "finding-need", &request)?)?;
+    request["blocked"] = json!(false);
+    request["plan"] = assignment("refs/heads/test")["plan"].clone();
+    assert!(!call(&path, "finding-need", &request)?.status.success());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM blocked_finding_needs", [], |row| row
+            .get::<_, i64>(
+            0
+        ))?,
+        1
+    );
+    let mut plan: Value = serde_json::from_str(request["plan"].as_str().ok_or("missing plan")?)?;
+    plan["paths"]
+        .as_array_mut()
+        .ok_or("expected an array of paths")?
+        .push(json!(["src/new.rs", "recorded need"]));
+    request["plan"] = json!(plan.to_string());
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "finding-need", &request)?)?["status"],
+            status
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM finding_needs n,ticket_reservations r WHERE n.path='src/new.rs'
+         AND r.plan=? AND NOT EXISTS(SELECT 1 FROM blocked_finding_needs)",
+            [plan.to_string()],
+            |row| row.get::<_, i64>(0)
+        )?,
+        1
+    );
+    Ok(())
+}
