@@ -98,7 +98,7 @@ pub(crate) struct WorktreeLivenessObservation {
     pub(crate) head:       WorktreeHead,
 }
 
-/// Parsed registered worktrees from one `git worktree list --porcelain` call.
+/// Worktrees from one registry read.
 pub(crate) struct WorktreeRegistry {
     registrations: Vec<WorktreeRegistration>,
 }
@@ -522,24 +522,24 @@ impl Display for WorktreeRegistryError {
             Self::MissingRoot(root) => {
                 write!(
                     formatter,
-                    "git worktree list omitted a worktree root in {}",
+                    "the worktree registry lacks a worktree root in {}",
                     root.display()
                 )
             },
             Self::InvalidHeadEncoding(root, error) => write!(
                 formatter,
-                "git worktree list at {} returned a non-UTF-8 HEAD: {error}",
+                "the worktree registry at {} returned a non-UTF-8 HEAD: {error}",
                 root.display()
             ),
             Self::InvalidHead(root, error) => write!(
                 formatter,
-                "git worktree list at {} returned an invalid HEAD: {error}",
+                "the worktree registry at {} returned an invalid HEAD: {error}",
                 root.display()
             ),
             #[cfg(not(unix))]
             Self::InvalidPathEncoding(root, error) => write!(
                 formatter,
-                "git worktree list at {} returned an invalid worktree path: {error}",
+                "the worktree registry at {} returned an invalid worktree path: {error}",
                 root.display()
             ),
         }
@@ -577,8 +577,8 @@ mod tests {
         let bytes = u8::MAX.to_ne_bytes();
         let cause = std::str::from_utf8(&bytes).expect_err("invalid HEAD");
         for (field, expected) in [
-            (bytes.as_slice(), format!("git worktree list at /recorded/repository returned a non-UTF-8 HEAD: {cause}")),
-            (b"bad".as_slice(), "git worktree list at /recorded/repository returned an invalid HEAD: invalid lowercase full git object identifier: bad".to_owned())
+            (bytes.as_slice(), format!("the worktree registry at /recorded/repository returned a non-UTF-8 HEAD: {cause}")),
+            (b"bad".as_slice(), "the worktree registry at /recorded/repository returned an invalid HEAD: invalid lowercase full git object identifier: bad".to_owned())
         ] {
             let record = [b"worktree /repo\0HEAD ".as_slice(), field].concat();
             assert_eq!(
@@ -594,14 +594,14 @@ mod tests {
                     .err()
                     .map(|error| error.to_string()),
                 Some(format!(
-                    "git worktree list at /recorded/repository returned an invalid worktree path: {cause}"
+                    "the worktree registry at /recorded/repository returned an invalid worktree path: {cause}"
                 ))
             );
         }
         let result = WorktreeRegistry::parse(root, b"HEAD unknown\0");
         assert_eq!(
             result.as_ref().err().map(ToString::to_string).as_deref(),
-            Some("git worktree list omitted a worktree root in /recorded/repository"),
+            Some("the worktree registry lacks a worktree root in /recorded/repository"),
         );
         assert_eq!(
             WorktreeRegistryError::ObservationWorkerPanicked(root.to_path_buf()).to_string(),

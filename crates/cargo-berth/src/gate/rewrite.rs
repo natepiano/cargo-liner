@@ -468,18 +468,27 @@ fn read_rewrite_map(
 fn decode_rewrite_map(contents: &str) -> io::Result<Vec<RewriteMapPair>> {
     contents
         .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
             let mut fields = line.split_whitespace();
             let (Some(old), Some(new), None) = (fields.next(), fields.next(), fields.next()) else {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
-                    "invalid Git rewrite map pair",
+                    format!("invalid Git rewrite map pair on line {}", index + 1),
                 ));
             };
+            let parse = |value: &str| {
+                value.parse().map_err(|error| {
+                    io::Error::other(format!(
+                        "invalid Git rewrite map pair on line {}: {error}",
+                        index + 1
+                    ))
+                })
+            };
             Ok(RewriteMapPair {
-                old: old.parse().map_err(io::Error::other)?,
-                new: new.parse().map_err(io::Error::other)?,
+                old: parse(old)?,
+                new: parse(new)?,
             })
         })
         .collect()
@@ -682,17 +691,31 @@ mod tests {
         let backend = root.path().join("rebase-apply");
         fs::create_dir(&backend)?;
         let map = backend.join("rewritten");
-        fs::write(&map, "incomplete")?;
+        fs::write(&map, "\nincomplete")?;
         let error = read_rewrite_map(root.path(), &[])
             .err()
             .ok_or("expected a malformed pair")?;
         assert_eq!(
             error.to_string(),
             format!(
-                "Cannot decode the rebase map at {}: invalid Git rewrite map pair",
+                "Cannot decode the rebase map at {}: invalid Git rewrite map pair on line 2",
                 map.display()
             )
         );
+        let valid = "a".repeat(40);
+        for pair in [format!("bad {valid}"), format!("{valid} bad")] {
+            fs::write(&map, format!("{valid} {valid}\n\n{pair}"))?;
+            let failure = read_rewrite_map(root.path(), &[])
+                .err()
+                .ok_or("expected an invalid object id")?;
+            assert_eq!(
+                failure.to_string(),
+                format!(
+                    "Cannot decode the rebase map at {}: invalid Git rewrite map pair on line 3: invalid lowercase full git object identifier: bad",
+                    map.display()
+                )
+            );
+        }
         Ok(())
     }
 

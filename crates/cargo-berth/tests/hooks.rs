@@ -537,10 +537,14 @@ fn a_rejected_request_states_the_engine_message() -> TestResult {
         ),
     )?;
 
+    let journal = repository.path().canonicalize()?.join(JOURNAL_PATH);
     assert_engine_authored_refusal(
         &output,
         RESERVATION_LIMIT_SUMMARY,
-        "permits at most 0 live reservations",
+        &format!(
+            "Cannot reserve paths during check. The journal at {} has reached the limit of 0 live reservations.",
+            journal.display()
+        ),
         "reservation limit refusal",
     )
 }

@@ -278,7 +278,10 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
         },
         GateError::RewriteSubjectChanged(_) => OutputEnvelope::contention(
             CommandVerb::Integrate,
-            &format!("{error} Run cargo-berth integrate {reservation_id} again."),
+            &format!(
+                "Integration with journal {}: {error} Run cargo-berth integrate {reservation_id} again.",
+                path.display()
+            ),
         ),
         GateError::Transaction(error)
         | GateError::Reconciliation(ReconcileError::Transaction(
@@ -287,9 +290,13 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
         GateError::CoordinationIdentity(rejection) => {
             OutputEnvelope::integration_rejected(reservation_id, rejection)
         },
-        GateError::ReservationNotEntering(_)
-        | GateError::NoHoldToForce(_)
-        | GateError::HookReportedNoIssuingDirectory(_) => {
+        GateError::ReservationNotEntering(_) | GateError::NoHoldToForce(_) => {
+            OutputEnvelope::invalid_input(
+                CommandVerb::Integrate,
+                &format!("Integration with journal {}: {error}", path.display()),
+            )
+        },
+        GateError::HookReportedNoIssuingDirectory(_) => {
             OutputEnvelope::invalid_input(CommandVerb::Integrate, &error.to_string())
         },
         GateError::Config(error) => {
@@ -317,6 +324,8 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::path::Path;
+
     use super::GateError;
     use super::ReconcileError;
     use super::ReservationId;
@@ -331,7 +340,7 @@ mod tests {
         let changed = ReservationId::new();
         let output = gate_error(
             requested,
-            super::Path::new("/ledger/journal.ndjson"),
+            Path::new("/ledger/journal.ndjson"),
             GateError::RewriteSubjectChanged(changed),
         );
         let value = serde_json::to_value(output).expect("integration response should serialize");
@@ -339,9 +348,32 @@ mod tests {
         assert_eq!(
             value["message"],
             format!(
-                "Reservation {changed} changed during rewrite acceptance. No integration decision was made. Run cargo-berth integrate {requested} again."
+                "Integration with journal /ledger/journal.ndjson: Reservation {changed} changed during rewrite acceptance. No integration decision was made. Run cargo-berth integrate {requested} again."
             )
         );
+    }
+
+    #[test]
+    fn integration_refusals_name_the_journal_and_reservation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        for (error, reason) in [
+            (
+                GateError::ReservationNotEntering(id),
+                "is not newly reachable in the proposed target update",
+            ),
+            (
+                GateError::NoHoldToForce(id),
+                "has no integration hold to force",
+            ),
+        ] {
+            let output = gate_error(id, Path::new("/ledger/journal"), error);
+            assert_eq!(
+                serde_json::to_value(output)?["message"],
+                format!("Integration with journal /ledger/journal: reservation {id} {reason}")
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -350,7 +382,7 @@ mod tests {
         let failure = super::LedgerTransactionError::LockContention("/ledger/mutation.lock".into());
         let output = gate_error(
             id,
-            super::Path::new("/ledger/journal.ndjson"),
+            Path::new("/ledger/journal.ndjson"),
             GateError::Transaction(failure),
         );
         let value = serde_json::to_value(output).expect("integration response should serialize");
@@ -367,7 +399,7 @@ mod tests {
         let reservation_id = ReservationId::new();
         let output_envelope = gate_error(
             reservation_id,
-            super::Path::new("/ledger/journal.ndjson"),
+            Path::new("/ledger/journal.ndjson"),
             GateError::Reconciliation(ReconcileError::Replay(
                 "/ledger/journal.ndjson".into(),
                 ReservationReplayError::UnknownReservation(reservation_id),
@@ -396,7 +428,7 @@ mod tests {
         let permit_id = ForcedIntegrationPermitId::new();
         let output_envelope = gate_error(
             reservation_id,
-            super::Path::new("/ledger/journal.ndjson"),
+            Path::new("/ledger/journal.ndjson"),
             GateError::PermitReplay(ForcedIntegrationPermitReplayError::UnknownPermit(permit_id)),
         );
         let value =

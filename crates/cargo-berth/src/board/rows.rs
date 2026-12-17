@@ -645,13 +645,16 @@ impl BoardModel {
 
     /// Project the reconciled repository observation and its exact locked journal replay.
     pub(crate) fn build(
-        repository_root: &Path,
+        invocation_directory: &Path,
         report: &ReconciliationReport,
     ) -> Result<Self, BoardError> {
-        Self::project(repository_root, report).map_err(|error| error.at(repository_root))
+        Self::project(invocation_directory, report).map_err(|error| error.at(invocation_directory))
     }
 
-    fn project(repository_root: &Path, report: &ReconciliationReport) -> Result<Self, BoardError> {
+    fn project(
+        invocation_directory: &Path,
+        report: &ReconciliationReport,
+    ) -> Result<Self, BoardError> {
         let position = BoardJournalPosition {
             generation:          report.journal_snapshot.generation(),
             journal_byte_offset: report.journal_snapshot.journal_end_offset(),
@@ -666,7 +669,7 @@ impl BoardModel {
         }
         let observed_at = RecordedAt::now();
         let (reservation_snapshots, ahead_behind_computations) = board_reservation_snapshots(
-            repository_root,
+            invocation_directory,
             reservations,
             &report.repository_snapshot,
             &observed_at,
@@ -1073,15 +1076,15 @@ fn board_targets(
 }
 
 fn board_reservation_snapshots(
-    repository_root: &Path,
+    invocation_directory: &Path,
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
     observed_at: &RecordedAt,
     worktrees: AheadBehindWorktrees,
 ) -> Result<(Vec<BoardReservationSnapshot>, u64), BoardError> {
     let (ahead_by_worktree, ahead_behind_computations) =
-        ahead_behind_by_worktree(repository_root, reservations, snapshot, worktrees)?;
-    let mut sessions = board_reservation_sessions(repository_root, reservations);
+        ahead_behind_by_worktree(invocation_directory, reservations, snapshot, worktrees)?;
+    let mut sessions = board_reservation_sessions(invocation_directory, reservations);
     let mut reservation_snapshots = Vec::new();
     for reservation in reservations.iter() {
         let repository_reservation = snapshot.reservation(reservation.id())?;
@@ -1150,10 +1153,10 @@ fn board_reservation_snapshots(
 
 /// Read disposable labels once per run, matching both the reservation and its actor.
 fn board_reservation_sessions(
-    repository_root: &Path,
+    invocation_directory: &Path,
     reservations: &RetainedReservationSet,
 ) -> HashMap<ReservationId, BoardReservationSession> {
-    let Ok(context) = WorktreeContext::discover(repository_root) else {
+    let Ok(context) = WorktreeContext::discover(invocation_directory) else {
         return HashMap::new();
     };
     let mut sessions_by_run = HashMap::new();
@@ -1199,7 +1202,7 @@ impl AheadBehindWorktrees {
 }
 
 fn ahead_behind_by_worktree(
-    repository_root: &Path,
+    invocation_directory: &Path,
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
     worktrees: AheadBehindWorktrees,
@@ -1233,7 +1236,7 @@ fn ahead_behind_by_worktree(
         .iter()
         .map(|(_, worktree_head)| worktree_head.clone())
         .collect::<Vec<_>>();
-    let ahead_behind = git::ahead_behind_for_heads(repository_root, trunk, &heads);
+    let ahead_behind = git::ahead_behind_for_heads(invocation_directory, trunk, &heads);
     Ok((
         worktree_heads
             .into_iter()

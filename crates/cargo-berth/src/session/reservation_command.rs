@@ -122,7 +122,7 @@ pub(crate) fn select_owned_reservation(
     {
         return Err(Box::new(OutputEnvelope::invalid_input(
             verb,
-            "the requested reservation holder identity has changed",
+            &holder_changed(reservation_id, holder.repository_root()),
         )));
     }
     let command = OwnedReservationCommand {
@@ -133,7 +133,44 @@ pub(crate) fn select_owned_reservation(
     COMMAND_RESERVATION.set(command).map_err(|_| {
         Box::new(OutputEnvelope::invalid_input(
             verb,
-            "this command already selected a reservation",
+            &already_selected(reservation_id, holder.repository_root()),
         ))
     })
+}
+
+fn holder_changed(id: ReservationId, root: &Path) -> String {
+    format!(
+        "The holder identity for reservation {id} changed at {}.",
+        root.display()
+    )
+}
+
+fn already_selected(id: ReservationId, root: &Path) -> String {
+    format!(
+        "Cannot select reservation {id} at {}. This command already selected a reservation.",
+        root.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::ids::ReservationId;
+
+    #[test]
+    fn selection_failures_identify_the_requested_holder() {
+        let id = ReservationId::new();
+        let root = Path::new("/holder");
+        assert_eq!(
+            super::holder_changed(id, root),
+            format!("The holder identity for reservation {id} changed at /holder.")
+        );
+        assert_eq!(
+            super::already_selected(id, root),
+            format!(
+                "Cannot select reservation {id} at /holder. This command already selected a reservation."
+            )
+        );
+    }
 }

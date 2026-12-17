@@ -193,11 +193,15 @@ pub(crate) fn execute(
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path),
-        Err(DriftExecutionError::Selection(error)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Drift, &error.to_string())
-        },
+        Err(DriftExecutionError::Selection(error)) => OutputEnvelope::invalid_input(
+            CommandVerb::Drift,
+            &error.diagnostic(repository.context().repository_root()),
+        ),
         Err(DriftExecutionError::PostWriteClaimRejected(rejection)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Drift, &rejection.to_string())
+            OutputEnvelope::invalid_input(
+                CommandVerb::Drift,
+                &rejection.diagnostic(repository.context().repository_root()),
+            )
         },
         Err(DriftExecutionError::CoordinationIdentity(rejection)) => {
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
@@ -886,6 +890,12 @@ impl Display for DriftExecutionError {
     }
 }
 
+impl PostWriteClaimRejection {
+    fn diagnostic(&self, root: &Path) -> String {
+        format!("Cannot claim after the write in {}: {self}", root.display())
+    }
+}
+
 impl Display for PostWriteClaimRejection {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -899,9 +909,7 @@ impl Display for PostWriteClaimRejection {
                 "repository enrollment disappeared while claiming; expected {}",
                 expected_configuration_path.display()
             ),
-            Self::MissingChangedPath => {
-                formatter.write_str("the post-write claim had no changed path")
-            },
+            Self::MissingChangedPath => formatter.write_str("no path changed"),
         }
     }
 }
@@ -960,6 +968,8 @@ mod tests {
     use tempfile::TempDir;
     use tempfile::tempdir;
 
+    use super::DriftSelectionError;
+    use super::PostWriteClaimRejection;
     use super::PreparedDriftExecution;
     use super::prepare_drift_execution;
     use crate::coordination_identity::RecoveryCommandLine;
@@ -977,6 +987,7 @@ mod tests {
     use crate::ledger::WorktreeContext;
     use crate::output::OutputEnvelope;
     use crate::reservation::RetainedReservationSet;
+    use crate::scope::DeclaredReservationScopeSetError;
 
     struct WorktreeComparisonFixture {
         repository:       TempDir,
@@ -1028,6 +1039,36 @@ mod tests {
             };
             assert_eq!(error.cause().kind(), ErrorKind::NotFound);
         }
+    }
+
+    #[test]
+    fn invalid_drift_input_names_the_worktree() {
+        let root = PathBuf::from("/repo");
+        assert_eq!(
+            DriftSelectionError::NoPostCommitCandidate.diagnostic(&root),
+            "Cannot select a reservation for drift in /repo: post-commit drift found no active reservation candidate"
+        );
+        assert_eq!(
+            DriftSelectionError::UnidentifiedActingRun.diagnostic(&root),
+            "Cannot select a reservation for drift in /repo: drift requires a live session mapping, active coordination-run marker, or CARGO_BERTH_RUN"
+        );
+        assert_eq!(
+            PostWriteClaimRejection::ReservationLimitReached(4).diagnostic(&root),
+            "Cannot claim after the write in /repo: repository policy permits at most 4 live reservations"
+        );
+        assert_eq!(
+            PostWriteClaimRejection::InvalidDeclaredScopes(DeclaredReservationScopeSetError::Empty)
+                .diagnostic(&root),
+            "Cannot claim after the write in /repo: provide at least one reservation path and retry"
+        );
+        assert_eq!(
+            PostWriteClaimRejection::EnrollmentDisappeared("/repo/config".into()).diagnostic(&root),
+            "Cannot claim after the write in /repo: repository enrollment disappeared while claiming; expected /repo/config"
+        );
+        assert_eq!(
+            PostWriteClaimRejection::MissingChangedPath.diagnostic(&root),
+            "Cannot claim after the write in /repo: no path changed"
+        );
     }
 
     #[test]
