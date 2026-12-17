@@ -62,6 +62,7 @@ use crate::gate::ReferenceTransactionParseError;
 use crate::gate::ReferenceTransactionPhase;
 use crate::gate::TrunkReferencePresence;
 use crate::gate::install::ManagedHookActivationOutcome;
+use crate::gate::install::ManagedHookInactivity;
 use crate::gate::permit::EnvironmentBypassRetentionOutcome;
 use crate::git;
 use crate::git::LocalBranchRenameTargetResolution;
@@ -2216,17 +2217,10 @@ fn refresh_directory_failure(deleted_reference: &impl Display, error: &std::io::
     )
 }
 
-fn inactive_hook_message(
-    reference: &impl Display,
-    reason: &gate::install::ManagedHookInactivity,
-) -> String {
+fn inactive_hook_message(reference: &impl Display, reason: &ManagedHookInactivity) -> String {
     let cause = match reason {
-        gate::install::ManagedHookInactivity::PreservedUnmanaged => {
-            "An unmanaged hook already exists."
-        },
-        gate::install::ManagedHookInactivity::InstallationFailed { diagnostic } => {
-            diagnostic.as_str()
-        },
+        ManagedHookInactivity::PreservedUnmanaged => "An unmanaged hook already exists.",
+        ManagedHookInactivity::InstallationFailed { diagnostic } => diagnostic.as_str(),
     };
     format!(
         "The reference-transaction hook remains inactive after the trunk rename to {reference}. {cause} Correct the installation problem and run cargo berth init."

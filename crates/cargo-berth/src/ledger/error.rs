@@ -698,13 +698,12 @@ mod tests {
                 "Cannot read the projection at /ledger/file: denied",
             ),
         ] {
-            let error = LedgerError::Projection(super::ProjectionError::Io(
-                super::FileOperationError::new(
+            let error =
+                LedgerError::Projection(ProjectionError::Io(super::FileOperationError::new(
                     operation,
                     Path::new("/ledger/file"),
                     io::Error::other("denied"),
-                ),
-            ));
+                )));
             assert_eq!(error.to_string(), expected);
         }
     }
