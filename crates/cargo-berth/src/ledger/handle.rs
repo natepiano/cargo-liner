@@ -611,7 +611,7 @@ pub(crate) struct CoverClaimActor {
     pub(crate) run:      CoordinationRunId,
 }
 
-/// Marker imports that reconciliation could not append after repairing any partial tail.
+/// Marker imports that failed and recorded HEAD deletions that need a retry.
 pub(crate) struct RecoverableReconciliationAppendFailures {
     pub(crate) head_maintenance: RetentionMaintenance,
     operations:                  Vec<JournalOperation>,
@@ -2556,6 +2556,73 @@ mod tests {
             records[0].operation,
             JournalOperation::RebindSessionReservation { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn refused_head_update_blocks_reconciliation_until_the_lock_clears()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        let id = ReservationId::new();
+        let claim = ordering_claim(root, id, TestClaimOrdering::Unordered);
+        let tip = git::head_object_id(root)?;
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let before = fs::read(&ledger.paths.journal)?;
+        let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+        let lock = root
+            .canonicalize()?
+            .join(".git")
+            .join(format!("{reference}.lock"));
+        fs::create_dir_all(lock.parent().ok_or("lock directory")?)?;
+        fs::write(&lock, "busy")?;
+        let reconcile = || {
+            ledger.transact_reconciliation(
+                WorktreeId::new(),
+                CoordinationRunId::new(),
+                |_| super::ReconciliationValidation::<(), ()>::Apply {
+                    operations:             vec![claim.clone()],
+                    cover_actors:           std::collections::HashMap::new(),
+                    recoverable_operations: Vec::new(),
+                    action:                 (),
+                },
+                |(), _, _| Ok::<_, std::io::Error>(()),
+            )
+        };
+        let Err(super::LedgerCommittedActionError::Transaction(
+            LedgerTransactionError::LedgerUnreadable(error @ LedgerError::Reference(_)),
+        )) = reconcile()
+        else {
+            return Err("expected the update to fail".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot write the recorded HEAD reference {reference} at {}: Git refused the update because {} exists. Retry the command when the lock is clear.",
+                root.display(),
+                lock.display()
+            )
+        );
+        assert_eq!(fs::read(&ledger.paths.journal)?, before);
+        assert_eq!(fs::read_to_string(&lock)?, "busy");
+        assert_eq!(
+            git::reference_lookup(root, &reference)?,
+            ReferenceLookup::Missing
+        );
+        fs::remove_file(lock)?;
+        reconcile()?;
+        assert_eq!(
+            git::reference_lookup(root, &reference)?,
+            ReferenceLookup::Present(tip)
+        );
+        assert_eq!(
+            ledger
+                .read_validated_journal()?
+                .into_coordination_events()
+                .len(),
+            1
+        );
         Ok(())
     }
 

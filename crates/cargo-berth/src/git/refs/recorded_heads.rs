@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
 
+use gix::lock::acquire::Fail;
 use gix::refs::Target;
 use gix::refs::transaction::Change;
 use gix::refs::transaction::PreviousValue;
@@ -19,7 +20,7 @@ use super::OperationObjectReader;
 use super::RepositoryRead;
 use super::ReservationId;
 use super::RetentionMaintenance;
-use super::apply_transaction;
+use super::apply_transaction_with_policy;
 use super::command;
 use super::read;
 use crate::ledger::ClaimHeadSnapshot;
@@ -31,6 +32,41 @@ use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary;
+
+/// Install handlers once before the first in-process reference edit.
+#[allow(unsafe_code, reason = "POSIX signal handlers require libc")]
+fn install_lock_cleanup() -> std::io::Result<()> {
+    extern "C" fn terminate(signal: libc::c_int) {
+        gix::tempfile::registry::cleanup_tempfiles_signal_safe();
+        // SAFETY: raise is signal-safe. SA_RESETHAND restored the default action.
+        unsafe {
+            libc::raise(signal);
+        }
+    }
+
+    // Initialize the registry outside the handler while it is still empty.
+    gix::tempfile::registry::cleanup_tempfiles();
+    for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM] {
+        // SAFETY: Both structures have valid storage. Set the mask and handler
+        // before registration. Preserve inherited signal dispositions.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(signal, std::ptr::null(), &raw mut action) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if action.sa_sigaction != libc::SIG_DFL {
+                continue;
+            }
+            action.sa_sigaction = terminate as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESETHAND;
+            libc::sigfillset(&raw mut action.sa_mask);
+            if libc::sigaction(signal, &raw const action, std::ptr::null_mut()) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
 
 thread_local! {
     static HEAD_WARNINGS: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
@@ -45,7 +81,11 @@ pub(crate) fn capture_head_warnings<T>(read: impl FnOnce() -> T) -> (T, Vec<Stri
 
 fn warn_missing_head(message: String) {
     HEAD_WARNINGS.with_borrow_mut(|warnings| match warnings {
-        Some(messages) => messages.push(message),
+        Some(messages) => {
+            if !messages.contains(&message) {
+                messages.push(message);
+            }
+        },
         None => {
             let _ = writeln!(std::io::stderr().lock(), "{message}");
         },
@@ -71,11 +111,16 @@ const fn needs_head(lifecycle: &ReservationLifecycle) -> bool {
 }
 
 fn write_error(root: &Path, reference: String, error: GitError) -> LedgerError {
+    let error = match error {
+        GitError::LockRefused(lock) => GitError::RecordedHeadUpdateBlocked(lock),
+        other => other,
+    };
     LedgerError::reference("write the recorded HEAD reference", root, reference, error)
 }
 
 /// Keep first touches and post-commit observations within their Git process limits.
 fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(), GitError> {
+    static CLEANUP_READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let git_edit = || {
         let mut input = String::new();
         for (reference, tip) in changes {
@@ -85,12 +130,19 @@ fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(
                 None => writeln!(input, "delete {reference}"),
             };
         }
-        apply_transaction(root, &input)
+        apply_transaction_with_policy(
+            root,
+            &input,
+            command::GitHookExecutionPolicy::DeferrableRetentionMaintenance,
+        )
     };
     let repository = match read::open(root)? {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return reason.execute(git_edit),
     };
+    if !*CLEANUP_READY.get_or_init(|| install_lock_cleanup().is_ok()) {
+        return git_edit();
+    }
     let mut edits = Vec::with_capacity(changes.len());
     for &(reference, tip) in changes {
         let name = reference
@@ -116,12 +168,19 @@ fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(
         };
         edits.push(RefEdit::new(name, change));
     }
-    // Git can write a loose ref while gix waits for packed refs. Git also
-    // identifies the lock if the transaction still cannot proceed.
-    match repository.edit_references(edits) {
-        Ok(_) => Ok(()),
-        Err(_) => git_edit(),
-    }
+    // Use the same transaction as edit_references with zero wait for both locks.
+    // Git can still write a loose ref when another writer holds packed-refs.lock.
+    // Git retries the whole batch. Its diagnostic suffices if both attempts fail.
+    let edit = || -> gix::Result<()> {
+        let committer = repository.committer().transpose()?;
+        repository
+            .refs
+            .transaction()
+            .prepare(edits, Fail::Immediately, Fail::Immediately)?
+            .commit(committer)?;
+        Ok(())
+    };
+    edit().or_else(|_| git_edit())
 }
 
 /// Protect a new claim before either claim path appends it.
@@ -190,8 +249,7 @@ fn current(root: &Path) -> Result<BTreeMap<String, String>, GitError> {
 /// Defer deletion until the journal confirms the replacement or release.
 #[derive(Default)]
 pub(crate) struct RetireHeads {
-    stale:    Vec<String>,
-    deferred: Option<Box<super::GitLockRefusal>>,
+    stale: Vec<String>,
 }
 
 impl RetireHeads {
@@ -257,13 +315,6 @@ impl RetireHeads {
                 .map(|(reference, tip)| (reference.as_str(), Some(*tip)))
                 .collect::<Vec<_>>();
             if let Err(error) = edit_heads(root, &changes) {
-                // Keep all prior tips until the replacement refs exist.
-                if let GitError::LockRefused(lock) = error {
-                    return Ok(Self {
-                        stale:    Vec::new(),
-                        deferred: Some(lock),
-                    });
-                }
                 let names = updates
                     .iter()
                     .map(|(reference, _)| reference.as_str())
@@ -288,12 +339,7 @@ impl RetireHeads {
     }
 
     /// A failed deletion leaves the commit safe until the next reconciliation.
-    pub(crate) fn finish(self, root: &Path) -> RetentionMaintenance {
-        if let Some(lock) = self.deferred {
-            return RetentionMaintenance::Deferred(lock);
-        }
-        self.delete(root, true)
-    }
+    pub(crate) fn finish(self, root: &Path) -> RetentionMaintenance { self.delete(root, true) }
 
     fn delete(self, root: &Path, reconciliation: bool) -> RetentionMaintenance {
         if self.stale.is_empty() {
@@ -306,7 +352,7 @@ impl RetireHeads {
             .collect::<Vec<_>>();
         if let Err(error) = edit_heads(root, &deletes) {
             if reconciliation && let GitError::LockRefused(lock) = error {
-                return RetentionMaintenance::Deferred(lock);
+                return RetentionMaintenance::defer_deletion(self.stale, lock);
             }
             let failure = LedgerError::reference(
                 "remove the recorded HEAD reference",
@@ -332,8 +378,7 @@ pub(crate) fn release(root: &Path, id: ReservationId, reservations: &RetainedRes
         return;
     }
     RetireHeads {
-        stale:    vec![name(id, phase_boundary::recorded_claim_tip(reservation))],
-        deferred: None,
+        stale: vec![name(id, phase_boundary::recorded_claim_tip(reservation))],
     }
     .delete(root, false);
 }

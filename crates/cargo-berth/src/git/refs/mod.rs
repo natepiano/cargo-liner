@@ -368,10 +368,57 @@ impl Display for ReservationRetentionRef {
 #[derive(Clone, Debug)]
 pub(crate) enum RetentionMaintenance {
     Completed,
-    Deferred(Box<GitLockRefusal>),
+    Deferred(Box<DeferredMaintenance>),
+}
+
+/// Keep both refusals until the caller can inspect holders outside the ledger lock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DeferredMaintenance {
+    Retention(Box<GitLockRefusal>),
+    HeadDeletion {
+        references: Vec<String>,
+        lock:       Box<GitLockRefusal>,
+    },
+    Both {
+        retention: Box<GitLockRefusal>,
+        deletion:  Box<Self>,
+    },
+}
+
+impl DeferredMaintenance {
+    /// Report each refused transaction once.
+    pub(crate) fn maintenance_notice(&self) -> String {
+        match self {
+            Self::Retention(lock) => lock.maintenance_notice(),
+            Self::HeadDeletion { references, lock } => format!(
+                "Git deferred deletion of the recorded HEAD reference {}: {lock}. The next reconciliation will retry the deletion.",
+                references.join(", ")
+            ),
+            Self::Both {
+                retention,
+                deletion,
+            } => format!(
+                "{}\n{}",
+                retention.maintenance_notice(),
+                deletion.maintenance_notice()
+            ),
+        }
+    }
 }
 
 impl RetentionMaintenance {
+    /// Keep a refused checkpoint transaction for the output boundary.
+    pub(crate) fn defer_retention(lock: Box<GitLockRefusal>) -> Self {
+        Self::Deferred(Box::new(DeferredMaintenance::Retention(lock)))
+    }
+
+    fn defer_deletion(references: Vec<String>, lock: Box<GitLockRefusal>) -> Self {
+        Self::Deferred(Box::new(DeferredMaintenance::HeadDeletion {
+            references,
+            lock,
+        }))
+    }
+
     /// Report once at a boundary without an output envelope, after releasing the lock.
     pub(crate) fn report(&self) {
         if let Self::Deferred(lock) = self {
@@ -653,7 +700,15 @@ impl PreparedRetentionRefTransaction {
     ) -> Result<RetentionMaintenance, GitError> {
         match self.commit() {
             Ok(()) => Ok(heads.clone()),
-            Err(GitError::LockRefused(lock)) => Ok(RetentionMaintenance::Deferred(lock)),
+            Err(GitError::LockRefused(lock)) => Ok(match heads {
+                RetentionMaintenance::Completed => RetentionMaintenance::defer_retention(lock),
+                RetentionMaintenance::Deferred(deletion) => {
+                    RetentionMaintenance::Deferred(Box::new(DeferredMaintenance::Both {
+                        retention: lock,
+                        deletion:  deletion.clone(),
+                    }))
+                },
+            }),
             Err(error) => Err(error),
         }
     }
@@ -729,11 +784,23 @@ pub(crate) fn delete_reservation_retention_refs(
 
 /// Apply one transaction containing only retention-ref writes and deletions.
 fn apply_transaction(repository_root: &Path, input: &str) -> Result<(), GitError> {
+    apply_transaction_with_policy(
+        repository_root,
+        input,
+        GitHookExecutionPolicy::SuppressedForRetentionRef,
+    )
+}
+
+fn apply_transaction_with_policy(
+    repository_root: &Path,
+    input: &str,
+    policy: GitHookExecutionPolicy,
+) -> Result<(), GitError> {
     let arguments = [GIT_UPDATE_REF_COMMAND.to_owned(), GIT_STDIN_ARG.to_owned()];
     let output = command::git_output_dynamic_with_hook_execution_policy_and_input(
         repository_root,
         &arguments,
-        GitHookExecutionPolicy::SuppressedForRetentionRef,
+        policy,
         input.as_bytes(),
     )?;
     if output.status.success() {

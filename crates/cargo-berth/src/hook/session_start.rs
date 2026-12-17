@@ -80,7 +80,7 @@ pub(crate) fn execute() -> ExitCode {
     if !warnings.is_empty() {
         match &mut report {
             SessionStartReport::Stated { detail, .. } => {
-                detail.push('\n');
+                detail.push_str("\n\n");
                 detail.push_str(&warnings.join("\n"));
             },
             SessionStartReport::NothingToRaise => {

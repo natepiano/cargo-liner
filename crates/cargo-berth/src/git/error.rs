@@ -66,6 +66,8 @@ pub(crate) enum GitError {
     },
     /// A ref write was refused by an existing Git lock; the lock is never removed.
     LockRefused(Box<GitLockRefusal>),
+    /// The journal must wait for protection of the new commit.
+    RecordedHeadUpdateBlocked(Box<GitLockRefusal>),
     /// Git printed non-UTF-8 output where the operation requires UTF-8.
     InvalidOutput(FromUtf8Error),
     /// Git printed text that was not a full object id.
@@ -210,6 +212,11 @@ impl Display for GitError {
                 )
             },
             Self::LockRefused(lock) => Display::fmt(lock, formatter),
+            Self::RecordedHeadUpdateBlocked(lock) => write!(
+                formatter,
+                "Git refused the update because {} exists. Retry the command when the lock is clear.",
+                redact_git_stderr(&lock.path.to_string_lossy())
+            ),
             Self::InvalidOutput(error) => {
                 write!(formatter, "git printed non-UTF-8 output: {error}")
             },
@@ -672,7 +679,7 @@ mod tests {
             return Err("expected a typed refusal".into());
         };
         let notice = refusal.maintenance_notice();
-        let maintenance = RetentionMaintenance::Deferred(refusal);
+        let maintenance = RetentionMaintenance::defer_retention(refusal);
         let output = crate::output::OutputEnvelope::invalid_input(CommandVerb::Drift, &notice)
             .with_retention_maintenance(&maintenance)
             .with_retention_maintenance(&maintenance);

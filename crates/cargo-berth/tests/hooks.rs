@@ -2551,7 +2551,7 @@ enum OrphanedCommitAvailability {
 struct OrphanedReservations {
     repository: TempDir,
     orphans:    Vec<ObservedOrphan>,
-    _worktrees: TempDir,
+    worktrees:  TempDir,
 }
 
 impl OrphanedReservations {
@@ -2695,7 +2695,7 @@ fn orphaned_reservations_with(
     Ok(OrphanedReservations {
         repository,
         orphans,
-        _worktrees: worktrees,
+        worktrees,
     })
 }
 
@@ -5294,6 +5294,40 @@ fn session_start_states_the_unresolvable_trunk_evidence_recovery(
         SESSION_START_LOST_EVIDENCE_UNRESOLVABLE_ENTRY,
         &lost_evidence_corpus_identifiers(evidence),
     )
+}
+
+#[test]
+fn session_start_reports_the_complete_missing_commit_answer() -> TestResult {
+    let orphans = orphaned_reservations_with(1, OrphanedCommitAvailability::Unavailable)?;
+    let root = orphans.repository.path();
+    let output = run_session_start(
+        root,
+        &session_start_payload(root, Some(BOARD_SESSION)),
+        &AmbientHarnessSession::Absent,
+    )?;
+    let [orphan] = orphans.orphans.as_slice() else {
+        return Err(failure("expected one orphan"));
+    };
+    let id = &orphan.reservation_id;
+    let tip = &orphan.protected_tip;
+    let holder = orphans.worktrees.path().canonicalize()?.join("orphan-0");
+    let summary = "cargo-berth found 2 actionable coordination notice(s).";
+    let detail = format!(
+        "{summary}\n\nReservation {id} retains its previous merge protection: cannot derive merge extent: holder worktree {} is unavailable.\n\
+         ORPHANED OUTSTANDING: reservation {id} at protected tip {tip} is commit_unavailable. Answer it with `cargo-berth resolve {id} --retire-orphan --why <reason>` or `cargo-berth resolve {id} --abandon --why <reason>` after reviewing the work.\n\n\
+         Reservation {id} cannot retain its recorded HEAD {tip} because the commit is missing. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {id} --retire-orphan --why <why>`.",
+        holder.display()
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stderr, b"");
+    assert_eq!(
+        json_output(&output)?,
+        serde_json::json!({
+            "systemMessage": summary,
+            "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": detail}
+        })
+    );
+    Ok(())
 }
 
 /// An orphan whose commit is gone can only be retired or abandoned, never recovered.

@@ -824,10 +824,16 @@ fn transact_classification(
                 },
             }
         },
-        |report, _, _| Ok::<DriftReport, Infallible>(report),
+        |report, _, failures| Ok::<_, Infallible>((report, failures.head_maintenance.clone())),
     );
     match outcome {
-        Ok(LedgerReconciliationOutcome::Appended { output: report, .. }) => Ok(report),
+        Ok(LedgerReconciliationOutcome::Appended {
+            output: (report, maintenance),
+            ..
+        }) => {
+            maintenance.report();
+            Ok(report)
+        },
         Ok(LedgerReconciliationOutcome::Rejected(rejection)) => Err(rejection.into()),
         Err(LedgerCommittedActionError::Transaction(error)) => {
             Err(DriftExecutionError::Transaction(error))

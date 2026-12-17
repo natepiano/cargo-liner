@@ -1487,6 +1487,30 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
         )
     );
     assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    let envelope = json_output(&board);
+    let message = envelope["message"].as_str().expect("board message");
+    let (_, notice) = message.split_once('\n').expect("deferred deletion notice");
+    let diagnostic = notice
+        .split_once(": ")
+        .expect("lock diagnostic")
+        .1
+        .strip_suffix(". The next reconciliation will retry the deletion.")
+        .expect("retry");
+    assert!(diagnostic.starts_with(&format!(
+        "git ref write refused by lock {} (age: ",
+        lock.canonicalize().expect("lock path").display()
+    )));
+    assert_eq!(
+        notice,
+        format!(
+            "Git deferred deletion of the recorded HEAD reference {reference}: {diagnostic}. The next reconciliation will retry the deletion."
+        )
+    );
+    assert_eq!(notice.matches("Git deferred deletion").count(), 1);
+    assert_eq!(board.stderr, b"");
+    assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
     fs::remove_file(lock).expect("allow the retry");
     assert_success(&run_berth(root, &["board", "--json"]));
     assert_eq!(

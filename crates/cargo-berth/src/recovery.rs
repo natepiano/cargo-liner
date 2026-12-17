@@ -299,16 +299,21 @@ fn execute_every_incursion_resolution(
                 action:                 incident_ids,
             }
         },
-        |incident_ids, _, _| Ok::<Vec<IncursionIncidentId>, Infallible>(incident_ids),
+        |incident_ids, _, failures| {
+            Ok::<_, Infallible>((incident_ids, failures.head_maintenance.clone()))
+        },
     );
     match outcome {
         Ok(LedgerReconciliationOutcome::Appended {
-            output: incident_ids,
+            output: (incident_ids, maintenance),
             ..
-        }) => Ok(ResolvePayload::EveryIncursionResolved {
-            reservation_id,
-            incident_ids,
-        }),
+        }) => {
+            maintenance.report();
+            Ok(ResolvePayload::EveryIncursionResolved {
+                reservation_id,
+                incident_ids,
+            })
+        },
         Ok(LedgerReconciliationOutcome::Rejected(rejection)) => {
             Err(RecoveryError::Rejected(rejection))
         },

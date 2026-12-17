@@ -25,7 +25,13 @@ pub(super) fn scratch_repository() -> TempDir {
 pub(super) fn claim_base(root: &Path) -> GitObjectId {
     if git::head_object_id(root).is_err() {
         let commit = cargo_berth_test_support::fixture_git_command()
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
                 "-c",
                 "user.name=Test",
                 "-c",
