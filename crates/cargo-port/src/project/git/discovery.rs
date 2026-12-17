@@ -70,8 +70,13 @@ pub(crate) enum GitRepositoryRoot {
 }
 
 pub(crate) fn git_repo_root(project_dir: &Path) -> GitRepositoryRoot {
-    project_dir
-        .ancestors()
+    let mut ancestors = project_dir.ancestors();
+    #[cfg(test)]
+    let mut ancestors = {
+        let ceiling = crate::test_support::git_ceiling(project_dir);
+        ancestors.by_ref().take_while(move |dir| *dir != ceiling)
+    };
+    ancestors
         .find(|dir| {
             let git_path = dir.join(GIT_DIR);
             git_path.is_dir() || git_path.is_file()

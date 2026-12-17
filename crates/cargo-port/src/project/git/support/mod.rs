@@ -95,6 +95,11 @@ fn git_command(repo_root: &Path) -> Command {
     command
         .arg(GIT_NO_OPTIONAL_LOCKS_ARG)
         .current_dir(repo_root);
+    #[cfg(test)]
+    command.env(
+        "GIT_CEILING_DIRECTORIES",
+        crate::test_support::git_ceiling(repo_root),
+    );
     command
 }
 
