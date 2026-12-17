@@ -287,3 +287,63 @@ fn recovery_resumes_after_the_ref_moves_and_requires_release_before_cleanup() ->
     assert_eq!(ticket_work(&request)?, json!({"next":"refuse"}));
     Ok(())
 }
+
+#[test]
+fn dispatch_limits_reference_paths_to_proved_edits() -> TestResult<()> {
+    let request = json!({
+        "operation":"dispatch",
+        "direct":["src.rs", "shared.rs"],
+        "references":["shared.rs", "extra.rs", "ref.rs"],
+        "edits":["ref.rs", "unreserved.rs"]
+    });
+    assert_eq!(
+        ticket_work(&request)?,
+        json!(["ref.rs", "shared.rs", "src.rs"])
+    );
+    Ok(())
+}
+
+#[test]
+fn widen_repairs_missing_files_and_selects_the_latest_matching_dispatch() -> TestResult<()> {
+    let mut request = json!({
+        "operation":"widen", "status":"active", "ticket":"17",
+        "widened":["new.rs", "src.rs", "new.rs"],
+        "files":["peer.rs", "src.rs"],
+        "manifests":[
+            {"worker":"style-ticket-17", "round":10, "paths":["src.rs"]},
+            {"worker":"style-ticket-18", "round":11, "paths":["peer.rs"]},
+            {"worker":"style-ticket-17", "round":9, "paths":["stale.rs"]}
+        ]
+    });
+    let update = ticket_work(&request)?;
+    assert_eq!(
+        update,
+        json!({
+            "next":"write", "files":["peer.rs", "src.rs", "new.rs"],
+            "manifest":{"round":10, "paths":["src.rs", "new.rs"]},
+            "ticket_paths":"src.rs\nnew.rs\n"
+        })
+    );
+    request["manifests"][0]["paths"] = update["manifest"]["paths"].clone();
+    request["files"] = update["files"].clone();
+    assert_eq!(
+        ticket_work(&request)?,
+        json!({
+            "next":"write", "files":null, "manifest":null, "ticket_paths":"src.rs\nnew.rs\n"
+        })
+    );
+    request["ticket_paths"] = update["ticket_paths"].clone();
+    assert_eq!(ticket_work(&request)?, json!({"next":"done"}));
+    request["files"] = Value::Null;
+    assert_eq!(ticket_work(&request)?["files"], json!(["src.rs", "new.rs"]));
+    request["ticket"] = json!("19");
+    assert_eq!(
+        ticket_work(&request)?,
+        json!({"next":"retry", "ticket":"19"})
+    );
+    assert_eq!(
+        ticket_work(&json!({"operation":"widen","status":"inactive"}))?,
+        json!({"next":"done"})
+    );
+    Ok(())
+}

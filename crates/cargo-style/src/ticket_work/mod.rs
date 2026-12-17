@@ -1,6 +1,7 @@
 //! Prepare operations on a ticket from inputs supplied by the ticket owner.
 
 mod checkpoint;
+mod dispatch;
 mod gate;
 mod verify;
 
@@ -13,6 +14,8 @@ use serde::Serialize;
 
 use self::checkpoint::Checkpoint;
 use self::checkpoint::Recovery;
+use self::dispatch::Dispatch;
+use self::dispatch::Widen;
 use self::gate::GateInput;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
@@ -25,9 +28,11 @@ pub(crate) const SUBCOMMAND: &str = "ticket-work";
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Request {
     Checkpoint(Checkpoint),
+    Dispatch(Dispatch),
     GatePlan(GateInput),
     Recover(Recovery),
     VerifyPlan(VerifyInput),
+    Widen(Widen),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -67,9 +72,11 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
     let request = serde_json::from_reader(io::stdin().lock()).map_err(RequestError::Decode)?;
     match request {
         Request::Checkpoint(input) => reply(&input.next()?),
+        Request::Dispatch(input) => reply(&input.paths()),
         Request::GatePlan(input) => reply(&input.plan()?),
         Request::Recover(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),
+        Request::Widen(input) => reply(&input.plan()),
     }
 }
 
