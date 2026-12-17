@@ -11,6 +11,8 @@ use crate::gate::GateDecision;
 use crate::gate::GateError;
 use crate::gate::IntegrationRequest;
 use crate::git;
+use crate::git::GitError;
+use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger;
@@ -70,7 +72,7 @@ fn execute_for_target(
     repository_root: &Path,
     target: IntegrationTarget,
 ) -> OutputEnvelope {
-    let repository = match git::RepositorySnapshot::discover(repository_root) {
+    let repository = match RepositorySnapshot::discover(repository_root) {
         Ok(repository) => repository,
         Err(error) => {
             return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
@@ -172,9 +174,9 @@ fn execute_for_target(
 }
 
 fn integration_tips(
-    repository: &git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     target: &IntegrationTarget,
-) -> Result<(GitObjectId, GitObjectId), git::GitError> {
+) -> Result<(GitObjectId, GitObjectId), GitError> {
     let previous = git::branch_object_id(&repository.object_reader(), target.short_name())?;
     let proposed = repository.head_object_id()?.clone();
     Ok((previous, proposed))
@@ -232,7 +234,7 @@ fn integration_directories() -> Result<(PathBuf, PathBuf), Box<OutputEnvelope>> 
             &error,
         ))
     })?;
-    let repository_root = git::RepositorySnapshot::discover(&invocation_directory)
+    let repository_root = RepositorySnapshot::discover(&invocation_directory)
         .map(|snapshot| snapshot.repository_root().to_path_buf())
         .map_err(|error| {
             Box::new(OutputEnvelope::ledger_unreadable(

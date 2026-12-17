@@ -696,7 +696,11 @@ fn a_contended_ledger_states_the_engine_message() -> TestResult {
         LOCK_CONTENTION_SUMMARY,
         &format!(
             "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
-            repository.path().join(MUTATION_LOCK_PATH).display()
+            repository
+                .path()
+                .canonicalize()?
+                .join(MUTATION_LOCK_PATH)
+                .display()
         ),
         "lock contention refusal",
     )

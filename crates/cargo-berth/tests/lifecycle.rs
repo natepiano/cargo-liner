@@ -1563,7 +1563,10 @@ fn assert_check_contention(root: &Path, output: &Output) {
         envelope["message"],
         format!(
             "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
-            root.join(LOCK_PATH).display()
+            root.canonicalize()
+                .expect("the worktree root should resolve")
+                .join(LOCK_PATH)
+                .display()
         )
     );
 }
