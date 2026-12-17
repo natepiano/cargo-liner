@@ -671,7 +671,7 @@ if [ "${CARGO_BERTH_BYPASS:-}" = "1" ]; then
         fi
         printf '%s could not record this bypass (status %s). The hook permits this ref transaction and writes a marker for a later report. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n' "$cargo_berth_executable" "$status" >&2
     else
-        printf '%s\n' 'cargo-berth trunk gate executable is unavailable; permitting this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.' >&2
+        printf 'cargo-berth trunk gate executable is unavailable at %s. The hook permits this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n' "$cargo_berth_executable" >&2
     fi
     if [ "$1" = "prepared" ]; then
         if occurred_at=$(date -u '+%Y-%m-%dT%H:%M:%S.000Z' 2>/dev/null); then
@@ -694,7 +694,7 @@ if [ "${CARGO_BERTH_BYPASS:-}" = "1" ]; then
     exit 0
 fi
 if [ ! -x "$cargo_berth_executable" ]; then
-    printf '%s\n' 'cargo-berth trunk gate executable is unavailable; permitting this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.' >&2
+    printf 'cargo-berth trunk gate executable is unavailable at %s. The hook permits this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n' "$cargo_berth_executable" >&2
     exit 0
 fi
 printf '%s' "$cargo_berth_transaction" | "$cargo_berth_executable" __reference-transaction "$@" "$cargo_berth_trunk_reference"

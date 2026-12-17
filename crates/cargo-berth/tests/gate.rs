@@ -4997,10 +4997,8 @@ fn managed_hook_fails_open_and_marks_a_bypass_for_an_unavailable_binary() {
 
     let permitted = run_hook_script(repository.path(), "prepared", &input, ReleaseValve::Unset);
     assert!(permitted.status.success());
-    let diagnostic = String::from_utf8_lossy(&permitted.stderr);
-    assert!(diagnostic.contains("executable is unavailable"));
-    assert!(diagnostic.contains("permitting this ref transaction"));
-    assert!(diagnostic.contains("Rerun cargo berth init"));
+    let expected = "cargo-berth trunk gate executable is unavailable at /missing/cargo-berth. The hook permits this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n";
+    assert_eq!(String::from_utf8_lossy(&permitted.stderr), expected);
 
     let bypassed = run_hook_script_with_bypassed_merge_identity(
         repository.path(),
@@ -5010,9 +5008,7 @@ fn managed_hook_fails_open_and_marks_a_bypass_for_an_unavailable_binary() {
         "inherited-\"quoted\\identity",
     );
     assert!(bypassed.status.success());
-    let diagnostic = String::from_utf8_lossy(&bypassed.stderr);
-    assert!(diagnostic.contains("executable is unavailable"));
-    assert!(diagnostic.contains("Rerun cargo berth init"));
+    assert_eq!(String::from_utf8_lossy(&bypassed.stderr), expected);
     assert_eq!(pending_bypass_count(repository.path()), 1);
     let marker = pending_bypass_marker(repository.path());
     let bypassed_merge = marker["cause"]["bypassed_merge"]

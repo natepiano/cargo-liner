@@ -102,21 +102,26 @@ Linux also checks an untracked non-UTF-8 path. macOS rejects that file name with
 
 ### Next change
 
-List 2783 stays open for these cases. The row numbers refer to part B of the first review.
+List 2783 stays open for these cases. Paths start at `crates/cargo-berth/src/`.
 
 | Row | Site | Required change |
 | --- | --- | --- |
-| 3 | `drift/git_output.rs` | Carry the command and directory into drift provenance errors when the query uses Git. |
-| 4 | `gate/install.rs` | Carry the worktree into hook directory resolution errors. |
-| 11 | `cli.rs` | Format the reason for an inactive hook after a trunk rename. Remove the debug output. |
-| 12 | `ledger/error.rs` | Carry the search directory into ledger discovery errors. |
-| 13 | `ledger/error.rs` | Include the journal path when replay detects a corrupt record. |
-| 14 | `ledger/error.rs` | Identify the source file for reservation replay, ordering replay, trunk validation and journal encoding errors. |
-| 15 | `ledger/error.rs` | Preserve the projection path when the ledger reports a projection error. |
-| 16 | `ledger/error.rs` | Identify the file that contains an invalid repository or worktree identity. |
-| 17 | `ledger/error.rs` | Identify the projection or journal file when the generation or size exceeds its limit. |
-| 18 | `ledger/lock.rs` | Carry the lock path into acquisition timeouts. |
-| 19 | `ledger/projection.rs` | Include the path in serialization, decoding, schema, identity, cache and fingerprint errors. |
-| 20 | `ledger/journal/mod.rs` | Include the journal path in record, schema, size and serialization errors. |
-| 22 | `verb/release/mod.rs` | Carry the journal path into reservation and ordering replay errors. |
-| 23 | `verb/release/mod.rs` | Identify the reservation that requires reconciliation. |
+| 3 | `drift/git_output.rs` → `DriftFingerprintError::GitOperation` | Include the command and directory when a Git query for drift provenance fails. |
+| 4 | `gate/install.rs` → `HookInstallationError::Git` | Include the worktree when Git cannot resolve the hook directory. |
+| 11 | `cli.rs` → `refresh_managed_hook_after_trunk_deletion` | Explain why the hook stays inactive after a trunk rename. Remove the debug output. |
+| 12 | `ledger/error.rs` → `LedgerError::Git` | Include the search directory when Git cannot locate the ledger. |
+| 13 | `ledger/error.rs` → `LedgerError::Journal` | Include the journal path when replay detects a corrupt record. |
+| 14 | `ledger/error.rs` → `LedgerError::fmt` | Identify the source file for reservation replay, ordering replay, trunk validation and journal encoding errors. |
+| 15 | `ledger/error.rs` → `LedgerError::Projection` | Preserve the projection path when the ledger reports a projection error. |
+| 16 | `ledger/error.rs` → `InvalidRepoInstanceId` and `InvalidWorktreeId` | Identify the file that contains the invalid identity. |
+| 17 | `ledger/error.rs` → `ProjectionGenerationExhausted` and `JournalSizeUnrepresentable` | Identify the file when the generation or size exceeds its limit. |
+| 18 | `ledger/lock.rs` → `MutationLockError::AcquisitionTimedOut` | Include the lock path when acquisition times out. |
+| 19 | `ledger/projection.rs` → `ProjectionError::fmt` | Include the path in serialization, decoding, schema, identity, cache and fingerprint errors. |
+| 20 | `ledger/journal/mod.rs` → `JournalError::fmt` | Include the journal path in record, schema, size and serialization errors. |
+| 22 | `verb/release/mod.rs` → `ReleaseError::ReservationReplay` and `ReleaseError::EdgeReplay` | Include the journal path in replay errors. |
+| 23 | `verb/release/mod.rs` → `ReleaseError::RequiresReconcileFirst` | Identify the reservation that requires reconciliation. |
+| 25 | `git/reachability.rs` → `read_merge_reply` and `read_merge_messages` | Report an incomplete or invalid reply from `git merge-tree`. Name the command once. |
+| 26 | `git/command.rs` → `git_command_with_hook_execution_policy` | If `current_exe` fails, distinguish the repository root from the executable location. |
+| 27 | `drift/git_output.rs` → `From<std::io::Error> for DriftFingerprintError` | Remove the unused conversion. |
+| 28 | `gate/install.rs` → `could not record this bypass` and `The trunk gate could not run` (5, 6). `cli.rs` → `gate_refusal` (8), `schedule_managed_hook_refresh_after_trunk_deletion` (9) and `run_managed_hook_refresh_worker` (10). `ledger/lock.rs` → `BindNotificationSocket`. `ledger/error.rs` → `ProjectionError::Serialization`. `git/object.rs` → `CommitObjectProcess::resolve` (`cat-file`). `git/refs.rs` → `PreparedRetentionRefTransaction::start` (`update-ref`). | Keep both full-text assertions for row 8. Add full-text assertions for the other diagnostics. |
+| 29 | `git/child.rs` → `GIT_BINARY`, `GIT_NO_OPTIONAL_LOCKS_ARG` and `GIT_DIR_PREFIX`. `git/snapshot.rs`, `git/trunk_merge_index.rs`, `git/worktree.rs`, `git/read.rs` and `gate/rewrite.rs` → `GitError::file_io`. | Move the three constants to `git/constants/child.rs`. Name the eight operation strings with constants. |

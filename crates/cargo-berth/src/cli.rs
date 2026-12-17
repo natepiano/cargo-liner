@@ -405,22 +405,29 @@ enum ReferenceTransactionInputError {
     MalformedHookInput(ReferenceTransactionParseError),
 }
 
+impl ReferenceTransactionInputError {
+    fn operation_and_cause(&self) -> (&'static str, &dyn Display) {
+        match self {
+            Self::StandardInputUnreadable(error) => ("read", error),
+            Self::MalformedHookInput(error) => ("parse", error),
+        }
+    }
+
+    fn gate_refusal(&self) -> String {
+        let (operation, cause) = self.operation_and_cause();
+        format!(
+            "cargo-berth trunk gate cannot {operation} the Git reference transaction from standard input: {cause}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+        )
+    }
+}
+
 impl Display for ReferenceTransactionInputError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StandardInputUnreadable(error) => {
-                write!(
-                    formatter,
-                    "Cannot read the Git reference transaction from standard input: {error}"
-                )
-            },
-            Self::MalformedHookInput(error) => {
-                write!(
-                    formatter,
-                    "Cannot parse the Git reference transaction from standard input: {error}"
-                )
-            },
-        }
+        let (operation, cause) = self.operation_and_cause();
+        write!(
+            formatter,
+            "Cannot {operation} the Git reference transaction from standard input: {cause}"
+        )
     }
 }
 
@@ -2081,9 +2088,7 @@ fn run_reference_transaction(
     let transaction = match read_reference_transaction(phase) {
         Ok(transaction) => transaction,
         Err(error) => {
-            write_reference_transaction_diagnostic(format_args!(
-                "{error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
-            ));
+            write_reference_transaction_diagnostic(format_args!("{}", error.gate_refusal()));
             return match error {
                 ReferenceTransactionInputError::StandardInputUnreadable(_) => {
                     BerthExit::LedgerUnreadable
@@ -2946,6 +2951,28 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "Cannot read the Git reference transaction from standard input: denied"
+        );
+    }
+
+    #[test]
+    fn gate_refusal_names_unreadable_input() {
+        let error = super::ReferenceTransactionInputError::StandardInputUnreadable(
+            std::io::Error::other("denied"),
+        );
+        assert_eq!(
+            error.gate_refusal(),
+            "cargo-berth trunk gate cannot read the Git reference transaction from standard input: denied. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+        );
+    }
+
+    #[test]
+    fn gate_refusal_names_malformed_input() {
+        let error = super::ReferenceTransactionInputError::MalformedHookInput(
+            super::ReferenceTransactionParseError::FieldCount { line_number: 1 },
+        );
+        assert_eq!(
+            error.gate_refusal(),
+            "cargo-berth trunk gate cannot parse the Git reference transaction from standard input: reference-transaction line 1 must have exactly three fields. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
         );
     }
 
