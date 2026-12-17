@@ -3597,10 +3597,14 @@ fn init_reports_hook_installation_failure_without_claiming_the_ledger_is_unreada
         payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["kind"],
         "installation_failed"
     );
-    assert!(
-        payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["diagnostic"]
-            .as_str()
-            .is_some_and(|diagnostic| diagnostic.contains("managed hook installation failed"))
+    let cause =
+        fs::create_dir_all(&occupied_hooks_path).expect_err("a file occupies the directory");
+    assert_eq!(
+        payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["diagnostic"],
+        format!(
+            "Cannot create the hook directory at {}: {cause}",
+            occupied_hooks_path.display()
+        )
     );
 }
 
@@ -4993,10 +4997,8 @@ fn managed_hook_fails_open_and_marks_a_bypass_for_an_unavailable_binary() {
 
     let permitted = run_hook_script(repository.path(), "prepared", &input, ReleaseValve::Unset);
     assert!(permitted.status.success());
-    let diagnostic = String::from_utf8_lossy(&permitted.stderr);
-    assert!(diagnostic.contains("executable is unavailable"));
-    assert!(diagnostic.contains("permitting this ref transaction"));
-    assert!(diagnostic.contains("Rerun cargo berth init"));
+    let expected = "cargo-berth trunk gate executable is unavailable at /missing/cargo-berth. The hook permits this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n";
+    assert_eq!(String::from_utf8_lossy(&permitted.stderr), expected);
 
     let bypassed = run_hook_script_with_bypassed_merge_identity(
         repository.path(),
@@ -5006,9 +5008,7 @@ fn managed_hook_fails_open_and_marks_a_bypass_for_an_unavailable_binary() {
         "inherited-\"quoted\\identity",
     );
     assert!(bypassed.status.success());
-    let diagnostic = String::from_utf8_lossy(&bypassed.stderr);
-    assert!(diagnostic.contains("executable is unavailable"));
-    assert!(diagnostic.contains("Rerun cargo berth init"));
+    assert_eq!(String::from_utf8_lossy(&bypassed.stderr), expected);
     assert_eq!(pending_bypass_count(repository.path()), 1);
     let marker = pending_bypass_marker(repository.path());
     let bypassed_merge = marker["cause"]["bypassed_merge"]
@@ -5270,7 +5270,7 @@ fn an_unrecorded_binary_bypass_warns_without_blocking_the_ref_update() {
         String::from_utf8_lossy(&bypassed.stderr),
         format!(
             "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the \
-             transaction named the trunk reference because hook input was malformed: \
+             transaction named the trunk reference. Cannot parse the Git reference transaction from standard input: \
              reference-transaction line 1 must have exactly three fields. Neither the journal nor \
              a pending marker retained the audit fact. no containing git worktree could be found \
              for {}. This ref transaction remains permitted. Restore repository write access, \
@@ -6448,13 +6448,7 @@ fn batched_git_path_distinguishes_spawn_failure_from_completed_failure() {
     );
     let unavailable_envelope = json_output(&unavailable);
     assert_eq!(unavailable_envelope["status"], "ledger_unreadable");
-    // Assert the spawn failure, not which git call happened to hit the removed wrapper first.
-    // Drift issues its fingerprint commands concurrently, so under a loaded suite the first
-    // call to find the wrapper gone is whichever the scheduler let through --- observed as
-    // `could not run drift fingerprint` alone and as `git cat-file failed while computing
-    // drift` under load. Both are the same event: the engine could not spawn git at all, which
-    // is what this test distinguishes from a git that ran and exited non-zero. Pinning one
-    // subcommand pinned the scheduler.
+    // Drift starts Git commands concurrently. Any command can lose the wrapper first.
     assert!(
         unavailable_envelope["message"]
             .as_str()

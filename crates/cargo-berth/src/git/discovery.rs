@@ -20,7 +20,8 @@ pub(crate) fn hooks_directory(repository_root: &Path) -> Result<PathBuf, GitErro
             GIT_PATH_ARG,
             GIT_HOOKS_PATH,
         ],
-    )?;
+    )
+    .map_err(GitError::Io)?;
     if !output.status.success() {
         return Err(GitError::CommandFailed {
             command: GIT_REV_PARSE_COMMAND,

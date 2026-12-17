@@ -2673,11 +2673,15 @@ fn checkpoint_free_integration_accepts_a_clean_live_holder() {
     enum LiveHolderState {
         RecordedHead,
         LaterMergedHead,
+        #[cfg(target_os = "linux")]
+        UntrackedNonUtf8Path,
         StagedNonUtf8Path,
     }
 
     for state in [
         LiveHolderState::RecordedHead,
+        #[cfg(target_os = "linux")]
+        LiveHolderState::UntrackedNonUtf8Path,
         LiveHolderState::StagedNonUtf8Path,
         LiveHolderState::LaterMergedHead,
     ] {
@@ -2700,6 +2704,12 @@ fn checkpoint_free_integration_accepts_a_clean_live_holder() {
                 git(&history.holder, &["add", HOLDER_WORK_PATH]);
                 GIT.run_without_hooks(&history.holder, ["commit", "--quiet", "-m", "later work"]);
                 GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "absent-holder"]);
+            },
+            #[cfg(target_os = "linux")]
+            LiveHolderState::UntrackedNonUtf8Path => {
+                let path = OsStr::from_bytes(b"outside-scope-\xff");
+                fs::write(history.holder.join(path), "untracked work\n")
+                    .expect("untracked file should write");
             },
             LiveHolderState::StagedNonUtf8Path => {
                 fs::write(history.holder.join("outside-scope"), "untracked work\n")

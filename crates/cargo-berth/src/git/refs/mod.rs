@@ -158,7 +158,8 @@ pub(crate) fn reference_lookup(
         let existence_output = command::git_output(
             repository_root,
             [GIT_SHOW_REF_COMMAND, GIT_SHOW_REF_EXISTS_ARG, reference],
-        )?;
+        )
+        .map_err(GitError::Io)?;
         if !existence_output.status.success() {
             if existence_output.status.code() == Some(GIT_MISSING_REFERENCE_EXIT_CODE) {
                 return Ok(ReferenceLookup::Missing);
@@ -171,7 +172,8 @@ pub(crate) fn reference_lookup(
             });
         }
 
-        let output = command::git_output(repository_root, [GIT_REV_PARSE_COMMAND, reference])?;
+        let output = command::git_output(repository_root, [GIT_REV_PARSE_COMMAND, reference])
+            .map_err(GitError::Io)?;
         if !output.status.success() {
             return Err(GitError::CommandFailed {
                 command: GIT_REV_PARSE_COMMAND,
@@ -220,7 +222,8 @@ pub(crate) fn update_local_branch(
             &proposed,
             &expected_previous,
         ],
-    )?;
+    )
+    .map_err(GitError::Io)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -260,7 +263,8 @@ pub(crate) fn local_branch_rename_target_resolution(
             format!("{GIT_POINTS_AT_ARG_PREFIX}{tip}"),
             GIT_LOCAL_BRANCH_REF_PREFIX.to_owned(),
         ];
-        let output = command::git_output_dynamic(repository_root, &arguments)?;
+        let output =
+            command::git_output_dynamic(repository_root, &arguments).map_err(GitError::Io)?;
         if !output.status.success() {
             return Err(GitError::CommandFailed {
                 command: GIT_FOR_EACH_REF_COMMAND,
@@ -319,7 +323,8 @@ fn local_branch_rename_proof(
             GIT_REFLOG_SUBJECT_FORMAT_ARG,
             &candidate_reference,
         ],
-    )?;
+    )
+    .map_err(GitError::Io)?;
     if !output.status.success() {
         return Err(GitError::CommandFailed {
             command: GIT_REFLOG_COMMAND,
@@ -503,7 +508,8 @@ fn write_retention_ref(
         repository_root,
         &arguments,
         GitHookExecutionPolicy::SuppressedForRetentionRef,
-    )?;
+    )
+    .map_err(GitError::Io)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -679,10 +685,12 @@ impl PreparedRetentionRefTransaction {
             command::git_command_with_hook_execution_policy(
                 repository_root,
                 GitHookExecutionPolicy::DeferrableRetentionMaintenance,
-            )?
+            )
+            .map_err(GitError::Io)?
             .args([GIT_UPDATE_REF_COMMAND, GIT_STDIN_ARG])
             .stdin(Stdio::piped()),
-        )?;
+        )
+        .map_err(GitError::Io)?;
         let mut transaction = Self {
             writer: RetentionRefWriter::Started {
                 child,
@@ -692,14 +700,17 @@ impl PreparedRetentionRefTransaction {
             },
         };
         if let RetentionRefWriter::Started { child, .. } = &mut transaction.writer {
-            let stdin = child
-                .child_mut()
-                .stdin
-                .as_mut()
-                .ok_or_else(|| std::io::Error::other("retention input was not piped"))?;
-            stdin.write_all(b"start\n")?;
-            stdin.flush()?;
-            let response = child.read_startup_line()?;
+            let response = (|| {
+                let stdin = child
+                    .child_mut()
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| std::io::Error::other("retention input was not piped"))?;
+                stdin.write_all(b"start\n")?;
+                stdin.flush()?;
+                child.read_startup_line()
+            })()
+            .map_err(|error| child.git_error(error))?;
             if response != "start: ok\n" {
                 return Err(GitError::CommandFailed {
                     command: GIT_UPDATE_REF_COMMAND,
@@ -778,7 +789,7 @@ fn commit_retention_writes(
         write.encode(&mut input);
     }
     input.push_str("commit\n");
-    let output = command::child_output_with_input(child, input.as_bytes())?;
+    let output = command::child_output_with_input(child, input.as_bytes()).map_err(GitError::Io)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -821,7 +832,8 @@ fn apply_transaction_with_policy(
         &arguments,
         policy,
         input.as_bytes(),
-    )?;
+    )
+    .map_err(GitError::Io)?;
     if output.status.success() {
         Ok(())
     } else {

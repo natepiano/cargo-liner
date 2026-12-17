@@ -373,15 +373,22 @@ pub(crate) fn capture_rewrite_created_commits(
     // `directory` supplies an explicit absolute Git directory so Git recognizes the issuing
     // worktree; discovering Git from inside its administrative directory can count its HEAD
     // twice.
-    let directory = fs::canonicalize(worktree_administrative_directory).map_err(GitError::Io)?;
+    let directory = fs::canonicalize(worktree_administrative_directory).map_err(|error| {
+        GitError::file_io(
+            "resolve the rewrite administrative directory",
+            worktree_administrative_directory,
+            error,
+        )
+    })?;
     let directory = directory.to_str().ok_or_else(|| {
-        GitError::Io(io::Error::new(
-            ErrorKind::InvalidInput,
-            "rewrite administrative directory is not UTF-8",
-        ))
+        GitError::file_io(
+            "encode the rewrite administrative directory",
+            &directory,
+            io::Error::new(ErrorKind::InvalidInput, "path is not UTF-8"),
+        )
     })?;
     let mut arguments = vec![
-        format!("--git-dir={directory}"),
+        format!("{}{directory}", crate::git::GIT_DIR_PREFIX),
         "rev-list".to_owned(),
         "--ignore-missing".to_owned(),
         new_tip.to_string(),

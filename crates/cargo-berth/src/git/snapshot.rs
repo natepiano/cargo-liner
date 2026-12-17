@@ -92,6 +92,11 @@ pub(crate) struct RepositorySnapshot {
     objects:               OperationObjectReader,
 }
 
+fn canonical_checkout(checkout: &Path) -> Result<PathBuf, GitError> {
+    std::fs::canonicalize(checkout)
+        .map_err(|error| GitError::file_io("resolve the worktree directory", checkout, error))
+}
+
 impl RepositorySnapshot {
     /// Locate a checkout using its normal or linked administrative layout.
     pub(crate) fn discover(invocation_directory: &Path) -> Result<Self, LedgerError> {
@@ -169,7 +174,7 @@ impl RepositorySnapshot {
         &self,
         checkout: &Path,
     ) -> Result<CheckoutStatus, GitError> {
-        let checkout = std::fs::canonicalize(checkout)?;
+        let checkout = canonical_checkout(checkout)?;
         if checkout == self.repository_root() {
             return self.working_tree_status().cloned();
         }
@@ -210,7 +215,8 @@ impl RepositorySnapshot {
         read::status_for_pathspecs(checkout, pathspecs)?
             .or_git(|| {
                 let output = command::command_output(
-                    command::git_command(checkout)?
+                    command::git_command(checkout)
+                        .map_err(GitError::Io)?
                         .args([
                             "status",
                             "--porcelain",
@@ -220,7 +226,8 @@ impl RepositorySnapshot {
                             "--",
                         ])
                         .args(pathspecs),
-                )?;
+                )
+                .map_err(GitError::Io)?;
                 if output.status.success() {
                     Ok(output.stdout)
                 } else {
@@ -245,7 +252,7 @@ impl RepositorySnapshot {
             return Ok((Vec::new(), 0));
         }
         let key = BranchPathKey {
-            checkout: std::fs::canonicalize(checkout)?,
+            checkout: canonical_checkout(checkout)?,
             trunk:    trunk.clone(),
             head:     head.clone(),
         };
@@ -259,7 +266,7 @@ impl RepositorySnapshot {
         let mut queries = 0;
         let paths = fact.read(|| {
             let ancestry_key = TrunkAncestryKey {
-                checkout: std::fs::canonicalize(checkout)?,
+                checkout: canonical_checkout(checkout)?,
                 trunk:    trunk.clone(),
             };
             let ancestry = self
@@ -276,7 +283,7 @@ impl RepositorySnapshot {
             }
             let session = self.merge_sessions.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(std::fs::canonicalize(checkout)?)
+                .entry(canonical_checkout(checkout)?)
                 .or_default()
                 .clone();
             let observation = session.lock()
@@ -297,7 +304,7 @@ impl RepositorySnapshot {
         head: &GitObjectId,
     ) -> Result<bool, GitError> {
         let key = BranchPathKey {
-            checkout: std::fs::canonicalize(checkout)?,
+            checkout: canonical_checkout(checkout)?,
             trunk:    trunk.clone(),
             head:     head.clone(),
         };
@@ -323,7 +330,8 @@ impl RepositorySnapshot {
             let output = command::git_output(
                 self.repository_root(),
                 [GIT_SYMBOLIC_REF_COMMAND, "--quiet", GIT_HEAD_REVISION],
-            )?;
+            )
+            .map_err(GitError::Io)?;
             if output.status.success() {
                 let reference =
                     String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
@@ -365,8 +373,12 @@ impl RepositorySnapshot {
         command: &'static str,
         arguments: &[&str],
     ) -> Result<Output, GitError> {
-        let output =
-            command::command_output(command::git_command(self.repository_root())?.args(arguments))?;
+        let output = command::command_output(
+            command::git_command(self.repository_root())
+                .map_err(GitError::Io)?
+                .args(arguments),
+        )
+        .map_err(GitError::Io)?;
         if output.status.success() {
             Ok(output)
         } else {
@@ -384,6 +396,27 @@ mod tests {
     use crate::git::HeadAttachment;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
+
+    #[test]
+    fn removed_holder_names_the_worktree_directory() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let directory = tempfile::tempdir()?;
+        let holder = directory.path().to_owned();
+        directory.close()?;
+        let error = snapshot
+            .working_tree_status_at(&holder)
+            .err()
+            .ok_or("expected missing holder")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot resolve the worktree directory at {}: No such file or directory (os error 2)",
+                holder.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn one_merge_tree_process_answers_distinct_pairs_and_conflicts() -> FixtureResult {

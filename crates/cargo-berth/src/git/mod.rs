@@ -35,6 +35,7 @@ mod worktree_operation;
 mod fixture;
 
 pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
+pub(crate) use child::GIT_DIR_PREFIX;
 pub(crate) use command::GitCommandOutputAvailability;
 pub(crate) use command::git_execution as execute_read_only_git;
 pub(crate) use command::with_spawn_lock;

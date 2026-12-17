@@ -404,7 +404,7 @@ fn first_parent_commits(
 
 /// Run one `rev-list` invocation and return its standard output.
 fn rev_list(repository_root: &Path, arguments: &[String]) -> Result<String, GitError> {
-    let output = command::git_output_dynamic(repository_root, arguments)?;
+    let output = command::git_output_dynamic(repository_root, arguments).map_err(GitError::Io)?;
     if !output.status.success() {
         return Err(GitError::CommandFailed {
             command: GIT_REV_LIST_COMMAND,

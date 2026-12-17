@@ -9,23 +9,37 @@ use std::process::Stdio;
 
 use super::child;
 use super::child::ChildProcess;
+use super::child::GIT_BINARY;
+use super::child::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::BERTH_EXECUTABLE_ENVIRONMENT;
-use super::constants::GIT_BINARY;
 use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
 use super::constants::GIT_CONFIG_VALUE_PREFIX;
 use super::constants::GIT_DIAGNOSTIC_LOCALE;
 use super::constants::GIT_LOCALE_ENVIRONMENT;
-use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_REPOSITORY_ENVIRONMENT;
 use super::constants::RETENTION_MAINTENANCE_CONFIG;
 use super::constants::RETENTION_REF_CONFIG;
+use super::error::GitError;
 #[cfg(not(test))]
 use super::spawn_lock;
+use crate::ledger::FileOperationError;
+
+impl ChildProcess {
+    pub(super) fn git_error(&self, source: Error) -> GitError {
+        GitError::Io(child::process_error(self.command(), source))
+    }
+}
+
+pub(super) fn command_error(command: &Command, source: Error) -> Error {
+    child::process_error(&child::description(command), source)
+}
 
 /// Seal every piped stream before another child can inherit file descriptors.
 pub(super) fn spawn_with_piped_output(command: &mut Command) -> io::Result<ChildProcess> {
-    with_spawn_lock(|| ChildProcess::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())))?
+    with_spawn_lock(|| ChildProcess::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())))
+        .flatten()
+        .map_err(|error| command_error(command, error))
 }
 
 /// Include dependency-owned Git probes in the pipe-creation critical section.
@@ -40,6 +54,7 @@ pub(crate) fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T>
 /// Capture output without holding the spawn lock while the child runs.
 pub(super) fn command_output(command: &mut Command) -> io::Result<Output> {
     child::command_output(command, child::GIT_COMMAND_DEADLINE)
+        .map_err(|error| command_error(command, error))
 }
 
 /// Whether a git invocation may execute repository hooks.
@@ -92,7 +107,18 @@ pub(super) fn git_command_with_hook_execution_policy(
             // Preserve deliberate overrides, including paths that are not UTF-8.
             let executable = match std::env::var_os(BERTH_EXECUTABLE_ENVIRONMENT) {
                 Some(executable) if !executable.is_empty() => executable,
-                Some(_) | None => std::env::current_exe()?.into_os_string(),
+                Some(_) | None => std::env::current_exe()
+                    .map_err(|source| {
+                        Error::new(
+                            source.kind(),
+                            FileOperationError::new(
+                                "locate the cargo-berth executable for Git hooks",
+                                repository_root,
+                                source,
+                            ),
+                        )
+                    })?
+                    .into_os_string(),
             };
             command.env(BERTH_EXECUTABLE_ENVIRONMENT, executable);
         },
@@ -191,15 +217,16 @@ pub(super) fn git_output_dynamic_with_hook_execution_policy_and_input(
 
 /// Run a configured git command while writing its complete standard input concurrently.
 fn command_output_with_input(mut command: Command, input: &[u8]) -> io::Result<Output> {
-    child_output_with_input(
-        spawn_with_piped_output(command.stdin(Stdio::piped()))?,
-        input,
-    )
+    let child = spawn_with_piped_output(command.stdin(Stdio::piped()))?;
+    child_output_with_input(child, input)
 }
 
 /// Finish an already started command while draining its output and supplying its input.
 pub(super) fn child_output_with_input(child: ChildProcess, input: &[u8]) -> io::Result<Output> {
-    child.output(input.to_vec(), child::GIT_COMMAND_DEADLINE, |_| {})
+    let description = child.command().to_owned();
+    child
+        .output(input.to_vec(), child::GIT_COMMAND_DEADLINE, |_| {})
+        .map_err(|error| child::process_error(&description, error))
 }
 
 #[cfg(test)]

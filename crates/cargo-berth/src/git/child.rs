@@ -1,5 +1,8 @@
 //! Deadlines and process-group ownership shared by Git and fixture commands.
 
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
@@ -8,6 +11,7 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
@@ -24,6 +28,13 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::process::WaitId;
+
+/// The Git executable.
+pub(super) const GIT_BINARY: &str = "git";
+/// Disable optional locks for Git reads.
+pub(super) const GIT_NO_OPTIONAL_LOCKS_ARG: &str = "--no-optional-locks";
+/// Select the Git directory before the subcommand.
+pub(crate) const GIT_DIR_PREFIX: &str = "--git-dir=";
 
 /// Repository history walks and hooks may need seconds on a loaded host.
 pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
@@ -53,6 +64,54 @@ thread_local! {
     };
 }
 
+/// Omit revisions and path arguments from Git diagnostics.
+pub(super) fn description(command: &Command) -> String {
+    if command.get_program() != GIT_BINARY {
+        return std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|arg| arg.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+    let operation = command
+        .get_args()
+        .find(|argument| {
+            *argument != GIT_NO_OPTIONAL_LOCKS_ARG
+                && !argument
+                    .as_encoded_bytes()
+                    .starts_with(GIT_DIR_PREFIX.as_bytes())
+        })
+        .unwrap_or_default();
+    let directory = command.get_current_dir().unwrap_or_else(|| Path::new("."));
+    format!(
+        "git {} at {}",
+        operation.to_string_lossy(),
+        directory.display()
+    )
+}
+
+/// A failure that already identifies the child and its working directory.
+#[derive(Debug)]
+struct ChildFailure(String);
+
+impl Display for ChildFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result { formatter.write_str(&self.0) }
+}
+
+impl std::error::Error for ChildFailure {}
+
+pub(super) fn process_error(command: &str, source: Error) -> Error {
+    if let Some(error) = source.get_ref()
+        && error.is::<ChildFailure>()
+    {
+        return source;
+    }
+    Error::new(
+        source.kind(),
+        ChildFailure(format!("Cannot run {command}: {source}")),
+    )
+}
+
 /// A deadline whose error identifies both the child command and the pending work.
 pub(super) struct ChildDeadline {
     command: String,
@@ -79,19 +138,19 @@ impl ChildDeadline {
         match receiver.recv_timeout(self.end.saturating_duration_since(Instant::now())) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => Err(self.timeout()),
-            Err(RecvTimeoutError::Disconnected) => Err(io::Error::other(format!(
-                "{}: worker ended while waiting for {}",
-                self.command, self.purpose
-            ))),
+            Err(RecvTimeoutError::Disconnected) => Err(process_error(
+                &self.command,
+                io::Error::other(format!("worker ended while waiting for {}", self.purpose)),
+            )),
         }
     }
 
     fn timeout(&self) -> Error {
-        io::Error::new(
-            ErrorKind::TimedOut,
-            format!(
-                "{}: deadline exceeded while waiting for {}",
-                self.command, self.purpose
+        process_error(
+            &self.command,
+            io::Error::new(
+                ErrorKind::TimedOut,
+                format!("deadline exceeded while waiting for {}", self.purpose),
             ),
         )
     }
@@ -137,9 +196,10 @@ impl PipeCompletion {
                 .receive(receiver);
         }
         receiver.recv().map_err(|_| {
-            io::Error::other(format!(
-                "{command}: worker ended while collecting child output EOF"
-            ))
+            process_error(
+                command,
+                io::Error::other("worker ended while collecting child output EOF"),
+            )
         })?
     }
 
@@ -149,9 +209,12 @@ impl PipeCompletion {
     /// Returns a named error when cleanup had to terminate inherited pipe writers.
     pub(super) fn check(&self, command: &str) -> io::Result<()> {
         if matches!(self, Self::InheritedWritersTerminated) {
-            return Err(io::Error::other(format!(
-                "{command}: child exited with inherited pipe writers still open; terminated the process group before collecting output EOF"
-            )));
+            return Err(process_error(
+                command,
+                io::Error::other(
+                    "child exited with inherited pipe writers still open; terminated the process group before collecting output EOF",
+                ),
+            ));
         }
         Ok(())
     }
@@ -178,11 +241,7 @@ impl ChildProcess<OwnedProcessGroup> {
     /// # Errors
     /// Returns the operating system's spawn error.
     pub(super) fn spawn(command: &mut Command) -> io::Result<Self> {
-        let description = std::iter::once(command.get_program())
-            .chain(command.get_args())
-            .map(|argument| argument.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let description = description(command);
         let child = command.process_group(0).spawn()?;
         let mut process = Self::from_child(child, description, OwnedProcessGroup);
         // Keep close-on-exec read handles even when a drain or protocol worker
@@ -216,7 +275,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     /// Access standard-library pipe handles and nonblocking readiness queries.
     pub(super) const fn child_mut(&mut self) -> &mut Child { &mut self.child }
 
-    /// Describe the executable and arguments in a timeout diagnostic.
+    /// Describe the command in a timeout diagnostic.
     #[must_use]
     pub(super) fn command(&self) -> &str { &self.command }
 
@@ -675,6 +734,24 @@ mod tests {
         ClosedDescendant,
         BufferedStreams,
         ContinuousStdout,
+    }
+
+    #[test]
+    fn git_timeout_omits_arguments() {
+        let mut command = Command::new(super::GIT_BINARY);
+        command
+            .current_dir("/repo")
+            .arg(super::GIT_NO_OPTIONAL_LOCKS_ARG);
+        command
+            .arg(format!("{}/private", super::GIT_DIR_PREFIX))
+            .args(["log", "A..B", "--", "private"]);
+        let description = super::description(&command);
+        let deadline = ChildDeadline::new(&description, "child exit", Duration::ZERO);
+        let error = super::process_error(&description, deadline.timeout());
+        assert_eq!(
+            error.to_string(),
+            "Cannot run git log at /repo: deadline exceeded while waiting for child exit"
+        );
     }
 
     #[test]

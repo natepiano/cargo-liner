@@ -133,8 +133,6 @@ const EXECUTABLE_PERMISSIONS: u32 = 0o755;
 const FAILED_REFERENCE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_FAILED_REFERENCE";
 const HELD_LOCK_TOLERANCE: Duration = Duration::from_millis(50);
 
-const GIT_UNSPAWNABLE_DIAGNOSTIC: &str =
-    "cargo-berth init failed. could not run git: No such file or directory (os error 2)";
 const GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
@@ -1227,7 +1225,17 @@ fn unspawnable_git_preserves_the_complete_io_diagnostic() {
 
     assert_eq!(output.status.code(), Some(4));
     assert_eq!(envelope["status"], "ledger_unreadable");
-    assert_eq!(diagnostic.as_bytes(), GIT_UNSPAWNABLE_DIAGNOSTIC.as_bytes());
+    assert_eq!(
+        diagnostic,
+        format!(
+            "cargo-berth init failed. Cannot run git worktree at {}: No such file or directory (os error 2)",
+            repository
+                .path()
+                .canonicalize()
+                .expect("resolve repository")
+                .display()
+        )
+    );
 }
 
 #[test]

@@ -129,7 +129,7 @@ pub(super) enum DriftFingerprintError {
 impl Display for DriftFingerprintError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "could not run drift fingerprint: {error}"),
+            Self::Io(error) => write!(formatter, "Cannot compute drift. {error}"),
             Self::CommandFailed { command, stderr } => write!(
                 formatter,
                 "git {command} failed while computing drift: {}",
@@ -624,6 +624,26 @@ mod tests {
             direct.as_ref().err().map(ToString::to_string),
             Some(expected)
         );
+    }
+
+    #[test]
+    fn drift_spawn_error_names_the_git_command_and_directory() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path().join("absent");
+        let arguments = ["log", "HEAD"];
+        let execution = crate::git::execute_read_only_git(&directory, &arguments);
+        let result = completed_git_output(execution, &arguments);
+        let cause = std::fs::metadata(&directory)
+            .err()
+            .ok_or_else(|| std::io::Error::other("expected an absent directory"))?;
+        assert_eq!(
+            result.err().map(|error| error.to_string()),
+            Some(format!(
+                "Cannot compute drift. Cannot run git log at {}: {cause}",
+                directory.display()
+            ))
+        );
+        Ok(())
     }
 
     #[test]

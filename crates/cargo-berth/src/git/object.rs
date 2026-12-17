@@ -77,10 +77,12 @@ struct CommitObjectProcess {
 impl CommitObjectReader {
     pub(super) fn open(repository_root: &Path) -> Result<Self, GitError> {
         let mut child = command::spawn_with_piped_output(
-            command::git_command(repository_root)?
+            command::git_command(repository_root)
+                .map_err(GitError::Io)?
                 .args([GIT_CAT_FILE_COMMAND, GIT_BATCH_CHECK_OBJECT_FORMAT_ARG])
                 .stdin(Stdio::piped()),
-        )?;
+        )
+        .map_err(GitError::Io)?;
         // These streams were piped above. Convert the standard library's optional
         // handles at this boundary, before publishing the running reader.
         let streams = {
@@ -88,13 +90,14 @@ impl CommitObjectReader {
             (pipes.stdin.take(), pipes.stdout.take(), pipes.stderr.take())
         };
         let (Some(input), Some(output), Some(diagnostics)) = streams else {
-            return Err(io::Error::other("git object reader omitted a piped stream").into());
+            return Err(child.git_error(io::Error::other("missing pipe for the object reader")));
         };
         Ok(Self {
             process: Mutex::new(CommitObjectProcess {
+                pipes: LineExchange::new(input, output).map_err(|error| child.git_error(error))?,
+                diagnostics: child::drain(Some(diagnostics))
+                    .map_err(|error| child.git_error(error))?,
                 child,
-                pipes: LineExchange::new(input, output)?,
-                diagnostics: child::drain(Some(diagnostics))?,
             }),
         })
     }
@@ -103,10 +106,12 @@ impl CommitObjectReader {
         &self,
         expressions: &[String],
     ) -> Result<Vec<CommitObjectResolution>, GitError> {
-        let mut process = self
-            .process
-            .lock()
-            .map_err(|_| io::Error::other("git object reader lock was poisoned"))?;
+        let mut process = self.process.lock().map_err(|error| {
+            error
+                .get_ref()
+                .child
+                .git_error(io::Error::other("object reader lock was poisoned"))
+        })?;
         expressions
             .iter()
             .map(|expression| process.resolve(expression))
@@ -130,7 +135,7 @@ impl CommitObjectProcess {
             // Git may close stdin before the protocol worker writes its request.
             // Preserve its repository diagnostic just as stdout EOF does.
             Err(error) if error.kind() == ErrorKind::BrokenPipe => return self.ended_reader(),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(self.child.git_error(error)),
         };
         if line.is_empty() {
             return self.ended_reader();
@@ -139,10 +144,20 @@ impl CommitObjectProcess {
     }
 
     fn ended_reader(&mut self) -> Result<CommitObjectResolution, GitError> {
-        let status = self.child.wait(child::GIT_COMMAND_DEADLINE)?;
-        let completion = self.child.finish_output()?;
-        let stderr = completion.receive(self.child.command(), &self.diagnostics)?;
-        completion.check(self.child.command())?;
+        let status = self
+            .child
+            .wait(child::GIT_COMMAND_DEADLINE)
+            .map_err(|error| self.child.git_error(error))?;
+        let completion = self
+            .child
+            .finish_output()
+            .map_err(|error| self.child.git_error(error))?;
+        let stderr = completion
+            .receive(self.child.command(), &self.diagnostics)
+            .map_err(|error| self.child.git_error(error))?;
+        completion
+            .check(self.child.command())
+            .map_err(|error| self.child.git_error(error))?;
         Err(GitError::CommandFailed {
             command: GIT_CAT_FILE_COMMAND,
             stderr:  if stderr.is_empty() {
@@ -240,7 +255,8 @@ impl OperationObjectReader {
                     "--format=%(refname)%00%(upstream)",
                     "refs/heads/",
                 ],
-            )?;
+            )
+            .map_err(GitError::Io)?;
             if !output.status.success() {
                 return Err(GitError::CommandFailed {
                     command: "for-each-ref",

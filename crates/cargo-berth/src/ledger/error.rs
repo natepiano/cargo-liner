@@ -244,12 +244,7 @@ impl Display for LedgerError {
             Self::AdministrativeDirectoryOutsideCommonGitDirectory {
                 administrative,
                 common,
-            } => write!(
-                formatter,
-                "worktree administrative directory {} is outside common git directory {}",
-                administrative.display(),
-                common.display(),
-            ),
+            } => format_directory_mismatch(formatter, administrative, common),
             Self::NonUtf8GitPath(path) => {
                 write!(
                     formatter,
@@ -269,12 +264,14 @@ impl Display for LedgerError {
                 path.as_os_str().as_encoded_bytes().escape_ascii()
             ),
             Self::Git(error) => write!(formatter, "could not locate ledger: {error}"),
-            Self::Io(error) => error.fmt(formatter),
             Self::Reference(error) => error.fmt(formatter),
             Self::KeptWorkCleanup { append, cleanup } => write!(formatter, "{append}. {cleanup}"),
             Self::SessionPublication(diagnostic) => formatter.write_str(diagnostic),
             Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(formatter),
             Self::Config(error) => write!(formatter, "ledger configuration failed: {error}"),
+            Self::Io(error)
+            | Self::Journal(JournalError::Io(error))
+            | Self::Projection(ProjectionError::Io(error)) => error.fmt(formatter),
             Self::Journal(error) => write!(formatter, "journal replay failed: {error}"),
             Self::ReservationReplay(error) => {
                 write!(formatter, "reservation replay failed: {error}")
@@ -286,6 +283,7 @@ impl Display for LedgerError {
             Self::JournalEncoding(error) => {
                 write!(formatter, "journal encoding failed: {error}")
             },
+            Self::Projection(error @ ProjectionError::Serialization(_)) => error.fmt(formatter),
             Self::Projection(error) => write!(formatter, "projection validation failed: {error}"),
             Self::SessionIdentityStore(error) => error.fmt(formatter),
             Self::MutationLock(error) => write!(formatter, "ledger mutation lock failed: {error}"),
@@ -469,6 +467,19 @@ impl Display for CorrectableTransactionInput {
 
 impl Error for CorrectableTransactionInput {}
 
+fn format_directory_mismatch(
+    formatter: &mut Formatter<'_>,
+    administrative: &Path,
+    common: &Path,
+) -> fmt::Result {
+    write!(
+        formatter,
+        "worktree administrative directory {} is outside common git directory {}",
+        administrative.display(),
+        common.display(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -478,6 +489,152 @@ mod tests {
     use super::LedgerError;
     use crate::git::GitError;
     use crate::ids::WorktreeId;
+    use crate::ledger::constants::ACQUIRE_LEDGER_MUTATION_LOCK;
+    use crate::ledger::constants::CREATE_JOURNAL;
+    use crate::ledger::constants::CREATE_TEMPORARY_PROJECTION;
+    use crate::ledger::constants::INSPECT_JOURNAL;
+    use crate::ledger::constants::OPEN_JOURNAL;
+    use crate::ledger::constants::OPEN_LEDGER_MUTATION_LOCK;
+    use crate::ledger::constants::OPEN_LOCK_ACQUISITION_LOG;
+    use crate::ledger::constants::OPEN_LOCK_WAIT_LOG;
+    use crate::ledger::constants::READ_JOURNAL;
+    use crate::ledger::constants::READ_PROJECTION;
+    use crate::ledger::constants::REPLACE_PROJECTION;
+    use crate::ledger::constants::SEEK_JOURNAL;
+    use crate::ledger::constants::START_WAITER_LEDGER_MUTATION_LOCK;
+    use crate::ledger::constants::SYNC_JOURNAL;
+    use crate::ledger::constants::TRUNCATE_JOURNAL;
+    use crate::ledger::constants::WRITE_LOCK_ACQUISITION_LOG;
+    use crate::ledger::constants::WRITE_LOCK_WAIT_LOG;
+    use crate::ledger::constants::WRITE_TEMPORARY_PROJECTION;
+
+    #[test]
+    fn journal_operations_name_the_path_and_cause() {
+        for (operation, expected) in [
+            (
+                OPEN_JOURNAL,
+                "Cannot open the journal at /ledger/file: denied",
+            ),
+            (
+                INSPECT_JOURNAL,
+                "Cannot inspect the journal at /ledger/file: denied",
+            ),
+            (
+                SEEK_JOURNAL,
+                "Cannot seek in the journal at /ledger/file: denied",
+            ),
+            (
+                CREATE_JOURNAL,
+                "Cannot create the journal at /ledger/file: denied",
+            ),
+            (
+                SYNC_JOURNAL,
+                "Cannot sync the journal at /ledger/file: denied",
+            ),
+            (
+                TRUNCATE_JOURNAL,
+                "Cannot truncate the journal at /ledger/file: denied",
+            ),
+            (
+                READ_JOURNAL,
+                "Cannot read the journal at /ledger/file: denied",
+            ),
+        ] {
+            let error =
+                LedgerError::Journal(super::JournalError::Io(super::FileOperationError::new(
+                    operation,
+                    Path::new("/ledger/file"),
+                    io::Error::other("denied"),
+                )));
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn projection_operations_name_the_path_and_cause() {
+        for (operation, expected) in [
+            (
+                CREATE_TEMPORARY_PROJECTION,
+                "Cannot create the temporary projection at /ledger/file: denied",
+            ),
+            (
+                WRITE_TEMPORARY_PROJECTION,
+                "Cannot write the temporary projection at /ledger/file: denied",
+            ),
+            (
+                REPLACE_PROJECTION,
+                "Cannot replace the projection at /ledger/file: denied",
+            ),
+            (
+                READ_PROJECTION,
+                "Cannot read the projection at /ledger/file: denied",
+            ),
+        ] {
+            let error = LedgerError::Projection(super::ProjectionError::Io(
+                super::FileOperationError::new(
+                    operation,
+                    Path::new("/ledger/file"),
+                    io::Error::other("denied"),
+                ),
+            ));
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn mutation_lock_operations_name_the_path_and_cause() {
+        for (operation, expected) in [
+            (
+                OPEN_LOCK_WAIT_LOG,
+                "ledger mutation lock failed: Cannot open the lock wait log at /ledger/file: denied",
+            ),
+            (
+                WRITE_LOCK_WAIT_LOG,
+                "ledger mutation lock failed: Cannot write the lock wait log at /ledger/file: denied",
+            ),
+            (
+                ACQUIRE_LEDGER_MUTATION_LOCK,
+                "ledger mutation lock failed: Cannot acquire the ledger mutation lock at /ledger/file: denied",
+            ),
+            (
+                OPEN_LOCK_ACQUISITION_LOG,
+                "ledger mutation lock failed: Cannot open the lock acquisition log at /ledger/file: denied",
+            ),
+            (
+                WRITE_LOCK_ACQUISITION_LOG,
+                "ledger mutation lock failed: Cannot write the lock acquisition log at /ledger/file: denied",
+            ),
+            (
+                START_WAITER_LEDGER_MUTATION_LOCK,
+                "ledger mutation lock failed: Cannot start the waiter for the ledger mutation lock at /ledger/file: denied",
+            ),
+            (
+                OPEN_LEDGER_MUTATION_LOCK,
+                "ledger mutation lock failed: Cannot open the ledger mutation lock at /ledger/file: denied",
+            ),
+        ] {
+            let error = LedgerError::MutationLock(super::MutationLockError::Io(
+                super::FileOperationError::new(
+                    operation,
+                    Path::new("/ledger/file"),
+                    io::Error::other("denied"),
+                ),
+            ));
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn lock_wait_notification_names_the_udp_destination() {
+        let error = LedgerError::MutationLock(super::MutationLockError::Notification {
+            destination: "127.0.0.1:9999".to_owned(),
+            source:      io::Error::other("denied"),
+        });
+        assert_eq!(
+            error.to_string(),
+            "ledger mutation lock failed: Cannot send the ledger mutation lock wait notification to UDP destination 127.0.0.1:9999: denied"
+        );
+    }
 
     #[test]
     fn ledger_io_message_names_the_operation_path_and_cause() {
