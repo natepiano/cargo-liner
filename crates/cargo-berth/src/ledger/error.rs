@@ -348,8 +348,8 @@ impl From<MutationLockError> for LedgerError {
 pub(crate) enum LedgerTransactionError {
     /// Durable state could not be read or published reliably.
     LedgerUnreadable(LedgerError),
-    /// A lock timeout carries the lock path. A rewrite race has no lock path.
-    LockContention(Option<PathBuf>),
+    /// The lock deadline expired at this path.
+    LockContention(PathBuf),
     /// The proposal is validly classified as caller-correctable input.
     CorrectableInput(CorrectableTransactionInput),
     /// A record the engine derived from the repository exceeded its own ceiling.
@@ -369,7 +369,7 @@ impl LedgerTransactionError {
     pub(super) fn from_ledger_error(error: LedgerError) -> Self {
         match error {
             LedgerError::MutationLock(MutationLockError::AcquisitionTimedOut(path)) => {
-                Self::LockContention(Some(path))
+                Self::LockContention(path)
             },
             ledger_error => Self::LedgerUnreadable(ledger_error),
         }
@@ -384,10 +384,7 @@ impl Display for LedgerTransactionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::LedgerUnreadable(error) => error.fmt(formatter),
-            Self::LockContention(Some(path)) => lock::format_timeout(formatter, path),
-            Self::LockContention(None) => formatter.write_str(
-                "another cargo-berth operation is still running; wait for it to finish, then retry",
-            ),
+            Self::LockContention(path) => lock::format_timeout(formatter, path),
             Self::CorrectableInput(error) => error.fmt(formatter),
             Self::DerivedRecordTooLarge {
                 bytes,

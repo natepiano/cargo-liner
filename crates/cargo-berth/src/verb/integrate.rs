@@ -268,7 +268,7 @@ fn read_integration_configuration(
 
 fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> OutputEnvelope {
     match error {
-        GateError::Transaction(error @ LedgerTransactionError::LockContention(Some(_))) => {
+        GateError::Transaction(error @ LedgerTransactionError::LockContention(_)) => {
             OutputEnvelope::contention(
                 CommandVerb::Integrate,
                 &format!(
@@ -276,14 +276,10 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
                 ),
             )
         },
-        GateError::Transaction(LedgerTransactionError::LockContention(None)) => {
-            OutputEnvelope::contention(
-                CommandVerb::Integrate,
-                &format!(
-                    "The 10-second cargo-berth lock deadline was exhausted; no integration decision was made. Run cargo-berth integrate {reservation_id} again."
-                ),
-            )
-        },
+        GateError::RewriteSubjectChanged(_) => OutputEnvelope::contention(
+            CommandVerb::Integrate,
+            &format!("{error} Run cargo-berth integrate {reservation_id} again."),
+        ),
         GateError::Transaction(LedgerTransactionError::CorrectableInput(error)) => {
             OutputEnvelope::invalid_input(CommandVerb::Integrate, &error.to_string())
         },
@@ -335,10 +331,28 @@ mod tests {
     use crate::reservation::ReservationReplayError;
 
     #[test]
+    fn integration_names_the_changed_reservation_and_retries_the_requested_one() {
+        let requested = ReservationId::new();
+        let changed = ReservationId::new();
+        let output = gate_error(
+            requested,
+            super::Path::new("/ledger/journal.ndjson"),
+            GateError::RewriteSubjectChanged(changed),
+        );
+        let value = serde_json::to_value(output).expect("integration response should serialize");
+        assert_eq!(value["status"], "contention");
+        assert_eq!(
+            value["message"],
+            format!(
+                "Reservation {changed} changed during rewrite acceptance. No integration decision was made. Run cargo-berth integrate {requested} again."
+            )
+        );
+    }
+
+    #[test]
     fn integration_timeout_names_the_lock() {
         let id = ReservationId::new();
-        let failure =
-            super::LedgerTransactionError::LockContention(Some("/ledger/mutation.lock".into()));
+        let failure = super::LedgerTransactionError::LockContention("/ledger/mutation.lock".into());
         let output = gate_error(
             id,
             super::Path::new("/ledger/journal.ndjson"),

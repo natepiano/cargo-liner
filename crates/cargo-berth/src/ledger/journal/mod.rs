@@ -4150,6 +4150,7 @@ mod tests {
             .expect_err("an unknown environment state should not decode");
 
         assert_eq!(error.to_string(), cause.to_string());
+        // Serde controls the wording, but the error must still name the rejected value.
         assert!(error.to_string().contains("future_state"), "{error}");
     }
 

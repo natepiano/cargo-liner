@@ -2072,13 +2072,18 @@ fn gate_total_deadline_diagnostic() -> String {
     )
 }
 
-fn gate_lock_deadline_diagnostic(path: Option<&Path>) -> String {
-    let location = path.map_or_else(String::new, |path| {
-        format!(" Lock file: {}.", path.display())
-    });
+fn gate_rewrite_diagnostic(id: ReservationId) -> String {
     format!(
-        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made.{location} Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate: {} Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        GateError::RewriteSubjectChanged(id)
+    )
+}
+
+fn gate_lock_deadline_diagnostic(path: &Path) -> String {
+    format!(
+        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
         MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
+        path.display(),
     )
 }
 
@@ -2563,7 +2568,14 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         GateError::Transaction(LedgerTransactionError::LockContention(path)) => {
             write_reference_transaction_diagnostic(format_args!(
                 "{}",
-                gate_lock_deadline_diagnostic(path.as_deref())
+                gate_lock_deadline_diagnostic(path)
+            ));
+            BerthExit::BlockedByContention.into()
+        },
+        GateError::RewriteSubjectChanged(id) => {
+            write_reference_transaction_diagnostic(format_args!(
+                "{}",
+                gate_rewrite_diagnostic(*id)
             ));
             BerthExit::BlockedByContention.into()
         },
@@ -2771,6 +2783,7 @@ mod tests {
     use super::command_response_rendering;
     use super::exit_for_parser_error;
     use super::gate_lock_deadline_diagnostic;
+    use super::gate_rewrite_diagnostic;
     use super::gate_total_deadline_diagnostic;
     use super::without_subcommand_name;
     use crate::answer::OrderingReplacement;
@@ -3054,17 +3067,17 @@ mod tests {
             )
         );
         assert_eq!(
-            gate_lock_deadline_diagnostic(Some(Path::new("/ledger/mutation.lock"))),
+            gate_lock_deadline_diagnostic(Path::new("/ledger/mutation.lock")),
             format!(
                 "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: /ledger/mutation.lock. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
                 MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
             )
         );
+        let id = ReservationId::new();
         assert_eq!(
-            gate_lock_deadline_diagnostic(None),
+            gate_rewrite_diagnostic(id),
             format!(
-                "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
-                MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
+                "cargo-berth trunk gate: Reservation {id} changed during rewrite acceptance. No integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
             )
         );
     }

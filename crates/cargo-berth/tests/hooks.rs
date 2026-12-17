@@ -691,19 +691,17 @@ fn a_contended_ledger_states_the_engine_message() -> TestResult {
     )?;
     drop(competing_lock);
 
-    assert_engine_authored_refusal(
-        &output,
-        LOCK_CONTENTION_SUMMARY,
-        &format!(
-            "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
-            repository
-                .path()
-                .canonicalize()?
-                .join(MUTATION_LOCK_PATH)
-                .display()
-        ),
-        "lock contention refusal",
-    )
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    let lock = repository.path().canonicalize()?.join(MUTATION_LOCK_PATH);
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        format!(
+            "{LOCK_CONTENTION_SUMMARY}\n\nTimed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.\n",
+            lock.display()
+        )
+    );
+    Ok(())
 }
 
 #[test]

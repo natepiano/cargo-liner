@@ -51,7 +51,6 @@ use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerReconciliationOutcome;
-use crate::ledger::LedgerTransactionError;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::SkippedDeferral;
@@ -459,8 +458,8 @@ pub(super) fn retry_rewrite_reconciliation<Output>(
         )
     })
     .map_err(|error| match error {
-        GateError::Planning(GateReconciliationError::RewriteSubjectChanged(_)) => {
-            GateError::Transaction(LedgerTransactionError::LockContention(None))
+        GateError::Planning(GateReconciliationError::RewriteSubjectChanged(id)) => {
+            GateError::RewriteSubjectChanged(id)
         },
         error => error,
     })
@@ -896,7 +895,6 @@ mod tests {
     use super::GateError;
     use super::skipped_holds;
     use crate::ids::ReservationId;
-    use crate::ledger::LedgerTransactionError;
     use crate::reconcile::GateReconciliationError;
     use crate::reconcile::ReconcileError;
 
@@ -949,9 +947,7 @@ mod tests {
         assert_eq!(attempts, 3);
         assert!(matches!(
             result,
-            Err(GateError::Transaction(
-                LedgerTransactionError::LockContention(None)
-            ))
+            Err(GateError::RewriteSubjectChanged(changed)) if changed == id
         ));
 
         attempts = 0;

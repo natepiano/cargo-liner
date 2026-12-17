@@ -109,3 +109,13 @@ List 2783 remains open until all rows are complete.
 | `git/read.rs`, `failure` and its callers | Include the repository directory in each `could not {activity}` message. Identify the failed step when several reads share an activity. |
 | `config.rs:576-591` | Name the configuration file for syntax errors, invalid values, invalid strings, duplicate keys and unknown keys. |
 | `output.rs`, release disposition messages | Replace the four uses of `Debug` for `ReleaseDisposition` with descriptions of the release outcome. |
+| `reconcile.rs`, `recovery.rs`, `verb/claim/failure.rs` and `verb/sequence.rs` | Name the journal path when ordering replay fails. |
+| `drift/git_output.rs` and `drift/observation.rs` | Name the Git command, directory and invalid value when Git returns malformed drift output. |
+| `ledger/compaction/journal_compaction.rs` | Include the journal path in each compaction refusal. |
+| `verb/claim/failure.rs:121,124,140,143` | Name the directory and invalid HEAD reference, the trunk value and configuration file, or the invalid worktree root. |
+| `git/error.rs:215,218,223,242` | Name the Git command and directory for invalid UTF-8, object IDs, reservation paths and scoped history records. |
+| `ledger/error.rs`, `InvalidAdministrativeLocator` | Name the file that contains the invalid worktree locator. |
+| `ledger/handle.rs`, proposed ordering cycles | Identify the proposed edge that creates a cycle. Do not report a fault in the journal. |
+| `tests/`, reservation replay | Run a command that fails during replay. Check the full message with the actual journal path. |
+| `tests/gate.rs:6328-6340` | Check the full timeout message with the actual lock path. |
+| `reconcile.rs`, `ReconcileError::Replay` | Carry the journal path in the error. Remove the second worktree search from `into_output`. |
