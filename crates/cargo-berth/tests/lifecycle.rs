@@ -5989,6 +5989,84 @@ mod merge_extent {
     }
 
     #[test]
+    fn first_release_reports_a_missing_holder_checkpoint_commit() {
+        let fixture = Repository::new();
+        let root = fixture.trunk();
+        let holder = claim(&fixture.holder, "file:a.rs", FIRST_RUN);
+        commit(&fixture.holder, "a.rs", "holder work\n");
+        let missing = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        let checkpoint = berth(&fixture.holder, &["release", &holder, "--json"], FIRST_RUN);
+        succeed(&checkpoint);
+        assert_eq!(json(&checkpoint)["status"], "outstanding");
+
+        let requester = claim(&fixture.outsider, "file:b.rs", SECOND_RUN);
+        commit(&fixture.outsider, "b.rs", "requester work\n");
+        let tip = GIT.stdout(&fixture.outsider, ["rev-parse", "HEAD"]);
+
+        // Remove the holder's commit from Git but keep its checkpoint in the journal.
+        GIT.run(
+            root,
+            [
+                "worktree",
+                "remove",
+                "--force",
+                fixture.holder.to_str().expect("holder path"),
+            ],
+        );
+        GIT.run(root, ["branch", "-D", "holder"]);
+        GIT.run(
+            root,
+            [
+                "update-ref",
+                "-d",
+                &format!("{RETENTION_REF_PREFIX}{holder}"),
+            ],
+        );
+        GIT.run(
+            root,
+            [
+                "update-ref",
+                "-d",
+                &format!("refs/cargo-berth/heads/{holder}/{missing}"),
+            ],
+        );
+        GIT.run(root, ["reflog", "expire", "--expire=now", "--all"]);
+        GIT.run(root, ["prune", "--expire=now"]);
+        assert!(
+            !GIT.output(root, ["cat-file", "-e", &missing])
+                .status
+                .success()
+        );
+        assert_eq!(
+            snapshot(&board(root), &holder)["integration_evidence"]["status"]["status"],
+            "object_unknown"
+        );
+
+        let events_before = events(root).len();
+        let release = berth(
+            &fixture.outsider,
+            &["release", &requester, "--json"],
+            SECOND_RUN,
+        );
+        let response = json(&release);
+        assert_eq!(response["status"], "invalid_input", "{response}");
+        assert_eq!(response["payload"]["kind"], "no_facts");
+        assert!(
+            !response["message"]
+                .as_str()
+                .expect("release refusal")
+                .contains("Cannot read the evidence")
+        );
+        assert_unavailable_checkpoint_evidence(
+            &release,
+            &format!(
+                "Cannot read the merge bases of {tip} and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name {missing}. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+            ),
+        );
+        assert_no_checkpoint_or_release_after(root, events_before);
+    }
+
+    #[test]
     fn first_release_reports_an_unreadable_path_from_git_log() {
         let (repo, id, tip) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
         let root = repo.root();
