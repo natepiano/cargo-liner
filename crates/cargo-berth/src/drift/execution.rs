@@ -181,7 +181,7 @@ pub(crate) fn execute(
             &repository,
             &ledger,
             prepared,
-            &reconciliation_report.repository_snapshot,
+            &reconciliation_report,
             recovery_command_line,
             &mut capacity_recovery,
         )
@@ -303,10 +303,11 @@ fn execute_inner(
     repository: &crate::git::RepositorySnapshot,
     ledger: &Ledger,
     prepared: PreparedDriftExecution,
-    repository_snapshot: &RepositorySnapshot,
+    reconciliation_report: &reconcile::ReconciliationReport,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
+    let repository_snapshot = &reconciliation_report.repository_snapshot;
     let worktree_context = repository.context();
     let ObservedDriftExecution {
         initial_reservations,
@@ -401,7 +402,8 @@ fn execute_inner(
         pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
         acting_head_containment: &acting_head_containment,
     };
-    let mut report = transact_classification(&drift_mutation_context)?;
+    let (mut report, maintenance) = transact_classification(&drift_mutation_context)?;
+    maintenance.report_new_deletion(&reconciliation_report.retention_maintenance);
     provenance::name_incursion_commits(
         &initial_reservations,
         &observation.changes,
@@ -734,7 +736,7 @@ fn paths_from_scopes(
 /// Prepare classification before acquisition, then commit only against its journal generation.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
-) -> Result<DriftReport, DriftExecutionError> {
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
     let actor_run = context
         .acting_identity
         .run_for_mutation(context.request.reservation)?
@@ -830,21 +832,15 @@ fn transact_classification(
     finish_classification(outcome)
 }
 
-/// Report pending deletions after the ledger releases its lock.
+/// Return pending deletions with the report.
 fn finish_classification(
     outcome: Result<
         LedgerReconciliationOutcome<DriftTransactionRejection, (DriftReport, RetentionMaintenance)>,
         LedgerCommittedActionError<Infallible>,
     >,
-) -> Result<DriftReport, DriftExecutionError> {
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
     match outcome {
-        Ok(LedgerReconciliationOutcome::Appended {
-            output: (report, maintenance),
-            ..
-        }) => {
-            maintenance.report();
-            Ok(report)
-        },
+        Ok(LedgerReconciliationOutcome::Appended { output, .. }) => Ok(output),
         Ok(LedgerReconciliationOutcome::Rejected(rejection)) => Err(rejection.into()),
         Err(LedgerCommittedActionError::Transaction(error)) => {
             Err(DriftExecutionError::Transaction(error))

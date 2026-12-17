@@ -602,7 +602,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - The gate reads the issuing checkout from the variable the managed hook exports, never from the process's working directory. A hook that does not export it is refused, not assumed away.
 - Responsibility for a resolution is equality of the ids the journal recorded, never sameness of process.
 - The projection versions independently of the journal. A cache that is unreadable but identifiably this repository's rebuilds; one whose identity or fingerprint does not match is fatal.
-- Private reference writes suppress hooks. Git subprocesses use the environment configuration. In-process edits start no Git command.
+- Private reference writes suppress hooks. Git subprocesses receive the hook configuration through the environment, never through argv. In-process edits start no Git command.
 - The `reference-transaction` dispatch table fails toward invoking the binary. Anything it cannot classify is treated as actionable.
 - The ledger protects each new recorded HEAD before the append. Only deletion can wait for the next reconciliation.
 - Each outstanding reservation has a checkpoint ref at its protected tip. The ledger updates checkpoint refs after a successful append under the same lock. A released reservation keeps its checkpoint ref only while a nonterminal dependent needs it. For `RewrittenIntegration`, the checkpoint ref points to the witness.
@@ -632,7 +632,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Exit codes are stable and each names one condition. Reusing a code for a new condition is not allowed; `TerminalViewFailed` stays distinct from `LedgerUnreadable`.
 - The six frozen envelope fields and the `kind`/`data` tagging of `OutputFacts` are wire contract.
 - `Enrollment` keeps "not configured" as a reported state, never an error.
-- `git/` runs Git commands with `std::process::Command`. It uses gix for reads and recorded HEAD edits.
+- Git is reached only through `git/`. This module runs Git commands with `std::process::Command`. It uses gix for reads and recorded HEAD edits.
 - The session identity mapping moves through `apply_journal_event` — `Claim` and `Widen` publish, `Checkpoint`, `Release` and an ended empty merge extent retire — and through two direct publications of an invocation's explicit choice: an explicit or mapped `check` that reports `already_held`, and a named `claim --reservation` that records `Answer`, for which `apply_journal_event` publishes nothing. An enrolled claim or a cover claim requires no mapping. A plan shrink claim with a harness session reports `left_unmapped` and writes no mapping.
 - A coordination-run marker belonging to a different run, or one that cannot be parsed, is preserved rather than removed.
 - The engine writes every byte of a harness hook response. A front end may decide whether the engine can be reached; it may not rebuild, reformat, or supplement what the engine said.
@@ -647,6 +647,8 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - The frozen front-end corpus is never shrunk to satisfy a coverage assertion, and its coverage is an asserted partition, never a count.
 
 ## Known limits
+
+If either reservation replay fails, reconciliation can append the batch without checking recorded HEAD references. A new HEAD in that batch can lack protection.
 
 During deletion, gix reads `packed-refs` before it acquires the lock and can overwrite a concurrent change.
 

@@ -345,26 +345,23 @@ enum GitLockHolders {
 
 impl GitLockRefusal {
     fn fmt_blocked_update(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "Git refused the update because {} exists. Retry the command when the lock is clear.",
-            redact_git_stderr(&self.path.to_string_lossy())
-        )
+        formatter.write_str("Git refused the update because ")?;
+        self.fmt_lock(formatter)?;
+        if matches!(self.holders.get(), Some(GitLockHolders::NoProcessHoldsIt)) {
+            write!(
+                formatter,
+                " exists. Remove {} and retry the command.",
+                redact_git_stderr(&self.path.to_string_lossy())
+            )
+        } else {
+            formatter.write_str(" exists. Retry the command when the lock is clear.")
+        }
     }
 
-    /// Render only a deferred refusal, never a successful maintenance result.
-    pub(super) fn maintenance_notice(&self) -> String {
-        format!(
-            "Retention-ref maintenance deferred: {self}. The next reconciliation will retry the maintenance."
-        )
-    }
-}
-
-impl Display for GitLockRefusal {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+    fn fmt_lock(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "git ref write refused by lock {} (age: ",
+            "{} (age: ",
             redact_git_stderr(&self.path.to_string_lossy())
         )?;
         match self.age {
@@ -379,7 +376,22 @@ impl Display for GitLockRefusal {
             GitLockHolders::NoProcessHoldsIt => formatter.write_str("no process holds it")?,
             GitLockHolders::Unavailable => formatter.write_str("process holders unavailable")?,
         }
-        write!(formatter, "): {}", bounded_git_stderr(&self.diagnostic))
+        formatter.write_str(")")
+    }
+
+    /// Render only a deferred refusal, never a successful maintenance result.
+    pub(super) fn maintenance_notice(&self) -> String {
+        format!(
+            "Retention-ref maintenance deferred: {self}. The next reconciliation will retry the maintenance."
+        )
+    }
+}
+
+impl Display for GitLockRefusal {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str("git ref write refused by lock ")?;
+        self.fmt_lock(formatter)?;
+        write!(formatter, ": {}", bounded_git_stderr(&self.diagnostic))
     }
 }
 
@@ -498,7 +510,6 @@ mod tests {
     use std::os::unix::fs::MetadataExt as _;
 
     use super::GitError;
-    #[cfg(target_os = "linux")]
     use super::GitLockHolders;
     #[cfg(target_os = "linux")]
     use super::inspect_git_lock_holders;
@@ -506,6 +517,31 @@ mod tests {
     use crate::git::RetentionMaintenance;
     use crate::output::CommandVerb;
     use crate::output::PostToolUseRendering;
+
+    fn blocked_update(holders: GitLockHolders) -> GitError {
+        GitError::RecordedHeadUpdateBlocked(Box::new(super::GitLockRefusal {
+            path:       "/repo/HEAD.lock".into(),
+            age:        super::GitLockAge::Observed(std::time::Duration::from_millis(1250)),
+            holders:    holders.into(),
+            diagnostic: String::from("File exists"),
+        }))
+    }
+
+    #[test]
+    fn blocked_update_names_the_processes_that_hold_the_lock() {
+        assert_eq!(
+            blocked_update(GitLockHolders::OpenByProcesses(vec![42, 73])).to_string(),
+            "Git refused the update because /repo/HEAD.lock (age: 1.250 seconds; held open by processes [42, 73]) exists. Retry the command when the lock is clear."
+        );
+    }
+
+    #[test]
+    fn blocked_update_names_the_unused_lock_to_remove() {
+        assert_eq!(
+            blocked_update(GitLockHolders::NoProcessHoldsIt).to_string(),
+            "Git refused the update because /repo/HEAD.lock (age: 1.250 seconds; no process holds it) exists. Remove /repo/HEAD.lock and retry the command."
+        );
+    }
 
     #[test]
     fn command_failure_bounds_stderr_at_a_character_boundary() {

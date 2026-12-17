@@ -36,6 +36,7 @@ use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary;
 
 /// Install handlers once before the first in-process reference edit.
+/// Our handler preserves ignored signals because the gix signals feature does not.
 #[allow(unsafe_code, reason = "POSIX signal handlers require libc")]
 fn install_lock_cleanup() -> std::io::Result<()> {
     extern "C" fn terminate(signal: libc::c_int) {

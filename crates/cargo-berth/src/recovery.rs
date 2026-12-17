@@ -13,6 +13,7 @@ use crate::git::GitError;
 use crate::git::Reachability;
 use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
+use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::EventId;
 use crate::ids::GitObjectId;
@@ -133,7 +134,10 @@ pub(crate) fn resolve(resolve_request: ResolveRequest) -> OutputEnvelope {
     ) {
         // Recovery validates the old holder before ordinary session validation can refuse it.
         let reservation_id = resolve_request.reservation_id;
-        return resolution_output(execute_resolution(resolve_request), reservation_id);
+        return resolution_output(
+            execute_resolution(resolve_request, &RetentionMaintenance::Completed),
+            reservation_id,
+        );
     }
     resolve_reservation(resolve_request)
 }
@@ -159,7 +163,10 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
             },
             Err(error) => return error.into_output(CommandVerb::Resolve),
         };
-    let resolution = execute_resolution(resolve_request);
+    let resolution = execute_resolution(
+        resolve_request,
+        &reconciliation_report.retention_maintenance,
+    );
     if let Ok(Enrollment::Enrolled(resolve_payload)) = &resolution
         && !matches!(
             resolve_payload,
@@ -171,7 +178,9 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
             .alerts
             .retain(|alert| alert.reservation_id() != resolved_reservation_id);
     }
-    resolution_output(resolution, resolved_reservation_id).with_alerts(reconciliation_report.alerts)
+    resolution_output(resolution, resolved_reservation_id)
+        .with_retention_maintenance(&reconciliation_report.retention_maintenance)
+        .with_alerts(reconciliation_report.alerts)
 }
 
 fn resolution_output(
@@ -212,11 +221,14 @@ pub(crate) fn renew(renew_request: RenewRequest) -> OutputEnvelope {
         Ok(()) => OutputEnvelope::renewed(renew_request.reservation_id),
         Err(error) => error.into_output(CommandVerb::Renew, renew_request.reservation_id),
     };
-    output_envelope.with_alerts(reconciliation_report.alerts)
+    output_envelope
+        .with_retention_maintenance(&reconciliation_report.retention_maintenance)
+        .with_alerts(reconciliation_report.alerts)
 }
 
 fn execute_resolution(
     resolve_request: ResolveRequest,
+    prior: &RetentionMaintenance,
 ) -> Result<Enrollment<ResolvePayload>, RecoveryError> {
     match resolve_request.decision {
         ResolveDecision::Reservation(recovery) => {
@@ -226,7 +238,7 @@ fn execute_resolution(
             })
         },
         ResolveDecision::Incursion(scope) => {
-            execute_incursion_resolution(resolve_request.reservation_id, scope)
+            execute_incursion_resolution(resolve_request.reservation_id, scope, prior)
                 .map(Enrollment::Enrolled)
         },
     }
@@ -240,12 +252,13 @@ struct ReservationResolutionRequest {
 fn execute_incursion_resolution(
     reservation_id: ReservationId,
     scope: IncursionAnswerScope,
+    prior: &RetentionMaintenance,
 ) -> Result<ResolvePayload, RecoveryError> {
     match scope {
         IncursionAnswerScope::One(incident_id) => {
             execute_one_incursion_resolution(reservation_id, incident_id)
         },
-        IncursionAnswerScope::Every => execute_every_incursion_resolution(reservation_id),
+        IncursionAnswerScope::Every => execute_every_incursion_resolution(reservation_id, prior),
     }
 }
 
@@ -255,6 +268,7 @@ fn execute_incursion_resolution(
 /// entered path for all of them, so each of them answers it.
 fn execute_every_incursion_resolution(
     reservation_id: ReservationId,
+    prior: &RetentionMaintenance,
 ) -> Result<ResolvePayload, RecoveryError> {
     let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
@@ -308,7 +322,7 @@ fn execute_every_incursion_resolution(
             output: (incident_ids, maintenance),
             ..
         }) => {
-            maintenance.report();
+            maintenance.report_new_deletion(prior);
             Ok(ResolvePayload::EveryIncursionResolved {
                 reservation_id,
                 incident_ids,

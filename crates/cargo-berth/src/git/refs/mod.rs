@@ -386,6 +386,14 @@ pub(crate) enum DeferredMaintenance {
 }
 
 impl DeferredMaintenance {
+    fn deletion_references(&self) -> &[String] {
+        match self {
+            Self::Retention(_) => &[],
+            Self::HeadDeletion { references, .. } => references,
+            Self::Both { deletion, .. } => deletion.deletion_references(),
+        }
+    }
+
     /// Report each refused transaction once.
     pub(crate) fn maintenance_notice(&self) -> String {
         match self {
@@ -417,6 +425,17 @@ impl RetentionMaintenance {
             references,
             lock,
         }))
+    }
+
+    /// Skip a retry when the response already names the same references.
+    pub(crate) fn report_new_deletion(&self, prior: &Self) {
+        if let Self::Deferred(current) = self
+            && let Self::Deferred(previous) = prior
+            && current.deletion_references() == previous.deletion_references()
+        {
+            return;
+        }
+        self.report();
     }
 
     /// Report once at a boundary without an output envelope, after releasing the lock.

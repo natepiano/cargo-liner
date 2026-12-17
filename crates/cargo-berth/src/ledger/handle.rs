@@ -2596,10 +2596,28 @@ mod tests {
         else {
             return Err("expected the update to fail".into());
         };
-        assert_eq!(
-            error.to_string(),
+        let message = error.to_string();
+        let (age, details) = message
+            .split_once("(age: ")
+            .ok_or("missing age")?
+            .1
+            .split_once(" seconds; ")
+            .ok_or("missing holders")?;
+        let seconds = age.parse::<f64>()?;
+        let advice = if details.starts_with("no process holds it)") {
             format!(
-                "Cannot write the recorded HEAD reference {reference} at {}: Git refused the update because {} exists. Retry the command when the lock is clear.",
+                "no process holds it) exists. Remove {} and retry the command.",
+                lock.display()
+            )
+        } else {
+            String::from(
+                "process holders unavailable) exists. Retry the command when the lock is clear.",
+            )
+        };
+        assert_eq!(
+            message,
+            format!(
+                "Cannot write the recorded HEAD reference {reference} at {}: Git refused the update because {} (age: {seconds:.3} seconds; {advice}",
                 root.display(),
                 lock.display()
             )
