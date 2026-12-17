@@ -44,6 +44,7 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::RepositorySnapshot;
+use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
 use crate::ids::ReservationId;
@@ -826,6 +827,16 @@ fn transact_classification(
         },
         |report, _, failures| Ok::<_, Infallible>((report, failures.head_maintenance.clone())),
     );
+    finish_classification(outcome)
+}
+
+/// Report pending deletions after the ledger releases its lock.
+fn finish_classification(
+    outcome: Result<
+        LedgerReconciliationOutcome<DriftTransactionRejection, (DriftReport, RetentionMaintenance)>,
+        LedgerCommittedActionError<Infallible>,
+    >,
+) -> Result<DriftReport, DriftExecutionError> {
     match outcome {
         Ok(LedgerReconciliationOutcome::Appended {
             output: (report, maintenance),

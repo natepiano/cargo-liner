@@ -204,19 +204,13 @@ impl Display for GitError {
                 diagnostic,
             } => write!(formatter, "could not {activity}: {diagnostic}"),
             Self::Io(error) => write!(formatter, "could not run git: {error}"),
-            Self::CommandFailed { command, stderr } => {
-                write!(
-                    formatter,
-                    "git {command} failed: {}",
-                    bounded_git_stderr(stderr)
-                )
-            },
-            Self::LockRefused(lock) => Display::fmt(lock, formatter),
-            Self::RecordedHeadUpdateBlocked(lock) => write!(
+            Self::CommandFailed { command, stderr } => write!(
                 formatter,
-                "Git refused the update because {} exists. Retry the command when the lock is clear.",
-                redact_git_stderr(&lock.path.to_string_lossy())
+                "git {command} failed: {}",
+                bounded_git_stderr(stderr)
             ),
+            Self::LockRefused(lock) => Display::fmt(lock, formatter),
+            Self::RecordedHeadUpdateBlocked(lock) => lock.fmt_blocked_update(formatter),
             Self::InvalidOutput(error) => {
                 write!(formatter, "git printed non-UTF-8 output: {error}")
             },
@@ -350,8 +344,16 @@ enum GitLockHolders {
 }
 
 impl GitLockRefusal {
+    fn fmt_blocked_update(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Git refused the update because {} exists. Retry the command when the lock is clear.",
+            redact_git_stderr(&self.path.to_string_lossy())
+        )
+    }
+
     /// Render only a deferred refusal, never a successful maintenance result.
-    pub(crate) fn maintenance_notice(&self) -> String {
+    pub(super) fn maintenance_notice(&self) -> String {
         format!(
             "Retention-ref maintenance deferred: {self}. The next reconciliation will retry the maintenance."
         )

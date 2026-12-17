@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use gix::lock::acquire::Fail;
 use gix::refs::Target;
@@ -22,6 +23,7 @@ use super::ReservationId;
 use super::RetentionMaintenance;
 use super::apply_transaction_with_policy;
 use super::command;
+use super::command::GitHookExecutionPolicy;
 use super::read;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::JournalOperation;
@@ -120,7 +122,7 @@ fn write_error(root: &Path, reference: String, error: GitError) -> LedgerError {
 
 /// Keep first touches and post-commit observations within their Git process limits.
 fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(), GitError> {
-    static CLEANUP_READY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static CLEANUP_READY: OnceLock<bool> = OnceLock::new();
     let git_edit = || {
         let mut input = String::new();
         for (reference, tip) in changes {
@@ -133,7 +135,7 @@ fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(
         apply_transaction_with_policy(
             root,
             &input,
-            command::GitHookExecutionPolicy::DeferrableRetentionMaintenance,
+            GitHookExecutionPolicy::DeferrableRetentionMaintenance,
         )
     };
     let repository = match read::open(root)? {
