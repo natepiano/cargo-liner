@@ -3,6 +3,7 @@
 mod assignment;
 mod create;
 mod edits;
+mod publication;
 mod store;
 
 use std::ffi::OsString;

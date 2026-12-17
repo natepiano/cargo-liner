@@ -46,6 +46,9 @@ pub(super) fn write(
     }
     match action {
         "reserve-id" => reserve_id(connection),
+        "prepare-publication" | "finish-publication" | "checkpoint" | "restore-checkpoint" => {
+            super::publication::write(connection, action, input)
+        },
         "yield-path" | "yield-findings" | "refuse" | "widen" => {
             super::edits::write(connection, action, input)
         },

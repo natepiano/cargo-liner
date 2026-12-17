@@ -474,3 +474,119 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     assert_eq!(rows, (0, 1, "c,finding".into()));
     Ok(())
 }
+
+fn publication_fixture(path: &Path) -> TestResult<Connection> {
+    let db = Connection::open(path)?;
+    db.execute_batch(SCHEMA)?;
+    successful(&call(path, "add", &draft())?)?;
+    successful(&call(path, "assign", &assignment("refs/heads/test"))?)?;
+    db.execute_batch("
+        DROP TABLE ticket_publications;
+        CREATE TABLE ticket_publications(ticket PRIMARY KEY,branch UNIQUE,parent,candidate,index_paths,session_dir,phase);
+        ALTER TABLE tickets ADD COLUMN reservation_session_dir TEXT DEFAULT '';
+        ALTER TABLE tickets ADD COLUMN reservation_phase TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN withdrawn_by INTEGER DEFAULT 0;
+        ALTER TABLE held_findings ADD COLUMN duplicate_of TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN declaration_gone_at TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
+        CREATE TABLE rule_body_withdrawals(finding_id PRIMARY KEY,rule_blob);
+        CREATE TRIGGER publication_revision AFTER INSERT ON ticket_publications BEGIN
+            UPDATE ledger_revision SET revision=revision+1;
+        END;
+    ")?;
+    Ok(db)
+}
+
+#[test]
+fn ticket_publication_recovers_before_and_after_branch_move() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-publication-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    let mut prepare = json!({
+        "id":"1","branch":"refs/heads/test","candidate":"new","parent":"old",
+        "index_paths":"[\"src/lib.rs\"]","session_dir":"run","phase":"phase",
+        "revision":1,"plan":assignment("refs/heads/test")["plan"]
+    });
+    let finish = json!({"id":"1","candidate":"new"});
+    successful(&call(&path, "prepare-publication", &prepare)?)?;
+    assert!(
+        !call(&path, "prepare-publication", &prepare)?
+            .status
+            .success()
+    );
+    successful(&call(&path, "finish-publication", &finish)?)?;
+    prepare["revision"] = json!(2);
+    successful(&call(&path, "prepare-publication", &prepare)?)?;
+    let mut checkpoint = prepare;
+    let fields = checkpoint.as_object_mut().expect("candidate object");
+    fields.remove("parent");
+    fields.remove("index_paths");
+    checkpoint["restamps"] = json!([]);
+    checkpoint["recorded_at"] = json!("now");
+    assert!(!call(&path, "checkpoint", &checkpoint)?.status.success());
+    checkpoint["revision"] = json!(3);
+    checkpoint["phase"] = json!("foreign");
+    assert!(!call(&path, "checkpoint", &checkpoint)?.status.success());
+    checkpoint["phase"] = json!("phase");
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "checkpoint", &checkpoint)?)?["status"],
+            status
+        );
+    }
+    let old = json!({"id":"1","candidate":"old"});
+    successful(&call(&path, "finish-publication", &old)?)?;
+    let values: (String,String,String,String) = db.query_row(
+        "SELECT state,checkpoint,reservation_phase,candidate FROM tickets JOIN ticket_publications ON ticket=id",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)),
+    )?;
+    assert_eq!(
+        values,
+        (
+            "checkpointed".into(),
+            "new".into(),
+            "phase".into(),
+            "new".into()
+        )
+    );
+    for status in ["applied", "matching"] {
+        assert_eq!(
+            successful(&call(&path, "finish-publication", &finish)?)?["status"],
+            status
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn ticket_publication_restore_requires_the_same_withdrawal() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-restore-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    db.execute_batch(
+        "
+        UPDATE tickets SET state='dropped',checkpoint='new',updated_at='dropped';
+        UPDATE held_findings SET state='withdrawn',build_ticket='',updated_at='other';
+    ",
+    )?;
+    let restore = json!({"id":"1","revision":1,"recorded_at":"restored"});
+    assert!(
+        !call(&path, "restore-checkpoint", &restore)?
+            .status
+            .success()
+    );
+    db.execute_batch("UPDATE held_findings SET updated_at='dropped'")?;
+    assert!(
+        !call(&path, "restore-checkpoint", &restore)?
+            .status
+            .success()
+    );
+    db.execute_batch("INSERT INTO rule_body_withdrawals VALUES('finding','blob')")?;
+    successful(&call(&path, "restore-checkpoint", &restore)?)?;
+    let result: (String,String,String) = db.query_row(
+        "SELECT t.state,h.state,h.build_ticket FROM tickets t JOIN held_findings h ON h.build_ticket=t.id",
+        [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    )?;
+    assert_eq!(result, ("checkpointed".into(), "filed".into(), "1".into()));
+    Ok(())
+}
