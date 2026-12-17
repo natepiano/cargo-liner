@@ -25,7 +25,7 @@ struct Assignment {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Base {
+struct RevisionInput {
     id: String,
     branch: String,
     base: String,
@@ -50,9 +50,9 @@ struct Reservation {
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     match action {
-        "assign" => assign(db, serde_json::from_str(input)?),
+        "assign" => assign(db, &serde_json::from_str(input)?),
         "base" => record_base(db, serde_json::from_str(input)?),
-        "drop" | "recover" => release(db, serde_json::from_str(input)?, action == "recover"),
+        "drop" | "recover" => release(db, &serde_json::from_str(input)?, action == "recover"),
         "reservation" => {
             let request: Reservation = serde_json::from_str(input)?;
             save(db, &request.id, &request.plan)?;
@@ -79,7 +79,7 @@ pub(super) fn save(db: &Connection, id: &str, plan: &str) -> Result<(), WriteErr
     Ok(())
 }
 
-fn assign(db: &Connection, request: Assignment) -> Result<Reply, WriteError> {
+fn assign(db: &Connection, request: &Assignment) -> Result<Reply, WriteError> {
     let id = &request.id;
     let (state, branch, members): (String, String, String) = db.query_row(
         "SELECT state,branch,finding_ids FROM main.tickets WHERE id=?",
@@ -120,15 +120,14 @@ fn assign(db: &Connection, request: Assignment) -> Result<Reply, WriteError> {
         if inserted != 1 {
             return Err(Refused(format!("{id}: stale predecessor {peer}")));
         }
-        if let Some(commit) = base {
-            if commit.is_empty()
+        if let Some(commit) = base
+            && (commit.is_empty()
                 || db.execute(
                     "UPDATE main.tickets SET base=? WHERE id=? AND state='assigned' AND base=''",
                     [commit, peer],
-                )? != 1
-            {
-                return Err(Refused(format!("{peer}: stale base")));
-            }
+                )? != 1)
+        {
+            return Err(Refused(format!("{peer}: stale base")));
         }
     }
     if !request.predecessors.is_empty() {
@@ -155,7 +154,7 @@ pub(super) fn check_publication(db: &Connection, id: &str) -> Result<(), WriteEr
     Ok(())
 }
 
-fn record_base(db: &Connection, request: Base) -> Result<Reply, WriteError> {
+fn record_base(db: &Connection, request: RevisionInput) -> Result<Reply, WriteError> {
     let id = &request.id;
     let base: String = db.query_row("SELECT base FROM main.tickets WHERE id=?", [id], |row| {
         row.get(0)
@@ -173,7 +172,7 @@ fn record_base(db: &Connection, request: Base) -> Result<Reply, WriteError> {
     Ok(Reply::Base { base: request.base })
 }
 
-fn release(db: &Connection, request: Release, recover: bool) -> Result<Reply, WriteError> {
+fn release(db: &Connection, request: &Release, recover: bool) -> Result<Reply, WriteError> {
     let id = &request.id;
     if recover != request.batch.is_some() {
         return Err(Refused(format!("{id}: invalid batch request")));

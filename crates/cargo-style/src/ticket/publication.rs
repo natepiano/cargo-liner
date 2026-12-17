@@ -9,7 +9,7 @@ use super::store::{Reply, WriteError};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Candidate {
+struct CheckpointInput {
     id: String,
     branch: String,
     candidate: String,
@@ -22,7 +22,7 @@ struct Candidate {
 #[derive(Deserialize)]
 struct Preparation {
     #[serde(flatten)]
-    candidate: Candidate,
+    candidate: CheckpointInput,
     parent: String,
     index_paths: String,
 }
@@ -30,7 +30,7 @@ struct Preparation {
 #[derive(Deserialize)]
 struct Checkpoint {
     #[serde(flatten)]
-    candidate: Candidate,
+    candidate: CheckpointInput,
     recorded_at: String,
     restamps: Vec<Restamp>,
 }
@@ -62,7 +62,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
     match action {
         "prepare-publication" => prepare(db, serde_json::from_str(input)?),
         "checkpoint" => checkpoint(db, serde_json::from_str(input)?),
-        "restore-checkpoint" => restore(db, serde_json::from_str(input)?),
+        "restore-checkpoint" => restore(db, &serde_json::from_str(input)?),
         "finish-publication" => {
             let request: Finish = serde_json::from_str(input)?;
             let removed = db.execute(
@@ -89,7 +89,7 @@ pub(super) fn check_revision(db: &Connection, revision: i64) -> Result<(), Write
     Ok(())
 }
 
-fn validate(db: &Connection, c: &Candidate) -> Result<(), WriteError> {
+fn validate(db: &Connection, c: &CheckpointInput) -> Result<(), WriteError> {
     check_revision(db, c.revision)?;
     if c.candidate.is_empty()
         || c.branch.is_empty()
@@ -194,7 +194,7 @@ pub(super) fn restamp(
     Ok(())
 }
 
-fn restore(db: &Connection, request: Restore) -> Result<Reply, WriteError> {
+fn restore(db: &Connection, request: &Restore) -> Result<Reply, WriteError> {
     let id = &request.id;
     check_revision(db, request.revision)?;
     let ids: String = db.query_row(

@@ -165,7 +165,7 @@ fn share(db: &Connection, mut ids: Vec<String>) -> Result<Reply, WriteError> {
         AND t.base!='' AND t.branch!='' AND t.checkpoint!='' AND t.base=first.base AND t.branch=first.branch
         AND t.checkpoint=first.checkpoint AND json_array_length(t.rules)=1 AND json_extract(t.rules,'$[0]')=json_extract(first.rules,'$[0]')",
         [batch,&members], |r| r.get(0))?;
-    if count != ids.len() as i64 {
+    if usize::try_from(count) != Ok(ids.len()) {
         return Err(Refused("workspace proof requires matching tickets".into()));
     }
     let (existing, matching): (i64, i64) = db.query_row(

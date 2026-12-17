@@ -284,7 +284,9 @@ impl TicketDraft {
             let id = hash
                 .try_finalize()
                 .map_err(|error| self.refuse(&error.to_string()))?;
-            if blobs.get(&pin.rule) != Some(&pin.blob) || id.to_string() != pin.blob {
+            if blobs.get(&pin.rule) != Some(&pin.blob)
+                || id.hex_to_buf(&mut hash::Kind::hex_buf()).as_bytes() != pin.blob.as_bytes()
+            {
                 return Err(self.refuse(&format!("invalid rule pin for {}", pin.rule)));
             }
         }

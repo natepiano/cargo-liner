@@ -32,13 +32,17 @@ enum Edit {
         entries: Vec<Refusal>,
         decision_rules: Option<BTreeMap<String, String>>,
     },
-    Widen {
-        paths: Vec<String>,
-        reason: String,
-        by: String,
-        approved: bool,
-        allowed: BTreeSet<String>,
-    },
+    Widen(Widening),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Widening {
+    paths: Vec<String>,
+    reason: String,
+    by: String,
+    approved: bool,
+    allowed: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -104,55 +108,15 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
     let mut released = BTreeSet::new();
     match (action, request.edit) {
         ("yield-path", Edit::YieldPath { path }) if assigned && kind != "structure" => {
-            if db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM main.ticket_yields WHERE ticket=? AND path=?)",
-                [id, &path],
-                |r| r.get::<_, bool>(0),
-            )? {
+            let Some(ids) = yield_path(db, id, now, &path, &files, proposal, &kept)? else {
                 return Ok(Reply::Matching);
-            }
-            if proposal {
-                released.extend(
-                    kept.iter()
-                        .filter(|m| m.path == path)
-                        .map(|m| m.identity.clone()),
-                );
-                if released.is_empty() || released.len() == kept.len() {
-                    return Err(Refused(format!("{id}: invalid path yield")));
-                }
-            } else if !serde_json::from_str::<Vec<String>>(&files)?.contains(&path) {
-                return Err(Refused(format!("{id}: path outside ticket")));
-            }
-            db.execute(
-                "DELETE FROM main.judgments WHERE ticket=? AND path=?",
-                [id, &path],
-            )?;
-            db.execute(
-                "DELETE FROM main.held_findings WHERE ticket=? AND path=? AND state='unfiled'",
-                [id, &path],
-            )?;
-            db.execute(
-                "INSERT INTO main.ticket_yields VALUES(?,?,?)",
-                [id, &path, now],
-            )?;
+            };
+            released = ids;
         },
         ("yield-findings", Edit::YieldFindings { named, paths }) if assigned && proposal => {
-            let mut pending = Vec::new();
-            for identity in named {
-                if !db.query_row("SELECT EXISTS(SELECT 1 FROM main.ticket_finding_yields WHERE ticket=? AND finding_id=?)",[id,&identity],|r|r.get::<_,bool>(0))? {pending.push(identity);}
-            }
-            if pending.is_empty() {
+            released = yield_findings(db, id, now, named, &paths, &kept)?;
+            if released.is_empty() {
                 return Ok(Reply::Matching);
-            }
-            for (identity, reason) in closure(&kept, pending, &paths)? {
-                db.execute(
-                    "INSERT INTO main.ticket_finding_yields VALUES(?,?,?,?)",
-                    [id, &identity, &reason, now],
-                )?;
-                released.insert(identity);
-            }
-            if released.len() == kept.len() {
-                return Err(Refused(format!("{id}: cannot yield all findings")));
             }
         },
         (
@@ -171,90 +135,20 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
                 return Ok(Reply::Matching);
             }
             if let Some(rules) = decision_rules {
-                let mut query =
-                    db.prepare("SELECT proposal FROM main.ticket_proposals WHERE ticket=?")?;
-                for issue in query.query_map([id], |r| r.get::<_, String>(0))? {
-                    let issue = issue?;
-                    if !kept.iter().any(|m| {
-                        !released.contains(&m.identity)
-                            && m.state == "filed"
-                            && m.proposal == issue
-                            && rules.get(&issue).map(String::as_str)
-                                == Some(m.rule.strip_suffix("#uncovered").unwrap_or(&m.rule))
-                    }) {
-                        return Err(Refused(format!(
-                            "{issue}: no remaining finding of the decision rule"
-                        )));
-                    }
-                }
+                check_decisions(db, id, &kept, &released, &rules)?;
             }
         },
-        (
-            "widen",
-            Edit::Widen {
-                paths,
-                reason,
-                by,
-                approved,
-                allowed,
-            },
-        ) if proposal && (assigned || state == "checkpointed" || state == "queued") => {
-            let reason = reason.trim();
-            let by = by.trim();
-            if reason.is_empty() || by.is_empty() {
-                return Err(Refused(format!("{id}: missing reason or author")));
-            }
-            let mut added = false;
-            for path in paths {
-                let previous: Option<String> = db
-                    .query_row(
-                        "SELECT reason FROM main.ticket_widened_paths WHERE ticket=? AND path=?",
-                        [id, &path],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if previous.as_deref() == Some(reason) {
-                    continue;
-                }
-                if previous.is_some()
-                    || !approved
-                    || allowed.contains(&path)
-                    || path.contains(['\r', '\n'])
-                    || path.split('/').any(|part| matches!(part, "" | "." | ".."))
-                {
-                    return Err(Refused(format!("{id}: cannot widen to {path}")));
-                }
-                db.execute(
-                    "INSERT INTO main.ticket_widened_paths VALUES(?,?,?,?,?)",
-                    params![id, path, reason, by, now],
-                )?;
-                added = true;
-            }
-            if !added {
+        ("widen", Edit::Widen(change))
+            if proposal && (assigned || state == "checkpointed" || state == "queued") =>
+        {
+            if !widen(db, id, now, change)? {
                 return Ok(Reply::Matching);
             }
         },
         _ => return Err(Refused(format!("{id}: invalid {action} from {state}"))),
     }
     if !released.is_empty() {
-        for identity in &released {
-            if db.execute("UPDATE main.held_findings SET build_ticket='',updated_at=? WHERE finding_id=? AND build_ticket=? AND state IN ('filed','waived')",[now,identity,id])?!=1 {
-                return Err(Refused(format!("{identity}: owner changed")));
-            }
-        }
-        let count = kept.len();
-        kept.retain(|m| !released.contains(&m.identity));
-        if kept.len() + released.len() != count {
-            return Err(Refused(format!("{id}: unknown finding")));
-        }
-        let remaining: Vec<_> = kept.iter().map(|m| &m.identity).collect();
-        db.execute(
-            "UPDATE main.tickets SET finding_ids=?,updated_at=? WHERE id=?",
-            params![serde_json::to_string(&remaining)?, now, id],
-        )?;
-        if action == "yield-findings" {
-            trim(db, id, &kept)?;
-        }
+        release_members(db, id, now, action, &mut kept, &released)?;
     }
     if action != "refuse" && state != "queued" {
         save(
@@ -267,6 +161,189 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
         )?;
     }
     Ok(Reply::Applied)
+}
+
+fn widen(db: &Connection, id: &str, now: &str, change: Widening) -> Result<bool, WriteError> {
+    let Widening {
+        paths,
+        reason,
+        by,
+        approved,
+        allowed,
+    } = change;
+    let reason = reason.trim();
+    let by = by.trim();
+    if reason.is_empty() || by.is_empty() {
+        return Err(Refused(format!("{id}: missing reason or author")));
+    }
+    let mut added = false;
+    for path in paths {
+        let previous: Option<String> = db
+            .query_row(
+                "SELECT reason FROM main.ticket_widened_paths WHERE ticket=? AND path=?",
+                [id, &path],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if previous.as_deref() == Some(reason) {
+            continue;
+        }
+        if previous.is_some()
+            || !approved
+            || allowed.contains(&path)
+            || path.contains(['\r', '\n'])
+            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return Err(Refused(format!("{id}: cannot widen to {path}")));
+        }
+        db.execute(
+            "INSERT INTO main.ticket_widened_paths VALUES(?,?,?,?,?)",
+            params![id, path, reason, by, now],
+        )?;
+        added = true;
+    }
+    Ok(added)
+}
+
+fn yield_path(
+    db: &Connection,
+    id: &str,
+    now: &str,
+    path: &str,
+    files: &str,
+    proposal: bool,
+    kept: &[Member],
+) -> Result<Option<BTreeSet<String>>, WriteError> {
+    let mut released = BTreeSet::new();
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.ticket_yields WHERE ticket=? AND path=?)",
+        [id, path],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(None);
+    }
+    if proposal {
+        released.extend(
+            kept.iter()
+                .filter(|m| m.path == path)
+                .map(|m| m.identity.clone()),
+        );
+        if released.is_empty() || released.len() == kept.len() {
+            return Err(Refused(format!("{id}: invalid path yield")));
+        }
+    } else if !serde_json::from_str::<Vec<String>>(files)?
+        .iter()
+        .any(|file| file == path)
+    {
+        return Err(Refused(format!("{id}: path outside ticket")));
+    }
+    db.execute(
+        "DELETE FROM main.judgments WHERE ticket=? AND path=?",
+        [id, path],
+    )?;
+    db.execute(
+        "DELETE FROM main.held_findings WHERE ticket=? AND path=? AND state='unfiled'",
+        [id, path],
+    )?;
+    db.execute(
+        "INSERT INTO main.ticket_yields VALUES(?,?,?)",
+        [id, path, now],
+    )?;
+    Ok(Some(released))
+}
+
+fn yield_findings(
+    db: &Connection,
+    id: &str,
+    now: &str,
+    named: Vec<String>,
+    paths: &BTreeMap<String, Vec<String>>,
+    kept: &[Member],
+) -> Result<BTreeSet<String>, WriteError> {
+    let mut released = BTreeSet::new();
+    let mut pending = Vec::new();
+    for identity in named {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.ticket_finding_yields WHERE ticket=? AND finding_id=?)",
+            [id, &identity],
+            |r| r.get::<_, bool>(0),
+        )? {
+            pending.push(identity);
+        }
+    }
+    if pending.is_empty() {
+        return Ok(released);
+    }
+    for (identity, reason) in closure(kept, pending, paths)? {
+        db.execute(
+            "INSERT INTO main.ticket_finding_yields VALUES(?,?,?,?)",
+            [id, &identity, &reason, now],
+        )?;
+        released.insert(identity);
+    }
+    if released.len() == kept.len() {
+        return Err(Refused(format!("{id}: cannot yield all findings")));
+    }
+    Ok(released)
+}
+
+fn release_members(
+    db: &Connection,
+    id: &str,
+    now: &str,
+    action: &str,
+    kept: &mut Vec<Member>,
+    released: &BTreeSet<String>,
+) -> Result<(), WriteError> {
+    for identity in released {
+        if db.execute(
+            "UPDATE main.held_findings SET build_ticket='',updated_at=?
+             WHERE finding_id=? AND build_ticket=? AND state IN ('filed','waived')",
+            [now, identity, id],
+        )? != 1
+        {
+            return Err(Refused(format!("{identity}: owner changed")));
+        }
+    }
+    let count = kept.len();
+    kept.retain(|m| !released.contains(&m.identity));
+    if kept.len() + released.len() != count {
+        return Err(Refused(format!("{id}: unknown finding")));
+    }
+    let remaining: Vec<_> = kept.iter().map(|m| &m.identity).collect();
+    db.execute(
+        "UPDATE main.tickets SET finding_ids=?,updated_at=? WHERE id=?",
+        params![serde_json::to_string(&remaining)?, now, id],
+    )?;
+    if action == "yield-findings" {
+        trim(db, id, kept)?;
+    }
+    Ok(())
+}
+
+fn check_decisions(
+    db: &Connection,
+    id: &str,
+    kept: &[Member],
+    released: &BTreeSet<String>,
+    rules: &BTreeMap<String, String>,
+) -> Result<(), WriteError> {
+    let mut query = db.prepare("SELECT proposal FROM main.ticket_proposals WHERE ticket=?")?;
+    for issue in query.query_map([id], |r| r.get::<_, String>(0))? {
+        let issue = issue?;
+        if !kept.iter().any(|m| {
+            !released.contains(&m.identity)
+                && m.state == "filed"
+                && m.proposal == issue
+                && rules.get(&issue).map(String::as_str)
+                    == Some(m.rule.strip_suffix("#uncovered").unwrap_or(&m.rule))
+        }) {
+            return Err(Refused(format!(
+                "{issue}: no remaining finding of the decision rule"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn closure(

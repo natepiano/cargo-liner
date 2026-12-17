@@ -14,13 +14,13 @@ struct Withdrawal {
     revision: i64,
     recorded_at: String,
     cancelled: Vec<String>,
-    generations: Vec<Generation>,
+    generations: Vec<GenerationInput>,
     withdrawn: Vec<Finding>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Generation {
+struct GenerationInput {
     rule: String,
     generation: i64,
     current_blob: String,
@@ -107,7 +107,7 @@ fn withdraw(db: &Connection, request: Withdrawal) -> Result<Reply, WriteError> {
     Ok(Reply::Applied)
 }
 
-fn advance(db: &Connection, change: Generation) -> Result<(), WriteError> {
+fn advance(db: &Connection, change: GenerationInput) -> Result<(), WriteError> {
     let rule = &change.rule;
     if db.execute(
         "UPDATE main.rule_generations SET generation=generation+1,rule_blob=? WHERE rule=? AND generation=?",

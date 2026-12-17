@@ -161,11 +161,11 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
             "--target-dir",
         ])
         .arg(root.path());
-    let built = fixture_output_with_deadline(&mut build, Duration::from_secs(180))?;
+    let build_output = fixture_output_with_deadline(&mut build, Duration::from_secs(180))?;
     assert!(
-        built.status.success(),
+        build_output.status.success(),
         "{}",
-        String::from_utf8_lossy(&built.stderr)
+        String::from_utf8_lossy(&build_output.stderr)
     );
     let filename = format!("libcargo_style_ticket{}", std::env::consts::DLL_SUFFIX);
     let library = root.path().join("debug").join(&filename);
@@ -326,7 +326,7 @@ fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()>
     let owner: String = ledger.query_row("SELECT build_ticket FROM held_findings", [], |row| {
         row.get(0)
     })?;
-    assert!(owner.is_empty());
+    assert_eq!(owner, "");
     Ok(())
 }
 
@@ -397,7 +397,7 @@ fn edit_fixture(database: &Path) -> TestResult<Connection> {
     Ok(db)
 }
 
-fn edit(edit: Value) -> Value {
+fn edit(edit: &Value) -> Value {
     json!({"id":"1","revision":1,"recorded_at":"now","edit":edit,
         "plan":json!({"base":"start","paths":[["d.rs","edit"]]}).to_string()})
 }
@@ -407,7 +407,7 @@ fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
     let root = fixture_tempdir("ticket-closure-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
-    let mut request = edit(json!({"action":"yield-findings","named":["finding"],
+    let mut request = edit(&json!({"action":"yield-findings","named":["finding"],
         "paths":{"finding":["x"],"b":["x","y"],"c":["y"],"d":["y"]}}));
     assert!(!call(&path, "yield-findings", &request)?.status.success());
     request["edit"]["paths"]["d"] = json!(["z"]);
@@ -446,7 +446,7 @@ fn ticket_edit_widen_checks_approval_and_reservation() -> TestResult<()> {
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     let mut request = edit(
-        json!({"action":"widen","paths":["extra.rs"],"reason":"test","by":"writer","approved":false,"allowed":[]}),
+        &json!({"action":"widen","paths":["extra.rs"],"reason":"test","by":"writer","approved":false,"allowed":[]}),
     );
     request["plan"] = json!(r#"{"base":"start","paths":[["extra.rs","edit"]]}"#);
     assert!(!call(&path, "widen", &request)?.status.success());
@@ -471,10 +471,10 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     db.execute_batch("INSERT INTO judgments VALUES('1','b.rs');")?;
-    let request = edit(json!({"action":"yield-path","path":"b.rs"}));
+    let request = edit(&json!({"action":"yield-path","path":"b.rs"}));
     successful(&call(&path, "yield-path", &request)?)?;
     let mut release = edit(
-        json!({"action":"refuse","entries":[{"identity":"c","reason":"first"},{"identity":"finding","reason":"second"}],
+        &json!({"action":"refuse","entries":[{"identity":"c","reason":"first"},{"identity":"finding","reason":"second"}],
         "decision_rules":{"proposal.md":"rule","other.md":"other"}}),
     );
     assert!(!call(&path, "refuse", &release)?.status.success());
@@ -533,7 +533,7 @@ fn ticket_publication_recovers_before_and_after_branch_move() -> TestResult<()> 
     prepare["revision"] = json!(2);
     successful(&call(&path, "prepare-publication", &prepare)?)?;
     let mut checkpoint = prepare;
-    let fields = checkpoint.as_object_mut().expect("candidate object");
+    let fields = checkpoint.as_object_mut().ok_or("missing candidate object")?;
     fields.remove("parent");
     fields.remove("index_paths");
     checkpoint["restamps"] = json!([]);
