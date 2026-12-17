@@ -25,6 +25,7 @@ use super::rewrite_map::RewriteMapPair;
 use crate::git;
 use crate::git::GitError;
 use crate::git::GitOutputSource;
+use crate::git::GitReply;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::ScopedPatchComparison;
@@ -416,7 +417,7 @@ fn read_rewrite_history(
     decode_rewrite_history(git::query(repository_root, arguments)?)
 }
 
-fn decode_rewrite_history(reply: git::GitReply) -> Result<Vec<GitObjectId>, GitError> {
+fn decode_rewrite_history(reply: GitReply) -> Result<Vec<GitObjectId>, GitError> {
     let reply = reply.success()?;
     GitOutputSource::Child(&reply.source).commits(reply.output.stdout)
 }

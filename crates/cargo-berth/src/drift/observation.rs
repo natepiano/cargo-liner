@@ -22,6 +22,7 @@ use super::writes;
 use super::writes::PhaseCommitOrigin;
 use crate::config::BerthConfig;
 use crate::git;
+use crate::git::CheckoutStatus;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::PhaseStartTargetFirstParentHistories;
@@ -819,7 +820,7 @@ fn symmetric_difference(
 
 /// All dirty paths, including configuration, for a scope-emptiness proof.
 pub(crate) fn working_tree_changed_paths(
-    checkout: &git::CheckoutStatus,
+    checkout: &CheckoutStatus,
 ) -> Result<Vec<ReservationScopePath>, String> {
     let status = git_output::parse_working_tree_status(&checkout.porcelain)
         .map_err(|error| error.output_at(&checkout.source).to_string())?;

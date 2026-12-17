@@ -19,6 +19,7 @@ use serde::Serialize;
 use super::checkpoint_evidence::CheckpointEvidence;
 use super::checkpoint_evidence::CheckpointEvidenceStep;
 use super::command;
+use super::command::GitReply;
 use super::constants::GIT_DENSE_COMBINED_ARG;
 use super::constants::GIT_DIFF_TREE_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
@@ -1144,7 +1145,7 @@ pub(crate) fn phase_committed_path_diffs(
     repository_root: &Path,
     anchors: &[GitObjectId],
     target: &GitObjectId,
-) -> Result<command::GitReply, GitError> {
+) -> Result<GitReply, GitError> {
     let mut input = anchors.iter().filter(|anchor| *anchor != target).fold(
         String::new(),
         |mut input, anchor| {
@@ -1174,7 +1175,7 @@ pub(crate) fn incursion_path_log(
     repository_root: &Path,
     target: &GitObjectId,
     reservation_scope_paths: &[ReservationScopePath],
-) -> Result<command::GitReply, GitError> {
+) -> Result<GitReply, GitError> {
     let record_format =
         format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s");
     let mut arguments = Vec::with_capacity(reservation_scope_paths.len() + 8);

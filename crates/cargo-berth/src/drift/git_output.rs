@@ -12,7 +12,9 @@ use std::str::FromStr;
 use super::constants::INCURSION_RECORD_FIELDS;
 use super::ordering;
 use crate::git;
+use crate::git::CheckoutStatus;
 use crate::git::GitError;
+use crate::git::GitReply;
 use crate::git::INCURSION_ATTRIBUTION_RECORD_MARKER;
 use crate::git::MarkedLogError;
 use crate::git::Reachability;
@@ -184,10 +186,10 @@ impl DriftFingerprintError {
 }
 
 pub(super) fn completed_git_output(
-    execution: Result<git::GitReply, GitError>,
-) -> Result<git::GitReply, DriftFingerprintError> {
+    execution: Result<GitReply, GitError>,
+) -> Result<GitReply, DriftFingerprintError> {
     execution
-        .and_then(git::GitReply::success)
+        .and_then(GitReply::success)
         .map_err(|error| match error {
             GitError::CommandFailed { command, stderr } => {
                 DriftFingerprintError::CommandFailed { command, stderr }
@@ -390,7 +392,7 @@ pub(super) fn parse_working_tree_status(
 
 /// Read changed path bytes so scope checks can include paths outside UTF-8.
 pub(crate) fn unparsed_working_tree_changed_paths(
-    checkout: &git::CheckoutStatus,
+    checkout: &CheckoutStatus,
 ) -> Result<Vec<Vec<u8>>, GitError> {
     let mut paths = Vec::new();
     visit_working_tree_status(&checkout.porcelain, |status, path| {

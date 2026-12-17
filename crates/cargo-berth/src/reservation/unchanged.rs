@@ -8,8 +8,10 @@ use serde::Serialize;
 
 use crate::drift;
 use crate::git;
+use crate::git::CheckoutStatus;
 use crate::git::GitError;
 use crate::git::GitOutputSource;
+use crate::git::GitReply;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -80,7 +82,7 @@ impl HolderScopeChanges {
 
     /// Read the changed paths in a worktree whose commit was checked separately.
     pub(crate) fn from_working_tree(
-        status: &git::CheckoutStatus,
+        status: &CheckoutStatus,
         head: &GitObjectId,
     ) -> Result<Self, GitError> {
         Ok(Self {
@@ -91,7 +93,7 @@ impl HolderScopeChanges {
 
     fn git_paths(root: &Path, arguments: &[&str]) -> Result<Vec<ReservationScopePath>, String> {
         let reply = git::query(root, arguments)
-            .and_then(git::GitReply::success)
+            .and_then(GitReply::success)
             .map_err(|error| error.to_string())?;
         let source = GitOutputSource::Child(&reply.source);
         source
