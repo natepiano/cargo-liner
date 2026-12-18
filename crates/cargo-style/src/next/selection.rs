@@ -1,14 +1,10 @@
 //! Apply the refill order to one ledger snapshot.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::io::ErrorKind;
 use std::process::ExitCode;
 
 use rusqlite::Connection;
-use sha2::Digest as _;
-use sha2::Sha256;
 
 use super::checkpoint;
 use super::checkpoint::OpenTicketFootprints;
@@ -20,16 +16,13 @@ use super::reply::NextOutcome;
 use super::reply::Note;
 use super::reply::Prerequisite;
 use super::reply::Reply;
-use super::state;
 use super::state::NextState;
 use super::sync;
 use super::sync::MainChanges;
 use super::take::TicketSelection;
 use super::take::Turn;
 use crate::fact_store::MemoUpdate;
-use crate::facts;
 use crate::finding::FilingSites;
-use crate::finding_source::AnswerRecall;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
@@ -38,8 +31,6 @@ use crate::ledger_read::decisions::DecisionFindingState;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::tickets::TicketState;
 use crate::ledger_read::tickets::UnitTickets;
-use crate::outside_reads;
-use crate::outside_reads::RecordedReads;
 use crate::queue;
 use crate::queue::busy::BusyFiles;
 use crate::queue::constants::SCHEMA;
@@ -54,6 +45,7 @@ use crate::queue::state::Board;
 use crate::sites::Catalog;
 use crate::sites::Tier;
 use crate::stage_times;
+use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
 
 struct Refill<'a> {
@@ -310,7 +302,7 @@ impl<'a> Refill<'a> {
                 });
             }
         }
-        if self.decisions.is_none() {
+        if Reuse::Decisions.lookup(self.decisions.as_ref()).is_none() {
             self.decisions = Some(self.read_decisions(source)?);
         }
         if let CommitResolution::Resolved(unit) = &self.unit
@@ -346,7 +338,7 @@ impl<'a> Refill<'a> {
             Some(decisions) => decisions,
             None => self.read_decisions(source)?,
         };
-        let inputs = match self.inputs.take() {
+        let inputs = match Reuse::SelectionInputs.lookup(self.inputs.take()) {
             Some(inputs) => inputs,
             None => selection.read_inputs(self.connection, source, &request.repo)?,
         };
@@ -467,107 +459,23 @@ impl<'a> Refill<'a> {
     }
 }
 
-/// Answer one `next` request. A stored answer for the same request at the same ledger revision
-/// is the reply when its commit resolutions, ancestry and outside reads still give the
-/// same result; otherwise the refill runs and stores its reply.
+/// Compute one reply from a consistent ledger snapshot.
 pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
     let mut source = FindingSource::open(&request.repo)?;
-    let revision = source.read_ledger(&request.ledger, |_, connection| {
-        Ok::<_, QueueError>(LedgerRevision::read(connection)?)
-    })?;
-    let state_bytes = StateBytes::read(request);
-    if let AnswerKey::Keyed(key) = AnswerKey::new(request, &state_bytes, &revision)
-        && let AnswerRecall::Hit(reply) =
-            stage_times::during!(Stage::Cache, || source.cached_answer(&request.unit, &key))
-    {
-        stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    // The key covers the state, so read it before recording outside reads.
-    // The adapter removes the temporary state file after each call.
     let state = stage_times::during!(Stage::Request, || {
         NextState::read(&request.state, &request.unit)
     })?;
-    outside_reads::start();
     source.start_follow_memos(&request.unit);
     let catalog = stage_times::during!(Stage::Request, || Catalog::read(&request.repo))?;
-    let (reply, code, revision) = source.read_ledger(&request.ledger, |source, connection| {
+    let (reply, code) = source.read_ledger(&request.ledger, |source, connection| {
         stage_times::during!(Stage::Selection, || {
             let mut refill = Refill::read(connection, &state, &catalog, source)?;
             let outcome = refill.refill(source, request)?;
-            let revision =
-                stage_times::during!(Stage::Ledger, || LedgerRevision::read(connection))?;
-            let (reply, code) = stage_times::during!(Stage::Reply, || refill.reply(outcome))?;
-            Ok::<_, QueueError>((reply, code, revision))
+            stage_times::during!(Stage::Reply, || refill.reply(outcome))
         })
     })?;
-    if code == ExitCode::SUCCESS
-        && let RecordedReads::Checkable(reads) = outside_reads::finish()
-        && let AnswerKey::Keyed(key) = AnswerKey::new(request, &state_bytes, &revision)
-    {
-        stage_times::during!(Stage::Cache, || {
-            source.store_answer(&request.unit, &key, reads, &reply);
-        });
-    }
     stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
     Ok(code)
-}
-
-/// The key covers the repository and ledger paths, the selection state, the unit, and the ledger
-/// revision. The state file path changes on each call. A missing revision or an unreadable state
-/// prevents recall.
-enum AnswerKey {
-    Keyed(String),
-    Unkeyed,
-}
-
-/// The digest of the state file, read once per request so that the recall key and the stored key
-/// name the same bytes.
-enum StateBytes {
-    /// The digest of the selection state, or none when the file does not exist.
-    Read(Option<[u8; 32]>),
-    Unreadable,
-}
-
-impl StateBytes {
-    fn read(request: &UnitRequest) -> Self {
-        match std::fs::read(&request.state) {
-            Ok(bytes) => state::answer_digest(&bytes)
-                .map_or(Self::Unreadable, |digest| Self::Read(Some(digest))),
-            Err(error) if error.kind() == ErrorKind::NotFound => Self::Read(None),
-            Err(_) => Self::Unreadable,
-        }
-    }
-}
-
-impl AnswerKey {
-    fn new(request: &UnitRequest, state: &StateBytes, revision: &LedgerRevision) -> Self {
-        let LedgerRevision::Revision(revision) = revision else {
-            return Self::Unkeyed;
-        };
-        let StateBytes::Read(state) = state else {
-            return Self::Unkeyed;
-        };
-        let mut digest = Sha256::new();
-        digest.update(b"next reply keyed by state bytes\0");
-        for part in [
-            request.repo.as_os_str(),
-            request.ledger.as_os_str(),
-            OsStr::new(&request.unit),
-        ] {
-            digest.update(part.as_encoded_bytes());
-            digest.update([0]);
-        }
-        match state {
-            Some(state) => {
-                digest.update([1]);
-                digest.update(state);
-            },
-            None => digest.update([0]),
-        }
-        digest.update(revision.to_le_bytes());
-        Self::Keyed(facts::hexadecimal(&digest.finalize()))
-    }
 }
 
 pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
@@ -596,16 +504,7 @@ fn memo_removal(id: &str, state: &DecisionFindingState) -> Option<MemoUpdate> {
 #[cfg(test)]
 mod tests {
     use std::error::Error;
-    use std::fs;
 
-    use cargo_berth_test_support::fixture_tempdir;
-    use serde_json::Value;
-    use serde_json::json;
-
-    use super::AnswerKey;
-    use super::LedgerRevision;
-    use super::StateBytes;
-    use super::UnitRequest;
     use super::memo_removal;
     use crate::fact_store::FactCache;
     use crate::fact_store::FollowMemo;
@@ -659,89 +558,6 @@ mod tests {
                 "{id} memo missing"
             );
         }
-        Ok(())
-    }
-
-    fn answer_key(
-        first: &[(&str, &str)],
-        second: &[(&str, &str)],
-    ) -> Result<String, Box<dyn Error>> {
-        let folder = fixture_tempdir("cargo-style-answer-key-");
-        let request = UnitRequest {
-            repo:   "repo".into(),
-            ledger: "ledger.sqlite".into(),
-            unit:   "style".to_owned(),
-            state:  folder.path().join("state.json"),
-        };
-        let state = json!({
-            "schema": super::SCHEMA,
-            "unit": {"staff_id": "style", "name": "style", "branch": "style/main"},
-            "branch_point": "main",
-            "families": [],
-            "first_files": [],
-            "family_pilot_scopes": {},
-            "board": board(first),
-            "second_board": board(second),
-            "unit_file_holders": {},
-            "open_tickets": 1,
-            "worktree": "worktree",
-            "mechanical_rules": [],
-        });
-        fs::write(&request.state, serde_json::to_vec(&state)?)?;
-        match AnswerKey::new(
-            &request,
-            &StateBytes::read(&request),
-            &LedgerRevision::Revision(1),
-        ) {
-            AnswerKey::Keyed(key) => Ok(key),
-            AnswerKey::Unkeyed => Err("the refill state has no answer key".into()),
-        }
-    }
-
-    fn board(reservations: &[(&str, &str)]) -> Value {
-        let reservations: Vec<_> = reservations
-            .iter()
-            .map(|(path, status)| json!({"scopes": [path], "edit_blocking_status": status}))
-            .collect();
-        json!({"status": "available", "reservations": reservations})
-    }
-
-    #[test]
-    fn answer_key_ignores_clear_board_reservations() -> Result<(), Box<dyn Error>> {
-        let blocked = [("src/held.rs", "blocking")];
-        let with_clear = [("src/held.rs", "blocking"), ("src/released.rs", "clear")];
-
-        let original = answer_key(&blocked, &blocked)?;
-        assert_eq!(
-            original,
-            answer_key(&with_clear, &blocked)?,
-            "a clear reservation on the first board keeps the answer key"
-        );
-        assert_eq!(
-            original,
-            answer_key(&blocked, &with_clear)?,
-            "a clear reservation on the refreshed board keeps the answer key"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn answer_key_changes_with_blocking_board_reservations() -> Result<(), Box<dyn Error>> {
-        let clear = [("src/held.rs", "clear")];
-        let blocked = [("src/held.rs", "blocking")];
-        let moved = [("src/other.rs", "blocking")];
-
-        let original = answer_key(&blocked, &blocked)?;
-        assert_ne!(
-            original,
-            answer_key(&clear, &blocked)?,
-            "releasing a blocked path changes the answer key"
-        );
-        assert_ne!(
-            original,
-            answer_key(&blocked, &moved)?,
-            "moving a blocked path on the refreshed board changes the answer key"
-        );
         Ok(())
     }
 }

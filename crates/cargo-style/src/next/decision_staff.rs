@@ -1,7 +1,6 @@
 //! Read the staff records that identify proposal owners.
 
 use std::collections::HashMap;
-use std::fs;
 use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
@@ -19,7 +18,6 @@ use std::time::Instant;
 
 use nix::unistd::gethostname;
 use serde::Deserialize;
-use serde::Serialize;
 use serde::de::value::StrDeserializer;
 use serde_json::Value;
 
@@ -34,9 +32,9 @@ use crate::home_path;
 use crate::home_path::HomePathError;
 use crate::outside_reads;
 use crate::queue::request::QueueError;
+use crate::tip_reads;
 
-#[derive(Serialize)]
-pub(crate) struct DecisionStaff {
+pub(super) struct DecisionStaff {
     rows: Vec<Member>,
 }
 
@@ -52,7 +50,7 @@ enum StaffAuthority {
     Natedev,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 pub(super) struct Member {
     pub(super) id:     String,
     pub(super) kind:   MemberKind,
@@ -64,7 +62,7 @@ pub(super) struct Member {
     pub(super) doc:    Option<Document>,
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum MemberKind {
     Unit,
@@ -75,14 +73,14 @@ pub(super) enum MemberKind {
     Unknown,
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Deserialize, Eq, PartialEq)]
 #[serde(untagged)]
 pub(super) enum Parent {
     ReportsTo(String),
     Root,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 pub(super) struct Document {
     pub(super) path:    PathBuf,
     pub(super) machine: String,
@@ -91,20 +89,16 @@ pub(super) struct Document {
 impl DecisionStaff {
     pub(super) fn read() -> Result<Self, QueueError> {
         match StaffAuthority::find()? {
-            StaffAuthority::Local(path) => {
-                let staff = Self::read_local(&path)?;
-                outside_reads::record_decision_staff(&path, &staff);
-                Ok(staff)
-            },
+            StaffAuthority::Local(path) => Self::read_local(&path),
             StaffAuthority::Natedev => {
-                outside_reads::unrecordable();
+                tip_reads::outside();
                 Self::decode(&read_natedev()?)
             },
         }
     }
 
-    pub(crate) fn read_local(path: &Path) -> Result<Self, QueueError> {
-        let bytes = fs::read(path).map_err(|source| QueueError::StaffRecord {
+    fn read_local(path: &Path) -> Result<Self, QueueError> {
+        let bytes = outside_reads::read(path).map_err(|source| QueueError::StaffRecord {
             path: path.to_owned(),
             source,
         })?;
