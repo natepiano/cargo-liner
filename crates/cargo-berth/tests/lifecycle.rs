@@ -4881,6 +4881,37 @@ mod merge_extent {
         assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
     }
 
+    fn later_phase_id(repo: &IntegrationRepository) -> String {
+        let journal = events(repo.root());
+        let claim = journal
+            .iter()
+            .rev()
+            .find(|event| event["op"] == "claim")
+            .expect("the later phase should have a claim");
+        claim["reservation_id"]
+            .as_str()
+            .expect("the claim should have an id")
+            .to_owned()
+    }
+
+    #[test]
+    fn first_release_excludes_trunk_history_from_earlier_claim_conflicts() {
+        let (repo, earlier, _) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let id = later_phase_id(&repo);
+        commit(repo.root(), "phase.rs", "trunk work\n");
+        repo.git(repo.root(), &["revert", "--no-edit", "HEAD"]);
+        repo.git(&holder, &["merge", "--quiet", "--no-edit", "main"]);
+        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &id, "checkpointed", &tip);
+        assert_eq!(
+            snapshot(&repo.board(), &earlier)["lifecycle"]["stage"],
+            "active"
+        );
+    }
+
     #[test]
     fn first_release_checkpoints_after_a_trunk_sync_before_phase_work() {
         let (repo, id, _) = checkpoint_fixture(BOTH_SYNC_PARENTS_ON_TRUNK);
@@ -5620,6 +5651,43 @@ mod merge_extent {
                 outcome.join().expect("the shared start case should pass");
             }
         });
+    }
+
+    #[test]
+    fn first_release_proves_two_later_claim_boundaries() {
+        let (repo, first, tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let second = later_phase_id(&repo);
+        let third = session_claim(&holder, "file:last.rs", "third-owner");
+        commit(&holder, "last.rs", "third phase\n");
+
+        let release = berth(&holder, &["release", &first, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &first, "checkpointed", &tip);
+        let board = repo.board();
+        for id in [&second, &third] {
+            assert_eq!(snapshot(&board, id)["lifecycle"]["stage"], "active");
+        }
+    }
+
+    #[test]
+    fn first_release_refuses_interleaved_later_claims() {
+        let (repo, first, _) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let _third = session_claim(&holder, "file:last.rs", "third-owner");
+        commit(&holder, "later.rs", "second phase resumed\n");
+
+        let release = berth(&holder, &["release", &first, "--json"], FIRST_RUN);
+        assert_eq!(release.status.code(), Some(5));
+        assert!(
+            json(&release)["message"]
+                .as_str()
+                .expect("the refusal should have a message")
+                .contains("later.rs")
+        );
+        assert_eq!(
+            snapshot(&repo.board(), &first)["lifecycle"]["stage"],
+            "active"
+        );
     }
 
     #[test]

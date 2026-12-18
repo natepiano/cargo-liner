@@ -112,7 +112,7 @@ impl<'target> CheckpointLandedHistory<'target> {
 
 struct CheckoutCheckpointBoundaries<'claim> {
     earlier:       Vec<EarlierCheckoutWork<'claim>>,
-    later:         Option<&'claim Reservation>,
+    later:         Vec<&'claim Reservation>,
     shared_start:  Option<&'claim Reservation>,
     recorded_work: Vec<(&'claim Reservation, RecordedWorkAtTarget<'claim>)>,
 }
@@ -127,7 +127,7 @@ fn checkout_checkpoint_boundaries<'claim>(
     let reservation = group.reservation;
     let start = observed_claim_head(reservation);
     let mut earlier = Vec::new();
-    let mut later = None;
+    let mut later = Vec::new();
     let mut shared_start = None;
     let mut recorded_work = Vec::new();
     for claim in
@@ -170,19 +170,23 @@ fn checkout_checkpoint_boundaries<'claim>(
                     ));
                 }
             } else if claim.claimed_at() > reservation.claimed_at() {
-                if let Some(previous) = later.replace(claim) {
-                    return Err(CheckpointEvidenceStep::ClaimBoundary.refusal(
-                        head,
-                        format_args!(
-                            "later reservations {} and {} both supply a boundary",
-                            previous.id(),
-                            claim.id(),
-                        ),
-                    ));
-                }
+                later.push(claim);
             } else {
                 earlier.push(EarlierCheckoutWork::UnsettledClaim(claim));
             }
+        }
+    }
+    later.sort_unstable_by_key(|claim| claim.claimed_at());
+    for pair in later.windows(2) {
+        if pair[0].claimed_at() == pair[1].claimed_at() {
+            return Err(CheckpointEvidenceStep::ClaimBoundary.refusal(
+                head,
+                format_args!(
+                    "later reservations {} and {} have the same claim time",
+                    pair[0].id(),
+                    pair[1].id(),
+                ),
+            ));
         }
     }
     Ok(CheckoutCheckpointBoundaries {
@@ -210,15 +214,20 @@ fn prove_checkpoint_tip(
     let reservation = group.reservation;
     let repository_root = repository.repository_root();
     let checkpoint_range = CheckpointRange::First(coordination_events);
-    let (range_start, tip) =
-        select_checkout_range(repository, group, shared_start, later, head, history.target)?;
+    let (range_start, tip) = select_checkout_range(
+        repository,
+        group,
+        shared_start,
+        later.first().copied(),
+        head,
+        history.target,
+    )?;
     let range = PhaseCheckpointRange {
         start: &range_start,
         tip:   &tip,
     };
-    let scope_proof = if !group.is_empty() || !earlier.is_empty() || later.is_some() {
-        let later = later.map_or(LaterCheckoutClaim::Absent, LaterCheckoutClaim::Present);
-        prove_checkout_scopes(repository, head, history, group, &earlier, later, range)
+    let scope_proof = if !group.is_empty() || !earlier.is_empty() || !later.is_empty() {
+        prove_checkout_scopes(repository, head, history, group, &earlier, &later, range)
     } else {
         Ok(())
     };
@@ -317,50 +326,51 @@ fn select_checkout_range(
     )
 }
 
-/// Whether a later claim provides a checkpoint boundary in this checkout.
-#[derive(Clone, Copy)]
-enum LaterCheckoutClaim<'claim> {
-    Absent,
-    Present(&'claim Reservation),
-}
-
 fn prove_checkout_scopes(
     repository: &RepositorySnapshot,
     head: &GitObjectId,
     history: &CheckpointLandedHistory<'_>,
     group: &PhaseGroup<'_>,
     earlier: &[EarlierCheckoutWork<'_>],
-    later: LaterCheckoutClaim<'_>,
+    later: &[&Reservation],
     range: PhaseCheckpointRange<'_>,
 ) -> Result<(), CheckpointRefusal> {
     let repository_root = repository.repository_root();
     let path_case = read_checkpoint_path_case(repository)?;
     let landed = history.tips();
     let require_owned_scope = !group.is_empty()
-        || matches!(later, LaterCheckoutClaim::Present(_))
+        || !later.is_empty()
         || earlier
             .iter()
             .any(|work| matches!(work, EarlierCheckoutWork::LandedCheckpoint));
     let proof = if require_owned_scope {
-        CheckpointScopeProof::RequireOwnership { landed: &landed }
+        CheckpointScopeProof::RequireOwnership
     } else {
         CheckpointScopeProof::ExcludeEarlierWork
     };
-    group.prove_range(repository_root, range, proof, path_case, |scope| {
+    group.prove_range(repository_root, range, proof, &landed, path_case, |scope| {
         earlier_protecting_claim(group, scope, earlier, path_case)
     })?;
-    if let LaterCheckoutClaim::Present(next) = later {
-        prove_later_claim_bounds_suffix(repository_root, next, range.tip, head)?;
+    // Each later claim must own its interval up to the next claim or HEAD.
+    let mut start = range.tip;
+    for (index, next) in later.iter().enumerate() {
+        let end = later
+            .get(index + 1)
+            .map_or(head, |claim| observed_claim_head(claim));
+        prove_later_claim_bounds_suffix(repository_root, next, start, end)?;
         CheckpointPathOwnership::prove_commit_diffs(
             repository_root,
-            range.tip,
-            head,
+            start,
+            end,
             |_| CheckpointOwnershipCheck::LaterClaimSuffix,
             |path| {
                 let scope = file_scope(path)?;
                 Ok(
                     if owns_scope(next, &scope, path_case)
                         && !group.overlaps_scope(&scope, path_case)
+                        && !later.iter().any(|other| {
+                            other.id() != next.id() && overlaps_scope(other, &scope, path_case)
+                        })
                     {
                         CheckpointPathOwnership::Owned
                     } else {
@@ -369,6 +379,7 @@ fn prove_checkout_scopes(
                 )
             },
         )?;
+        start = end;
     }
     Ok(())
 }

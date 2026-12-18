@@ -35,11 +35,9 @@ pub(super) struct PhaseCheckpointRange<'commit> {
 
 /// Which paths the checkpoint must prove.
 #[derive(Clone, Copy)]
-pub(super) enum CheckpointScopeProof<'history> {
+pub(super) enum CheckpointScopeProof {
     ExcludeEarlierWork,
-    RequireOwnership {
-        landed: &'history [&'history GitObjectId],
-    },
+    RequireOwnership,
 }
 
 impl<'claim> PhaseGroup<'claim> {
@@ -129,7 +127,8 @@ impl<'claim> PhaseGroup<'claim> {
         &self,
         repository_root: &Path,
         range: PhaseCheckpointRange<'_>,
-        proof: CheckpointScopeProof<'_>,
+        proof: CheckpointScopeProof,
+        landed: &[&GitObjectId],
         path_case: PathCase,
         protecting_claim: impl Fn(&ReservationScope) -> Option<ReservationId>,
     ) -> Result<(), CheckpointRefusal> {
@@ -139,7 +138,7 @@ impl<'claim> PhaseGroup<'claim> {
         git::require_checkpoint_ancestry(repository_root, range.start, range.tip)?;
         let assess = |path: &[u8]| {
             let scope = checkpoint::file_scope(path)?;
-            if matches!(proof, CheckpointScopeProof::RequireOwnership { .. })
+            if matches!(proof, CheckpointScopeProof::RequireOwnership)
                 && !self.owns_scope(&scope, path_case)
             {
                 return Ok(CheckpointPathOwnership::OutsideGroup(scope.path));
@@ -158,24 +157,8 @@ impl<'claim> PhaseGroup<'claim> {
                 None => CheckpointPathOwnership::Owned,
             })
         };
-        match proof {
-            CheckpointScopeProof::ExcludeEarlierWork => {
-                CheckpointPathOwnership::prove_commit_diffs(
-                    repository_root,
-                    range.start,
-                    range.tip,
-                    std::convert::identity,
-                    assess,
-                )
-            },
-            CheckpointScopeProof::RequireOwnership { landed } => git::unlanded_commit_paths_fit(
-                repository_root,
-                range.start,
-                range.tip,
-                landed,
-                assess,
-            ),
-        }
+        // A trunk merge can import paths that an earlier claim protects.
+        git::unlanded_commit_paths_fit(repository_root, range.start, range.tip, landed, assess)
     }
 }
 
