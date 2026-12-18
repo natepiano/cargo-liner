@@ -2470,6 +2470,57 @@ fn rewritten_integration_replacement_accepts_merged_ancestry() {
 }
 
 #[test]
+fn release_uses_the_absent_holders_clean_merged_head() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    advance_trunk_past(root);
+    assert_success(&run_berth(root, &["board", "--json"]));
+    remove_integration_holder(root, &history);
+    git(root, &["branch", "-d", "absent-holder"]);
+
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_success(&release);
+    assert_eq!(json_output(&release)["status"], "integrated");
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    let row = reservation_row(&board, &history.reservation_id);
+    assert_eq!(row["lifecycle"]["stage"], "released");
+    let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("read the journal");
+    let checkpoint = journal
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("decode the journal event"))
+        .find(|event| {
+            event["op"] == "checkpoint" && event["reservation_id"] == history.reservation_id
+        })
+        .expect("find the release checkpoint");
+    assert_eq!(checkpoint["protected_tip"], history.work_head);
+}
+
+#[test]
+fn release_keeps_an_absent_holder_when_its_branch_has_new_work() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    advance_trunk_past(root);
+    assert_success(&run_berth(root, &["board", "--json"]));
+    commit_file(
+        &history.holder,
+        HOLDER_WORK_PATH,
+        "new work\n",
+        "edit after observation",
+    );
+    remove_integration_holder(root, &history);
+
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_eq!(release.status.code(), Some(5));
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    assert_eq!(
+        reservation_row(&board, &history.reservation_id)["lifecycle"]["stage"],
+        "active"
+    );
+}
+
+#[test]
 fn absent_holder_integrates_without_checkpoint_and_replays() {
     let repository = MERGED_ACTIVE_HOLDER.instantiate();
     let history: AbsentHolderHistory = recorded_history::read(repository.path());
