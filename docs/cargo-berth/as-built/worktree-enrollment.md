@@ -38,7 +38,7 @@
    - `git::head_attachment` gives `ClaimHeadSnapshot::Branch { full_ref, head }` or `Detached { head }`, and the display string (the full ref, or `detached at <sha>`).
    - Footprints are also observed for worktrees that already have history. Those are used only to compute the pairwise overlap checks below, and their observation failures are dropped silently.
    - Before enrollment, `EnrollmentComparisons::observe` groups comparisons by checkout. Each pair must include at least one candidate.
-   - Up to four workers compare checkouts. The journal keeps the original enrollment order.
+   - Compare one checkout at a time. The journal keeps the original enrollment order.
    - Each checkout uses one `EnrollmentMerges` batch for all distinct opposing heads. Only the paths or the error survive the batch.
 5. **Enroll each `NeverReserved` footprint** (`enroll_candidate`):
    - Outside the lock:

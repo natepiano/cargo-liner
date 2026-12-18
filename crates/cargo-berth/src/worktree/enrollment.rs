@@ -11,7 +11,6 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::WorktreeRegistry;
-use super::constants::ENROLLMENT_MERGE_WORKERS;
 use super::constants::ENROLLMENT_SEQUENCE_REASON;
 use super::constants::MERGE_BASE_NO_COMMON_ANCESTOR_EXIT_CODE;
 use super::liveness::WorktreeEnrollmentCandidate;
@@ -700,42 +699,11 @@ impl EnrollmentComparisons {
             .iter()
             .map(|candidate| candidate.worktree_id)
             .collect::<HashSet<_>>();
-        if pending.is_empty() {
-            return Self {
-                paths: HashMap::new(),
-            };
-        }
-        // Distribute candidates and existing holders across workers. Keep journal order serial.
-        std::thread::scope(|scope| {
-            let mut workers = Vec::new();
-            for index in 0..ENROLLMENT_MERGE_WORKERS.min(footprints.len()) {
-                let assigned = footprints
-                    .iter()
-                    .skip(index)
-                    .step_by(ENROLLMENT_MERGE_WORKERS);
-                let pending = &pending;
-                workers.push(
-                    scope.spawn(move || Self::compare_checkouts(assigned, footprints, pending)),
-                );
-            }
-            let mut paths = HashMap::new();
-            for worker in workers {
-                let comparisons = worker
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                paths.extend(comparisons.paths);
-            }
-            Self { paths }
-        })
-    }
-
-    fn compare_checkouts<'a>(
-        assigned: impl Iterator<Item = &'a EnrollmentFootprint>,
-        footprints: &[EnrollmentFootprint],
-        pending: &HashSet<WorktreeId>,
-    ) -> Self {
         let mut paths = HashMap::new();
-        for worktree in assigned {
+        if pending.is_empty() {
+            return Self { paths };
+        }
+        for worktree in footprints {
             let root = worktree.context.repository_root();
             let mut merges = git::EnrollmentMerges::new(root);
             for other in footprints {

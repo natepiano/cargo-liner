@@ -1,8 +1,6 @@
 //! Git porcelain field names and enrollment spellings used by worktree code.
 
 // enrollment
-/// Each worker owns one checkout's Git process at a time.
-pub(super) const ENROLLMENT_MERGE_WORKERS: usize = 4;
 /// The reason recorded when an enrolled overlap is ordered from the suggested command.
 pub(super) const ENROLLMENT_SEQUENCE_REASON: &str = "Order enrolled work";
 /// `git merge-base` exits with this code when the commits share no ancestor.
