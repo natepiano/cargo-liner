@@ -18,6 +18,7 @@ use sha2::Sha256;
 use super::reply::FollowResult;
 use crate::constants::IGNORE_FILES;
 use crate::declaration_reading::ApprovalSnapshot;
+use crate::fact_store::FollowMemo;
 use crate::fact_store::StoredMemo;
 use crate::facts;
 use crate::finding_source::FindingSource;
@@ -105,7 +106,7 @@ impl FollowMemos {
         let MemoKey::Digest(key) = key else {
             return MemoRecall::Miss;
         };
-        let Some(stored) = source.follow_memo(finding_id) else {
+        let Some(StoredMemo::Current(stored)) = source.follow_memo(finding_id) else {
             return MemoRecall::Miss;
         };
         if stored.key != *key {
@@ -131,10 +132,10 @@ impl FollowMemos {
         {
             return MemoRecall::Miss;
         }
-        source.keep_follow_memo(StoredMemo {
+        source.keep_follow_memo(StoredMemo::Current(FollowMemo {
             tip: tip.to_owned(),
             ..stored
-        });
+        }));
         MemoRecall::Hit(Box::new(result))
     }
 
@@ -153,13 +154,13 @@ impl FollowMemos {
         let Ok(reads) = serde_json::to_string(&reads) else {
             return;
         };
-        source.keep_follow_memo(StoredMemo {
+        source.keep_follow_memo(StoredMemo::Current(FollowMemo {
             finding_id: finding_id.to_owned(),
             key,
             tip: tip.to_owned(),
             reads,
             result,
-        });
+        }));
     }
 
     fn change(&mut self, source: &mut FindingSource<'_>, from: &str, to: &str) -> &mut TipChange {

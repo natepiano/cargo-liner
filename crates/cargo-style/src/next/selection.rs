@@ -26,6 +26,7 @@ use super::sync;
 use super::sync::MainChanges;
 use super::take::TicketSelection;
 use super::take::Turn;
+use crate::fact_store::StoredMemo;
 use crate::facts;
 use crate::finding::FilingSites;
 use crate::finding_source::AnswerRecall;
@@ -33,6 +34,7 @@ use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::StoredSync;
+use crate::ledger_read::decisions::DecisionFindingState;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::tickets::TicketState;
 use crate::ledger_read::tickets::UnitTickets;
@@ -403,6 +405,11 @@ impl<'a> Refill<'a> {
         } else {
             DecisionRows::default()
         };
+        for row in &rows.findings {
+            if matches!(row.state, DecisionFindingState::Waived) {
+                source.keep_follow_memo(StoredMemo::Waived(row.id.clone()));
+            }
+        }
         Ok(DecisionProjection::new(files, rows))
     }
 
