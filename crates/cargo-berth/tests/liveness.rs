@@ -2521,6 +2521,101 @@ fn release_keeps_an_absent_holder_when_its_branch_has_new_work() {
 }
 
 #[test]
+fn release_rechecks_the_last_protected_head_after_the_holder_disappears() {
+    let repository = MERGED_ACTIVE_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    remove_integration_holder(root, &history);
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_success(&release);
+    assert_eq!(json_output(&release)["status"], "integrated");
+}
+
+#[test]
+fn release_keeps_an_absent_holders_unmerged_head() {
+    let repository = LATER_UNMERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    remove_integration_holder(root, &history);
+    git(root, &["branch", "-D", "absent-holder"]);
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_eq!(release.status.code(), Some(5));
+    assert!(
+        json_output(&release)["message"]
+            .as_str()
+            .expect("read the refusal")
+            .contains(&history.work_head)
+    );
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    assert_eq!(
+        reservation_row(&board, &history.reservation_id)["lifecycle"]["stage"],
+        "active"
+    );
+}
+
+#[test]
+fn release_keeps_recorded_edits_when_only_the_commit_reaches_trunk() {
+    let repository = LATER_UNMERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    fs::write(history.holder.join(HOLDER_WORK_PATH), "pending edit\n").expect("edit the held file");
+    assert_success(&run_berth(root, &["board", "--json"]));
+    remove_integration_holder(root, &history);
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "--ff-only",
+            &history.work_head,
+        ],
+    );
+
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_eq!(release.status.code(), Some(5));
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    assert_eq!(
+        reservation_row(&board, &history.reservation_id)["lifecycle"]["stage"],
+        "active"
+    );
+}
+
+#[test]
+fn release_reports_an_unmerged_orphan_checkpoint_as_outstanding() {
+    let repository =
+        ROUND_THREE_PRUNABLE_AND_PRUNED_WORKTREES_KEEP_BLOCKING_AND_PRUNED_WORK_REPORTS_RECOVERY
+            .instantiate();
+    let PrunableAndPrunedWorktreesKeepBlockingAndPrunedWorkReportsRecoveryHistory {
+        phase_worktree,
+        reservation_id,
+        protected_tip,
+    } = recorded_history::read(repository.path());
+    let root = repository.path();
+    git(
+        root,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            phase_worktree.to_str().expect("holder path"),
+        ],
+    );
+    let release = run_berth(root, &["release", &reservation_id, "--json"]);
+    assert_success(&release);
+    let response = json_output(&release);
+    assert_eq!(response["status"], "outstanding");
+    assert_eq!(
+        orphan_alert(&response)["data"]["protected_tip"],
+        protected_tip
+    );
+    assert_eq!(
+        orphan_alert(&response)["data"]["object_availability"],
+        "available"
+    );
+}
+
+#[test]
 fn absent_holder_integrates_without_checkpoint_and_replays() {
     let repository = MERGED_ACTIVE_HOLDER.instantiate();
     let history: AbsentHolderHistory = recorded_history::read(repository.path());
