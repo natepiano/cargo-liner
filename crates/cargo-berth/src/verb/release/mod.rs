@@ -63,6 +63,7 @@ use crate::reservation;
 use crate::reservation::AbandonmentReason;
 use crate::reservation::EditBlockingStatus;
 use crate::reservation::IntegrationEvidenceStatus;
+use crate::reservation::IntegrationProof;
 use crate::reservation::IntegrationWitness;
 use crate::reservation::KeptWork;
 use crate::reservation::KeptWorkReason;
@@ -70,6 +71,7 @@ use crate::reservation::KeptWorkRelease;
 use crate::reservation::MergeExtent;
 use crate::reservation::PriorIntegrationStatus;
 use crate::reservation::ProtectedReservationTip;
+use crate::reservation::RecordedWorkHead;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReleaseRevalidationSubject;
 use crate::reservation::Reservation;
@@ -81,6 +83,7 @@ use crate::reservation::RetainedReservationSet;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
+use crate::worktree::HolderIdentityPresence;
 use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
@@ -731,7 +734,7 @@ fn checkpoint_operation(
     reservation: &Reservation,
 ) -> Result<ReleaseAppend, ReleaseRejection> {
     if release_repository_context.holder_worktree == HolderWorktree::Different {
-        return Err(ReleaseRejection::ForeignActiveReservation);
+        return absent_holder_checkpoint(release_repository_context, reservation);
     }
     let checkpoint_commits: ReservationCheckpointCommits = git::reservation_checkpoint_commits(
         release_repository_context.repository,
@@ -794,6 +797,75 @@ fn checkpoint_operation(
         reservation_id,
         protected_tip,
     ))
+}
+
+/// Checkpoint the recorded holder head only when the holder is absent and trunk contains its work.
+fn absent_holder_checkpoint(
+    context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+) -> Result<ReleaseAppend, ReleaseRejection> {
+    let RecordedWorkHead::Clean(head) = reservation.recorded_work_head() else {
+        return Err(ReleaseRejection::ForeignActiveReservation);
+    };
+    let ReservationJudgingBranch::RepositoryTrunk(trunk) = context.judging_branch else {
+        return Err(ReleaseRejection::ForeignActiveReservation);
+    };
+    let repository = context.repository;
+    let root = repository.repository_root();
+    let registry = WorktreeRegistry::read(repository)
+        .map_err(|_| ReleaseRejection::ForeignActiveReservation)?;
+    if !matches!(
+        registry.holder_identity_presence(reservation.actor().worktree),
+        HolderIdentityPresence::Absent
+    ) {
+        return Err(ReleaseRejection::ForeignActiveReservation);
+    }
+    let reject = |refusal| ReleaseRejection::Checkpoint {
+        target: trunk.clone(),
+        refusal,
+    };
+    let holder: &Path = reservation.worktree_root().as_ref();
+    if !matches!(holder.try_exists(), Ok(false)) {
+        return Err(reject(CheckpointEvidenceStep::WorktreeRegistry.refusal(
+            holder.display(),
+            "the old holder identity is absent but Git cannot confirm an unused path",
+        )));
+    }
+    let trunk_oid = reservation::current_trunk(&repository.object_reader(), trunk.short_name())
+        .map_err(ReleaseRejection::Git)?;
+    git::require_checkpoint_ancestry(root, head, &trunk_oid).map_err(reject)?;
+    if !matches!(
+        reservation
+            .claim_branch_at_target(root, &trunk_oid)
+            .map_err(ReleaseRejection::Git)?,
+        Reachability::Ancestor
+    ) {
+        return Err(reject(CheckpointEvidenceStep::TargetBranch.refusal(
+            trunk.reference(),
+            "the claim branch lacks proof of integration",
+        )));
+    }
+    let reservation_id = reservation.id();
+    let protected_tip = ProtectedReservationTip::from(head.clone());
+    let witness = IntegrationWitness::EvaluatedTrunk;
+    let mut append = integrated_release_operation(reservation_id, &protected_tip, &witness);
+    append.prerequisites.push(JournalOperation::Checkpoint {
+        reservation_id,
+        protected_tip,
+        trunk_snapshot: trunk_oid.clone(),
+    });
+    append
+        .prerequisites
+        .push(JournalOperation::EvidenceRevalidated {
+            reservation_id,
+            status: IntegrationEvidenceStatus::Integrated {
+                trunk_oid,
+                proof: IntegrationProof::ProtectedTipAncestor,
+                witness,
+            },
+            edit_blocking_status: EditBlockingStatus::Clear,
+        });
+    Ok(append)
 }
 
 fn outstanding_operation(

@@ -6704,19 +6704,47 @@ mod merge_extent {
         });
     }
 
+    fn claim_at_checkpoint<'journal>(
+        journal: &'journal [Value],
+        checkpoint: &str,
+    ) -> &'journal str {
+        let later_claim = journal
+            .iter()
+            .rev()
+            .find(|event| event["op"] == "claim")
+            .expect("find the later claim");
+        assert_eq!(later_claim["head_snapshot"]["head"], checkpoint);
+        later_claim["reservation_id"]
+            .as_str()
+            .expect("read the later reservation ID")
+    }
+
     fn assert_pending_edit_keeps_checkpoint(command: FirstObservation) {
         let (repo, id, checkpoint) = checkpoint_fixture(CHECKPOINT_WITH_EDIT_BEFORE_OVERLAP);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let journal = events(repo.root());
+        let later = claim_at_checkpoint(&journal, &checkpoint);
         if matches!(command, FirstObservation::Release) {
             let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
             succeed(&release);
             assert_eq!(json(&release)["payload"]["data"]["status"], "outstanding");
         }
         let observed = repo.board();
+        let earlier = snapshot(&observed, &id);
+        let owner = snapshot(&observed, later);
+        assert_eq!(earlier["lifecycle"]["stage"], "outstanding", "{observed}");
+        assert_eq!(owner["lifecycle"]["stage"], "active");
+        let extent = &earlier["merge_extent"];
+        assert_eq!(extent, &owner["merge_extent"]);
+        assert_eq!(extent["key"]["trunk"], checkpoint);
+        assert_ne!(extent["key"]["head"], checkpoint);
         assert_eq!(
-            snapshot(&observed, &id)["lifecycle"]["stage"],
-            "outstanding",
-            "{observed}"
+            extent["key"]["working_tree"],
+            serde_json::json!({"tracked_paths": [], "untracked_paths": []})
+        );
+        assert_eq!(
+            scope_paths(&extent["scopes"]),
+            BTreeSet::from(["phase.rs".to_owned()])
         );
         assert_eq!(
             GIT.stdout(
@@ -6803,15 +6831,7 @@ mod merge_extent {
         let (repo, id, checkpoint) = checkpoint_fixture(CHECKPOINT_BEFORE_DISJOINT_PHASE);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
         let journal = events(repo.root());
-        let later_claim = journal
-            .iter()
-            .rev()
-            .find(|event| event["op"] == "claim")
-            .expect("later claim should exist");
-        let later = later_claim["reservation_id"]
-            .as_str()
-            .expect("later claim should name its reservation");
-        assert_eq!(later_claim["head_snapshot"]["head"], checkpoint);
+        let later = claim_at_checkpoint(&journal, &checkpoint);
         if matches!(command, FirstObservation::Release) {
             let released = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
             succeed(&released);
