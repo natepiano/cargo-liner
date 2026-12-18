@@ -5654,6 +5654,17 @@ mod merge_extent {
     }
 
     #[test]
+    fn later_claim_ignores_work_already_on_trunk() {
+        let (repo, first, tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        commit(repo.root(), "trunk.rs", "work on main\n");
+        repo.git(&holder, &["merge", "--quiet", "--no-edit", "main"]);
+
+        let release = berth(&holder, &["release", &first, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &first, "checkpointed", &tip);
+    }
+
+    #[test]
     fn first_release_proves_two_later_claim_boundaries() {
         let (repo, first, tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
