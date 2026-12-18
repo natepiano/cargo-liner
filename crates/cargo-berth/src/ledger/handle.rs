@@ -1926,6 +1926,11 @@ impl Ledger {
         Ok(())
     }
 
+    pub(super) fn prepare_engine_checkpoint(&self) -> Result<(), LedgerError> {
+        self.prepare_journal(self.repository_identity()?, CheckpointPolicy::Required)?;
+        Ok(())
+    }
+
     fn prepare_journal(
         &self,
         repo_instance_id: RepoInstanceId,

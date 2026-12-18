@@ -868,6 +868,12 @@ impl Cli {
     /// Execute the parsed command and return its published process exit status.
     fn run(self) -> ExitCode {
         self.command.invocation().select_harness_session();
+        if !matches!(&self.command, Command::Init(args)
+            if matches!(args.initialization_request(), InitializationRequest::Initialize))
+            && let Ok(directory) = env::current_dir()
+        {
+            ledger::engine::prepare(&directory);
+        }
         let command = match self.command {
             Command::ReferenceTransaction(arguments) => {
                 return run_reference_transaction(arguments.phase, arguments.trunk_reference);
@@ -1999,6 +2005,7 @@ fn initialize_new_ledger(repository: &RepositorySnapshot) -> OutputEnvelope {
                 worktree_context.repository_root(),
                 &trunk_reference,
             );
+            ledger::engine::record_installation(&worktree_context, &hook_installations);
             let enrollment = match worktree::enroll_worktrees(
                 repository,
                 &repository_trunk,

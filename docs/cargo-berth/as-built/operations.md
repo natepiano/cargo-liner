@@ -214,21 +214,28 @@ wrapper allows the edit, leaves a pending marker whose `action` is `editing`,
 and the next journal write imports it. The engine honors the variable the same
 way when it is invoked directly.
 
+## Engine upgrades
+
+Install the new binary once. The installer needs no repository list.
+Each enrolled repository prepares itself on the first engine call after a version change.
+All worktrees share the result through the common Git directory.
+
+The engine prepares the replay checkpoint and refreshes both managed hooks before the gate timer starts.
+The first call can take longer than the gate deadline if it must replay the full journal.
+Other calls wait for that preparation.
+The engine preserves unmanaged hooks.
+If preparation or verification fails, the command continues under its usual rules.
+The next call retries the repair.
+
 ## Recovery
 
-`init` has four branches:
+Plain `init` and the recovery commands have these effects.
 
-- After installing the binary, run `cargo berth init` in each enrolled repository before the next gate.
-  This step can replay the full journal outside the gate deadline.
-  If `init` reports `ledger_unreadable` for the checkpoint, correct the reported problem and run `init` again.
-- Plain `cargo berth init` creates a missing ledger and main-worktree config,
-  ensures the configuration is excluded through the common Git `info/exclude`,
-  installs or refreshes each managed hook without replacing an unmanaged hook,
-  and enrolls existing worktree work as described under
-  [Worktree enrollment](#worktree-enrollment). A hook change alone needs no
-  `init`: the first ref transaction a managed `reference-transaction` hook from
-  an earlier build sends to `cargo-berth` replaces that hook with the current
-  one.
+- Plain `cargo berth init` creates the ledger and main worktree configuration if necessary.
+  It adds the configuration to the common Git `info/exclude` file.
+  It prepares the checkpoint and installs both managed hooks.
+  It preserves unmanaged hooks and enrolls existing work as described under
+  [Worktree enrollment](#worktree-enrollment).
 - `cargo berth init --repair-projection` rebuilds `reservations.json` from
   journal truth and deletes `replay-checkpoint.json`, so the journal replays
   from byte 0, and `journal-compaction-refused.json`, so the next transaction
