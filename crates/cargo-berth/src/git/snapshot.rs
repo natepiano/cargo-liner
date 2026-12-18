@@ -514,7 +514,7 @@ mod tests {
                 .map_err(|_| "ancestry")?
                 .is_empty()
         );
-        assert_eq!(reads, 1, "only the committed footprint needs history");
+        assert_eq!(reads, 0, "the merge base already establishes ancestry");
         Ok(())
     }
 

@@ -553,19 +553,30 @@ pub(super) struct UnmergedBranchPaths {
     pub(super) git_queries: u64,
 }
 
-/// Compare one enrollment pair in its own checkout. Git handles ancestry during the merge.
-/// The comparison releases the child immediately and retains no history for other pairs.
-pub(crate) fn enrollment_merge_paths(
-    root: &Path,
-    trunk: &GitObjectId,
-    head: &GitObjectId,
-) -> Result<Vec<ReservationScopePath>, GitError> {
-    if trunk == head {
-        return Ok(Vec::new());
+/// One checkout supplies all comparisons in a batch. Git checks ancestry during each merge.
+pub(crate) struct EnrollmentMerges<'root> {
+    root:    &'root Path,
+    session: BranchMergeSession,
+}
+
+impl<'root> EnrollmentMerges<'root> {
+    pub(crate) fn new(root: &'root Path) -> Self {
+        Self {
+            root,
+            session: BranchMergeSession::default(),
+        }
     }
-    Ok(BranchMergeSession::default()
-        .paths(root, trunk, head)?
-        .paths)
+
+    pub(crate) fn paths(
+        &mut self,
+        trunk: &GitObjectId,
+        head: &GitObjectId,
+    ) -> Result<Vec<ReservationScopePath>, GitError> {
+        if trunk == head {
+            return Ok(Vec::new());
+        }
+        Ok(self.session.paths(self.root, trunk, head)?.paths)
+    }
 }
 
 // Exercise the ancestry shortcut separately from the enrollment merge.

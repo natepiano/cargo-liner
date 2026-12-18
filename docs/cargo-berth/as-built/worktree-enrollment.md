@@ -33,15 +33,18 @@
    - `git::WorktreeOperation::observe` names a pending rebase, merge, cherry-pick, or revert in the administrative directory → `operation_in_progress`. Drift reads the same type and defers acquisition and incursions until the operation ends. A completed `--no-commit` cherry-pick or revert leaves no pending marker, so its dirty paths count as this worktree's edits.
    - HEAD via `git::head_object_id`, then `read_enrollment_target`: `ledger::resolve_claim_target` with `TargetSelectionRequest::AutomaticAcquisition` selects `branch.<name>.cargoBerthTarget`, else the repository trunk (always for a detached HEAD). The function `pin_unrecorded_targets` parses the trunk once before enrollment. An invalid trunk stops `init`. A setting naming the claimant's own branch or a branch that does not resolve falls back to the trunk and records `fallback: Some(TargetFallback { requested, reason })`. The target commit comes from `git::branch_object_id`. A `GitError::CommandFailed` here → `no_merge_base`; other errors → `git_failure`.
    - `git merge-base target head`, skipped when target and head are the same commit (a commit is its own merge base). Exit code `MERGE_BASE_NO_COMMON_ANCESTOR_EXIT_CODE` (1) → `no_merge_base`; any other failure → `git_failure`.
-   - Paths = `RepositorySnapshot::unmerged_branch_paths(root, target, head)` ∪ `drift::observe_merge_working_tree(root)` tracked ∪ untracked. The result becomes exact file scopes via `DeclaredReservationScopeSet::from_file_paths(..).into_exact_file_antichain(path_case)`. No paths → `FootprintObservation::Empty`, which is neither enrolled nor reported.
+   - Skip the merge if HEAD equals the merge base. Otherwise, include the paths from `EnrollmentMerges::paths`.
+   - Add the tracked and untracked changes from `drift::observe_merge_working_tree`. Convert the paths to exact file scopes. Skip empty footprints.
    - `git::head_attachment` gives `ClaimHeadSnapshot::Branch { full_ref, head }` or `Detached { head }`, and the display string (the full ref, or `detached at <sha>`).
    - Footprints are also observed for worktrees that already have history. Those are used only to compute the pairwise overlap checks below, and their observation failures are dropped silently.
+   - Before enrollment, `EnrollmentComparisons::observe` groups comparisons by checkout. Each pair must include at least one candidate.
+   - Up to four workers compare checkouts. The journal keeps the original enrollment order.
+   - Each checkout uses one `EnrollmentMerges` batch for all distinct opposing heads. Only the paths or the error survive the batch.
 5. **Enroll each `NeverReserved` footprint** (`enroll_candidate`):
    - Outside the lock:
      - Borrow the reservation facts through `Ledger::with_validated_reservation_facts`. The transaction can reuse the replay.
      - Call `ActingHeadContainment::observe_at_head` with the candidate's HEAD and target. Release the candidate's Git process and ancestry cache after this call.
      - Compute `mutual_remainders` for each other footprint. Each side contributes its merge paths against the other HEAD and its working tree paths.
-     - Use `enrollment_merge_paths` for each direction. Git checks ancestry during the merge. Each comparison releases its Git process before the next comparison.
      - Build the `CanonicalWorktreeRoot` and the purpose `Enroll existing work on <branch>`.
      - Generate a new `ReservationId` and `CoordinationRunId`.
    - `Ledger::transact(worktree_id, run, validate)` then does all of the following under the lock:
