@@ -32,7 +32,10 @@ use crate::board::RecordedOverlapAnswer;
 use crate::board::ReservationOrderingEdge;
 use crate::config::DefaultAnswer;
 use crate::config::InitializationState;
+use crate::constants::LIST_RESERVATIONS;
 use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
+use crate::constants::REVIEW_JOURNAL;
+use crate::constants::REVIEW_ORDER;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::drift::DriftEffect;
@@ -1507,7 +1510,7 @@ impl SequenceRejectionKind {
         first: ReservationId,
         then: ReservationId,
     ) -> (OutputStatus, BerthExit, String) {
-        match self {
+        let (status, exit, message) = match self {
             Self::Duplicate => (
                 OutputStatus::DuplicateOrderingEdge,
                 BerthExit::BlockedByOrdering,
@@ -1549,7 +1552,8 @@ impl SequenceRejectionKind {
                 BerthExit::UsageError,
                 format!("Reservations {first} and {then} recorded deferrals in both directions."),
             ),
-        }
+        };
+        (status, exit, format!("{message} {REVIEW_ORDER}"))
     }
 }
 
@@ -1873,7 +1877,9 @@ pub(crate) enum CoordinationRunMarkerRetirement {
 }
 
 fn ordering_cycle_message(cycle: &OrderingCycle) -> String {
-    format!("The requested ordering would create cycle {cycle}. No ordering was recorded.")
+    format!(
+        "The requested ordering would create cycle {cycle}. No ordering was recorded. {REVIEW_ORDER}"
+    )
 }
 
 fn ordering_refusal_presentation(message: &str) -> EnvelopePresentation {
@@ -1966,7 +1972,9 @@ impl OutputEnvelope {
             exit_code:                 BerthExit::UsageError,
             reservations:              vec![reservation_id],
             blocked_by:                Vec::new(),
-            message:                   format!("Reservation {reservation_id} does not exist."),
+            message:                   format!(
+                "Reservation {reservation_id} does not exist. {LIST_RESERVATIONS}"
+            ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::Reservation(
                 ReservationLifecycleQueryPayload::Rejected(rejection),
@@ -2309,10 +2317,15 @@ impl OutputEnvelope {
     pub(crate) fn transaction_error(verb: CommandVerb, error: &LedgerTransactionError) -> Self {
         match error {
             LedgerTransactionError::ProposedOrderingCycle(..) => {
-                Self::ordering_refusal(verb, error.to_string())
+                Self::ordering_refusal(verb, format!("{error}. {REVIEW_ORDER}"))
             },
             LedgerTransactionError::LedgerUnreadable(error) => Self::ledger_error(verb, error),
-            LedgerTransactionError::LockContention(_) => Self::contention(verb, &error.to_string()),
+            LedgerTransactionError::LockContention(_) => Self::contention(
+                verb,
+                &format!(
+                    "{error} After the lock clears, run `cargo-berth board --json` to check the ledger."
+                ),
+            ),
             LedgerTransactionError::CorrectableInput(error) => {
                 Self::invalid_input(verb, &error.to_string())
             },
@@ -2325,7 +2338,7 @@ impl OutputEnvelope {
     /// Build a ledger-unreadable response without adding a new process outcome.
     pub(crate) fn ledger_unreadable(
         command_verb: CommandVerb,
-        error: &dyn std::error::Error,
+        error: &(dyn std::error::Error + 'static),
     ) -> Self {
         Self::ledger_unreadable_stated_as(command_verb, error, LedgerReadFailureAudience::All)
     }
@@ -2338,10 +2351,23 @@ impl OutputEnvelope {
     /// puts a sentence in front of a user who did not ask a question.
     fn ledger_unreadable_stated_as(
         command_verb: CommandVerb,
-        error: &dyn std::error::Error,
+        error: &(dyn std::error::Error + 'static),
         audience: LedgerReadFailureAudience,
     ) -> Self {
-        let message = format!("cargo-berth {} failed. {error}", command_verb.as_str());
+        let mut message = format!("cargo-berth {} failed. {error}", command_verb.as_str());
+        let recovery = error.downcast_ref::<LedgerError>().and_then(LedgerError::recovery).unwrap_or_else(|| match command_verb {
+            _ if error.is::<crate::git::GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
+            CommandVerb::Init if error.is::<crate::ledger::JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
+            CommandVerb::Init => "Restore access to the ledger. Run `cargo-berth init`.",
+            CommandVerb::Integrate => "Check the target and repair missing Git objects. Run `git fsck --full`.",
+            _ => "Check the repository and ledger with `cargo-berth board --json`.",
+        });
+        if !recovery.is_empty() {
+            if !message.ends_with('.') {
+                message.push('.');
+            }
+            let _ = write!(message, " {recovery}");
+        }
         let presentation = match audience {
             LedgerReadFailureAudience::All => hook_facing_presentation(
                 command_verb,
@@ -2373,7 +2399,10 @@ impl OutputEnvelope {
         path: &Path,
         error: &ReservationReplayError,
     ) -> Self {
-        let message = format!("reservation replay failed for {}: {error}", path.display());
+        let message = format!(
+            "reservation replay failed for {}: {error}. {REVIEW_JOURNAL}",
+            path.display()
+        );
         let mut output_envelope = Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -2408,7 +2437,7 @@ impl OutputEnvelope {
             reservations:              Vec::new(),
             blocked_by:                Vec::new(),
             message:                   format!(
-                "forced-integration permit replay failed for {}: {error}",
+                "forced-integration permit replay failed for {}: {error}. {REVIEW_JOURNAL}",
                 path.display()
             ),
             presentation:              EnvelopePresentation::NotProvided,
@@ -2797,7 +2826,7 @@ impl OutputEnvelope {
     /// Build a typed rejection when no additional live reservation is permitted.
     pub(crate) fn reservation_limit_reached(maximum: u32, directory: &Path) -> Self {
         let message = format!(
-            "Cannot claim at {}. The repository has reached its limit of {maximum} live reservations.",
+            "Cannot claim at {}. The repository has reached its limit of {maximum} live reservations. {REVIEW_ORDER}",
             directory.display()
         );
         let presentation = engine_result_presentation(&message, &message);
@@ -2812,7 +2841,7 @@ impl OutputEnvelope {
     /// Report the same reservation limit under the check command's typed payload.
     pub(crate) fn check_reservation_limit_reached(maximum: u32, journal: &Path) -> Self {
         let message = format!(
-            "Cannot reserve paths during check. The journal at {} has reached the limit of {maximum} live reservations.",
+            "Cannot reserve paths during check. The journal at {} has reached the limit of {maximum} live reservations. {REVIEW_ORDER}",
             journal.display()
         );
         let presentation = engine_result_presentation(CHECK_REJECTED_REQUEST_SUMMARY, &message);
@@ -2889,7 +2918,7 @@ impl OutputEnvelope {
     /// Build a typed claim rejection when no additional ordering edge is permitted.
     pub(crate) fn claim_ordering_edge_limit_reached(maximum: u32, directory: &Path) -> Self {
         let message = format!(
-            "Cannot record the claim answer at {}. Its edges would exceed the limit of {maximum} ordering edges.",
+            "Cannot record the claim answer at {}. Its edges would exceed the limit of {maximum} ordering edges. {REVIEW_ORDER}",
             directory.display()
         );
         let presentation = engine_result_presentation(&message, &message);
@@ -3308,6 +3337,24 @@ impl OutputEnvelope {
 
     /// Build a caller-correctable request rejection.
     pub(crate) fn invalid_input(command_verb: CommandVerb, diagnostic: &str) -> Self {
+        let diagnostic = diagnostic.trim_end_matches('.');
+        let message = match command_verb {
+            CommandVerb::Board
+            | CommandVerb::Drift
+            | CommandVerb::Renew
+            | CommandVerb::Retarget => format!("{diagnostic}. {LIST_RESERVATIONS}"),
+            CommandVerb::Init => format!(
+                "{diagnostic}. Correct the configured trunk in berth.toml. Run `cargo-berth init`."
+            ),
+            _ => format!(
+                "{diagnostic}. Run `cargo-berth {} --help` to check the arguments.",
+                command_verb.as_str()
+            ),
+        };
+        Self::invalid_with_recovery(command_verb, &message)
+    }
+
+    pub(crate) fn invalid_with_recovery(command_verb: CommandVerb, diagnostic: &str) -> Self {
         Self {
             output_contract_version:   OUTPUT_CONTRACT_VERSION,
             maintenance_notice:        MaintenanceNotice::None,
@@ -6545,7 +6592,9 @@ mod tests {
 
         assert_eq!(unreadable.status, OutputStatus::LedgerUnreadable);
         assert_eq!(unreadable.presentation, EnvelopePresentation::NotProvided);
-        assert!(unreadable.message.ends_with(&malformed.to_string()));
+        assert!(unreadable.message.ends_with(
+            "Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`."
+        ));
         assert!(
             unreadable
                 .message

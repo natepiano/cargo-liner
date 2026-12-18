@@ -1054,7 +1054,11 @@ mod tests {
             CommandVerb::Integrate,
         ] {
             let output = OutputEnvelope::invalid_input(verb, &reason);
-            assert_eq!(serde_json::to_value(output)?["message"], expected);
+            assert!(output.render_text().starts_with(expected));
+            assert_eq!(
+                serde_json::to_value(&output)?["message"],
+                output.render_text()
+            );
         }
         let error = || ConfigError::InvalidTrunk(reason.clone());
         let ledger = LedgerError::Config(error());
@@ -1065,13 +1069,17 @@ mod tests {
             let output = OutputEnvelope::ledger_error(verb, &ledger);
             assert_eq!(
                 serde_json::to_value(output)?["message"],
-                format!("cargo-berth {name} failed. {expected}")
+                format!(
+                    "cargo-berth {name} failed. {expected}. Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`."
+                )
             );
         }
         let output = ReconcileError::Config(error()).into_output(CommandVerb::Board);
         assert_eq!(
             serde_json::to_value(output)?["message"],
-            format!("cargo-berth board failed. {expected}")
+            format!(
+                "cargo-berth board failed. {expected}. Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`."
+            )
         );
         let gate = GateError::invalid_trunk(reason);
         assert_eq!(gate.to_string(), expected);

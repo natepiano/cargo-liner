@@ -542,7 +542,7 @@ fn a_rejected_request_states_the_engine_message() -> TestResult {
         &output,
         RESERVATION_LIMIT_SUMMARY,
         &format!(
-            "Cannot reserve paths during check. The journal at {} has reached the limit of 0 live reservations.",
+            "Cannot reserve paths during check. The journal at {} has reached the limit of 0 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order.",
             journal.display()
         ),
         "reservation limit refusal",

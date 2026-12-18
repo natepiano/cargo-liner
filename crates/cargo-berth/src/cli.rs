@@ -904,7 +904,11 @@ impl CliInvocation {
             Self::Command(cli) => (*cli).run(),
             Self::Usage(error) => {
                 let berth_exit = exit_for_parser_error(&error);
-                if let Err(print_error) = error.print() {
+                if matches!(berth_exit, BerthExit::UsageError) {
+                    eprintln!(
+                        "{error}Run `cargo-berth --help` to check the command and arguments."
+                    );
+                } else if let Err(print_error) = error.print() {
                     eprintln!("{BINARY_NAME}: {print_error}");
                 }
                 berth_exit.into()

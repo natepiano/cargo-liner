@@ -12,6 +12,7 @@ use super::lock;
 use super::lock::MutationLockError;
 use super::projection::ProjectionError;
 use crate::config::ConfigError;
+use crate::constants::REVIEW_JOURNAL;
 use crate::edge::EdgeReplayError;
 use crate::git::GitError;
 use crate::ids::InvalidUuidV7;
@@ -189,6 +190,49 @@ pub(crate) fn current_directory() -> Result<PathBuf, LedgerError> {
 }
 
 impl LedgerError {
+    pub(crate) fn recovery(&self) -> Option<&'static str> {
+        match self {
+            Self::NotInitialized(_) | Self::Projection(ProjectionError::CacheAhead(_)) => Some(""),
+            Self::Io(error) if error.path.is_none() => {
+                Some("Enter an accessible worktree. Run `git status`.")
+            },
+            Self::RepositoryNotFound(_) => Some("Enter the repository worktree. Run `git status`."),
+            Self::InvalidGitDirectoryFile(_)
+            | Self::InvalidCommonDirectoryFile(_)
+            | Self::AdministrativeDirectoryOutsideCommonGitDirectory { .. }
+            | Self::NonUtf8GitPath(_)
+            | Self::InvalidAdministrativeLocator(..)
+            | Self::InvalidCanonicalWorktreeRoot(_)
+            | Self::WorktreeHolderUnverified { .. }
+            | Self::WorktreeIdentityMismatch { .. } => {
+                Some("Check the worktree registration with `git worktree list --porcelain`.")
+            },
+            Self::Config(_) | Self::InvalidRepositoryTrunk(_) => Some(
+                "Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`.",
+            ),
+            Self::Projection(ProjectionError::Io(_)) => None,
+            Self::Projection(_) => Some(
+                "Verify the journal first. Run `cargo-berth init --repair-projection` to rebuild the projection.",
+            ),
+            Self::ReservationReplay(..) | Self::OrderingReplay(..) => Some(REVIEW_JOURNAL),
+            Self::Journal(_)
+            | Self::JournalEncoding(..)
+            | Self::InvalidProposedRecord(..)
+            | Self::JournalSizeUnrepresentable(_) => Some(
+                "Preserve journal.ndjson. Verify the journal with a compatible cargo-berth version. Run `cargo-berth board --json`.",
+            ),
+            Self::MutationLock(_) => Some(
+                "Restore access to the lock file. Run `cargo-berth board --json` after the lock clears.",
+            ),
+            Self::InvalidRepoInstanceId(..)
+            | Self::InvalidWorktreeId(..)
+            | Self::RepositoryIdentityMismatch { .. } => Some(
+                "Restore the original identity file from backup. Run `cargo-berth board --json`.",
+            ),
+            _ => None,
+        }
+    }
+
     pub(crate) fn current_directory(source: std::io::Error) -> Self {
         Self::Io(FileOperationError {
             operation: "resolve the current directory".to_owned(),

@@ -733,7 +733,7 @@ impl Display for SessionWorktreeMismatchRejection {
                 root: Some(root),
             } => write!(
                 formatter,
-                "This session works under the work name of {}. The step belongs to the work in {root} for reservation {reservation_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. ",
+                "This session works under the work name of {}. The step belongs to the work in {root} for reservation {reservation_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. ",
                 self.holding_root,
             ),
             MismatchRetry::NamedReservation {
@@ -745,7 +745,7 @@ impl Display for SessionWorktreeMismatchRejection {
             ),
             MismatchRetry::Git => write!(
                 formatter,
-                "This session works under the work name of {}. The step belongs to the work in {}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. ",
+                "This session works under the work name of {}. The step belongs to the work in {}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. ",
                 self.holding_root, self.issuing_root,
             ),
             MismatchRetry::HoldingFolder => {
