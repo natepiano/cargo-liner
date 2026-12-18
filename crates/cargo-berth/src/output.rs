@@ -32,7 +32,10 @@ use crate::board::RecordedOverlapAnswer;
 use crate::board::ReservationOrderingEdge;
 use crate::config::DefaultAnswer;
 use crate::config::InitializationState;
+use crate::constants::LIST_RESERVATIONS;
 use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
+use crate::constants::REVIEW_JOURNAL;
+use crate::constants::REVIEW_ORDER;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::drift::DriftEffect;
@@ -54,6 +57,7 @@ use crate::edge::OrderingCycle;
 use crate::edge::OrderingEdge;
 use crate::edge::UnintegratedPredecessorEvidence;
 use crate::exit::BerthExit;
+use crate::gate::GateError;
 use crate::gate::IntegrationViolation;
 use crate::gate::install::ActiveManagedHookInstallation;
 use crate::gate::install::ManagedHookActivationOutcome;
@@ -61,6 +65,7 @@ use crate::gate::install::ManagedHookInstallation;
 use crate::gate::permit::ForcedIntegrationPermitReplayError;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::DeferredMaintenance;
+use crate::git::GitError;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::EventId;
@@ -80,6 +85,7 @@ use crate::ledger::ForeignReservationIdSet;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalCompaction;
+use crate::ledger::JournalCompactionError;
 use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerInitialization;
@@ -142,8 +148,6 @@ const LEDGER_LOCK_DEADLINE_CONDITION: &str = "cargo-berth exhausted its ledger-l
 /// The summary a drift response states when it could not settle which reservation to compare.
 const DRIFT_SELECTION_SUMMARY: &str =
     "cargo-berth could not select or validate the drift reservation.";
-/// The command a rejected drift selection tells the reader to run by hand.
-const DRIFT_SELECTION_RECOVERY: &str = "Run `cargo-berth drift --reservation <id> --json` by hand.";
 /// The command an unreadable board ledger tells the reader to run once it is repaired.
 const BOARD_LEDGER_RECOVERY: &str =
     "Run `cargo-berth board --json` again after repairing the ledger.";
@@ -1507,7 +1511,7 @@ impl SequenceRejectionKind {
         first: ReservationId,
         then: ReservationId,
     ) -> (OutputStatus, BerthExit, String) {
-        match self {
+        let (status, exit, message) = match self {
             Self::Duplicate => (
                 OutputStatus::DuplicateOrderingEdge,
                 BerthExit::BlockedByOrdering,
@@ -1549,7 +1553,8 @@ impl SequenceRejectionKind {
                 BerthExit::UsageError,
                 format!("Reservations {first} and {then} recorded deferrals in both directions."),
             ),
-        }
+        };
+        (status, exit, format!("{message} {REVIEW_ORDER}"))
     }
 }
 
@@ -1873,7 +1878,9 @@ pub(crate) enum CoordinationRunMarkerRetirement {
 }
 
 fn ordering_cycle_message(cycle: &OrderingCycle) -> String {
-    format!("The requested ordering would create cycle {cycle}. No ordering was recorded.")
+    format!(
+        "The requested ordering would create cycle {cycle}. No ordering was recorded. {REVIEW_ORDER}"
+    )
 }
 
 fn ordering_refusal_presentation(message: &str) -> EnvelopePresentation {
@@ -1966,7 +1973,9 @@ impl OutputEnvelope {
             exit_code:                 BerthExit::UsageError,
             reservations:              vec![reservation_id],
             blocked_by:                Vec::new(),
-            message:                   format!("Reservation {reservation_id} does not exist."),
+            message:                   format!(
+                "Reservation {reservation_id} does not exist. {LIST_RESERVATIONS}"
+            ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::Reservation(
                 ReservationLifecycleQueryPayload::Rejected(rejection),
@@ -2309,10 +2318,15 @@ impl OutputEnvelope {
     pub(crate) fn transaction_error(verb: CommandVerb, error: &LedgerTransactionError) -> Self {
         match error {
             LedgerTransactionError::ProposedOrderingCycle(..) => {
-                Self::ordering_refusal(verb, error.to_string())
+                Self::ordering_refusal(verb, format!("{error}. {REVIEW_ORDER}"))
             },
             LedgerTransactionError::LedgerUnreadable(error) => Self::ledger_error(verb, error),
-            LedgerTransactionError::LockContention(_) => Self::contention(verb, &error.to_string()),
+            LedgerTransactionError::LockContention(_) => Self::contention(
+                verb,
+                &format!(
+                    "{error} After the lock clears, run `cargo-berth board --json` to check the ledger."
+                ),
+            ),
             LedgerTransactionError::CorrectableInput(error) => {
                 Self::invalid_input(verb, &error.to_string())
             },
@@ -2325,7 +2339,7 @@ impl OutputEnvelope {
     /// Build a ledger-unreadable response without adding a new process outcome.
     pub(crate) fn ledger_unreadable(
         command_verb: CommandVerb,
-        error: &dyn std::error::Error,
+        error: &(dyn std::error::Error + 'static),
     ) -> Self {
         Self::ledger_unreadable_stated_as(command_verb, error, LedgerReadFailureAudience::All)
     }
@@ -2338,10 +2352,27 @@ impl OutputEnvelope {
     /// puts a sentence in front of a user who did not ask a question.
     fn ledger_unreadable_stated_as(
         command_verb: CommandVerb,
-        error: &dyn std::error::Error,
+        error: &(dyn std::error::Error + 'static),
         audience: LedgerReadFailureAudience,
     ) -> Self {
-        let message = format!("cargo-berth {} failed. {error}", command_verb.as_str());
+        let mut message = format!("cargo-berth {} failed. {error}", command_verb.as_str());
+        let recovery = error
+            .downcast_ref::<LedgerError>()
+            .and_then(LedgerError::recovery)
+            .or_else(|| error.downcast_ref::<GateError>().map(GateError::recovery))
+            .unwrap_or_else(|| match command_verb {
+                CommandVerb::Init if error.is::<GitError>() => "Restore access to Git. Run `git worktree list`.",
+                _ if error.is::<GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
+                CommandVerb::Init if error.is::<JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
+                CommandVerb::Init => "Restore access to the ledger. Run `cargo-berth init`.",
+                _ => "Check the repository and ledger with `cargo-berth board --json`.",
+            });
+        if !recovery.is_empty() {
+            if !message.ends_with('.') {
+                message.push('.');
+            }
+            let _ = write!(message, " {recovery}");
+        }
         let presentation = match audience {
             LedgerReadFailureAudience::All => hook_facing_presentation(
                 command_verb,
@@ -2373,7 +2404,10 @@ impl OutputEnvelope {
         path: &Path,
         error: &ReservationReplayError,
     ) -> Self {
-        let message = format!("reservation replay failed for {}: {error}", path.display());
+        let message = format!(
+            "reservation replay failed for {}: {error}. {REVIEW_JOURNAL}",
+            path.display()
+        );
         let mut output_envelope = Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -2408,7 +2442,7 @@ impl OutputEnvelope {
             reservations:              Vec::new(),
             blocked_by:                Vec::new(),
             message:                   format!(
-                "forced-integration permit replay failed for {}: {error}",
+                "forced-integration permit replay failed for {}: {error}. {REVIEW_JOURNAL}",
                 path.display()
             ),
             presentation:              EnvelopePresentation::NotProvided,
@@ -2506,9 +2540,11 @@ impl OutputEnvelope {
 
     /// Refuse a claim whose selected reservation already declares every requested scope.
     pub(crate) fn claim_scopes_already_held(id: ReservationId) -> Self {
-        let mut output = Self::invalid_input(
+        let mut output = Self::invalid_with_recovery(
             CommandVerb::Claim,
-            &format!("Reservation {id} already holds every requested scope. No scope was added."),
+            &format!(
+                "Reservation {id} already holds every requested scope. No scope was added. Run `cargo-berth board --reservation {id} --json` to check its scopes."
+            ),
         );
         output.status = OutputStatus::ScopeAcquisitionRefused;
         output.reservations = vec![id];
@@ -2797,7 +2833,7 @@ impl OutputEnvelope {
     /// Build a typed rejection when no additional live reservation is permitted.
     pub(crate) fn reservation_limit_reached(maximum: u32, directory: &Path) -> Self {
         let message = format!(
-            "Cannot claim at {}. The repository has reached its limit of {maximum} live reservations.",
+            "Cannot claim at {}. The repository has reached its limit of {maximum} live reservations. {REVIEW_ORDER}",
             directory.display()
         );
         let presentation = engine_result_presentation(&message, &message);
@@ -2812,7 +2848,7 @@ impl OutputEnvelope {
     /// Report the same reservation limit under the check command's typed payload.
     pub(crate) fn check_reservation_limit_reached(maximum: u32, journal: &Path) -> Self {
         let message = format!(
-            "Cannot reserve paths during check. The journal at {} has reached the limit of {maximum} live reservations.",
+            "Cannot reserve paths during check. The journal at {} has reached the limit of {maximum} live reservations. {REVIEW_ORDER}",
             journal.display()
         );
         let presentation = engine_result_presentation(CHECK_REJECTED_REQUEST_SUMMARY, &message);
@@ -2846,7 +2882,10 @@ impl OutputEnvelope {
     }
 
     /// Build a claim rejection naming each live edge the sequence answer contradicts.
-    pub(crate) fn claim_contradicts_live_ordering(contradicted: Vec<ContradictedOrdering>) -> Self {
+    pub(crate) fn claim_contradicts_live_ordering(
+        contradicted: Vec<ContradictedOrdering>,
+        command: &str,
+    ) -> Self {
         let mut blocked_by = Vec::<ReservationId>::new();
         for contradicted_ordering in &contradicted {
             if !blocked_by.contains(&contradicted_ordering.reservation_id) {
@@ -2866,7 +2905,7 @@ impl OutputEnvelope {
             .collect::<Vec<_>>()
             .join("; ");
         let message = format!(
-            "This answer orders the opposite way to a live ordering edge this run already recorded in this worktree: {edges}. Re-run the claim with --replace to overturn the earlier order."
+            "This answer orders the opposite way to a live ordering edge this run already recorded in this worktree: {edges}. To replace the earlier order, run `{command}`."
         );
         let presentation = engine_result_presentation(&message, &message);
         Self {
@@ -2889,7 +2928,7 @@ impl OutputEnvelope {
     /// Build a typed claim rejection when no additional ordering edge is permitted.
     pub(crate) fn claim_ordering_edge_limit_reached(maximum: u32, directory: &Path) -> Self {
         let message = format!(
-            "Cannot record the claim answer at {}. Its edges would exceed the limit of {maximum} ordering edges.",
+            "Cannot record the claim answer at {}. Its edges would exceed the limit of {maximum} ordering edges. {REVIEW_ORDER}",
             directory.display()
         );
         let presentation = engine_result_presentation(&message, &message);
@@ -3091,7 +3130,7 @@ impl OutputEnvelope {
             .iter()
             .map(|conflict| conflict.reservation_id)
             .collect();
-        let message = blocked_message(&conflicts);
+        let message = blocked_message(&conflicts, approver.as_ref());
         let refusal_detail = blocked_claim_refusal_detail(&conflicts, approver.as_ref());
         let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
         Self {
@@ -3284,7 +3323,7 @@ impl OutputEnvelope {
             .iter()
             .map(|conflict| conflict.reservation_id)
             .collect();
-        let message = blocked_message(&conflicts);
+        let message = blocked_message(&conflicts, approver.as_ref());
         let refusal_detail = blocked_edit_refusal_detail(&scopes, &conflicts, approver.as_ref());
         let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
         Self {
@@ -3308,6 +3347,24 @@ impl OutputEnvelope {
 
     /// Build a caller-correctable request rejection.
     pub(crate) fn invalid_input(command_verb: CommandVerb, diagnostic: &str) -> Self {
+        let diagnostic = diagnostic.trim_end_matches('.');
+        let message = match command_verb {
+            CommandVerb::Board
+            | CommandVerb::Drift
+            | CommandVerb::Renew
+            | CommandVerb::Retarget => format!("{diagnostic}. {LIST_RESERVATIONS}"),
+            CommandVerb::Init => format!(
+                "{diagnostic}. Correct the configured trunk in berth.toml. Run `cargo-berth init`."
+            ),
+            _ => format!(
+                "{diagnostic}. Run `cargo-berth {} --help` to check the arguments.",
+                command_verb.as_str()
+            ),
+        };
+        Self::invalid_with_recovery(command_verb, &message)
+    }
+
+    pub(crate) fn invalid_with_recovery(command_verb: CommandVerb, diagnostic: &str) -> Self {
         Self {
             output_contract_version:   OUTPUT_CONTRACT_VERSION,
             maintenance_notice:        MaintenanceNotice::None,
@@ -3331,6 +3388,18 @@ impl OutputEnvelope {
         mut self,
         findings: Vec<CheckpointOwnershipFinding>,
     ) -> Self {
+        for finding in &findings {
+            if let CheckpointOwnershipFinding::Path(path) = finding
+                && !matches!(path.check, CheckpointOwnershipCheck::LaterClaimSuffix)
+            {
+                let _ = write!(
+                    self.message,
+                    " For {:?}, review ownership before you run `{}`.",
+                    path.path.as_str(),
+                    path.command
+                );
+            }
+        }
         self.payload.checkpoint_ownership = findings;
         self
     }
@@ -3424,7 +3493,7 @@ impl OutputEnvelope {
         marker: CoordinationRunMarkerRetirement,
     ) -> Self {
         let message = format!(
-            "Reservation {reservation_id} remains outstanding; pending paths: {}.",
+            "Reservation {reservation_id} remains outstanding; pending paths: {}. Integrate the pending changes. Run `cargo-berth release {reservation_id}`.",
             pending_paths
                 .iter()
                 .map(ToString::to_string)
@@ -3446,7 +3515,7 @@ impl OutputEnvelope {
         target: IntegrationTarget,
     ) -> Self {
         let message = format!(
-            "Target {} is uncovered; reservation {reservation_id} remains outstanding.",
+            "Target {} is uncovered; reservation {reservation_id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {reservation_id}`.",
             target.short_name()
         );
         Self::released_with_message(
@@ -3493,10 +3562,12 @@ impl OutputEnvelope {
         marker: CoordinationRunMarkerRetirement,
     ) -> Self {
         let message = if pending_paths.is_empty() {
-            format!("Reservation {reservation_id} now retains protected tip {protected_tip}.")
+            format!(
+                "Reservation {reservation_id} now retains protected tip {protected_tip}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+            )
         } else {
             format!(
-                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}.",
+                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
                 pending_paths
                     .iter()
                     .map(ToString::to_string)
@@ -3520,19 +3591,22 @@ impl OutputEnvelope {
         reservation_id: ReservationId,
         evidence: IntegrationEvidenceStatus,
         marker: CoordinationRunMarkerRetirement,
+        target: &IntegrationTarget,
+        protected_tip: &ProtectedReservationTip,
     ) -> Self {
+        let target = target.reference();
         let message = match &evidence {
             IntegrationEvidenceStatus::NotIntegrated => format!(
-                "Reservation {reservation_id} remains outstanding; its protected tip is not in its integration target."
+                "Reservation {reservation_id} remains outstanding; its protected tip {protected_tip} is absent from {target}. Run `cargo-berth integrate {reservation_id}`."
             ),
             IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
                 "Reservation {reservation_id} has integration evidence in integration target commit {trunk_oid}."
             ),
             IntegrationEvidenceStatus::TrunkRewritten => format!(
-                "Reservation {reservation_id} is blocking again because its integration target no longer contains its verified evidence."
+                "Reservation {reservation_id} is blocking again because {target} no longer contains protected tip {protected_tip}. Restore the tip on the target. Run `cargo-berth release {reservation_id}`."
             ),
             IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} is blocking because git could not resolve its integration evidence."
+                "Reservation {reservation_id} is blocking because Git cannot verify protected tip {protected_tip} against {target}. Restore the missing Git objects. Run `cargo-berth release {reservation_id}`."
             ),
         };
         Self::released_with_message(
@@ -3570,7 +3644,7 @@ impl OutputEnvelope {
                 BerthExit::BlockedByOrdering,
             );
         }
-        Self::release_evidence_revalidated(reservation_id, evidence, marker)
+        Self::release_evidence_revalidated(reservation_id, evidence, marker, target, protected_tip)
     }
 
     pub(crate) fn release_already_settled(
@@ -3596,10 +3670,25 @@ impl OutputEnvelope {
                     release_outcome(&disposition)
                 ),
             ),
+            (IntegrationEvidenceStatus::ObjectUnknown, None) => {
+                let commit = match disposition.revalidation_subject() {
+                    ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
+                    ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None => {
+                        protected_tip.as_ref()
+                    },
+                };
+                (
+                    BerthExit::Clear,
+                    format!(
+                        "Reservation {reservation_id} was already released. Git cannot verify commit {commit} against {}. Restore the missing Git objects. Run `cargo-berth release {reservation_id}`.",
+                        target.reference()
+                    ),
+                )
+            },
             (_, None) => (
                 BerthExit::Clear,
                 format!(
-                    "Reservation {reservation_id} was already released. {}. This release changed nothing.",
+                    "Reservation {reservation_id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the disposition.",
                     release_outcome(&disposition)
                 ),
             ),
@@ -3683,7 +3772,7 @@ impl OutputEnvelope {
     ) -> Self {
         let message = message_with_session_mapping_publication(
             format!(
-                "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}."
+                "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
             ),
             &session_mapping_publication,
         );
@@ -3709,7 +3798,7 @@ impl OutputEnvelope {
         cause: &PendingPathsUnavailableCause,
     ) -> Self {
         let message = format!(
-            "Reservation {reservation_id} now retains protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}."
+            "Reservation {reservation_id} now retains protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
         );
         Self::released_with_message(
             ReleasePayload::ResnapshottedPendingPathsUnavailable {
@@ -3834,7 +3923,7 @@ impl OutputEnvelope {
         resolved_at: RecordedAt,
     ) -> Self {
         let message = format!(
-            "Incursion incident {incident_id} was already resolved by worktree {resolving_worktree_id} in coordination run {resolving_coordination_run_id}, event {resolution_event_id} at {resolved_at}."
+            "Incursion incident {incident_id} was already resolved by worktree {resolving_worktree_id} in coordination run {resolving_coordination_run_id}, event {resolution_event_id} at {resolved_at}. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the resolution."
         );
         let presentation = engine_result_presentation(
             "cargo-berth rejected a duplicate incursion resolution.",
@@ -4534,7 +4623,10 @@ const fn default_answer_preface(default_answer: DefaultAnswer) -> &'static str {
     }
 }
 
-fn blocked_message(conflicts: &[ReservationConflict]) -> String {
+fn blocked_message(
+    conflicts: &[ReservationConflict],
+    approver: Option<&OverlapApprover>,
+) -> String {
     let mut message = overlap_holder_description(conflicts);
     match first_touch_disposition_description(conflicts) {
         FirstTouchHolderRecoveryDescription::NotApplicable => {},
@@ -4543,6 +4635,11 @@ fn blocked_message(conflicts: &[ReservationConflict]) -> String {
             message.push_str(&disposition);
         },
     }
+    let _ = write!(
+        message,
+        " Run `cargo-berth board --json` to inspect the holders.\n\n{}",
+        blocked_edit_answer_guidance(conflicts, approver)
+    );
     message
 }
 
@@ -4784,11 +4881,9 @@ fn drift_presentation(condition: &HookFacingCondition<'_>) -> EnvelopePresentati
             ),
         )
         .into(),
-        HookFacingCondition::InvalidInput { diagnostic } => presentation::engine_message_block(
-            DRIFT_SELECTION_SUMMARY,
-            &format!("{diagnostic} {DRIFT_SELECTION_RECOVERY}"),
-        )
-        .into(),
+        HookFacingCondition::InvalidInput { diagnostic } => {
+            presentation::engine_message_block(DRIFT_SELECTION_SUMMARY, diagnostic).into()
+        },
     }
 }
 
@@ -5071,10 +5166,12 @@ fn checkpoint_release_message(
     session_mapping_publication: &SessionIdentityMappingPublication,
 ) -> String {
     let checkpoint = if pending_paths.is_empty() {
-        format!("Reservation {reservation_id} is outstanding at protected tip {protected_tip}.")
+        format!(
+            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+        )
     } else {
         format!(
-            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths: {}.",
+            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths: {}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
             pending_paths
                 .iter()
                 .map(ToString::to_string)
@@ -5270,7 +5367,7 @@ fn drift_effect_message(report: &DriftReport) -> String {
                 } => {
                     let _ = write!(
                         message,
-                        "Reservation {reservation_id} could not widen to {} because foreign reservation(s) {} acquired an edit-blocking overlap. Stop and resolve the collision.",
+                        "Reservation {reservation_id} could not widen to {} because foreign reservation(s) {} acquired an edit-blocking overlap. Stop and resolve the collision. Run `cargo-berth board --json` to identify the holders. Run `cargo-berth drift --reservation {reservation_id}` after resolution.",
                         paths
                             .as_slice()
                             .iter()
@@ -5559,7 +5656,7 @@ fn drift_path_attribution_message(attribution: &DriftPathAttributionOutcome) -> 
             protection,
         } => {
             let incursion = format!(
-                "Post-write detection found changed paths {} inside foreign reservations {}. The write already happened; stop and resolve the incursion before making more changes.",
+                "Post-write detection found changed paths {} inside foreign reservations {}. The write already happened; stop and resolve the incursion before making more changes. Run `cargo-berth board --json` to identify the affected reservations.",
                 paths
                     .as_slice()
                     .iter()
@@ -5730,7 +5827,7 @@ fn integration_hold_message(
                         },
                 } => match ordering_target {
                     EdgeOrderingTarget::CrossTarget { predecessor, trunk } => format!(
-                        "land {} on {} before integrating this reservation",
+                        "land {} on {} before integrating this reservation. Run `cargo-berth integrate {subject}`",
                         predecessor.short_name(),
                         trunk.short_name()
                     ),
@@ -5738,12 +5835,11 @@ fn integration_hold_message(
                         format!("run cargo-berth integrate {predecessor}")
                     },
                     EdgeOrderingTarget::SharedTarget(target) => format!(
-                        "integrate reservation {predecessor} into {}",
+                        "integrate reservation {predecessor} into {}. In its worktree, run `cargo-berth integrate {predecessor}`",
                         target.short_name()
                     ),
                     EdgeOrderingTarget::Unavailable => format!(
-                        "integrate reservation {predecessor} into {}",
-                        ordering_target.branch_name()
+                        "check the missing ordering target with `cargo-berth board --reservation {predecessor} --json`"
                     ),
                 },
                 EdgeReadiness::Holding {
@@ -5759,11 +5855,14 @@ fn integration_hold_message(
                         EdgeHold::PredecessorNotOnOrderingTarget {
                             evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
                         },
-                } => "repair the unresolvable git object, then rerun the integration".to_owned(),
+                } => format!(
+                    "Git cannot verify reservation {predecessor} against {}. Restore the missing Git objects. Run `cargo-berth integrate {subject}`",
+                    ordering_target.branch_name()
+                ),
                 EdgeReadiness::Holding {
                     hold: EdgeHold::AwaitingSuccessorIncorporation,
                 } => format!(
-                    "rebase this worktree onto current {} so it incorporates the predecessor",
+                    "rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
                     ordering_target.branch_name()
                 ),
                 EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => {
@@ -5958,6 +6057,7 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
 
+    use serde_json::Error;
     use serde_json::json;
 
     use super::CommandVerb;
@@ -5991,6 +6091,182 @@ mod tests {
     use crate::reservation::ReservationReplayError;
 
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
+
+    fn assert_recovery(output: &OutputEnvelope, expected: &str) -> Result<(), Error> {
+        assert_eq!(output.render_text(), expected);
+        assert_eq!(serde_json::to_value(output)?["message"], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_pending_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::release_outstanding(
+            id,
+            vec!["src/lib.rs".parse()?],
+            super::CoordinationRunMarkerRetirement::Removed,
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} remains outstanding; pending paths: src/lib.rs. Integrate the pending changes. Run `cargo-berth release {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_uncovered_target() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::release_target_uncovered(
+            id,
+            IntegrationTarget::from_branch_argument("main")?,
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Target main is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_board() -> Result<(), Error> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::reservation_lifecycle_query_rejected(
+            super::ReservationLifecycleQueryRejection::UnknownReservation { reservation_id: id },
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_replay() -> Result<(), Error> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::replay_failure(
+            CommandVerb::Board,
+            Path::new("/repo/journal"),
+            &ReservationReplayError::UnknownReservation(id),
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "reservation replay failed for /repo/journal: journal operation names unknown reservation {id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_contention() -> Result<(), Error> {
+        let output = OutputEnvelope::transaction_error(
+            CommandVerb::Claim,
+            &super::LedgerTransactionError::LockContention("/repo/lock".into()),
+        );
+        let error = super::LedgerTransactionError::LockContention("/repo/lock".into());
+        assert_recovery(
+            &output,
+            &format!(
+                "{error} After the lock clears, run `cargo-berth board --json` to check the ledger."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_arguments() -> Result<(), Error> {
+        for verb in [
+            CommandVerb::Check,
+            CommandVerb::Claim,
+            CommandVerb::Release,
+            CommandVerb::Sequence,
+            CommandVerb::Integrate,
+            CommandVerb::Resolve,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, "Invalid argument.");
+            assert_recovery(
+                &output,
+                &format!(
+                    "Invalid argument. Run `cargo-berth {} --help` to check the arguments.",
+                    verb.as_str()
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_selection() -> Result<(), Error> {
+        for verb in [
+            CommandVerb::Board,
+            CommandVerb::Drift,
+            CommandVerb::Renew,
+            CommandVerb::Retarget,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, "Unknown reservation.");
+            assert_recovery(
+                &output,
+                "Unknown reservation. Run `cargo-berth board --json` to list reservations.",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_claim() -> Result<(), Error> {
+        let id = ReservationId::new();
+        assert_recovery(
+            &OutputEnvelope::claim_scopes_already_held(id),
+            &format!(
+                "Reservation {id} already holds every requested scope. No scope was added. Run `cargo-berth board --reservation {id} --json` to check its scopes."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let tip = "a".repeat(40);
+        let output = OutputEnvelope::release_checkpointed(
+            Vec::new(),
+            id,
+            tip.parse()?,
+            "b".repeat(40).parse()?,
+            super::CoordinationRunMarkerRetirement::Removed,
+            SessionIdentityMappingPublication::Published,
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} is outstanding at protected tip {tip}. The checkpoint still needs integration. Run `cargo-berth integrate {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_unknown_evidence() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let tip = "a".repeat(40);
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let output = OutputEnvelope::release_already_settled(
+            id,
+            ReleaseDisposition::Integrated,
+            IntegrationEvidenceStatus::ObjectUnknown,
+            &target,
+            &tip.parse()?,
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} was already released. Git cannot verify commit {tip} against refs/heads/main. Restore the missing Git objects. Run `cargo-berth release {id}`."
+            ),
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn settled_release_reports_lost_evidence_after_trunk_rewrite()
@@ -6077,7 +6353,7 @@ mod tests {
         assert_eq!(
             settled.message,
             format!(
-                "Reservation {id} was already released. The work remains on its branch: later. This release changed nothing."
+                "Reservation {id} was already released. The work remains on its branch: later. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition."
             )
         );
         let unchanged = serde_json::from_value(serde_json::json!({"target_commit":oid}))?;
@@ -6122,12 +6398,13 @@ mod tests {
     }
 
     #[test]
-    fn object_unknown_ordering_refusal_names_object_repair()
+    fn refusal_recovery_object_unknown_ordering_refusal_names_object_repair()
     -> Result<(), Box<dyn std::error::Error>> {
         let predecessor = ReservationId::new();
         let successor = ReservationId::new();
+        let edge_id = EdgeId::new();
         let hold = IntegrationHold::OrderingEdge {
-            edge_id: EdgeId::new(),
+            edge_id,
             predecessor,
             successor,
             ordering_target: EdgeOrderingTarget::SharedTarget(
@@ -6149,8 +6426,11 @@ mod tests {
             &hold,
             super::IntegrationPathListing::Listed,
         );
-        assert!(
-            rendered.contains("repair the unresolvable git object, then rerun the integration")
+        assert_eq!(
+            rendered,
+            format!(
+                "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: file:src/shared.rs; recorded reason: predecessor first; recovery: Git cannot verify reservation {predecessor} against integration. Restore the missing Git objects. Run `cargo-berth integrate {successor}`."
+            )
         );
         assert!(!rendered.contains(&format!("integrate {predecessor}")));
         Ok(())
@@ -6271,7 +6551,7 @@ mod tests {
     }
 
     #[test]
-    fn current_directory_failure_names_the_command_and_operation() {
+    fn refusal_recovery_current_directory_failure_names_the_command_and_operation() {
         let error = LedgerError::current_directory(std::io::Error::other("directory removed"));
         for (verb, command) in [
             (CommandVerb::Board, "board"),
@@ -6290,14 +6570,14 @@ mod tests {
             assert_eq!(
                 OutputEnvelope::ledger_unreadable(verb, &error).message,
                 format!(
-                    "cargo-berth {command} failed. Cannot resolve the current directory: directory removed"
+                    "cargo-berth {command} failed. Cannot resolve the current directory: directory removed. Enter an accessible worktree. Run `git status`."
                 )
             );
         }
     }
 
     #[test]
-    fn failed_init_has_no_initialization_facts() {
+    fn refusal_recovery_failed_init_has_no_initialization_facts() {
         let error = LedgerError::io(
             "read the journal",
             std::path::Path::new("/repo/.git/cargo-berth/journal.ndjson"),
@@ -6306,7 +6586,7 @@ mod tests {
         let output_envelope = OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error);
         assert_eq!(
             output_envelope.message,
-            "cargo-berth init failed. Cannot read the journal at /repo/.git/cargo-berth/journal.ndjson: permission denied"
+            "cargo-berth init failed. Cannot read the journal at /repo/.git/cargo-berth/journal.ndjson: permission denied. Restore access to the ledger. Run `cargo-berth init`."
         );
 
         assert_eq!(output_envelope.payload.facts, super::OutputFacts::NoFacts);
@@ -6365,7 +6645,9 @@ mod tests {
 
         assert_eq!(unreadable.status, OutputStatus::LedgerUnreadable);
         assert_eq!(unreadable.presentation, EnvelopePresentation::NotProvided);
-        assert!(unreadable.message.ends_with(&malformed.to_string()));
+        assert!(unreadable.message.ends_with(
+            "Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`."
+        ));
         assert!(
             unreadable
                 .message
@@ -6391,20 +6673,22 @@ mod tests {
     }
 
     #[test]
-    fn limits_and_ordering_rejections_name_the_subject() {
+    fn refusal_recovery_limits_and_ordering_rejections_name_the_subject() {
         let first = ReservationId::new();
         let then = ReservationId::new();
         assert_eq!(
             OutputEnvelope::sequence_rejected(first, first, SequenceRejectionKind::SameEndpoint)
                 .message,
             format!(
-                "Cannot order reservation {first} before itself. An ordering edge requires two different reservations."
+                "Cannot order reservation {first} before itself. An ordering edge requires two different reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
             )
         );
         assert_eq!(
             OutputEnvelope::sequence_rejected(first, then, SequenceRejectionKind::Duplicate)
                 .message,
-            format!("Ordering edge {first} before {then} already exists.")
+            format!(
+                "Ordering edge {first} before {then} already exists. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
         );
         assert_eq!(
             OutputEnvelope::sequence_rejected(
@@ -6413,7 +6697,9 @@ mod tests {
                 SequenceRejectionKind::AmbiguousDeferral
             )
             .message,
-            format!("Reservations {first} and {then} recorded deferrals in both directions.")
+            format!(
+                "Reservations {first} and {then} recorded deferrals in both directions. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
         );
         assert_eq!(
             OutputEnvelope::sequence_rejected(
@@ -6423,22 +6709,22 @@ mod tests {
             )
             .message,
             format!(
-                "Cannot order {first} before {then}. The configured limit is 2 ordering edges."
+                "Cannot order {first} before {then}. The configured limit is 2 ordering edges. Run `cargo-berth board --json` to inspect the reservations and their order."
             )
         );
         let directory = Path::new("/repo");
         assert_eq!(
             OutputEnvelope::reservation_limit_reached(2, directory).message,
-            "Cannot claim at /repo. The repository has reached its limit of 2 live reservations."
+            "Cannot claim at /repo. The repository has reached its limit of 2 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
         );
         assert_eq!(
             OutputEnvelope::check_reservation_limit_reached(2, Path::new("/ledger/journal"))
                 .message,
-            "Cannot reserve paths during check. The journal at /ledger/journal has reached the limit of 2 live reservations."
+            "Cannot reserve paths during check. The journal at /ledger/journal has reached the limit of 2 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
         );
         assert_eq!(
             OutputEnvelope::claim_ordering_edge_limit_reached(2, directory).message,
-            "Cannot record the claim answer at /repo. Its edges would exceed the limit of 2 ordering edges."
+            "Cannot record the claim answer at /repo. Its edges would exceed the limit of 2 ordering edges. Run `cargo-berth board --json` to inspect the reservations and their order."
         );
     }
 

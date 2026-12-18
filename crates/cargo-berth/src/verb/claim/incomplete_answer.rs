@@ -159,7 +159,7 @@ impl IncompleteClaimAnswerRejection {
             .len()
             > 1
         {
-            message.push_str(" --override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.");
+            message.push_str(" --override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer. Run `cargo-berth board --json` to inspect the holders.");
         } else {
             let _ = write!(message, " Run: `{}`", self.complete_command(recovery));
         }

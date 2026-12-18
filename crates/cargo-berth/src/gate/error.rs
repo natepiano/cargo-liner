@@ -54,6 +54,24 @@ pub(crate) enum GateError {
 }
 
 impl GateError {
+    pub(crate) const fn recovery(&self) -> &'static str {
+        match self {
+            Self::Reconciliation(ReconcileError::Transaction(
+                LedgerTransactionError::LockContention(_),
+            )) => "After the lock clears, run `cargo-berth board --json` to check the ledger.",
+            Self::MultipleGatedReferences(_) => {
+                "Run `git show-ref --heads` to check the branches before you update each branch separately."
+            },
+            Self::UnsupportedSymbolicTargetUpdate(_) => {
+                "Run `git show-ref --heads` to select a direct commit update."
+            },
+            Self::Git(_) => {
+                "Check the target and repair missing Git objects. Run `git fsck --full`."
+            },
+            _ => "Check the repository and ledger with `cargo-berth board --json`.",
+        }
+    }
+
     // The gate permits transactions on configuration read errors. An invalid trunk must block them.
     pub(crate) const fn invalid_trunk(reason: String) -> Self {
         Self::Ledger(LedgerError::Config(ConfigError::InvalidTrunk(reason)))

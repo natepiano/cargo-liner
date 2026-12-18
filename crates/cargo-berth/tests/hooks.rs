@@ -542,7 +542,7 @@ fn a_rejected_request_states_the_engine_message() -> TestResult {
         &output,
         RESERVATION_LIMIT_SUMMARY,
         &format!(
-            "Cannot reserve paths during check. The journal at {} has reached the limit of 0 live reservations.",
+            "Cannot reserve paths during check. The journal at {} has reached the limit of 0 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order.",
             journal.display()
         ),
         "reservation limit refusal",
@@ -701,7 +701,7 @@ fn a_contended_ledger_states_the_engine_message() -> TestResult {
     assert_eq!(
         String::from_utf8(output.stderr)?,
         format!(
-            "{LOCK_CONTENTION_SUMMARY}\n\nTimed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.\n",
+            "{LOCK_CONTENTION_SUMMARY}\n\nTimed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry. After the lock clears, run `cargo-berth board --json` to check the ledger.\n",
             lock.display()
         )
     );
@@ -1227,7 +1227,7 @@ fn pre_tool_use_names_the_edit_when_the_process_directory_disappears() -> TestRe
 }
 
 #[test]
-fn a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
+fn refusal_recovery_a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     let output = run_pre_tool_use(
         repository.path(),
@@ -1239,6 +1239,10 @@ fn a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
         }),
     )?;
 
+    assert_eq!(
+        String::from_utf8(output.stderr.clone())?,
+        "cargo-berth refused this edit hook request: the edit target \"relative/target.rs\" must be an absolute path. Correct the hook request. Run `cargo-berth hook pre-tool-use` with the corrected JSON on standard input.\n"
+    );
     assert_refusal_states(
         &output,
         "the edit target \"relative/target.rs\" must be an absolute path",
@@ -1632,7 +1636,7 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
     assert_eq!(
         stated["message"],
         format!(
-            "cargo-berth drift failed. no containing git worktree could be found for {}",
+            "cargo-berth drift failed. no containing git worktree could be found for {}. Enter the repository worktree. Run `git status`.",
             outside.path().canonicalize()?.display(),
         )
     );
@@ -1950,7 +1954,7 @@ fn board_names_the_journal_and_unknown_reservation() -> TestResult {
     assert_eq!(
         json_output(&board)?["message"],
         format!(
-            "reservation replay failed for {}: journal operation names unknown reservation {UNKNOWN_RESERVATION_ID}",
+            "reservation replay failed for {}: journal operation names unknown reservation {UNKNOWN_RESERVATION_ID}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.",
             journal.display()
         )
     );
