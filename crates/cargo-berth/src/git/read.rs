@@ -892,12 +892,12 @@ mod tests {
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::process::Command;
     use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::TestProcessGroup;
     use gix::config::Source;
 
     use super::CommitRepositoryReader;
@@ -906,6 +906,7 @@ mod tests {
     use super::RepositoryRead;
     use super::status;
     use crate::coordination_identity;
+    use crate::git::child::ChildProcess;
     use crate::git::command;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
@@ -1380,6 +1381,22 @@ mod tests {
         Ok(())
     }
 
+    fn run_test_child(name: &str, configure: impl FnOnce(&mut Command)) -> FixtureResult {
+        // The test can run several Git commands. Each command keeps its own deadline.
+        const TEST_WATCHDOG: Duration = Duration::from_secs(120);
+        let mut test = Command::new(std::env::current_exe()?);
+        test.args([name, "--nocapture"]).stdin(Stdio::null());
+        configure(&mut test);
+        let process = command::spawn_with_piped_output(&mut test)?;
+        let output = process.output(Vec::new(), TEST_WATCHDOG, ChildProcess::stop)?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "{output:?}"
+        );
+        Ok(())
+    }
+
     #[test]
     fn installation_configuration_excludes_the_same_paths_as_git() -> FixtureResult {
         const TEST: &str = "installation_configuration_excludes_the_same_paths_as_git";
@@ -1410,20 +1427,12 @@ mod tests {
             config.to_str().ok_or("Git system config path encoding")?,
         );
         let path = git_shim_path(root, &format!("export GIT_CONFIG_SYSTEM={config}"))?;
-        let output = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
-            .arg(TEST)
-            .arg("--nocapture")
-            .env("CARGO_BERTH_READ_ENVIRONMENT_TEST", TEST)
-            .env("PATH", path)
-            .env_remove("GIT_CONFIG_SYSTEM")
-            .env_remove("GIT_CONFIG_NOSYSTEM")
-            .bounded_output()?;
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
-            "{output:?}"
-        );
-        Ok(())
+        run_test_child(TEST, |test| {
+            test.env("CARGO_BERTH_READ_ENVIRONMENT_TEST", TEST)
+                .env("PATH", path)
+                .env_remove("GIT_CONFIG_SYSTEM")
+                .env_remove("GIT_CONFIG_NOSYSTEM");
+        })
     }
 
     #[test]
@@ -1453,21 +1462,11 @@ mod tests {
         let path = std::env::join_paths(std::iter::once(shim.path().to_path_buf()).chain(
             std::env::split_paths(&std::env::var_os("PATH").ok_or("PATH missing")?),
         ))?;
-        let process = TestProcessGroup::spawn(
-            cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
-                .args([TEST, "--nocapture"])
-                .env("CARGO_BERTH_PROBE_SERIALIZATION_ROOT", fixture.root())
+        run_test_child(TEST, |test| {
+            test.env("CARGO_BERTH_PROBE_SERIALIZATION_ROOT", fixture.root())
                 .env("CARGO_BERTH_PROBE_SERIALIZATION_SHIM", shim.path())
-                .env("PATH", path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )?;
-        // The group's command deadline is the watchdog; the proof itself has no time window.
-        let output = process.wait_with_output()?;
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("running 1 test"));
-        Ok(())
+                .env("PATH", path);
+        })
     }
 
     fn check_installation_probe_serialization(root: &Path) -> FixtureResult {
@@ -1860,22 +1859,15 @@ mod tests {
             shim.path(),
             "export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null",
         )?;
-        let output = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
-            .arg(name)
-            .arg("--nocapture")
-            .env("CARGO_BERTH_READ_ENVIRONMENT_TEST", name)
-            .env("PATH", path)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", &home)
-            .env_remove("GIT_CONFIG_NOSYSTEM")
-            .env_remove("GIT_CONFIG_GLOBAL")
-            .envs(environment.iter().copied())
-            .bounded_output()?;
-        assert!(output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
-            "{output:?}"
-        );
+        run_test_child(name, |test| {
+            test.env("CARGO_BERTH_READ_ENVIRONMENT_TEST", name)
+                .env("PATH", path)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &home)
+                .env_remove("GIT_CONFIG_NOSYSTEM")
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .envs(environment.iter().copied());
+        })?;
         Ok(EnvironmentTestRole::ParentFinished)
     }
 
