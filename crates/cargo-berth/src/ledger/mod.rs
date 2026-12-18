@@ -4,6 +4,7 @@ mod authorization;
 mod compaction;
 mod constants;
 mod coordination_run_marker;
+pub(crate) mod engine;
 mod error;
 mod handle;
 mod history;

@@ -109,6 +109,7 @@ const MANAGED_HOOKS: &[ManagedHook] = &[REFERENCE_TRANSACTION_HOOK, POST_COMMIT_
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ManagedHookInstallation {
     name:       &'static str,
+    verified:   bool,
     activation: ManagedHookActivationOutcome,
 }
 
@@ -175,16 +176,22 @@ pub(crate) fn install_managed_hooks(
         Ok(hooks_directory) => hooks_directory,
         Err(error) => return failed_managed_hook_installations(&error),
     };
+    let context = RepositoryHookContext::for_repository(
+        common_git_directory,
+        policy_worktree,
+        trunk_reference,
+    );
+    install_scripts(&hooks_directory, &context)
+}
+
+fn install_scripts(
+    hooks_directory: &Path,
+    context: &RepositoryHookContext,
+) -> Vec<ManagedHookInstallation> {
     MANAGED_HOOKS
         .iter()
         .map(|hook| {
-            let activation = match install_managed_hook(
-                &hooks_directory,
-                hook,
-                common_git_directory,
-                policy_worktree,
-                trunk_reference,
-            ) {
+            let activation = match install_managed_hook(hooks_directory, hook, context) {
                 Ok(activation) => activation,
                 Err(error) => ManagedHookActivationOutcome::Inactive {
                     reason: ManagedHookInactivity::InstallationFailed {
@@ -192,12 +199,43 @@ pub(crate) fn install_managed_hooks(
                     },
                 },
             };
+            let path = hooks_directory.join(hook.name);
+            let verified = matches!(activation, ManagedHookActivationOutcome::Active { .. })
+                && fs::read(&path).is_ok_and(|bytes| bytes == hook.shared_script().as_bytes())
+                && fs::metadata(path)
+                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+                && (matches!(hook.dispatch, ManagedHookDispatch::PostCommit)
+                    || fs::read(hooks_directory.join(REFERENCE_TRANSACTION_CONTEXT_FILE_NAME))
+                        .is_ok_and(|bytes| bytes == context.contents.as_bytes()));
             ManagedHookInstallation {
                 name: hook.name,
+                verified,
                 activation,
             }
         })
         .collect()
+}
+
+/// Keep the installed policy worktree and any trunk rename that Git confirmed.
+pub(crate) fn refresh_scripts(
+    common: &Path,
+    root: &Path,
+    trunk: &str,
+) -> Option<Vec<ManagedHookInstallation>> {
+    let hooks = git::hooks_directory(root).ok()?;
+    let path = hooks.join(REFERENCE_TRANSACTION_CONTEXT_FILE_NAME);
+    let context = match read_hook(&path, READ_CONTEXT).ok()? {
+        Some(bytes) => RepositoryHookContext {
+            contents: String::from_utf8(bytes).ok()?,
+        },
+        None => RepositoryHookContext::for_repository(common, root, trunk),
+    };
+    fs::create_dir_all(&hooks).ok()?;
+    Some(install_scripts(&hooks, &context))
+}
+
+pub(crate) fn verified(installations: &[ManagedHookInstallation]) -> bool {
+    installations.len() == MANAGED_HOOKS.len() && installations.iter().all(|hook| hook.verified)
 }
 
 fn failed_managed_hook_installations(
@@ -208,6 +246,7 @@ fn failed_managed_hook_installations(
         .iter()
         .map(|hook| ManagedHookInstallation {
             name:       hook.name,
+            verified:   false,
             activation: ManagedHookActivationOutcome::Inactive {
                 reason: ManagedHookInactivity::InstallationFailed {
                     diagnostic: diagnostic.clone(),
@@ -220,9 +259,7 @@ fn failed_managed_hook_installations(
 fn install_managed_hook(
     hooks_directory: &Path,
     hook: &ManagedHook,
-    common_git_directory: &Path,
-    policy_worktree: &Path,
-    trunk_reference: &str,
+    context: &RepositoryHookContext,
 ) -> Result<ManagedHookActivationOutcome, HookInstallationError> {
     let hook_path = hooks_directory.join(hook.name);
     let existing = read_hook(&hook_path, READ_HOOK)?;
@@ -236,12 +273,7 @@ fn install_managed_hook(
     }
     let was_present = existing.is_some();
     if matches!(hook.dispatch, ManagedHookDispatch::ReferenceTransaction) {
-        RepositoryHookContext::for_repository(
-            common_git_directory,
-            policy_worktree,
-            trunk_reference,
-        )
-        .install(hooks_directory)?;
+        context.install(hooks_directory)?;
     }
     let script = hook.shared_script();
     if existing.as_deref() == Some(script.as_bytes()) {
@@ -818,7 +850,19 @@ impl RepositoryHookContext {
 /// FNV-1a over the shared script with an empty fingerprint, so any change to
 /// the executable body or its context loader changes the issuing-build stamp.
 fn reference_transaction_template_fingerprint() -> String {
-    let fingerprint = shared_reference_transaction_script("")
+    fingerprint(&shared_reference_transaction_script(""))
+}
+
+pub(crate) fn engine_fingerprint() -> String {
+    format!(
+        "{}-{}",
+        reference_transaction_template_fingerprint(),
+        fingerprint(&POST_COMMIT_HOOK.shared_script())
+    )
+}
+
+fn fingerprint(script: &str) -> String {
+    let fingerprint = script
         .bytes()
         .fold(FINGERPRINT_OFFSET_BASIS, |fingerprint, byte| {
             (fingerprint ^ u64::from(byte)).wrapping_mul(FINGERPRINT_PRIME)
@@ -1082,9 +1126,7 @@ mod tests {
             install_managed_hook(
                 &hooks,
                 &REFERENCE_TRANSACTION_HOOK,
-                &common,
-                &policy,
-                "refs/heads/main",
+                &super::RepositoryHookContext::for_repository(&common, &policy, "refs/heads/main"),
             )
             .expect("managed hook should install");
             let hook = hooks.join("reference-transaction");
