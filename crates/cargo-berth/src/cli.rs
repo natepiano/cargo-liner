@@ -422,7 +422,7 @@ impl ReferenceTransactionInputError {
     fn gate_refusal(&self) -> String {
         let (operation, cause) = self.operation_and_cause();
         format!(
-            "cargo-berth trunk gate cannot {operation} the Git reference transaction from standard input: {cause}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+            "cargo-berth trunk gate cannot {operation} the Git reference transaction from standard input: {cause}. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
         )
     }
 }
@@ -2069,14 +2069,14 @@ enum GateWorkerEvent {
 
 fn gate_total_deadline_diagnostic() -> String {
     format!(
-        "cargo-berth trunk gate exhausted its {}-second total deadline; no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate exhausted its {}-second total deadline; no integration decision was made. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
         TOTAL_GATE_DEADLINE.as_secs(),
     )
 }
 
 fn gate_rewrite_diagnostic(directory: &Path, id: ReservationId) -> String {
     format!(
-        "cargo-berth trunk gate at {}: {} Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate at {}: {} Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
         directory.display(),
         GateError::RewriteSubjectChanged(id)
     )
@@ -2084,7 +2084,7 @@ fn gate_rewrite_diagnostic(directory: &Path, id: ReservationId) -> String {
 
 fn gate_lock_deadline_diagnostic(path: &Path) -> String {
     format!(
-        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
         MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
         path.display(),
     )
@@ -2120,7 +2120,7 @@ fn run_reference_transaction(
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate could not resolve its invocation directory: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+                "cargo-berth trunk gate could not resolve its invocation directory: {error}. Enter an accessible worktree. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
             ));
             return BerthExit::LedgerUnreadable.into();
         },
@@ -2173,7 +2173,8 @@ fn run_reference_transaction(
             },
             Err(RecvTimeoutError::Disconnected) => {
                 write_reference_transaction_diagnostic(format_args!(
-                    "cargo-berth trunk gate stopped before making a decision. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
+                    "cargo-berth trunk gate worker at {} disconnected before it sent a reference transaction decision. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+                    invocation_directory.display()
                 ));
                 return BerthExit::LedgerUnreadable.into();
             },
@@ -2181,7 +2182,8 @@ fn run_reference_transaction(
     };
     if gate_worker.join().is_err() {
         write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth trunk gate stopped after reporting its decision. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
+            "cargo-berth trunk gate worker at {} panicked after it sent a reference transaction decision. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+            invocation_directory.display()
         ));
         return BerthExit::LedgerUnreadable.into();
     }
@@ -2570,14 +2572,14 @@ fn observe_only_gate_line(target: &IntegrationTarget, held_reservations: usize) 
 
 fn gate_input_diagnostic(directory: &Path, error: &GateError) -> String {
     format!(
-        "cargo-berth trunk gate at {} rejected invalid input: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1.",
+        "cargo-berth trunk gate at {} rejected invalid input: {error}. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1.",
         directory.display()
     )
 }
 
 fn gate_safety_diagnostic(directory: &Path, error: &GateError) -> String {
     format!(
-        "cargo-berth trunk gate at {} could not prove this integration safe: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1.",
+        "cargo-berth trunk gate at {} could not prove this integration safe: {error}. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1.",
         directory.display()
     )
 }
@@ -2634,7 +2636,10 @@ fn reference_transaction_error(directory: &Path, error: &GateError) -> ExitCode 
         | GateError::Reconciliation(ReconcileError::Transaction(
             LedgerTransactionError::ProposedOrderingCycle(..),
         )) => {
-            write_reference_transaction_diagnostic(format_args!("{error}"));
+            write_reference_transaction_diagnostic(format_args!(
+                "cargo-berth trunk gate at {} rejected the reference transaction. {error}. Run `cargo-berth board --json` to inspect the ordering cycle.",
+                directory.display()
+            ));
             BerthExit::BlockedByOrdering.into()
         },
         GateError::Ledger(_)

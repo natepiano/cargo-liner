@@ -5820,7 +5820,7 @@ fn integration_hold_message(
                         },
                 } => match ordering_target {
                     EdgeOrderingTarget::CrossTarget { predecessor, trunk } => format!(
-                        "land {} on {} before integrating this reservation",
+                        "land {} on {} before integrating this reservation. Run `cargo-berth integrate {subject}`",
                         predecessor.short_name(),
                         trunk.short_name()
                     ),
@@ -5828,12 +5828,11 @@ fn integration_hold_message(
                         format!("run cargo-berth integrate {predecessor}")
                     },
                     EdgeOrderingTarget::SharedTarget(target) => format!(
-                        "integrate reservation {predecessor} into {}",
+                        "integrate reservation {predecessor} into {}. In its worktree, run `cargo-berth integrate {predecessor}`",
                         target.short_name()
                     ),
                     EdgeOrderingTarget::Unavailable => format!(
-                        "integrate reservation {predecessor} into {}",
-                        ordering_target.branch_name()
+                        "check the missing ordering target with `cargo-berth board --reservation {predecessor} --json`"
                     ),
                 },
                 EdgeReadiness::Holding {
@@ -5849,11 +5848,14 @@ fn integration_hold_message(
                         EdgeHold::PredecessorNotOnOrderingTarget {
                             evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
                         },
-                } => "repair the unresolvable git object, then rerun the integration".to_owned(),
+                } => format!(
+                    "Git cannot verify reservation {predecessor} against {}. Restore the missing Git objects. Run `cargo-berth integrate {subject}`",
+                    ordering_target.branch_name()
+                ),
                 EdgeReadiness::Holding {
                     hold: EdgeHold::AwaitingSuccessorIncorporation,
                 } => format!(
-                    "rebase this worktree onto current {} so it incorporates the predecessor",
+                    "rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
                     ordering_target.branch_name()
                 ),
                 EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => {

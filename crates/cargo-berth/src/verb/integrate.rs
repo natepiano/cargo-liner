@@ -290,14 +290,18 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
             OutputEnvelope::integration_rejected(reservation_id, rejection)
         },
         GateError::ReservationNotEntering(_) | GateError::NoHoldToForce(_) => {
-            OutputEnvelope::invalid_input(
+            OutputEnvelope::invalid_with_recovery(
                 CommandVerb::Integrate,
-                &format!("Integration with journal {}: {error}", path.display()),
+                &format!(
+                    "Integration with journal {}: {error}. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the target and holds.",
+                    path.display()
+                ),
             )
         },
-        GateError::HookReportedNoIssuingDirectory(_) => {
-            OutputEnvelope::invalid_input(CommandVerb::Integrate, &error.to_string())
-        },
+        GateError::HookReportedNoIssuingDirectory(_) => OutputEnvelope::invalid_with_recovery(
+            CommandVerb::Integrate,
+            &format!("{error}. Run `cargo-berth init` to reinstall the hook."),
+        ),
         GateError::Config(error) => {
             OutputEnvelope::ledger_error(CommandVerb::Integrate, &LedgerError::Config(error))
         },
