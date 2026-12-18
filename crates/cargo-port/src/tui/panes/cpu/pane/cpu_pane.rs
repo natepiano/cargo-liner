@@ -33,13 +33,44 @@ use crate::tui::panes::PaneId;
 use crate::tui::panes::constants::CPU_BREAKDOWN_ROWS;
 use crate::tui::panes::constants::CPU_PINNED_HEAD_ROWS;
 use crate::tui::panes::cpu::monitor_slot::CpuMonitorSlot;
-use crate::tui::panes::cpu::monitor_slot::CpuSamplePhase;
 use crate::tui::panes::cpu::panel_layout;
 use crate::tui::panes::cpu::panel_layout::CpuPanelLayout;
 use crate::tui::panes::cpu::panel_layout::GpuRows;
 use crate::tui::render_context::PaneRenderCtx;
 use crate::tui::startup_services::StartupServices;
 use crate::tui::theme_roles;
+
+/// Whether CPU monitoring has produced a real sample for this pane.
+#[derive(Debug, PartialEq, Eq)]
+enum CpuSamplePhase {
+    AwaitingFirstSample {
+        core_count: usize,
+    },
+    Sampled(CpuUsage),
+    Suppressed,
+    /// The monitor worker could not be started.
+    Unavailable,
+}
+
+impl CpuSamplePhase {
+    const fn initial(slot: &CpuMonitorSlot) -> Self {
+        match slot {
+            CpuMonitorSlot::Active(monitor) if monitor.is_sampling() => Self::AwaitingFirstSample {
+                core_count: monitor.core_count(),
+            },
+            CpuMonitorSlot::Active(_) => Self::Unavailable,
+            CpuMonitorSlot::Inert(_) => Self::Suppressed,
+        }
+    }
+
+    const fn core_count(&self) -> usize {
+        match self {
+            Self::AwaitingFirstSample { core_count } => *core_count,
+            Self::Sampled(usage) => usage.cores.len(),
+            Self::Suppressed | Self::Unavailable => 0,
+        }
+    }
+}
 
 // `CpuPane` owns CPU samples, focus, viewport and per-row hit-test rectangles.
 pub struct CpuPane {
@@ -67,7 +98,7 @@ impl CpuPane {
         Self {
             viewport: Viewport::new(),
             focus: RenderFocus::inactive(),
-            sample_phase: monitor.initial_sample_phase(),
+            sample_phase: CpuSamplePhase::initial(&monitor),
             monitor,
             startup_services,
             row_rects: Vec::new(),
@@ -101,7 +132,7 @@ impl CpuPane {
 
     pub fn reset(&mut self, cpu_config: &CpuConfig) {
         self.monitor = CpuMonitorSlot::new(cpu_config, &self.startup_services);
-        self.sample_phase = self.monitor.initial_sample_phase();
+        self.sample_phase = CpuSamplePhase::initial(&self.monitor);
         self.viewport.clear_surface();
         self.clear_row_rects();
     }
@@ -1345,7 +1376,7 @@ mod tests {
         let mut pane = quiet_pane();
         let monitor = CpuMonitorSlot::Active(CpuMonitor::new(1));
         assert!(monitor.is_sampling());
-        pane.sample_phase = monitor.initial_sample_phase();
+        pane.sample_phase = CpuSamplePhase::initial(&monitor);
         assert!(
             matches!(pane.sample_phase(), CpuSamplePhase::AwaitingFirstSample { core_count } if *core_count > 0)
         );

@@ -32,6 +32,12 @@ use crate::tui::render;
 use crate::tui::render_context::PaneRenderCtx;
 use crate::tui::theme_roles;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProjectTitleSelection {
+    CountsOnly,
+    SelectedRoot { node_index: usize },
+}
+
 pub(super) fn render_project_list_pane_body(
     frame: &mut Frame,
     area: Rect,
@@ -235,21 +241,24 @@ fn project_panel_title_with_counts(
     }
 
     let include_non_rust = bool::from(ctx.config.include_non_rust());
-    let selected_root = focused
-        .then(|| selected_top_level_node_index(ctx.project_list))
-        .flatten();
+    let selected_root = if focused {
+        selected_top_level_node_index(ctx.project_list)
+    } else {
+        ProjectTitleSelection::CountsOnly
+    };
     let groups = project_title_groups(ctx.project_list, &roots, include_non_rust, selected_root);
 
     let body = PaneTitleCount::Grouped(groups).body();
     project_roots_title(&body, max_width)
 }
 
-fn selected_top_level_node_index(project_list: &ProjectList) -> Option<usize> {
-    let row = project_list
-        .visible_rows()
-        .get(project_list.cursor())
-        .copied()?;
-    Some(top_level_node_index(row))
+fn selected_top_level_node_index(project_list: &ProjectList) -> ProjectTitleSelection {
+    match project_list.visible_rows().get(project_list.cursor()) {
+        Some(&row) => ProjectTitleSelection::SelectedRoot {
+            node_index: top_level_node_index(row),
+        },
+        None => ProjectTitleSelection::CountsOnly,
+    }
 }
 
 const fn top_level_node_index(row: VisibleRow) -> usize {
@@ -272,7 +281,7 @@ fn project_title_groups(
     project_list: &ProjectList,
     roots: &[AbsolutePath],
     include_non_rust: bool,
-    selected_root: Option<usize>,
+    selected_root: ProjectTitleSelection,
 ) -> Vec<PaneTitleGroup<'static>> {
     let mut groups = Vec::new();
     for root_path in roots {
@@ -290,7 +299,7 @@ fn project_title_groups(
             if !item.path().starts_with(root_path.as_path()) {
                 continue;
             }
-            if selected_root == Some(node_index) {
+            if selected_root == (ProjectTitleSelection::SelectedRoot { node_index }) {
                 cursor = Some(count);
             }
             count += 1;
@@ -327,6 +336,7 @@ mod tests {
 
     use tui_pane::PaneTitleCount;
 
+    use super::ProjectTitleSelection;
     use super::project_roots_title;
     use super::project_title_groups;
     use super::selected_top_level_node_index;
@@ -412,13 +422,19 @@ mod tests {
                 &list,
                 std::slice::from_ref(&rust_root),
                 true,
-                None
+                ProjectTitleSelection::CountsOnly,
             ))
             .body(),
             "/workspace/rust (3)"
         );
         assert_eq!(
-            PaneTitleCount::Grouped(project_title_groups(&list, &[rust_root], false, None)).body(),
+            PaneTitleCount::Grouped(project_title_groups(
+                &list,
+                &[rust_root],
+                false,
+                ProjectTitleSelection::CountsOnly
+            ))
+            .body(),
             "/workspace/rust (2)"
         );
     }

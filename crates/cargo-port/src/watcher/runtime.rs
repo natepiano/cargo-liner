@@ -821,6 +821,7 @@ mod tests {
     use crate::watcher::events::EventContext;
     use crate::watcher::events::WatcherDispatchContext;
     use crate::watcher::probe;
+    use crate::watcher::probe::ProjectDirectorySearch;
     use crate::watcher::refresh;
     use crate::watcher::roots::WatchRootRegistrationFailureReason;
     use crate::watcher::watch_test_support;
@@ -1784,10 +1785,14 @@ mod tests {
                 .collect();
             let event = project::normalize_test_path(Path::new(case.event));
             let result = probe::project_level_dir(&event, &watch_roots, &parents);
-            let expected = case
-                .expected
-                .map(|e| project::normalize_test_path(Path::new(e)));
-            assert_eq!(result.as_deref(), expected.as_deref(), "{}", case.name);
+            let expected =
+                case.expected
+                    .map_or(ProjectDirectorySearch::NoDiscoveryCandidate, |e| {
+                        ProjectDirectorySearch::Candidate(AbsolutePath::from(
+                            project::normalize_test_path(Path::new(e)),
+                        ))
+                    });
+            assert_eq!(result, expected, "{}", case.name);
         }
     }
 
@@ -1849,7 +1854,12 @@ mod tests {
 
         for case in cases {
             let result = probe::project_level_dir(&case.event, &watch_roots, &case.parents);
-            assert_eq!(result, Some(case.expected), "{}", case.name);
+            assert_eq!(
+                result,
+                ProjectDirectorySearch::Candidate(case.expected),
+                "{}",
+                case.name
+            );
         }
     }
 
