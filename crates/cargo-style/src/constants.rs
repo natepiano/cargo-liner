@@ -194,7 +194,6 @@ pub(crate) const INSERT_HISTORY: &str = "INSERT OR REPLACE INTO document_histori
      (document, program_version, refs, folders) VALUES (?1, ?2, ?3, ?4)";
 pub(crate) const SELECT_MEMO: &str = "SELECT memo_key, tip, reads, result FROM follow_memos \
      WHERE unit = ?1 AND program_version = ?2 AND finding_id = ?3";
-pub(crate) const SELECT_MEMO_IDS: &str = "SELECT finding_id FROM follow_memos WHERE unit = ?1";
 pub(crate) const DELETE_MEMO: &str = "DELETE FROM follow_memos WHERE unit = ?1 AND finding_id = ?2";
 pub(crate) const INSERT_MEMO: &str = "INSERT INTO follow_memos \
      (unit, finding_id, program_version, memo_key, tip, reads, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \

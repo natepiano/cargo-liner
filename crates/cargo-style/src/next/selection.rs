@@ -26,7 +26,7 @@ use super::sync;
 use super::sync::MainChanges;
 use super::take::TicketSelection;
 use super::take::Turn;
-use crate::fact_store::StoredMemo;
+use crate::fact_store::MemoUpdate;
 use crate::facts;
 use crate::finding::FilingSites;
 use crate::finding_source::AnswerRecall;
@@ -406,8 +406,8 @@ impl<'a> Refill<'a> {
             DecisionRows::default()
         };
         for row in &rows.findings {
-            if matches!(row.state, DecisionFindingState::Waived) {
-                source.keep_follow_memo(StoredMemo::Waived(row.id.clone()));
+            if let Some(update) = memo_removal(&row.id, &row.state) {
+                source.keep_follow_memo(update);
             }
         }
         Ok(DecisionProjection::new(files, rows))
@@ -584,6 +584,15 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 
+fn memo_removal(id: &str, state: &DecisionFindingState) -> Option<MemoUpdate> {
+    match state {
+        DecisionFindingState::Filed | DecisionFindingState::Unfiled => None,
+        DecisionFindingState::Built
+        | DecisionFindingState::Withdrawn(_)
+        | DecisionFindingState::Waived => Some(MemoUpdate::Remove(id.to_owned())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -597,6 +606,61 @@ mod tests {
     use super::LedgerRevision;
     use super::StateBytes;
     use super::UnitRequest;
+    use super::memo_removal;
+    use crate::fact_store::FactCache;
+    use crate::fact_store::FollowMemo;
+    use crate::fact_store::MemoUpdate;
+    use crate::fact_store::PendingMemos;
+    use crate::ledger_read::decisions::DecisionFindingState;
+    use crate::ledger_read::decisions::Withdrawal;
+
+    #[test]
+    fn closed_findings_lose_memos_but_skipped_open_findings_keep_them() -> Result<(), Box<dyn Error>>
+    {
+        let mut cache = FactCache::memo_fixture()?;
+        let findings = [
+            ("built", DecisionFindingState::Built),
+            ("filed", DecisionFindingState::Filed),
+            ("unfiled", DecisionFindingState::Unfiled),
+            ("waived", DecisionFindingState::Waived),
+            (
+                "withdrawn",
+                DecisionFindingState::Withdrawn(Withdrawal::JudgedAgain(1)),
+            ),
+        ];
+        let mut initial = PendingMemos::default();
+        for &(id, _) in &findings {
+            initial.keep(MemoUpdate::Store(FollowMemo {
+                finding_id: id.to_owned(),
+                key:        id.to_owned(),
+                tip:        "tip".to_owned(),
+                reads:      "[]".to_owned(),
+                result:     id.as_bytes().to_vec(),
+            }))?;
+        }
+        cache.store_memos("names", &initial);
+        let mut pending = PendingMemos::default();
+        for (id, state) in findings {
+            assert!(cache.lookup_memo("names", id).is_some());
+            if let Some(update) = memo_removal(id, &state) {
+                pending.keep(update)?;
+            }
+        }
+        cache.store_memos("names", &pending);
+        for id in ["built", "withdrawn", "waived"] {
+            assert!(
+                cache.lookup_memo("names", id).is_none(),
+                "{id} memo remains"
+            );
+        }
+        for id in ["filed", "unfiled"] {
+            assert!(
+                cache.lookup_memo("names", id).is_some(),
+                "{id} memo missing"
+            );
+        }
+        Ok(())
+    }
 
     fn answer_key(
         first: &[(&str, &str)],
