@@ -274,19 +274,15 @@ pub(super) enum DriftSelectionError {
 }
 
 impl DriftSelectionError {
-    #[expect(
-        clippy::match_same_arms,
-        reason = "Each reservation error has its own arm even when it uses the display text."
-    )]
     pub(super) fn diagnostic(&self, root: &Path) -> String {
         match self {
             Self::NoPostCommitCandidate | Self::UnidentifiedActingRun => format!(
                 "Cannot select a reservation for drift in {}: {self}",
                 root.display()
             ),
-            Self::NoActiveReservation { .. } => self.to_string(),
-            Self::AmbiguousActiveReservations(_) => self.to_string(),
-            Self::ExplicitNotActive { .. } => self.to_string(),
+            Self::NoActiveReservation { .. }
+            | Self::AmbiguousActiveReservations(_)
+            | Self::ExplicitNotActive { .. } => self.to_string(),
         }
     }
 }
