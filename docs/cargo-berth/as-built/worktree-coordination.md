@@ -117,11 +117,18 @@ A replay measures growth from the loaded checkpoint or byte 0.
 It can refresh the checkpoint after `REPLAY_CHECKPOINT_INTERVAL_BYTES` (256 KiB) or `REPLAY_CHECKPOINT_INTERVAL_RECORDS` (256 records).
 Both mutation preparation and lock-free reads can refresh it. Advancing an append alone does not refresh it.
 The first write after a full replay has no size budget. Later refreshes must fit the budget of eight bytes per appended byte.
-The writer takes a nonblocking journal lock and checks the journal identity and published header again.
+Ordinary replays skip publication if another writer holds the journal lock. Plain `init` waits for the lock.
+The writer checks the journal identity and published header again.
 It creates and locks `replay-checkpoint.json.<uuid v7>.tmp`, then calls `File::write_all`.
 It renames the temporary file into place without `fsync`. Concurrent readers cannot open a partial write at the published path.
 After a crash, readers ignore an abandoned temporary file. A partial published file fails validation and triggers a rebuild.
 If publication fails, the writer attempts to remove the temporary file. The replay result remains valid.
+
+Plain `init` requires a usable checkpoint when the existing journal contains complete records.
+If the reader cannot load a checkpoint, `init` writes one even below the refresh interval.
+It reads the published checkpoint again under the journal file lock.
+A lock, write or verification failure returns `ledger_unreadable`.
+An empty journal needs no checkpoint.
 
 `init --repair-projection` replays from byte 0 without using the checkpoint.
 It validates the preparation under the mutation lock, removes the checkpoint and publishes the repaired projection.
