@@ -342,11 +342,11 @@ fn prove_checkout_scopes(
             .iter()
             .any(|work| matches!(work, EarlierCheckoutWork::LandedCheckpoint));
     let proof = if require_owned_scope {
-        CheckpointScopeProof::RequireOwnership { landed: &landed }
+        CheckpointScopeProof::RequireOwnership
     } else {
         CheckpointScopeProof::ExcludeEarlierWork
     };
-    group.prove_range(repository_root, range, proof, path_case, |scope| {
+    group.prove_range(repository_root, range, proof, &landed, path_case, |scope| {
         earlier_protecting_claim(group, scope, earlier, path_case)
     })?;
     if let LaterCheckoutClaim::Present(next) = later {

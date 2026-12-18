@@ -4882,6 +4882,23 @@ mod merge_extent {
     }
 
     #[test]
+    fn first_release_excludes_trunk_history_from_earlier_claim_conflicts() {
+        let (repo, holder, earlier, id) = claim_after_earlier_session_claim("other-session");
+        commit(repo.root(), "earlier.rs", "trunk work\n");
+        repo.git(repo.root(), &["revert", "--no-edit", "HEAD"]);
+        repo.git(&holder, &["merge", "--quiet", "--no-edit", "main"]);
+        commit(&holder, "later.rs", "phase work\n");
+        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &id, "checkpointed", &tip);
+        assert_eq!(
+            snapshot(&repo.board(), &earlier)["lifecycle"]["stage"],
+            "active"
+        );
+    }
+
+    #[test]
     fn first_release_checkpoints_after_a_trunk_sync_before_phase_work() {
         let (repo, id, _) = checkpoint_fixture(BOTH_SYNC_PARENTS_ON_TRUNK);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
