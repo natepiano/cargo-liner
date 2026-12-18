@@ -5915,6 +5915,39 @@ mod tests {
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 
     #[test]
+    fn settled_release_reports_lost_evidence_after_trunk_rewrite() {
+        assert_lost_evidence(
+            IntegrationEvidenceStatus::TrunkRewritten,
+            OutputStatus::TrunkRewritten,
+        );
+    }
+
+    #[test]
+    fn settled_release_reports_lost_evidence_when_not_integrated() {
+        assert_lost_evidence(
+            IntegrationEvidenceStatus::NotIntegrated,
+            OutputStatus::Outstanding,
+        );
+    }
+
+    fn assert_lost_evidence(evidence: IntegrationEvidenceStatus, status: OutputStatus) {
+        let settled = OutputEnvelope::release_already_settled(
+            ReservationId::new(),
+            ReleaseDisposition::Integrated,
+            evidence,
+        );
+        assert_eq!(settled.status, status);
+        assert_eq!(
+            u8::from(settled.exit_code()),
+            u8::from(crate::exit::BerthExit::BlockedByOrdering),
+            "{}",
+            settled.message
+        );
+        assert!(settled.message.contains("Integration evidence is now lost"));
+        assert!(!settled.message.contains("The work reached its integration target"));
+    }
+
+    #[test]
     fn release_messages_describe_the_outcome() -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
         let oid = "a".repeat(40);
