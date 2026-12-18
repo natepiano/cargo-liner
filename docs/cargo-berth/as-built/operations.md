@@ -86,6 +86,8 @@ Reconciliation judges each reservation at its recorded target. If an unreleased 
 
 A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof. No command fetches.
 
+For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
+
 `resolve <id> --integrated-as <commit>` requires the named commit to be reachable
 from the reservation's target proof commit. See [Recovery](#recovery) for the
 additional checks on an active reservation without a checkpoint.
