@@ -751,7 +751,11 @@ fn retarget_distinguishes_a_nonbranch_target_from_an_unresolved_branch() {
         assert!(!output.status.success());
         let response = json(&output);
         assert_eq!(response["status"], "invalid_input");
-        assert_eq!(response["message"], message, "target argument: {target}");
+        assert_eq!(
+            response["message"],
+            format!("{message}. Run `git branch --list` to select another local branch."),
+            "target argument: {target}"
+        );
     }
 }
 
@@ -826,7 +830,7 @@ fn released_integration_target_witness_can_be_replaced() {
     assert_eq!(
         rejection["message"],
         format!(
-            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}."
+            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}. Run `git log --oneline {target_before}`."
         )
     );
 
@@ -882,7 +886,7 @@ fn orphan_alert_and_manual_recovery_use_the_reservation_target() {
     assert_eq!(
         refusal["message"],
         format!(
-            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}."
+            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}. Run `git log --oneline {target_before}`."
         )
     );
 }
@@ -911,7 +915,7 @@ fn integrated_as_uses_trunk_after_the_reservation_target_disappears() {
     assert_eq!(
         json(&refused)["message"],
         format!(
-            "Cargo-berth could not verify --integrated-as commit {missing_target_commit} for reservation {id}. Use a commit reachable from repository trunk {trunk_commit}."
+            "Cargo-berth could not verify --integrated-as commit {missing_target_commit} for reservation {id}. Use a commit reachable from repository trunk {trunk_commit}. Run `git log --oneline {trunk_commit}`."
         )
     );
 
@@ -1380,7 +1384,7 @@ fn journal_from_another_repository_is_rejected_before_projection_repair() {
         json_output(&refused)["message"],
         format!(
             "cargo-berth check failed. journal at {} records repository instance {}, but \
-             the ledger expects {}",
+             the ledger expects {}. Restore the original identity file from backup. Run `cargo-berth board --json`.",
             destination
                 .path()
                 .canonicalize()
@@ -2208,7 +2212,9 @@ fn abandon_and_retire_dispositions_remain_distinct_after_replay() {
         assert_eq!(rejected_json["status"], "invalid_input");
         assert_eq!(
             rejected_json["message"],
-            format!("Reservation {reservation_id} is already resolved.")
+            format!(
+                "Reservation {reservation_id} is already resolved. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the disposition."
+            )
         );
     }
 }
@@ -2661,7 +2667,8 @@ fn release_keeps_the_live_holder_message() {
     assert_eq!(
         envelope["message"],
         format!(
-            "reservation {id} is active in another worktree and must be checkpointed from its holder"
+            "reservation {id} is active in another worktree and must be checkpointed from its holder. In {}, run `cargo-berth release {id}`.",
+            history.holder.display()
         )
     );
 }

@@ -623,7 +623,7 @@ pub(crate) fn prove_later_claim_bounds_suffix(
     checkpoint: &GitObjectId,
     head: &GitObjectId,
 ) -> Result<(), CheckpointRefusal> {
-    let step = CheckpointEvidenceStep::ClaimBoundary;
+    let step = CheckpointEvidenceStep::LaterClaimBoundary;
     let later_start = observed_claim_head(next);
     if later_start != checkpoint {
         return Err(step.refusal(

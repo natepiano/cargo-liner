@@ -173,6 +173,9 @@ fn check_release_refusal(
         response["payload"]["checkpoint_ownership"],
         json!(expected_findings)
     );
+    let recovery = expected_path.map_or_else(String::new, |path| {
+        format!(" For {path:?}, review ownership before you run `cargo-berth check --reservation {HOLDER} --path {path}`.")
+    });
     let path_message = expected_path.map_or_else(String::new, |path| {
         format!(" Cannot prove ownership of path {path:?} in commit {unowned_commit}.")
     });
@@ -183,7 +186,7 @@ fn check_release_refusal(
              The checkpoint range shares unlanded commit {shared_commit} with open reservation {FOREIGN} \
              ({expected_unit}tip {tip}). Create a new branch from `release-train` with only your own commits. \
              Abandon the old claims. For this claim, run \
-             `cargo-berth release {HOLDER} --abandon --why 'Rebuilt on a new branch'`."
+             `cargo-berth release {HOLDER} --abandon --why 'Rebuilt on a new branch'`.{recovery}"
         )
     );
     Ok(())

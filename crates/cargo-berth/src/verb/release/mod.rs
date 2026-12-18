@@ -289,7 +289,13 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             .to_string();
             let action = match &refusal {
                 CheckpointRefusal::UnavailableEvidence(evidence) => match evidence.step {
-                    Some(CheckpointEvidenceStep::MissingHolderCommit { .. }) => None,
+                    Some(
+                        CheckpointEvidenceStep::MissingHolderCommit { .. }
+                        | CheckpointEvidenceStep::LaterClaimBoundary,
+                    ) => None,
+                    Some(CheckpointEvidenceStep::ClaimBoundary) => {
+                        Some("Verify the claim boundaries and separate the commits by owner.")
+                    },
                     Some(CheckpointEvidenceStep::TargetBranch) => Some(
                         "Restore the target branch and verify that it contains the claim branch.",
                     ),
@@ -2363,7 +2369,7 @@ mod tests {
                 assert_eq!(
                     envelope["message"],
                     format!(
-                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}."
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
                     )
                 );
             } else {
@@ -2376,7 +2382,7 @@ mod tests {
                 assert_eq!(
                     envelope["message"],
                     format!(
-                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix}"
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix} The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
                     )
                 );
             }
@@ -2422,7 +2428,7 @@ mod tests {
             assert_eq!(
                 envelope["message"],
                 format!(
-                    "Reservation {reservation_id} now retains protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}."
+                    "Reservation {reservation_id} now retains protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
                 )
             );
         }

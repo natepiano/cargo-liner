@@ -1235,7 +1235,7 @@ fn unspawnable_git_preserves_the_complete_io_diagnostic() {
     assert_eq!(
         diagnostic,
         format!(
-            "cargo-berth init failed. Cannot run git worktree at {}: {}",
+            "cargo-berth init failed. Cannot run git worktree at {}: {}. Restore access to Git. Run `git worktree list`.",
             repository
                 .path()
                 .canonicalize()
