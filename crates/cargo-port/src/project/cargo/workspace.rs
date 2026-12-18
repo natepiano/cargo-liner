@@ -12,7 +12,7 @@ use crate::project::info::WorktreeHealth;
 use crate::project::paths;
 use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
-use crate::project::paths::PackageName;
+use crate::project::paths::PackageLabel;
 use crate::project::paths::RootDirectoryName;
 
 /// A Rust workspace project. Contains member groups in addition to the
@@ -38,8 +38,8 @@ impl Workspace {
     pub(crate) fn has_members(&self) -> bool { self.groups.iter().any(|g| !g.members().is_empty()) }
 
     /// Cargo package name when present, otherwise directory leaf.
-    pub(crate) fn package_name(&self) -> PackageName {
-        PackageName(self.name.as_deref().map_or_else(
+    pub(crate) fn package_label(&self) -> PackageLabel {
+        PackageLabel(self.name.as_deref().map_or_else(
             || paths::directory_leaf(self.path.as_path()),
             str::to_string,
         ))

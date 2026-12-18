@@ -329,7 +329,7 @@ pub fn build_pane_data_for_vendored(app: &App, vendored: &VendoredPackage) -> De
         PaneDataSource {
             abs_path,
             display_path: &display_path,
-            name: vendored.package_name().into_string(),
+            name: vendored.package_label().into_string(),
             package_presence: PackagePresence::Present,
             cargo: Some(cargo),
             worktree_item: None,
@@ -448,7 +448,7 @@ fn build_pane_data_for_workspace(
         PaneDataSource {
             abs_path,
             display_path,
-            name: ws.package_name().into_string(),
+            name: ws.package_label().into_string(),
             package_presence: PackagePresence::from(ws.name().is_some()),
             cargo: Some(cargo),
             worktree_item: worktree_item_ref,
@@ -488,7 +488,7 @@ fn build_pane_data_for_package(
         PaneDataSource {
             abs_path,
             display_path,
-            name: pkg.package_name().into_string(),
+            name: pkg.package_label().into_string(),
             package_presence: PackagePresence::Present,
             cargo: Some(cargo),
             worktree_item: worktree_item_ref,

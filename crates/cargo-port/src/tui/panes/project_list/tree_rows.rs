@@ -902,9 +902,9 @@ fn render_wt_member(
                 let m = &g.members()[mi];
                 (
                     Some(m),
-                    m.package_name().into_string(),
-                    ws.package_name().into_string(),
-                    member_sibling_prefix(&m.package_name().into_string(), g.members()),
+                    m.package_label().into_string(),
+                    ws.package_label().into_string(),
+                    member_sibling_prefix(&m.package_label().into_string(), g.members()),
                 )
             },
             RustProject::Package(_) => (None, String::new(), String::new(), 0),
@@ -937,7 +937,7 @@ fn render_wt_member(
 fn member_sibling_prefix(name: &str, siblings: &[Package]) -> usize {
     siblings
         .iter()
-        .map(|sibling| sibling.package_name().into_string())
+        .map(|sibling| sibling.package_label().into_string())
         .filter(|sibling| sibling != name)
         .map(|sibling| columns::shared_name_prefix(name, &sibling))
         .max()
@@ -971,9 +971,9 @@ fn render_member_item(
             let m = &group.members()[member_index];
             (
                 Some(m),
-                m.package_name().into_string(),
-                ws.package_name().into_string(),
-                member_sibling_prefix(&m.package_name().into_string(), group.members()),
+                m.package_label().into_string(),
+                ws.package_label().into_string(),
+                member_sibling_prefix(&m.package_label().into_string(), group.members()),
             )
         },
         RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
@@ -986,9 +986,9 @@ fn render_member_item(
             let m = &group.members()[member_index];
             (
                 Some(m),
-                m.package_name().into_string(),
-                ws.package_name().into_string(),
-                member_sibling_prefix(&m.package_name().into_string(), group.members()),
+                m.package_label().into_string(),
+                ws.package_label().into_string(),
+                member_sibling_prefix(&m.package_label().into_string(), group.members()),
             )
         },
         _ => (None, String::new(), String::new(), 0),
@@ -1053,18 +1053,18 @@ fn render_vendored_item(
     let (vendored, vendored_display_name) = match &item.root_item {
         RootItem::Rust(RustProject::Workspace(ws)) => {
             let v = &ws.vendored()[vendored_index];
-            (Some(v), v.package_name().into_string())
+            (Some(v), v.package_label().into_string())
         },
         RootItem::Rust(RustProject::Package(pkg)) => {
             let v = &pkg.vendored()[vendored_index];
-            (Some(v), v.package_name().into_string())
+            (Some(v), v.package_label().into_string())
         },
         RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
             let entry = worktree_group
                 .single_live()
                 .unwrap_or(&worktree_group.primary);
             let v = &entry.rust_info().vendored()[vendored_index];
-            (Some(v), v.package_name().into_string())
+            (Some(v), v.package_label().into_string())
         },
         _ => (None, String::new()),
     };
@@ -1096,7 +1096,7 @@ fn render_vendored_child(
     let Some(vendored) = vendored else {
         return render_missing_vendored(prefix);
     };
-    let name = constants::vendored_row_label(vendored.package_name().as_str());
+    let name = constants::vendored_row_label(vendored.package_label().as_str());
     let ancestor_lifecycle = ctx.project_list.row_lifecycle(ancestor_path);
     render_child_item(ctx, vendored, &name, sorted, prefix, ancestor_lifecycle)
 }
@@ -1182,7 +1182,7 @@ fn render_wt_vendored_item(
         _ => None,
     };
     let vendored_display_name =
-        vendored_pkg.map_or_else(String::new, |p| p.package_name().into_string());
+        vendored_pkg.map_or_else(String::new, |p| p.package_label().into_string());
     let name = constants::vendored_row_label(&vendored_display_name);
     vendored_pkg.map_or_else(
         || {

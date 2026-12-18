@@ -23,7 +23,7 @@ pub(super) const CRATES_IO_REFRESH_MIN_AGE_SECS: u64 = 3600;
 // `poll` bounds work with `MAX_MSGS_PER_FRAME`.
 pub(super) const MAX_MSGS_PER_FRAME: usize = 50;
 
-// `repo_handlers` uses `PR_CHECK_POLL_SECS` to space pull-request check polling.
+// `pull_requests` uses `PR_CHECK_POLL_SECS` to space pull-request check polling.
 pub(super) const PR_CHECK_POLL_SECS: u64 = 10;
 
 // `poll` logs one background message whose apply takes `SLOW_BG_MSG_MS` or more.
