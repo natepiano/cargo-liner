@@ -64,6 +64,7 @@ use crate::gate::install::ManagedHookInstallation;
 use crate::gate::permit::ForcedIntegrationPermitReplayError;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::DeferredMaintenance;
+use crate::git::GitError;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::EventId;
@@ -83,6 +84,7 @@ use crate::ledger::ForeignReservationIdSet;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalCompaction;
+use crate::ledger::JournalCompactionError;
 use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerInitialization;
@@ -2354,8 +2356,8 @@ impl OutputEnvelope {
     ) -> Self {
         let mut message = format!("cargo-berth {} failed. {error}", command_verb.as_str());
         let recovery = error.downcast_ref::<LedgerError>().and_then(LedgerError::recovery).unwrap_or_else(|| match command_verb {
-            _ if error.is::<crate::git::GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
-            CommandVerb::Init if error.is::<crate::ledger::JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
+            _ if error.is::<GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
+            CommandVerb::Init if error.is::<JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
             CommandVerb::Init => "Restore access to the ledger. Run `cargo-berth init`.",
             CommandVerb::Integrate => "Check the target and repair missing Git objects. Run `git fsck --full`.",
             _ => "Check the repository and ledger with `cargo-berth board --json`.",
@@ -6050,6 +6052,7 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
 
+    use serde_json::Error;
     use serde_json::json;
 
     use super::CommandVerb;
@@ -6084,7 +6087,7 @@ mod tests {
 
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 
-    fn assert_recovery(output: &OutputEnvelope, expected: &str) -> Result<(), serde_json::Error> {
+    fn assert_recovery(output: &OutputEnvelope, expected: &str) -> Result<(), Error> {
         assert_eq!(output.render_text(), expected);
         assert_eq!(serde_json::to_value(output)?["message"], expected);
         Ok(())
@@ -6124,7 +6127,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_board() -> Result<(), serde_json::Error> {
+    fn refusal_recovery_board() -> Result<(), Error> {
         let id = ReservationId::new();
         let output = OutputEnvelope::reservation_lifecycle_query_rejected(
             super::ReservationLifecycleQueryRejection::UnknownReservation { reservation_id: id },
@@ -6138,7 +6141,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_replay() -> Result<(), serde_json::Error> {
+    fn refusal_recovery_replay() -> Result<(), Error> {
         let id = ReservationId::new();
         let output = OutputEnvelope::replay_failure(
             CommandVerb::Board,
@@ -6154,7 +6157,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_contention() -> Result<(), serde_json::Error> {
+    fn refusal_recovery_contention() -> Result<(), Error> {
         let output = OutputEnvelope::transaction_error(
             CommandVerb::Claim,
             &super::LedgerTransactionError::LockContention("/repo/lock".into()),
@@ -6169,7 +6172,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_arguments() -> Result<(), serde_json::Error> {
+    fn refusal_recovery_arguments() -> Result<(), Error> {
         for verb in [
             CommandVerb::Check,
             CommandVerb::Claim,
@@ -6191,7 +6194,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_selection() -> Result<(), serde_json::Error> {
+    fn refusal_recovery_selection() -> Result<(), Error> {
         for verb in [
             CommandVerb::Board,
             CommandVerb::Drift,
@@ -6208,7 +6211,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_claim() -> Result<(), serde_json::Error> {
+    fn refusal_recovery_claim() -> Result<(), Error> {
         let id = ReservationId::new();
         assert_recovery(
             &OutputEnvelope::claim_scopes_already_held(id),

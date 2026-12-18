@@ -14,6 +14,7 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::answer::OrderingReplacement;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
@@ -159,16 +160,11 @@ impl RecoveryCommandLine {
     }
 
     /// ClaimArguments encodes values that start with a dash as --flag=value.
-    pub(crate) fn claim_with_replacement(
-        &self,
-        replacement: crate::answer::OrderingReplacement,
-    ) -> String {
+    pub(crate) fn claim_with_replacement(&self, replacement: OrderingReplacement) -> String {
         let mut command = self.clone();
         match replacement {
-            crate::answer::OrderingReplacement::Replace => {
-                command.arguments.push("--replace".into())
-            },
-            crate::answer::OrderingReplacement::Keep => {
+            OrderingReplacement::Replace => command.arguments.push("--replace".into()),
+            OrderingReplacement::Keep => {
                 command.arguments.retain(|argument| argument != "--replace")
             },
         }
