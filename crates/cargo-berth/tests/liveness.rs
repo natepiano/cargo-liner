@@ -2551,16 +2551,20 @@ fn release_names_the_replacement_checkout_and_recorded_holder() {
     assert_eq!(release.status.code(), Some(5));
     let envelope = json_output(&release);
     assert_eq!(envelope["status"], "invalid_input");
-    let message = envelope["message"].as_str().expect("release message");
-    for detail in [
-        "replacement checkout",
-        history.holder.to_str().expect("holder path"),
-        replacement,
-        &old,
-        "Verify",
-    ] {
-        assert!(message.contains(detail), "{message}");
-    }
+    let id = &history.reservation_id;
+    let expected = format!(
+        "A replacement checkout with identity {replacement} occupies {}. \
+         Reservation {id} belongs to the previous holder {old}. \
+         The reservation remains active. \
+         Run `git merge-base --is-ancestor {} main`. \
+         If Git exits with code 0 and the replacement checkout has moved, run `cargo-berth release {id}`.",
+        history.holder.display(),
+        history.work_head
+    );
+    assert_eq!(envelope["message"], expected);
+    let terminal = run_berth(root, &["release", id]);
+    assert_eq!(terminal.status.code(), Some(5));
+    assert_eq!(terminal.stdout, format!("{expected}\n").as_bytes());
 }
 
 #[test]
