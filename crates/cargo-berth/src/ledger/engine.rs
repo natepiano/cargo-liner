@@ -103,14 +103,13 @@ mod tests {
     use super::prepare_once;
     use super::refresh;
     use super::version;
-    use crate::ledger::test_support::claim_base;
-    use crate::ledger::test_support::scratch_repository;
+    use crate::ledger::test_support;
 
     #[test]
     fn concurrent_worktrees_prepare_once_after_a_change() -> Result<(), Box<dyn Error>> {
-        let repository = scratch_repository();
+        let repository = test_support::scratch_repository();
         let root = repository.path();
-        let _ = claim_base(root);
+        let _ = test_support::claim_base(root);
         let parent = tempfile::tempdir()?;
         let linked = parent.path().join("linked");
         assert!(
@@ -151,7 +150,7 @@ mod tests {
 
     #[test]
     fn failed_verification_retries_on_the_next_call() -> Result<(), Box<dyn Error>> {
-        let repository = scratch_repository();
+        let repository = test_support::scratch_repository();
         let root = repository.path();
         Ledger::initialize(root)?;
         let marker = root.join(".git/cargo-berth").join(VERSION_FILE);
@@ -169,7 +168,7 @@ mod tests {
 
     #[test]
     fn engine_change_replaces_an_old_post_commit() -> Result<(), Box<dyn Error>> {
-        let repository = scratch_repository();
+        let repository = test_support::scratch_repository();
         let root = repository.path();
         Ledger::initialize(root)?;
         prepare(root);
@@ -187,7 +186,7 @@ mod tests {
 
     #[test]
     fn matching_version_skips_preparation() -> Result<(), Box<dyn Error>> {
-        let repository = scratch_repository();
+        let repository = test_support::scratch_repository();
         Ledger::initialize(repository.path())?;
         let context = WorktreeContext::discover(repository.path())?;
         fs::write(context.ledger_directory().join(VERSION_FILE), version())?;
