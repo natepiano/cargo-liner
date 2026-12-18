@@ -42,8 +42,9 @@ use crate::fact_store::CachedCodeIdentity;
 use crate::fact_store::CachedFact;
 use crate::fact_store::CellRow;
 use crate::fact_store::FactCache;
+use crate::fact_store::FollowMemo;
+use crate::fact_store::MemoUpdate;
 use crate::fact_store::PendingMemos;
-use crate::fact_store::StoredMemo;
 use crate::facts;
 use crate::facts::BlobSource;
 use crate::facts::StoredSyntax;
@@ -720,7 +721,7 @@ impl<'a> FindingSource<'a> {
         }
     }
 
-    pub(crate) fn follow_memo(&mut self, finding: &str) -> Option<StoredMemo> {
+    pub(crate) fn follow_memo(&mut self, finding: &str) -> Option<FollowMemo> {
         let FollowMemoWrites::Collecting { unit, .. } = &self.follow_memos else {
             return None;
         };
@@ -730,7 +731,7 @@ impl<'a> FindingSource<'a> {
         stage_times::during!(Stage::Cache, || self.fact_cache.lookup_memo(unit, finding))
     }
 
-    pub(crate) fn keep_follow_memo(&mut self, memo: StoredMemo) {
+    pub(crate) fn keep_follow_memo(&mut self, memo: MemoUpdate) {
         if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos
             && rows.keep(memo).is_err()
         {
