@@ -427,7 +427,7 @@ mod tests {
         };
         assert_eq!(
             refusal.message(),
-            "target `missing` does not resolve to a local branch"
+            "target `missing` does not resolve to a local branch. Run `git branch --list` to select another local branch."
         );
         let automatic = resolve_claim_target(
             directory.path(),

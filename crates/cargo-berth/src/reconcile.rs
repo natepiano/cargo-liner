@@ -6779,7 +6779,7 @@ mod tests {
         assert_eq!(
             output["message"],
             format!(
-                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}",
+                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.",
                 root.display()
             )
         );

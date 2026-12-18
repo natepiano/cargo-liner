@@ -1918,10 +1918,16 @@ fn blocked_check_message_names_only_the_foreign_holder_run() {
     let envelope = json_output(&blocked);
     assert_eq!(envelope["status"], "blocked_by_overlap");
     let message = envelope["message"].as_str().expect("blocked check message");
+    let (_, guidance) = envelope["presentation"]["blocks"][0]["detail"]
+        .as_str()
+        .expect("blocked check detail")
+        .split_once("\n\n")
+        .expect("holder facts and answer commands");
+    assert!(guidance.contains(&format!("--after {holder_id}")));
     assert_eq!(
         message,
         format!(
-            "Reservation {holder_id} (coordination run {holder_run}) on refs/heads/main (explicit claim, update the holder library) holds paths that overlap the requested paths; reduce the requested scopes or coordinate with the holder, then retry."
+            "Reservation {holder_id} (coordination run {holder_run}) on refs/heads/main (explicit claim, update the holder library) holds paths that overlap the requested paths; reduce the requested scopes or coordinate with the holder, then retry. Run `cargo-berth board --json` to inspect the holders.\n\n{guidance}"
         )
     );
     assert!(

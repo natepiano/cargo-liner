@@ -606,7 +606,9 @@ fn direct_release_waits_for_a_cover_at_a_present_integration_target() {
             );
             assert_eq!(
                 response["message"],
-                format!("Target integration is uncovered; reservation {id} remains outstanding."),
+                format!(
+                    "Target integration is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+                ),
                 "{response}"
             );
             let board = repo.board();
@@ -682,7 +684,9 @@ fn direct_release_waits_when_the_integration_checkout_switches_branch() {
     assert_eq!(response["status"], "outstanding", "{response}");
     assert_eq!(
         response["message"],
-        format!("Target integration is uncovered; reservation {id} remains outstanding."),
+        format!(
+            "Target integration is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+        ),
         "{response}"
     );
 }
@@ -1121,7 +1125,9 @@ fn assert_recreated_holder_recovery(previous_holder: PreviousHolder) {
                 json_output(&recovered)["message"]
                     .as_str()
                     .expect("refusal should have a message")
-                    .contains("is still live. Recover from its current worktree.")
+                    .contains(
+                        "is still live. Run `git worktree list` to find its current worktree."
+                    )
             );
             assert_eq!(
                 fs::read(repository.path().join(JOURNAL_PATH)).expect("journal should read"),

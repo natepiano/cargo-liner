@@ -1568,7 +1568,7 @@ fn assert_check_contention(root: &Path, output: &Output) {
     assert_eq!(
         envelope["message"],
         format!(
-            "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+            "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry. After the lock clears, run `cargo-berth board --json` to check the ledger.",
             root.canonicalize()
                 .expect("the worktree root should resolve")
                 .join(LOCK_PATH)

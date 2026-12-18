@@ -701,7 +701,7 @@ fn a_contended_ledger_states_the_engine_message() -> TestResult {
     assert_eq!(
         String::from_utf8(output.stderr)?,
         format!(
-            "{LOCK_CONTENTION_SUMMARY}\n\nTimed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.\n",
+            "{LOCK_CONTENTION_SUMMARY}\n\nTimed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry. After the lock clears, run `cargo-berth board --json` to check the ledger.\n",
             lock.display()
         )
     );

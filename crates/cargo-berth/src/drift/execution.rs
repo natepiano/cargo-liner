@@ -1068,20 +1068,20 @@ mod tests {
         );
         assert_eq!(
             PostWriteClaimRejection::ReservationLimitReached(4).diagnostic(&root),
-            "Cannot claim after the write in /repo: repository policy permits at most 4 live reservations"
+            "Cannot claim after the write in /repo: repository policy permits at most 4 live reservations. Run `cargo-berth board --json` to find finished reservations to release."
         );
         assert_eq!(
             PostWriteClaimRejection::InvalidDeclaredScopes(DeclaredReservationScopeSetError::Empty)
                 .diagnostic(&root),
-            "Cannot claim after the write in /repo: provide at least one reservation path and retry"
+            "Cannot claim after the write in /repo: provide at least one reservation path and retry. Run `git status --short` to check the changed paths."
         );
         assert_eq!(
             PostWriteClaimRejection::EnrollmentDisappeared("/repo/config".into()).diagnostic(&root),
-            "Cannot claim after the write in /repo: repository enrollment disappeared while claiming; expected /repo/config"
+            "Cannot claim after the write in /repo: repository enrollment disappeared while claiming; expected /repo/config. Restore the configuration. Run `cargo-berth board --json` to verify enrollment."
         );
         assert_eq!(
             PostWriteClaimRejection::MissingChangedPath.diagnostic(&root),
-            "Cannot claim after the write in /repo: no path changed"
+            "Cannot claim after the write in /repo: no path changed. Run `git status --short` to check the changed paths."
         );
     }
 
