@@ -797,6 +797,41 @@ fn checkpoint_operation(
     ))
 }
 
+fn require_absent_holder(
+    repository: &RepositorySnapshot,
+    reservation: &Reservation,
+) -> Result<WorktreeRegistry, ReleaseRejection> {
+    let holder: &Path = reservation.worktree_root().as_ref();
+    let id = reservation.id();
+    let refuse = ReleaseRejection::ForeignActiveReservation;
+    let registry = WorktreeRegistry::read(repository).map_err(|error| {
+        refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}", holder.display()))
+    })?;
+    match registry.release_holder_presence(reservation) {
+        HolderIdentityPresence::Live => Err(refuse(format!(
+            "reservation {id} is active in another worktree and must be checkpointed from its holder"
+        ))),
+        HolderIdentityPresence::Unverifiable => {
+            let path_state = match holder.try_exists() {
+                Ok(false) => "was not found".to_owned(),
+                Ok(true) => "still exists".to_owned(),
+                Err(error) => format!("could not be checked ({error})"),
+            };
+            let blockers = registry
+                .identity_blockers(repository.context().common_git_directory(), reservation);
+            Err(refuse(format!(
+                "The recorded holder path {} for reservation {id} {path_state}. \
+                 Cannot confirm that the holder is absent. {blockers} \
+                 Remove unused registrations with `git worktree remove` or `git worktree prune`. \
+                 For each worktree in use, run `cargo-berth board` there to create a missing identity. \
+                 Run `cargo-berth release {id}` again.",
+                holder.display()
+            )))
+        },
+        HolderIdentityPresence::Absent => Ok(registry),
+    }
+}
+
 /// Checkpoint the recorded holder head only when the holder is absent and trunk contains its work.
 fn absent_holder_checkpoint(
     context: &ReleaseRepositoryContext<'_>,
@@ -807,34 +842,7 @@ fn absent_holder_checkpoint(
     let holder: &Path = reservation.worktree_root().as_ref();
     let id = reservation.id();
     let refuse = ReleaseRejection::ForeignActiveReservation;
-    let registry = WorktreeRegistry::read(repository).map_err(|error| {
-        refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}", holder.display()))
-    })?;
-    match registry.release_holder_presence(reservation) {
-        HolderIdentityPresence::Live => {
-            return Err(refuse(format!(
-                "reservation {id} is active in another worktree and must be checkpointed from its holder"
-            )));
-        },
-        HolderIdentityPresence::Unverifiable => {
-            let path_state = match holder.try_exists() {
-                Ok(false) => "was not found".to_owned(),
-                Ok(true) => "still exists".to_owned(),
-                Err(error) => format!("could not be checked ({error})"),
-            };
-            let blockers = registry
-                .identity_blockers(repository.context().common_git_directory(), reservation);
-            return Err(refuse(format!(
-                "The recorded holder path {} for reservation {id} {path_state}. \
-                 Cannot confirm that the holder is absent. {blockers} \
-                 Remove unused registrations with `git worktree remove` or `git worktree prune`. \
-                 For each worktree in use, run `cargo-berth board` there to create a missing identity. \
-                 Run `cargo-berth release {id}` again.",
-                holder.display()
-            )));
-        },
-        HolderIdentityPresence::Absent => {},
-    }
+    let registry = require_absent_holder(repository, reservation)?;
     let RecordedWorkHead::Clean(head) = reservation.recorded_work_head() else {
         return Err(refuse(format!(
             "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {}.",
@@ -851,6 +859,18 @@ fn absent_holder_checkpoint(
         target: trunk.clone(),
         refusal,
     };
+    if let Some((replacement, _)) = registry
+        .replacement_at_holder_path(repository.context().common_git_directory(), reservation)
+    {
+        return Err(refuse(format!(
+            "A replacement checkout with identity {replacement} occupies {}. \
+             Reservation {id} belongs to the previous holder {}. \
+             Verify that the trunk contains the previous holder's work at {head}. \
+             The reservation remains active.",
+            holder.display(),
+            reservation.actor().worktree
+        )));
+    }
     if !matches!(holder.try_exists(), Ok(false)) {
         return Err(reject(CheckpointEvidenceStep::WorktreeRegistry.refusal(
             holder.display(),

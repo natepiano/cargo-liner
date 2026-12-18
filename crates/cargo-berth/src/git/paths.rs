@@ -176,45 +176,11 @@ pub(crate) struct OpenCheckpointOwner {
 pub(crate) enum CheckpointPathOwnership {
     Owned,
     OutsideGroup(ReservationScopePath),
+    OutsideLaterClaim(ReservationScopePath),
     ProtectedByOtherWork {
         path:           ReservationScopePath,
         reservation_id: ReservationId,
     },
-}
-
-fn require_changes(
-    source: &str,
-    range: &str,
-    commits: &[CommitPaths],
-) -> Result<(), CheckpointRefusal> {
-    if commits.iter().all(|commit| commit.paths.is_empty()) {
-        return Err(CheckpointEvidenceStep::CommitPaths
-            .refusal(range, format_args!("{source} reported no changed paths")));
-    }
-    Ok(())
-}
-
-impl CheckpointPathOwnership {
-    /// Check each commit's paths, including merge changes against the first parent.
-    pub(crate) fn prove_commit_diffs(
-        repository_root: &Path,
-        start: &GitObjectId,
-        end: &GitObjectId,
-        check: impl Fn(CheckpointOwnershipCheck) -> CheckpointOwnershipCheck,
-        assess: impl Fn(&[u8]) -> Result<Self, CheckpointRefusal>,
-    ) -> Result<(), CheckpointRefusal> {
-        let range = format!("{start}..{end}");
-        let (source, commits) = read_commit_paths(repository_root, &range, [range.as_str()])?;
-        require_changes(&source, &range, &commits)?;
-        let mut proof = CheckpointPathProof {
-            assess:        &assess,
-            unowned_paths: Vec::new(),
-        };
-        for commit in commits {
-            proof.record(&commit.id, check(commit.check), commit.paths)?;
-        }
-        proof.finish()
-    }
 }
 
 struct CheckpointPathProof<'assessment> {
@@ -234,6 +200,10 @@ impl CheckpointPathProof<'_> {
                 CheckpointPathOwnership::Owned => {},
                 CheckpointPathOwnership::OutsideGroup(path) => {
                     self.unowned_paths.push(check.finding(commit, path));
+                },
+                CheckpointPathOwnership::OutsideLaterClaim(path) => {
+                    self.unowned_paths
+                        .push(CheckpointOwnershipCheck::LaterClaimSuffix.finding(commit, path));
                 },
                 CheckpointPathOwnership::ProtectedByOtherWork {
                     path,
@@ -730,7 +700,7 @@ pub(crate) fn first_parent_commit_paths(
 ) -> Result<Vec<CommitPaths>, CheckpointRefusal> {
     let range = format!("{start}..{end}");
     let excluded_target = format!("{GIT_EXCLUDE_REVISION_PREFIX}{target}");
-    let (_, commits) = read_commit_paths(
+    let commits = read_commit_paths(
         repository_root,
         &format!("{range} {excluded_target}"),
         [GIT_FIRST_PARENT_ARG, &range, &excluded_target],
@@ -747,7 +717,7 @@ fn read_commit_paths<'argument>(
     repository_root: &Path,
     subject: &str,
     range_arguments: impl IntoIterator<Item = &'argument str>,
-) -> Result<(String, Vec<CommitPaths>), CheckpointRefusal> {
+) -> Result<Vec<CommitPaths>, CheckpointRefusal> {
     let record_format = format!("--format=%x00{GIT_RANGE_COMMIT_RECORD_MARKER}%x00%H%x00%P");
     let arguments: Vec<_> = [
         GIT_LOG_COMMAND,
@@ -765,8 +735,7 @@ fn read_commit_paths<'argument>(
     .collect();
     let reply = CheckpointEvidenceStep::CommitPaths
         .git_output(subject, command::query(repository_root, &arguments))?;
-    let commits = parse_commit_paths(&reply.output.stdout, subject, &reply.source)?;
-    Ok((reply.source, commits))
+    parse_commit_paths(&reply.output.stdout, subject, &reply.source)
 }
 
 /// Parse the range log into commits, each with its first parent.
@@ -1370,10 +1339,6 @@ mod tests {
                 diagnostic(super::parse_commit_paths(&input, "A", source))?,
                 format!("Cannot read the changed paths in {subject}: git log at /repo {expected}"));
         }
-        assert_eq!(
-            diagnostic(super::require_changes(source, "A", &[]))?,
-            "Cannot read the changed paths in A: git log at /repo reported no changed paths"
-        );
         Ok(())
     }
 
