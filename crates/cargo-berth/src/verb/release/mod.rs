@@ -211,24 +211,25 @@ fn release_reconciled_request(
         .with_alerts(reconciliation_report.alerts);
     }
     // Already settled reservations still report a changed proof without another lifecycle edit.
-    if reconciliation_report
+    if let Ok(snapshot) = reconciliation_report
         .repository_snapshot
         .reservation(release_request.reservation_id)
-        .is_ok_and(|snapshot| {
-            matches!(
-                snapshot.evidence,
-                RepositoryReservationEvidence::Released { .. }
-            )
-        })
+        && let RepositoryReservationEvidence::Released {
+            protected_tip,
+            disposition,
+            ..
+        } = &snapshot.evidence
         && let Some(evidence) = reconciliation_report
             .evidence
             .iter()
             .find(|evidence| evidence.reservation_id == release_request.reservation_id)
     {
-        return OutputEnvelope::release_evidence_revalidated(
+        return OutputEnvelope::release_reconciled_evidence(
             release_request.reservation_id,
+            disposition,
             evidence.status.clone(),
-            CoordinationRunMarkerRetirement::AlreadyAbsent,
+            target,
+            protected_tip,
         )
         .with_alerts(reconciliation_report.alerts);
     }
@@ -1173,6 +1174,7 @@ fn released_evidence_operation(
     ) else {
         return Ok(already_settled_operation(
             reservation,
+            release_repository_context.repository_trunk,
             disposition,
             IntegrationEvidenceStatus::ObjectUnknown,
             protected_tip.clone(),
@@ -1198,6 +1200,7 @@ fn released_evidence_operation(
     };
     Ok(already_settled_operation(
         reservation,
+        release_repository_context.repository_trunk,
         disposition,
         evidence,
         protected_tip.clone(),
@@ -1212,6 +1215,7 @@ fn released_evidence_operation(
 /// a release that acted from one that found the work already done.
 fn already_settled_operation(
     reservation: &Reservation,
+    repository_trunk: &IntegrationTarget,
     disposition: &ReleaseDisposition,
     evidence: IntegrationEvidenceStatus,
     protected_tip: ProtectedReservationTip,
@@ -1239,7 +1243,7 @@ fn already_settled_operation(
         (_, ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None) => {
             ReleaseRetentionPlan::RetainProtectedTip {
                 reservation_id,
-                protected_tip,
+                protected_tip: protected_tip.clone(),
             }
         },
     };
@@ -1251,6 +1255,8 @@ fn already_settled_operation(
             edit_blocking_status: reservation.edit_blocking_status(),
         },
         payload_seed: ReleasePayloadSeed::AlreadySettled {
+            target: reservation.target().or_trunk(repository_trunk).clone(),
+            protected_tip,
             reservation_id,
             disposition: disposition.clone(),
             evidence,
@@ -1503,6 +1509,8 @@ enum ReleasePayloadSeed {
         evidence:       IntegrationEvidenceStatus,
     },
     AlreadySettled {
+        target:         IntegrationTarget,
+        protected_tip:  ProtectedReservationTip,
         reservation_id: ReservationId,
         disposition:    ReleaseDisposition,
         evidence:       IntegrationEvidenceStatus,
@@ -1585,10 +1593,18 @@ impl ReleasePayloadSeed {
                 evidence,
             } => OutputEnvelope::release_evidence_revalidated(reservation_id, evidence, marker),
             Self::AlreadySettled {
+                target,
+                protected_tip,
                 reservation_id,
                 disposition,
                 evidence,
-            } => OutputEnvelope::release_already_settled(reservation_id, disposition, evidence),
+            } => OutputEnvelope::release_already_settled(
+                reservation_id,
+                disposition,
+                evidence,
+                &target,
+                &protected_tip,
+            ),
             Self::Released {
                 reservation_id,
                 disposition,
