@@ -169,8 +169,10 @@ The load averages before the first walk were 11.19, 18.73, and 20.37.
 Mount each configured filesystem before the service starts. Give the
 service `CAP_SYS_ADMIN` to open and watch the filesystems. Give it
 `CAP_DAC_READ_SEARCH` to read protected folders. Put the runtime directory
-under `/run` with mode `0755`. The sizes file has mode `0644`. Mount `/proc`
-so the service can resolve directory handles.
+under `/run` with mode `0755`. The sizes file has mode `0644`. Keep the
+runtime directory across a restart (systemd `RuntimeDirectoryPreserve =
+"restart"`), so the last sizes file stays readable until the first new write.
+Mount `/proc` so the service can resolve directory handles.
 
 An open error gives its cause. A configured root path cannot contain a symbolic link.
 A mark error starts with `cannot mark the filesystem with fanotify:`.
