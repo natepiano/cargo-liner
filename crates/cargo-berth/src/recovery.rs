@@ -12,7 +12,6 @@ use crate::edge::OrderingGraph;
 use crate::git;
 use crate::git::GitError;
 use crate::git::Reachability;
-use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
@@ -23,7 +22,6 @@ use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::CanonicalWorktreeRoot;
-use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::CommittedActionValidation;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
@@ -705,20 +703,9 @@ fn validate_absent_holder_integration(
     let work_head =
         HolderIntegration::observe_work_head(&holder_observation, &registry, reservation)
             .map_err(RecoveryRejection::from)?;
-    let claim_branch_at_target = match reservation.head_snapshot() {
-        ClaimHeadSnapshot::Branch { full_ref, .. } => {
-            match git::reference_lookup(repository.repository_root(), &full_ref.to_string())
-                .map_err(RecoveryRejection::Git)?
-            {
-                ReferenceLookup::Present(branch_tip) => {
-                    git::reachability(repository.repository_root(), &branch_tip, target.as_ref())
-                        .map_err(RecoveryRejection::Git)?
-                },
-                ReferenceLookup::Missing => Reachability::Ancestor,
-            }
-        },
-        ClaimHeadSnapshot::Detached { .. } => Reachability::Ancestor,
-    };
+    let claim_branch_at_target = reservation
+        .claim_branch_at_target(repository.repository_root(), target.as_ref())
+        .map_err(RecoveryRejection::Git)?;
     let trunk_head = reservation::current_trunk(&repository.object_reader(), trunk.short_name())
         .map_err(RecoveryRejection::Git)?;
     let work_head_at_target = git::reachability(
