@@ -1,9 +1,3 @@
-/// A whitespace run's byte offset and character count within a stats line.
-struct Gap {
-    start: usize,
-    len:   usize,
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SccacheStatFieldMatch<'a> {
     Field { label: &'a str, value: &'a str },
@@ -13,6 +7,12 @@ pub(crate) enum SccacheStatFieldMatch<'a> {
 /// Split one `sccache --show-stats` line at its value column: the first run
 /// of two or more whitespace characters separates the label from the value.
 pub(crate) fn split_aligned_stat(text: &str) -> SccacheStatFieldMatch<'_> {
+    /// A whitespace run's byte offset and character count within a stats line.
+    struct Gap {
+        start: usize,
+        len:   usize,
+    }
+
     let mut gap: Option<Gap> = None;
     for (idx, ch) in text.char_indices() {
         if ch.is_whitespace() {

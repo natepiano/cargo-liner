@@ -52,6 +52,7 @@ use crate::scan;
 use crate::tui::panes::DescriptionBlock;
 use crate::tui::panes::DescriptionState;
 use crate::tui::panes::targets;
+use crate::tui::panes::targets::TargetLookupContext;
 use crate::tui::project_list::ProjectPathLookup::Found;
 use crate::tui::project_list::ProjectPathLookup::StaleRoute;
 use crate::tui::project_list::ProjectPathLookup::UnknownPath;
@@ -778,7 +779,11 @@ fn build_pane_data_common(app: &App, src: PaneDataSource<'_>) -> DetailPaneData 
         };
     }
 
-    let targets = targets::lookup_targets_data(app, &abs_path_owned, src.worktree_item);
+    let context = src.worktree_item.map_or(
+        TargetLookupContext::SelectedPath,
+        TargetLookupContext::RootSelection,
+    );
+    let targets = targets::lookup_targets_data(app, &abs_path_owned, context);
     assemble_detail_pane_data(package, runtime.git_detail, runtime.worktrees, targets)
 }
 

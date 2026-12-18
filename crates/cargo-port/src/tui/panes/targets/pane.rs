@@ -609,6 +609,10 @@ fn source_col_width_from<'a>(target_entries: impl Iterator<Item = &'a TargetEntr
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use anyhow::Context;
+    use ratatui::layout::Position;
     use ratatui::layout::Rect;
 
     use super::TABLE_BOX;
@@ -620,9 +624,21 @@ mod tests {
     use super::target_col_width_from;
     use super::targets_region;
     use crate::project::AbsolutePath;
+    use crate::scan::BackgroundMsg;
+    use crate::tui::app::App;
+    use crate::tui::dismiss_target::DismissTarget;
+    use crate::tui::interaction;
+    use crate::tui::interaction::ClickMode;
+    use crate::tui::keymap::TargetsAction;
+    use crate::tui::panes;
+    use crate::tui::panes::PaneId;
     use crate::tui::panes::RunTargetKind;
     use crate::tui::panes::TargetEntry;
     use crate::tui::panes::TargetSource;
+    use crate::tui::panes::targets::availability_tests;
+    use crate::tui::panes::targets::availability_tests::FixtureBinaries;
+    use crate::tui::panes::targets::availability_tests::TargetFixture;
+    use crate::tui::test_support;
 
     fn entry(display_name: &str, source_label: &str) -> TargetEntry {
         TargetEntry {
@@ -705,5 +721,149 @@ mod tests {
         assert_eq!(layout.target, target);
         assert_eq!(layout.source, source + target_budget - target);
         assert_eq!(layout.name_max, target.saturating_sub(TARGET_LEADING_PAD));
+    }
+
+    fn run_hint(app: &mut App) -> anyhow::Result<String> {
+        let buffer = test_support::draw_ui(app, 160)?;
+        Ok(test_support::rows(&buffer)
+            .last()
+            .context("status row")?
+            .clone())
+    }
+
+    #[test]
+    fn workspace_root_draws_every_members_binaries() -> anyhow::Result<()> {
+        let mut fixture =
+            TargetFixture::with_binaries(true, FixtureBinaries::Named(&["serve", "migrate"]))?;
+        fixture.app.set_focus_to_pane(PaneId::Targets);
+        let text = availability_tests::target_text(&mut fixture.app)?;
+        assert!(!text.contains("No Targets"), "{text}");
+        for owner in ["alpha", "zeta"] {
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.contains(owner)
+                        && (line.contains("migrate") || line.contains("serve")))
+                    .count(),
+                2,
+                "{owner} lists both binaries:\n{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn target_rows_and_runs_follow_owner_deletion_and_recreation() -> anyhow::Result<()> {
+        let mut fixture = TargetFixture::new(false)?;
+        fixture.app.set_focus_to_pane(PaneId::Targets);
+        assert!(run_hint(&mut fixture.app)?.contains("release"));
+        let buffer = test_support::draw_ui(&mut fixture.app, 160)?;
+        let area = fixture.app.panes.tiled_layout.area(PaneId::Targets);
+        let (x, y) = test_support::find_text_cell(&buffer, area, "demo").context("drawn target")?;
+        fixture.delete(0)?;
+        availability_tests::enter(&mut fixture.app);
+        assert!(fixture.app.inflight.take_pending_example_run().is_none());
+        assert!(!availability_tests::target_text(&mut fixture.app)?.contains("demo"));
+        assert!(!fixture.app.is_pane_tabbable(PaneId::Targets));
+        assert!(!run_hint(&mut fixture.app)?.contains("release"));
+        interaction::handle_click(&mut fixture.app, Position::new(x, y), ClickMode::Dispatch);
+        panes::dispatch_targets_action(TargetsAction::ReleaseBuild, &mut fixture.app);
+        assert!(fixture.app.inflight.take_pending_example_run().is_none());
+        availability_tests::package_record(&fixture.owners[0], "demo")?;
+        fixture.disk_reply(0, 64)?;
+        fixture.app.ensure_detail_cached();
+        fixture.app.set_focus_to_pane(PaneId::Targets);
+        assert!(run_hint(&mut fixture.app)?.contains("release"));
+        assert!(availability_tests::target_text(&mut fixture.app)?.contains("demo"));
+        availability_tests::enter(&mut fixture.app);
+        let queued = fixture
+            .app
+            .inflight
+            .take_pending_example_run()
+            .context("restored target run")?;
+        assert_eq!(queued.target_name, "demo");
+        assert_eq!(
+            queued.abs_path,
+            fixture.scratch.path().join("project").display().to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_targets_keep_live_owners_and_clamp_the_drawn_cursor() -> anyhow::Result<()> {
+        let mut fixture = TargetFixture::new(true)?;
+        fixture.app.set_focus_to_pane(PaneId::Targets);
+        let text = availability_tests::target_text(&mut fixture.app)?;
+        assert!(text.contains("alpha") && text.contains("zeta"));
+        fixture.app.panes.targets.viewport.set_pos(1);
+        fixture.delete(1)?;
+        panes::dispatch_targets_action(TargetsAction::ReleaseBuild, &mut fixture.app);
+        assert!(fixture.app.inflight.take_pending_example_run().is_none());
+        let text = availability_tests::target_text(&mut fixture.app)?;
+        assert!(text.contains("alpha"));
+        assert!(!text.contains("zeta"));
+        assert_eq!(fixture.app.panes.targets.viewport.pos(), 0);
+        assert!(run_hint(&mut fixture.app)?.contains("release"));
+        availability_tests::enter(&mut fixture.app);
+        let queued = fixture
+            .app
+            .inflight
+            .take_pending_example_run()
+            .context("live owner run")?;
+        assert_eq!(queued.target_name, "alpha");
+        assert_eq!(queued.abs_path, fixture.root.display().to_string());
+        Ok(())
+    }
+
+    #[test]
+    fn dismissed_and_rescanned_owners_leave_no_target_row_or_run() -> anyhow::Result<()> {
+        let mut fixture = TargetFixture::new(false)?;
+        assert!(availability_tests::target_text(&mut fixture.app)?.contains("demo"));
+        fixture.delete(0)?;
+        fixture
+            .app
+            .dismiss(DismissTarget::DeletedProject(AbsolutePath::from(
+                fixture.root.as_path(),
+            )));
+        fixture.app.ensure_detail_cached();
+        assert!(!availability_tests::target_text(&mut fixture.app)?.contains("demo"));
+        panes::dispatch_targets_action(TargetsAction::ReleaseBuild, &mut fixture.app);
+        assert!(fixture.app.inflight.take_pending_example_run().is_none());
+        fixture.app.rescan();
+        availability_tests::send(
+            &mut fixture.app,
+            BackgroundMsg::ScanResult {
+                projects:     Vec::new(),
+                disk_entries: Vec::new(),
+            },
+        )?;
+        fixture.app.ensure_detail_cached();
+        assert!(!availability_tests::target_text(&mut fixture.app)?.contains("demo"));
+        assert!(!run_hint(&mut fixture.app)?.contains("release"));
+        panes::dispatch_targets_action(TargetsAction::ReleaseBuild, &mut fixture.app);
+        assert!(fixture.app.inflight.take_pending_example_run().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_workspace_holds_every_cached_member_target() -> anyhow::Result<()> {
+        let mut fixture = TargetFixture::new(true)?;
+        fixture.app.set_focus_to_pane(PaneId::Targets);
+        assert!(availability_tests::target_text(&mut fixture.app)?.contains("alpha"));
+        fs::remove_dir_all(&fixture.root)?;
+        availability_tests::send(
+            &mut fixture.app,
+            BackgroundMsg::DiskUsage {
+                path:  AbsolutePath::from(fixture.root.as_path()),
+                bytes: 0,
+            },
+        )?;
+        availability_tests::enter(&mut fixture.app);
+        assert!(fixture.app.inflight.take_pending_example_run().is_none());
+        let text = availability_tests::target_text(&mut fixture.app)?;
+        assert!(!text.contains("alpha"));
+        assert!(!text.contains("zeta"));
+        assert!(!run_hint(&mut fixture.app)?.contains("release"));
+        assert!(!fixture.app.is_pane_tabbable(PaneId::Targets));
+        Ok(())
     }
 }
