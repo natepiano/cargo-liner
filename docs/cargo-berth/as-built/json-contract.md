@@ -1016,7 +1016,7 @@ accepts any reservation of the incident's run in its worktree.
 
 ## Release outcomes
 
-A successful `release` response carries `payload.kind = "release"`.
+A completed `release` response carries `payload.kind = "release"`.
 `payload.data` carries `reservation_id` and one of these status values.
 
 - `checkpointed`: an active reservation recorded its checkpoint. It carries
@@ -1045,6 +1045,13 @@ A successful `release` response carries `payload.kind = "release"`.
 The first six have envelope `status = "outstanding"`. `evidence_revalidated`
 and `already_settled` take the envelope status from `evidence` (`integrated`,
 `outstanding` for `not_integrated`, `trunk_rewritten`, or `object_unknown`).
+For `already_settled` and `evidence_revalidated`, a prior
+`integrated` or `rewritten_integration`
+disposition with current `trunk_rewritten` or `not_integrated` evidence
+returns exit 2. The message names the recorded target and the missing commit.
+Restore the commit to the target. Run `cargo-berth release <id>` again.
+Current `integrated` evidence still returns exit 0.
+
 `released` has `integrated` for an `integrated` or `rewritten_integration`
 disposition and `released` otherwise.
 
