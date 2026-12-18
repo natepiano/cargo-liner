@@ -29,6 +29,7 @@ use super::identity::RegisteredWorktreeBacklink;
 use super::identity::RegisteredWorktreeIdentity;
 use super::identity::RegisteredWorktreeOwnerObservation;
 use super::identity::ValidatedWorktreeOwner;
+use crate::git;
 use crate::git::GitError;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
@@ -152,7 +153,9 @@ impl WorktreeMarkerSweepContext {
                 RegisteredWorktreeIdentity::Resolved(worktree_id) => {
                     is_active(worktree_id, coordination_run_id)
                 },
-                RegisteredWorktreeIdentity::Unavailable => false,
+                RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable => {
+                    false
+                },
             })
     }
 }
@@ -196,7 +199,8 @@ impl WorktreeRegistry {
                     ..
                 } => {},
                 RegisteredWorktreeLocation::Discovered {
-                    identity: RegisteredWorktreeIdentity::Unavailable,
+                    identity:
+                        RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable,
                     ..
                 }
                 | RegisteredWorktreeLocation::Unavailable => {
@@ -205,6 +209,45 @@ impl WorktreeRegistry {
             }
         }
         presence
+    }
+
+    /// Describe each registration that prevents proof of holder absence.
+    pub(crate) fn identity_blockers(&self, common: &Path) -> String {
+        self.registrations
+            .iter()
+            .filter_map(|registration| {
+                let root = &registration.root;
+                let (directory, reason) = match &registration.location {
+                    RegisteredWorktreeLocation::Discovered {
+                        context, identity, ..
+                    } => {
+                        let reason = match identity {
+                            RegisteredWorktreeIdentity::Resolved(_) => return None,
+                            RegisteredWorktreeIdentity::Missing => "no cargo-berth identity",
+                            RegisteredWorktreeIdentity::Unavailable => {
+                                "cannot read the cargo-berth identity"
+                            },
+                        };
+                        (
+                            context.administrative_directory().display().to_string(),
+                            reason,
+                        )
+                    },
+                    RegisteredWorktreeLocation::Unavailable => (
+                        git::registration_directory(common, root).map_or_else(
+                            || "unknown Git directory".to_owned(),
+                            |path| path.display().to_string(),
+                        ),
+                        "cannot read the cargo-berth identity",
+                    ),
+                };
+                Some(format!(
+                    "{directory} (worktree {}): {reason}.",
+                    root.display()
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Enumerate enrollment candidates from the same registry observation.
