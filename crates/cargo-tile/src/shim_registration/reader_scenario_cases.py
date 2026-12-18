@@ -452,7 +452,8 @@ def prepare_fixture() -> None:
         configuration += '[commands]\nexcluded = ["clippy"]\n'
     for directory in (root / 'config/cargo-tile', home / 'Library/Application Support/cargo-tile'):
         _ = (directory / 'config.toml').write_text(configuration)
-    shim_source = Path(source).read_text()
+    # The reader owns the writer shell. Reserve descriptors 3 through 9 for the native mirror.
+    shim_source = 'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-\n' + Path(source).read_text()
     assignment = 'capture_parent=/tmp/cargo-tile'
     assert shim_source.splitlines().count(assignment) == 1
     _ = (bin_directory / 'cargo').write_text(
@@ -471,6 +472,7 @@ def prepare_fixture() -> None:
     while [ "$remaining" -gt 0 ]; do remaining=$((remaining - 1)); done
 }
 printf '%s\\0' "$LC_ALL" "$TZ" "$LANG" "$HOME" > "$OBSERVED/environment"
+printf '%s' "${CARGOTILE_CAPTURE_FALLBACK-}" > "$OBSERVED/fallback"
 printf '%s' "$$" > "$OBSERVED/cargo-pid"
 printf '%s' "${CARGOTILE_NESTED-}" > "$OBSERVED/enclosing-pid"
 printf '%s\\0' "$@" > "$OBSERVED/arguments"
@@ -758,10 +760,11 @@ def finish_writer_start(launch: LaunchedWriter) -> StartedWriter:
                    'writer produces no output')
     record_timestamp('writer first output ' + name)
     wait_for_files(lambda: (observations / 'cargo-pid').exists(), 'cargo does not start')
-    publications = capture / 'state/pids'
-    wait_for_files(lambda: any(publications.glob(str(child.pid) + '.*')),
-                   'shim does not publish')
-    registration = next(publications.glob(str(child.pid) + '.*'))
+    # The shim publishes before it starts Cargo. A fallback cannot publish later.
+    registration = next(pids.glob(f'{child.pid}.*'), None)
+    if registration is None:
+        fallback = (observations / 'fallback').read_text()
+        raise AssertionError(f'shim does not publish for {name}: {fallback or "no fallback reason"}')
     fields = registration.read_bytes().split(b'\0')
     log = capture / os.fsdecode(fields[4])
     wait_for_files(lambda: log.exists() and b'Blocking waiting' in log.read_bytes(),
@@ -2528,9 +2531,9 @@ IFS= read -r notification < "$OBSERVED/notification"
                              for launch in (first_start, unrelated_start))
                  and (root / 'cpu-server/compiler-pid').exists(),
                  'CPU baselines are not established')
-        release_cpu_reader()
         first = finish_writer_start(first_start)
         unrelated = finish_writer_start(unrelated_start)
+        release_cpu_reader()
     elif scenario == 'locale':
         first_start = launch_writer(first_name, home, first_command,
                                     arguments=first_arguments)
