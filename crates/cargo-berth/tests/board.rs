@@ -3753,7 +3753,7 @@ fn explicit_release_preserves_historical_evidence_for_an_integrated_disposition(
         "trunk_rewritten"
     );
     let release = run_berth(root, &["release", &fixture.reservation_id, "--json"]);
-    assert!(release.status.success(), "{}", json_output(&release));
+    assert_eq!(release.status.code(), Some(2), "{}", json_output(&release));
     let released = json_output(&release);
     assert_eq!(released["payload"]["data"]["status"], "already_settled");
     assert_eq!(

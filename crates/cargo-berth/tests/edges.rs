@@ -594,7 +594,8 @@ fn assert_explicit_witness_evidence(
     witness: &str,
 ) {
     let released = run_berth_with_git_trace(root, &["release", reservation_id, "--json"], "");
-    assert!(released.output.status.success());
+    let expected_exit = if status == "integrated" { 0 } else { 2 };
+    assert_eq!(released.output.status.code(), Some(expected_exit));
     assert_eq!(scoped_patch_comparison_count(&released), 0);
     let output = json_output(&released.output);
     assert_eq!(output["payload"]["data"]["status"], "already_settled");
