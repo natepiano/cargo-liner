@@ -4,6 +4,7 @@ use std::fs;
 use std::fs::Metadata;
 use std::io;
 use std::io::ErrorKind;
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -28,7 +29,7 @@ pub(crate) struct DatabaseFiles {
 #[derive(PartialEq, Eq)]
 enum WalFile {
     Absent,
-    Present(FileVersion),
+    Present(FileVersion, Option<[u8; 32]>),
 }
 
 #[derive(PartialEq, Eq)]
@@ -55,8 +56,18 @@ impl From<Metadata> for FileVersion {
 impl DatabaseFiles {
     pub(crate) fn read(path: &Path) -> io::Result<Self> {
         let main = fs::metadata(path)?.into();
-        let wal = match fs::metadata(sidecar(path, WAL_SUFFIX)) {
-            Ok(file) => WalFile::Present(file.into()),
+        let wal = match fs::File::open(sidecar(path, WAL_SUFFIX)) {
+            Ok(mut file) => {
+                let version = file.metadata()?.into();
+                // The WAL header includes the checkpoint sequence and both salts.
+                let mut header = [0; 32];
+                let generation = match file.read_exact(&mut header) {
+                    Ok(()) => Some(header),
+                    Err(error) if error.kind() == ErrorKind::UnexpectedEof => None,
+                    Err(error) => return Err(error),
+                };
+                WalFile::Present(version, generation)
+            },
             Err(error) if error.kind() == ErrorKind::NotFound => WalFile::Absent,
             Err(error) => return Err(error),
         };
@@ -66,6 +77,25 @@ impl DatabaseFiles {
             shared: sidecar(path, "-shm").try_exists()?,
             rollback: sidecar(path, "-journal").try_exists()?,
         })
+    }
+
+    /// SQLite ignores incomplete frames in the private WAL. A restart changes the header.
+    pub(crate) fn snapshot_valid(&self, current: &Self) -> bool {
+        if self.main != current.main
+            || self.shared != current.shared
+            || self.rollback != current.rollback
+        {
+            return false;
+        }
+        match (&self.wal, &current.wal) {
+            (WalFile::Present(old, Some(before)), WalFile::Present(new, Some(after))) => {
+                old.device == new.device
+                    && old.inode == new.inode
+                    && old.length <= new.length
+                    && before == after
+            },
+            _ => self.wal == current.wal,
+        }
     }
 
     pub(crate) const fn is_quiet(&self) -> bool { !self.uses_wal() && !self.rollback }
@@ -83,7 +113,7 @@ impl DatabaseFiles {
     }
 
     pub(crate) fn copy_wal(&self, path: &Path, copy: &Path) -> io::Result<()> {
-        if matches!(self.wal, WalFile::Present(_)) {
+        if matches!(self.wal, WalFile::Present(..)) {
             let _ = fs::copy(sidecar(path, WAL_SUFFIX), sidecar(copy, WAL_SUFFIX))?;
         }
         Ok(())

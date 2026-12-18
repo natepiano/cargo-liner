@@ -106,7 +106,7 @@ struct Snapshot {
 impl Snapshot {
     fn open(path: &Path, files: DatabaseFiles) -> Result<Self, CacheFailure> {
         let result = Self::connect(path, &files);
-        if files != DatabaseFiles::read(path)? {
+        if !files.snapshot_valid(&DatabaseFiles::read(path)?) {
             return Err(CacheFailure::CacheChanged);
         }
         let (store, directory) = result?;
@@ -153,6 +153,7 @@ impl FactReader {
             if files.has_rollback() {
                 continue;
             }
+            // A new lookup must see commits since the previous lookup.
             if self
                 .snapshot
                 .as_ref()
@@ -169,7 +170,7 @@ impl FactReader {
                 // A checkpoint can replace main pages during the lookup.
                 // Discard even a query error if the files changed.
                 let result = lookup(&view.store);
-                if view.files == DatabaseFiles::read(&self.path)? {
+                if view.files.snapshot_valid(&DatabaseFiles::read(&self.path)?) {
                     return result;
                 }
                 self.snapshot = None;
@@ -407,6 +408,72 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_hits_during_continuous_wal_appends() -> Result<(), Box<dyn Error>> {
+        let directory = cargo_berth_test_support::fixture_tempdir("wal-appends-");
+        let path = directory.path().join("facts.sqlite");
+        let writer = Connection::open(&path)?;
+        super::enable_wal(&writer)?;
+        writer.execute_batch(crate::constants::CREATE_MEMBERSHIP)?;
+        let insert = crate::constants::INSERT_MEMBERSHIP;
+        let version = super::ProgramVersion::CURRENT.0;
+        let _ = writer.execute(insert, ["key", version, "stored"])?;
+        let mut reader = FactReader {
+            path,
+            snapshot: None,
+        };
+        for index in 0..32 {
+            let row = reader.read(|store| {
+                // Commit during every attempt, including retries.
+                let _ = writer.execute(insert, ["other", version, &index.to_string()])?;
+                store
+                    .database
+                    .query_row(
+                        crate::constants::SELECT_MEMBERSHIP,
+                        ["key", version],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(Into::into)
+            })?;
+            assert_eq!(row, "stored");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_a_wal_restart_after_a_completed_checkpoint() -> Result<(), Box<dyn Error>> {
+        let directory = cargo_berth_test_support::fixture_tempdir("wal-restart-");
+        let path = directory.path().join("facts.sqlite");
+        let writer = Connection::open(&path)?;
+        super::enable_wal(&writer)?;
+        writer.execute_batch(
+            "CREATE TABLE probe(value INTEGER);
+             INSERT INTO probe VALUES(1);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE probe SET value=2;
+             PRAGMA wal_checkpoint(RESTART);",
+        )?;
+        let mut reader = FactReader {
+            path,
+            snapshot: None,
+        };
+        let attempts = Cell::new(0);
+        let value = reader.read(|store| {
+            let value: i64 = store
+                .database
+                .query_row("SELECT value FROM probe", [], |row| row.get(0))?;
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                assert_eq!(value, 2);
+                writer.execute_batch("UPDATE probe SET value=3")?;
+            }
+            Ok(value)
+        })?;
+        assert_eq!(value, 3);
+        assert_eq!(attempts.get(), 2);
         Ok(())
     }
 
