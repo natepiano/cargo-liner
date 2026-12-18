@@ -38,6 +38,7 @@ use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
@@ -187,8 +188,44 @@ impl WorktreeRegistry {
 
     /// Search every registration, including a moved or locked holder.
     pub(crate) fn holder_identity_presence(&self, holder: WorktreeId) -> HolderIdentityPresence {
+        Self::identity_presence(self.registrations.iter(), holder)
+    }
+
+    /// Only release can exclude unrelated registrations with no identity file.
+    pub(crate) fn release_holder_presence(
+        &self,
+        reservation: &Reservation,
+    ) -> HolderIdentityPresence {
+        Self::identity_presence(
+            self.release_candidates(reservation),
+            reservation.actor().worktree,
+        )
+    }
+
+    fn release_candidates<'a>(
+        &'a self,
+        reservation: &'a Reservation,
+    ) -> impl Iterator<Item = &'a WorktreeRegistration> {
+        self.registrations.iter().filter(move |registration| {
+            if !matches!(registration.location, RegisteredWorktreeLocation::Discovered {
+                identity: RegisteredWorktreeIdentity::Missing, ..
+            }) {
+                return true;
+            }
+            let holder: &Path = reservation.worktree_root().as_ref();
+            registration.root == holder || matches!(
+                (reservation.head_snapshot(), &registration.attachment),
+                (ClaimHeadSnapshot::Branch { full_ref, .. }, WorktreeBranchAttachment::Attached(branch)) if full_ref == branch
+            )
+        })
+    }
+
+    fn identity_presence<'a>(
+        registrations: impl Iterator<Item = &'a WorktreeRegistration>,
+        holder: WorktreeId,
+    ) -> HolderIdentityPresence {
         let mut presence = HolderIdentityPresence::Absent;
-        for registration in &self.registrations {
+        for registration in registrations {
             match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
                     identity: RegisteredWorktreeIdentity::Resolved(identity),
@@ -212,9 +249,8 @@ impl WorktreeRegistry {
     }
 
     /// Describe each registration that prevents proof of holder absence.
-    pub(crate) fn identity_blockers(&self, common: &Path) -> String {
-        self.registrations
-            .iter()
+    pub(crate) fn identity_blockers(&self, common: &Path, reservation: &Reservation) -> String {
+        self.release_candidates(reservation)
             .filter_map(|registration| {
                 let root = &registration.root;
                 let (directory, reason) = match &registration.location {
@@ -223,9 +259,18 @@ impl WorktreeRegistry {
                     } => {
                         let reason = match identity {
                             RegisteredWorktreeIdentity::Resolved(_) => return None,
-                            RegisteredWorktreeIdentity::Missing => "no cargo-berth identity",
+                            RegisteredWorktreeIdentity::Missing => {
+                                let holder: &Path = reservation.worktree_root().as_ref();
+                                if root == holder {
+                                    "no cargo-berth identity at the recorded holder path".to_owned()
+                                } else if let WorktreeBranchAttachment::Attached(branch) = &registration.attachment {
+                                    format!("no cargo-berth identity on the recorded holder branch {branch}")
+                                } else {
+                                    "no cargo-berth identity".to_owned()
+                                }
+                            },
                             RegisteredWorktreeIdentity::Unavailable => {
-                                "cannot read the cargo-berth identity"
+                                "cannot read the cargo-berth identity".to_owned()
                             },
                         };
                         (
@@ -238,7 +283,7 @@ impl WorktreeRegistry {
                             || "unknown Git directory".to_owned(),
                             |path| path.display().to_string(),
                         ),
-                        "cannot read the cargo-berth identity",
+                        "cannot read the cargo-berth identity".to_owned(),
                     ),
                 };
                 Some(format!(

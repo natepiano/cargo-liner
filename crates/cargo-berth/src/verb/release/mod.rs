@@ -809,7 +809,7 @@ fn absent_holder_checkpoint(
     let registry = WorktreeRegistry::read(repository).map_err(|error| {
         refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}", holder.display()))
     })?;
-    match registry.holder_identity_presence(reservation.actor().worktree) {
+    match registry.release_holder_presence(reservation) {
         HolderIdentityPresence::Live => {
             return Err(refuse(format!(
                 "reservation {id} is active in another worktree and must be checkpointed from its holder"
@@ -821,7 +821,8 @@ fn absent_holder_checkpoint(
                 Ok(true) => "still exists".to_owned(),
                 Err(error) => format!("could not be checked ({error})"),
             };
-            let blockers = registry.identity_blockers(repository.context().common_git_directory());
+            let blockers = registry
+                .identity_blockers(repository.context().common_git_directory(), reservation);
             return Err(refuse(format!(
                 "The recorded holder path {} for reservation {id} {path_state}. \
                  Cannot confirm that the holder is absent. {blockers} \
