@@ -126,5 +126,6 @@ pub(crate) use snapshot::CheckoutStatus;
 pub(crate) use snapshot::EditedPathStatus;
 pub(crate) use snapshot::RepositorySnapshot;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
+pub(crate) use worktree::registration_directory;
 pub(crate) use worktree_operation::WorktreeOperation;
 pub(crate) use worktree_operation::WorktreeSettlement;

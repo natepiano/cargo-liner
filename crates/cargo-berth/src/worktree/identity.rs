@@ -1,6 +1,7 @@
 //! Validation that a registered worktree still represents the recorded holder.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::ids::RepoInstanceId;
@@ -17,15 +18,22 @@ use crate::ledger::WorktreeContext;
 pub(super) enum RegisteredWorktreeIdentity {
     /// The administrative directory contained a valid worktree identity.
     Resolved(WorktreeId),
-    /// The administrative directory did not yield a valid worktree identity.
+    /// The administrative directory has no identity file.
+    Missing,
+    /// The identity file was unreadable or invalid.
     Unavailable,
 }
 
 impl RegisteredWorktreeIdentity {
     /// Read the identity once for every consumer of one registry snapshot.
     pub(super) fn observe(candidate: &WorktreeContext) -> Self {
-        ledger::read_worktree_identity(candidate.administrative_directory())
-            .map_or(Self::Unavailable, Self::Resolved)
+        match ledger::read_worktree_identity(candidate.administrative_directory()) {
+            Ok(identity) => Self::Resolved(identity),
+            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {
+                Self::Missing
+            },
+            Err(_) => Self::Unavailable,
+        }
     }
 }
 

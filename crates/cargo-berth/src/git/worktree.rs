@@ -92,6 +92,18 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     Ok(RepositoryRead::InProcess(bytes))
 }
 
+/// Find the Git directory for a diagnostic when the checkout is unavailable.
+pub(crate) fn registration_directory(common: &Path, root: &Path) -> Option<PathBuf> {
+    if common == root.join(".git") {
+        return Some(common.to_path_buf());
+    }
+    std::fs::read_dir(common.join("worktrees"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|directory| LinkedWorktree::read(directory).is_ok_and(|entry| entry.root == root))
+}
+
 struct LinkedWorktree {
     root:    PathBuf,
     dot_git: PathBuf,

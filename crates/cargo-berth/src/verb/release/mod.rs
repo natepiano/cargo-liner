@@ -269,12 +269,9 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             CommandVerb::Release,
             &format!("reservation {reservation_id} already has a final disposition"),
         ),
-        ReleaseError::ForeignActiveReservation(reservation_id) => OutputEnvelope::invalid_input(
-            CommandVerb::Release,
-            &format!(
-                "reservation {reservation_id} is active in another worktree and must be checkpointed from its holder"
-            ),
-        ),
+        ReleaseError::ForeignActiveReservation(message) => {
+            OutputEnvelope::invalid_input(CommandVerb::Release, &message)
+        },
         error @ ReleaseError::Checkpoint { .. } => {
             let output = OutputEnvelope::invalid_input(CommandVerb::Release, &error.to_string());
             if let ReleaseError::Checkpoint {
@@ -445,9 +442,9 @@ fn execute_release(
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::AlreadyReleased) => Err(
             ReleaseError::AlreadyReleased(release_request.reservation_id),
         ),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::ForeignActiveReservation) => Err(
-            ReleaseError::ForeignActiveReservation(release_request.reservation_id),
-        ),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::ForeignActiveReservation(
+            message,
+        )) => Err(ReleaseError::ForeignActiveReservation(message)),
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Checkpoint {
             target,
             refusal,
@@ -804,27 +801,55 @@ fn absent_holder_checkpoint(
     context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
 ) -> Result<ReleaseAppend, ReleaseRejection> {
-    let RecordedWorkHead::Clean(head) = reservation.recorded_work_head() else {
-        return Err(ReleaseRejection::ForeignActiveReservation);
-    };
-    let ReservationJudgingBranch::RepositoryTrunk(trunk) = context.judging_branch else {
-        return Err(ReleaseRejection::ForeignActiveReservation);
-    };
     let repository = context.repository;
     let root = repository.repository_root();
-    let registry = WorktreeRegistry::read(repository)
-        .map_err(|_| ReleaseRejection::ForeignActiveReservation)?;
-    if !matches!(
-        registry.holder_identity_presence(reservation.actor().worktree),
-        HolderIdentityPresence::Absent
-    ) {
-        return Err(ReleaseRejection::ForeignActiveReservation);
+    let holder: &Path = reservation.worktree_root().as_ref();
+    let id = reservation.id();
+    let refuse = ReleaseRejection::ForeignActiveReservation;
+    let registry = WorktreeRegistry::read(repository).map_err(|error| {
+        refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}", holder.display()))
+    })?;
+    match registry.release_holder_presence(reservation) {
+        HolderIdentityPresence::Live => {
+            return Err(refuse(format!(
+                "reservation {id} is active in another worktree and must be checkpointed from its holder"
+            )));
+        },
+        HolderIdentityPresence::Unverifiable => {
+            let path_state = match holder.try_exists() {
+                Ok(false) => "was not found".to_owned(),
+                Ok(true) => "still exists".to_owned(),
+                Err(error) => format!("could not be checked ({error})"),
+            };
+            let blockers = registry
+                .identity_blockers(repository.context().common_git_directory(), reservation);
+            return Err(refuse(format!(
+                "The recorded holder path {} for reservation {id} {path_state}. \
+                 Cannot confirm that the holder is absent. {blockers} \
+                 Remove unused registrations with `git worktree remove` or `git worktree prune`. \
+                 For each worktree in use, run `cargo-berth board` there to create a missing identity. \
+                 Run `cargo-berth release {id}` again.",
+                holder.display()
+            )));
+        },
+        HolderIdentityPresence::Absent => {},
     }
+    let RecordedWorkHead::Clean(head) = reservation.recorded_work_head() else {
+        return Err(refuse(format!(
+            "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {}.",
+            holder.display()
+        )));
+    };
+    let ReservationJudgingBranch::RepositoryTrunk(trunk) = context.judging_branch else {
+        return Err(refuse(format!(
+            "Cannot checkpoint reservation {id} without its holder at {}. The checkpoint requires the repository trunk as the judging branch.",
+            holder.display()
+        )));
+    };
     let reject = |refusal| ReleaseRejection::Checkpoint {
         target: trunk.clone(),
         refusal,
     };
-    let holder: &Path = reservation.worktree_root().as_ref();
     if !matches!(holder.try_exists(), Ok(false)) {
         return Err(reject(CheckpointEvidenceStep::WorktreeRegistry.refusal(
             holder.display(),
@@ -1643,7 +1668,7 @@ impl From<CoordinationRunMarkerRemoval> for CoordinationRunMarkerRetirement {
 enum ReleaseRejection {
     UnknownReservation,
     AlreadyReleased,
-    ForeignActiveReservation,
+    ForeignActiveReservation(String),
     Checkpoint {
         target:  IntegrationTarget,
         refusal: CheckpointRefusal,
@@ -1663,7 +1688,7 @@ enum ReleaseError {
     ReservationReplay(PathBuf, ReservationReplayError),
     UnknownReservation(ReservationId),
     AlreadyReleased(ReservationId),
-    ForeignActiveReservation(ReservationId),
+    ForeignActiveReservation(String),
     Checkpoint {
         reservation_id: ReservationId,
         target:         IntegrationTarget,
@@ -1696,10 +1721,7 @@ impl Display for ReleaseError {
                     "reservation {reservation_id} is already released"
                 )
             },
-            Self::ForeignActiveReservation(reservation_id) => write!(
-                formatter,
-                "reservation {reservation_id} is active in another worktree"
-            ),
+            Self::ForeignActiveReservation(message) => formatter.write_str(message),
             Self::Checkpoint {
                 reservation_id,
                 target,
