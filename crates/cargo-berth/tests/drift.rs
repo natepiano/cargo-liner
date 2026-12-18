@@ -5003,6 +5003,7 @@ fn unchanged_full_drift_carries_reconciliation_alerts() {
     assert_eq!(orphan["data"]["reservation_id"], orphan_id);
 }
 
+#[derive(Clone, Copy)]
 enum LocalTarget {
     Present,
     Removed,

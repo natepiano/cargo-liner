@@ -3835,6 +3835,26 @@ fn configured_repository_trunk(
         .map_err(|reason| ReconciliationBuildError::Config(ConfigError::InvalidTrunk(reason)))
 }
 
+/// Keep unreadable targets in their own groups. Include their candidates in the trunk
+/// batch so direct ancestry can confirm a released tip.
+fn trunk_candidates(
+    groups: &BTreeMap<IntegrationTarget, HashSet<ReservationId>>,
+    observations: &BTreeMap<IntegrationTarget, TargetObservation>,
+    trunk: &IntegrationTarget,
+) -> HashSet<ReservationId> {
+    groups
+        .iter()
+        .filter(|(target, _)| {
+            *target == trunk
+                || matches!(
+                    observations.get(*target),
+                    Some(TargetObservation::ObjectUnknown)
+                )
+        })
+        .flat_map(|(_, selected)| selected.iter().copied())
+        .collect()
+}
+
 /// Read branch reachability and reservation evidence for one repository observation.
 fn observe_repository_facts(
     reservations: &RetainedReservationSet,
@@ -3875,7 +3895,6 @@ fn observe_repository_facts(
                 }),
             ));
         }
-        let mut trunk_reservations = HashSet::new();
         let mut observations = BTreeMap::new();
         let mut reachabilities = BTreeMap::new();
         let mut resolved_candidates = ResolvedBatchCommitCandidates::default();
@@ -3883,11 +3902,7 @@ fn observe_repository_facts(
             let (observation, reachability) = job.join().map_err(|_| {
                 WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
             })??;
-            // An unreadable upstream keeps its own group. Only direct trunk ancestry can
-            // confirm a released tip, so include its candidates in the trunk batch.
-            if matches!(observation, TargetObservation::ObjectUnknown) {
-                trunk_reservations.extend(selected);
-            } else if matches!(observation, TargetObservation::Missing) {
+            if matches!(observation, TargetObservation::Missing) {
                 groups
                     .entry(repository_trunk.clone())
                     .or_default()
@@ -3897,7 +3912,7 @@ fn observe_repository_facts(
             observations.insert(target.clone(), observation);
             reachabilities.insert(target, reachability);
         }
-        trunk_reservations.extend(groups.get(&repository_trunk).into_iter().flatten().copied());
+        let trunk_reservations = trunk_candidates(&groups, &observations, &repository_trunk);
         let target_tips = observed_predecessor_target_tips(
             ordering_graph,
             repository_observation_scope,
