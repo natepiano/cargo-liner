@@ -909,7 +909,8 @@ fn absent_holder_checkpoint(
              Reservation {id} belongs to the previous holder {}. \
              The reservation remains active. \
              Run `git merge-base --is-ancestor {head} {}`. \
-             If Git exits with code 0 and the replacement checkout has moved, run `cargo-berth release {id}`.",
+             If Git exits with code 0, move or remove the replacement checkout from `{0}`. \
+             Once that path no longer exists, run `cargo-berth release {id}`.",
             holder.display(),
             reservation.actor().worktree,
             coordination_identity::shell_quote(trunk.short_name())

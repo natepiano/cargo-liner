@@ -2557,7 +2557,8 @@ fn release_names_the_replacement_checkout_and_recorded_holder() {
          Reservation {id} belongs to the previous holder {old}. \
          The reservation remains active. \
          Run `git merge-base --is-ancestor {} main`. \
-         If Git exits with code 0 and the replacement checkout has moved, run `cargo-berth release {id}`.",
+         If Git exits with code 0, move or remove the replacement checkout from `{0}`. \
+         Once that path no longer exists, run `cargo-berth release {id}`.",
         history.holder.display(),
         history.work_head
     );
