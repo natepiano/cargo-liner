@@ -23,8 +23,9 @@ use super::reference_transaction::ReferenceUpdate;
 use super::rewrite_map::PhaseRewriteMapping;
 use super::rewrite_map::RewriteMapPair;
 use crate::git;
-use crate::git::GitCommandOutputAvailability;
 use crate::git::GitError;
+use crate::git::GitOutputSource;
+use crate::git::GitReply;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::ScopedPatchComparison;
@@ -247,26 +248,13 @@ fn branch_reflog_tip(
     reference: &FullRefName,
     entry: usize,
 ) -> Result<GitObjectId, GitError> {
-    let output = match git::execute_read_only_git(
+    let reply = git::query(
         repository_root,
-        &["rev-parse", "--verify", &format!("{reference}@{{{entry}}}")],
-    ) {
-        GitCommandOutputAvailability::Available(output) => output,
-        GitCommandOutputAvailability::Unavailable(error) => {
-            return Err(GitError::Io(error));
-        },
-    };
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: "rev-parse",
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    String::from_utf8(output.stdout)
-        .map_err(GitError::InvalidOutput)?
-        .trim()
-        .parse()
-        .map_err(GitError::InvalidObjectId)
+        ["rev-parse", "--verify", &format!("{reference}@{{{entry}}}")],
+    )?
+    .success()?;
+    let source = GitOutputSource::Child(&reply.source);
+    source.object_id(source.text(reply.output.stdout)?.trim())
 }
 
 /// One branch's immutable rewrite facts, shared by marker persistence and active re-anchoring.
@@ -409,10 +397,7 @@ pub(crate) fn capture_rewrite_created_commits(
             .map(|rewrite_map_pair| rewrite_map_pair.old.to_string()),
     );
     arguments.push(previous_tip.to_string());
-    let mut created = decode_rewrite_history(git::execute_read_only_git(
-        repository_root,
-        &arguments.iter().map(String::as_str).collect::<Vec<_>>(),
-    ))?;
+    let mut created = decode_rewrite_history(git::query(repository_root, arguments)?)?;
     if *base == RewriteBase::RecordedDestinations {
         let destinations = pairs
             .iter()
@@ -429,30 +414,12 @@ fn read_rewrite_history(
     revisions: &[&str],
 ) -> Result<Vec<GitObjectId>, GitError> {
     let arguments = [&["rev-list"], revisions].concat();
-    decode_rewrite_history(git::execute_read_only_git(repository_root, &arguments))
+    decode_rewrite_history(git::query(repository_root, arguments)?)
 }
 
-/// Decode complete commit ids while preserving unavailable or failed Git reads.
-fn decode_rewrite_history(
-    output: GitCommandOutputAvailability,
-) -> Result<Vec<GitObjectId>, GitError> {
-    let output = match output {
-        GitCommandOutputAvailability::Available(output) => output,
-        GitCommandOutputAvailability::Unavailable(error) => {
-            return Err(GitError::Io(error));
-        },
-    };
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: "rev-list",
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    String::from_utf8(output.stdout)
-        .map_err(GitError::InvalidOutput)?
-        .lines()
-        .map(|line| line.parse().map_err(GitError::InvalidObjectId))
-        .collect()
+fn decode_rewrite_history(reply: GitReply) -> Result<Vec<GitObjectId>, GitError> {
+    let reply = reply.success()?;
+    GitOutputSource::Child(&reply.source).commits(reply.output.stdout)
 }
 
 /// Read either rebase backend's map, or nominate tip replacement for an amend/reset.
@@ -501,18 +468,27 @@ fn read_rewrite_map(
 fn decode_rewrite_map(contents: &str) -> io::Result<Vec<RewriteMapPair>> {
     contents
         .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
             let mut fields = line.split_whitespace();
             let (Some(old), Some(new), None) = (fields.next(), fields.next(), fields.next()) else {
                 return Err(io::Error::new(
                     ErrorKind::InvalidData,
-                    "invalid Git rewrite map pair",
+                    format!("invalid Git rewrite map pair on line {}", index + 1),
                 ));
             };
+            let parse = |value: &str| {
+                value.parse().map_err(|error| {
+                    io::Error::other(format!(
+                        "invalid Git rewrite map pair on line {}: {error}",
+                        index + 1
+                    ))
+                })
+            };
             Ok(RewriteMapPair {
-                old: old.parse().map_err(io::Error::other)?,
-                new: new.parse().map_err(io::Error::other)?,
+                old: parse(old)?,
+                new: parse(new)?,
             })
         })
         .collect()
@@ -708,6 +684,40 @@ mod tests {
     use super::read_rewrite_map;
     use crate::gate::rewrite_map::RewriteMapPair;
     use crate::ids::GitObjectId;
+
+    #[test]
+    fn malformed_pair_names_the_rebase_map() -> Result<(), Box<dyn Error>> {
+        let root = tempdir()?;
+        let backend = root.path().join("rebase-apply");
+        fs::create_dir(&backend)?;
+        let map = backend.join("rewritten");
+        fs::write(&map, "\nincomplete")?;
+        let error = read_rewrite_map(root.path(), &[])
+            .err()
+            .ok_or("expected a malformed pair")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot decode the rebase map at {}: invalid Git rewrite map pair on line 2",
+                map.display()
+            )
+        );
+        let valid = "a".repeat(40);
+        for pair in [format!("bad {valid}"), format!("{valid} bad")] {
+            fs::write(&map, format!("{valid} {valid}\n\n{pair}"))?;
+            let failure = read_rewrite_map(root.path(), &[])
+                .err()
+                .ok_or("expected an invalid object id")?;
+            assert_eq!(
+                failure.to_string(),
+                format!(
+                    "Cannot decode the rebase map at {}: invalid Git rewrite map pair on line 3: invalid lowercase full git object identifier: bad",
+                    map.display()
+                )
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn capture_preserves_many_to_one_pairs_from_both_rebase_backends() -> Result<(), Box<dyn Error>>

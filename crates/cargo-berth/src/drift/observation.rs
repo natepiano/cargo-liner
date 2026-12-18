@@ -22,6 +22,7 @@ use super::writes;
 use super::writes::PhaseCommitOrigin;
 use crate::config::BerthConfig;
 use crate::git;
+use crate::git::CheckoutStatus;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::PhaseStartTargetFirstParentHistories;
@@ -210,9 +211,12 @@ impl ObservedDriftChanges {
         changes.authorship = CommittedHistoryAuthorship::UnitFirstParent;
         for (id, history) in &mut changes.committed {
             if let FullReservationPhaseHistory::Compared(committed) = history {
-                let reservation = reservations
-                    .reservation(*id)
-                    .map_err(|error| DriftFingerprintError::Reservation(error.to_string()))?;
+                let reservation = reservations.reservation(*id).map_err(|error| {
+                    DriftFingerprintError::Reservation(format!(
+                        "reservation replay failed for {}: {error}",
+                        repository.context().journal_path().display()
+                    ))
+                })?;
                 if let Some(selected) = by_phase_start.get(reservation.phase_start_head().as_ref())
                 {
                     committed.0.retain(|path| selected.contains(path));
@@ -546,9 +550,12 @@ fn observe_full(
     let mut reservation_anchors = HashMap::new();
     let mut anchors = Vec::new();
     for reservation_id in reservation_ids {
-        let reservation = reservations
-            .reservation(*reservation_id)
-            .map_err(|error| DriftFingerprintError::Reservation(error.to_string()))?;
+        let reservation = reservations.reservation(*reservation_id).map_err(|error| {
+            DriftFingerprintError::Reservation(format!(
+                "reservation replay failed for {}: {error}",
+                repository.context().journal_path().display()
+            ))
+        })?;
         let phase_start = reservation.phase_start_head().as_ref().clone();
         if !anchors.contains(&phase_start) {
             anchors.push(phase_start.clone());
@@ -560,10 +567,12 @@ fn observe_full(
         let working_tree_status_worker = scope.spawn(|| observe_working_tree_status(repository));
         (
             join_full_observation_worker(
+                repository.repository_root(),
                 phase_history_worker,
                 FullDriftObservationActivity::PhaseHistory,
             ),
             join_full_observation_worker(
+                repository.repository_root(),
                 working_tree_status_worker,
                 FullDriftObservationActivity::WorkingTreeStatus,
             ),
@@ -592,15 +601,17 @@ fn observe_full(
                         | IncursionAttributionAnchorState::NotAncestorOfHead,
                     ) => FullReservationPhaseHistory::Compared(CommittedPhaseChanges(
                         committed_by_anchor.get(&anchor).cloned().ok_or_else(|| {
-                            DriftFingerprintError::MalformedGitOutput(format!(
-                                "phase comparison omitted requested anchor {anchor}"
-                            ))
+                            DriftFingerprintError::History(
+                                repository.repository_root().to_owned(),
+                                format!("phase comparison omitted requested anchor {anchor}"),
+                            )
                         })?,
                     )),
                     None => {
-                        return Err(DriftFingerprintError::MalformedGitOutput(format!(
-                            "phase reachability omitted requested anchor {anchor}"
-                        )));
+                        return Err(DriftFingerprintError::History(
+                            repository.repository_root().to_owned(),
+                            format!("phase reachability omitted requested anchor {anchor}"),
+                        ));
                     },
                 };
                 Ok((reservation_id, phase_history))
@@ -652,7 +663,7 @@ pub(crate) fn observe_merge_working_tree(
         .working_tree_status_at(repository_root)
         .map_err(|error| error.to_string())?;
     let mut status = git_output::parse_working_tree_status(&output.porcelain)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.output_at(&output.source).to_string())?;
     if !status.staged.is_empty()
         && let TrunkMergeIndex::Pending { own_paths } =
             git::TrunkMergeIndex::observe(repository_root, trunk)
@@ -685,15 +696,20 @@ fn observe_working_tree_status(
             repository.repository_root(),
         ))?;
     git_output::parse_working_tree_status(&status.porcelain)
+        .map_err(|error| error.output_at(&status.source))
 }
 
 fn join_full_observation_worker<T>(
+    root: &Path,
     worker: ScopedJoinHandle<'_, Result<T, DriftFingerprintError>>,
     activity: FullDriftObservationActivity,
 ) -> Result<T, DriftFingerprintError> {
     worker
         .join()
-        .map_err(|_| DriftFingerprintError::WorkerPanicked { activity })?
+        .map_err(|_| DriftFingerprintError::WorkerPanicked {
+            activity,
+            root: root.to_owned(),
+        })?
 }
 
 fn observe_phase_history(
@@ -713,19 +729,22 @@ fn observe_phase_history(
     let (target, reachability) = match observation.reachability {
         CommitTargetReachability::Resolved { target, candidates } => (target, candidates),
         CommitTargetReachability::Missing => {
-            return Err(DriftFingerprintError::MalformedGitOutput(
+            return Err(DriftFingerprintError::History(
+                repository.repository_root().to_owned(),
                 "HEAD did not resolve to an object".to_owned(),
             ));
         },
         CommitTargetReachability::Ambiguous => {
-            return Err(DriftFingerprintError::MalformedGitOutput(
+            return Err(DriftFingerprintError::History(
+                repository.repository_root().to_owned(),
                 "HEAD resolved ambiguously".to_owned(),
             ));
         },
         CommitTargetReachability::WrongType { object_type } => {
-            return Err(DriftFingerprintError::MalformedGitOutput(format!(
-                "HEAD resolved to {object_type}, not a commit"
-            )));
+            return Err(DriftFingerprintError::History(
+                repository.repository_root().to_owned(),
+                format!("HEAD resolved to {object_type}, not a commit"),
+            ));
         },
     };
     let anchor_states = anchors
@@ -755,10 +774,10 @@ fn observe_phase_history(
     }
     let execution =
         git::phase_committed_path_diffs(repository.repository_root(), &requested_anchors, &target);
-    let output =
-        git_output::completed_git_output(execution, &["diff-tree", "batched phase starts"])?;
+    let output = git_output::completed_git_output(execution)?;
     let mut committed_by_anchor =
-        git_output::parse_phase_committed_paths(&output.stdout, &requested_anchors)?;
+        git_output::parse_phase_committed_paths(&output.output.stdout, &requested_anchors)
+            .map_err(|error| error.output_at(&output.source))?;
     // The record keyed by the target answers what `HEAD` introduced on its own, not what any
     // range carries. A phase start already standing at the target has an empty range by
     // construction, so swapping that empty range in leaves both answers correct whether or not
@@ -807,11 +826,85 @@ fn symmetric_difference(
 
 /// All dirty paths, including configuration, for a scope-emptiness proof.
 pub(crate) fn working_tree_changed_paths(
-    porcelain: &[u8],
+    checkout: &CheckoutStatus,
 ) -> Result<Vec<ReservationScopePath>, String> {
-    let status =
-        git_output::parse_working_tree_status(porcelain).map_err(|error| error.to_string())?;
+    let status = git_output::parse_working_tree_status(&checkout.porcelain)
+        .map_err(|error| error.output_at(&checkout.source).to_string())?;
     let mut paths = status.tracked();
     paths.extend(status.untracked);
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use super::DriftComparisonMode;
+    use super::RepositorySnapshot;
+    use super::ReservationId;
+    use super::RetainedReservationSet;
+    use crate::git;
+
+    #[test]
+    fn drift_names_the_journal_and_unborn_head() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        git::query(&root, ["init", "--quiet"])?.success()?;
+        let repository = RepositorySnapshot::discover(&root)?;
+        let id = ReservationId::new();
+        let reservations = RetainedReservationSet::replay(&[])?;
+        let error = super::observe_full(
+            &repository,
+            &reservations,
+            &[id],
+            DriftComparisonMode::FullPhaseStart,
+        )
+        .err()
+        .ok_or("expected unknown reservation")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "reservation replay failed for {}: journal operation names unknown reservation {id}",
+                repository.context().journal_path().display()
+            )
+        );
+        let anchor = "1111111111111111111111111111111111111111".parse()?;
+        let error = super::observe_phase_history(&repository, &[anchor])
+            .err()
+            .ok_or("expected unborn HEAD")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot compare phase history at {}: HEAD did not resolve to an object",
+                root.display()
+            )
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsupported_name_identifies_the_status_reader() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        git::query(&root, ["init", "--quiet"])?.success()?;
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.rs");
+        std::fs::write(root.join(name), "")?;
+        let cause = std::str::from_utf8(name.as_bytes())
+            .err()
+            .ok_or("expected invalid path")?;
+        let repository = RepositorySnapshot::discover(&root)?;
+        let error = super::observe_working_tree_status(&repository)
+            .err()
+            .ok_or("expected unsupported path")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r"Cannot parse drift paths from git status at {} (in-process): unsupported non-UTF-8 path bad\xff.rs: {cause}",
+                root.display()
+            )
+        );
+        Ok(())
+    }
 }

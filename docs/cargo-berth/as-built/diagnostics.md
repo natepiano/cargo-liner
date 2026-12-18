@@ -11,7 +11,7 @@ Other merge-base failures omit the command.
 For example, Git cannot find commit `B` for holder `H` during a release request for `R`.
 
 ```text
-Cannot read the merge bases of A and B (holder reservation H) for requesting reservation R: git merge-base exited 128: fatal: Not a valid commit name B. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve H --retire-orphan --why <why>`.
+Cannot read the merge bases of A and B (holder reservation H) for requesting reservation R: git merge-base at /repo exited 128: fatal: Not a valid commit name B. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve H --retire-orphan --why <why>`.
 ```
 
 ## Message audit for List 2783
@@ -69,7 +69,7 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 | `ledger/error.rs` | The discovery directory, the administrative directories, the invalid Git path, or the worktree and recorded holder ID. |
 | `gate/error.rs` | The directory where the reference-transaction hook ran. |
 | `git/error.rs` | The target whose history is empty. |
-| `ledger/identity.rs` | The journal's repository ID and the expected repository ID. |
+| `ledger/identity.rs` | The journal path, recorded repository ID and expected repository ID. |
 | `worktree/identity.rs` | The path that failed canonical root validation. |
 | `gate/permit.rs` | The journal and pending marker errors when both bypass audit writes fail. |
 | `reconcile.rs`, `merge_extent.failure` | The unavailable integration target or holder worktree. The same failure text appears in the journal and board JSON. |
@@ -93,29 +93,24 @@ Hook installation errors name the operation and the file or directory.
 Git process I/O errors name the subcommand and working directory for regular and drift queries.
 This includes the installation probe and the persistent `cat-file`, `merge-tree` and `update-ref` processes.
 Timeouts omit revision and path arguments.
-A nonzero Git exit can still report the subcommand and stderr without the working directory.
+A `GitError::CommandFailed` message gives the subcommand, working directory and bounded stderr.
 A failed read from standard input identifies the Git reference transaction.
 
 The checkpoint uses the path policy error's operation, configuration path and cause.
 The liveness test checks staged non-UTF-8 paths on all supported systems.
 Linux also checks an untracked non-UTF-8 path. macOS rejects that file name with `EILSEQ`.
 
-## Next change
+## Command diagnostics for List 2783
 
-List 2783 remains open until all rows are complete.
-
-| Site | Required change |
-| --- | --- |
-| `git/read.rs`, `failure` and its callers | Include the repository directory in each `could not {activity}` message. Identify the failed step when several reads share an activity. |
-| `config.rs:576-591` | Name the configuration file for syntax errors, invalid values, invalid strings, duplicate keys and unknown keys. |
-| `output.rs`, release disposition messages | Replace the four uses of `Debug` for `ReleaseDisposition` with descriptions of the release outcome. |
-| `reconcile.rs`, `recovery.rs`, `verb/claim/failure.rs` and `verb/sequence.rs` | Name the journal path when ordering replay fails. |
-| `drift/git_output.rs` and `drift/observation.rs` | Name the Git command, directory and invalid value when Git returns malformed drift output. |
-| `ledger/compaction/journal_compaction.rs` | Include the journal path in each compaction refusal. |
-| `verb/claim/failure.rs:121,124,140,143` | Name the directory and invalid HEAD reference, the trunk value and configuration file, or the invalid worktree root. |
-| `git/error.rs:215,218,223,242` | Name the Git command and directory for invalid UTF-8, object IDs, reservation paths and scoped history records. |
-| `ledger/error.rs`, `InvalidAdministrativeLocator` | Name the file that contains the invalid worktree locator. |
-| `ledger/handle.rs`, proposed ordering cycles | Identify the proposed edge that creates a cycle. Do not report a fault in the journal. |
-| `tests/`, reservation replay | Run a command that fails during replay. Check the full message with the actual journal path. |
-| `tests/gate.rs:6328-6340` | Check the full timeout message with the actual lock path. |
-| `reconcile.rs`, `ReconcileError::Replay` | Carry the journal path in the error. Remove the second worktree search from `into_output`. |
+- Repository reads identify the directory and the failed Git operation.
+- Configuration errors identify the file and the invalid line, key or value.
+- Release and resolution messages describe the outcome. They include the recorded reason or commit when available.
+- Reservation and ordering replay errors use the original journal path. Replay hooks show the journal path without adding a field to the JSON payload. Reconciliation does not search for the worktree again.
+- Drift errors identify the reader and directory. The parser escapes unsupported path bytes. Phase history errors describe the HEAD state.
+- Compaction refusals identify the journal and explain why it remains unchanged.
+- Claim errors name the HEAD file, trunk configuration file or worktree root and the invalid value.
+- Invalid administrative locators identify the worktree’s .git file.
+- A proposed cycle names the edge that closes it.
+- Command tests check the journal path during reservation replay and the lock path when the gate deadline expires.
+- Git output errors name the command and directory for invalid UTF-8, object IDs, reservation paths and scoped history records.
+- In-process reads mark the equivalent Git query with `(in-process)`. Direct reads of `MERGE_HEAD` name the file.

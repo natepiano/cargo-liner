@@ -860,7 +860,11 @@ impl Ledger {
             drop(replay_step);
             let _validation = GateStep::Validation.enter();
             self.validate_replay_source(&source, replay.core.end_offset)?;
-            identity::validate_repositories(repo_instance_id, &replay.core.repositories)?;
+            identity::validate_repositories(
+                &self.paths.journal,
+                repo_instance_id,
+                &replay.core.repositories,
+            )?;
             projection::read_validated_at(
                 &self.paths.projection,
                 repo_instance_id,
@@ -944,7 +948,11 @@ impl Ledger {
                         && source.status(&metadata, core.end_offset)
                             == JournalReplaySourceStatus::Current
                     {
-                        identity::validate_repositories(repo_instance_id, &core.repositories)?;
+                        identity::validate_repositories(
+                            &self.paths.journal,
+                            repo_instance_id,
+                            &core.repositories,
+                        )?;
                         return Ok(RetainedPreparation::Deferred(DeferredPreparation {
                             deferred,
                             source,
@@ -1476,7 +1484,11 @@ impl Ledger {
             |()| {
                 let (replay, source, length) =
                     Journal::replay_read_only_with_source(&ledger.paths.journal)?;
-                identity::validate_journal_repository(repo_instance_id, &replay)?;
+                identity::validate_journal_repository(
+                    &ledger.paths.journal,
+                    repo_instance_id,
+                    &replay,
+                )?;
                 Ok::<_, LedgerError>((
                     JournalPreparation {
                         replay,
@@ -1540,7 +1552,7 @@ impl Ledger {
     ) -> Result<LedgerReinitialization, LedgerError> {
         let ledger = Self::locate(repository_root)?;
         if !ledger.paths.directory.is_dir() || !ledger.paths.repo_instance_id.is_file() {
-            return Err(LedgerError::NotInitialized);
+            return Err(LedgerError::NotInitialized(ledger.paths.directory));
         }
         let gate_policy = GateTargetPolicy::read(&ledger.paths.repository_root)?;
         let repo_instance_id = ledger.repository_identity()?;
@@ -1664,7 +1676,7 @@ impl Ledger {
             || !self.paths.journal.is_file()
             || !self.paths.repo_instance_id.is_file()
         {
-            return Err(LedgerError::NotInitialized);
+            return Err(LedgerError::NotInitialized(self.paths.directory.clone()));
         }
         Ok(())
     }
@@ -1903,7 +1915,11 @@ impl Ledger {
                 preparation.replay.end_offset,
             ) == JournalReplaySourceStatus::Current
         {
-            identity::validate_journal_repository(repo_instance_id, &preparation.replay)?;
+            identity::validate_journal_repository(
+                &self.paths.journal,
+                repo_instance_id,
+                &preparation.replay,
+            )?;
         } else {
             *preparation = self.prepare_journal(repo_instance_id, policy)?;
         }
@@ -1920,7 +1936,7 @@ impl Ledger {
             let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
             let (replay, source) = checkpoint.replay_with_policy(&self.paths.journal, policy)?;
             self.validate_replay_source(&source, replay.end_offset)?;
-            identity::validate_journal_repository(repo_instance_id, &replay)?;
+            identity::validate_journal_repository(&self.paths.journal, repo_instance_id, &replay)?;
             Ok(JournalPreparation {
                 replay,
                 source,
@@ -2146,8 +2162,12 @@ impl LedgerTransaction {
             .advance_repairing_tail(&mut self.replay)
             .map_err(LedgerError::from)
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
-        identity::validate_journal_repository(self.repo_instance_id, &self.replay)
-            .map_err(LedgerTransactionError::LedgerUnreadable)
+        identity::validate_journal_repository(
+            self.journal.path(),
+            self.repo_instance_id,
+            &self.replay,
+        )
+        .map_err(LedgerTransactionError::LedgerUnreadable)
     }
 
     fn publish(&self, paths: &LedgerPaths) -> Result<(), LedgerError> {
@@ -2171,7 +2191,11 @@ fn ordering_declaration_transaction_error(
     error: OrderingDeclarationError,
 ) -> LedgerTransactionError {
     let replay_error = match error {
-        OrderingDeclarationError::Cycle(_) => EdgeReplayError::Cycle,
+        OrderingDeclarationError::Cycle { before, after, .. } => {
+            return LedgerTransactionError::LedgerUnreadable(LedgerError::ProposedOrderingCycle(
+                before, after,
+            ));
+        },
         OrderingDeclarationError::Replay(error) => error,
     };
     LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
@@ -2311,18 +2335,22 @@ pub(super) fn journal_append_transaction_error(
 ) -> LedgerTransactionError {
     match error {
         JournalAppendError::RecordTooLarge {
+            path,
             bytes,
             ceiling: RecordCeiling::Declared,
         } => {
             LedgerTransactionError::CorrectableInput(CorrectableTransactionInput::RecordTooLarge {
+                path,
                 bytes,
                 maximum_bytes: MAXIMUM_JOURNAL_RECORD_BYTES,
             })
         },
         JournalAppendError::RecordTooLarge {
+            path,
             bytes,
             ceiling: ceiling @ RecordCeiling::Derived,
         } => LedgerTransactionError::DerivedRecordTooLarge {
+            path,
             bytes,
             maximum_bytes: ceiling.maximum_bytes(),
         },
@@ -2457,7 +2485,7 @@ impl Ledger {
             .map_err(LedgerError::from)?;
         let journal = Journal::open_existing(&self.paths.journal).map_err(LedgerError::from)?;
         let replay = Journal::replay_read_only(&self.paths.journal).map_err(LedgerError::from)?;
-        identity::validate_journal_repository(actor.repository, &replay)?;
+        identity::validate_journal_repository(&self.paths.journal, actor.repository, &replay)?;
         let event = JournalEvent::for_operation(
             actor,
             next_projection_generation(replay.generation, &self.paths.directory)?,
@@ -3781,15 +3809,21 @@ mod tests {
             },
             |(), _, _| Ok::<_, std::io::Error>(()),
         );
-        assert!(matches!(
-            result,
-            Err(super::LedgerCommittedActionError::Transaction(
-                LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
-                    _,
-                    crate::edge::EdgeReplayError::Cycle
-                ))
-            ))
-        ));
+        let Err(super::LedgerCommittedActionError::Transaction(
+            LedgerTransactionError::LedgerUnreadable(
+                error @ LedgerError::ProposedOrderingCycle(..),
+            ),
+        )) = result
+        else {
+            panic!("expected a proposed ordering cycle")
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "proposed ordering edge {} -> {} creates a cycle",
+                ids[2], ids[0]
+            )
+        );
         let after = crate::edge::ordering_work();
         assert_eq!(after.graph_replays - before.graph_replays, 1);
         assert_eq!(after.cycle_checks - before.cycle_checks, operations.len());
@@ -3807,6 +3841,24 @@ mod tests {
         )?;
         let events = ledger.read_validated_journal()?.into_coordination_events();
         assert_eq!(crate::edge::OrderingGraph::replay(&events)?.edge_count(), 2);
+        let JournalOperation::Sequence { edge_id, .. } = &operations[0] else {
+            return Err("expected a sequence".into());
+        };
+        let repeated = ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |_| {
+            TransactionValidation::<()>::Append(Box::new(operations[0].clone()))
+        });
+        let Err(LedgerTransactionError::LedgerUnreadable(error @ LedgerError::OrderingReplay(..))) =
+            repeated
+        else {
+            return Err("expected duplicate edge rejection".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "ordering replay failed for {}: ordering edge id {edge_id} appears more than once",
+                ledger.journal_path().display()
+            )
+        );
         Ok(())
     }
 
@@ -4011,10 +4063,20 @@ mod tests {
         let repository = test_support::scratch_repository();
         let ledger_directory = repository.path().join(".git").join("cargo-berth");
 
-        assert!(matches!(
-            Ledger::open(repository.path()),
-            Err(LedgerError::NotInitialized)
-        ));
+        let result = Ledger::open(repository.path());
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string),
+            Some(format!(
+                "The cargo-berth ledger at {} is not initialized. Run cargo-berth init and retry.",
+                repository
+                    .path()
+                    .canonicalize()
+                    .expect("repository path")
+                    .join(".git/cargo-berth")
+                    .display()
+            ))
+        );
+        assert!(matches!(result, Err(LedgerError::NotInitialized(_))));
         assert!(!ledger_directory.exists());
 
         Ledger::initialize(repository.path()).expect("ledger should initialize");
@@ -4048,12 +4110,25 @@ mod tests {
             ))
         });
 
-        assert!(matches!(
-            result,
-            Err(LedgerTransactionError::CorrectableInput(
-                CorrectableTransactionInput::RecordTooLarge { .. }
-            ))
-        ));
+        let Err(
+            error @ LedgerTransactionError::CorrectableInput(
+                CorrectableTransactionInput::RecordTooLarge {
+                    bytes,
+                    maximum_bytes,
+                    ..
+                },
+            ),
+        ) = &result
+        else {
+            panic!("expected an oversized journal record");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "The proposed reservation record for {} has {bytes} bytes. The limit is {maximum_bytes} bytes. Reduce its scopes or shorten its provenance and purpose. Then retry.",
+                ledger.journal_path().display()
+            )
+        );
         assert_eq!(
             fs::read_to_string(&ledger.paths.journal).expect("journal should read"),
             ""
@@ -4165,10 +4240,23 @@ mod tests {
         // The ceiling still exists, so a runaway is caught -- but it is not the caller's to
         // correct, and reporting it as correctable input is what once told a session to
         // reduce scopes it had never declared.
-        assert!(matches!(
-            result,
-            Err(LedgerTransactionError::DerivedRecordTooLarge { .. })
-        ));
+        let Err(
+            error @ LedgerTransactionError::DerivedRecordTooLarge {
+                bytes,
+                maximum_bytes,
+                ..
+            },
+        ) = &result
+        else {
+            panic!("expected an oversized journal record");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "The record for {} has {bytes} bytes. Repository evidence exceeds the {maximum_bytes}-byte limit. You cannot reduce this record by changing your claim. Report the oversized repository evidence.",
+                ledger.journal_path().display()
+            )
+        );
     }
 
     #[test]

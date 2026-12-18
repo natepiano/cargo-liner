@@ -35,13 +35,15 @@ pub(super) fn read_repo_instance_id(path: &Path) -> Result<RepoInstanceId, Ledge
 }
 
 pub(super) fn validate_journal_repository(
+    path: &Path,
     repo_instance_id: RepoInstanceId,
     replay: &JournalReplay,
 ) -> Result<(), LedgerError> {
-    validate_repositories(repo_instance_id, &replay.repositories)
+    validate_repositories(path, repo_instance_id, &replay.repositories)
 }
 
 pub(super) fn validate_repositories(
+    path: &Path,
     repo_instance_id: RepoInstanceId,
     repositories: &BTreeSet<RepoInstanceId>,
 ) -> Result<(), LedgerError> {
@@ -50,6 +52,7 @@ pub(super) fn validate_repositories(
         .find(|&&recorded| recorded != repo_instance_id)
     {
         Some(&recorded) => Err(LedgerError::RepositoryIdentityMismatch {
+            path: path.to_owned(),
             recorded,
             expected: repo_instance_id,
         }),
@@ -193,6 +196,7 @@ mod tests {
 
     use tempfile::tempdir;
 
+    use super::Path;
     use super::validate_repositories;
     use super::worktree_identity;
     use crate::ids::RepoInstanceId;
@@ -203,11 +207,11 @@ mod tests {
         let expected = RepoInstanceId::new();
         let recorded = RepoInstanceId::new();
         let repositories = BTreeSet::from([expected, recorded]);
-        let result = validate_repositories(expected, &repositories);
+        let result = validate_repositories(Path::new("/repo/journal"), expected, &repositories);
         assert_eq!(
             result.as_ref().err().map(ToString::to_string),
             Some(format!(
-                "journal records repository instance {recorded}, but the ledger expects {expected}"
+                "journal at /repo/journal records repository instance {recorded}, but the ledger expects {expected}"
             ))
         );
     }

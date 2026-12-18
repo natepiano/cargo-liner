@@ -47,7 +47,7 @@ pub(crate) fn execute(reservation_id: ReservationId, target_argument: &str) -> O
                 &expected_configuration_path,
             );
         },
-        Err(error) => return error.into_output(CommandVerb::Retarget, &invocation_directory),
+        Err(error) => return error.into_output(CommandVerb::Retarget),
     };
     let response = execute_after_reconciliation(reservation_id, target_argument);
     report.into_output(response)

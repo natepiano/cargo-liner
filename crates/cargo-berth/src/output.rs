@@ -511,9 +511,12 @@ enum ReplayFailureEffect {
 }
 
 /// A typed ledger replay failure that does not require parsing `message`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "replay_failure")]
 pub(crate) struct ReplayFailurePayload {
+    /// The hook uses the journal path before serialization.
+    #[serde(skip)]
+    journal: String,
     /// The exact replay invariant that rejected the journal.
     reason:  ReplayFailureReason,
     /// The reservation or incursion incident identified by that invariant.
@@ -593,8 +596,8 @@ macro_rules! declare_output_contract_metadata {
             $($permit_failure,)+
         }
 
-        impl From<&ReservationReplayError> for ReplayFailurePayload {
-            fn from(error: &ReservationReplayError) -> Self {
+        impl From<(&Path, &ReservationReplayError)> for ReplayFailurePayload {
+            fn from((path, error): (&Path, &ReservationReplayError)) -> Self {
                 let (reason, subject) = match error {
                     $(
                         ReservationReplayError::$reservation_failure(reservation_id) => (
@@ -625,13 +628,14 @@ macro_rules! declare_output_contract_metadata {
                 Self {
                     reason,
                     subject,
+                    journal: path.display().to_string(),
                     effect: ReplayFailureEffect::HardStop,
                 }
             }
         }
 
-        impl From<&ForcedIntegrationPermitReplayError> for ReplayFailurePayload {
-            fn from(error: &ForcedIntegrationPermitReplayError) -> Self {
+        impl From<(&Path, &ForcedIntegrationPermitReplayError)> for ReplayFailurePayload {
+            fn from((path, error): (&Path, &ForcedIntegrationPermitReplayError)) -> Self {
                 let (reason, permit_id) = match error {
                     $(
                         ForcedIntegrationPermitReplayError::$permit_failure(permit_id) => (
@@ -643,6 +647,7 @@ macro_rules! declare_output_contract_metadata {
                 Self {
                     reason,
                     subject: ReplayFailureSubject::ForcedIntegrationPermit(permit_id),
+                    journal: path.display().to_string(),
                     effect: ReplayFailureEffect::HardStop,
                 }
             }
@@ -1514,7 +1519,9 @@ impl SequenceRejectionKind {
             Self::OrderingEdgeLimitReached { maximum } => (
                 OutputStatus::OrderingEdgeLimitReached,
                 BerthExit::BlockedByOrdering,
-                format!("The configured maximum of {maximum} ordering edges has been reached."),
+                format!(
+                    "Cannot order {first} before {then}. The configured limit is {maximum} ordering edges."
+                ),
             ),
             Self::UnknownEndpoint { reservation_id } => (
                 OutputStatus::InvalidInput,
@@ -1524,7 +1531,9 @@ impl SequenceRejectionKind {
             Self::SameEndpoint => (
                 OutputStatus::InvalidInput,
                 BerthExit::UsageError,
-                "An ordering edge requires two different reservations.".to_owned(),
+                format!(
+                    "Cannot order reservation {first} before itself. An ordering edge requires two different reservations."
+                ),
             ),
             Self::TerminalEndpoint { reservation_id } => (
                 OutputStatus::InvalidInput,
@@ -1773,6 +1782,33 @@ const fn integration_evidence_status(evidence: &IntegrationEvidenceStatus) -> Ou
     }
 }
 
+fn release_outcome(disposition: &ReleaseDisposition) -> String {
+    match disposition {
+        ReleaseDisposition::Integrated => "The work reached its integration target".to_owned(),
+        ReleaseDisposition::RewrittenIntegration(commit) => {
+            format!("Commit {} contains the rewritten work", commit.as_ref())
+        },
+        ReleaseDisposition::UnchangedScopes(evidence) => format!(
+            "The reserved paths match target commit {}",
+            evidence.target_commit()
+        ),
+        ReleaseDisposition::KeptOnBranch(reason) => {
+            format!("The work remains on its branch: {reason}")
+        },
+        ReleaseDisposition::Abandoned(reason) => format!("The owner abandoned the work: {reason}"),
+        ReleaseDisposition::RetiredOrphan(reason) => {
+            format!("cargo-berth retired the orphaned reservation: {reason}")
+        },
+    }
+}
+
+fn release_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
+    format!(
+        "Reservation {id} released. {}.",
+        release_outcome(disposition)
+    )
+}
+
 const fn release_disposition_status(disposition: &ReleaseDisposition) -> OutputStatus {
     match disposition {
         ReleaseDisposition::Integrated | ReleaseDisposition::RewrittenIntegration(_) => {
@@ -1905,21 +1941,28 @@ impl OutputEnvelope {
         board: BoardModel,
         alert_routing: &AlertRouting,
         rendering: BoardReportRendering,
+        directory: &Path,
         diagnostic: &str,
     ) -> Self {
         let mut output_envelope = Self::board(board, alert_routing, rendering);
         output_envelope
             .message
-            .push_str("\nThe terminal view could not open: ");
-        output_envelope.message.push_str(diagnostic);
-        output_envelope
-            .message
-            .push_str(". Run `cargo-berth board --json` instead.");
+            .push_str(&Self::terminal_opening_notice(directory, diagnostic));
         output_envelope
     }
 
+    fn terminal_opening_notice(directory: &Path, diagnostic: &str) -> String {
+        format!(
+            "\nCannot open the terminal board at {}: {diagnostic}. Run `cargo-berth board --json` instead.",
+            directory.display()
+        )
+    }
+
     /// Build an internal-failure response after the terminal board was visible.
-    pub(crate) fn terminal_view_failed_after_board_opened(diagnostic: &str) -> Self {
+    pub(crate) fn terminal_view_failed_after_board_opened(
+        directory: &Path,
+        diagnostic: &str,
+    ) -> Self {
         Self {
             output_contract_version:   OUTPUT_CONTRACT_VERSION,
             maintenance_notice:        MaintenanceNotice::None,
@@ -1930,7 +1973,8 @@ impl OutputEnvelope {
             reservations:              Vec::new(),
             blocked_by:                Vec::new(),
             message:                   format!(
-                "The terminal view failed after it opened: {diagnostic}. Run `cargo-berth board --json` instead."
+                "The terminal board at {} failed after it opened: {diagnostic}. Run `cargo-berth board --json` instead.",
+                directory.display()
             ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::NoFacts),
@@ -2264,18 +2308,7 @@ impl OutputEnvelope {
         path: &Path,
         error: &ReservationReplayError,
     ) -> Self {
-        Self::replay_failure_message(
-            command_verb,
-            format!("reservation replay failed for {}: {error}", path.display()),
-            error,
-        )
-    }
-
-    pub(crate) fn replay_failure_message(
-        command_verb: CommandVerb,
-        message: String,
-        error: &ReservationReplayError,
-    ) -> Self {
+        let message = format!("reservation replay failed for {}: {error}", path.display());
         let mut output_envelope = Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -2288,7 +2321,7 @@ impl OutputEnvelope {
             message,
             presentation: EnvelopePresentation::NotProvided,
             payload: OutputPayload::from_facts(OutputFacts::ReplayFailure(
-                ReplayFailurePayload::from(error),
+                ReplayFailurePayload::from((path, error)),
             )),
         };
         output_envelope.refresh_post_tool_use_presentation();
@@ -2315,7 +2348,7 @@ impl OutputEnvelope {
             ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::ReplayFailure(
-                ReplayFailurePayload::from(error),
+                ReplayFailurePayload::from((path, error)),
             )),
         };
         output_envelope.refresh_post_tool_use_presentation();
@@ -2697,40 +2730,54 @@ impl OutputEnvelope {
     }
 
     /// Build a typed rejection when no additional live reservation is permitted.
-    pub(crate) fn reservation_limit_reached(maximum: u32) -> Self {
-        let message =
-            format!("The configured maximum of {maximum} live reservations has been reached.");
+    pub(crate) fn reservation_limit_reached(maximum: u32, directory: &Path) -> Self {
+        let message = format!(
+            "Cannot claim at {}. The repository has reached its limit of {maximum} live reservations.",
+            directory.display()
+        );
         let presentation = engine_result_presentation(&message, &message);
+        Self::limit_response(
+            CommandVerb::Claim,
+            message,
+            presentation,
+            OutputFacts::Claim(ClaimPayload::ReservationLimitReached { maximum }),
+        )
+    }
+
+    /// Report the same reservation limit under the check command's typed payload.
+    pub(crate) fn check_reservation_limit_reached(maximum: u32, journal: &Path) -> Self {
+        let message = format!(
+            "Cannot reserve paths during check. The journal at {} has reached the limit of {maximum} live reservations.",
+            journal.display()
+        );
+        let presentation = engine_result_presentation(CHECK_REJECTED_REQUEST_SUMMARY, &message);
+        Self::limit_response(
+            CommandVerb::Check,
+            message,
+            presentation,
+            OutputFacts::Check(CheckPayload::ReservationLimitReached { maximum }),
+        )
+    }
+
+    const fn limit_response(
+        verb: CommandVerb,
+        message: String,
+        presentation: EnvelopePresentation,
+        facts: OutputFacts,
+    ) -> Self {
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
             automatic_release_notices: Vec::new(),
-            verb: CommandVerb::Claim,
+            verb,
             status: OutputStatus::ReservationLimitReached,
             exit_code: BerthExit::BlockedByOverlap,
             reservations: Vec::new(),
             blocked_by: Vec::new(),
             message,
             presentation,
-            payload: OutputPayload::from_facts(OutputFacts::Claim(
-                ClaimPayload::ReservationLimitReached { maximum },
-            )),
+            payload: OutputPayload::from_facts(facts),
         }
-    }
-
-    /// Report the same reservation limit under the check command's typed payload.
-    pub(crate) fn check_reservation_limit_reached(maximum: u32) -> Self {
-        let mut output = Self::reservation_limit_reached(maximum);
-        output.verb = CommandVerb::Check;
-        output.payload =
-            OutputPayload::from_facts(OutputFacts::Check(CheckPayload::ReservationLimitReached {
-                maximum,
-            }));
-        output.presentation = engine_result_presentation(
-            CHECK_REJECTED_REQUEST_SUMMARY,
-            &format!("repository policy permits at most {maximum} live reservations"),
-        );
-        output
     }
 
     /// Build a claim rejection naming each live edge the sequence answer contradicts.
@@ -2775,9 +2822,10 @@ impl OutputEnvelope {
     }
 
     /// Build a typed claim rejection when no additional ordering edge is permitted.
-    pub(crate) fn claim_ordering_edge_limit_reached(maximum: u32) -> Self {
+    pub(crate) fn claim_ordering_edge_limit_reached(maximum: u32, directory: &Path) -> Self {
         let message = format!(
-            "The configured maximum of {maximum} ordering edges leaves no room for the edges this answer records."
+            "Cannot record the claim answer at {}. Its edges would exceed the limit of {maximum} ordering edges.",
+            directory.display()
         );
         let presentation = engine_result_presentation(&message, &message);
         Self {
@@ -3428,14 +3476,15 @@ impl OutputEnvelope {
         disposition: ReleaseDisposition,
         evidence: IntegrationEvidenceStatus,
     ) -> Self {
+        let outcome = release_outcome(&disposition);
         let message = match &evidence {
             IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
-                "Reservation {reservation_id} was already released with disposition {disposition:?}; integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing."
+                "Reservation {reservation_id} was already released. {outcome}. Integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing."
             ),
             IntegrationEvidenceStatus::NotIntegrated
             | IntegrationEvidenceStatus::TrunkRewritten
             | IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} was already released with disposition {disposition:?}. This release changed nothing."
+                "Reservation {reservation_id} was already released. {outcome}. This release changed nothing."
             ),
         };
         Self::released_with_message(
@@ -3455,7 +3504,7 @@ impl OutputEnvelope {
         session_mapping_publication: SessionIdentityMappingPublication,
     ) -> Self {
         let message = message_with_session_mapping_publication(
-            format!("Reservation {reservation_id} recorded disposition {disposition:?}."),
+            release_message(reservation_id, &disposition),
             &session_mapping_publication,
         );
         Self::released_with_message(
@@ -3624,9 +3673,9 @@ impl OutputEnvelope {
                         | ReleaseDisposition::RewrittenIntegration(_)
                         | ReleaseDisposition::Abandoned(_)
                         | ReleaseDisposition::RetiredOrphan(_)
-                        | ReleaseDisposition::UnchangedScopes(_) => format!(
-                            "Reservation {reservation_id} recorded disposition {disposition:?}."
-                        ),
+                        | ReleaseDisposition::UnchangedScopes(_) => {
+                            release_message(*reservation_id, disposition)
+                        },
                     },
                     session_mapping_publication,
                 ),
@@ -3923,6 +3972,7 @@ impl OutputEnvelope {
                     summary,
                     &failure.rendered_reason(),
                     &failure.rendered_subject(),
+                    &failure.journal,
                 );
                 PostToolUseRendering::Feedback {
                     summary: block.summary,
@@ -5779,15 +5829,20 @@ fn append_enrollment_message(message: &mut String, enrollment: &WorktreeEnrollme
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::path::PathBuf;
 
     use serde_json::json;
 
     use super::CommandVerb;
+    use super::IntegrationEvidenceStatus;
     use super::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
     use super::OutputEnvelope;
     use super::OutputStatus;
     use super::PostCommitRendering;
+    use super::ReleaseDisposition;
+    use super::SequenceRejectionKind;
+    use super::SessionIdentityMappingPublication;
     use crate::config::ConfigError;
     use crate::config::InitializationState;
     use crate::edge::EdgeHold;
@@ -5810,6 +5865,75 @@ mod tests {
     use crate::reservation::ReservationReplayError;
 
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
+
+    #[test]
+    fn release_messages_describe_the_outcome() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let oid = "a".repeat(40);
+        let evidence = IntegrationEvidenceStatus::Integrated {
+            trunk_oid: oid.parse()?,
+            proof:     crate::reservation::IntegrationProof::default(),
+            witness:   crate::reservation::IntegrationWitness::default(),
+        };
+        let settled =
+            OutputEnvelope::release_already_settled(id, ReleaseDisposition::Integrated, evidence);
+        assert_eq!(
+            settled.message,
+            format!(
+                "Reservation {id} was already released. The work reached its integration target. Integration target commit {oid} still carries its integration evidence. This release changed nothing."
+            )
+        );
+        let settled = OutputEnvelope::release_already_settled(
+            id,
+            ReleaseDisposition::KeptOnBranch("later".parse()?),
+            IntegrationEvidenceStatus::NotIntegrated,
+        );
+        assert_eq!(
+            settled.message,
+            format!(
+                "Reservation {id} was already released. The work remains on its branch: later. This release changed nothing."
+            )
+        );
+        let unchanged = serde_json::from_value(serde_json::json!({"target_commit":oid}))?;
+        for (disposition, outcome) in [
+            (
+                ReleaseDisposition::Integrated,
+                "The work reached its integration target".to_owned(),
+            ),
+            (
+                ReleaseDisposition::RewrittenIntegration(oid.parse()?),
+                format!("Commit {oid} contains the rewritten work"),
+            ),
+            (
+                ReleaseDisposition::UnchangedScopes(unchanged),
+                format!("The reserved paths match target commit {oid}"),
+            ),
+            (
+                ReleaseDisposition::Abandoned("obsolete".parse()?),
+                "The owner abandoned the work: obsolete".to_owned(),
+            ),
+            (
+                ReleaseDisposition::RetiredOrphan("gone".parse()?),
+                "cargo-berth retired the orphaned reservation: gone".to_owned(),
+            ),
+        ] {
+            let expected = format!("Reservation {id} released. {outcome}.");
+            let released = OutputEnvelope::released(
+                id,
+                disposition.clone(),
+                super::CoordinationRunMarkerRetirement::Removed,
+                SessionIdentityMappingPublication::Published,
+            );
+            assert_eq!(released.message, expected);
+            let resolved = OutputEnvelope::resolved(super::ResolvePayload::Released {
+                reservation_id: id,
+                disposition,
+                session_mapping_publication: SessionIdentityMappingPublication::Published,
+            });
+            assert_eq!(resolved.message, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn object_unknown_ordering_refusal_names_object_repair()
@@ -6081,9 +6205,63 @@ mod tests {
     }
 
     #[test]
+    fn limits_and_ordering_rejections_name_the_subject() {
+        let first = ReservationId::new();
+        let then = ReservationId::new();
+        assert_eq!(
+            OutputEnvelope::sequence_rejected(first, first, SequenceRejectionKind::SameEndpoint)
+                .message,
+            format!(
+                "Cannot order reservation {first} before itself. An ordering edge requires two different reservations."
+            )
+        );
+        assert_eq!(
+            OutputEnvelope::sequence_rejected(first, then, SequenceRejectionKind::Duplicate)
+                .message,
+            format!("Ordering edge {first} before {then} already exists.")
+        );
+        assert_eq!(
+            OutputEnvelope::sequence_rejected(
+                first,
+                then,
+                SequenceRejectionKind::AmbiguousDeferral
+            )
+            .message,
+            format!("Reservations {first} and {then} recorded deferrals in both directions.")
+        );
+        assert_eq!(
+            OutputEnvelope::sequence_rejected(
+                first,
+                then,
+                SequenceRejectionKind::OrderingEdgeLimitReached { maximum: 2 }
+            )
+            .message,
+            format!(
+                "Cannot order {first} before {then}. The configured limit is 2 ordering edges."
+            )
+        );
+        let directory = Path::new("/repo");
+        assert_eq!(
+            OutputEnvelope::reservation_limit_reached(2, directory).message,
+            "Cannot claim at /repo. The repository has reached its limit of 2 live reservations."
+        );
+        assert_eq!(
+            OutputEnvelope::check_reservation_limit_reached(2, Path::new("/ledger/journal"))
+                .message,
+            "Cannot reserve paths during check. The journal at /ledger/journal has reached the limit of 2 live reservations."
+        );
+        assert_eq!(
+            OutputEnvelope::claim_ordering_edge_limit_reached(2, directory).message,
+            "Cannot record the claim answer at /repo. Its edges would exceed the limit of 2 ordering edges."
+        );
+    }
+
+    #[test]
     fn terminal_view_failure_has_its_own_status_and_exit_code() {
-        let output_envelope =
-            OutputEnvelope::terminal_view_failed_after_board_opened("terminal disconnected");
+        let output_envelope = OutputEnvelope::terminal_view_failed_after_board_opened(
+            Path::new("/repo"),
+            "terminal disconnected",
+        );
 
         assert_eq!(output_envelope.status, OutputStatus::TerminalViewFailed);
         assert_eq!(
@@ -6091,6 +6269,14 @@ mod tests {
             crate::exit::BerthExit::TerminalViewFailed
         );
         assert_eq!(output_envelope.payload.facts, super::OutputFacts::NoFacts);
+        assert_eq!(
+            OutputEnvelope::terminal_opening_notice(Path::new("/repo"), "offline"),
+            "\nCannot open the terminal board at /repo: offline. Run `cargo-berth board --json` instead."
+        );
+        assert_eq!(
+            output_envelope.message,
+            "The terminal board at /repo failed after it opened: terminal disconnected. Run `cargo-berth board --json` instead."
+        );
         assert!(output_envelope.message.contains("terminal disconnected"));
         assert!(output_envelope.message.contains("cargo-berth board --json"));
     }

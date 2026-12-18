@@ -16,6 +16,7 @@ use crate::edge::EdgeReplayError;
 use crate::git::GitError;
 use crate::ids::InvalidUuidV7;
 use crate::ids::RepoInstanceId;
+use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::reservation::ReservationReplayError;
 use crate::session::SessionIdentityStoreError;
@@ -109,7 +110,7 @@ impl Error for ReferenceError {}
 #[derive(Debug)]
 pub(crate) enum LedgerError {
     /// The shared ledger has not been initialized for this repository.
-    NotInitialized,
+    NotInitialized(PathBuf),
     /// No containing `.git` directory or file was found by filesystem traversal.
     RepositoryNotFound(PathBuf),
     /// A `.git` file did not contain a usable `gitdir:` locator.
@@ -124,7 +125,7 @@ pub(crate) enum LedgerError {
     /// A discovered administrative path was not UTF-8.
     NonUtf8GitPath(PathBuf),
     /// The derived administrative locator did not satisfy the journal contract.
-    InvalidAdministrativeLocator(String),
+    InvalidAdministrativeLocator(PathBuf, String),
     /// A canonical worktree root could not be reconstructed during identity validation.
     InvalidCanonicalWorktreeRoot(PathBuf),
     /// Ordinary filesystem access failed.
@@ -148,6 +149,8 @@ pub(crate) enum LedgerError {
     ReservationReplay(PathBuf, ReservationReplayError),
     /// Ordering relationships could not be replayed or repaired without losing other edges.
     OrderingReplay(PathBuf, EdgeReplayError),
+    /// The proposed edge closes a cycle in the ordering graph.
+    ProposedOrderingCycle(ReservationId, ReservationId),
     /// A Git reference transaction supplied an invalid target.
     InvalidRepositoryTrunk(String),
     /// A validated fact could not be encoded for the journal.
@@ -164,6 +167,7 @@ pub(crate) enum LedgerError {
     InvalidWorktreeId(PathBuf, InvalidUuidV7),
     /// The observed worktree ID differs from the recorded holder ID.
     WorktreeIdentityMismatch {
+        path:        PathBuf,
         observed_id: WorktreeId,
         holder:      WorktreeId,
     },
@@ -171,6 +175,7 @@ pub(crate) enum LedgerError {
     WorktreeHolderUnverified { path: PathBuf, holder: WorktreeId },
     /// A journal event names a repository identity different from its ledger.
     RepositoryIdentityMismatch {
+        path:     PathBuf,
         recorded: RepoInstanceId,
         expected: RepoInstanceId,
     },
@@ -217,27 +222,51 @@ impl LedgerError {
     }
 }
 
+fn missing_locator(f: &mut Formatter<'_>, path: &Path, kind: &str) -> fmt::Result {
+    write!(f, "Worktree file {} has no {kind} locator.", path.display())
+}
+
+fn holder_mismatch(
+    f: &mut Formatter<'_>,
+    path: &Path,
+    observed_id: &WorktreeId,
+    holder: &WorktreeId,
+) -> fmt::Result {
+    write!(
+        f,
+        "observed worktree ID {observed_id} at {} does not match recorded holder ID {holder}",
+        path.display()
+    )
+}
+
+fn repository_mismatch(
+    f: &mut Formatter<'_>,
+    path: &Path,
+    recorded: &RepoInstanceId,
+    expected: &RepoInstanceId,
+) -> fmt::Result {
+    write!(
+        f,
+        "journal at {} records repository instance {recorded}, but the ledger expects {expected}",
+        path.display()
+    )
+}
+
 impl Display for LedgerError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotInitialized => f.write_str(
-                "the cargo-berth ledger is not initialized; run cargo-berth init and retry",
+            Self::NotInitialized(path) => write!(
+                f,
+                "The cargo-berth ledger at {} is not initialized. Run cargo-berth init and retry.",
+                path.display(),
             ),
             Self::RepositoryNotFound(directory) => write!(
                 f,
                 "no containing git worktree could be found for {}",
                 directory.display()
             ),
-            Self::InvalidGitDirectoryFile(path) => write!(
-                f,
-                "Worktree file {} has no valid gitdir locator.",
-                path.display()
-            ),
-            Self::InvalidCommonDirectoryFile(path) => write!(
-                f,
-                "Worktree file {} has no common directory locator.",
-                path.display(),
-            ),
+            Self::InvalidGitDirectoryFile(path) => missing_locator(f, path, "valid gitdir"),
+            Self::InvalidCommonDirectoryFile(path) => missing_locator(f, path, "common directory"),
             Self::AdministrativeDirectoryOutsideCommonGitDirectory {
                 administrative,
                 common,
@@ -247,8 +276,12 @@ impl Display for LedgerError {
                 "Git path {} is not UTF-8",
                 path.as_os_str().as_encoded_bytes().escape_ascii()
             ),
-            Self::InvalidAdministrativeLocator(locator) => {
-                write!(f, "invalid worktree administrative locator: {locator}")
+            Self::InvalidAdministrativeLocator(path, locator) => {
+                write!(
+                    f,
+                    "invalid worktree administrative locator in {}: {locator:?}",
+                    path.display()
+                )
             },
             Self::InvalidCanonicalWorktreeRoot(path) => write!(
                 f,
@@ -272,6 +305,10 @@ impl Display for LedgerError {
             Self::ReservationReplay(path, error) => {
                 journal_failure(f, path, "reservation replay", error)
             },
+            Self::ProposedOrderingCycle(before, after) => write!(
+                f,
+                "proposed ordering edge {before} -> {after} creates a cycle"
+            ),
             Self::OrderingReplay(path, error) => journal_failure(f, path, "ordering replay", error),
             Self::InvalidRepositoryTrunk(error) => write!(
                 f,
@@ -289,21 +326,20 @@ impl Display for LedgerError {
             },
             Self::InvalidWorktreeId(path, error) => identity_error(f, "worktree", path, error),
             Self::WorktreeIdentityMismatch {
+                path,
                 observed_id,
                 holder,
-            } => write!(
-                f,
-                "observed worktree ID {observed_id} does not match recorded holder ID {holder}"
-            ),
+            } => holder_mismatch(f, path, observed_id, holder),
             Self::WorktreeHolderUnverified { path, holder } => write!(
                 f,
                 "cannot verify worktree at {} as recorded holder ID {holder}",
                 path.display()
             ),
-            Self::RepositoryIdentityMismatch { recorded, expected } => write!(
-                f,
-                "journal records repository instance {recorded}, but the ledger expects {expected}"
-            ),
+            Self::RepositoryIdentityMismatch {
+                path,
+                recorded,
+                expected,
+            } => repository_mismatch(f, path, recorded, expected),
             Self::ProjectionGenerationExhausted(path) => write!(
                 f,
                 "projection generation counter is exhausted for {}",
@@ -358,6 +394,7 @@ pub(crate) enum LedgerTransactionError {
     /// correct: the size came from a branch's surface, not from anything they declared. Reporting
     /// it as correctable is what once told a blocked session to reduce scopes it never named.
     DerivedRecordTooLarge {
+        path:          PathBuf,
         /// The proposed record size including its newline.
         bytes:         usize,
         /// The ceiling that applies to engine-derived records.
@@ -387,11 +424,13 @@ impl Display for LedgerTransactionError {
             Self::LockContention(path) => lock::format_timeout(formatter, path),
             Self::CorrectableInput(error) => error.fmt(formatter),
             Self::DerivedRecordTooLarge {
+                path,
                 bytes,
                 maximum_bytes,
             } => write!(
                 formatter,
-                "cargo-berth derived a journal record too large to record: {bytes} bytes, above the {maximum_bytes}-byte limit for repository evidence. This is not a limit on anything you declared, so there is nothing in your claim to reduce. Report it — the repository evidence has outgrown the record format."
+                "The record for {} has {bytes} bytes. Repository evidence exceeds the {maximum_bytes}-byte limit. You cannot reduce this record by changing your claim. Report the oversized repository evidence.",
+                path.display()
             ),
         }
     }
@@ -429,6 +468,7 @@ impl<CommittedActionError> Error for LedgerCommittedActionError<CommittedActionE
 pub(crate) enum CorrectableTransactionInput {
     /// The encoded journal fact exceeded the bounded record format.
     RecordTooLarge {
+        path:          PathBuf,
         /// The proposed record size including its newline.
         bytes:         usize,
         /// The maximum accepted record size.
@@ -440,13 +480,15 @@ impl Display for CorrectableTransactionInput {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::RecordTooLarge {
+                path,
                 bytes,
                 maximum_bytes,
             } => write!(
                 formatter,
                 // Terminated, because a caller appends its own recovery clause after this one
                 // with only a space between them.
-                "the proposed reservation record is {bytes} bytes, above the {maximum_bytes}-byte limit; reduce its scopes or shorten its provenance and purpose, then retry."
+                "The proposed reservation record for {} has {bytes} bytes. The limit is {maximum_bytes} bytes. Reduce its scopes or shorten its provenance and purpose. Then retry.",
+                path.display()
             ),
         }
     }
@@ -521,6 +563,15 @@ mod tests {
     use crate::ledger::constants::WRITE_LOCK_ACQUISITION_LOG;
     use crate::ledger::constants::WRITE_LOCK_WAIT_LOG;
     use crate::ledger::constants::WRITE_TEMPORARY_PROJECTION;
+
+    #[test]
+    fn invalid_locator_names_the_git_file() {
+        assert_eq!(
+            LedgerError::InvalidAdministrativeLocator("/wt/.git".into(), "../bad".into())
+                .to_string(),
+            "invalid worktree administrative locator in /wt/.git: \"../bad\""
+        );
+    }
 
     #[test]
     fn ledger_errors_name_the_input_file() {
@@ -776,12 +827,12 @@ mod tests {
             (
                 "write the kept-work reference",
                 "refs/cargo-berth/kept-work/123",
-                "Cannot write the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref failed: locked",
+                "Cannot write the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref at /repo failed: locked",
             ),
             (
                 "update the validated integration branch",
                 "refs/heads/main",
-                "Cannot update the validated integration branch refs/heads/main at /repo: git update-ref failed: locked",
+                "Cannot update the validated integration branch refs/heads/main at /repo: git update-ref at /repo failed: locked",
             ),
         ] {
             let error = LedgerError::reference(
@@ -789,7 +840,7 @@ mod tests {
                 Path::new("/repo"),
                 reference.to_owned(),
                 GitError::CommandFailed {
-                    command: "update-ref",
+                    command: "git update-ref at /repo".into(),
                     stderr:  "locked".to_owned(),
                 },
             );
@@ -813,7 +864,7 @@ mod tests {
                 Path::new("/repo"),
                 "refs/cargo-berth/kept-work/123".to_owned(),
                 GitError::CommandFailed {
-                    command: "update-ref",
+                    command: "git update-ref at /repo".into(),
                     stderr:  "locked".to_owned(),
                 },
             );
@@ -824,7 +875,7 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "Cannot {operation} at /repo/.git/cargo-berth/journal.ndjson: permission denied. Cannot remove the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref failed: locked"
+                    "Cannot {operation} at /repo/.git/cargo-berth/journal.ndjson: permission denied. Cannot remove the kept-work reference refs/cargo-berth/kept-work/123 at /repo: git update-ref at /repo failed: locked"
                 )
             );
         }
@@ -835,6 +886,7 @@ mod tests {
         let observed_id = WorktreeId::new();
         let holder = WorktreeId::new();
         let mismatch = LedgerError::WorktreeIdentityMismatch {
+            path: "/work/phase".into(),
             observed_id,
             holder,
         };
@@ -845,7 +897,7 @@ mod tests {
         assert_eq!(
             mismatch.to_string(),
             format!(
-                "observed worktree ID {observed_id} does not match recorded holder ID {holder}"
+                "observed worktree ID {observed_id} at /work/phase does not match recorded holder ID {holder}"
             )
         );
         assert_eq!(

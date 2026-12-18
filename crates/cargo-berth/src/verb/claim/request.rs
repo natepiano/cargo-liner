@@ -1,5 +1,6 @@
 //! Claim requests and coordination-run validation.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::recovery_command::ClaimRecoveryCommand;
@@ -150,7 +151,7 @@ pub(super) struct ClaimValidationContext {
 
 pub(super) enum ClaimRunValidationError {
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
 }
 
 impl ClaimCoordinationRunSelection {
@@ -267,8 +268,8 @@ impl From<CoordinationIdentityValidationError> for ClaimRunValidationError {
             CoordinationIdentityValidationError::Rejected(rejection) => {
                 Self::CoordinationIdentity(rejection)
             },
-            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(_) => {
-                Self::InvalidCanonicalWorktreeRoot
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                Self::InvalidCanonicalWorktreeRoot(path)
             },
         }
     }

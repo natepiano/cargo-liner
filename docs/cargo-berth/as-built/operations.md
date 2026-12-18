@@ -396,7 +396,7 @@ old and no process holds its lock. Anything
 other than agreement is a refusal that leaves the journal unchanged:
 
 ```text
-cargo-berth init failed. journal compaction refused: the compacted journal replays differently from the original journal. The journal is unchanged.
+cargo-berth init failed. journal compaction refused for /ledger/journal.ndjson: the compacted journal replays differently from the original journal. The journal is unchanged.
 [exit 4]
 ```
 
