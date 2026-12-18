@@ -274,6 +274,10 @@ pub(super) enum DriftSelectionError {
 }
 
 impl DriftSelectionError {
+    #[expect(
+        clippy::match_same_arms,
+        reason = "Each reservation error has its own arm even when it uses the display text."
+    )]
     pub(super) fn diagnostic(&self, root: &Path) -> String {
         match self {
             Self::NoPostCommitCandidate | Self::UnidentifiedActingRun => format!(
