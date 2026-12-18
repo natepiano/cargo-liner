@@ -6,6 +6,8 @@ use std::path::Path;
 use super::cache_size_index;
 use super::paths;
 use super::run::LintRun;
+#[cfg(test)]
+use super::support;
 
 /// A `latest.json` read: the run it holds, or no record that can be used.
 pub(super) enum LatestLintRecord {
@@ -21,7 +23,7 @@ pub(super) fn write_latest_bytes_under(
     bytes: &[u8],
 ) -> io::Result<()> {
     #[cfg(test)]
-    paths::assert_not_default_user_cache_root(cache_root);
+    support::assert_not_default_user_cache_root(cache_root);
 
     let path = paths::latest_path_under(cache_root, project_root);
     if let Some(parent) = path.parent() {
@@ -38,7 +40,7 @@ pub(super) fn write_latest_bytes_under(
 
 pub fn clear_latest_under(cache_root: &Path, project_root: &Path) -> io::Result<()> {
     #[cfg(test)]
-    paths::assert_not_default_user_cache_root(cache_root);
+    support::assert_not_default_user_cache_root(cache_root);
 
     let path = paths::latest_path_under(cache_root, project_root);
     let old_size = tui_pane::file_size_or_zero(&path);

@@ -114,6 +114,12 @@ impl<Ctx: AppContext> Default for Toasts<Ctx> {
 }
 
 impl<Ctx: AppContext> Toasts<Ctx> {
+    /// A task can accept more observations while it still has tracked items.
+    #[must_use]
+    pub fn can_reuse_task(&self, task: crate::ToastTaskId) -> bool {
+        self.tracked_item_count(task) > 0
+    }
+
     /// Create an empty toast manager with default settings.
     #[must_use]
     pub fn new() -> Self { Self::with_settings(ToastSettings::default()) }

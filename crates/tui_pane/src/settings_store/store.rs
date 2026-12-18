@@ -15,6 +15,9 @@ use crate::toasts::ToastSettings;
 /// Error returned by settings load, validation, and save operations.
 #[derive(Debug, Error)]
 pub enum SettingsError {
+    /// The application rejected the settings table.
+    #[error("{0}")]
+    Validation(String),
     /// Reading or writing the settings file failed.
     #[error("settings I/O failed: {0}")]
     Io(#[from] std::io::Error),
@@ -223,6 +226,28 @@ impl SettingsStore {
         Ok(ReloadedSettings { toast_settings })
     }
 
+    /// Load settings and validate the application table.
+    ///
+    /// # Errors
+    ///
+    /// A load error leaves the store unchanged. If validation fails, keep the
+    /// new path and mark the previous table dirty so the next save restores it.
+    pub fn reload_validated<T>(
+        &mut self,
+        path: impl Into<PathBuf>,
+        validate: impl FnOnce(&Table) -> Result<T, String>,
+    ) -> Result<(ReloadedSettings, T), SettingsError> {
+        let previous = self.table.clone();
+        let settings = self.load_from_path(path)?;
+        match validate(&self.table) {
+            Ok(value) => Ok((settings, value)),
+            Err(error) => {
+                self.replace_table(previous);
+                Err(SettingsError::Validation(error))
+            },
+        }
+    }
+
     /// Whether settings have unsaved in-memory changes.
     #[must_use]
     pub const fn is_dirty(&self) -> bool { self.save_state.is_dirty() }
@@ -266,4 +291,28 @@ fn read_settings_table(path: Option<&Path>) -> Result<Table, SettingsError> {
     };
     let table = toml::from_str::<Table>(&text)?;
     Ok(table)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejected_reload_keeps_new_path_and_marks_old_table_dirty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("settings.toml");
+        let mut store = SettingsStore::empty();
+        fs::write(&path, "value = 1")?;
+        let (_, value) = store.reload_validated(&path, |table| Ok(table["value"].clone()))?;
+        assert!(!store.is_dirty());
+        let next = directory.path().join("next.toml");
+        fs::write(&next, "value = 2")?;
+        let result = store.reload_validated(&next, |_| Err::<(), _>("rejected".to_owned()));
+        assert!(matches!(result, Err(SettingsError::Validation(_))));
+        assert_eq!(store.path(), Some(next.as_path()));
+        assert_eq!(store.table()["value"], value);
+        assert!(store.is_dirty());
+        Ok(())
+    }
 }

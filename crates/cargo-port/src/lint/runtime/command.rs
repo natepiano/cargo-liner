@@ -898,7 +898,8 @@ mod tests {
 
         let report_dir = paths::output_dir_under(&cache_root, project_dir.path());
         let latest_path = paths::latest_path_under(&cache_root, project_dir.path());
-        let history_path = paths::history_path_under(&cache_root, project_dir.path());
+        let history_path =
+            crate::lint::history::history_path_under(&cache_root, project_dir.path());
         let report = std::fs::read_to_string(report_dir.join("echo-latest.log"))
             .expect("read command report");
         let latest = std::fs::read_to_string(latest_path).expect("read latest report");
@@ -987,7 +988,8 @@ mod tests {
         let (first_attempt, _) = run_once(project_dir.path(), &cache_root, &[echo]);
         assert_eq!(first_attempt, RunAttempt::Ended);
         let latest_path = paths::latest_path_under(&cache_root, project_dir.path());
-        let history_path = paths::history_path_under(&cache_root, project_dir.path());
+        let history_path =
+            crate::lint::history::history_path_under(&cache_root, project_dir.path());
         let prior_latest = std::fs::read(&latest_path).expect("read prior latest");
         let prior_history = std::fs::read(&history_path).expect("read prior history");
 
@@ -1291,7 +1293,8 @@ mod tests {
         .expect("run commands");
 
         let latest_path = paths::latest_path_under(cache_dir.path(), project_dir.path());
-        let history_path = paths::history_path_under(cache_dir.path(), project_dir.path());
+        let history_path =
+            crate::lint::history::history_path_under(cache_dir.path(), project_dir.path());
         assert!(!latest_path.exists());
         assert!(!history_path.exists());
     }

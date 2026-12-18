@@ -50,6 +50,7 @@ pub(crate) use discovery::new_repo_cache;
 pub(crate) use discovery::project_detail_job;
 pub(crate) use discovery::resolve_include_dirs;
 pub(crate) use discovery::store_cached_repo_data;
+pub(crate) use discovery::store_polled_pull_request_data;
 pub(crate) use disk_measurements::DiskUpdateScope;
 pub(crate) use disk_measurements::DiskUsageMeasurements;
 pub(crate) use disk_measurements::DiskUsageTracker;

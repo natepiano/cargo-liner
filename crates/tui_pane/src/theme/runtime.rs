@@ -6,13 +6,20 @@
 //! them, and the last OS [`Appearance`] reported by
 //! [`crate::spawn_appearance_poller`].
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
 use ratatui::style::Color;
 
 use super::Appearance;
+use super::RegistryStatus;
+use super::ResolvedTheme;
 use super::ThemesWatch;
+use crate::AppContext;
+use crate::ToastActivation;
+use crate::ToastStyle::Error;
+use crate::Toasts;
 use crate::toasts::ToastId;
 
 /// Per-app theme runtime state — watch handle, two dismissable
@@ -56,6 +63,71 @@ impl ThemeRuntime {
             os_appearance:       None,
             terminal_appearance: None,
             frame_background:    None,
+        }
+    }
+
+    /// Replace the previous registry diagnostics with the current reload result.
+    pub fn report_registry<Ctx: AppContext>(
+        &mut self,
+        toasts: &mut Toasts<Ctx>,
+        total: usize,
+        status: &RegistryStatus,
+    ) {
+        let failed = &status.failed_files;
+        let overridden = &status.overridden;
+        if let Some(id) = self.take_diagnostics_id() {
+            toasts.dismiss(id);
+        }
+
+        if failed.is_empty() {
+            let mut body = format!("{total} variants registered");
+            if !overridden.is_empty() {
+                let names = overridden
+                    .iter()
+                    .map(|id| id.as_str().to_owned())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = write!(body, " ({names} overridden)");
+            }
+            toasts.push_status("Themes reloaded", body);
+        } else {
+            let body = failed
+                .iter()
+                .map(|(path, err)| format!("{}: {}", path.display(), err))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let id = toasts.push_persistent(
+                "Themes reload errors",
+                body,
+                Error,
+                ToastActivation::Informational,
+                1,
+            );
+            self.set_diagnostics_id(Some(id));
+        }
+    }
+
+    /// Dismiss the previous miss even when a new miss replaces it.
+    pub fn report_resolution<Ctx: AppContext>(
+        &mut self,
+        toasts: &mut Toasts<Ctx>,
+        resolved: ResolvedTheme,
+    ) {
+        if let Some(id) = self.take_miss_toast_id() {
+            toasts.dismiss(id);
+        }
+        if let Some(miss) = resolved.miss {
+            let id = toasts.push_persistent(
+                "Theme not found",
+                format!("{miss} (using built-in fallback)"),
+                Error,
+                ToastActivation::Informational,
+                1,
+            );
+            self.set_miss_toast_id(Some(id));
+        }
+        if let Some(err) = resolved.mode_error {
+            toasts.push_status("Appearance mode", err);
         }
     }
 

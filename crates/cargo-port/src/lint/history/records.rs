@@ -6,6 +6,7 @@ use std::path::Path;
 use super::pruning;
 use super::pruning::ProtectedHistoryRun;
 use super::pruning::PruneStats;
+use crate::constants::LINTS_HISTORY_JSONL;
 use crate::lint::cache_size_index;
 use crate::lint::history_file;
 use crate::lint::latest_lint_record;
@@ -13,12 +14,21 @@ use crate::lint::latest_lint_record::LatestLintRecord;
 use crate::lint::paths;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunStatus;
+#[cfg(test)]
+use crate::lint::support;
+use crate::project::AbsolutePath;
 
 /// The byte limit for retained lint artifacts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheRetentionLimit {
     Unlimited,
     Bytes(u64),
+}
+
+pub(in crate::lint) fn history_path_under(cache_root: &Path, project_root: &Path) -> AbsolutePath {
+    paths::project_dir_under(cache_root, project_root)
+        .join(LINTS_HISTORY_JSONL)
+        .into()
 }
 
 pub(in crate::lint) fn append_history_under(
@@ -28,9 +38,9 @@ pub(in crate::lint) fn append_history_under(
     cache_retention: CacheRetentionLimit,
 ) -> io::Result<PruneStats> {
     #[cfg(test)]
-    paths::assert_not_default_user_cache_root(cache_root);
+    support::assert_not_default_user_cache_root(cache_root);
 
-    let path = paths::history_path_under(cache_root, project_root);
+    let path = history_path_under(cache_root, project_root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -67,7 +77,7 @@ pub fn read_history(project_root: &Path) -> Vec<LintRun> {
 
 pub(in crate::lint) fn read_history_under(cache_root: &Path, project_root: &Path) -> Vec<LintRun> {
     let mut runs: Vec<LintRun> =
-        history_file::read_history_file(&paths::history_path_under(cache_root, project_root))
+        history_file::read_history_file(&history_path_under(cache_root, project_root))
             .into_iter()
             .filter(|run| !matches!(run.status, LintRunStatus::Running))
             .collect();

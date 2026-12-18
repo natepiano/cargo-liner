@@ -8,6 +8,8 @@ pub(super) use self::tests::write_fake_logs;
 use crate::lint::cache_size_index;
 use crate::lint::paths;
 use crate::lint::run::LintRun;
+#[cfg(test)]
+use crate::lint::support;
 
 /// `ArchiveDirectory` keeps `archive_run_output` lazy until a source log exists.
 enum ArchiveDirectory {
@@ -27,7 +29,7 @@ pub(in crate::lint) fn archive_run_output(
     run: &LintRun,
 ) -> io::Result<LintRun> {
     #[cfg(test)]
-    paths::assert_not_default_user_cache_root(cache_root);
+    support::assert_not_default_user_cache_root(cache_root);
 
     let project_dir = paths::project_dir_under(cache_root, project_root);
     let output_dir = paths::output_dir_under(cache_root, project_root);

@@ -18,6 +18,8 @@ mod runs;
 mod runtime;
 mod startup_lint;
 mod status;
+#[cfg(test)]
+mod support;
 mod trigger;
 
 use std::path::Path;
