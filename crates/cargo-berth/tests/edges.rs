@@ -1732,6 +1732,20 @@ fn deferred_ordering_is_replayable_and_duplicate_or_reverse_resolution_is_reject
     let reverse_json = json_output(&reverse);
     assert_eq!(reverse_json["status"], "ordering_cycle");
     assert_eq!(reverse_json["exit_code"], 2);
+    let message = &reverse_json["message"];
+    let traversals = [
+        format!("{holder_id} -> {requester_id} -> {holder_id}"),
+        format!("{requester_id} -> {holder_id} -> {requester_id}"),
+    ];
+    assert!(
+        traversals.iter().any(|cycle| {
+            *message
+                == format!(
+                    "The requested ordering would create cycle {cycle}. No ordering was recorded."
+                )
+        }),
+        "{message}"
+    );
     assert_eq!(reverse_json["blocked_by"], serde_json::json!([holder_id]));
     assert_eq!(resolve_defer_count(repository.path()), 1);
 }

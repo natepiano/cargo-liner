@@ -149,8 +149,6 @@ pub(crate) enum LedgerError {
     ReservationReplay(PathBuf, ReservationReplayError),
     /// Ordering relationships could not be replayed or repaired without losing other edges.
     OrderingReplay(PathBuf, EdgeReplayError),
-    /// The proposed edge closes a cycle in the ordering graph.
-    ProposedOrderingCycle(ReservationId, ReservationId),
     /// A Git reference transaction supplied an invalid target.
     InvalidRepositoryTrunk(String),
     /// A validated fact could not be encoded for the journal.
@@ -305,10 +303,6 @@ impl Display for LedgerError {
             Self::ReservationReplay(path, error) => {
                 journal_failure(f, path, "reservation replay", error)
             },
-            Self::ProposedOrderingCycle(before, after) => write!(
-                f,
-                "proposed ordering edge {before} -> {after} creates a cycle"
-            ),
             Self::OrderingReplay(path, error) => journal_failure(f, path, "ordering replay", error),
             Self::InvalidRepositoryTrunk(error) => write!(
                 f,
@@ -384,6 +378,8 @@ impl From<MutationLockError> for LedgerError {
 pub(crate) enum LedgerTransactionError {
     /// Durable state could not be read or published reliably.
     LedgerUnreadable(LedgerError),
+    /// The proposed edge closes a cycle in the ordering graph.
+    ProposedOrderingCycle(ReservationId, ReservationId),
     /// The lock deadline expired at this path.
     LockContention(PathBuf),
     /// The proposal is validly classified as caller-correctable input.
@@ -421,6 +417,10 @@ impl Display for LedgerTransactionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::LedgerUnreadable(error) => error.fmt(formatter),
+            Self::ProposedOrderingCycle(before, after) => write!(
+                formatter,
+                "proposed ordering edge {before} -> {after} creates a cycle"
+            ),
             Self::LockContention(path) => lock::format_timeout(formatter, path),
             Self::CorrectableInput(error) => error.fmt(formatter),
             Self::DerivedRecordTooLarge {

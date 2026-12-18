@@ -114,16 +114,12 @@ pub(crate) fn execute(
         Err(SequenceError::Rejected(SequenceRejection::ReservationReplay(path, error))) => {
             OutputEnvelope::replay_failure(CommandVerb::Sequence, &path, &error)
         },
-        Err(SequenceError::Transaction(error @ LedgerTransactionError::LockContention(_))) => {
-            OutputEnvelope::contention(CommandVerb::Sequence, &error.to_string())
+        Err(SequenceError::Transaction(error)) => {
+            OutputEnvelope::transaction_error(CommandVerb::Sequence, &error)
         },
-        Err(SequenceError::Transaction(LedgerTransactionError::CorrectableInput(error))) => {
-            OutputEnvelope::invalid_input(CommandVerb::Sequence, &error.to_string())
+        Err(SequenceError::Ledger(error)) => {
+            OutputEnvelope::ledger_error(CommandVerb::Sequence, &error)
         },
-        Err(
-            SequenceError::Ledger(error)
-            | SequenceError::Transaction(LedgerTransactionError::LedgerUnreadable(error)),
-        ) => OutputEnvelope::ledger_error(CommandVerb::Sequence, &error),
         Err(SequenceError::Config(error)) => {
             OutputEnvelope::ledger_error(CommandVerb::Sequence, &LedgerError::Config(error))
         },

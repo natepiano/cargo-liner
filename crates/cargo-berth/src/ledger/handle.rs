@@ -2184,24 +2184,19 @@ impl LedgerTransaction {
     }
 }
 
-/// Declaration verbs return correctable cycle refusals before reaching this safety boundary.
-/// An unchecked internal proposal still cannot append edges that make replay unreadable.
+/// Keep a proposed cycle separate from a failure to replay the journal.
 fn ordering_declaration_transaction_error(
     directory: &Path,
     error: OrderingDeclarationError,
 ) -> LedgerTransactionError {
-    let replay_error = match error {
+    match error {
         OrderingDeclarationError::Cycle { before, after, .. } => {
-            return LedgerTransactionError::LedgerUnreadable(LedgerError::ProposedOrderingCycle(
-                before, after,
-            ));
+            LedgerTransactionError::ProposedOrderingCycle(before, after)
         },
-        OrderingDeclarationError::Replay(error) => error,
-    };
-    LedgerTransactionError::LedgerUnreadable(LedgerError::OrderingReplay(
-        directory.join(JOURNAL_FILE_NAME),
-        replay_error,
-    ))
+        OrderingDeclarationError::Replay(error) => LedgerTransactionError::LedgerUnreadable(
+            LedgerError::OrderingReplay(directory.join(JOURNAL_FILE_NAME), error),
+        ),
+    }
 }
 
 /// Repository policy resolved before the mutation lock is acquired.
@@ -2526,6 +2521,7 @@ mod tests {
     use cargo_berth_test_support::ChildDeadlineExt as _;
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use cargo_berth_test_support::fixture_git_command;
+    use serde_json::Error;
     use serde_json::Value;
 
     use super::CheckpointPolicy;
@@ -2545,6 +2541,8 @@ mod tests {
     use super::RetainedPreparation;
     use super::TransactionValidation;
     use crate::drift::WorkingTreeFingerprint;
+    use crate::edge::EdgeReplayError;
+    use crate::edge::OrderingDeclarationError;
     use crate::git;
     use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
@@ -2566,6 +2564,9 @@ mod tests {
     use crate::ledger::projection::ProjectionError;
     use crate::ledger::test_support;
     use crate::ledger::worktree_context::WorktreeContext;
+    use crate::output::CommandVerb;
+    use crate::output::OutputEnvelope;
+    use crate::reconcile::ReconcileError;
     use crate::reservation::HolderMergeExtentCoverage;
     use crate::reservation::KeptWork;
     use crate::reservation::KeptWorkRelease;
@@ -3760,6 +3761,26 @@ mod tests {
     }
 
     #[test]
+    fn recorded_ordering_cycle_remains_a_replay_failure() -> Result<(), Error> {
+        let error = super::ordering_declaration_transaction_error(
+            Path::new("/ledger"),
+            OrderingDeclarationError::Replay(EdgeReplayError::Cycle),
+        );
+        let output = OutputEnvelope::transaction_error(CommandVerb::Sequence, &error);
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["status"], "ledger_unreadable");
+        assert_eq!(envelope["exit_code"], 4);
+        assert_eq!(
+            envelope["message"],
+            format!(
+                "cargo-berth sequence failed. ordering replay failed for /ledger/{}: replayed ordering edges contain a cycle",
+                super::JOURNAL_FILE_NAME
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn ordering_batches_extend_one_graph_and_refuse_the_first_cycle()
     -> Result<(), Box<dyn std::error::Error>> {
         let repository = test_support::scratch_repository();
@@ -3810,20 +3831,21 @@ mod tests {
             |(), _, _| Ok::<_, std::io::Error>(()),
         );
         let Err(super::LedgerCommittedActionError::Transaction(
-            LedgerTransactionError::LedgerUnreadable(
-                error @ LedgerError::ProposedOrderingCycle(..),
-            ),
+            error @ LedgerTransactionError::ProposedOrderingCycle(..),
         )) = result
         else {
             panic!("expected a proposed ordering cycle")
         };
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "proposed ordering edge {} -> {} creates a cycle",
-                ids[2], ids[0]
-            )
+        let message = format!(
+            "proposed ordering edge {} -> {} creates a cycle",
+            ids[2], ids[0]
         );
+        assert_eq!(error.to_string(), message);
+        let output = ReconcileError::Transaction(error).into_output(CommandVerb::Sequence);
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["status"], "ordering_cycle");
+        assert_eq!(envelope["exit_code"], 2);
+        assert_eq!(envelope["message"], message);
         let after = crate::edge::ordering_work();
         assert_eq!(after.graph_replays - before.graph_replays, 1);
         assert_eq!(after.cycle_checks - before.cycle_checks, operations.len());

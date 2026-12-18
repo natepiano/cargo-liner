@@ -103,6 +103,7 @@ use crate::output;
 use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
 use crate::output::PostCommitRendering;
+use crate::reconcile::ReconcileError;
 use crate::recovery;
 use crate::recovery::IncursionAnswerScope;
 use crate::recovery::RenewRequest;
@@ -1806,26 +1807,9 @@ fn execute_identity_command() -> OutputEnvelope {
         Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
     };
     ledger.remove_current_session_mapping().map_or_else(
-        identity_transaction_error,
+        |error| OutputEnvelope::transaction_error(CommandVerb::Identity, &error),
         OutputEnvelope::current_session_mapping_removed,
     )
-}
-
-fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
-    match error {
-        LedgerTransactionError::LockContention(_) => {
-            OutputEnvelope::contention(CommandVerb::Identity, &error.to_string())
-        },
-        LedgerTransactionError::LedgerUnreadable(error) => {
-            OutputEnvelope::ledger_error(CommandVerb::Identity, &error)
-        },
-        LedgerTransactionError::CorrectableInput(error) => {
-            OutputEnvelope::invalid_input(CommandVerb::Identity, &error.to_string())
-        },
-        LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error)
-        },
-    }
 }
 
 enum TargetPinOutcome {
@@ -2631,6 +2615,13 @@ fn reference_transaction_error(directory: &Path, error: &GateError) -> ExitCode 
             ));
             BerthExit::UsageError.into()
         },
+        GateError::Transaction(LedgerTransactionError::ProposedOrderingCycle(..))
+        | GateError::Reconciliation(ReconcileError::Transaction(
+            LedgerTransactionError::ProposedOrderingCycle(..),
+        )) => {
+            write_reference_transaction_diagnostic(format_args!("{error}"));
+            BerthExit::BlockedByOrdering.into()
+        },
         GateError::Ledger(_)
         | GateError::Transaction(
             LedgerTransactionError::LedgerUnreadable(_)
@@ -2670,33 +2661,12 @@ fn repair_ordering_cycle(repository_root: &Path) -> OutputEnvelope {
     match Ledger::repair_ordering_cycle(repository_root) {
         Ok(repair) => OutputEnvelope::ordering_cycle_repaired(repair),
         Err(LedgerTransactionError::LedgerUnreadable(error)) => initialization_error(error),
-        Err(error @ LedgerTransactionError::LockContention(_)) => {
-            OutputEnvelope::contention(CommandVerb::Init, &error.to_string())
-        },
-        Err(LedgerTransactionError::CorrectableInput(error)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Init, &error.to_string())
-        },
-        Err(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error)
-        },
+        Err(error) => OutputEnvelope::transaction_error(CommandVerb::Init, &error),
     }
 }
 
 fn initialization_error(error: LedgerError) -> OutputEnvelope {
-    match LedgerTransactionError::from(error) {
-        error @ LedgerTransactionError::LockContention(_) => {
-            OutputEnvelope::contention(CommandVerb::Init, &error.to_string())
-        },
-        LedgerTransactionError::LedgerUnreadable(error) => {
-            OutputEnvelope::ledger_error(CommandVerb::Init, &error)
-        },
-        LedgerTransactionError::CorrectableInput(error) => {
-            OutputEnvelope::invalid_input(CommandVerb::Init, &error.to_string())
-        },
-        error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error)
-        },
-    }
+    OutputEnvelope::transaction_error(CommandVerb::Init, &error.into())
 }
 
 /// Render one command's response and report the exit status its process publishes.

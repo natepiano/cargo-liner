@@ -116,6 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A proposed ordering cycle returns `ordering_cycle` and exit code `2` during transaction validation.
+
 - Ledger failures identify the journal, projection or lock file. Drift errors from `GitOperation` name the failed step.
 - When reservation replay fails for a new batch, cargo-berth protects each new HEAD before it appends the batch. A failed reference write stops the append.
 

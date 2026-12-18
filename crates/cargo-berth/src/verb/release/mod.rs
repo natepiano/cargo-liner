@@ -284,19 +284,8 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             }
             output
         },
-        ReleaseError::Transaction(error) => match error {
-            LedgerTransactionError::CorrectableInput(error) => {
-                OutputEnvelope::invalid_input(CommandVerb::Release, &error.to_string())
-            },
-            LedgerTransactionError::LockContention(_) => {
-                OutputEnvelope::contention(CommandVerb::Release, &error.to_string())
-            },
-            LedgerTransactionError::LedgerUnreadable(error) => {
-                OutputEnvelope::ledger_error(CommandVerb::Release, &error)
-            },
-            error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-                OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error)
-            },
+        ReleaseError::Transaction(error) => {
+            OutputEnvelope::transaction_error(CommandVerb::Release, &error)
         },
         ReleaseError::Config(error) => {
             OutputEnvelope::ledger_error(CommandVerb::Release, &LedgerError::Config(error))
