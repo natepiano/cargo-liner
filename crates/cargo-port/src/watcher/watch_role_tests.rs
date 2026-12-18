@@ -331,7 +331,7 @@ fn manifest_in_configured_root_is_probed_as_root() {
 
     assert_eq!(
         probe::project_level_dir(&manifest, registered.dirs(), &state.project_parents),
-        Some(root.clone())
+        probe::ProjectDirectorySearch::Candidate(root.clone())
     );
     assert!(state.pending_new.contains_key(&root));
     assert!(

@@ -7,28 +7,6 @@ use crate::config::CpuConfig;
 use crate::tui::startup_services::StartupEffect;
 use crate::tui::startup_services::StartupServices;
 
-/// Whether CPU monitoring has produced a real sample for this pane.
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum CpuSamplePhase {
-    AwaitingFirstSample {
-        core_count: usize,
-    },
-    Sampled(CpuUsage),
-    Suppressed,
-    /// The monitor worker could not be started.
-    Unavailable,
-}
-
-impl CpuSamplePhase {
-    pub(super) const fn core_count(&self) -> usize {
-        match self {
-            Self::AwaitingFirstSample { core_count } => *core_count,
-            Self::Sampled(usage) => usage.cores.len(),
-            Self::Suppressed | Self::Unavailable => 0,
-        }
-    }
-}
-
 pub(super) enum CpuMonitorSlot {
     Active(CpuMonitor),
     Inert(Receiver<CpuUsage>),
@@ -51,16 +29,6 @@ impl CpuMonitorSlot {
         match self {
             Self::Active(monitor) => monitor.latest(),
             Self::Inert(samples) => samples.try_iter().last(),
-        }
-    }
-
-    pub(super) const fn initial_sample_phase(&self) -> CpuSamplePhase {
-        match self {
-            Self::Active(monitor) if monitor.is_sampling() => CpuSamplePhase::AwaitingFirstSample {
-                core_count: monitor.core_count(),
-            },
-            Self::Active(_) => CpuSamplePhase::Unavailable,
-            Self::Inert(_) => CpuSamplePhase::Suppressed,
         }
     }
 

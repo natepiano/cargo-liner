@@ -52,7 +52,6 @@ use crate::project::PullRequestObservationTime;
 use crate::project::TrackedRef;
 use crate::tui::panes;
 use crate::tui::panes::DescriptionBlock;
-use crate::tui::panes::DescriptionState;
 use crate::tui::panes::DetailField;
 use crate::tui::panes::EmptyDescriptionBehavior;
 use crate::tui::panes::GitData;
@@ -118,25 +117,37 @@ enum Section {
     Worktree(usize),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitSectionPosition {
+    OutsideSections,
+    InSection(Section),
+}
+
+#[derive(Clone, Copy)]
+enum GitSectionSelection {
+    NoFocusedSection,
+    Focused(Section),
+}
+
 const fn section_for_pos(
     pos: usize,
     flat_len: usize,
     pull_requests_len: usize,
     remotes_len: usize,
     worktrees_len: usize,
-) -> Option<Section> {
+) -> GitSectionPosition {
     if pos < flat_len {
-        Some(Section::Flat(pos))
+        GitSectionPosition::InSection(Section::Flat(pos))
     } else if pos < flat_len + pull_requests_len {
-        Some(Section::PullRequest(pos - flat_len))
+        GitSectionPosition::InSection(Section::PullRequest(pos - flat_len))
     } else if pos < flat_len + pull_requests_len + remotes_len {
-        Some(Section::Remote(pos - flat_len - pull_requests_len))
+        GitSectionPosition::InSection(Section::Remote(pos - flat_len - pull_requests_len))
     } else if pos < flat_len + pull_requests_len + remotes_len + worktrees_len {
-        Some(Section::Worktree(
+        GitSectionPosition::InSection(Section::Worktree(
             pos - flat_len - pull_requests_len - remotes_len,
         ))
     } else {
-        None
+        GitSectionPosition::OutsideSections
     }
 }
 
@@ -200,12 +211,15 @@ fn render_git_column_inner(
     let pull_requests_len = ctx.data.pull_requests.rows.len();
     let remotes_len = ctx.data.remotes.listed().len();
     let worktrees_len = ctx.data.worktrees.len();
-    let current_section = if matches!(ctx.focus, PaneFocusState::Active) {
-        ctx.pane.pos().checked_sub(ctx.row_offset).and_then(|pos| {
-            section_for_pos(pos, flat_len, pull_requests_len, remotes_len, worktrees_len)
-        })
+    let current_section = if matches!(ctx.focus, PaneFocusState::Active)
+        && let Some(pos) = ctx.pane.pos().checked_sub(ctx.row_offset)
+    {
+        match section_for_pos(pos, flat_len, pull_requests_len, remotes_len, worktrees_len) {
+            GitSectionPosition::InSection(section) => GitSectionSelection::Focused(section),
+            GitSectionPosition::OutsideSections => GitSectionSelection::NoFocusedSection,
+        }
     } else {
-        None
+        GitSectionSelection::NoFocusedSection
     };
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -223,6 +237,7 @@ fn render_git_column_inner(
 
     render_flat_fields(
         &mut accum,
+        current_section,
         &RenderFlatArgs {
             data:        ctx.data,
             fields:      ctx.fields,
@@ -360,16 +375,19 @@ fn append_remotes_section(
     ctx: &GitRenderCtx<'_>,
     flat_len: usize,
     pull_requests_len: usize,
-    current_section: Option<Section>,
+    current_section: GitSectionSelection,
     layout: &SyncColLayout,
 ) {
     let mode = ctx.styles.chrome.color_mode;
     if ctx.data.remotes.listed().is_empty() {
         return;
     }
-    let section_focus = SectionFocus::from(matches!(current_section, Some(Section::Remote(_))));
+    let section_focus = SectionFocus::from(matches!(
+        current_section,
+        GitSectionSelection::Focused(Section::Remote(_))
+    ));
     let cursor = match current_section {
-        Some(Section::Remote(i)) => Some(i),
+        GitSectionSelection::Focused(Section::Remote(i)) => Some(i),
         _ => None,
     };
     let title = section_title_text("Remotes", ctx.data.remotes.listed().len(), cursor);
@@ -405,7 +423,7 @@ fn append_pull_requests_section(
     accum: &mut SectionAccum<'_>,
     ctx: &GitRenderCtx<'_>,
     flat_len: usize,
-    current_section: Option<Section>,
+    current_section: GitSectionSelection,
     area_width: u16,
 ) {
     let mode = ctx.styles.chrome.color_mode;
@@ -415,10 +433,12 @@ fn append_pull_requests_section(
     {
         return;
     }
-    let section_focus =
-        SectionFocus::from(matches!(current_section, Some(Section::PullRequest(_))));
+    let section_focus = SectionFocus::from(matches!(
+        current_section,
+        GitSectionSelection::Focused(Section::PullRequest(_))
+    ));
     let cursor = match current_section {
-        Some(Section::PullRequest(i)) => Some(i),
+        GitSectionSelection::Focused(Section::PullRequest(i)) => Some(i),
         _ => None,
     };
     let mut title = match section.state {
@@ -689,16 +709,19 @@ fn append_worktrees_section(
     flat_len: usize,
     pull_requests_len: usize,
     remotes_len: usize,
-    current_section: Option<Section>,
+    current_section: GitSectionSelection,
     layout: &SyncColLayout,
 ) {
     let mode = ctx.styles.chrome.color_mode;
     if ctx.data.worktrees.is_empty() {
         return;
     }
-    let section_focus = SectionFocus::from(matches!(current_section, Some(Section::Worktree(_))));
+    let section_focus = SectionFocus::from(matches!(
+        current_section,
+        GitSectionSelection::Focused(Section::Worktree(_))
+    ));
     let cursor = match current_section {
-        Some(Section::Worktree(i)) => Some(i),
+        GitSectionSelection::Focused(Section::Worktree(i)) => Some(i),
         _ => None,
     };
     let title = section_title_text("Worktrees", ctx.data.worktrees.len(), cursor);
@@ -995,7 +1018,11 @@ fn wraps_field_value(area_width: u16, label_width: usize) -> bool {
     width <= support::NARROW_FIELD_INNER_WIDTH && width >= label_width + 3
 }
 
-fn render_flat_fields(accum: &mut SectionAccum<'_>, args: &RenderFlatArgs<'_>) {
+fn render_flat_fields(
+    accum: &mut SectionAccum<'_>,
+    current_section: GitSectionSelection,
+    args: &RenderFlatArgs<'_>,
+) {
     for (i, field) in args.fields.iter().enumerate() {
         let label_width = label_width_for_field(args, *field);
         let row_index = args.row_offset + i;
@@ -1004,7 +1031,8 @@ fn render_flat_fields(accum: &mut SectionAccum<'_>, args: &RenderFlatArgs<'_>) {
             start_y: accum.lines.len(),
             height:  lines.len(),
         });
-        if matches!(args.focus, PaneFocusState::Active) && row_index == args.pane.pos() {
+        if matches!(current_section, GitSectionSelection::Focused(Section::Flat(index)) if index == i)
+        {
             *accum.focused_output_line = accum.lines.len();
         }
         accum.lines.extend(lines);
@@ -2172,7 +2200,6 @@ pub(super) fn render_git_pane_body(
     let about_layout = render_git_about_section(
         frame,
         &GitAboutCtx {
-            description: &git_data.description,
             flat_fields: &flat_fields,
             data: &git_data,
             outer_area: area,
@@ -2184,14 +2211,15 @@ pub(super) fn render_git_pane_body(
         mode,
     );
 
-    chrome
-        .rules
-        .extend(about_layout.description.separator_rect());
+    if let GitAboutLayout::DescriptionWithSeparator { separator, .. } = about_layout {
+        chrome.rules.push(separator);
+    }
+    let content_area = about_layout.content_area();
 
     {
         let viewport = &mut pane.viewport;
-        viewport.set_content_area(about_layout.content_area);
-        viewport.set_viewport_rows(usize::from(about_layout.content_area.height));
+        viewport.set_content_area(content_area);
+        viewport.set_viewport_rows(usize::from(content_area.height));
     }
     let git_ctx = GitRenderCtx {
         data: &git_data,
@@ -2202,18 +2230,20 @@ pub(super) fn render_git_pane_body(
         row_offset: description_rows,
         animation_elapsed: ctx.animation_elapsed,
     };
-    let layout = render_git_column_inner(
-        frame,
-        &git_ctx,
-        area,
-        about_layout.content_area,
-        &mut chrome,
-    );
+    let layout = render_git_column_inner(frame, &git_ctx, area, content_area, &mut chrome);
     pane.viewport.set_scroll_offset(layout.scroll_offset);
     pane.viewport.set_content_height(layout.content_height);
     pane.set_row_layout(
-        about_layout.description.description_rect(),
-        about_layout.content_area,
+        match about_layout {
+            GitAboutLayout::NoVisibleDescription { .. } => None,
+            GitAboutLayout::DescriptionWithoutSeparator {
+                description_rect, ..
+            }
+            | GitAboutLayout::DescriptionWithSeparator {
+                description_rect, ..
+            } => Some(description_rect),
+        },
+        content_area,
         description_rows,
         layout.row_spans,
     );
@@ -2243,7 +2273,6 @@ fn empty_git_chrome(title: impl Into<String>) -> PaneFrameChrome {
 /// Inputs for [`render_git_about_section`]. Grouped into a struct
 /// so the function stays under the argument-count threshold.
 struct GitAboutCtx<'a> {
-    description:               &'a DescriptionState,
     flat_fields:               &'a [DetailField],
     data:                      &'a GitData,
     outer_area:                Rect,
@@ -2254,39 +2283,29 @@ struct GitAboutCtx<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum GitAboutDescription {
-    Absent,
-    WithoutSeparator {
-        description: Rect,
+enum GitAboutLayout {
+    NoVisibleDescription {
+        content_area: Rect,
     },
-    WithSeparator {
-        description: Rect,
-        separator:   Rect,
+    DescriptionWithoutSeparator {
+        content_area:     Rect,
+        description_rect: Rect,
+    },
+    DescriptionWithSeparator {
+        content_area:     Rect,
+        description_rect: Rect,
+        separator:        Rect,
     },
 }
 
-impl GitAboutDescription {
-    const fn description_rect(self) -> Option<Rect> {
+impl GitAboutLayout {
+    const fn content_area(self) -> Rect {
         match self {
-            Self::Absent => None,
-            Self::WithoutSeparator { description } | Self::WithSeparator { description, .. } => {
-                Some(description)
-            },
+            Self::NoVisibleDescription { content_area }
+            | Self::DescriptionWithoutSeparator { content_area, .. }
+            | Self::DescriptionWithSeparator { content_area, .. } => content_area,
         }
     }
-
-    const fn separator_rect(self) -> Option<Rect> {
-        match self {
-            Self::WithSeparator { separator, .. } => Some(separator),
-            Self::Absent | Self::WithoutSeparator { .. } => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct GitAboutLayout {
-    content_area: Rect,
-    description:  GitAboutDescription,
 }
 
 /// Render the About section (repo description) at the top of the Git panel,
@@ -2315,7 +2334,7 @@ fn render_git_about_section(
     // description height; `block.render_with_selection` renders those owned rows so the content
     // cannot drift from the height used for inter-pane synchronization.
     let block = DescriptionBlock::for_pane(
-        ctx.description,
+        &ctx.data.description,
         ctx.outer_area,
         EmptyDescriptionBehavior::RenderNothing,
     );
@@ -2328,30 +2347,28 @@ fn render_git_about_section(
         mode,
     );
     if description_height == 0 {
-        return GitAboutLayout {
+        return GitAboutLayout::NoVisibleDescription {
             content_area: inner_area,
-            description:  GitAboutDescription::Absent,
         };
     }
 
+    let description_rect = Rect {
+        x:      inner_area.x,
+        y:      inner_area.y,
+        width:  inner_area.width,
+        height: description_height,
+    };
     let separator_y = inner_area.y.saturating_add(description_height);
     let has_room_for_separator = separator_y < inner_area.bottom();
     if !has_room_for_separator {
-        return GitAboutLayout {
+        return GitAboutLayout::DescriptionWithoutSeparator {
             content_area: Rect {
                 x:      inner_area.x,
                 y:      separator_y,
                 width:  inner_area.width,
                 height: 0,
             },
-            description:  GitAboutDescription::WithoutSeparator {
-                description: Rect {
-                    x:      inner_area.x,
-                    y:      inner_area.y,
-                    width:  inner_area.width,
-                    height: description_height,
-                },
-            },
+            description_rect,
         };
     }
 
@@ -2363,22 +2380,15 @@ fn render_git_about_section(
     };
 
     let content_y = separator_y.saturating_add(1);
-    GitAboutLayout {
+    GitAboutLayout::DescriptionWithSeparator {
         content_area: Rect {
             x:      inner_area.x,
             y:      content_y,
             width:  inner_area.width,
             height: inner_area.bottom().saturating_sub(content_y),
         },
-        description:  GitAboutDescription::WithSeparator {
-            description: Rect {
-                x:      inner_area.x,
-                y:      inner_area.y,
-                width:  inner_area.width,
-                height: description_height,
-            },
-            separator,
-        },
+        description_rect,
+        separator,
     }
 }
 
@@ -2502,33 +2512,54 @@ mod tests {
 
     #[test]
     fn section_for_pos_maps_flat_indices() {
-        assert_eq!(section_for_pos(0, 3, 1, 2, 1), Some(Section::Flat(0)));
-        assert_eq!(section_for_pos(2, 3, 1, 2, 1), Some(Section::Flat(2)));
+        assert_eq!(
+            section_for_pos(0, 3, 1, 2, 1),
+            GitSectionPosition::InSection(Section::Flat(0))
+        );
+        assert_eq!(
+            section_for_pos(2, 3, 1, 2, 1),
+            GitSectionPosition::InSection(Section::Flat(2))
+        );
     }
 
     #[test]
     fn section_for_pos_maps_pull_request_indices() {
         assert_eq!(
             section_for_pos(3, 3, 1, 2, 1),
-            Some(Section::PullRequest(0))
+            GitSectionPosition::InSection(Section::PullRequest(0))
         );
     }
 
     #[test]
     fn section_for_pos_maps_remote_indices() {
-        assert_eq!(section_for_pos(4, 3, 1, 2, 1), Some(Section::Remote(0)));
-        assert_eq!(section_for_pos(5, 3, 1, 2, 1), Some(Section::Remote(1)));
+        assert_eq!(
+            section_for_pos(4, 3, 1, 2, 1),
+            GitSectionPosition::InSection(Section::Remote(0))
+        );
+        assert_eq!(
+            section_for_pos(5, 3, 1, 2, 1),
+            GitSectionPosition::InSection(Section::Remote(1))
+        );
     }
 
     #[test]
     fn section_for_pos_maps_worktree_indices() {
-        assert_eq!(section_for_pos(6, 3, 1, 2, 1), Some(Section::Worktree(0)));
+        assert_eq!(
+            section_for_pos(6, 3, 1, 2, 1),
+            GitSectionPosition::InSection(Section::Worktree(0))
+        );
     }
 
     #[test]
-    fn section_for_pos_out_of_range_is_none() {
-        assert_eq!(section_for_pos(7, 3, 1, 2, 1), None);
-        assert_eq!(section_for_pos(0, 0, 0, 0, 0), None);
+    fn section_for_pos_reports_outside_sections() {
+        assert_eq!(
+            section_for_pos(7, 3, 1, 2, 1),
+            GitSectionPosition::OutsideSections
+        );
+        assert_eq!(
+            section_for_pos(0, 0, 0, 0, 0),
+            GitSectionPosition::OutsideSections
+        );
     }
 
     #[test]
