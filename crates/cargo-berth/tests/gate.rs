@@ -719,7 +719,7 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
     assert_eq!(
         mismatch_diagnostic,
         format!(
-            "cargo-berth trunk gate: Reservation {mapped_id} for coordination run {THIRD_RUN} is active in {holding_root} ({}). This command ran in {issuing_root} ({}). Session key {mismatch_session:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {issuing_root}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. No state changed.\n",
+            "cargo-berth trunk gate: Reservation {mapped_id} for coordination run {THIRD_RUN} is active in {holding_root} ({}). This command ran in {issuing_root} ({}). Session key {mismatch_session:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {issuing_root}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. No state changed.\n",
             holding_worktree_id.trim(),
             issuing_worktree_id.trim(),
         )
@@ -3943,7 +3943,7 @@ fn integrate_rejects_every_invalid_coordination_identity() {
     assert_eq!(
         message,
         format!(
-            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {integration_folder} ({issuing_worktree_id}). Session key {session_id:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {integration_folder} for reservation {integrating_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. No state changed."
+            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {integration_folder} ({issuing_worktree_id}). Session key {session_id:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {integration_folder} for reservation {integrating_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. No state changed."
         )
     );
 
@@ -6416,7 +6416,7 @@ fn hook_lock_contention_uses_one_shortened_lock_deadline() {
     assert_eq!(
         diagnostic.lines().next().expect("lock timeout"),
         format!(
-            "cargo-berth trunk gate exhausted its 60-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+            "cargo-berth trunk gate exhausted its 60-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
             lock.display()
         )
     );

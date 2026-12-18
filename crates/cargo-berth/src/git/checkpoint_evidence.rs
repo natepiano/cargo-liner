@@ -17,6 +17,7 @@ use crate::scope::PathCaseError;
 pub(crate) enum CheckpointEvidenceStep {
     Ancestry,
     ClaimBoundary,
+    LaterClaimBoundary,
     CommitPaths,
     GitVersion,
     HolderHead,
@@ -48,7 +49,7 @@ impl CheckpointEvidenceStep {
     const fn action(self) -> &'static str {
         match self {
             Self::Ancestry => "verify the ancestry of",
-            Self::ClaimBoundary => "select a claim boundary from",
+            Self::ClaimBoundary | Self::LaterClaimBoundary => "select a claim boundary from",
             Self::CommitPaths => "read the changed paths in",
             Self::GitVersion => "read the Git version in",
             Self::HolderHead => "read the holder HEAD at",

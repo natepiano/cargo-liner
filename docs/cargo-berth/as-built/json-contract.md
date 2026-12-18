@@ -940,7 +940,7 @@ A `sequence` keeps its rejected sequence payload.
 
 If transaction validation detects the proposed cycle, it returns the same
 status and exit code with `payload.kind = "no_facts"`. The message reads
-`proposed ordering edge X -> Y creates a cycle`. A cycle already in the
+``proposed ordering edge X -> Y creates a cycle. Run `cargo-berth board --json` to inspect the reservations and their order.``. A cycle already in the
 journal causes a replay failure with `ledger_unreadable` and exit code `4`.
 
 `cargo-berth init --repair-ordering-cycle --json` returns `verb = "init"`,

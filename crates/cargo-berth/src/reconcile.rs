@@ -4570,7 +4570,7 @@ impl Display for GateReconciliationError {
             Self::Config(error) => error.fmt(formatter),
             Self::RewriteSubjectChanged(id) => write!(
                 formatter,
-                "reservation {id} changed during rewrite acceptance; retry reconciliation"
+                "reservation {id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
             ),
             Self::Reservation(error) => error.fmt(formatter),
             Self::Edge(error) => error.fmt(formatter),
@@ -6599,7 +6599,7 @@ impl ReconcileError {
             Self::RewriteSubjectChanged(reservation_id) => OutputEnvelope::contention(
                 command_verb,
                 &format!(
-                    "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
+                    "reservation {reservation_id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
                 ),
             ),
             error @ (Self::ConcurrentObservationWorkerPanicked(_)
@@ -6633,7 +6633,7 @@ impl Display for ReconcileError {
             },
             Self::RewriteSubjectChanged(reservation_id) => write!(
                 formatter,
-                "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
+                "reservation {reservation_id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
             ),
             Self::UnexpectedDriftPreflightMutation(path) => {
                 write!(
@@ -6779,7 +6779,7 @@ mod tests {
         assert_eq!(
             output["message"],
             format!(
-                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}",
+                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.",
                 root.display()
             )
         );

@@ -2811,7 +2811,7 @@ fn linked_worktree_resolve_reports_recorded_same_actor_and_foreign_actor_outcome
     assert_eq!(
         mismatch_envelope["message"],
         format!(
-            "incursion incident {incident_id} does not belong to reservation {wrong_subject_id}"
+            "incursion incident {incident_id} does not belong to reservation {wrong_subject_id}. Run `cargo-berth board --json` to check the incident owner."
         )
     );
 

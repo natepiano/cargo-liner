@@ -195,7 +195,7 @@ Without `--reservation`, a permissive claim opens a new reservation and an ordin
 - Some holder left unnamed: `The answer names <named> but not <unnamed>, which also holds paths that overlap the requested paths; one claim answers every holder.` (`hold` when several are unnamed).
 - Every current holder named, plus ids that no longer overlap: `The answer names <named>, including reservations that no longer overlap the requested paths; one claim answers every holder.`
 - Each named id that no longer overlaps appends `<id> no longer overlaps the requested paths, so the command leaves it out.`
-- Then `` Run: `<command>` ``. A `--override` while more than one holder overlaps gets `--override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.` and no command. A stale `--override` with one current holder gets a command overriding that holder.
+- Then `` Run: `<command>` ``. A `--override` while more than one holder overlaps gets `--override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.` and the command `cargo-berth board --json` to inspect the holders. A stale `--override` with one current holder gets a command overriding that holder.
 
 `complete_command` builds the claim to copy:
 
