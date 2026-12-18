@@ -264,14 +264,7 @@ pub(crate) fn enroll_worktrees(
         ) {
             continue;
         }
-        match enroll_candidate(
-            &ledger,
-            snapshot,
-            candidate,
-            &footprints,
-            path_case,
-            repository_trunk,
-        ) {
+        match enroll_candidate(&ledger, candidate, &footprints, path_case, repository_trunk) {
             Ok(EnrollmentOutcome::Enrolled(enrolled)) => report.enrolled.push(enrolled),
             Ok(EnrollmentOutcome::AlreadyReserved) => {},
             Err(error) => report.failures.push(error),
@@ -659,7 +652,6 @@ fn failure(
 }
 
 fn mutual_remainders(
-    repository: &RepositorySnapshot,
     candidate: &EnrollmentFootprint,
     footprints: &[EnrollmentFootprint],
 ) -> Result<HashMap<WorktreeId, MutualWorkRemainder>, WorktreeEnrollmentFailure> {
@@ -668,12 +660,11 @@ fn mutual_remainders(
         if holder.worktree_id == candidate.worktree_id {
             continue;
         }
-        let candidate_paths = remaining_work(repository, candidate, &holder.head)?;
-        let holder_paths =
-            remaining_work(repository, holder, &candidate.head).map_err(|mut error| {
-                error.worktree_root = candidate.context.repository_root().to_path_buf();
-                error
-            })?;
+        let candidate_paths = remaining_work(candidate, &holder.head)?;
+        let holder_paths = remaining_work(holder, &candidate.head).map_err(|mut error| {
+            error.worktree_root = candidate.context.repository_root().to_path_buf();
+            error
+        })?;
         remainders.insert(
             holder.worktree_id,
             MutualWorkRemainder {
@@ -686,23 +677,21 @@ fn mutual_remainders(
 }
 
 fn remaining_work(
-    repository: &RepositorySnapshot,
     worktree: &EnrollmentFootprint,
     other_head: &GitObjectId,
 ) -> Result<Vec<ReservationScopePath>, WorktreeEnrollmentFailure> {
-    let (mut paths, _) = repository
-        .unmerged_branch_paths(
+    let mut paths = git::enrollment_merge_paths(
+        worktree.context.repository_root(),
+        other_head,
+        &worktree.head,
+    )
+    .map_err(|error| {
+        failure(
             worktree.context.repository_root(),
-            other_head,
-            &worktree.head,
+            WorktreeEnrollmentFailureReason::GitFailure,
+            comparison_diagnostic(other_head, &worktree.head, &error),
         )
-        .map_err(|error| {
-            failure(
-                worktree.context.repository_root(),
-                WorktreeEnrollmentFailureReason::GitFailure,
-                comparison_diagnostic(other_head, &worktree.head, &error),
-            )
-        })?;
+    })?;
     paths.extend(worktree.working_tree.tracked_paths.iter().cloned());
     paths.extend(worktree.working_tree.untracked_paths.iter().cloned());
     Ok(paths)
@@ -710,7 +699,6 @@ fn remaining_work(
 
 fn enroll_candidate(
     ledger: &Ledger,
-    repository: &RepositorySnapshot,
     candidate: &EnrollmentFootprint,
     footprints: &[EnrollmentFootprint],
     path_case: PathCase,
@@ -724,21 +712,26 @@ fn enroll_candidate(
             diagnostic,
         )
     };
-    let reservations = ledger
-        .read_validated_journal()
-        .map_err(|error| git_failure(error.to_string()))?
-        .into_reservations()
-        .map_err(|error| git_failure(error.to_string()))?;
-    let containment = ActingHeadContainment::observe_at_head(
-        &reservations,
-        repository,
-        &candidate.context,
-        candidate.worktree_id,
-        &candidate.target.target,
-        repository_trunk,
-        &candidate.head,
-    );
-    let remainders = mutual_remainders(repository, candidate, footprints)?;
+    // The transaction reuses this replay. Release the candidate's history and merge
+    // process before checking the other worktrees.
+    let containment = ledger
+        .with_validated_reservation_facts(|facts, _| {
+            facts
+                .map(|reservations| {
+                    ActingHeadContainment::observe_at_head(
+                        reservations,
+                        &RepositorySnapshot::new(candidate.context.clone()),
+                        &candidate.context,
+                        candidate.worktree_id,
+                        &candidate.target.target,
+                        repository_trunk,
+                        &candidate.head,
+                    )
+                })
+                .map_err(|error| git_failure(error.to_string()))
+        })
+        .map_err(|error| git_failure(error.to_string()))??;
+    let remainders = mutual_remainders(candidate, footprints)?;
     let worktree_root: CanonicalWorktreeRoot = root
         .to_str()
         .ok_or_else(|| git_failure("worktree root is not UTF-8".to_owned()))?

@@ -87,6 +87,7 @@ pub(crate) use reachability::ahead_behind_for_heads;
 pub(crate) use reachability::branch_commit_reachability;
 pub(crate) use reachability::commits_outside_origin_basis;
 pub(crate) use reachability::descendant_commits;
+pub(crate) use reachability::enrollment_merge_paths;
 pub(crate) use reachability::head_commit_reachability;
 pub(crate) use reachability::incursion_range_commits;
 pub(crate) use reachability::newly_reachable_commits;

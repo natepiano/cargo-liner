@@ -38,9 +38,10 @@
    - Footprints are also observed for worktrees that already have history. Those are used only to compute the pairwise overlap checks below, and their observation failures are dropped silently.
 5. **Enroll each `NeverReserved` footprint** (`enroll_candidate`):
    - Outside the lock:
-     - Read the replayed `RetainedReservationSet` through `Ledger::read_validated_journal`.
-     - Call `ActingHeadContainment::observe_at_head(&reservations, &context, worktree_id, &target, &repository_trunk, &head)`, with the candidate's selected target as the acting target and the configured repository trunk.
-     - Compute `mutual_remainders` against every other observed footprint. For each pair, `MutualWorkRemainder { candidate_paths, holder_paths }` holds what each side would still bring to the other's HEAD: `unmerged_branch_paths(other_head, this_head)` through the invoking snapshot, plus its working-tree paths.
+     - Borrow the reservation facts through `Ledger::with_validated_reservation_facts`. The transaction can reuse the replay.
+     - Call `ActingHeadContainment::observe_at_head` with the candidate's HEAD and target. Release the candidate's Git process and ancestry cache after this call.
+     - Compute `mutual_remainders` for each other footprint. Each side contributes its merge paths against the other HEAD and its working tree paths.
+     - Use `enrollment_merge_paths` for each direction. Git checks ancestry during the merge. Each comparison releases its Git process before the next comparison.
      - Build the `CanonicalWorktreeRoot` and the purpose `Enroll existing work on <branch>`.
      - Generate a new `ReservationId` and `CoordinationRunId`.
    - `Ledger::transact(worktree_id, run, validate)` then does all of the following under the lock:
