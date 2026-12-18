@@ -7,11 +7,15 @@ use super::panes::EmptyDescriptionBehavior;
 use super::panes::OutputPresentation;
 use super::panes::ProjectPresentation;
 use super::panes::SyncedDescriptionHeight;
+use super::project_list::ProjectPathLookup::Found;
+use super::project_list::ProjectPathLookup::StaleRoute;
+use super::project_list::ProjectPathLookup::UnknownPath;
 use super::project_list_state::ProjectList;
 use super::settings::SettingsRenderPreparation;
 use super::state::CiStatusLookup;
 use super::state::Config;
 use super::state::Scan;
+use crate::project::LanguageStats;
 
 /// The project path resolved for this render pass.
 #[derive(Clone, Copy)]
@@ -55,5 +59,20 @@ impl PaneRenderCtx<'_> {
                 ProjectPresentation::Current
             },
         }
+    }
+}
+
+/// The language stats of the selected project, when the scan has them.
+pub(in crate::tui) fn selected_language_stats<'a>(
+    projects: &'a ProjectList,
+    selected: RenderProjectSelection<'_>,
+) -> Option<&'a LanguageStats> {
+    let path = match selected {
+        RenderProjectSelection::Selected(path) => path,
+        RenderProjectSelection::NoResolvedProject => Path::new(""),
+    };
+    match projects.at_path(path) {
+        Found(project) => project.language_stats.as_ref(),
+        UnknownPath | StaleRoute => None,
     }
 }

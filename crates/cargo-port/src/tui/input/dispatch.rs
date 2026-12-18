@@ -10,17 +10,18 @@ use crossterm::event::MouseButton;
 use crossterm::event::MouseEventKind;
 use ratatui::layout::Position;
 use tui_pane::Action;
+use tui_pane::ActionMatch;
 use tui_pane::AppContext;
+use tui_pane::AppGlobalsLookup;
 use tui_pane::FocusedPane;
 use tui_pane::FrameworkFocusId;
 use tui_pane::FrameworkOverlayId;
 use tui_pane::Globals;
 use tui_pane::KeyBind;
 use tui_pane::KeyOutcome;
-use tui_pane::KeySequence;
 use tui_pane::Mode;
 use tui_pane::Navigation;
-use tui_pane::OverlayAction;
+use tui_pane::NavigationDispatch;
 use tui_pane::OverlayWheel;
 use tui_pane::PERF_LOG_TARGET;
 use tui_pane::Pane;
@@ -32,9 +33,7 @@ use super::editor_terminal;
 #[cfg(test)]
 use crate::config::ScrollDirection as ScrollInversion;
 use crate::tui::app::App;
-use crate::tui::app::ConfirmAction;
 use crate::tui::app::ConfirmationAcceptance;
-use crate::tui::app::PendingClean;
 use crate::tui::finder;
 use crate::tui::integration::AppGlobalAction;
 use crate::tui::integration::AppNavigation;
@@ -58,6 +57,41 @@ use crate::tui::sccache;
 use crate::tui::settings;
 use crate::tui::state::inflight::OwnedRunActivity;
 use crate::tui::terminal;
+
+#[derive(Clone, Copy)]
+enum KeyDispatchLayer {
+    FrameworkOverlay,
+    AppSurface(AppSurfaceKey),
+}
+
+#[derive(Clone, Copy)]
+struct AppSurfaceKey {
+    focused: FocusedPane<AppPaneId>,
+}
+
+#[derive(Clone, Copy)]
+enum OutputCancelPreflight {
+    ExitVisualSelection,
+    StopRunningExample,
+    CloseVisible,
+    Pass,
+}
+
+impl KeyDispatchLayer {
+    const fn current(app: &App) -> Self {
+        if app.confirmation_is_open() {
+            Self::AppSurface(AppSurfaceKey {
+                focused: *app.framework.focused(),
+            })
+        } else if app.framework.overlay().is_some() {
+            Self::FrameworkOverlay
+        } else {
+            Self::AppSurface(AppSurfaceKey {
+                focused: *app.framework.focused(),
+            })
+        }
+    }
+}
 
 pub fn handle_event(app: &mut App, event: &Event) {
     let started = Instant::now();
@@ -94,41 +128,6 @@ pub fn handle_event(app: &mut App, event: &Event) {
             "input_event"
         );
     }
-}
-
-#[derive(Clone, Copy)]
-enum KeyDispatchLayer {
-    FrameworkOverlay,
-    AppSurface(AppSurfaceKey),
-}
-
-#[derive(Clone, Copy)]
-struct AppSurfaceKey {
-    focused: FocusedPane<AppPaneId>,
-}
-
-impl KeyDispatchLayer {
-    const fn current(app: &App) -> Self {
-        if app.confirmation_is_open() {
-            Self::AppSurface(AppSurfaceKey {
-                focused: *app.framework.focused(),
-            })
-        } else if app.framework.overlay().is_some() {
-            Self::FrameworkOverlay
-        } else {
-            Self::AppSurface(AppSurfaceKey {
-                focused: *app.framework.focused(),
-            })
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum OutputCancelPreflight {
-    ExitVisualSelection,
-    StopRunningExample,
-    CloseVisible,
-    Pass,
 }
 
 fn handle_key_event(app: &mut App, raw: &KeyEvent) {
@@ -346,7 +345,7 @@ fn clear_legacy_framework_overlay_state(app: &mut App, overlay: FrameworkOverlay
 }
 
 fn dispatch_app_global(app: &mut App, bind: &KeyBind) -> bool {
-    let Some(action) = app_global_action_for(app, bind) else {
+    let ActionMatch::Bound(action) = app_global_action_for(app, bind) else {
         return false;
     };
     (AppGlobalAction::dispatcher())(action, app);
@@ -354,7 +353,7 @@ fn dispatch_app_global(app: &mut App, bind: &KeyBind) -> bool {
 }
 
 fn dispatch_lint_pause_global(app: &mut App, bind: &KeyBind) -> bool {
-    let Some(action) = app_global_action_for(app, bind) else {
+    let ActionMatch::Bound(action) = app_global_action_for(app, bind) else {
         return false;
     };
     if !matches!(
@@ -367,9 +366,14 @@ fn dispatch_lint_pause_global(app: &mut App, bind: &KeyBind) -> bool {
     true
 }
 
-fn app_global_action_for(app: &App, bind: &KeyBind) -> Option<AppGlobalAction> {
+fn app_global_action_for(app: &App, bind: &KeyBind) -> ActionMatch<AppGlobalAction> {
     let keymap = Rc::clone(&app.framework_keymap);
-    keymap.globals::<AppGlobalAction>()?.action_for(bind)
+    match keymap.app_globals_lookup::<AppGlobalAction>() {
+        AppGlobalsLookup::Registered(scope) => scope.action_match(bind),
+        AppGlobalsLookup::Unregistered | AppGlobalsLookup::ActionTypeMismatch => {
+            ActionMatch::Unbound
+        },
+    }
 }
 
 fn dispatch_focused_app_pane(app: &mut App, app_pane_id: AppPaneId, bind: &KeyBind) -> bool {
@@ -405,27 +409,29 @@ fn dispatch_framework_overlay(app: &mut App, bind: &KeyBind, normalized: &KeyEve
         return true;
     }
 
-    if overlay == FrameworkOverlayId::Keymap && app.framework.keymap_pane.is_capturing() {
-        let command = app.framework.keymap_pane.handle_capture_key(*bind);
-        let keymap = Rc::clone(&app.framework_keymap);
-        tui_pane::handle_keymap_capture_command(app, &keymap, command);
-        return true;
-    }
-
-    if let Some(Mode::TextInput(handler)) = app.framework.focused_pane_mode(app) {
-        handler(*bind, app);
-        return true;
-    }
-
-    if editor_terminal::handle_framework_overlay_editor_key(app, bind, overlay) {
-        return true;
-    }
-
+    let app_hook = |app: &mut App| {
+        if let Some(Mode::TextInput(handler)) = app.framework.focused_pane_mode(app) {
+            handler(*bind, app);
+            return true;
+        }
+        editor_terminal::handle_framework_overlay_editor_key(app, bind, overlay)
+    };
     match overlay {
+        FrameworkOverlayId::Keymap => {
+            let keymap = Rc::clone(&app.framework_keymap);
+            tui_pane::dispatch_keymap_key(app, &keymap, *bind, normalized.code, app_hook);
+        },
+        FrameworkOverlayId::Settings | FrameworkOverlayId::GlobalShortcuts if app_hook(app) => {},
         FrameworkOverlayId::Settings => dispatch_settings_overlay(app, bind, normalized),
-        FrameworkOverlayId::Keymap => dispatch_keymap_overlay(app, bind, normalized),
         FrameworkOverlayId::GlobalShortcuts => {
-            dispatch_global_shortcuts_overlay(app, bind, normalized);
+            let keymap = Rc::clone(&app.framework_keymap);
+            tui_pane::dispatch_global_shortcuts_key(
+                app,
+                &keymap,
+                *bind,
+                normalized.code,
+                App::close_framework_overlay_if_open,
+            );
         },
     }
     true
@@ -439,32 +445,8 @@ fn dispatch_settings_overlay(app: &mut App, bind: &KeyBind, normalized: &KeyEven
     settings::handle_settings_navigation_key(app, normalized.code);
 }
 
-fn dispatch_keymap_overlay(app: &mut App, bind: &KeyBind, normalized: &KeyEvent) {
-    let keymap = Rc::clone(&app.framework_keymap);
-    if let Some(action) = keymap.overlay().action_for(bind) {
-        tui_pane::dispatch_keymap_action(action, app, &keymap);
-        return;
-    }
-    tui_pane::handle_keymap_navigation_key(app, &keymap, normalized.code);
-}
-
-fn dispatch_global_shortcuts_overlay(app: &mut App, bind: &KeyBind, normalized: &KeyEvent) {
-    let keymap = Rc::clone(&app.framework_keymap);
-    if let Some(action) = keymap.overlay().action_for(bind) {
-        match action {
-            OverlayAction::StartEdit => {
-                tui_pane::edit_selected_global_shortcut(app, &keymap);
-            },
-            OverlayAction::Cancel => {
-                app.close_framework_overlay_if_open();
-            },
-        }
-    } else {
-        app.framework
-            .global_shortcuts_pane
-            .handle_navigation_key(normalized.code);
-    }
-}
+/// Keep the input entry point for callers that dispatch Finder commands.
+pub(in crate::tui) fn open_finder(app: &mut App) { finder::open_finder(app); }
 
 fn dispatch_finder_overlay(app: &mut App, bind: &KeyBind) -> bool {
     if !app.overlays.is_finder_open() {
@@ -482,32 +464,13 @@ fn dispatch_navigation(app: &mut App, focused: FocusedPane<AppPaneId>, bind: &Ke
     let Some(nav_scope) = keymap.navigation() else {
         return false;
     };
-    app.pending_nav_chord.push(*bind);
-    let pending = KeySequence::new(app.pending_nav_chord.clone());
-    if let Some(action) = nav_scope.action_for_sequence(&pending)
-        && !nav_scope.has_prefix(pending.keys())
-    {
-        app.pending_nav_chord.clear();
-        dispatch_navigation_choice(app, action, focused);
-        return true;
-    }
-    if nav_scope.has_prefix(pending.keys()) {
-        return true;
-    }
 
-    app.pending_nav_chord.clear();
-    let single = KeySequence::from(*bind);
-    if let Some(action) = nav_scope.action_for_sequence(&single)
-        && !nav_scope.has_prefix(single.keys())
-    {
-        dispatch_navigation_choice(app, action, focused);
-        return true;
+    match app.pending_nav_chord.dispatch(nav_scope, *bind) {
+        NavigationDispatch::Action(action) => dispatch_navigation_choice(app, action, focused),
+        NavigationDispatch::Pending => {},
+        NavigationDispatch::Unbound => return false,
     }
-    if nav_scope.has_prefix(single.keys()) {
-        app.pending_nav_chord.push(*bind);
-        return true;
-    }
-    false
+    true
 }
 
 fn dispatch_navigation_choice(app: &mut App, action: NavAction, focused: FocusedPane<AppPaneId>) {
@@ -596,43 +559,12 @@ fn handle_confirm_key(app: &mut App, key: KeyCode) -> bool {
         KeyCode::Char('y') => match app.accept_confirmation() {
             ConfirmationAcceptance::Closed => return false,
             ConfirmationAcceptance::Verifying => {},
-            ConfirmationAcceptance::Ready(action) => execute_confirmed_action(app, action),
+            ConfirmationAcceptance::Ready(action) => action.execute(app),
         },
         KeyCode::Char('n') | KeyCode::Esc => app.dismiss_confirmation(),
         _ => {},
     }
     true
-}
-
-fn execute_confirmed_action(app: &mut App, action: ConfirmAction) {
-    match action {
-        ConfirmAction::Clean(abs_path) => {
-            if app.start_clean(&abs_path) {
-                app.inflight
-                    .pending_cleans_mut()
-                    .push_back(PendingClean { abs_path });
-            }
-        },
-        ConfirmAction::CleanGroup { primary, linked } => {
-            // Fan out `start_clean` over every checkout in the
-            // group. Paths whose resolved target dir is absent
-            // short-circuit with the "Already clean" toast inside
-            // `start_clean` and don't contribute a pending entry;
-            // the remainder queue up for execution like individual
-            // project cleans.
-            for path in std::iter::once(primary).chain(linked) {
-                if app.start_clean(&path) {
-                    app.inflight
-                        .pending_cleans_mut()
-                        .push_back(PendingClean { abs_path: path });
-                }
-            }
-        },
-        ConfirmAction::PauseLintProject(project_root) => {
-            app.pause_project_lints(&project_root);
-        },
-        ConfirmAction::PauseAllLints => app.pause_all_lints(),
-    }
 }
 
 fn handle_mouse_event(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
@@ -685,34 +617,28 @@ fn scroll_pane_at(app: &mut App, column: u16, row: u16, direction: ScrollDirecti
         return;
     }
 
-    let pane_regions = app
+    let Some(pane_id) = app
         .panes
         .tiled_layout
-        .panes
-        .iter()
-        .map(|resolved| (resolved.pane, resolved.area))
-        .collect::<Vec<_>>();
-    for (pane_id, pane_rect) in pane_regions {
-        if pane_id == PaneId::ProjectList || !pane_rect.contains(pos) {
-            continue;
-        }
-        if pane_id == PaneId::Package {
-            let action = if direction == ScrollDirection::Up {
-                NavAction::Up
-            } else {
-                NavAction::Down
-            };
-            panes::navigate_package_detail(app, action);
-            return;
-        }
-        if let AppViewportAccess::AppOwned(pane) = interaction::viewport_mut_for(app, pane_id) {
-            if direction == ScrollDirection::Up {
-                pane.up();
-            } else {
-                pane.down();
-            }
-        }
+        .pane_at_except(pos, PaneId::ProjectList)
+    else {
         return;
+    };
+    if pane_id == PaneId::Package {
+        let action = if direction == ScrollDirection::Up {
+            NavAction::Up
+        } else {
+            NavAction::Down
+        };
+        panes::navigate_package_detail(app, action);
+        return;
+    }
+    if let AppViewportAccess::AppOwned(pane) = interaction::viewport_mut_for(app, pane_id) {
+        if direction == ScrollDirection::Up {
+            pane.up();
+        } else {
+            pane.down();
+        }
     }
 }
 
@@ -790,28 +716,21 @@ fn handle_mouse_click(app: &mut App, column: u16, row: u16, mode: ClickMode) {
     }
 
     let project_list = app.panes.project_list.body_rect;
-    let pane_regions = app
-        .panes
-        .tiled_layout
-        .panes
-        .iter()
-        .map(|resolved| (resolved.pane, resolved.area))
-        .collect::<Vec<_>>();
-
     if project_list.contains(pos) {
         app.set_focus(FocusedPane::App(AppPaneId::ProjectList));
         return;
     }
 
-    for (pane_id, pane_rect) in pane_regions {
-        if pane_id != PaneId::ProjectList && pane_rect.contains(pos) {
-            if let Some(id) = AppPaneId::from_legacy(pane_id) {
-                app.set_focus(FocusedPane::App(id));
-            }
-            return;
-        }
+    if let Some(pane_id) = app
+        .panes
+        .tiled_layout
+        .pane_at_except(pos, PaneId::ProjectList)
+        && let Some(id) = AppPaneId::from_legacy(pane_id)
+    {
+        app.set_focus(FocusedPane::App(id));
     }
 }
+
 pub fn dispatch_project_list_action(action: ProjectListAction, app: &mut App) {
     let include_non_rust = bool::from(app.config.include_non_rust());
     match action {

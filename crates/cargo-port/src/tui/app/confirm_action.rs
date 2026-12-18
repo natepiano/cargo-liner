@@ -1,3 +1,5 @@
+use super::App;
+use super::PendingClean;
 use crate::project::AbsolutePath;
 
 /// An action waiting for user confirmation (y/n).
@@ -18,6 +20,36 @@ pub(crate) enum ConfirmAction {
     /// Pause all lint operations: kill in-flight runs and hold new runs until
     /// the user toggles back. Resuming needs no confirmation.
     PauseAllLints,
+}
+
+impl ConfirmAction {
+    pub(in crate::tui) fn execute(self, app: &mut App) {
+        match self {
+            Self::Clean(abs_path) => {
+                if app.start_clean(&abs_path) {
+                    app.inflight
+                        .pending_cleans_mut()
+                        .push_back(PendingClean { abs_path });
+                }
+            },
+            Self::CleanGroup { primary, linked } => {
+                // Call `start_clean` for each checkout in order.
+                // It shows "Already clean" for a missing target directory.
+                // Queue only the paths that need a clean, as for a single project.
+                for path in std::iter::once(primary).chain(linked) {
+                    if app.start_clean(&path) {
+                        app.inflight
+                            .pending_cleans_mut()
+                            .push_back(PendingClean { abs_path: path });
+                    }
+                }
+            },
+            Self::PauseLintProject(project_root) => {
+                app.pause_project_lints(&project_root);
+            },
+            Self::PauseAllLints => app.pause_all_lints(),
+        }
+    }
 }
 
 /// The [`crate::tui::app::App`]-owned confirmation lifecycle.

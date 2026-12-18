@@ -131,8 +131,8 @@ use tui_pane::Framework;
 use tui_pane::FrameworkFocusId;
 use tui_pane::FrameworkOverlayId;
 use tui_pane::GlobalAction;
-use tui_pane::KeyBind;
 use tui_pane::Keymap as FrameworkKeymap;
+use tui_pane::NavigationChord;
 use tui_pane::PERF_LOG_TARGET;
 use tui_pane::PaneFocusState;
 use tui_pane::SystemClipboard;
@@ -430,7 +430,7 @@ pub(super) struct App {
     /// `keymap` field; the legacy path remains authoritative for broad
     /// key dispatch.
     pub(super) framework_keymap:     Rc<FrameworkKeymap<Self>>,
-    pub(super) pending_nav_chord:    Vec<KeyBind>,
+    pub(super) pending_nav_chord:    NavigationChord,
     /// The stored row presentation. A frame batch compares its rows with it,
     /// and the fit check closes the batch with its own build.
     row_presentation:                RowPresentationState,
