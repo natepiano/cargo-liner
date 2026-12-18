@@ -280,7 +280,9 @@ impl DriftSelectionError {
                 "Cannot select a reservation for drift in {}: {self}",
                 root.display()
             ),
-            _ => self.to_string(),
+            Self::NoActiveReservation { .. }
+            | Self::AmbiguousActiveReservations(_)
+            | Self::ExplicitNotActive { .. } => self.to_string(),
         }
     }
 }

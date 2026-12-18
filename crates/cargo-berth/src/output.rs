@@ -6315,7 +6315,5 @@ mod tests {
             output_envelope.message,
             "The terminal board at /repo failed after it opened: terminal disconnected. Run `cargo-berth board --json` instead."
         );
-        assert!(output_envelope.message.contains("terminal disconnected"));
-        assert!(output_envelope.message.contains("cargo-berth board --json"));
     }
 }
