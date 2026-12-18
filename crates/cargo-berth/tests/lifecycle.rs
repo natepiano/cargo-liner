@@ -6602,6 +6602,30 @@ mod merge_extent {
     }
 
     #[test]
+    fn release_settles_a_checkpoint_before_a_landed_claim_boundary_on_the_same_path() {
+        let fixture = Repository::new();
+        let holder = &fixture.holder;
+        let id = claim(holder, "file:plan.md", FIRST_RUN);
+        commit(holder, "plan.md", "checkpoint\n");
+        succeed(&berth(holder, &["release", &id, "--json"], FIRST_RUN));
+        commit(holder, "plan.md", "later boundary\n");
+        let boundary = GIT.stdout(holder, ["rev-parse", "HEAD"]);
+        let owner = claim(holder, "file:plan.md", SECOND_RUN);
+        commit(holder, "plan.md", "pending work\n");
+        GIT.run(
+            fixture.trunk(),
+            ["merge", "--quiet", "--ff-only", &boundary],
+        );
+
+        let release = berth(holder, &["release", &id, "--json"], FIRST_RUN);
+        succeed(&release);
+        assert_eq!(json(&release)["payload"]["data"]["status"], "released");
+        let observed = board(fixture.trunk());
+        assert_eq!(snapshot(&observed, &owner)["lifecycle"]["stage"], "active");
+        assert_refused(&fixture.outsider, "file:plan.md", THIRD_RUN, &owner);
+    }
+
+    #[test]
     fn overlapping_claim_does_not_settle_an_edit_that_predates_it() {
         std::thread::scope(|scope| {
             let outcomes = [FirstObservation::Release, FirstObservation::Board]

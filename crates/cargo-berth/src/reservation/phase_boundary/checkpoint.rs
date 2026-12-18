@@ -25,10 +25,12 @@ use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::ReservationScope;
+use crate::ledger::ReservationScopeSet;
 use crate::ledger::ScopeKind;
 use crate::reservation;
 use crate::reservation::KeptWork;
 use crate::reservation::KeptWorkRelease;
+use crate::reservation::MergeExtentKey;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::Reservation;
 use crate::reservation::ReservationLifecycle;
@@ -565,6 +567,28 @@ fn earlier_protecting_claim(
         };
         (!excludes).then(|| claim.id())
     })
+}
+
+/// The target and the holder must contain the later claim's observed start.
+/// A start at the checkpoint cannot distinguish an earlier pending edit.
+pub(crate) fn later_claim_protects_paths(
+    repository_root: &Path,
+    owner: &Reservation,
+    checkpoint: &GitObjectId,
+    key: &MergeExtentKey,
+    scopes: &ReservationScopeSet,
+    path_case: PathCase,
+) -> Result<bool, CheckpointRefusal> {
+    let start = observed_claim_head(owner);
+    Ok(start != checkpoint
+        && start != &key.head
+        && scopes
+            .as_slice()
+            .iter()
+            .all(|scope| owns_scope(owner, scope, path_case))
+        && git::checkpoint_ancestry(repository_root, checkpoint, start)?
+        && git::checkpoint_ancestry(repository_root, start, &key.trunk)?
+        && git::checkpoint_ancestry(repository_root, start, &key.head)?)
 }
 
 /// Prove that the next live phase owns all commits after the earlier checkpoint.
