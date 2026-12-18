@@ -223,6 +223,11 @@ pub(crate) enum BerthExit {
 }
 ```
 
+Exit code `2` has two meanings.
+
+- An ordering rule blocks the command.
+- A repeated `release` finds that the recorded target lost evidence of integration. The message names the target and the missing commit. Restore the commit to the target. Run `cargo-berth release <id>` again.
+
 No status uses `3`.
 
 ### The harness hook surface
@@ -692,7 +697,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Both managed hooks honor `CARGO_BERTH_BYPASS` in their first lines and carry their marker comment; installation never silently replaces an unmanaged hook.
 - The post-commit hook always exits 0. Drift warns, it never blocks a commit.
 - Alerts are a field on every envelope, orthogonal to `OutputFacts`.
-- Exit codes are stable and each names one condition. Reusing a code for a new condition is not allowed; `TerminalViewFailed` stays distinct from `LedgerUnreadable`.
+- Exit codes stay stable. Only exit code `2` has two meanings. Keep `TerminalViewFailed` separate from `LedgerUnreadable`.
 - The six frozen envelope fields and the `kind`/`data` tagging of `OutputFacts` are wire contract.
 - `Enrollment` keeps "not configured" as a reported state, never an error.
 - Git is reached only through `git/`. This module runs Git commands with `std::process::Command`. It uses gix for reads and recorded HEAD edits.
