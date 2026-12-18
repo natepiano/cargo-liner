@@ -1993,7 +1993,7 @@ impl OutputEnvelope {
         }
     }
 
-    /// Build the successful response for completed initialization.
+    /// Report initialization and any worktrees that could not enroll.
     pub(crate) fn initialized(
         initialization: LedgerInitialization,
         hook_installations: &[ManagedHookInstallation],
@@ -2005,6 +2005,25 @@ impl OutputEnvelope {
             .map(InitializedManagedHook::from)
             .collect::<Vec<_>>();
         let message = initialization_message(&hooks, &enrollment);
+        let limit_reached = enrollment.reservation_limit_reached();
+        let facts = OutputFacts::Init(InitializationPayload {
+            ledger: initialization.ledger.into(),
+            configuration: initialization.configuration.into(),
+            hooks,
+            enrollment,
+            targets_pinned: targets_pinned.map(|(target, reservations)| TargetsPinnedPayload {
+                target,
+                reservations,
+            }),
+        });
+        if limit_reached {
+            return Self::limit_response(
+                CommandVerb::Init,
+                message,
+                EnvelopePresentation::NotProvided,
+                facts,
+            );
+        }
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -2016,16 +2035,7 @@ impl OutputEnvelope {
             blocked_by: Vec::new(),
             message,
             presentation: EnvelopePresentation::NotProvided,
-            payload: OutputPayload::from_facts(OutputFacts::Init(InitializationPayload {
-                ledger: initialization.ledger.into(),
-                configuration: initialization.configuration.into(),
-                hooks,
-                enrollment,
-                targets_pinned: targets_pinned.map(|(target, reservations)| TargetsPinnedPayload {
-                    target,
-                    reservations,
-                }),
-            })),
+            payload: OutputPayload::from_facts(facts),
         }
     }
 

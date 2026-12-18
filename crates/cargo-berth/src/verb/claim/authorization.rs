@@ -304,7 +304,3 @@ fn replaced_orderings(
         },
     }
 }
-
-pub(super) fn count_reaches_limit(count: usize, maximum: u32) -> bool {
-    u64::try_from(count).map_or(true, |count| count >= u64::from(maximum))
-}

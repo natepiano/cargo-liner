@@ -21,7 +21,9 @@
 
 ### Enrollment flow
 
-`initialize_ledger` in `cli.rs` calls `worktree::enroll_worktrees(&RepositorySnapshot, &IntegrationTarget) -> Result<WorktreeEnrollmentReport, LedgerError>` after configuration and hooks are set up. An `Err` (opening or reading the ledger, reading `PathCase`) turns into `initialization_error`. Anything that goes wrong for a single worktree goes into `report.failures` instead.
+After hook installation, `initialize_new_ledger` passes the configured `maximum_reservations` to `worktree::enroll_worktrees`.
+Ledger and `PathCase` errors cause an initialization error.
+The report lists individual worktree failures in `report.failures`.
 
 1. **Read state once.** It reads validated events and the worktree registry (`WorktreeRegistry::read(snapshot)`). If `WorktreeRegistry::read` fails, it records one `git_failure` for the invoking root and still reports unresolved overlaps.
 2. **List candidates.** `WorktreeRegistry::enrollment_candidates()` returns a `WorktreeEnrollmentCandidate` per registration from that one read:
@@ -49,6 +51,7 @@
      - Generate a new `ReservationId` and `CoordinationRunId`.
    - `Ledger::transact(worktree_id, run, validate)` then does all of the following under the lock:
      - Re-checks history on the locked replay. `AlreadyReserved` means a skip, not a failure.
+     - Count nonterminal reservations under the lock, including earlier enrollments. At the limit, report `reservation_limit_reached` for this worktree and continue with the next candidate.
      - Clones the locked replay's `RetainedReservationSet` and applies `.with_acting_head_containment(containment)`, which sets `ForeignProtectionPolicy::ExcludeContainedWork`.
      - `enrollment_authorization` runs `conflicts_for_claim(&scopes, worktree_id, path_case)` and narrows each conflict's `overlapping_scopes` to scopes found in both sides of that holder's `MutualWorkRemainder`. A conflict with nothing left is dropped. A holder with no remainder entry (not observed this run) keeps its full overlap. The remaining conflicts become `AuthorizedOverlap::from(&conflict)`, then `ConflictAuthorization::Enrollment { overlaps }`, or `NoConflict` if none remain.
      - Appends `JournalOperation::Claim` with:
@@ -70,7 +73,7 @@
 | `WorktreeEnrollmentReport { enrolled, overlaps, failures }` | `worktree/enrollment.rs` | Added to `InitializationPayload.enrollment` (`#[serde(default)]`) |
 | `EnrolledWorktree { reservation_id, worktree_root, branch }` | same | One per new reservation |
 | `EnrollmentOverlap { first_reservation_id, second_reservation_id, shared_scopes, sequence_commands: [String; 2] }` | same | Commands are `cargo berth sequence <a> <b> --why 'Order enrolled work'` in both orders |
-| `WorktreeEnrollmentFailure { worktree_root, reason, diagnostic }` | same | Wire labels come from `WorktreeEnrollmentFailureReason::as_str`: `operation_in_progress`, `no_merge_base`, `git_failure`, `unavailable`, `record_too_large` |
+| `WorktreeEnrollmentFailure { worktree_root, reason, diagnostic }` | same | Wire labels come from `WorktreeEnrollmentFailureReason::as_str`: `operation_in_progress`, `no_merge_base`, `git_failure`, `unavailable`, `record_too_large`, `reservation_limit_reached` |
 | `ClaimSource::Enrolled` (wire `{"kind":"enrolled"}`) | `ledger/journal.rs` | Permanent marker of an enrolled claim |
 | `ConflictAuthorization::Enrollment { overlaps: AuthorizedOverlapSet }` | `answer/conflict_authorization.rs` | Binds each counterpart and the shared scopes recorded at enrollment; has no blocker or reason field |
 | `OverlapAuthorizationReason::enrollment()` | `answer/request.rs`, text in `answer/constants.rs` (`ENROLLMENT_AUTHORIZATION_REASON`) | Engine-written reason on enrollment deferrals; the wording is not a contract |
@@ -127,7 +130,7 @@
 - **Config errors.** An invalid linked `berth.toml` makes `init` from that worktree fail before the main file exists. A present main file is accepted without reading the linked file.
 - **Test fixtures.** `tests/hooks.rs` `add_worktree` copies the main configuration into the new worktree. Fixtures that need a linked-only or unconfigured worktree use `add_worktree_without_configuration` or remove the file after adding. The shared cargo target directory can serve integration binaries built in another worktree; `touch crates/cargo-berth/tests/*.rs` forces a rebuild.
 - **Not automatic.** Enrollment does not happen at later hook contacts. A worktree added after `init` that already has commits needs `init` run again before its first edit.
-- **Out of scope** (single user, a few worktrees): unordered overlap dismissal, capacity limits during enrollment, reporting config disagreement, crash recovery partway through `init`, squash merges, stashes, bare repositories, coordination across clones.
+- **Out of scope** (single user, a few worktrees): unordered overlap dismissal, reporting config disagreement, crash recovery partway through `init`, squash merges, stashes, bare repositories, coordination across clones.
 - **Ruled out:**
   - Letting a clean active counterpart edit through the other side's `Enrollment` authorization. It is rare, and a contained counterpart ends automatically.
   - Refreshing existing holders' merge extents from fresh footprints before recording overlaps. Enrollment follows the edit check's containment instead.

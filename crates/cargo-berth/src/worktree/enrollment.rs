@@ -67,6 +67,15 @@ pub(crate) struct WorktreeEnrollmentReport {
     pub(crate) failures: Vec<WorktreeEnrollmentFailure>,
 }
 
+impl WorktreeEnrollmentReport {
+    /// Return true if the reservation limit blocked any worktree.
+    pub(crate) fn reservation_limit_reached(&self) -> bool {
+        self.failures.iter().any(|failure| {
+            failure.reason == WorktreeEnrollmentFailureReason::ReservationLimitReached
+        })
+    }
+}
+
 /// A worktree's first reservation, protecting its complete current footprint.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub(crate) struct EnrolledWorktree {
@@ -105,6 +114,8 @@ pub(crate) enum WorktreeEnrollmentFailureReason {
     Unavailable,
     /// The complete claim exceeds the journal's single-record limit.
     RecordTooLarge,
+    /// The repository has reached its limit of live reservations.
+    ReservationLimitReached,
 }
 
 impl WorktreeEnrollmentFailureReason {
@@ -116,6 +127,7 @@ impl WorktreeEnrollmentFailureReason {
             Self::GitFailure => "git_failure",
             Self::Unavailable => "unavailable",
             Self::RecordTooLarge => "record_too_large",
+            Self::ReservationLimitReached => "reservation_limit_reached",
         }
     }
 }
@@ -182,10 +194,29 @@ struct FootprintTarget {
     commit:    GitObjectId,
 }
 
-/// The locked replay can skip a competing acquisition or reject invalid replay.
+/// Reasons the locked transaction did not append a claim.
 enum EnrollmentRejection {
+    ReservationLimitReached(u32),
     AlreadyReserved,
     InvalidReplay(String),
+}
+
+impl EnrollmentRejection {
+    fn into_outcome(self, root: &Path) -> Result<EnrollmentOutcome, WorktreeEnrollmentFailure> {
+        match self {
+            Self::AlreadyReserved => Ok(EnrollmentOutcome::AlreadyReserved),
+            Self::InvalidReplay(error) => Err(failure(
+                root,
+                WorktreeEnrollmentFailureReason::GitFailure,
+                error,
+            )),
+            Self::ReservationLimitReached(maximum) => Err(failure(
+                root,
+                WorktreeEnrollmentFailureReason::ReservationLimitReached,
+                format!("The repository has reached its limit of {maximum} live reservations."),
+            )),
+        }
+    }
 }
 
 /// Paths both worktrees would still contribute to one another's current HEAD.
@@ -222,6 +253,7 @@ enum EnrollmentOutcome {
 pub(crate) fn enroll_worktrees(
     snapshot: &RepositorySnapshot,
     repository_trunk: &IntegrationTarget,
+    maximum_reservations: u32,
 ) -> Result<WorktreeEnrollmentReport, LedgerError> {
     let context = snapshot.context();
     let ledger = Ledger::open_from_discovered_worktree(context)?;
@@ -295,7 +327,14 @@ pub(crate) fn enroll_worktrees(
                 continue;
             },
         };
-        match enroll_candidate(&ledger, candidate, &remainders, path_case, repository_trunk) {
+        match enroll_candidate(
+            &ledger,
+            candidate,
+            &remainders,
+            path_case,
+            repository_trunk,
+            maximum_reservations,
+        ) {
             Ok(EnrollmentOutcome::Enrolled(enrolled)) => report.enrolled.push(enrolled),
             Ok(EnrollmentOutcome::AlreadyReserved) => {},
             Err(error) => report.failures.push(error),
@@ -790,6 +829,7 @@ fn enroll_candidate(
     remainders: &HashMap<WorktreeId, MutualWorkRemainder<'_>>,
     path_case: PathCase,
     repository_trunk: &IntegrationTarget,
+    maximum_reservations: u32,
 ) -> Result<EnrollmentOutcome, WorktreeEnrollmentFailure> {
     let root = candidate.context.repository_root();
     let git_failure = |diagnostic| {
@@ -829,15 +869,21 @@ fn enroll_candidate(
                 return TransactionValidation::Reject(EnrollmentRejection::AlreadyReserved);
             }
             let reservations = match state.reservations() {
-                Ok(reservations) => reservations
-                    .clone()
-                    .with_acting_head_containment(containment.clone()),
+                Ok(reservations) => reservations,
                 Err(error) => {
                     return TransactionValidation::Reject(EnrollmentRejection::InvalidReplay(
                         error.to_string(),
                     ));
                 },
             };
+            if reservations.reservation_limit_reached(maximum_reservations, 0) {
+                return TransactionValidation::Reject(
+                    EnrollmentRejection::ReservationLimitReached(maximum_reservations),
+                );
+            }
+            let reservations = reservations
+                .clone()
+                .with_acting_head_containment(containment.clone());
             let authorization =
                 enrollment_authorization(&reservations, candidate, remainders, path_case);
             TransactionValidation::Append(Box::new(JournalOperation::Claim {
@@ -865,12 +911,7 @@ fn enroll_candidate(
             failure(root, reason, error.to_string())
         })?;
     match outcome {
-        LedgerTransactionOutcome::Rejected(EnrollmentRejection::AlreadyReserved) => {
-            Ok(EnrollmentOutcome::AlreadyReserved)
-        },
-        LedgerTransactionOutcome::Rejected(EnrollmentRejection::InvalidReplay(error)) => {
-            Err(git_failure(error))
-        },
+        LedgerTransactionOutcome::Rejected(reason) => reason.into_outcome(root),
         LedgerTransactionOutcome::Appended { .. } => {
             candidate
                 .context

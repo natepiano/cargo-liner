@@ -180,6 +180,44 @@ fn linked_worktree_uses_main_configuration_for_repository_trunk() {
 }
 
 #[test]
+fn init_reports_each_worktree_beyond_the_reservation_limit() {
+    let repository = SHARED_ENROLLMENT.instantiate();
+    let root = repository.path();
+    let configuration = root.join(CONFIGURATION_PATH);
+    fs::create_dir_all(configuration.parent().expect("configuration directory"))
+        .expect("create configuration directory");
+    fs::write(
+        configuration,
+        "trunk = \"main\"\nmaximum_reservations = 1\n",
+    )
+    .expect("write reservation limit");
+
+    let initialized = run_berth(root, ["init", "--json"]);
+    let envelope = json_output(&initialized);
+    let report = &envelope["payload"]["data"]["enrollment"];
+    assert_eq!(enrollment_claims(root).len(), 1, "{envelope}");
+    assert_eq!(initialized.status.code(), Some(1));
+    assert_eq!(envelope["status"], "reservation_limit_reached");
+    assert_eq!(
+        report["enrolled"].as_array().expect("enrolled rows").len(),
+        1
+    );
+    assert_eq!(
+        report["failures"].as_array().expect("failure rows").len(),
+        2
+    );
+    for checkout in [
+        root.to_path_buf(),
+        root.join(".git/fixture-worktrees/first"),
+        root.join(".git/fixture-worktrees/second"),
+    ] {
+        if report["enrolled"][0]["worktree_root"] != checkout.to_str().expect("UTF-8 root") {
+            assert_enrollment_failure(report, &checkout, "reservation_limit_reached");
+        }
+    }
+}
+
+#[test]
 fn linked_init_enrolls_three_worktrees_and_sequences_reported_overlaps() {
     let repository = SHARED_ENROLLMENT.instantiate();
     let root = repository.path();

@@ -495,7 +495,11 @@ mod tests {
         let snapshot = RepositorySnapshot::discover(fixture.root())?;
         let trunk = crate::ledger::IntegrationTarget::from_branch_argument("main")?;
         let work = crate::test_work::WorkCounter::start();
-        let report = crate::worktree::enroll_worktrees(&snapshot, &trunk)?;
+        let report = crate::worktree::enroll_worktrees(
+            &snapshot,
+            &trunk,
+            crate::config::BerthConfig::default().maximum_reservations,
+        )?;
         let reads = work.finish().history_reads;
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(report.enrolled.len(), 2);

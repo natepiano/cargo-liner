@@ -1059,10 +1059,7 @@ impl FirstTouchRepositoryObservation<'_> {
         let proof = ledger.with_validated_reservation_facts(|reservations, position| {
             let reservations = reservations.ok()?;
             // Full reconciliation can give an ended holder a new extent.
-            if authorization::count_reaches_limit(
-                reservations.unreleased_count(),
-                maximum_reservations,
-            ) {
+            if reservations.unreleased_limit_reached(maximum_reservations) {
                 return None;
             }
             reconcile::observe_edit_path(
@@ -1822,7 +1819,7 @@ fn validate_claim_transaction(
             Some(*request)
         },
     };
-    if authorization::count_reaches_limit(reservations.nonterminal_count(), maximum_reservations) {
+    if reservations.reservation_limit_reached(maximum_reservations, 0) {
         return TransactionValidation::Reject(ClaimRejection::ReservationLimitReached(
             maximum_reservations,
         ));
@@ -2146,10 +2143,7 @@ fn acquire_first_touch_phase(
             conflicts,
             already_held,
         } => {
-            if authorization::count_reaches_limit(
-                reservations.nonterminal_count(),
-                maximum_reservations,
-            ) {
+            if reservations.reservation_limit_reached(maximum_reservations, 0) {
                 CommittedActionValidation::Reject(
                     FirstTouchClaimRejection::ReservationLimitReached(maximum_reservations),
                 )
@@ -2379,12 +2373,7 @@ fn acquire_checkpoint_gap_holds(
             session_mapping: AlreadyHeldSessionMapping::PreserveUnmappedSession,
         });
     };
-    if authorization::count_reaches_limit(
-        reservations
-            .nonterminal_count()
-            .saturating_add(operations.len()),
-        maximum_reservations,
-    ) {
+    if reservations.reservation_limit_reached(maximum_reservations, operations.len()) {
         return CommittedActionValidation::Reject(
             FirstTouchClaimRejection::ReservationLimitReached(maximum_reservations),
         );

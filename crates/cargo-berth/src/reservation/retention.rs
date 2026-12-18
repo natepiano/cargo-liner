@@ -2323,20 +2323,28 @@ impl ReservationFacts {
             .collect()
     }
 
-    /// Count holders whose scope full reconciliation could still update.
-    pub(crate) fn unreleased_count(&self) -> usize {
-        self.iter()
+    /// Include every holder whose scope full reconciliation can still update.
+    pub(crate) fn unreleased_limit_reached(&self, maximum: u32) -> bool {
+        let count = self
+            .iter()
             .filter(|holder| !matches!(holder.lifecycle(), ReservationLifecycle::Released { .. }))
-            .count()
+            .count();
+        count_reaches_limit(count, maximum)
     }
 
-    /// Count reservations that have not received a terminal disposition.
-    pub(crate) fn nonterminal_count(&self) -> usize {
-        self.reservations
+    /// Count live reservations and pending claims in the same transaction.
+    pub(crate) fn reservation_limit_reached(&self, maximum: u32, pending_claims: usize) -> bool {
+        let count = self
+            .reservations
             .iter()
             .filter(|reservation| !reservation.is_terminal())
-            .count()
+            .count();
+        count_reaches_limit(count.saturating_add(pending_claims), maximum)
     }
+}
+
+fn count_reaches_limit(count: usize, maximum: u32) -> bool {
+    u64::try_from(count).map_or(true, |count| count >= u64::from(maximum))
 }
 
 /// Intersect holders through component keys, preserving the original overlap order.
