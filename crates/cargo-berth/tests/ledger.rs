@@ -1637,7 +1637,8 @@ fn invalidate_release_disposition(repository_root: &Path, reservation_id: &str) 
         &["release", reservation_id, "--json"],
         "rewritten-holder",
     );
-    assert!(revalidated.status.success());
+    assert_eq!(revalidated.status.code(), Some(2));
+    assert_eq!(json_output(&revalidated)["exit_code"], 2);
     assert_eq!(json_output(&revalidated)["status"], "trunk_rewritten");
 }
 

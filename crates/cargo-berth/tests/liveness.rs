@@ -803,8 +803,14 @@ fn released_integration_target_witness_can_be_replaced() {
     repo.git(&integration, &["reset", "--hard", &target_before]);
     for _ in 0..2 {
         let lost = repo.run(repo.root(), &["release", &id, "--json"]);
-        assert_success(&lost);
-        assert_eq!(json(&lost)["status"], "trunk_rewritten");
+        let answer = json(&lost);
+        assert_eq!(lost.status.code(), Some(2), "{answer}");
+        assert_eq!(answer["status"], "trunk_rewritten");
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("refs/heads/integration"))
+        );
     }
 
     // Main already carries the original protected commit, which the squashed

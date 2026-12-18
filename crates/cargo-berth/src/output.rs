@@ -109,6 +109,7 @@ use crate::reservation::ProtectedReservationTip;
 use crate::reservation::RaceExtent;
 use crate::reservation::RecordedTarget;
 use crate::reservation::ReleaseDisposition;
+use crate::reservation::ReleaseRevalidationSubject;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ReservationReplayError;
@@ -1781,6 +1782,31 @@ const fn integration_evidence_status(evidence: &IntegrationEvidenceStatus) -> Ou
         IntegrationEvidenceStatus::TrunkRewritten => OutputStatus::TrunkRewritten,
         IntegrationEvidenceStatus::ObjectUnknown => OutputStatus::ObjectUnknown,
     }
+}
+
+fn lost_integration_message(
+    reservation_id: ReservationId,
+    disposition: &ReleaseDisposition,
+    evidence: &IntegrationEvidenceStatus,
+    target: &IntegrationTarget,
+    protected_tip: &ProtectedReservationTip,
+) -> Option<String> {
+    let status = match evidence {
+        IntegrationEvidenceStatus::TrunkRewritten => "trunk_rewritten",
+        IntegrationEvidenceStatus::NotIntegrated => "not_integrated",
+        IntegrationEvidenceStatus::Integrated { .. } | IntegrationEvidenceStatus::ObjectUnknown => {
+            return None;
+        },
+    };
+    let commit = match disposition.revalidation_subject() {
+        ReleaseRevalidationSubject::ProtectedTip => protected_tip.as_ref(),
+        ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
+        ReleaseRevalidationSubject::None => return None,
+    };
+    let target = target.reference().as_str();
+    Some(format!(
+        "Reservation {reservation_id} was already released. Integration evidence is now lost ({status}). Recorded target {target} lacks commit {commit}. Restore the commit to the target. Run cargo-berth release {reservation_id} again."
+    ))
 }
 
 fn release_outcome(disposition: &ReleaseDisposition) -> String {
@@ -3519,29 +3545,73 @@ impl OutputEnvelope {
         )
     }
 
+    pub(crate) fn release_reconciled_evidence(
+        reservation_id: ReservationId,
+        disposition: &ReleaseDisposition,
+        evidence: IntegrationEvidenceStatus,
+        target: &IntegrationTarget,
+        protected_tip: &ProtectedReservationTip,
+    ) -> Self {
+        let marker = CoordinationRunMarkerRetirement::AlreadyAbsent;
+        if let Some(message) = lost_integration_message(
+            reservation_id,
+            disposition,
+            &evidence,
+            target,
+            protected_tip,
+        ) {
+            return Self::release_response(
+                ReleasePayload::EvidenceRevalidated {
+                    reservation_id,
+                    evidence,
+                    marker,
+                },
+                message,
+                BerthExit::BlockedByOrdering,
+            );
+        }
+        Self::release_evidence_revalidated(reservation_id, evidence, marker)
+    }
+
     pub(crate) fn release_already_settled(
         reservation_id: ReservationId,
         disposition: ReleaseDisposition,
         evidence: IntegrationEvidenceStatus,
+        target: &IntegrationTarget,
+        protected_tip: &ProtectedReservationTip,
     ) -> Self {
-        let outcome = release_outcome(&disposition);
-        let message = match &evidence {
-            IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
-                "Reservation {reservation_id} was already released. {outcome}. Integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing."
+        let lost = lost_integration_message(
+            reservation_id,
+            &disposition,
+            &evidence,
+            target,
+            protected_tip,
+        );
+        let (exit_code, message) = match (&evidence, lost) {
+            (_, Some(message)) => (BerthExit::BlockedByOrdering, message),
+            (IntegrationEvidenceStatus::Integrated { trunk_oid, .. }, None) => (
+                BerthExit::Clear,
+                format!(
+                    "Reservation {reservation_id} was already released. {}. Integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing.",
+                    release_outcome(&disposition)
+                ),
             ),
-            IntegrationEvidenceStatus::NotIntegrated
-            | IntegrationEvidenceStatus::TrunkRewritten
-            | IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} was already released. {outcome}. This release changed nothing."
+            (_, None) => (
+                BerthExit::Clear,
+                format!(
+                    "Reservation {reservation_id} was already released. {}. This release changed nothing.",
+                    release_outcome(&disposition)
+                ),
             ),
         };
-        Self::released_with_message(
+        Self::release_response(
             ReleasePayload::AlreadySettled {
                 reservation_id,
                 disposition,
                 evidence,
             },
             message,
+            exit_code,
         )
     }
 
@@ -3574,6 +3644,14 @@ impl OutputEnvelope {
     }
 
     fn released_with_message(release_payload: ReleasePayload, message: String) -> Self {
+        Self::release_response(release_payload, message, BerthExit::Clear)
+    }
+
+    fn release_response(
+        release_payload: ReleasePayload,
+        message: String,
+        exit_code: BerthExit,
+    ) -> Self {
         let reservation_id = release_payload.reservation_id();
         let status = release_payload.output_status();
         let summary = format!("cargo-berth updated reservation {reservation_id}.");
@@ -3584,7 +3662,7 @@ impl OutputEnvelope {
             automatic_release_notices: Vec::new(),
             verb: CommandVerb::Release,
             status,
-            exit_code: BerthExit::Clear,
+            exit_code,
             reservations: vec![reservation_id],
             blocked_by: Vec::new(),
             message,
@@ -5915,6 +5993,56 @@ mod tests {
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 
     #[test]
+    fn settled_release_reports_lost_evidence_after_trunk_rewrite()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_lost_evidence(
+            IntegrationEvidenceStatus::TrunkRewritten,
+            OutputStatus::TrunkRewritten,
+        )
+    }
+
+    #[test]
+    fn settled_release_reports_lost_evidence_when_not_integrated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_lost_evidence(
+            IntegrationEvidenceStatus::NotIntegrated,
+            OutputStatus::Outstanding,
+        )
+    }
+
+    fn assert_lost_evidence(
+        evidence: IntegrationEvidenceStatus,
+        status: OutputStatus,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let commit = "b".repeat(40);
+        let target = IntegrationTarget::from_branch_argument("init/catalyst")?;
+        let settled = OutputEnvelope::release_already_settled(
+            ReservationId::new(),
+            ReleaseDisposition::Integrated,
+            evidence,
+            &target,
+            &commit.parse()?,
+        );
+        assert_eq!(settled.status, status);
+        assert_eq!(
+            u8::from(settled.exit_code()),
+            u8::from(crate::exit::BerthExit::BlockedByOrdering),
+            "{}",
+            settled.message
+        );
+        assert!(settled.message.contains("Integration evidence is now lost"));
+        assert!(
+            !settled
+                .message
+                .contains("The work reached its integration target")
+        );
+        assert!(settled.message.contains("refs/heads/init/catalyst"));
+        assert!(settled.message.contains(&commit));
+        assert!(settled.message.contains("Restore the commit"));
+        Ok(())
+    }
+
+    #[test]
     fn release_messages_describe_the_outcome() -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
         let oid = "a".repeat(40);
@@ -5923,8 +6051,16 @@ mod tests {
             proof:     crate::reservation::IntegrationProof::default(),
             witness:   crate::reservation::IntegrationWitness::default(),
         };
-        let settled =
-            OutputEnvelope::release_already_settled(id, ReleaseDisposition::Integrated, evidence);
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let commit = oid.parse()?;
+        let settled = OutputEnvelope::release_already_settled(
+            id,
+            ReleaseDisposition::Integrated,
+            evidence,
+            &target,
+            &commit,
+        );
+        assert_eq!(settled.exit_code(), crate::exit::BerthExit::Clear);
         assert_eq!(
             settled.message,
             format!(
@@ -5935,6 +6071,8 @@ mod tests {
             id,
             ReleaseDisposition::KeptOnBranch("later".parse()?),
             IntegrationEvidenceStatus::NotIntegrated,
+            &target,
+            &commit,
         );
         assert_eq!(
             settled.message,
