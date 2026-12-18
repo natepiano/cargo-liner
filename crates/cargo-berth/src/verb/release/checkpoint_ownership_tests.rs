@@ -155,6 +155,32 @@ fn check_release_refusal(
         refusal,
     }))?;
     assert_eq!(response["status"], "invalid_input");
+    assert_ownership_findings(&response, expected_path, &unowned_commit, &shared_commit);
+    let recovery = expected_path.map_or_else(String::new, |path| {
+        format!(" For {path:?}, review ownership before you run `cargo-berth check --reservation {HOLDER} --path {path}`.")
+    });
+    let path_message = expected_path.map_or_else(String::new, |path| {
+        format!(" Cannot prove ownership of path {path:?} in commit {unowned_commit}.")
+    });
+    assert_eq!(
+        response["message"],
+        format!(
+            "Cannot prove a separate checkpoint for reservation {HOLDER}. The reservation remains active.{path_message} \
+             The checkpoint range shares unlanded commit {shared_commit} with open reservation {FOREIGN} \
+             ({expected_unit}tip {tip}). Create a new branch from `release-train` with only your own commits. \
+             Abandon the old claims. For this claim, run \
+             `cargo-berth release {HOLDER} --abandon --why 'Rebuilt on a new branch'`.{recovery}"
+        )
+    );
+    Ok(())
+}
+
+fn assert_ownership_findings(
+    response: &Value,
+    expected_path: Option<&str>,
+    unowned_commit: &GitObjectId,
+    shared_commit: &GitObjectId,
+) {
     let mut expected_findings = Vec::new();
     if let Some(path) = expected_path {
         expected_findings.push(json!({
@@ -173,23 +199,6 @@ fn check_release_refusal(
         response["payload"]["checkpoint_ownership"],
         json!(expected_findings)
     );
-    let recovery = expected_path.map_or_else(String::new, |path| {
-        format!(" For {path:?}, review ownership before you run `cargo-berth check --reservation {HOLDER} --path {path}`.")
-    });
-    let path_message = expected_path.map_or_else(String::new, |path| {
-        format!(" Cannot prove ownership of path {path:?} in commit {unowned_commit}.")
-    });
-    assert_eq!(
-        response["message"],
-        format!(
-            "Cannot prove a separate checkpoint for reservation {HOLDER}. The reservation remains active.{path_message} \
-             The checkpoint range shares unlanded commit {shared_commit} with open reservation {FOREIGN} \
-             ({expected_unit}tip {tip}). Create a new branch from `release-train` with only your own commits. \
-             Abandon the old claims. For this claim, run \
-             `cargo-berth release {HOLDER} --abandon --why 'Rebuilt on a new branch'`.{recovery}"
-        )
-    );
-    Ok(())
 }
 
 fn claim(

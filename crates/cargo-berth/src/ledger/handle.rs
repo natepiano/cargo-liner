@@ -3785,6 +3785,20 @@ mod tests {
         Ok(())
     }
 
+    fn assert_cycle_response(error: LedgerTransactionError, message: &str) -> Result<(), Error> {
+        let output = ReconcileError::Transaction(error).into_output(CommandVerb::Sequence);
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["status"], "ordering_cycle");
+        assert_eq!(envelope["exit_code"], 2);
+        assert_eq!(
+            envelope["message"],
+            format!(
+                "{message}. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
+        );
+        Ok(())
+    }
+
     #[test]
     fn ordering_batches_extend_one_graph_and_refuse_the_first_cycle()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3846,16 +3860,7 @@ mod tests {
             ids[2], ids[0]
         );
         assert_eq!(error.to_string(), message);
-        let output = ReconcileError::Transaction(error).into_output(CommandVerb::Sequence);
-        let envelope = serde_json::to_value(output)?;
-        assert_eq!(envelope["status"], "ordering_cycle");
-        assert_eq!(envelope["exit_code"], 2);
-        assert_eq!(
-            envelope["message"],
-            format!(
-                "{message}. Run `cargo-berth board --json` to inspect the reservations and their order."
-            )
-        );
+        assert_cycle_response(error, &message)?;
         let after = crate::edge::ordering_work();
         assert_eq!(after.graph_replays - before.graph_replays, 1);
         assert_eq!(after.cycle_checks - before.cycle_checks, operations.len());
