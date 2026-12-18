@@ -471,6 +471,8 @@ def seed_ledger(database: Path, revisions: dict[Revision, str], cases: Cases) ->
 
 
 def result_value(result: renames.AppliedCheck) -> dict[str, object]:
+    if isinstance(result, renames.AppliedInlineModuleRename):
+        return {"status": "applied_in_code", "inline_module": asdict(result)}
     if isinstance(result, renames.AppliedInCode):
         return {"status": "applied_in_code"}
     if isinstance(result, renames.RenameNotApplied):

@@ -268,3 +268,8 @@ def listed_sites_cases(root: Path) -> None:
 
 def run(fixture: Callable[[Path], None]) -> None:
     fixture(Path(sys.argv[1]))
+
+
+if __name__ == "__main__":
+    fixtures = (listed_sites_cases, malformed_manifest_cases, invalid_pattern_cases, invalid_generator_cases)
+    run({fixture.__name__: fixture for fixture in fixtures}[sys.argv[2]])

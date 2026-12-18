@@ -26,14 +26,10 @@ use constants::FINDING_LEDGER_FLAG;
 use constants::FINDING_REPO_FLAG;
 use constants::FINDING_SUBCOMMAND;
 use ledger_revision::observed_revision;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
+use support::parity::output_with_input;
 
-const ORACLE_SOURCE: &[u8] = include_bytes!("oracle/finding_anchor.py");
 const LEDGER_FILENAME: &str = "ledger #1.sqlite";
 
 #[derive(Deserialize)]
@@ -56,7 +52,7 @@ struct AnchorFixture {
 }
 
 impl AnchorFixture {
-    fn new(checkout: &ParityPython) -> TestResult<Self> {
+    fn new() -> TestResult<Self> {
         let directory = fixture_tempdir("cargo-style-finding-");
         let root = directory.path();
         let repository = root.join("repo");
@@ -72,20 +68,7 @@ impl AnchorFixture {
         )?;
         let home = root.join("home");
         std::fs::create_dir(&home)?;
-        let output = output_with_input(
-            checkout
-                .command()
-                .env("HOME", &home)
-                .env("XDG_CACHE_HOME", root.join("python-cache"))
-                .env("CONF_DIR", root.join("config"))
-                .env("STYLE_TEST_READER_SOURCE", "python")
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .arg("-")
-                .arg(root),
-            ORACLE_SOURCE,
-        )?;
+        let output = support::restore(root, "oracle/finding_anchor")?;
         assert!(
             output.status.success(),
             "Python anchor oracle: {}",
@@ -223,10 +206,7 @@ impl AnchorCase {
 
 #[test]
 fn finding_rejects_a_path_outside_the_repository() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = AnchorFixture::new(&checkout)?;
+    let fixture = AnchorFixture::new()?;
     let diagnostic = fixture.failure("invalid-path.sqlite")?;
     assert!(
         diagnostic.contains("invalid row in held_findings")
@@ -248,10 +228,7 @@ fn directory_bytes(directory: &Path) -> TestResult<BTreeMap<OsString, Vec<u8>>> 
 
 #[test]
 fn finding_leaves_both_wal_ledger_directories_unchanged() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = AnchorFixture::new(&checkout)?;
+    let fixture = AnchorFixture::new()?;
     assert_wal_ledger_directories(&fixture)?;
     assert_finding_leaves_store_unchanged(&fixture)
 }
@@ -348,10 +325,7 @@ fn assert_finding_leaves_store_unchanged(fixture: &AnchorFixture) -> TestResult<
 
 #[test]
 fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = AnchorFixture::new(&checkout)?;
+    let fixture = AnchorFixture::new()?;
     fixture.assert_reply(
         LEDGER_FILENAME,
         &observed_revision(&fixture.ledger(LEDGER_FILENAME))?,
@@ -364,10 +338,7 @@ fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()>
 
 #[test]
 fn ledger_failures_report_one_diagnostic_and_no_reply() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = AnchorFixture::new(&checkout)?;
+    let fixture = AnchorFixture::new()?;
     let missing = fixture.failure("missing.sqlite")?;
     assert!(
         missing.contains("missing ledger at") && missing.contains("missing.sqlite"),

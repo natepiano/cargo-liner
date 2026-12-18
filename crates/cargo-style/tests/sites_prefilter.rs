@@ -7,8 +7,6 @@ mod support;
 use parity::run_sites_parity;
 use support::TestResult;
 
-const ORACLE_SOURCE: &str = include_str!("sites/prefilter_oracle.py");
-
 #[test]
 fn prefilter_sites_match_the_python_ledger() -> TestResult<()> {
     compare_with_oracle("listed_sites_cases")?;
@@ -26,6 +24,8 @@ fn failing_generator_refuses_the_prefilter_request() -> TestResult<()> {
 }
 
 fn compare_with_oracle(entrypoint: &str) -> TestResult<()> {
-    let oracle = format!("{ORACLE_SOURCE}\nrun({entrypoint})\n");
-    run_sites_parity(oracle.as_bytes(), "cargo-style-prefilter-sites-")
+    run_sites_parity(
+        &format!("sites/{entrypoint}"),
+        "cargo-style-prefilter-sites-",
+    )
 }
