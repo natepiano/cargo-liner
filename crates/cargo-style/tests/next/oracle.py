@@ -340,7 +340,7 @@ class DecisionRun:
 
         return {key: replace_paths(item) for key, item in value.items()}
 
-    def record(self, stack: ExitStack, effects: Effects) -> None:
+    def record(self, stack: ExitStack, effects: Effects, database: Path, replies: dict[int, object]) -> None:
         original_read = style_ledger.Ledger.declaration_reading
         original_follow = style_ledger.Ledger.follow_declarations
         original_decline = style_ledger.Ledger.decline_findings
@@ -396,6 +396,8 @@ class DecisionRun:
             assert isinstance(actor, style_ledger.WaiveByLedger), actor
             with patch.object(style_ledger, "_now", return_value=finding_effect_stamp(len(effects.values))):
                 result = original_decline(ledger, identities, reason, actor)
+            with closing(sqlite3.connect(database)) as connection:
+                replies[len(effects.values)] = judgment_projection(connection)
             effects.values.append({"kind": "waive", "finding_ids": identities, "reason": reason})
             return result
 
@@ -414,6 +416,7 @@ class DecisionRun:
 
         def refresh(writer: style_proposals.DecisionWriter, issue: Issue) -> None:
             original_refresh(writer, issue)
+            replies[len(effects.values)] = list(issue.path.read_bytes())
             self.commands.append(["refresh", str(issue.path), "--parent", writer.parent])
             effects.values.append({"kind": "refresh", "issue": str(issue.path), "parent": writer.parent})
 
@@ -457,61 +460,6 @@ def judgment_projection(connection: sqlite3.Connection) -> dict[int, dict[str, o
     rows = connection.execute("SELECT id,rule,path,verdict,verdict_detail,recorded_at FROM judgments")
     return {identity: {"rule": rule, "path": path, "verdict": verdict, "verdict_detail": detail, "recorded_at": stamp}
             for identity, rule, path, verdict, detail, stamp in rows}
-
-
-def replay_effect(root: Path, value: str) -> None:
-    request = json.loads(value)
-    effect = request["effect"]
-    replay = root / "replay"
-    replay.mkdir(exist_ok=True)
-    database = replay / "ledger.sqlite"
-    fixture = Fixture(root)
-    if not database.exists():
-        with (closing(sqlite3.connect(fixture.database)) as source,
-              closing(sqlite3.connect(database)) as destination):
-            source.backup(destination)
-    with closing(sqlite3.connect(database)) as connection, connection:
-        for finding_id, row in request["findings"].items():
-            fields = ", ".join(f"{name}=:{name}" for name in row)
-            update = connection.execute(f"UPDATE held_findings SET {fields} WHERE finding_id=:finding_id",
-                                        {**row, "finding_id": finding_id})
-            assert update.rowcount == 1, finding_id
-    with patch.dict(os.environ, {"STAFF_FILE": str(root.parent / "staff.json"),
-                                 "SHOWRUNNER_STATE_DIR": str(replay / "showrunners")}):
-        if effect["kind"] == "waive":
-            with (style_ledger.Ledger(fixture.repo, database) as ledger,
-                  patch.object(style_ledger, "_now", return_value=effect["updated_at"])):
-                _ = ledger.decline_findings(effect["finding_ids"], effect["reason"], style_ledger.WaiveByLedger())
-            with closing(sqlite3.connect(database)) as connection:
-                print(json.dumps(judgment_projection(connection)))
-        else:
-            assert effect["kind"] == "refresh", effect
-            print(json.dumps(replay_refresh(fixture, database, effect)))
-
-
-def replay_refresh(fixture: Fixture, database: Path, effect: dict[str, str]) -> list[int]:
-    root = fixture.root
-    replay = database.parent
-    original = Path(effect["issue"])
-    copy = replay / original.relative_to(root)
-    if not copy.parent.exists():
-        _ = shutil.copytree(original.parent, copy.parent)
-    with closing(sqlite3.connect(database)) as connection, connection:
-        _ = connection.execute("UPDATE held_findings SET proposal=? WHERE proposal=?", (str(copy), str(original)))
-    state = json.loads((root / "state.json").read_text(encoding="utf-8"))
-    holders = {unit: frozenset(paths) for unit, paths in state["unit_file_holders"].items()}
-    repo = fixture.repo
-    owner = staff.StaffId(state["production_id"])
-    with (style_ledger.Ledger(repo, database, access=style_ledger.LedgerAccess.READ_ONLY) as ledger,
-          redirect_stdout(sys.stderr)):
-        writer = style_proposals.DecisionWriter(
-            ledger, replay / fixture.proposals.name, effect["parent"],
-            {rule.rule_id: rule for rule in rules.load_rules(repo)}, holders, style_proposals.RuleLinker(repo),
-            repo.name, NoStyleProduction(repo, "sample-style"), owner,
-            style_proposals.ProjectGoals(replay / fixture.proposals.name, owner),
-        )
-        writer.refresh(Issue(copy, style_proposals.frontmatter(copy)))
-    return list(copy.read_bytes())
 
 
 def configure(case: Case, repo: Path, doc: Path) -> Path:
@@ -675,8 +623,9 @@ def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun
           patch.object(berth_board, "read_board", side_effect=read_board),
           patch.object(style_plan, "phase_text", side_effect=phases.phase_text),
           redirect_stdout(output), ExitStack() as stack):
+        replies: dict[int, object] = {}
         if decision is not None:
-            decision.record(stack, effects)
+            decision.record(stack, effects, database, replies)
         previous = sys.getprofile()
         sys.setprofile(effects.trace)
         try:
@@ -707,6 +656,8 @@ def select(case: Case, expected: str, *, reason: str = "", decision: DecisionRun
     reply = {"name": case.fixture.root.name, "unit": case.unit, "expectation": "parity", "outcome": outcome,
              "observed": observed, "before": before, "after": after, "effects": effects.values, "notes": notes,
              "board_reads": board_reads}
+    if replies:
+        _ = (case.fixture.root / "replay.json").write_text(json.dumps(replies))
     return reply if decision is None else decision.native_paths(reply, case, reference)
 
 
@@ -3704,6 +3655,7 @@ SPLIT_ORACLE_GROUPS = {
 
 
 def main(root: Path, group: str) -> None:
+    assert style_config.refill_selection() == style_config.ReaderSource.PYTHON
     catalog = Path(os.environ["STYLE_HISTORY_NATE_STYLE_DIR"]) / "rust"
     catalog.mkdir(parents=True)
     for rule in CLASS_RULES:
@@ -3755,11 +3707,11 @@ def main(root: Path, group: str) -> None:
                  "phase-read": phase_read_cases, "phase-structure": phase_structure_case,
                  "phase-proposal": phase_proposal_cases,
                  **SPLIT_ORACLE_GROUPS}
+        if group == "--list":
+            print(json.dumps(sorted(build)))
+            return
         print(json.dumps(build[group](root, str(holder.id)), ensure_ascii=False, sort_keys=True))
 
 
 if __name__ == "__main__":
-    if sys.argv[2] == "replay-effect":
-        replay_effect(Path(sys.argv[1]), sys.argv[3])
-    else:
-        main(Path(sys.argv[1]), sys.argv[2])
+    main(Path(sys.argv[1]), sys.argv[2])

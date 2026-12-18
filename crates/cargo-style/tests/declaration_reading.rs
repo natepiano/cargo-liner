@@ -12,16 +12,10 @@ use rusqlite::Connection;
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
+use support::parity::output_with_input;
 
-const ORACLE: &[u8] = include_bytes!("oracle/declaration.py");
-const RELOCATION_ORACLE: &[u8] = include_bytes!("oracle/same_declaration.py");
-const OUTSIDE_ORACLE: &[u8] = include_bytes!("oracle/outside_rename.py");
 const READING_FIELDS: [&str; 3] = ["declaration", "site_evidence", "approvals"];
 /// The oracle's fixtures, in the order a sorted map holds them.
 const FIXTURES: [&str; 3] = ["outside", "relocation", "renames"];
@@ -35,12 +29,9 @@ struct ReadingCase {
 
 #[test]
 fn declaration_reading_matches_python() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let temporary = fixture_tempdir("cargo-style-declaration-reading-");
     let root = temporary.path();
-    let oracle = oracle_replies(&checkout, root)?;
+    let oracle = oracle_replies(root)?;
     assert_eq!(
         oracle.keys().map(String::as_str).collect::<Vec<_>>(),
         FIXTURES
@@ -243,30 +234,10 @@ fn approvals_need_rules() -> TestResult<()> {
     Ok(())
 }
 
-fn oracle_replies(
-    checkout: &ParityPython,
-    root: &Path,
-) -> TestResult<BTreeMap<String, Vec<ReadingCase>>> {
+fn oracle_replies(root: &Path) -> TestResult<BTreeMap<String, Vec<ReadingCase>>> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    std::fs::write(root.join("same_declaration.py"), RELOCATION_ORACLE)?;
-    std::fs::write(root.join("outside_rename.py"), OUTSIDE_ORACLE)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONPATH", root)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE,
-    )?;
+    let output = support::restore(root, "oracle/declaration")?;
     assert!(
         output.status.success(),
         "The Python declaration oracle failed: {}",

@@ -10,22 +10,14 @@ use std::process::Output;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use serde_json::Value;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::output_with_input;
-use support::parity_checkout;
-
-const ORACLE: &[u8] = include_bytes!("oracle/finding_withdrawal.py");
 
 #[test]
 fn finding_withdrawal_matches_python_and_keeps_builds() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let directory = fixture_tempdir("cargo-style-finding-withdrawal-");
     let root = directory.path();
-    let oracle = python_reply(&checkout, root)?;
+    let oracle = python_reply(root)?;
     let database = root.join("ledger.sqlite");
     let saved = fs::read(&database)?;
     let reply = json_reply(
@@ -64,23 +56,10 @@ fn assert_finding_ids(entries: &Value, expected: [&str; 2]) -> TestResult<()> {
     Ok(())
 }
 
-fn python_reply(checkout: &ParityPython, root: &Path) -> TestResult<Value> {
+fn python_reply(root: &Path) -> TestResult<Value> {
     let home = root.join("home");
     fs::create_dir(&home)?;
-    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/oracle");
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("CONF_DIR", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("PYTHONPATH", helpers)
-            .arg("-")
-            .arg(root),
-        ORACLE,
-    )?;
+    let output = support::restore(root, "oracle/finding_withdrawal")?;
     json_reply(&output, "Python")
 }
 

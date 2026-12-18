@@ -34,6 +34,7 @@ from same_declaration import (
     write_files,
     write_ledger,
 )
+from scripts.lint.memory_test_support import config_environment
 from scripts.style import style_ledger
 from scripts.style.finding_sites import FilingEligibleWithoutHistory, NeedsJudgment, UnchangedSite
 
@@ -335,6 +336,7 @@ def renames(root: Path) -> list[dict[str, object]]:
 
 
 def main(root: Path) -> None:
+    _ = config_environment(root / "config")
     fixtures = {"relocation": relocation, "outside": outside, "renames": renames}
     replies = {name: read(root / name) for name, read in fixtures.items()}
     print(json.dumps(replies, sort_keys=True))

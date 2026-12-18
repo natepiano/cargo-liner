@@ -14,14 +14,9 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
-
-const ORACLE_SOURCE: &[u8] = include_bytes!("oracle/rename_applied.py");
+use support::parity::output_with_input;
 
 #[derive(Deserialize)]
 struct AppliedCase {
@@ -102,9 +97,6 @@ struct ProofTargetCase {
 
 #[test]
 fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let directory = fixture_tempdir("cargo-style-rename-applied-");
     let root = directory.path();
     let repository = root.join("repo");
@@ -118,7 +110,7 @@ fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
             "--initial-branch=main",
         ],
     )?;
-    let oracle = read_oracle(&checkout, root)?;
+    let oracle = read_oracle(root)?;
     for request in &oracle.requests {
         assert_answers(root, request, &oracle.synced_tip)?;
     }
@@ -241,23 +233,10 @@ fn assert_companion_admissions(
     Ok(())
 }
 
-fn read_oracle(checkout: &ParityPython, root: &Path) -> TestResult<OracleAnswers> {
+fn read_oracle(root: &Path) -> TestResult<OracleAnswers> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE_SOURCE,
-    )?;
+    let output = support::restore(root, "oracle/rename_applied")?;
     assert!(
         output.status.success(),
         "Python rename applied oracle: {}",
