@@ -50,6 +50,7 @@ use crate::ledger::TargetSelectionRequest;
 use crate::ledger::TransactionValidation;
 use crate::ledger::WorktreeContext;
 use crate::reservation::ActingHeadContainment;
+use crate::reservation::ReservationFacts;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
@@ -141,6 +142,24 @@ struct EnrollmentFootprint {
     branch:        String,
     scopes:        ReservationScopeSet,
     working_tree:  WorkingTreeFingerprint,
+}
+
+impl EnrollmentFootprint {
+    fn containment(
+        &self,
+        reservations: &ReservationFacts,
+        repository_trunk: &IntegrationTarget,
+    ) -> ActingHeadContainment {
+        ActingHeadContainment::observe_at_head(
+            reservations,
+            &RepositorySnapshot::new(self.context.clone()),
+            &self.context,
+            self.worktree_id,
+            &self.target.target,
+            repository_trunk,
+            &self.head,
+        )
+    }
 }
 
 /// Claim history permanently excludes a worktree from automatic acquisition.
@@ -717,17 +736,7 @@ fn enroll_candidate(
     let containment = ledger
         .with_validated_reservation_facts(|facts, _| {
             facts
-                .map(|reservations| {
-                    ActingHeadContainment::observe_at_head(
-                        reservations,
-                        &RepositorySnapshot::new(candidate.context.clone()),
-                        &candidate.context,
-                        candidate.worktree_id,
-                        &candidate.target.target,
-                        repository_trunk,
-                        &candidate.head,
-                    )
-                })
+                .map(|reservations| candidate.containment(reservations, repository_trunk))
                 .map_err(|error| git_failure(error.to_string()))
         })
         .map_err(|error| git_failure(error.to_string()))??;

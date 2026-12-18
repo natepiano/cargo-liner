@@ -499,7 +499,7 @@ mod tests {
         let reads = work.finish().history_reads;
         assert!(report.failures.is_empty(), "{:?}", report.failures);
         assert_eq!(report.enrolled.len(), 2);
-        assert!(report.overlaps.is_empty());
+        assert_eq!(report.overlaps, Vec::new());
         assert!(
             snapshot
                 .merge_sessions
