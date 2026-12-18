@@ -126,6 +126,12 @@ fn reader_attributes_compiler_cache_server_cpu_to_the_requesting_invocation() {
     reader_regression("cpu-cache-server");
 }
 
+/// The reader needs a live registration even when the caller occupies the mirror descriptors.
+#[test]
+fn reader_writer_publishes_with_inherited_descriptors() {
+    run_reader_script("--writer-descriptors-self-check");
+}
+
 /// Native changes inside a smoothing window use the held table reading.
 #[test]
 fn reader_cpu_oracle_applies_smoothing_and_publication_to_changing_load() {
