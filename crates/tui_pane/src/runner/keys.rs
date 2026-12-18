@@ -62,57 +62,67 @@ pub fn dispatch_key<A: TerminalApp>(app: &mut A, key: KeyEvent) {
     }
 }
 
-/// Route a key the open overlay owns.
-///
-/// Capture comes first: while the keymap overlay is waiting for a
-/// replacement binding, every key is the candidate rather than a
-/// command.
+/// Route the key to the open overlay.
+/// `dispatch_keymap_key` checks capture first because each key can replace a binding during
+/// capture.
 fn dispatch_overlay_key<A: TerminalApp>(
     app: &mut A,
     keymap: &Keymap<A>,
     framework_overlay_id: FrameworkOverlayId,
     key_bind: KeyBind,
 ) {
-    if framework_overlay_id == FrameworkOverlayId::Keymap
-        && app.framework().keymap_pane.is_capturing()
-    {
-        let keymap_capture_command = app.framework_mut().keymap_pane.handle_capture_key(key_bind);
-        crate::handle_keymap_capture_command(app, keymap, keymap_capture_command);
-        return;
-    }
     match framework_overlay_id {
         FrameworkOverlayId::Settings => dispatch_settings_key(app, keymap, key_bind),
-        FrameworkOverlayId::Keymap => dispatch_keymap_key(app, keymap, key_bind),
-        FrameworkOverlayId::GlobalShortcuts => dispatch_global_shortcuts_key(app, keymap, key_bind),
+        FrameworkOverlayId::Keymap => {
+            dispatch_keymap_key(app, keymap, key_bind, key_bind.code, |_| false);
+        },
+        FrameworkOverlayId::GlobalShortcuts => {
+            dispatch_global_shortcuts_key(app, keymap, key_bind, key_bind.code, |app| {
+                keymap.dispatch_framework_global(GlobalAction::Dismiss, app);
+            });
+        },
     }
 }
 
-/// Keys the keymap overlay owns. The framework runs the whole editor —
-/// selection, capture, conflict checks, and the write back to
-/// `keymap.toml` — through the app's
-/// [`KeymapEditContext`](crate::KeymapEditContext) impl.
-fn dispatch_keymap_key<A: TerminalApp>(app: &mut A, keymap: &Keymap<A>, key_bind: KeyBind) {
-    if let Some(overlay_action) = keymap.overlay().action_for(&key_bind) {
-        crate::dispatch_keymap_action(overlay_action, app, keymap);
-        return;
-    }
-    crate::handle_keymap_navigation_key(app, keymap, key_bind.code);
-}
-
-/// Keys the `?` overlay owns. Editing a row here hands off to the full
-/// keymap editor with that row already selected.
-fn dispatch_global_shortcuts_key<A: TerminalApp>(
+/// Capture a replacement binding before the application handles text or editor keys.
+/// Then try the overlay actions and the normalized navigation key.
+pub fn dispatch_keymap_key<A: crate::KeymapEditContext + 'static>(
     app: &mut A,
     keymap: &Keymap<A>,
     key_bind: KeyBind,
+    navigation: KeyCode,
+    handle_app_key: impl FnOnce(&mut A) -> bool,
+) {
+    if app.framework().keymap_pane.is_capturing() {
+        let command = app.framework_mut().keymap_pane.handle_capture_key(key_bind);
+        crate::handle_keymap_capture_command(app, keymap, command);
+        return;
+    }
+    if handle_app_key(app) {
+        return;
+    }
+    if let Some(action) = keymap.overlay().action_for(&key_bind) {
+        crate::dispatch_keymap_action(action, app, keymap);
+        return;
+    }
+    crate::handle_keymap_navigation_key(app, keymap, navigation);
+}
+
+/// Edit the selected shortcut, close the overlay or navigate with the normalized key.
+pub fn dispatch_global_shortcuts_key<A: crate::KeymapEditContext + 'static>(
+    app: &mut A,
+    keymap: &Keymap<A>,
+    key_bind: KeyBind,
+    navigation: KeyCode,
+    close: impl FnOnce(&mut A),
 ) {
     match keymap.overlay().action_for(&key_bind) {
         Some(OverlayAction::StartEdit) => crate::edit_selected_global_shortcut(app, keymap),
-        Some(OverlayAction::Cancel) => keymap.dispatch_framework_global(GlobalAction::Dismiss, app),
+        Some(OverlayAction::Cancel) => close(app),
         None => app
             .framework_mut()
             .global_shortcuts_pane
-            .handle_navigation_key(key_bind.code),
+            .handle_navigation_key(navigation),
     }
 }
 

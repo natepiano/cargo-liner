@@ -1917,6 +1917,23 @@ impl ProjectList {
         rows.get(selected).copied()
     }
 
+    pub(in crate::tui) fn editor_path<'a>(&'a self, selected_path: &'a Path) -> &'a Path {
+        let workspace = self.iter().find_map(|item| match &item.root_item {
+            RootItem::Rust(RustProject::Workspace(workspace))
+                if workspace.groups().iter().any(|group| {
+                    group
+                        .members()
+                        .iter()
+                        .any(|member| member.path() == selected_path)
+                }) =>
+            {
+                Some(workspace.path().as_path())
+            },
+            _ => None,
+        });
+        workspace.unwrap_or(selected_path)
+    }
+
     pub(in crate::tui) fn selected_project_path(&self) -> Option<&Path> {
         let row = self.selected_row()?;
         self.path_for_row(row)

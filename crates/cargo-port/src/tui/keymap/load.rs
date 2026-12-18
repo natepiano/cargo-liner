@@ -1,38 +1,27 @@
-#[cfg(test)]
-use std::cell::RefCell;
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 
-use crossterm::event::KeyCode;
-use crossterm::event::KeyModifiers;
 use toml::Table;
 use toml::Value;
-use tui_pane::Action;
-use tui_pane::KeySequence;
+use tui_pane::ScopeResolveContext;
 use tui_pane::VimMode;
+use tui_pane::migrate_overlay_scopes;
 
-use super::KeyBind;
-use super::ScopeMap;
-use super::actions;
-use super::actions::CiRunsAction;
-use super::actions::GitAction;
-use super::actions::LintsAction;
-use super::actions::PackageAction;
-use super::actions::ProjectListAction;
-use super::actions::TargetsAction;
+use super::KeymapError;
+use super::KeymapErrorReason;
 use super::constants::CLEAN_ACTION_KEY;
 use super::constants::CPU_SCOPE_KEY;
 use super::constants::DEFAULT_LEGACY_PAUSE_LINT_BINDING;
 use super::constants::GLOBAL_SCOPE_KEY;
+#[cfg(test)]
+use super::constants::KEYMAP_PATH_OVERRIDE;
 use super::constants::LANG_SCOPE_KEY;
 use super::constants::LEGACY_CLEAN_SCOPES;
 use super::constants::LEGACY_PAUSE_LINT_ACTION_KEY;
 use super::constants::PAUSE_ALL_LINTS_ACTION_KEY;
 use super::constants::REMOVED_PROJECT_LIST_GLOBAL_ACTIONS;
+use super::resolved_keymap;
 use super::resolved_keymap::ResolvedKeymap;
 use crate::config;
 use crate::config::CargoPortConfigurationPathResolution;
@@ -45,30 +34,6 @@ pub(crate) struct KeymapLoadResult {
     pub(in crate::tui) missing_actions: Vec<String>,
 }
 
-pub(crate) struct KeymapError {
-    pub(in crate::tui) scope:  String,
-    pub(in crate::tui) action: String,
-    pub(in crate::tui) key:    String,
-    pub(in crate::tui) reason: KeymapErrorReason,
-}
-
-impl Display for KeymapError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}.{}: \"{}\" — {}",
-            self.scope, self.action, self.key, self.reason
-        )
-    }
-}
-
-pub(crate) enum KeymapErrorReason {
-    Parse(String),
-    ConflictWithinScope(String),
-    ReservedForVimMode,
-    UnknownAction,
-}
-
 /// Which source supplies the keymap path for this lookup.
 enum KeymapPathResolutionSource {
     /// A thread-local test fixture supplies the complete keymap path.
@@ -78,14 +43,22 @@ enum KeymapPathResolutionSource {
     SharedConfigurationRoot,
 }
 
-impl Display for KeymapErrorReason {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Parse(msg) => write!(f, "parse error: {msg}"),
-            Self::ConflictWithinScope(action) => write!(f, "conflicts with {action}"),
-            Self::ReservedForVimMode => write!(f, "reserved for vim navigation"),
-            Self::UnknownAction => write!(f, "unknown action (ignored)"),
-        }
+#[cfg(test)]
+pub(crate) enum KeymapPathOverrideGuard {
+    Owner { previous: Option<PathBuf> },
+    NoOp,
+}
+
+#[cfg(test)]
+impl Drop for KeymapPathOverrideGuard {
+    fn drop(&mut self) {
+        let Self::Owner { previous } = self else {
+            return;
+        };
+        let previous = previous.take();
+        KEYMAP_PATH_OVERRIDE.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
     }
 }
 
@@ -119,32 +92,6 @@ fn resolve_keymap_path(
         KeymapPathResolutionSource::SharedConfigurationRoot => {
             cargo_port_configuration_root.child(KEYMAP_FILE)
         },
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static KEYMAP_PATH_OVERRIDE: RefCell<Option<PathBuf>> = const {
-        RefCell::new(None)
-    };
-}
-
-#[cfg(test)]
-pub(crate) enum KeymapPathOverrideGuard {
-    Owner { previous: Option<PathBuf> },
-    NoOp,
-}
-
-#[cfg(test)]
-impl Drop for KeymapPathOverrideGuard {
-    fn drop(&mut self) {
-        let Self::Owner { previous } = self else {
-            return;
-        };
-        let previous = previous.take();
-        KEYMAP_PATH_OVERRIDE.with(|slot| {
-            *slot.borrow_mut() = previous;
-        });
     }
 }
 
@@ -281,86 +228,6 @@ pub(crate) fn load_keymap_from_str(toml_str: &str, vim_mode: VimMode) -> KeymapL
     resolve_from_table(&table, vim_mode)
 }
 
-/// Check whether enabling vim mode would conflict with current keymap bindings.
-/// Returns the list of conflicting bindings (scope.action = key).
-#[cfg(test)]
-fn vim_mode_conflicts(keymap: &ResolvedKeymap) -> Vec<String> {
-    fn check_scope<A: Copy + Eq + std::hash::Hash>(
-        scope_name: &str,
-        scope: &ScopeMap<A>,
-        vim_keys: &[KeyCode; 4],
-        toml_key: fn(A) -> &'static str,
-        conflicts: &mut Vec<String>,
-    ) {
-        for (bind, &action) in scope.bindings() {
-            if bind.mods == KeyModifiers::NONE && vim_keys.contains(&bind.code) {
-                conflicts.push(format!("{scope_name}.{}", toml_key(action)));
-            }
-        }
-    }
-
-    let vim_keys: [KeyCode; 4] = [
-        KeyCode::Char('h'),
-        KeyCode::Char('j'),
-        KeyCode::Char('k'),
-        KeyCode::Char('l'),
-    ];
-    let mut conflicts = Vec::new();
-
-    check_scope(
-        "project_list",
-        &keymap.project_list,
-        &vim_keys,
-        actions::action_toml_key::<ProjectListAction>,
-        &mut conflicts,
-    );
-    check_scope(
-        "package",
-        &keymap.package,
-        &vim_keys,
-        actions::action_toml_key::<PackageAction>,
-        &mut conflicts,
-    );
-    check_scope(
-        "git",
-        &keymap.git,
-        &vim_keys,
-        actions::action_toml_key::<GitAction>,
-        &mut conflicts,
-    );
-    check_scope(
-        "targets",
-        &keymap.targets,
-        &vim_keys,
-        actions::action_toml_key::<TargetsAction>,
-        &mut conflicts,
-    );
-    check_scope(
-        "ci_runs",
-        &keymap.ci_runs,
-        &vim_keys,
-        actions::action_toml_key::<CiRunsAction>,
-        &mut conflicts,
-    );
-    check_scope(
-        "lints",
-        &keymap.lints,
-        &vim_keys,
-        actions::action_toml_key::<LintsAction>,
-        &mut conflicts,
-    );
-
-    conflicts
-}
-
-// ── Internal resolution ──────────────────────────────────────────────
-
-fn is_vim_reserved(bind: &KeyBind, vim_mode: VimMode) -> bool {
-    vim_mode == VimMode::Enabled
-        && bind.mods == KeyModifiers::NONE
-        && matches!(bind.code, KeyCode::Char('h' | 'j' | 'k' | 'l'))
-}
-
 fn migrate_removed_action_keys(table: &mut Table) -> bool {
     let mut changed = false;
     changed |= migrate_project_list_globals(table);
@@ -436,38 +303,6 @@ fn migrate_project_list_globals(table: &mut Table) -> bool {
     true
 }
 
-/// Fold the legacy `[settings]` and `[keymap]` overlay tables into a
-/// single `[overlay]` table. Drops the deprecated `save` action. The
-/// `[settings]` bindings win when both legacy tables disagree on a key,
-/// matching the order in which they were registered before the merge.
-fn migrate_overlay_scopes(table: &mut Table) -> bool {
-    let legacy_settings = take_legacy_overlay(table, "settings");
-    let legacy_keymap = take_legacy_overlay(table, "keymap");
-    if legacy_settings.is_none() && legacy_keymap.is_none() {
-        return false;
-    }
-
-    if !table.contains_key("overlay") {
-        table.insert("overlay".to_string(), Value::Table(Table::new()));
-    }
-    let Some(overlay) = table.get_mut("overlay").and_then(toml::Value::as_table_mut) else {
-        return false;
-    };
-
-    for legacy in [legacy_settings, legacy_keymap].into_iter().flatten() {
-        for (action, value) in legacy {
-            if action == "save" {
-                continue;
-            }
-            if !overlay.contains_key(&action) {
-                overlay.insert(action, value);
-            }
-        }
-    }
-
-    true
-}
-
 /// Fold legacy per-pane `clean` bindings into `[global].clean`. Each
 /// scope in [`LEGACY_CLEAN_SCOPES`] gets its `clean` key removed; the
 /// first non-empty value found is inserted into `[global]` (unless
@@ -509,17 +344,6 @@ fn migrate_clean_to_global(table: &mut Table) -> bool {
     changed
 }
 
-fn take_legacy_overlay(table: &mut Table, scope: &str) -> Option<Table> {
-    let value = table.remove(scope)?;
-    match value {
-        Value::Table(inner) => Some(inner),
-        other => {
-            table.insert(scope.to_string(), other);
-            None
-        },
-    }
-}
-
 fn resolve_from_table(table: &Table, vim_mode: VimMode) -> KeymapLoadResult {
     let defaults = ResolvedKeymap::defaults();
     let mut keymap = ResolvedKeymap::default();
@@ -533,8 +357,9 @@ fn resolve_from_table(table: &Table, vim_mode: VimMode) -> KeymapLoadResult {
         warnings: &mut warnings,
         missing_actions: &mut missing_actions,
         vim_mode,
+        canonical_code: super::canonical_code,
     };
-    resolve_pane_scopes(&mut scope_resolve_context, &defaults, &mut keymap);
+    resolved_keymap::resolve_pane_scopes(&mut scope_resolve_context, &defaults, &mut keymap);
 
     KeymapLoadResult {
         keymap,
@@ -544,292 +369,18 @@ fn resolve_from_table(table: &Table, vim_mode: VimMode) -> KeymapLoadResult {
     }
 }
 
-fn resolve_pane_scopes(
-    ctx: &mut ScopeResolveContext<'_>,
-    defaults: &ResolvedKeymap,
-    keymap: &mut ResolvedKeymap,
-) {
-    resolve_scope(
-        ctx,
-        "project_list",
-        <ProjectListAction as Action>::ALL,
-        actions::action_from_toml_key::<ProjectListAction>,
-        actions::action_toml_key::<ProjectListAction>,
-        &defaults.project_list,
-        &mut keymap.project_list,
-    );
-    resolve_scope(
-        ctx,
-        "package",
-        <PackageAction as Action>::ALL,
-        actions::action_from_toml_key::<PackageAction>,
-        actions::action_toml_key::<PackageAction>,
-        &defaults.package,
-        &mut keymap.package,
-    );
-    resolve_scope(
-        ctx,
-        "git",
-        <GitAction as Action>::ALL,
-        actions::action_from_toml_key::<GitAction>,
-        actions::action_toml_key::<GitAction>,
-        &defaults.git,
-        &mut keymap.git,
-    );
-    resolve_scope(
-        ctx,
-        "targets",
-        <TargetsAction as Action>::ALL,
-        actions::action_from_toml_key::<TargetsAction>,
-        actions::action_toml_key::<TargetsAction>,
-        &defaults.targets,
-        &mut keymap.targets,
-    );
-    resolve_scope(
-        ctx,
-        "ci_runs",
-        <CiRunsAction as Action>::ALL,
-        actions::action_from_toml_key::<CiRunsAction>,
-        actions::action_toml_key::<CiRunsAction>,
-        &defaults.ci_runs,
-        &mut keymap.ci_runs,
-    );
-    resolve_scope(
-        ctx,
-        "lints",
-        <LintsAction as Action>::ALL,
-        actions::action_from_toml_key::<LintsAction>,
-        actions::action_toml_key::<LintsAction>,
-        &defaults.lints,
-        &mut keymap.lints,
-    );
-}
-
-struct ScopeResolveContext<'a> {
-    table:           &'a Table,
-    errors:          &'a mut Vec<KeymapError>,
-    warnings:        &'a mut Vec<String>,
-    missing_actions: &'a mut Vec<String>,
-    vim_mode:        VimMode,
-}
-
-fn resolve_scope<A: Copy + Eq + std::hash::Hash>(
-    ctx: &mut ScopeResolveContext<'_>,
-    scope_name: &str,
-    all_actions: &[A],
-    from_toml_key: fn(&str) -> Option<A>,
-    to_toml_key: fn(A) -> &'static str,
-    defaults: &ScopeMap<A>,
-    target: &mut ScopeMap<A>,
-) {
-    let scope_table = ctx.table.get(scope_name).and_then(toml::Value::as_table);
-
-    // Report unknown keys in this scope.
-    if let Some(st) = scope_table {
-        for key in st.keys() {
-            if from_toml_key(key).is_none() {
-                ctx.errors.push(KeymapError {
-                    scope:  scope_name.to_string(),
-                    action: key.clone(),
-                    key:    st.get(key).map_or_else(String::new, keymap_value_string),
-                    reason: KeymapErrorReason::UnknownAction,
-                });
-            }
-        }
-    }
-
-    // Resolve each action.
-    for &action in all_actions {
-        let toml_key = to_toml_key(action);
-        let raw_value = scope_table.and_then(|st| st.get(toml_key));
-        let bind_result = parse_action_binds(raw_value);
-
-        let inserted = if let Some(parsed) = bind_result {
-            let mut inserted = false;
-            let mut action_errors = parsed
-                .errors
-                .into_iter()
-                .map(|e| {
-                    keymap_error(
-                        scope_name,
-                        toml_key,
-                        raw_value.map(keymap_value_string),
-                        KeymapErrorReason::Parse(e),
-                    )
-                })
-                .collect::<Vec<_>>();
-            for bind in parsed.binds {
-                if is_vim_reserved(&bind, ctx.vim_mode) {
-                    action_errors.push(keymap_error(
-                        scope_name,
-                        toml_key,
-                        Some(bind.display()),
-                        KeymapErrorReason::ReservedForVimMode,
-                    ));
-                } else {
-                    match target.bind(bind, action) {
-                        Ok(()) => inserted = true,
-                        Err(conflict) => action_errors.push(keymap_error(
-                            scope_name,
-                            toml_key,
-                            Some(bind.display()),
-                            KeymapErrorReason::ConflictWithinScope(
-                                to_toml_key(conflict.existing_action).to_string(),
-                            ),
-                        )),
-                    }
-                }
-            }
-            if inserted {
-                ctx.warnings
-                    .extend(action_errors.iter().map(ignored_secondary_binding_warning));
-            } else {
-                ctx.errors.extend(action_errors);
-            }
-            inserted
-        } else {
-            // Key missing from TOML — record and use default.
-            ctx.missing_actions.push(format!("{scope_name}.{toml_key}"));
-            false
-        };
-
-        // Fall back to a default only if its key is still free in this scope.
-        if !inserted
-            && let Some(default_bind) = defaults.key_for(action)
-            && let Err(conflict) = target.bind(*default_bind, action)
-        {
-            ctx.errors.push(keymap_error(
-                scope_name,
-                toml_key,
-                Some(default_bind.display()),
-                KeymapErrorReason::ConflictWithinScope(
-                    to_toml_key(conflict.existing_action).to_string(),
-                ),
-            ));
-        }
-    }
-}
-
-struct ParsedActionBinds {
-    binds:  Vec<KeyBind>,
-    errors: Vec<String>,
-}
-
-fn parse_action_binds(value: Option<&Value>) -> Option<ParsedActionBinds> {
-    let value = value?;
-    match value {
-        Value::String(s) => Some(parsed_action_bind(s)),
-        Value::Array(items) => {
-            let mut binds = Vec::with_capacity(items.len());
-            let mut errors = Vec::new();
-            for item in items {
-                let Some(s) = item.as_str() else {
-                    errors.push("array entries must be strings".to_string());
-                    continue;
-                };
-                let parsed = parsed_action_bind(s);
-                binds.extend(parsed.binds);
-                errors.extend(parsed.errors);
-            }
-            Some(ParsedActionBinds { binds, errors })
-        },
-        _ => Some(ParsedActionBinds {
-            binds:  Vec::new(),
-            errors: vec!["expected string or array of strings".to_string()],
-        }),
-    }
-}
-
-fn parsed_action_bind(value: &str) -> ParsedActionBinds {
-    match parse_action_bind(value) {
-        Ok(bind) => ParsedActionBinds {
-            binds:  bind.into_iter().collect(),
-            errors: Vec::new(),
-        },
-        Err(err) => ParsedActionBinds {
-            binds:  Vec::new(),
-            errors: vec![err],
-        },
-    }
-}
-
-fn parse_action_bind(value: &str) -> Result<Option<KeyBind>, String> {
-    if value.is_empty() {
-        return Ok(None);
-    }
-    KeySequence::parse(value)
-        .map(|sequence| {
-            sequence
-                .single_key()
-                .map(|kb| kb.canonicalize_code(super::canonical_code))
-        })
-        .map_err(|e| e.to_string())
-}
-
-fn keymap_error(
-    scope: &str,
-    action: &str,
-    key: Option<String>,
-    reason: KeymapErrorReason,
-) -> KeymapError {
-    KeymapError {
-        scope: scope.to_string(),
-        action: action.to_string(),
-        key: key.unwrap_or_default(),
-        reason,
-    }
-}
-
-fn ignored_secondary_binding_warning(err: &KeymapError) -> String {
-    let guidance = match err.reason {
-        KeymapErrorReason::ReservedForVimMode => {
-            "Remove it from keymap.toml or disable vim navigation."
-        },
-        _ => "Remove or fix it in keymap.toml.",
-    };
-    format!("Ignored secondary binding {err}. {guidance}")
-}
-
-fn keymap_value_string(value: &Value) -> String {
-    value
-        .as_str()
-        .map_or_else(|| value.to_string(), ToOwned::to_owned)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
+
     use super::*;
-
-    const APP_SIDE_ARRAY_TOML: &str = r#"
-[project_list]
-collapse_all = "-"
-collapse_row = ["shift-left", "h"]
-expand_all   = "+"
-expand_row   = ["shift-right", "l"]
-
-[package]
-activate = "enter"
-
-[git]
-activate = "enter"
-
-[targets]
-activate      = "enter"
-release_build = "r"
-
-[ci_runs]
-activate    = "enter"
-clear_cache = "d"
-fetch_more  = "f"
-show_all    = "a"
-show_branch = "b"
-
-[lints]
-activate      = "enter"
-clear_history = "d"
-"#;
-
+    use crate::tui::keymap::CiRunsAction;
+    use crate::tui::keymap::KeyBind;
+    use crate::tui::keymap::PackageAction;
+    use crate::tui::keymap::ProjectListAction;
+    use crate::tui::keymap::constants::APP_SIDE_ARRAY_TOML;
     #[test]
     fn test_specific_keymap_path_wins_over_the_shared_configuration_root() {
         let test_keymap_path = PathBuf::from("/test-fixture/keymap.toml");
@@ -1198,39 +749,6 @@ collapse_all = "x"
                 .key_for(ProjectListAction::ExpandAll)
                 .is_some()
         );
-    }
-
-    #[test]
-    fn vim_mode_conflicts_detected() {
-        let defaults = ResolvedKeymap::defaults();
-        let conflicts = vim_mode_conflicts(&defaults);
-        // Default keymap doesn't use bare hjkl.
-        assert_eq!(conflicts, [] as [String; 0]);
-
-        // Build a keymap with 'h' bound.
-        let toml = r#"
-[package]
-activate = "h"
-"#;
-        let result = load_keymap_from_str(toml, VimMode::Disabled);
-        let conflicts = vim_mode_conflicts(&result.keymap);
-        assert!(!conflicts.is_empty(), "expected conflict for 'h' binding");
-    }
-
-    #[test]
-    fn action_description_and_display_key() {
-        let km = ResolvedKeymap::defaults();
-        assert_eq!(
-            <ProjectListAction as tui_pane::Action>::description(ProjectListAction::ExpandAll),
-            "Expand all"
-        );
-        assert_eq!(
-            km.project_list
-                .display_key_for(ProjectListAction::ExpandAll),
-            "="
-        );
-        assert_eq!(km.ci_runs.display_key_for(CiRunsAction::ShowBranch), "b");
-        assert_eq!(km.ci_runs.display_key_for(CiRunsAction::ShowAll), "a");
     }
 
     #[test]

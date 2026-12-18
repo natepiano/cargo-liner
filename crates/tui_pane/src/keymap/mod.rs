@@ -3,6 +3,7 @@
 mod action_enum;
 mod bindings;
 mod builder;
+mod chord_dispatch;
 mod constants;
 mod expansion_action;
 mod global_action;
@@ -16,6 +17,7 @@ mod nav_action;
 mod navigation;
 mod runtime_scope;
 mod scope_map;
+mod scope_resolution;
 mod shifted_ascii;
 mod shortcuts;
 mod single_key_scope;
@@ -37,6 +39,8 @@ pub use builder::KeymapBuilder;
     reason = "re-exported at crate root for callers naming the typestate"
 )]
 pub use builder::Registering;
+pub use chord_dispatch::NavigationChord;
+pub use chord_dispatch::NavigationDispatch;
 pub use expansion_action::ExpansionAction;
 pub use global_action::FrameworkGlobalShortcutPresentation;
 pub use global_action::FrameworkGlobalShortcutVisibility;
@@ -50,11 +54,17 @@ pub use key_sequence::KeySequence;
 pub use load::KeymapError;
 pub use nav_action::NavAction;
 pub use navigation::Navigation;
+pub use runtime_scope::AppGlobalsLookup;
 pub use runtime_scope::GlobalShortcutRow;
 pub use runtime_scope::KeymapHelpRow;
 pub use runtime_scope::KeymapHelpRowKind;
 pub use runtime_scope::RenderedSlot;
+pub use scope_map::ActionMatch;
 pub use scope_map::ScopeMap;
+pub use scope_resolution::ScopeBindingError;
+pub use scope_resolution::ScopeBindingErrorReason;
+pub use scope_resolution::ScopeResolveContext;
+pub use scope_resolution::resolve_scope;
 pub use shifted_ascii::canonical_shifted_ascii;
 pub use shortcuts::Shortcuts;
 pub use single_key_scope::KeyAlreadyBound;
@@ -543,9 +553,22 @@ impl<Ctx: AppContext + 'static> Keymap<Ctx> {
     /// Returns `None` for the same reasons as [`Self::navigation`].
     #[must_use]
     pub fn globals<G: Globals<Ctx>>(&self) -> Option<&ScopeMap<G::Actions>> {
-        self.globals
-            .as_ref()
-            .and_then(|stored| stored.downcast_ref::<ScopeMap<G::Actions>>())
+        match self.app_globals_lookup::<G>() {
+            AppGlobalsLookup::Registered(scope) => Some(scope),
+            AppGlobalsLookup::Unregistered | AppGlobalsLookup::ActionTypeMismatch => None,
+        }
+    }
+
+    /// Find the application scope and check its registered action type.
+    #[must_use]
+    pub fn app_globals_lookup<G: Globals<Ctx>>(&self) -> AppGlobalsLookup<'_, G::Actions> {
+        let Some(stored) = self.globals.as_ref() else {
+            return AppGlobalsLookup::Unregistered;
+        };
+        stored.downcast_ref::<ScopeMap<G::Actions>>().map_or(
+            AppGlobalsLookup::ActionTypeMismatch,
+            AppGlobalsLookup::Registered,
+        )
     }
 
     /// Keymap-help-overlay rows for every registered scope, in the

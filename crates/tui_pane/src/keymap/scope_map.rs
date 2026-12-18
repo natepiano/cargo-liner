@@ -16,6 +16,15 @@ use std::hash::Hash;
 use super::key_bind::KeyBind;
 use super::key_sequence::KeySequence;
 
+/// The binding for a key in an action scope.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ActionMatch<A> {
+    /// The scope has no action for this key.
+    Unbound,
+    /// The key selects this action.
+    Bound(A),
+}
+
 /// Resolved binding table for a single scope.
 ///
 /// Invariant locked by tests:
@@ -61,6 +70,13 @@ impl<A: Copy + Eq + Hash> ScopeMap<A> {
         if self.by_key.insert(key.clone(), action).is_none() {
             self.by_action.entry(action).or_default().push(key);
         }
+    }
+
+    /// Match a single key for application dispatch.
+    #[must_use]
+    pub fn action_match(&self, key: &KeyBind) -> ActionMatch<A> {
+        self.action_for(key)
+            .map_or(ActionMatch::Unbound, ActionMatch::Bound)
     }
 
     /// Dispatcher lookup: which action does `key` fire?
