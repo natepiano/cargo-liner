@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -311,9 +312,10 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                 CheckpointRefusal::Ownership { .. } => None,
             };
             if let Some(action) = action {
-                message.push_str(&format!(
+                let _ = write!(
+                    message,
                     " {action} Run `cargo-berth release {reservation_id}`."
-                ));
+                );
             }
             let output = OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message);
             checkpoint_ownership_output(output, reservation_id, target, refusal)

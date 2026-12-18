@@ -159,13 +159,13 @@ impl RecoveryCommandLine {
             .unwrap_or_else(|| OsString::from("cargo-berth"))
     }
 
-    /// ClaimArguments encodes values that start with a dash as --flag=value.
+    /// `ClaimArguments` encodes values that start with a dash as --flag=value.
     pub(crate) fn claim_with_replacement(&self, replacement: OrderingReplacement) -> String {
         let mut command = self.clone();
         match replacement {
             OrderingReplacement::Replace => command.arguments.push("--replace".into()),
             OrderingReplacement::Keep => {
-                command.arguments.retain(|argument| argument != "--replace")
+                command.arguments.retain(|argument| argument != "--replace");
             },
         }
         command

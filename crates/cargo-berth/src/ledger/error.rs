@@ -190,7 +190,7 @@ pub(crate) fn current_directory() -> Result<PathBuf, LedgerError> {
 }
 
 impl LedgerError {
-    pub(crate) fn recovery(&self) -> Option<&'static str> {
+    pub(crate) const fn recovery(&self) -> Option<&'static str> {
         match self {
             Self::NotInitialized(_) | Self::Projection(ProjectionError::CacheAhead(_)) => Some(""),
             Self::Io(error) if error.path.is_none() => {
