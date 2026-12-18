@@ -907,10 +907,12 @@ fn absent_holder_checkpoint(
         return Err(refuse(format!(
             "A replacement checkout with identity {replacement} occupies {}. \
              Reservation {id} belongs to the previous holder {}. \
-             Verify that the trunk contains the previous holder's work at {head}. \
-             The reservation remains active.",
+             The reservation remains active. \
+             Run `git merge-base --is-ancestor {head} {}`. \
+             If Git exits with code 0 and the replacement checkout has moved, run `cargo-berth release {id}`.",
             holder.display(),
-            reservation.actor().worktree
+            reservation.actor().worktree,
+            coordination_identity::shell_quote(trunk.short_name())
         )));
     }
     if !matches!(holder.try_exists(), Ok(false)) {
