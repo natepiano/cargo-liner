@@ -60,6 +60,13 @@ impl RunTargetKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TargetSourceKind {
+    WorkspaceRoot,
+    Member,
+    Worktree,
+}
+
 /// Where a target appears in the Source column.
 ///
 /// The label is always explicit: root-package targets and member targets
@@ -69,13 +76,6 @@ impl RunTargetKind {
 pub struct TargetSource {
     label:           String,
     pub(super) kind: TargetSourceKind,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TargetSourceKind {
-    WorkspaceRoot,
-    Member,
-    Worktree,
 }
 
 impl TargetSource {
@@ -158,16 +158,21 @@ impl BuildMode {
     }
 }
 
-/// Flatten `TargetsData` into a single render order: binaries first,
-/// then examples, then benches. Each kind section is pre-sorted by
-/// [`TargetsData::from_workspace_metadata`].
-pub fn build_target_list_from_data(data: &TargetsData) -> Vec<TargetEntry> {
-    let mut target_entries =
-        Vec::with_capacity(data.binaries.len() + data.examples.len() + data.benches.len());
-    target_entries.extend(data.binaries.iter().cloned());
-    target_entries.extend(data.examples.iter().cloned());
-    target_entries.extend(data.benches.iter().cloned());
-    target_entries
+#[derive(Clone, Copy)]
+pub enum TargetLookupContext<'a> {
+    SelectedPath,
+    RootSelection(&'a RootItem),
+}
+
+enum WorktreeTargetAggregation {
+    UseSelectedPath,
+    Aggregated(TargetsData),
+}
+
+#[derive(Clone, Copy)]
+enum TargetManifestDirectory<'a> {
+    Unavailable,
+    Directory(&'a Path),
 }
 
 /// Per-pane data for the Targets panel. Each kind list is pre-sorted by
@@ -254,13 +259,16 @@ impl TargetsData {
         let mut benches: Vec<TargetEntry> = Vec::new();
 
         for record in workspace_metadata.packages.values() {
-            let manifest_dir = record.manifest_path.as_path().parent();
-            if !include_all_members && manifest_dir != Some(selected_path) {
-                continue;
-            }
-            let Some(manifest_dir) = manifest_dir else {
+            let directory = record.manifest_path.as_path().parent().map_or(
+                TargetManifestDirectory::Unavailable,
+                TargetManifestDirectory::Directory,
+            );
+            let TargetManifestDirectory::Directory(manifest_dir) = directory else {
                 continue;
             };
+            if !include_all_members && manifest_dir != selected_path {
+                continue;
+            }
             let package_path = AbsolutePath::from(manifest_dir);
             let source = if is_real_workspace && manifest_dir == checkout_root {
                 TargetSource::workspace_root(record.name.clone())
@@ -283,11 +291,8 @@ impl TargetsData {
                     });
                 }
                 if target.kinds.contains(&TargetKind::Example) {
-                    let category = example_category(
-                        Some(manifest_dir),
-                        target.src_path.as_path(),
-                        &target.name,
-                    );
+                    let category =
+                        example_category(directory, target.src_path.as_path(), &target.name);
                     let display_name = if category.is_empty() {
                         target.name.clone()
                     } else {
@@ -331,6 +336,18 @@ impl TargetsData {
     }
 }
 
+/// Flatten `TargetsData` into a single render order: binaries first,
+/// then examples, then benches. Each kind section is pre-sorted by
+/// [`TargetsData::from_workspace_metadata`].
+pub fn build_target_list_from_data(data: &TargetsData) -> Vec<TargetEntry> {
+    let mut target_entries =
+        Vec::with_capacity(data.binaries.len() + data.examples.len() + data.benches.len());
+    target_entries.extend(data.binaries.iter().cloned());
+    target_entries.extend(data.examples.iter().cloned());
+    target_entries.extend(data.benches.iter().cloned());
+    target_entries
+}
+
 /// Look up the workspace that covers `abs_path` and aggregate its
 /// runnable targets. Returns `TargetsData::default()` when no
 /// metadata covers the path yet, so callers render an empty pane
@@ -339,23 +356,23 @@ impl TargetsData {
 pub fn lookup_targets_data(
     app: &App,
     abs_path: &AbsolutePath,
-    worktree_item: Option<&RootItem>,
+    context: TargetLookupContext<'_>,
 ) -> TargetsData {
-    if let Some(data) = lookup_worktree_group_targets(app, worktree_item) {
-        return data;
+    match lookup_worktree_group_targets(app, context) {
+        WorktreeTargetAggregation::UseSelectedPath => lookup_targets_data_for_path(app, abs_path),
+        WorktreeTargetAggregation::Aggregated(data) => data,
     }
-    lookup_targets_data_for_path(app, abs_path)
 }
 
 fn lookup_worktree_group_targets(
     app: &App,
-    worktree_item: Option<&RootItem>,
-) -> Option<TargetsData> {
-    let RootItem::Worktrees(worktree_group) = worktree_item? else {
-        return None;
+    context: TargetLookupContext<'_>,
+) -> WorktreeTargetAggregation {
+    let TargetLookupContext::RootSelection(RootItem::Worktrees(worktree_group)) = context else {
+        return WorktreeTargetAggregation::UseSelectedPath;
     };
     if !worktree_group.renders_as_group() {
-        return None;
+        return WorktreeTargetAggregation::UseSelectedPath;
     }
 
     let mut targets_data = TargetsData::default();
@@ -375,7 +392,7 @@ fn lookup_worktree_group_targets(
         targets_data.append(targets);
     }
     targets_data.sort_entries();
-    Some(targets_data)
+    WorktreeTargetAggregation::Aggregated(targets_data)
 }
 
 fn lookup_targets_data_for_path(app: &App, abs_path: &AbsolutePath) -> TargetsData {
@@ -415,9 +432,17 @@ fn compare_example_name(a: &TargetEntry, b: &TargetEntry) -> Ordering {
 /// `examples/<name>/main.rs` example after its directory, so the
 /// directory and the target name match. Treat that as root-level to
 /// avoid a `<name>/<name>` display.
-fn example_category(manifest_dir: Option<&Path>, src_path: &Path, target_name: &str) -> String {
-    manifest_dir
-        .and_then(|dir| src_path.strip_prefix(dir).ok())
+fn example_category(
+    directory: TargetManifestDirectory<'_>,
+    src_path: &Path,
+    target_name: &str,
+) -> String {
+    let TargetManifestDirectory::Directory(dir) = directory else {
+        return String::new();
+    };
+    src_path
+        .strip_prefix(dir)
+        .ok()
         .and_then(|rel| {
             let parts: Vec<_> = rel
                 .components()

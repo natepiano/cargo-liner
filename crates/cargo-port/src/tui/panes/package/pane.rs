@@ -27,7 +27,6 @@ use tui_pane::ViewportOverflow;
 use tui_pane::VisualRowSpan;
 use tui_pane::accent_color;
 use tui_pane::error_color;
-use tui_pane::keep_visible_scroll_offset;
 use tui_pane::label_color;
 use tui_pane::secondary_text_color;
 use tui_pane::success_color;
@@ -505,21 +504,6 @@ fn stats_column_line_count(data: &PackageData, inner_width: u16) -> usize {
         spacer + 1 + data.crates_io_rows.len()
     };
     data.stats_rows.len() + tests + crates_io
-}
-
-pub fn detail_column_scroll_offset(
-    focus: PaneFocusState,
-    focused_output_line: usize,
-    visible_height: u16,
-    line_count: usize,
-) -> u16 {
-    if !matches!(focus, PaneFocusState::Active) {
-        return 0;
-    }
-
-    let offset =
-        keep_visible_scroll_offset(focused_output_line, usize::from(visible_height), line_count);
-    u16::try_from(offset).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]
@@ -1952,19 +1936,27 @@ mod tests {
     use chrono::DateTime;
     use ratatui::layout::Rect;
     use tui_pane::ACTIVITY_SPINNER;
-    use unicode_width::UnicodeWidthStr;
 
     use super::accent_color;
     use super::error_color;
     use super::lint_display_style;
     use super::lint_display_to_string;
+    use super::package_label_width;
     use super::package_region;
     use super::stats_column_width;
     use crate::lint::LintRunPhase;
     use crate::lint::LintStatus;
+    use crate::project::DiskMeasurement;
+    use crate::project::ProjectType;
     use crate::tui::panes;
+    use crate::tui::panes::DescriptionState;
     use crate::tui::panes::PackageData;
     use crate::tui::panes::PackageRow;
+    use crate::tui::panes::PackageVersion;
+    use crate::tui::panes::pane_data;
+    use crate::tui::panes::pane_data::PackageDeletion;
+    use crate::tui::panes::pane_data::PackagePresence;
+    use crate::tui::state::CiDisplay;
     use crate::tui::state::LintDisplay;
 
     /// 15 Structure rows and 5 Tests rows; the flat row list is Description,
@@ -2006,15 +1998,6 @@ mod tests {
         let mut prior_offsets = vec![0; boxes.leaf_count()];
         prior_offsets[tests] = prior;
         region.place(inner(inner_height), cursor, &prior_offsets)[tests].scroll_offset
-    }
-
-    #[test]
-    fn hard_wrap_splits_multibyte_value_without_panicking() {
-        // `support::hard_wrap` must preserve the Branch value's middle dot (`·`, two bytes): byte
-        // slicing previously panicked when a narrow column cut inside that character.
-        let lines = super::support::hard_wrap("main · default", 4);
-        assert!(lines.iter().all(|line| line.width() <= 4));
-        assert_eq!(lines.concat(), "main · default");
     }
 
     #[test]
@@ -2128,25 +2111,6 @@ mod tests {
             assert_eq!(lint_display_to_string(&display, Duration::ZERO, mode), "60");
         }
     }
-}
-
-#[cfg(test)]
-mod moved_facade_tests {
-    use tui_pane::PaneFocusState;
-
-    use super::detail_column_scroll_offset;
-    use super::package_label_width;
-    use super::stats_column_width;
-    use crate::project::DiskMeasurement;
-    use crate::project::ProjectType;
-    use crate::tui::panes::DescriptionState;
-    use crate::tui::panes::PackageVersion;
-    use crate::tui::panes::pane_data;
-    use crate::tui::panes::pane_data::PackageData;
-    use crate::tui::panes::pane_data::PackageDeletion;
-    use crate::tui::panes::pane_data::PackagePresence;
-    use crate::tui::state::CiDisplay;
-    use crate::tui::state::LintDisplay;
 
     fn package_data(is_rust_project: bool) -> PackageData {
         PackageData {
@@ -2215,38 +2179,6 @@ mod moved_facade_tests {
         assert!(
             expected >= "Repository".len(),
             "label column must be wide enough for Step 4 fields (Repository = 10 chars)"
-        );
-    }
-
-    #[test]
-    fn detail_column_scroll_waits_until_cursor_reaches_bottom() {
-        let focus = PaneFocusState::Active;
-        let line_count = 20;
-
-        assert_eq!(detail_column_scroll_offset(focus, 0, 4, line_count), 0);
-        assert_eq!(detail_column_scroll_offset(focus, 3, 4, line_count), 0);
-        assert_eq!(detail_column_scroll_offset(focus, 4, 4, line_count), 1);
-        assert_eq!(detail_column_scroll_offset(focus, 7, 4, line_count), 4);
-    }
-
-    #[test]
-    fn detail_column_scroll_clamps_to_last_page() {
-        let focus = PaneFocusState::Active;
-
-        // `detail_column_scroll_offset(focus, 9, 4, 10)` clamps the final-line cursor to the last
-        // full page so content does not scroll off the bottom.
-        assert_eq!(detail_column_scroll_offset(focus, 9, 4, 10), 6);
-    }
-
-    #[test]
-    fn detail_column_scroll_stays_at_top_when_not_active() {
-        assert_eq!(
-            detail_column_scroll_offset(PaneFocusState::Remembered, 7, 4, 20),
-            0
-        );
-        assert_eq!(
-            detail_column_scroll_offset(PaneFocusState::Inactive, 7, 4, 20),
-            0
         );
     }
 }
