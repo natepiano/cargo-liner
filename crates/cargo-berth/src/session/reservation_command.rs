@@ -120,7 +120,7 @@ pub(crate) fn select_owned_reservation(
     if holder_id != reservation.actor().worktree
         || holder.common_git_directory() != context.common_git_directory()
     {
-        return Err(Box::new(OutputEnvelope::invalid_input(
+        return Err(Box::new(OutputEnvelope::invalid_with_recovery(
             verb,
             &holder_changed(reservation_id, holder.repository_root()),
         )));
@@ -131,7 +131,7 @@ pub(crate) fn select_owned_reservation(
         identity: SessionReservationIdentity::new(reservation.actor().run, reservation_id),
     };
     COMMAND_RESERVATION.set(command).map_err(|_| {
-        Box::new(OutputEnvelope::invalid_input(
+        Box::new(OutputEnvelope::invalid_with_recovery(
             verb,
             &already_selected(reservation_id, holder.repository_root()),
         ))
@@ -140,14 +140,14 @@ pub(crate) fn select_owned_reservation(
 
 fn holder_changed(id: ReservationId, root: &Path) -> String {
     format!(
-        "The holder identity for reservation {id} changed at {}.",
+        "The holder identity for reservation {id} changed at {}. Run `cargo-berth board --json` to verify the holder.",
         root.display()
     )
 }
 
 fn already_selected(id: ReservationId, root: &Path) -> String {
     format!(
-        "Cannot select reservation {id} at {}. This command already selected a reservation.",
+        "Cannot select reservation {id} at {}. This command already selected a reservation. Run `cargo-berth board --json` to select one reservation per command.",
         root.display()
     )
 }
@@ -164,12 +164,14 @@ mod tests {
         let root = Path::new("/holder");
         assert_eq!(
             super::holder_changed(id, root),
-            format!("The holder identity for reservation {id} changed at /holder.")
+            format!(
+                "The holder identity for reservation {id} changed at /holder. Run `cargo-berth board --json` to verify the holder."
+            )
         );
         assert_eq!(
             super::already_selected(id, root),
             format!(
-                "Cannot select reservation {id} at /holder. This command already selected a reservation."
+                "Cannot select reservation {id} at /holder. This command already selected a reservation. Run `cargo-berth board --json` to select one reservation per command."
             )
         );
     }

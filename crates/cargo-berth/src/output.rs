@@ -145,8 +145,6 @@ const LEDGER_LOCK_DEADLINE_CONDITION: &str = "cargo-berth exhausted its ledger-l
 /// The summary a drift response states when it could not settle which reservation to compare.
 const DRIFT_SELECTION_SUMMARY: &str =
     "cargo-berth could not select or validate the drift reservation.";
-/// The command a rejected drift selection tells the reader to run by hand.
-const DRIFT_SELECTION_RECOVERY: &str = "Run `cargo-berth drift --reservation <id> --json` by hand.";
 /// The command an unreadable board ledger tells the reader to run once it is repaired.
 const BOARD_LEDGER_RECOVERY: &str =
     "Run `cargo-berth board --json` again after repairing the ledger.";
@@ -2535,9 +2533,11 @@ impl OutputEnvelope {
 
     /// Refuse a claim whose selected reservation already declares every requested scope.
     pub(crate) fn claim_scopes_already_held(id: ReservationId) -> Self {
-        let mut output = Self::invalid_input(
+        let mut output = Self::invalid_with_recovery(
             CommandVerb::Claim,
-            &format!("Reservation {id} already holds every requested scope. No scope was added."),
+            &format!(
+                "Reservation {id} already holds every requested scope. No scope was added. Run `cargo-berth board --reservation {id} --json` to check its scopes."
+            ),
         );
         output.status = OutputStatus::ScopeAcquisitionRefused;
         output.reservations = vec![id];
@@ -2875,7 +2875,10 @@ impl OutputEnvelope {
     }
 
     /// Build a claim rejection naming each live edge the sequence answer contradicts.
-    pub(crate) fn claim_contradicts_live_ordering(contradicted: Vec<ContradictedOrdering>) -> Self {
+    pub(crate) fn claim_contradicts_live_ordering(
+        contradicted: Vec<ContradictedOrdering>,
+        command: &str,
+    ) -> Self {
         let mut blocked_by = Vec::<ReservationId>::new();
         for contradicted_ordering in &contradicted {
             if !blocked_by.contains(&contradicted_ordering.reservation_id) {
@@ -2895,7 +2898,7 @@ impl OutputEnvelope {
             .collect::<Vec<_>>()
             .join("; ");
         let message = format!(
-            "This answer orders the opposite way to a live ordering edge this run already recorded in this worktree: {edges}. Re-run the claim with --replace to overturn the earlier order."
+            "This answer orders the opposite way to a live ordering edge this run already recorded in this worktree: {edges}. To replace the earlier order, run `{command}`."
         );
         let presentation = engine_result_presentation(&message, &message);
         Self {
@@ -3120,7 +3123,7 @@ impl OutputEnvelope {
             .iter()
             .map(|conflict| conflict.reservation_id)
             .collect();
-        let message = blocked_message(&conflicts);
+        let message = blocked_message(&conflicts, approver.as_ref());
         let refusal_detail = blocked_claim_refusal_detail(&conflicts, approver.as_ref());
         let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
         Self {
@@ -3313,7 +3316,7 @@ impl OutputEnvelope {
             .iter()
             .map(|conflict| conflict.reservation_id)
             .collect();
-        let message = blocked_message(&conflicts);
+        let message = blocked_message(&conflicts, approver.as_ref());
         let refusal_detail = blocked_edit_refusal_detail(&scopes, &conflicts, approver.as_ref());
         let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
         Self {
@@ -4581,7 +4584,10 @@ const fn default_answer_preface(default_answer: DefaultAnswer) -> &'static str {
     }
 }
 
-fn blocked_message(conflicts: &[ReservationConflict]) -> String {
+fn blocked_message(
+    conflicts: &[ReservationConflict],
+    approver: Option<&OverlapApprover>,
+) -> String {
     let mut message = overlap_holder_description(conflicts);
     match first_touch_disposition_description(conflicts) {
         FirstTouchHolderRecoveryDescription::NotApplicable => {},
@@ -4590,6 +4596,11 @@ fn blocked_message(conflicts: &[ReservationConflict]) -> String {
             message.push_str(&disposition);
         },
     }
+    let _ = write!(
+        message,
+        " Run `cargo-berth board --json` to inspect the holders.\n\n{}",
+        blocked_edit_answer_guidance(conflicts, approver)
+    );
     message
 }
 
@@ -4831,11 +4842,9 @@ fn drift_presentation(condition: &HookFacingCondition<'_>) -> EnvelopePresentati
             ),
         )
         .into(),
-        HookFacingCondition::InvalidInput { diagnostic } => presentation::engine_message_block(
-            DRIFT_SELECTION_SUMMARY,
-            &format!("{diagnostic} {DRIFT_SELECTION_RECOVERY}"),
-        )
-        .into(),
+        HookFacingCondition::InvalidInput { diagnostic } => {
+            presentation::engine_message_block(DRIFT_SELECTION_SUMMARY, diagnostic).into()
+        },
     }
 }
 
@@ -5317,7 +5326,7 @@ fn drift_effect_message(report: &DriftReport) -> String {
                 } => {
                     let _ = write!(
                         message,
-                        "Reservation {reservation_id} could not widen to {} because foreign reservation(s) {} acquired an edit-blocking overlap. Stop and resolve the collision.",
+                        "Reservation {reservation_id} could not widen to {} because foreign reservation(s) {} acquired an edit-blocking overlap. Stop and resolve the collision. Run `cargo-berth board --json` to identify the holders. Run `cargo-berth drift --reservation {reservation_id}` after resolution.",
                         paths
                             .as_slice()
                             .iter()
@@ -5606,7 +5615,7 @@ fn drift_path_attribution_message(attribution: &DriftPathAttributionOutcome) -> 
             protection,
         } => {
             let incursion = format!(
-                "Post-write detection found changed paths {} inside foreign reservations {}. The write already happened; stop and resolve the incursion before making more changes.",
+                "Post-write detection found changed paths {} inside foreign reservations {}. The write already happened; stop and resolve the incursion before making more changes. Run `cargo-berth board --json` to identify the affected reservations.",
                 paths
                     .as_slice()
                     .iter()

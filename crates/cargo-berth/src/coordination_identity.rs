@@ -158,6 +158,25 @@ impl RecoveryCommandLine {
             .unwrap_or_else(|| OsString::from("cargo-berth"))
     }
 
+    /// ClaimArguments encodes values that start with a dash as --flag=value.
+    pub(crate) fn claim_with_replacement(
+        &self,
+        replacement: crate::answer::OrderingReplacement,
+    ) -> String {
+        let mut command = self.clone();
+        match replacement {
+            crate::answer::OrderingReplacement::Replace => {
+                command.arguments.push("--replace".into())
+            },
+            crate::answer::OrderingReplacement::Keep => {
+                command.arguments.retain(|argument| argument != "--replace")
+            },
+        }
+        command
+            .render()
+            .unwrap_or_else(|| "cargo-berth claim --help".to_owned())
+    }
+
     pub(crate) fn render(&self) -> Option<String> {
         self.runnable_arguments().ok().map(|argv| argv.render())
     }

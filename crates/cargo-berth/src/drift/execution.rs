@@ -198,7 +198,7 @@ pub(crate) fn execute(
             &error.diagnostic(repository.context().repository_root()),
         ),
         Err(DriftExecutionError::PostWriteClaimRejected(rejection)) => {
-            OutputEnvelope::invalid_input(
+            OutputEnvelope::invalid_with_recovery(
                 CommandVerb::Drift,
                 &rejection.diagnostic(repository.context().repository_root()),
             )
@@ -892,7 +892,21 @@ impl Display for DriftExecutionError {
 
 impl PostWriteClaimRejection {
     fn diagnostic(&self, root: &Path) -> String {
-        format!("Cannot claim after the write in {}: {self}", root.display())
+        let action = match self {
+            Self::InvalidDeclaredScopes(_) | Self::MissingChangedPath => {
+                "Run `git status --short` to check the changed paths."
+            },
+            Self::ReservationLimitReached(_) => {
+                "Run `cargo-berth board --json` to find finished reservations to release."
+            },
+            Self::EnrollmentDisappeared(_) => {
+                "Restore the configuration. Run `cargo-berth board --json` to verify enrollment."
+            },
+        };
+        format!(
+            "Cannot claim after the write in {}: {self}. {action}",
+            root.display()
+        )
     }
 }
 

@@ -33,6 +33,7 @@ use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ClaimSequenceBinding;
 use crate::answer::ConflictAuthorization;
 use crate::answer::ContradictedOrdering;
+use crate::answer::OrderingReplacement;
 use crate::answer::OverlapApprover;
 use crate::answer::OverlapAuthorizationRequest;
 use crate::answer::PermissiveOverlapAuthorizationRequest;
@@ -199,6 +200,7 @@ pub(crate) fn execute(
         acquire(claim_request, recovery_command_line, &mut capacity_recovery),
         reservation_selection,
         &answer_recovery,
+        recovery_command_line,
         &invocation_directory,
     ));
     capacity_recovery.into_output(output)
@@ -209,6 +211,7 @@ fn claim_acquisition_output(
     outcome: Result<Enrollment<ClaimExecution>, ClaimError>,
     reservation_selection: ClaimReservationSelection,
     answer_recovery: &ClaimRecoveryCommand,
+    recovery_command_line: &RecoveryCommandLine,
     directory: &Path,
 ) -> OutputEnvelope {
     match outcome {
@@ -256,32 +259,37 @@ fn claim_acquisition_output(
             )
         },
         Ok(Enrollment::Enrolled(ClaimExecution::AnsweredWithoutOverlap(blockers))) => {
-            OutputEnvelope::invalid_input(
+            OutputEnvelope::invalid_with_recovery(
                 CommandVerb::Claim,
                 &format!(
-                    "No foreign reservation overlaps the requested paths, so the overlap answer naming {} has nothing to authorize. Claim the same paths again with no overlap answer.",
-                    named_reservations(&blockers)
+                    "No foreign reservation overlaps the requested paths, so the overlap answer naming {} has nothing to authorize. Run `{}` without the overlap answer.",
+                    named_reservations(&blockers),
+                    answer_recovery.leading_arguments().join(" ")
                 ),
             )
         },
         Ok(Enrollment::Enrolled(ClaimExecution::ContradictsLiveOrdering(contradicted))) => {
-            OutputEnvelope::claim_contradicts_live_ordering(contradicted)
+            OutputEnvelope::claim_contradicts_live_ordering(
+                contradicted,
+                &recovery_command_line.claim_with_replacement(OrderingReplacement::Replace),
+            )
         },
         Ok(Enrollment::Enrolled(ClaimExecution::OrderingCycle(cycle))) => {
             OutputEnvelope::ordering_cycle_refused(CommandVerb::Claim, &cycle)
         },
         Ok(Enrollment::Enrolled(ClaimExecution::NothingToReplace(blockers))) => {
-            OutputEnvelope::invalid_input(
+            OutputEnvelope::invalid_with_recovery(
                 CommandVerb::Claim,
                 &format!(
-                    "--replace found no live ordering edge between {} and {} that points the other way, so it has nothing to replace. Claim the same paths again without --replace.",
+                    "--replace found no live ordering edge between {} and {} that points the other way, so it has nothing to replace. Run `{}` without --replace.",
                     named_reservations(&blockers),
                     match reservation_selection {
                         ClaimReservationSelection::NewReservation =>
                             "an earlier reservation of this run in this worktree".to_owned(),
                         ClaimReservationSelection::Existing(id) =>
                             format!("selected reservation {id}"),
-                    }
+                    },
+                    recovery_command_line.claim_with_replacement(OrderingReplacement::Keep)
                 ),
             )
         },
