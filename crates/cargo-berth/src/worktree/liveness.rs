@@ -380,25 +380,27 @@ impl WorktreeRegistry {
         observation(WorktreeLiveness::Orphaned, WorktreeHead::Unavailable)
     }
 
-    /// Check whether a different worktree identity now owns the same Git registration.
-    pub(crate) fn proves_holder_registration_replaced(
+    /// Find a different checkout at the recorded holder path.
+    pub(crate) fn replacement_at_holder_path(
         &self,
         common_git_directory: &Path,
         reservation: &Reservation,
-    ) -> bool {
-        self.registrations.iter().any(|registration| {
-            registration.root == reservation.worktree_root().as_ref()
-                && matches!(
-                    &registration.location,
-                    RegisteredWorktreeLocation::Discovered {
-                        context,
-                        identity: RegisteredWorktreeIdentity::Resolved(identity),
-                        backlink: RegisteredWorktreeBacklink::Matches,
-                    } if context.common_git_directory() == common_git_directory
-                        && context.administrative_locator() == reservation.worktree_locator()
-                        && *identity != reservation.actor().worktree
-                )
-        })
+    ) -> Option<(WorktreeId, &WorktreeContext)> {
+        self.registrations
+            .iter()
+            .find_map(|registration| match &registration.location {
+                RegisteredWorktreeLocation::Discovered {
+                    context,
+                    identity: RegisteredWorktreeIdentity::Resolved(identity),
+                    backlink: RegisteredWorktreeBacklink::Matches,
+                } if registration.root == reservation.worktree_root().as_ref()
+                    && context.common_git_directory() == common_git_directory
+                    && *identity != reservation.actor().worktree =>
+                {
+                    Some((*identity, context))
+                },
+                _ => None,
+            })
     }
 
     /// Discover contexts whose administrative directories are eligible for marker sweeping.

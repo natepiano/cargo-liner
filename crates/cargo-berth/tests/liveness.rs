@@ -2524,6 +2524,34 @@ fn release_ignores_a_detached_build_among_153_registrations() {
 }
 
 #[test]
+fn release_names_the_replacement_checkout_and_recorded_holder() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    let old = worktree_identity_and_marker_run(&history.holder).0;
+    let history = remove_clean_holder(root);
+    GIT.add_worktree_without_hooks(root, &history.holder, "replacement", "HEAD");
+    let admin = linked_worktree_administrative_directory(&history.holder);
+    let replacement = "00000000-0000-7000-8000-000000000123";
+    fs::write(admin.join("cargo-berth-worktree-id"), replacement).expect("write the identity");
+
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_eq!(release.status.code(), Some(5));
+    let envelope = json_output(&release);
+    assert_eq!(envelope["status"], "invalid_input");
+    let message = envelope["message"].as_str().expect("release message");
+    for detail in [
+        "replacement checkout",
+        history.holder.to_str().expect("holder path"),
+        replacement,
+        &old,
+        "Verify",
+    ] {
+        assert!(message.contains(detail), "{message}");
+    }
+}
+
+#[test]
 fn release_blocks_a_missing_identity_at_the_holder_path() {
     let repository = CLEAN_MERGED_HOLDER.instantiate();
     let root = repository.path();
