@@ -476,6 +476,49 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_enrollments_leave_no_merge_sessions_or_pair_history() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = directory.path().join("linked");
+        fixture.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "lane",
+            linked.to_str().ok_or("linked path is not UTF-8")?,
+        ])?;
+        fixture.git(&["switch", "-c", "topic"])?;
+        fixture.write("topic.txt", "topic")?;
+        fixture.commit("topic")?;
+        std::fs::write(linked.join("lane.txt"), "lane")?;
+        crate::ledger::Ledger::initialize(fixture.root())?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let trunk = crate::ledger::IntegrationTarget::from_branch_argument("main")?;
+        let work = crate::test_work::WorkCounter::start();
+        let report = crate::worktree::enroll_worktrees(&snapshot, &trunk)?;
+        let reads = work.finish().history_reads;
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.enrolled.len(), 2);
+        assert_eq!(report.overlaps, Vec::new());
+        assert!(
+            snapshot
+                .merge_sessions
+                .lock()
+                .map_err(|_| "merge sessions")?
+                .is_empty()
+        );
+        assert!(
+            snapshot
+                .trunk_ancestry
+                .lock()
+                .map_err(|_| "ancestry")?
+                .is_empty()
+        );
+        assert_eq!(reads, 0, "the merge base already establishes ancestry");
+        Ok(())
+    }
+
+    #[test]
     fn check_trunk_ancestry_is_read_once_for_distinct_heads() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
         let first = fixture.phase_start_head.clone();

@@ -1,6 +1,7 @@
 //! Enrollment of existing work into the shared reservation journal.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fmt::Display;
 use std::path::Path;
 use std::path::PathBuf;
@@ -50,6 +51,7 @@ use crate::ledger::TargetSelectionRequest;
 use crate::ledger::TransactionValidation;
 use crate::ledger::WorktreeContext;
 use crate::reservation::ActingHeadContainment;
+use crate::reservation::ReservationFacts;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
@@ -143,6 +145,24 @@ struct EnrollmentFootprint {
     working_tree:  WorkingTreeFingerprint,
 }
 
+impl EnrollmentFootprint {
+    fn containment(
+        &self,
+        reservations: &ReservationFacts,
+        repository_trunk: &IntegrationTarget,
+    ) -> ActingHeadContainment {
+        ActingHeadContainment::observe_at_head(
+            reservations,
+            &RepositorySnapshot::new(self.context.clone()),
+            &self.context,
+            self.worktree_id,
+            &self.target.target,
+            repository_trunk,
+            &self.head,
+        )
+    }
+}
+
 /// Claim history permanently excludes a worktree from automatic acquisition.
 #[derive(Clone, Copy)]
 enum ReservationHistory {
@@ -169,14 +189,14 @@ enum EnrollmentRejection {
 }
 
 /// Paths both worktrees would still contribute to one another's current HEAD.
-struct MutualWorkRemainder {
-    candidate_paths: Vec<ReservationScopePath>,
-    holder_paths:    Vec<ReservationScopePath>,
+struct MutualWorkRemainder<'paths> {
+    candidate_paths: &'paths [ReservationScopePath],
+    holder_paths:    &'paths [ReservationScopePath],
 }
 
-impl MutualWorkRemainder {
+impl MutualWorkRemainder<'_> {
     fn contains(&self, scope: &ReservationScope, path_case: PathCase) -> bool {
-        [&self.candidate_paths, &self.holder_paths]
+        [self.candidate_paths, self.holder_paths]
             .iter()
             .all(|paths| {
                 paths.iter().any(|path| {
@@ -257,21 +277,25 @@ pub(crate) fn enroll_worktrees(
             },
         }
     }
-    for candidate in &footprints {
-        if matches!(
-            reservation_history(&events, candidate.worktree_id),
-            ReservationHistory::AlreadyReserved
-        ) {
-            continue;
-        }
-        match enroll_candidate(
-            &ledger,
-            snapshot,
-            candidate,
-            &footprints,
-            path_case,
-            repository_trunk,
-        ) {
+    let candidates = footprints
+        .iter()
+        .filter(|candidate| {
+            matches!(
+                reservation_history(&events, candidate.worktree_id),
+                ReservationHistory::NeverReserved
+            )
+        })
+        .collect::<Vec<_>>();
+    let comparisons = EnrollmentComparisons::observe(&footprints, &candidates);
+    for candidate in candidates {
+        let remainders = match comparisons.mutual_remainders(candidate, &footprints) {
+            Ok(remainders) => remainders,
+            Err(error) => {
+                report.failures.push(error);
+                continue;
+            },
+        };
+        match enroll_candidate(&ledger, candidate, &remainders, path_case, repository_trunk) {
             Ok(EnrollmentOutcome::Enrolled(enrolled)) => report.enrolled.push(enrolled),
             Ok(EnrollmentOutcome::AlreadyReserved) => {},
             Err(error) => report.failures.push(error),
@@ -360,15 +384,19 @@ fn observe_target_footprint(
     } = footprint_target;
     check_enrollment_operation(&context)?;
     let merge_base = observe_merge_base(root, &trunk, &head)?;
-    let (committed, _) = repository
-        .unmerged_branch_paths(root, &trunk, &head)
-        .map_err(|error| {
-            failure(
-                root,
-                WorktreeEnrollmentFailureReason::GitFailure,
-                comparison_diagnostic(&trunk, &head, &error),
-            )
-        })?;
+    let committed = if merge_base == head {
+        Vec::new()
+    } else {
+        git::EnrollmentMerges::new(root)
+            .paths(&trunk, &head)
+            .map_err(|error| {
+                failure(
+                    root,
+                    WorktreeEnrollmentFailureReason::GitFailure,
+                    comparison_diagnostic(&trunk, &head, &error),
+                )
+            })?
+    };
     let working_tree =
         drift::observe_merge_working_tree(repository, root, &trunk).map_err(|error| {
             failure(
@@ -658,61 +686,108 @@ fn failure(
     }
 }
 
-fn mutual_remainders(
-    repository: &RepositorySnapshot,
-    candidate: &EnrollmentFootprint,
-    footprints: &[EnrollmentFootprint],
-) -> Result<HashMap<WorktreeId, MutualWorkRemainder>, WorktreeEnrollmentFailure> {
-    let mut remainders = HashMap::new();
-    for holder in footprints {
-        if holder.worktree_id == candidate.worktree_id {
-            continue;
-        }
-        let candidate_paths = remaining_work(repository, candidate, &holder.head)?;
-        let holder_paths =
-            remaining_work(repository, holder, &candidate.head).map_err(|mut error| {
-                error.worktree_root = candidate.context.repository_root().to_path_buf();
-                error
-            })?;
-        remainders.insert(
-            holder.worktree_id,
-            MutualWorkRemainder {
-                candidate_paths,
-                holder_paths,
-            },
-        );
-    }
-    Ok(remainders)
+type RemainingWork = Result<Vec<ReservationScopePath>, WorktreeEnrollmentFailure>;
+
+/// Keep the paths for each direction. Release each checkout's Git child before opening the next.
+struct EnrollmentComparisons {
+    paths: HashMap<(WorktreeId, GitObjectId), RemainingWork>,
 }
 
-fn remaining_work(
-    repository: &RepositorySnapshot,
-    worktree: &EnrollmentFootprint,
-    other_head: &GitObjectId,
-) -> Result<Vec<ReservationScopePath>, WorktreeEnrollmentFailure> {
-    let (mut paths, _) = repository
-        .unmerged_branch_paths(
-            worktree.context.repository_root(),
-            other_head,
-            &worktree.head,
-        )
-        .map_err(|error| {
-            failure(
-                worktree.context.repository_root(),
-                WorktreeEnrollmentFailureReason::GitFailure,
-                comparison_diagnostic(other_head, &worktree.head, &error),
-            )
-        })?;
-    paths.extend(worktree.working_tree.tracked_paths.iter().cloned());
-    paths.extend(worktree.working_tree.untracked_paths.iter().cloned());
-    Ok(paths)
+impl EnrollmentComparisons {
+    fn observe(footprints: &[EnrollmentFootprint], candidates: &[&EnrollmentFootprint]) -> Self {
+        let pending = candidates
+            .iter()
+            .map(|candidate| candidate.worktree_id)
+            .collect::<HashSet<_>>();
+        let mut paths = HashMap::new();
+        if pending.is_empty() {
+            return Self { paths };
+        }
+        for worktree in footprints {
+            let root = worktree.context.repository_root();
+            let mut merges = git::EnrollmentMerges::new(root);
+            for other in footprints {
+                if worktree.worktree_id == other.worktree_id
+                    || !(pending.contains(&worktree.worktree_id)
+                        || pending.contains(&other.worktree_id))
+                {
+                    continue;
+                }
+                paths
+                    .entry((worktree.worktree_id, other.head.clone()))
+                    .or_insert_with(|| {
+                        let mut remaining =
+                            merges.paths(&other.head, &worktree.head).map_err(|error| {
+                                failure(
+                                    root,
+                                    WorktreeEnrollmentFailureReason::GitFailure,
+                                    comparison_diagnostic(&other.head, &worktree.head, &error),
+                                )
+                            })?;
+                        remaining.extend(worktree.working_tree.tracked_paths.iter().cloned());
+                        remaining.extend(worktree.working_tree.untracked_paths.iter().cloned());
+                        Ok(remaining)
+                    });
+            }
+        }
+        Self { paths }
+    }
+
+    fn mutual_remainders(
+        &self,
+        candidate: &EnrollmentFootprint,
+        footprints: &[EnrollmentFootprint],
+    ) -> Result<HashMap<WorktreeId, MutualWorkRemainder<'_>>, WorktreeEnrollmentFailure> {
+        let mut remainders = HashMap::new();
+        for holder in footprints {
+            if holder.worktree_id == candidate.worktree_id {
+                continue;
+            }
+            let candidate_paths = self.remaining_work(candidate, &holder.head)?;
+            let holder_paths =
+                self.remaining_work(holder, &candidate.head)
+                    .map_err(|mut error| {
+                        error.worktree_root = candidate.context.repository_root().to_path_buf();
+                        error
+                    })?;
+            remainders.insert(
+                holder.worktree_id,
+                MutualWorkRemainder {
+                    candidate_paths,
+                    holder_paths,
+                },
+            );
+        }
+        Ok(remainders)
+    }
+
+    fn remaining_work(
+        &self,
+        worktree: &EnrollmentFootprint,
+        other_head: &GitObjectId,
+    ) -> Result<&[ReservationScopePath], WorktreeEnrollmentFailure> {
+        self.paths
+            .get(&(worktree.worktree_id, other_head.clone()))
+            .ok_or_else(|| {
+                failure(
+                    worktree.context.repository_root(),
+                    WorktreeEnrollmentFailureReason::GitFailure,
+                    comparison_diagnostic(
+                        other_head,
+                        &worktree.head,
+                        &"missing enrollment comparison",
+                    ),
+                )
+            })?
+            .as_deref()
+            .map_err(Clone::clone)
+    }
 }
 
 fn enroll_candidate(
     ledger: &Ledger,
-    repository: &RepositorySnapshot,
     candidate: &EnrollmentFootprint,
-    footprints: &[EnrollmentFootprint],
+    remainders: &HashMap<WorktreeId, MutualWorkRemainder<'_>>,
     path_case: PathCase,
     repository_trunk: &IntegrationTarget,
 ) -> Result<EnrollmentOutcome, WorktreeEnrollmentFailure> {
@@ -724,21 +799,15 @@ fn enroll_candidate(
             diagnostic,
         )
     };
-    let reservations = ledger
-        .read_validated_journal()
-        .map_err(|error| git_failure(error.to_string()))?
-        .into_reservations()
-        .map_err(|error| git_failure(error.to_string()))?;
-    let containment = ActingHeadContainment::observe_at_head(
-        &reservations,
-        repository,
-        &candidate.context,
-        candidate.worktree_id,
-        &candidate.target.target,
-        repository_trunk,
-        &candidate.head,
-    );
-    let remainders = mutual_remainders(repository, candidate, footprints)?;
+    // The transaction reuses this replay. Release the candidate's history and merge
+    // process before checking the other worktrees.
+    let containment = ledger
+        .with_validated_reservation_facts(|facts, _| {
+            facts
+                .map(|reservations| candidate.containment(reservations, repository_trunk))
+                .map_err(|error| git_failure(error.to_string()))
+        })
+        .map_err(|error| git_failure(error.to_string()))??;
     let worktree_root: CanonicalWorktreeRoot = root
         .to_str()
         .ok_or_else(|| git_failure("worktree root is not UTF-8".to_owned()))?
@@ -770,7 +839,7 @@ fn enroll_candidate(
                 },
             };
             let authorization =
-                enrollment_authorization(&reservations, candidate, &remainders, path_case);
+                enrollment_authorization(&reservations, candidate, remainders, path_case);
             TransactionValidation::Append(Box::new(JournalOperation::Claim {
                 reservation_id,
                 scopes: candidate.scopes.clone(),
@@ -821,7 +890,7 @@ fn enroll_candidate(
 fn enrollment_authorization(
     reservations: &RetainedReservationSet,
     candidate: &EnrollmentFootprint,
-    remainders: &HashMap<WorktreeId, MutualWorkRemainder>,
+    remainders: &HashMap<WorktreeId, MutualWorkRemainder<'_>>,
     path_case: PathCase,
 ) -> ConflictAuthorization {
     let overlaps = reservations

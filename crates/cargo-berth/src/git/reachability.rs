@@ -553,8 +553,33 @@ pub(super) struct UnmergedBranchPaths {
     pub(super) git_queries: u64,
 }
 
-// Keep the single-pair test adapter so the original no-subprocess assertion still checks
-// the same observation contract. Production queries go through RepositorySnapshot's cache.
+/// One checkout supplies all comparisons in a batch. Git checks ancestry during each merge.
+pub(crate) struct EnrollmentMerges<'root> {
+    root:    &'root Path,
+    session: BranchMergeSession,
+}
+
+impl<'root> EnrollmentMerges<'root> {
+    pub(crate) fn new(root: &'root Path) -> Self {
+        Self {
+            root,
+            session: BranchMergeSession::default(),
+        }
+    }
+
+    pub(crate) fn paths(
+        &mut self,
+        trunk: &GitObjectId,
+        head: &GitObjectId,
+    ) -> Result<Vec<ReservationScopePath>, GitError> {
+        if trunk == head {
+            return Ok(Vec::new());
+        }
+        Ok(self.session.paths(self.root, trunk, head)?.paths)
+    }
+}
+
+// Exercise the ancestry shortcut separately from the enrollment merge.
 #[cfg(test)]
 fn observe_unmerged_branch_paths(
     root: &Path,
