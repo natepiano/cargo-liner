@@ -365,7 +365,7 @@ SELF_CHECK_SCENARIOS = (
     '--blocked-invocation-self-check',
     '--concurrent-deadline-self-check', '--cpu-observation-self-check', '--reader-end-self-check',
     '--scenario-deadline-self-check', '--terminal-frame-self-check',
-    '--writer-kill-self-check', '--writer-kill-victim',
+    '--writer-kill-self-check', '--writer-kill-victim', '--writer-descriptors-self-check',
     '--ownership-pass-self-check', '--ownership-failure-self-check',
     '--ownership-timeout-self-check', '--ownership-sigkill-self-check', '--ownership-victim',
 )
@@ -2379,6 +2379,29 @@ if scenario == '--writer-kill-victim':
     _ = finish_writer_start(killed_launch)
     print('ready', flush=True)
     signal.pause()
+
+if scenario == '--writer-descriptors-self-check':
+    prepare_fixture()
+    # The caller occupies the entire mirror range before the writer starts.
+    shim = bin_directory / 'cargo'
+    occupied = 'exec ' + ' '.join(f'{fd}</dev/null' for fd in range(3, 10))
+    _ = shim.write_text(occupied + '\n' + shim.read_text())
+    # Cargo starts after publication. Inspect the registration while the shim owns it.
+    _ = (work / 'build').write_text('''printf '%s' "${CARGOTILE_CAPTURE_FALLBACK-}" > "$OBSERVED/fallback"
+for record in "$RECORDS"/"${CARGOTILE_NESTED-}".*; do
+    if [ -f "$record" ]; then printf '%s' "$CARGOTILE_NESTED" > "$OBSERVED/publisher"; fi
+done
+''')
+    launch = launch_writer('probe-descriptors', home, additional_environment=(('RECORDS', str(pids)),))
+    try:
+        assert launch.child.wait(timeout=wait_seconds) == 0
+        publisher = launch.observations / 'publisher'
+        assert publisher.exists(), 'shim does not publish: ' + (launch.observations / 'fallback').read_text()
+        assert publisher.read_text() == str(launch.child.pid)
+    finally:
+        writer_notifications[launch.observations].close()
+    cancel_scenario_deadline()
+    sys.exit(0)
 
 if scenario == '--writer-kill-self-check':
     assert_killed_scenario_ends_writer_group()
