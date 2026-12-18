@@ -3583,6 +3583,95 @@ fn explicit_release_retains_reserved_dirt_despite_a_discovered_historical_witnes
     assert_eq!(journal_operation_count(root, "release"), 0);
 }
 
+fn released_tip_on_advanced_trunk() -> RewrittenReservationFixture {
+    let fixture =
+        rewritten_reservation_fixture(TargetRewrite::Different, ReservationCompletion::Released);
+    git(
+        fixture.repository.path(),
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "-s",
+            "ours",
+            "--no-edit",
+            &fixture.protected_tip,
+        ],
+    );
+    fixture
+}
+
+#[test]
+fn released_tip_on_advanced_trunk_appends_nothing() {
+    let fixture = released_tip_on_advanced_trunk();
+    let root = fixture.repository.path();
+    let journal = root.join(JOURNAL_PATH);
+    let before = fs::read(&journal).expect("journal should read");
+    let board = board_data(root);
+    let snapshot = board_reservation_snapshot(&board, &fixture.reservation_id);
+    assert_eq!(snapshot["lifecycle"]["stage"], "released");
+    assert_eq!(
+        snapshot["integration_evidence"]["status"]["proof"],
+        "protected_tip_ancestor"
+    );
+    let after = fs::read(&journal).expect("journal should read");
+    assert_eq!(after.len(), before.len());
+    assert_eq!(after, before);
+}
+
+#[test]
+fn released_tip_rewrite_uses_the_stored_proving_trunk() {
+    let fixture = released_tip_on_advanced_trunk();
+    let root = fixture.repository.path();
+    let before = journal_operation_count(root, "evidence_revalidated");
+    board_data(root);
+
+    // Replace the merge with another descendant of the stored proof.
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--amend",
+            "-m",
+            "replacement merge",
+        ],
+    );
+    let board = board_data(root);
+    let snapshot = board_reservation_snapshot(&board, &fixture.reservation_id);
+    assert_eq!(
+        snapshot["integration_evidence"]["status"]["proof"],
+        "protected_tip_ancestor"
+    );
+    assert_eq!(
+        journal_operation_count(root, "evidence_revalidated"),
+        before
+    );
+
+    // Remove the stored proof as well. The original target contains different work.
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "update-ref",
+            "HEAD",
+            &fixture.target,
+        ],
+    );
+    let rewritten = board_data(root);
+    let snapshot = board_reservation_snapshot(&rewritten, &fixture.reservation_id);
+    assert_eq!(
+        snapshot["integration_evidence"]["status"]["status"],
+        "trunk_rewritten"
+    );
+    assert_eq!(
+        journal_operation_count(root, "evidence_revalidated"),
+        before + 1
+    );
+}
+
 #[test]
 fn explicit_release_preserves_historical_evidence_for_an_integrated_disposition() {
     let mut fixture =

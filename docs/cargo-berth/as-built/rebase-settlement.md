@@ -8,6 +8,12 @@ A checkpointed (`Outstanding`) reservation protects a phase interval `phase_star
 
 Reconciliation judges each reservation at its judged branch: its recorded integration target, or the repository trunk when that target ref is missing. For a lane targeting an integration branch, reaching that branch is final: settlement releases the lane there once the branch has a cover, a reservation held in that branch's checkout against the branch's own target. Until then the lane stays outstanding. The retained field name `trunk_oid` denotes the judged branch's commit in this context. That commit comes from `IntegrationProofRef` (`src/git/refs/mod.rs`) through `reservation::current_trunk`: the branch's upstream commit when an upstream is configured (`Upstream`), else the local branch (`LocalOnly`). A configured upstream that cannot be read is unavailable evidence, never the local branch, so a local merge that is not pushed stays `not_integrated`. The holder checkout is observed once per worktree and target, and each reservation's merge extent is its share of that observation ([parallel-phases.md](parallel-phases.md)), so a change unique to the integration branch does not enter the lane's extent.
 
+For a released reservation, reconciliation checks the current tip but can keep an earlier `trunk_oid` in the journal.
+It skips `EvidenceRevalidated` only when both proofs are `ProtectedTipAncestor` with the same witness and only `trunk_oid` changes.
+Git must confirm that the current tip descends from the stored proving commit.
+A later rewrite uses that stored commit for comparison.
+Retention maintenance, outstanding settlement and explicit release continue as before.
+
 ### Settlement
 
 `build_plan` runs `complete_reconciliation_plan` (`src/reconcile.rs`) on every reconciliation: `board`, `check`, the post-Bash drift hook, the prepared gate, and the leading reconcile inside `release`. After merge extents are derived, `judge_live_integration` has judged each outstanding snapshot against its extent, and evidence is planned, `append_settlement_operations` walks every `Outstanding` reservation and asks `settlement_selection`:

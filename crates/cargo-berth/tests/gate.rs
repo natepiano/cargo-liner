@@ -3261,15 +3261,20 @@ fn trunk_gate_remembers_first_target_landing_after_target_revalidation() {
     );
 
     assert_ne!(first_landing, second_landing);
-    assert_success(&repository.run(repository.root(), &["board", "--json"]));
-    assert!(
-        repository.journal().iter().any(|event| {
-            event["op"] == "evidence_revalidated"
-                && event["reservation_id"] == predecessor_id
-                && event["status"]["trunk_oid"] == second_landing
-        }),
-        "A must revalidate at I2 after I1 reaches main"
+    assert_eq!(
+        repository.git_stdout(repository.root(), &["rev-parse", "integration"]),
+        second_landing
     );
+    assert_success(&repository.run(repository.root(), &["board", "--json"]));
+    let journal = repository.journal();
+    let evidence = journal
+        .iter()
+        .rfind(|event| {
+            event["op"] == "evidence_revalidated" && event["reservation_id"] == predecessor_id
+        })
+        .expect("the predecessor should have an integration proof");
+    assert_eq!(evidence["status"]["proof"], "protected_tip_ancestor");
+    assert_eq!(evidence["status"]["trunk_oid"], first_landing);
 
     assert!(!GIT.succeeds(
         repository.root(),

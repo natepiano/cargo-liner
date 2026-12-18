@@ -440,19 +440,19 @@ enum IntegrationProofStanding {
 /// `settlement_selection` releasing as `ReleaseDisposition::Integrated` rather than retaining a
 /// rewritten-integration witness the repository no longer needs.
 fn reanchored_proof(
-    materialized: IntegrationEvidenceStatus,
+    materialized: &IntegrationEvidenceStatus,
     observed_trunk: &GitObjectId,
     protected_tip_reachability: Reachability,
 ) -> IntegrationEvidenceStatus {
     let IntegrationEvidenceStatus::Integrated { proof, witness, .. } = materialized else {
-        return materialized;
+        return materialized.clone();
     };
     let (proof, witness) = match protected_tip_reachability {
         Reachability::Ancestor => (
             IntegrationProof::ProtectedTipAncestor,
             IntegrationWitness::EvaluatedTrunk,
         ),
-        Reachability::NotAncestor | Reachability::ObjectUnknown => (proof, witness),
+        Reachability::NotAncestor | Reachability::ObjectUnknown => (*proof, witness.clone()),
     };
     IntegrationEvidenceStatus::Integrated {
         trunk_oid: observed_trunk.clone(),
@@ -973,7 +973,7 @@ fn observed_predecessor_target_tips(
 enum EvidenceRevalidationObservation {
     /// Current git evidence or a retained durable verdict supplies the status.
     Apply,
-    /// The bounded scoped comparison did not run, so materialized evidence was retained.
+    /// Keep the stored evidence even when the observation names a newer trunk.
     PreserveMaterialized,
     /// The lifecycle has no git evidence subject to revalidate.
     NotApplicable,
@@ -4754,17 +4754,39 @@ fn revalidate_protected_tip(
         trunk_snapshot,
         target_evidence_context.integration_reachability,
     ) {
-        IntegrationProofStanding::Holds => IntegrationStatusObservation::new(
-            reanchored_proof(
-                materialized,
+        IntegrationProofStanding::Holds => {
+            let status = reanchored_proof(
+                &materialized,
                 current_trunk_oid,
                 target_evidence_context
                     .integration_reachability
                     .for_ancestor(protected_tip.as_ref()),
-            ),
-            EvidenceRevalidationObservation::Apply,
-            ScopedPatchComparisonJournalUpdate::Unchanged,
-        ),
+            );
+            // Settlement needs the current trunk. A released tip can keep its earlier proof.
+            let revalidation = match (reservation.lifecycle(), &materialized, &status) {
+                (
+                    ReservationLifecycle::Released { .. },
+                    IntegrationEvidenceStatus::Integrated {
+                        trunk_oid,
+                        proof: IntegrationProof::ProtectedTipAncestor,
+                        witness,
+                    },
+                    IntegrationEvidenceStatus::Integrated {
+                        trunk_oid: observed,
+                        proof: IntegrationProof::ProtectedTipAncestor,
+                        witness: current_witness,
+                    },
+                ) if trunk_oid != observed && witness == current_witness => {
+                    EvidenceRevalidationObservation::PreserveMaterialized
+                },
+                _ => EvidenceRevalidationObservation::Apply,
+            };
+            IntegrationStatusObservation::new(
+                status,
+                revalidation,
+                ScopedPatchComparisonJournalUpdate::Unchanged,
+            )
+        },
         IntegrationProofStanding::ProvingTrunkUnknown => IntegrationStatusObservation::new(
             IntegrationEvidenceStatus::ObjectUnknown,
             EvidenceRevalidationObservation::Apply,
