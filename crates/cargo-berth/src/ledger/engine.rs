@@ -137,7 +137,7 @@ mod tests {
             prepare_once(context, |worktree| {
                 attempts.fetch_add(1, Ordering::Relaxed);
                 refresh(worktree)
-            })
+            });
         };
         thread::scope(|scope| {
             scope.spawn(|| run(&main));
