@@ -4,7 +4,7 @@
 //! | --- | --- | --- |
 //! | `0` | [`BerthExit::Clear`] | The command may proceed. |
 //! | `1` | [`BerthExit::BlockedByOverlap`] | A reservation overlap blocks the command. |
-//! | `2` | [`BerthExit::BlockedByOrdering`] | An unsatisfied ordering edge blocks the command. |
+//! | `2` | [`BerthExit::BlockedByOrdering`] | An ordering rule blocks the command, or a repeated `release` finds that the target lost evidence of integration. |
 //! | `4` | [`BerthExit::LedgerUnreadable`] | The ledger cannot be read. Edit paths fail open; `integrate` fails closed. |
 //! | `5` | [`BerthExit::UsageError`] | The command line is invalid. |
 //! | `6` | [`BerthExit::BlockedByContention`] | Another mutation holds the ledger lock; retry the command. |
@@ -30,7 +30,7 @@ pub(crate) enum BerthExit {
     Clear               = 0,
     /// A reservation overlap blocks the command.
     BlockedByOverlap    = 1,
-    /// An unsatisfied ordering edge blocks the command.
+    /// An ordering rule blocks the command, or a repeated `release` finds that the target lost evidence of integration.
     BlockedByOrdering   = 2,
     /// The ledger cannot be read.
     LedgerUnreadable    = 4,

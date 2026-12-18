@@ -851,6 +851,19 @@ fn absent_holder_checkpoint(
         target: trunk.clone(),
         refusal,
     };
+    if let Some((replacement, _)) = registry.replacement_at_holder_path(
+        repository.context().common_git_directory(),
+        reservation,
+    ) {
+        return Err(refuse(format!(
+            "A replacement checkout with identity {replacement} occupies {}. \
+             Reservation {id} belongs to the previous holder {}. \
+             Verify that the trunk contains the previous holder's work at {head}. \
+             The reservation remains active.",
+            holder.display(),
+            reservation.actor().worktree
+        )));
+    }
     if !matches!(holder.try_exists(), Ok(false)) {
         return Err(reject(CheckpointEvidenceStep::WorktreeRegistry.refusal(
             holder.display(),

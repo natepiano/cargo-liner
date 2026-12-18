@@ -358,11 +358,11 @@ fn prove_checkout_scopes(
             .get(index + 1)
             .map_or(head, |claim| observed_claim_head(claim));
         prove_later_claim_bounds_suffix(repository_root, next, start, end)?;
-        CheckpointPathOwnership::prove_commit_diffs(
+        git::unlanded_commit_paths_fit(
             repository_root,
             start,
             end,
-            |_| CheckpointOwnershipCheck::LaterClaimSuffix,
+            &landed,
             |path| {
                 let scope = file_scope(path)?;
                 Ok(
@@ -374,7 +374,7 @@ fn prove_checkout_scopes(
                     {
                         CheckpointPathOwnership::Owned
                     } else {
-                        CheckpointPathOwnership::OutsideGroup(scope.path)
+                        CheckpointPathOwnership::OutsideLaterClaim(scope.path)
                     },
                 )
             },
@@ -796,7 +796,8 @@ impl ForeignCheckpointComparison<'_> {
                 if matches!(self.checkpoint_range, CheckpointRange::First(_))
                     && self
                         .registry
-                        .proves_holder_registration_replaced(common, claim) =>
+                        .replacement_at_holder_path(common, claim)
+                        .is_some_and(|(_, context)| context.administrative_locator() == claim.worktree_locator()) =>
             {
                 (recorded_claim_tip(claim), vec![self.history.target])
             },
