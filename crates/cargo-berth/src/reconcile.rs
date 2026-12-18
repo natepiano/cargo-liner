@@ -3875,6 +3875,7 @@ fn observe_repository_facts(
                 }),
             ));
         }
+        let mut trunk_reservations = HashSet::new();
         let mut observations = BTreeMap::new();
         let mut reachabilities = BTreeMap::new();
         let mut resolved_candidates = ResolvedBatchCommitCandidates::default();
@@ -3882,7 +3883,11 @@ fn observe_repository_facts(
             let (observation, reachability) = job.join().map_err(|_| {
                 WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
             })??;
-            if matches!(observation, TargetObservation::Missing) {
+            // An unreadable upstream keeps its own group. Only direct trunk ancestry can
+            // confirm a released tip, so include its candidates in the trunk batch.
+            if matches!(observation, TargetObservation::ObjectUnknown) {
+                trunk_reservations.extend(selected);
+            } else if matches!(observation, TargetObservation::Missing) {
                 groups
                     .entry(repository_trunk.clone())
                     .or_default()
@@ -3892,7 +3897,7 @@ fn observe_repository_facts(
             observations.insert(target.clone(), observation);
             reachabilities.insert(target, reachability);
         }
-        let trunk_reservations = groups.get(&repository_trunk).cloned().unwrap_or_default();
+        trunk_reservations.extend(groups.get(&repository_trunk).into_iter().flatten().copied());
         let target_tips = observed_predecessor_target_tips(
             ordering_graph,
             repository_observation_scope,
@@ -3970,6 +3975,29 @@ struct JudgedTargetObservations<'observation> {
     evidence_read:    ReservationEvidenceRead,
 }
 
+impl JudgedTargetObservations<'_> {
+    fn confirm_released_tip(self, evidence: &mut RepositoryReservationEvidence) {
+        let RepositoryReservationEvidence::Released {
+            protected_tip,
+            disposition: ReleaseDisposition::Integrated,
+            integration_status,
+        } = evidence
+        else {
+            return;
+        };
+        if let Some(TargetObservation::Resolved(trunk)) = self.targets.get(self.repository_trunk)
+            && let Some(batch) = self.reachabilities.get(self.repository_trunk)
+            && batch.for_ancestor(protected_tip.as_ref()) == Reachability::Ancestor
+        {
+            *integration_status = IntegrationEvidenceStatus::Integrated {
+                trunk_oid: trunk.clone(),
+                proof:     IntegrationProof::ProtectedTipAncestor,
+                witness:   IntegrationWitness::EvaluatedTrunk,
+            };
+        }
+    }
+}
+
 /// Evaluate each reservation once in the context of the branch that judges it this pass.
 fn observe_target_group_evidence(
     reservations: &RetainedReservationSet,
@@ -4027,7 +4055,11 @@ fn observe_target_group_evidence(
                 .map(|(index, reservation)| {
                     let observation =
                         if evidence_read.includes(reservation, reservations, ordering_graph)? {
-                            repository_evidence(reservation, &mut context)?
+                            let mut observed = repository_evidence(reservation, &mut context)?;
+                            if matches!(judged_commit, JudgedTargetTip::ObjectUnknown) {
+                                targets.confirm_released_tip(&mut observed.evidence);
+                            }
+                            observed
                         } else {
                             retained_released_evidence(reservation, &mut context)?
                         };
