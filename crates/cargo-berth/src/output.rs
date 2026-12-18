@@ -5992,6 +5992,182 @@ mod tests {
 
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 
+    fn assert_recovery(output: &OutputEnvelope, expected: &str) -> Result<(), serde_json::Error> {
+        assert_eq!(output.render_text(), expected);
+        assert_eq!(serde_json::to_value(output)?["message"], expected);
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_pending_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::release_outstanding(
+            id,
+            vec!["src/lib.rs".parse()?],
+            super::CoordinationRunMarkerRetirement::Removed,
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} remains outstanding; pending paths: src/lib.rs. Integrate the pending changes. Run `cargo-berth release {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_uncovered_target() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::release_target_uncovered(
+            id,
+            IntegrationTarget::from_branch_argument("main")?,
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Target main is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_board() -> Result<(), serde_json::Error> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::reservation_lifecycle_query_rejected(
+            super::ReservationLifecycleQueryRejection::UnknownReservation { reservation_id: id },
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_replay() -> Result<(), serde_json::Error> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::replay_failure(
+            CommandVerb::Board,
+            Path::new("/repo/journal"),
+            &ReservationReplayError::UnknownReservation(id),
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "reservation replay failed for /repo/journal: journal operation names unknown reservation {id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_contention() -> Result<(), serde_json::Error> {
+        let output = OutputEnvelope::transaction_error(
+            CommandVerb::Claim,
+            &super::LedgerTransactionError::LockContention("/repo/lock".into()),
+        );
+        let error = super::LedgerTransactionError::LockContention("/repo/lock".into());
+        assert_recovery(
+            &output,
+            &format!(
+                "{error} After the lock clears, run `cargo-berth board --json` to check the ledger."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_arguments() -> Result<(), serde_json::Error> {
+        for verb in [
+            CommandVerb::Check,
+            CommandVerb::Claim,
+            CommandVerb::Release,
+            CommandVerb::Sequence,
+            CommandVerb::Integrate,
+            CommandVerb::Resolve,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, "Invalid argument.");
+            assert_recovery(
+                &output,
+                &format!(
+                    "Invalid argument. Run `cargo-berth {} --help` to check the arguments.",
+                    verb.as_str()
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_selection() -> Result<(), serde_json::Error> {
+        for verb in [
+            CommandVerb::Board,
+            CommandVerb::Drift,
+            CommandVerb::Renew,
+            CommandVerb::Retarget,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, "Unknown reservation.");
+            assert_recovery(
+                &output,
+                "Unknown reservation. Run `cargo-berth board --json` to list reservations.",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_claim() -> Result<(), serde_json::Error> {
+        let id = ReservationId::new();
+        assert_recovery(
+            &OutputEnvelope::claim_scopes_already_held(id),
+            &format!(
+                "Reservation {id} already holds every requested scope. No scope was added. Run `cargo-berth board --reservation {id} --json` to check its scopes."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let tip = "a".repeat(40);
+        let output = OutputEnvelope::release_checkpointed(
+            Vec::new(),
+            id,
+            tip.parse()?,
+            "b".repeat(40).parse()?,
+            super::CoordinationRunMarkerRetirement::Removed,
+            SessionIdentityMappingPublication::Published,
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} is outstanding at protected tip {tip}. The checkpoint still needs integration. Run `cargo-berth integrate {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_unknown_evidence() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let tip = "a".repeat(40);
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let output = OutputEnvelope::release_already_settled(
+            id,
+            ReleaseDisposition::Integrated,
+            IntegrationEvidenceStatus::ObjectUnknown,
+            &target,
+            &tip.parse()?,
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} was already released. Git cannot verify commit {tip} against refs/heads/main. Restore the missing Git objects. Run `cargo-berth release {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
     #[test]
     fn settled_release_reports_lost_evidence_after_trunk_rewrite()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6122,12 +6298,13 @@ mod tests {
     }
 
     #[test]
-    fn object_unknown_ordering_refusal_names_object_repair()
+    fn refusal_recovery_object_unknown_ordering_refusal_names_object_repair()
     -> Result<(), Box<dyn std::error::Error>> {
         let predecessor = ReservationId::new();
         let successor = ReservationId::new();
+        let edge_id = EdgeId::new();
         let hold = IntegrationHold::OrderingEdge {
-            edge_id: EdgeId::new(),
+            edge_id,
             predecessor,
             successor,
             ordering_target: EdgeOrderingTarget::SharedTarget(
@@ -6149,8 +6326,11 @@ mod tests {
             &hold,
             super::IntegrationPathListing::Listed,
         );
-        assert!(
-            rendered.contains("repair the unresolvable git object, then rerun the integration")
+        assert_eq!(
+            rendered,
+            format!(
+                "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: file:src/shared.rs; recorded reason: predecessor first; recovery: Git cannot verify reservation {predecessor} against integration. Restore the missing Git objects. Run `cargo-berth integrate {successor}`."
+            )
         );
         assert!(!rendered.contains(&format!("integrate {predecessor}")));
         Ok(())
@@ -6271,7 +6451,7 @@ mod tests {
     }
 
     #[test]
-    fn current_directory_failure_names_the_command_and_operation() {
+    fn refusal_recovery_current_directory_failure_names_the_command_and_operation() {
         let error = LedgerError::current_directory(std::io::Error::other("directory removed"));
         for (verb, command) in [
             (CommandVerb::Board, "board"),
@@ -6290,14 +6470,14 @@ mod tests {
             assert_eq!(
                 OutputEnvelope::ledger_unreadable(verb, &error).message,
                 format!(
-                    "cargo-berth {command} failed. Cannot resolve the current directory: directory removed"
+                    "cargo-berth {command} failed. Cannot resolve the current directory: directory removed. Enter an accessible worktree. Run `git status`."
                 )
             );
         }
     }
 
     #[test]
-    fn failed_init_has_no_initialization_facts() {
+    fn refusal_recovery_failed_init_has_no_initialization_facts() {
         let error = LedgerError::io(
             "read the journal",
             std::path::Path::new("/repo/.git/cargo-berth/journal.ndjson"),
@@ -6306,7 +6486,7 @@ mod tests {
         let output_envelope = OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error);
         assert_eq!(
             output_envelope.message,
-            "cargo-berth init failed. Cannot read the journal at /repo/.git/cargo-berth/journal.ndjson: permission denied"
+            "cargo-berth init failed. Cannot read the journal at /repo/.git/cargo-berth/journal.ndjson: permission denied. Restore access to the ledger. Run `cargo-berth init`."
         );
 
         assert_eq!(output_envelope.payload.facts, super::OutputFacts::NoFacts);
@@ -6391,20 +6571,22 @@ mod tests {
     }
 
     #[test]
-    fn limits_and_ordering_rejections_name_the_subject() {
+    fn refusal_recovery_limits_and_ordering_rejections_name_the_subject() {
         let first = ReservationId::new();
         let then = ReservationId::new();
         assert_eq!(
             OutputEnvelope::sequence_rejected(first, first, SequenceRejectionKind::SameEndpoint)
                 .message,
             format!(
-                "Cannot order reservation {first} before itself. An ordering edge requires two different reservations."
+                "Cannot order reservation {first} before itself. An ordering edge requires two different reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
             )
         );
         assert_eq!(
             OutputEnvelope::sequence_rejected(first, then, SequenceRejectionKind::Duplicate)
                 .message,
-            format!("Ordering edge {first} before {then} already exists.")
+            format!(
+                "Ordering edge {first} before {then} already exists. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
         );
         assert_eq!(
             OutputEnvelope::sequence_rejected(
@@ -6413,7 +6595,9 @@ mod tests {
                 SequenceRejectionKind::AmbiguousDeferral
             )
             .message,
-            format!("Reservations {first} and {then} recorded deferrals in both directions.")
+            format!(
+                "Reservations {first} and {then} recorded deferrals in both directions. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
         );
         assert_eq!(
             OutputEnvelope::sequence_rejected(
@@ -6423,22 +6607,22 @@ mod tests {
             )
             .message,
             format!(
-                "Cannot order {first} before {then}. The configured limit is 2 ordering edges."
+                "Cannot order {first} before {then}. The configured limit is 2 ordering edges. Run `cargo-berth board --json` to inspect the reservations and their order."
             )
         );
         let directory = Path::new("/repo");
         assert_eq!(
             OutputEnvelope::reservation_limit_reached(2, directory).message,
-            "Cannot claim at /repo. The repository has reached its limit of 2 live reservations."
+            "Cannot claim at /repo. The repository has reached its limit of 2 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
         );
         assert_eq!(
             OutputEnvelope::check_reservation_limit_reached(2, Path::new("/ledger/journal"))
                 .message,
-            "Cannot reserve paths during check. The journal at /ledger/journal has reached the limit of 2 live reservations."
+            "Cannot reserve paths during check. The journal at /ledger/journal has reached the limit of 2 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
         );
         assert_eq!(
             OutputEnvelope::claim_ordering_edge_limit_reached(2, directory).message,
-            "Cannot record the claim answer at /repo. Its edges would exceed the limit of 2 ordering edges."
+            "Cannot record the claim answer at /repo. Its edges would exceed the limit of 2 ordering edges. Run `cargo-berth board --json` to inspect the reservations and their order."
         );
     }
 

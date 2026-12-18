@@ -1405,7 +1405,7 @@ mod tests {
     use super::WorktreeId;
 
     #[test]
-    fn recovery_refusals_name_the_reservation_and_recorded_holder() {
+    fn refusal_recovery_resolve_name_the_reservation_and_recorded_holder() {
         let reservation: ReservationId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f"
             .parse()
             .expect("valid reservation");
@@ -1416,30 +1416,32 @@ mod tests {
         for (refusal, message) in [
             (
                 RecoveryRejection::UnknownReservation,
-                format!("Reservation {reservation} does not exist."),
+                format!(
+                    "Reservation {reservation} does not exist. Run `cargo-berth board --json` to list reservations."
+                ),
             ),
             (
                 RecoveryRejection::RecoveryPathMismatch(path),
                 format!(
-                    "Run --rehome for reservation {reservation} at its recorded holder path /recorded/holder."
+                    "Reservation {reservation} requires its recorded holder path /recorded/holder. Run `cd /recorded/holder && cargo-berth resolve {reservation} --rehome --why 'Restored the holder path'` only after you verify the replacement."
                 ),
             ),
             (
                 RecoveryRejection::OldHolderStillLive(holder),
                 format!(
-                    "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Recover from its current worktree."
+                    "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Run `git worktree list` to find its current worktree."
                 ),
             ),
             (
                 RecoveryRejection::OldHolderUnverifiable(holder),
                 format!(
-                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration first."
+                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration. Run `git worktree list` to verify it."
                 ),
             ),
             (
                 RecoveryRejection::SameWorktreeRecovery,
                 format!(
-                    "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity."
+                    "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity. Run `cargo-berth resolve {reservation} --recovered` there."
                 ),
             ),
         ] {
@@ -1448,7 +1450,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_replay_rejection_preserves_reason_and_subject() {
+    fn refusal_recovery_ordering_replay_rejection_preserves_reason_and_subject() {
         let event = crate::ids::EventId::new();
         let ordering = RecoveryError::rejected(
             "/ledger/journal.ndjson".into(),
@@ -1458,7 +1460,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ordering).expect("ordering response")["message"],
             format!(
-                "cargo-berth resolve failed. ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+                "cargo-berth resolve failed. ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
             )
         );
         let reservation_id = ReservationId::new();

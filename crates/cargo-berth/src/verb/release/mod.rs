@@ -1935,6 +1935,34 @@ mod tests {
     use crate::session::SessionIdentityMappingPublication;
 
     #[test]
+    fn refusal_recovery_checkpoint_evidence() -> Result<(), Box<dyn Error>> {
+        let id = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            reservation_id: id,
+            target:         IntegrationTarget::from_branch_argument("main")?,
+            refusal:        CheckpointEvidenceStep::HolderHead.refusal("/repo", "missing HEAD"),
+        };
+        assert_eq!(
+            super::release_error_output(failure).render_text(),
+            format!(
+                "Cannot read the holder HEAD at /repo for reservation {id}: missing HEAD. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`."
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_release_id() {
+        let id = ReservationId::new();
+        assert_eq!(
+            super::release_error_output(ReleaseError::UnknownReservation(id)).render_text(),
+            format!(
+                "reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
+            )
+        );
+    }
+
+    #[test]
     fn release_errors_name_the_journal_or_reservation() {
         let id = crate::ids::ReservationId::new();
         let event = crate::ids::EventId::new();

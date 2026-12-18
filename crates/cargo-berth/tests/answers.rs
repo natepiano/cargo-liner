@@ -2316,7 +2316,7 @@ fn a_sequence_answer_naming_a_reservation_that_does_not_conflict_is_refused() {
 
 /// `--override` names one holder, so it is refused while a second holder of the path conflicts.
 #[test]
-fn an_override_naming_one_of_two_holders_is_refused() {
+fn refusal_recovery_an_override_naming_one_of_two_holders_is_refused() {
     let repository = initialized_repository();
     let (_second_directory, second_root) = foreign_worktree(&repository, "second");
     let (_third_directory, third_root) = foreign_worktree(&repository, "third");
@@ -2344,7 +2344,7 @@ fn an_override_naming_one_of_two_holders_is_refused() {
     assert_eq!(blocked_envelope["status"], "blocked_by_overlap");
     assert_eq!(blocked_envelope["blocked_by"], serde_json::json!(holders));
     let message = format!(
-        "The answer names {} but not {}, which also holds paths that overlap the requested paths; one claim answers every holder. --override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.",
+        "The answer names {} but not {}, which also holds paths that overlap the requested paths; one claim answers every holder. --override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer. Run `cargo-berth board --json` to inspect the holders.",
         holders[0], holders[1],
     );
     assert_eq!(blocked_envelope["message"], message);

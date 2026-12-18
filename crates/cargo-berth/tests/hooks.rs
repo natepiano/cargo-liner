@@ -1227,7 +1227,7 @@ fn pre_tool_use_names_the_edit_when_the_process_directory_disappears() -> TestRe
 }
 
 #[test]
-fn a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
+fn refusal_recovery_a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     let output = run_pre_tool_use(
         repository.path(),
@@ -1239,6 +1239,10 @@ fn a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
         }),
     )?;
 
+    assert_eq!(
+        String::from_utf8(output.stderr.clone())?,
+        "cargo-berth refused this edit hook request: the edit target \"relative/target.rs\" must be an absolute path. Correct the hook request. Run `cargo-berth hook pre-tool-use` with the corrected JSON on standard input.\n"
+    );
     assert_refusal_states(
         &output,
         "the edit target \"relative/target.rs\" must be an absolute path",
