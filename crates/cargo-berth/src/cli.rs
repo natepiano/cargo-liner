@@ -1999,7 +1999,11 @@ fn initialize_new_ledger(repository: &RepositorySnapshot) -> OutputEnvelope {
                 worktree_context.repository_root(),
                 &trunk_reference,
             );
-            let enrollment = match worktree::enroll_worktrees(repository, &repository_trunk) {
+            let enrollment = match worktree::enroll_worktrees(
+                repository,
+                &repository_trunk,
+                berth_config.maximum_reservations,
+            ) {
                 Ok(enrollment) => enrollment,
                 Err(error) => return initialization_error(error),
             };

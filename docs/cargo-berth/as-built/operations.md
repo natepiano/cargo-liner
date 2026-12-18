@@ -55,6 +55,7 @@ continue:
 | `no_merge_base` | Ensure `HEAD` and the selected target branch resolve to commits with a shared ancestor, then retry. |
 | `git_failure` | Repair the Git command failure shown in the diagnostic, then retry. |
 | `unavailable` | Restore access to the registered worktree, or remove its stale registration through Git. |
+| `reservation_limit_reached` | Retry `init` when a reservation ends. Exit code 1 indicates that the limit blocked enrollment. |
 | `record_too_large` | Reduce the work footprint before retrying; enrollment does not split a claim across journal records. |
 
 Enrollment publishes a coordination-run marker in each enrolled worktree and

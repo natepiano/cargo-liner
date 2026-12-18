@@ -695,8 +695,11 @@ enrollment. `enrollment` is optional when decoding and defaults to three empty a
   two runnable commands, one per order.
 - `failures[]`: `{ "worktree_root", "reason", "diagnostic" }`. `reason` is
   `operation_in_progress`, `no_merge_base`, `git_failure`,
-  `unavailable`, or `record_too_large`. One candidate's failure does not stop
-  the others.
+  `unavailable`, `record_too_large`, or `reservation_limit_reached`.
+  Enrollment continues after each failure.
+
+If the limit blocks any worktree, `init` returns status `reservation_limit_reached` and exit code 1.
+The report includes each blocked worktree and each successful enrollment.
 
 ## Journal compaction report
 

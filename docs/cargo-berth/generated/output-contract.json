@@ -6942,6 +6942,11 @@
               "const": "record_too_large",
               "description": "The complete claim exceeds the journal's single-record limit.",
               "type": "string"
+            },
+            {
+              "const": "reservation_limit_reached",
+              "description": "The repository has reached its limit of live reservations.",
+              "type": "string"
             }
           ]
         },
@@ -15401,6 +15406,11 @@
             {
               "const": "record_too_large",
               "description": "The complete claim exceeds the journal's single-record limit.",
+              "type": "string"
+            },
+            {
+              "const": "reservation_limit_reached",
+              "description": "The repository has reached its limit of live reservations.",
               "type": "string"
             }
           ]
