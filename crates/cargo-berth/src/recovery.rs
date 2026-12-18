@@ -1282,34 +1282,44 @@ impl RecoveryRejection {
                 resolution_event_id,
                 resolved_at,
             ),
-            rejection => {
-                OutputEnvelope::invalid_input(command_verb, &rejection.message(reservation_id))
-            },
+            rejection => OutputEnvelope::invalid_with_recovery(
+                command_verb,
+                &rejection.message(reservation_id),
+            ),
         }
     }
 
     fn message(&self, reservation: ReservationId) -> String {
         match self {
-            Self::UnknownReservation => format!("Reservation {reservation} does not exist."),
+            Self::UnknownReservation => format!(
+                "Reservation {reservation} does not exist. Run `cargo-berth board --json` to list reservations."
+            ),
             Self::RecoveryPathMismatch(path) => {
                 format!(
-                    "Run --rehome for reservation {reservation} at its recorded holder path {path}."
+                    "Reservation {reservation} requires its recorded holder path {path}. Run `cd {} && cargo-berth resolve {reservation} --rehome --why 'Restored the holder path'` only after you verify the replacement.",
+                    crate::coordination_identity::shell_quote(&path.to_string())
                 )
             },
             Self::OldHolderStillLive(holder) => format!(
-                "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Recover from its current worktree."
+                "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Run `git worktree list` to find its current worktree."
             ),
             Self::OldHolderUnverifiable(holder) => format!(
-                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration first."
+                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration. Run `git worktree list` to verify it."
             ),
             Self::Registry(error) => {
-                format!("Cannot read the worktree registry for reservation {reservation}: {error}.")
+                format!(
+                    "Cannot read the worktree registry for reservation {reservation}: {error}. Restore registry access. Run `git worktree list`."
+                )
             },
             Self::Ledger(error) => {
-                format!("Cannot read the holder worktree of reservation {reservation}: {error}.")
+                format!(
+                    "Cannot read the holder worktree of reservation {reservation}: {error}. Restore worktree access. Run `cargo-berth board --reservation {reservation} --json`."
+                )
             },
             Self::UnknownIncursionIncident(incident_id) => {
-                format!("incursion incident {incident_id} does not exist")
+                format!(
+                    "incursion incident {incident_id} does not exist. Run `cargo-berth board --json` to check the incident ID."
+                )
             },
             Self::IncursionIncidentAlreadyResolvedByDifferentCoordinationActor {
                 incident_id,
@@ -1325,18 +1335,22 @@ impl RecoveryRejection {
                 incident_id,
                 reservation_id,
             } => format!(
-                "incursion incident {incident_id} does not belong to reservation {reservation_id}"
+                "incursion incident {incident_id} does not belong to reservation {reservation_id}. Run `cargo-berth board --json` to check the incident owner."
             ),
             Self::NoOutstandingIncursion(reservation_id) => {
-                format!("reservation {reservation_id} has no outstanding incursion incident")
+                format!(
+                    "reservation {reservation_id} has no outstanding incursion incident. Run `cargo-berth board --reservation {reservation_id} --json` to check its history."
+                )
             },
             Self::Replay(error) => error.to_string(),
             Self::CheckpointRequired => format!(
                 "Reservation {reservation} needs a protected checkpoint. Run `cargo-berth release {reservation}`."
             ),
-            Self::AlreadyResolved => format!("Reservation {reservation} is already resolved."),
+            Self::AlreadyResolved => format!(
+                "Reservation {reservation} is already resolved. Run `cargo-berth board --reservation {reservation} --json` to inspect the disposition."
+            ),
             Self::SameWorktreeRecovery => format!(
-                "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity."
+                "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity. Run `cargo-berth resolve {reservation} --recovered` there."
             ),
             Self::UnreachableIntegrationEvidence {
                 commit,
@@ -1348,7 +1362,7 @@ impl RecoveryRejection {
                     IntegrationEvidenceReachabilityBasis::RepositoryTrunk => "repository trunk",
                 };
                 format!(
-                    "Cargo-berth could not verify --integrated-as commit {} for reservation {reservation}. Use a commit reachable from {basis} {target}.",
+                    "Cargo-berth could not verify --integrated-as commit {} for reservation {reservation}. Use a commit reachable from {basis} {target}. Run `git log --oneline {target}`.",
                     commit.as_ref()
                 )
             },
@@ -1364,11 +1378,14 @@ impl RecoveryRejection {
                 commit,
                 protected_tip,
             } => format!(
-                "git could not compare the --integrated-as commit {} with protected tip {protected_tip}, so it cannot record that commit as carrying the work",
+                "git could not compare the --integrated-as commit {} with protected tip {protected_tip}, so it cannot record that commit as carrying the work. Restore the commits. Run `cargo-berth resolve {reservation} --integrated-as {}`.",
+                commit.as_ref(),
                 commit.as_ref()
             ),
             Self::Git(error) => {
-                format!("Cannot verify Git evidence for reservation {reservation}: {error}.")
+                format!(
+                    "Cannot verify Git evidence for reservation {reservation}: {error}. Run `git fsck --full` to check the Git objects."
+                )
             },
             Self::EdgeReplay(error) => error.to_string(),
         }

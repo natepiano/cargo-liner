@@ -3916,7 +3916,7 @@ impl OutputEnvelope {
         resolved_at: RecordedAt,
     ) -> Self {
         let message = format!(
-            "Incursion incident {incident_id} was already resolved by worktree {resolving_worktree_id} in coordination run {resolving_coordination_run_id}, event {resolution_event_id} at {resolved_at}."
+            "Incursion incident {incident_id} was already resolved by worktree {resolving_worktree_id} in coordination run {resolving_coordination_run_id}, event {resolution_event_id} at {resolved_at}. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the resolution."
         );
         let presentation = engine_result_presentation(
             "cargo-berth rejected a duplicate incursion resolution.",
