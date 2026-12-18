@@ -5003,6 +5003,67 @@ fn unchanged_full_drift_carries_reconciliation_alerts() {
     assert_eq!(orphan["data"]["reservation_id"], orphan_id);
 }
 
+enum LocalTarget {
+    Present,
+    Removed,
+}
+
+fn released_tip_alert(local: LocalTarget, trunk_start: &str) -> Option<serde_json::Value> {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let id = claim(root, "file:released.txt", FIRST_RUN);
+    let tip = commit_entering_path(root, "released.txt", "released work\n");
+    let release = run_berth(root, &["release", &id, "--json"]);
+    assert_success(&release);
+    assert_eq!(json_output(&release)["status"], "integrated");
+
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "switch",
+            "-c",
+            "trunk",
+            trunk_start,
+        ],
+    );
+    let path = root.join(CONFIGURATION_PATH);
+    let config = fs::read_to_string(&path).expect("read the trunk configuration");
+    fs::write(path, config.replace("\"main\"", "\"trunk\"")).expect("select the new trunk");
+    configure_local_target_upstream(root, &tip);
+    git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    if matches!(local, LocalTarget::Removed) {
+        git(root, &["update-ref", "-d", "refs/heads/main"]);
+    }
+
+    // The first board records the evidence. The second board confirms any loss.
+    assert_success(&run_berth(root, &["board", "--json"]));
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    json_output(&board)["payload"]["data"]["alerts"]["entries"]
+        .as_array()?
+        .iter()
+        .find(|alert| alert["kind"] == "lost_integration_evidence" && alert["reservation_id"] == id)
+        .cloned()
+}
+
+#[test]
+fn released_tip_on_trunk_survives_a_missing_upstream() {
+    assert_eq!(released_tip_alert(LocalTarget::Present, "HEAD"), None);
+}
+
+#[test]
+fn released_tip_on_trunk_survives_a_missing_branch_and_upstream() {
+    assert_eq!(released_tip_alert(LocalTarget::Removed, "HEAD"), None);
+}
+
+#[test]
+fn released_tip_outside_trunk_keeps_the_alert_without_branch_or_upstream() {
+    let alert = released_tip_alert(LocalTarget::Removed, "HEAD^").expect("lost evidence");
+    assert_eq!(alert["kind"], "lost_integration_evidence");
+}
+
 /// A trunk rewrite is reported by the drift reconciliation that agrees with the one before it, not
 /// by the one that first meets the reset. See `ReconciliationAction::confirmed_lost_evidence`.
 #[test]
