@@ -386,18 +386,21 @@ impl WorktreeRegistry {
         common_git_directory: &Path,
         reservation: &Reservation,
     ) -> Option<(WorktreeId, &WorktreeContext)> {
-        self.registrations.iter().find_map(|registration| {
-            match &registration.location {
+        self.registrations
+            .iter()
+            .find_map(|registration| match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
                     context,
                     identity: RegisteredWorktreeIdentity::Resolved(identity),
                     backlink: RegisteredWorktreeBacklink::Matches,
                 } if registration.root == reservation.worktree_root().as_ref()
                     && context.common_git_directory() == common_git_directory
-                    && *identity != reservation.actor().worktree => Some((*identity, context)),
+                    && *identity != reservation.actor().worktree =>
+                {
+                    Some((*identity, context))
+                },
                 _ => None,
-            }
-        })
+            })
     }
 
     /// Discover contexts whose administrative directories are eligible for marker sweeping.

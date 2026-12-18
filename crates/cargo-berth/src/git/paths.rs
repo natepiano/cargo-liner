@@ -202,9 +202,8 @@ impl CheckpointPathProof<'_> {
                     self.unowned_paths.push(check.finding(commit, path));
                 },
                 CheckpointPathOwnership::OutsideLaterClaim(path) => {
-                    self.unowned_paths.push(
-                        CheckpointOwnershipCheck::LaterClaimSuffix.finding(commit, path),
-                    );
+                    self.unowned_paths
+                        .push(CheckpointOwnershipCheck::LaterClaimSuffix.finding(commit, path));
                 },
                 CheckpointPathOwnership::ProtectedByOtherWork {
                     path,

@@ -30,7 +30,8 @@ pub(crate) enum BerthExit {
     Clear               = 0,
     /// A reservation overlap blocks the command.
     BlockedByOverlap    = 1,
-    /// An ordering rule blocks the command, or a repeated `release` finds that the target lost evidence of integration.
+    /// An ordering rule blocks the command, or a repeated `release` finds that the target lost
+    /// evidence of integration.
     BlockedByOrdering   = 2,
     /// The ledger cannot be read.
     LedgerUnreadable    = 4,
