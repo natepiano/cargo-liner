@@ -196,9 +196,27 @@ struct FootprintTarget {
 
 /// Reasons the locked transaction did not append a claim.
 enum EnrollmentRejection {
-    ReservationLimitReached,
+    ReservationLimitReached(u32),
     AlreadyReserved,
     InvalidReplay(String),
+}
+
+impl EnrollmentRejection {
+    fn into_outcome(self, root: &Path) -> Result<EnrollmentOutcome, WorktreeEnrollmentFailure> {
+        match self {
+            Self::AlreadyReserved => Ok(EnrollmentOutcome::AlreadyReserved),
+            Self::InvalidReplay(error) => Err(failure(
+                root,
+                WorktreeEnrollmentFailureReason::GitFailure,
+                error,
+            )),
+            Self::ReservationLimitReached(maximum) => Err(failure(
+                root,
+                WorktreeEnrollmentFailureReason::ReservationLimitReached,
+                format!("The repository has reached its limit of {maximum} live reservations."),
+            )),
+        }
+    }
 }
 
 /// Paths both worktrees would still contribute to one another's current HEAD.
@@ -859,7 +877,9 @@ fn enroll_candidate(
                 },
             };
             if reservations.reservation_limit_reached(maximum_reservations, 0) {
-                return TransactionValidation::Reject(EnrollmentRejection::ReservationLimitReached);
+                return TransactionValidation::Reject(
+                    EnrollmentRejection::ReservationLimitReached(maximum_reservations),
+                );
             }
             let reservations = reservations
                 .clone()
@@ -891,21 +911,7 @@ fn enroll_candidate(
             failure(root, reason, error.to_string())
         })?;
     match outcome {
-        LedgerTransactionOutcome::Rejected(EnrollmentRejection::ReservationLimitReached) => {
-            Err(failure(
-                root,
-                WorktreeEnrollmentFailureReason::ReservationLimitReached,
-                format!(
-                    "The repository has reached its limit of {maximum_reservations} live reservations."
-                ),
-            ))
-        },
-        LedgerTransactionOutcome::Rejected(EnrollmentRejection::AlreadyReserved) => {
-            Ok(EnrollmentOutcome::AlreadyReserved)
-        },
-        LedgerTransactionOutcome::Rejected(EnrollmentRejection::InvalidReplay(error)) => {
-            Err(git_failure(error))
-        },
+        LedgerTransactionOutcome::Rejected(reason) => reason.into_outcome(root),
         LedgerTransactionOutcome::Appended { .. } => {
             candidate
                 .context
