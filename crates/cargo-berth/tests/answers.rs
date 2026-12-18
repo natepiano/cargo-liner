@@ -1537,7 +1537,7 @@ fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
         assert_eq!(
             envelope["message"],
             format!(
-                "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {issuing_folder} ({issuing_worktree_id}). Session key {mapped_session:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {target_folder} for reservation {reservation}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. No state changed."
+                "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {issuing_folder} ({issuing_worktree_id}). Session key {mapped_session:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {target_folder} for reservation {reservation}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. No state changed."
             )
         );
         let retried = run_berth_with_session(&target_root, arguments, target_session);

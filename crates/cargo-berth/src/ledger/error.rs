@@ -214,6 +214,9 @@ impl LedgerError {
             Self::Projection(_) => Some(
                 "Verify the journal first. Run `cargo-berth init --repair-projection` to rebuild the projection.",
             ),
+            Self::OrderingReplay(_, EdgeReplayError::Cycle) => Some(
+                "Review the cycle. Run `cargo-berth init --repair-ordering-cycle --json` to retire the edge that closes it.",
+            ),
             Self::ReservationReplay(..) | Self::OrderingReplay(..) => Some(REVIEW_JOURNAL),
             Self::Journal(_)
             | Self::JournalEncoding(..)

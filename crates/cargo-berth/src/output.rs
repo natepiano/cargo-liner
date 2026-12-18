@@ -57,6 +57,7 @@ use crate::edge::OrderingCycle;
 use crate::edge::OrderingEdge;
 use crate::edge::UnintegratedPredecessorEvidence;
 use crate::exit::BerthExit;
+use crate::gate::GateError;
 use crate::gate::IntegrationViolation;
 use crate::gate::install::ActiveManagedHookInstallation;
 use crate::gate::install::ManagedHookActivationOutcome;
@@ -2355,13 +2356,17 @@ impl OutputEnvelope {
         audience: LedgerReadFailureAudience,
     ) -> Self {
         let mut message = format!("cargo-berth {} failed. {error}", command_verb.as_str());
-        let recovery = error.downcast_ref::<LedgerError>().and_then(LedgerError::recovery).unwrap_or_else(|| match command_verb {
-            _ if error.is::<GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
-            CommandVerb::Init if error.is::<JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
-            CommandVerb::Init => "Restore access to the ledger. Run `cargo-berth init`.",
-            CommandVerb::Integrate => "Check the target and repair missing Git objects. Run `git fsck --full`.",
-            _ => "Check the repository and ledger with `cargo-berth board --json`.",
-        });
+        let recovery = error
+            .downcast_ref::<LedgerError>()
+            .and_then(LedgerError::recovery)
+            .or_else(|| error.downcast_ref::<GateError>().map(GateError::recovery))
+            .unwrap_or_else(|| match command_verb {
+                CommandVerb::Init if error.is::<GitError>() => "Restore access to Git. Run `git worktree list`.",
+                _ if error.is::<GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
+                CommandVerb::Init if error.is::<JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
+                CommandVerb::Init => "Restore access to the ledger. Run `cargo-berth init`.",
+                _ => "Check the repository and ledger with `cargo-berth board --json`.",
+            });
         if !recovery.is_empty() {
             if !message.ends_with('.') {
                 message.push('.');

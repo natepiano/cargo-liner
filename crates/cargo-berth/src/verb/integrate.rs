@@ -381,7 +381,9 @@ mod tests {
             let output = gate_error(id, Path::new("/ledger/journal"), error);
             assert_eq!(
                 serde_json::to_value(output)?["message"],
-                format!("Integration with journal /ledger/journal: reservation {id} {reason}")
+                format!(
+                    "Integration with journal /ledger/journal: reservation {id} {reason}. Run `cargo-berth board --reservation {id} --json` to inspect the target and holds."
+                )
             );
         }
         Ok(())
@@ -420,7 +422,9 @@ mod tests {
         assert_eq!(value["exit_code"], 2);
         assert_eq!(
             value["message"],
-            format!("proposed ordering edge {before} -> {after} creates a cycle")
+            format!(
+                "proposed ordering edge {before} -> {after} creates a cycle. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
         );
         assert_eq!(value["payload"]["kind"], "no_facts");
     }
@@ -428,7 +432,9 @@ mod tests {
     #[test]
     fn integration_keeps_a_reconciliation_lock_failure_separate_from_a_gate_timeout() {
         let failure = LedgerTransactionError::LockContention("/ledger/mutation.lock".into());
-        let message = format!("cargo-berth integrate failed. {failure}");
+        let message = format!(
+            "cargo-berth integrate failed. {failure} After the lock clears, run `cargo-berth board --json` to check the ledger."
+        );
         let output = gate_error(
             ReservationId::new(),
             Path::new("/ledger/journal.ndjson"),
@@ -457,7 +463,7 @@ mod tests {
         assert_eq!(
             value["message"],
             format!(
-                "reservation replay failed for /ledger/journal.ndjson: journal operation names unknown reservation {reservation_id}"
+                "reservation replay failed for /ledger/journal.ndjson: journal operation names unknown reservation {reservation_id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
             )
         );
         assert_eq!(value["payload"]["data"]["reason"], "unknown_reservation");
@@ -483,7 +489,7 @@ mod tests {
         assert_eq!(
             value["message"],
             format!(
-                "forced-integration permit replay failed for /ledger/journal.ndjson: forced-integration permit {permit_id} was consumed before it was issued"
+                "forced-integration permit replay failed for /ledger/journal.ndjson: forced-integration permit {permit_id} was consumed before it was issued. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
             )
         );
         assert_eq!(value["payload"]["data"]["reason"], "unknown_permit");

@@ -1636,7 +1636,7 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
     assert_eq!(
         stated["message"],
         format!(
-            "cargo-berth drift failed. no containing git worktree could be found for {}",
+            "cargo-berth drift failed. no containing git worktree could be found for {}. Enter the repository worktree. Run `git status`.",
             outside.path().canonicalize()?.display(),
         )
     );
@@ -1954,7 +1954,7 @@ fn board_names_the_journal_and_unknown_reservation() -> TestResult {
     assert_eq!(
         json_output(&board)?["message"],
         format!(
-            "reservation replay failed for {}: journal operation names unknown reservation {UNKNOWN_RESERVATION_ID}",
+            "reservation replay failed for {}: journal operation names unknown reservation {UNKNOWN_RESERVATION_ID}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.",
             journal.display()
         )
     );

@@ -3778,7 +3778,7 @@ mod tests {
         assert_eq!(
             envelope["message"],
             format!(
-                "cargo-berth sequence failed. ordering replay failed for /ledger/{}: replayed ordering edges contain a cycle",
+                "cargo-berth sequence failed. ordering replay failed for /ledger/{}: replayed ordering edges contain a cycle. Review the cycle. Run `cargo-berth init --repair-ordering-cycle --json` to retire the edge that closes it.",
                 super::JOURNAL_FILE_NAME
             )
         );
@@ -3850,7 +3850,12 @@ mod tests {
         let envelope = serde_json::to_value(output)?;
         assert_eq!(envelope["status"], "ordering_cycle");
         assert_eq!(envelope["exit_code"], 2);
-        assert_eq!(envelope["message"], message);
+        assert_eq!(
+            envelope["message"],
+            format!(
+                "{message}. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
+        );
         let after = crate::edge::ordering_work();
         assert_eq!(after.graph_replays - before.graph_replays, 1);
         assert_eq!(after.cycle_checks - before.cycle_checks, operations.len());
