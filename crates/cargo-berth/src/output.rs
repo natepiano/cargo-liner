@@ -3381,6 +3381,18 @@ impl OutputEnvelope {
         mut self,
         findings: Vec<CheckpointOwnershipFinding>,
     ) -> Self {
+        for finding in &findings {
+            if let CheckpointOwnershipFinding::Path(path) = finding
+                && !matches!(path.check, CheckpointOwnershipCheck::LaterClaimSuffix)
+            {
+                let _ = write!(
+                    self.message,
+                    " For {:?}, review ownership before you run `{}`.",
+                    path.path.as_str(),
+                    path.command
+                );
+            }
+        }
         self.payload.checkpoint_ownership = findings;
         self
     }
@@ -3474,7 +3486,7 @@ impl OutputEnvelope {
         marker: CoordinationRunMarkerRetirement,
     ) -> Self {
         let message = format!(
-            "Reservation {reservation_id} remains outstanding; pending paths: {}.",
+            "Reservation {reservation_id} remains outstanding; pending paths: {}. Integrate the pending changes. Run `cargo-berth release {reservation_id}`.",
             pending_paths
                 .iter()
                 .map(ToString::to_string)
@@ -3496,7 +3508,7 @@ impl OutputEnvelope {
         target: IntegrationTarget,
     ) -> Self {
         let message = format!(
-            "Target {} is uncovered; reservation {reservation_id} remains outstanding.",
+            "Target {} is uncovered; reservation {reservation_id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {reservation_id}`.",
             target.short_name()
         );
         Self::released_with_message(
@@ -3543,10 +3555,12 @@ impl OutputEnvelope {
         marker: CoordinationRunMarkerRetirement,
     ) -> Self {
         let message = if pending_paths.is_empty() {
-            format!("Reservation {reservation_id} now retains protected tip {protected_tip}.")
+            format!(
+                "Reservation {reservation_id} now retains protected tip {protected_tip}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+            )
         } else {
             format!(
-                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}.",
+                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
                 pending_paths
                     .iter()
                     .map(ToString::to_string)
@@ -3570,19 +3584,22 @@ impl OutputEnvelope {
         reservation_id: ReservationId,
         evidence: IntegrationEvidenceStatus,
         marker: CoordinationRunMarkerRetirement,
+        target: &IntegrationTarget,
+        protected_tip: &ProtectedReservationTip,
     ) -> Self {
+        let target = target.reference();
         let message = match &evidence {
             IntegrationEvidenceStatus::NotIntegrated => format!(
-                "Reservation {reservation_id} remains outstanding; its protected tip is not in its integration target."
+                "Reservation {reservation_id} remains outstanding; its protected tip {protected_tip} is absent from {target}. Run `cargo-berth integrate {reservation_id}`."
             ),
             IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
                 "Reservation {reservation_id} has integration evidence in integration target commit {trunk_oid}."
             ),
             IntegrationEvidenceStatus::TrunkRewritten => format!(
-                "Reservation {reservation_id} is blocking again because its integration target no longer contains its verified evidence."
+                "Reservation {reservation_id} is blocking again because {target} no longer contains protected tip {protected_tip}. Restore the tip on the target. Run `cargo-berth release {reservation_id}`."
             ),
             IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} is blocking because git could not resolve its integration evidence."
+                "Reservation {reservation_id} is blocking because Git cannot verify protected tip {protected_tip} against {target}. Restore the missing Git objects. Run `cargo-berth release {reservation_id}`."
             ),
         };
         Self::released_with_message(
@@ -3620,7 +3637,7 @@ impl OutputEnvelope {
                 BerthExit::BlockedByOrdering,
             );
         }
-        Self::release_evidence_revalidated(reservation_id, evidence, marker)
+        Self::release_evidence_revalidated(reservation_id, evidence, marker, target, protected_tip)
     }
 
     pub(crate) fn release_already_settled(
@@ -3646,10 +3663,25 @@ impl OutputEnvelope {
                     release_outcome(&disposition)
                 ),
             ),
+            (IntegrationEvidenceStatus::ObjectUnknown, None) => {
+                let commit = match disposition.revalidation_subject() {
+                    ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
+                    ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None => {
+                        protected_tip.as_ref()
+                    },
+                };
+                (
+                    BerthExit::Clear,
+                    format!(
+                        "Reservation {reservation_id} was already released. Git cannot verify commit {commit} against {}. Restore the missing Git objects. Run `cargo-berth release {reservation_id}`.",
+                        target.reference()
+                    ),
+                )
+            },
             (_, None) => (
                 BerthExit::Clear,
                 format!(
-                    "Reservation {reservation_id} was already released. {}. This release changed nothing.",
+                    "Reservation {reservation_id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the disposition.",
                     release_outcome(&disposition)
                 ),
             ),
@@ -3733,7 +3765,7 @@ impl OutputEnvelope {
     ) -> Self {
         let message = message_with_session_mapping_publication(
             format!(
-                "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}."
+                "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
             ),
             &session_mapping_publication,
         );
@@ -3759,7 +3791,7 @@ impl OutputEnvelope {
         cause: &PendingPathsUnavailableCause,
     ) -> Self {
         let message = format!(
-            "Reservation {reservation_id} now retains protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}."
+            "Reservation {reservation_id} now retains protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
         );
         Self::released_with_message(
             ReleasePayload::ResnapshottedPendingPathsUnavailable {
@@ -5127,10 +5159,12 @@ fn checkpoint_release_message(
     session_mapping_publication: &SessionIdentityMappingPublication,
 ) -> String {
     let checkpoint = if pending_paths.is_empty() {
-        format!("Reservation {reservation_id} is outstanding at protected tip {protected_tip}.")
+        format!(
+            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+        )
     } else {
         format!(
-            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths: {}.",
+            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths: {}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
             pending_paths
                 .iter()
                 .map(ToString::to_string)
@@ -6309,7 +6343,7 @@ mod tests {
         assert_eq!(
             settled.message,
             format!(
-                "Reservation {id} was already released. The work remains on its branch: later. This release changed nothing."
+                "Reservation {id} was already released. The work remains on its branch: later. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition."
             )
         );
         let unchanged = serde_json::from_value(serde_json::json!({"target_commit":oid}))?;

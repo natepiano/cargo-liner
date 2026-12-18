@@ -5503,10 +5503,23 @@ mod merge_extent {
         let response = json(release);
         assert_eq!(release.status.code(), Some(5), "{response}");
         assert_eq!(response["payload"]["kind"], "no_facts");
-        assert_eq!(response["message"], expected);
         let findings = response["payload"]["checkpoint_ownership"]
             .as_array()
             .expect("the refusal should carry ownership evidence");
+        let mut message = expected.to_owned();
+        for finding in findings {
+            if finding["check"] != "later_claim_suffix"
+                && let Some(command) = finding["command"].as_str()
+            {
+                let path = finding["path"].as_str().expect("ownership path");
+                write!(
+                    message,
+                    " For {path:?}, review ownership before you run `{command}`."
+                )
+                .expect("append recovery command");
+            }
+        }
+        assert_eq!(response["message"], message);
         assert!(!findings.is_empty(), "{response}");
         assert!(events(root).iter().all(|event| {
             event["reservation_id"] != id
@@ -5544,7 +5557,7 @@ mod merge_extent {
 
     fn closed_reservation_checkpoint_message(id: &str, commit: &str, owner: &str) -> String {
         format!(
-            "{} The checkpoint range shares unlanded commit {commit} with reservation {owner}.",
+            "{} The checkpoint range shares unlanded commit {commit} with reservation {owner}. Separate the shared commits from this checkpoint. Run `cargo-berth release {id}`.",
             ambiguous_release_message(id, &[])
         )
     }
@@ -6048,7 +6061,7 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active.",
+                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
                 repo.recorded_lane(CHECKPOINT_LANE)
                     .canonicalize()
                     .expect("checkout root")
@@ -6074,7 +6087,7 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the merge history of {tip} ^{start} ^{trunk} for reservation {id}: git rev-list at {} exited 128. The reservation remains active.",
+                "Cannot read the merge history of {tip} ^{start} ^{trunk} for reservation {id}: git rev-list at {} exited 128. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
                 repo.recorded_lane(CHECKPOINT_LANE)
                     .canonicalize()
                     .expect("checkout root")
@@ -6188,7 +6201,7 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: {cause}. The reservation remains active."
+                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: {cause}. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`."
             ),
         );
         assert_no_checkpoint_or_release_after(root, events_before);
@@ -6314,7 +6327,7 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the kept commit {kept_tip} for reservation {id}: Commit lookup at {}: expression \"{kept_tip}\" does not resolve. The reservation remains active.",
+                "Cannot read the kept commit {kept_tip} for reservation {id}: Commit lookup at {}: expression \"{kept_tip}\" does not resolve. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
                 holder.canonicalize().expect("checkout root").display()
             ),
         );

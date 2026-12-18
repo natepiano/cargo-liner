@@ -168,7 +168,7 @@ impl Display for Alert {
                 waiting_reservations,
             } => write!(
                 formatter,
-                "Target {} has no registered worktree cover; reservations {} remain outstanding.",
+                "Target {} has no registered worktree cover; reservations {} remain outstanding. Register a worktree for the target. Run `cargo-berth board --json` to verify coverage.",
                 target.short_name(),
                 waiting_reservations
                     .iter()
