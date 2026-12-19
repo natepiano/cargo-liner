@@ -244,7 +244,7 @@ fn observe_new_member_group_fit_widths(
             observe_name_width(
                 widths,
                 constants::tree_prefix_width(member_depth)
-                    + dw(member.package_name().as_str())
+                    + dw(member.package_label().as_str())
                     + dw(disk_context
                         .metadata
                         .for_project(member.path())
@@ -288,7 +288,7 @@ fn observe_typed_vendored_fit_widths(
 ) {
     let dw = columns::display_width;
     for project in vendored {
-        let label = constants::vendored_row_label(project.package_name().as_str());
+        let label = constants::vendored_row_label(project.package_label().as_str());
         observe_name_width(
             widths,
             constants::tree_prefix_width(depth)

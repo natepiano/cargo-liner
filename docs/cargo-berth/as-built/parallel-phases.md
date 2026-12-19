@@ -100,11 +100,11 @@ Callers:
 
 | `ReleasePayload` variant | `payload.data.status` | envelope `status` | `pending_paths` | message |
 |---|---|---|---|---|
-| `Checkpointed` | `checkpointed` | `outstanding` | yes, possibly `[]` | `checkpoint_release_message`: "Reservation <id> is outstanding at protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty |
-| `CheckpointedPendingPathsUnavailable` | `checkpointed_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> is outstanding at protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>." |
-| `Outstanding` | `outstanding` | `outstanding` | yes | "Reservation <id> remains outstanding; pending paths: <paths>." |
-| `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty |
-| `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>." |
+| `Checkpointed` | `checkpointed` | `outstanding` | yes, possibly `[]` | `checkpoint_release_message`: "Reservation <id> is outstanding at protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty. The message ends with "The checkpoint still needs integration. Run `cargo-berth integrate <id>`." |
+| `CheckpointedPendingPathsUnavailable` | `checkpointed_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> is outstanding at protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
+| `Outstanding` | `outstanding` | `outstanding` | yes | "Reservation <id> remains outstanding; pending paths: <paths>. Integrate the pending changes. Run `cargo-berth release <id>`." |
+| `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty. The message ends with "The checkpoint still needs integration. Run `cargo-berth integrate <id>`." |
+| `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
 
 On both checkpoint variants, `message_with_session_mapping_publication` appends the session-mapping note after the pending-path clause. `docs/cargo-berth/generated/output-contract.json` is generated from the DTO schemas in the test binary (`src/output_contract.rs`), and tests require an exact byte match, so any payload change means regenerating it.
 

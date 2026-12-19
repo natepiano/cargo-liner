@@ -288,7 +288,7 @@ pub(super) fn replace_workspace_members(
     mut members: Vec<Package>,
     inline_dirs: &[String],
 ) {
-    members.sort_by(|a, b| a.package_name().as_str().cmp(b.package_name().as_str()));
+    members.sort_by(|a, b| a.package_label().as_str().cmp(b.package_label().as_str()));
 
     // Build `group_map` by each member's first relative subdirectory and `inline_dirs`, then
     // replace `ws.groups_mut()` with sorted `MemberGroup` values.
@@ -355,7 +355,7 @@ pub(super) fn try_insert_member(ws: &mut Workspace, item: Box<RootItem>) -> Proj
         group.members_mut().push(pkg);
         group
             .members_mut()
-            .sort_by(|a, b| a.package_name().as_str().cmp(b.package_name().as_str()));
+            .sort_by(|a, b| a.package_label().as_str().cmp(b.package_label().as_str()));
     } else {
         ws.groups_mut()
             .push(MemberGroup::Inline { members: vec![pkg] });

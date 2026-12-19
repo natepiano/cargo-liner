@@ -20,7 +20,7 @@ use std::sync::Mutex;
 
 use super::constants::INDEX_FILENAME;
 #[cfg(test)]
-use super::paths;
+use super::support;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndexedCacheSize {
@@ -48,7 +48,7 @@ pub(super) fn read(cache_root: &Path) -> IndexedCacheSize {
 
 pub(super) fn write(cache_root: &Path, bytes: u64) -> io::Result<()> {
     #[cfg(test)]
-    paths::assert_not_default_user_cache_root(cache_root);
+    support::assert_not_default_user_cache_root(cache_root);
 
     fs::create_dir_all(cache_root)?;
     let final_path = index_path(cache_root);
@@ -79,7 +79,7 @@ pub(super) fn apply_write_delta(cache_root: &Path, old_size: u64, new_size: u64)
 /// [`ADJUST_LOCK`] so concurrent lint workers can't lose updates.
 pub(super) fn adjust(cache_root: &Path, delta: i64) {
     #[cfg(test)]
-    paths::assert_not_default_user_cache_root(cache_root);
+    support::assert_not_default_user_cache_root(cache_root);
 
     let _guard = ADJUST_LOCK.lock();
     let IndexedCacheSize::Bytes(current) = read(cache_root) else {

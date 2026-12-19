@@ -12,7 +12,6 @@ use crate::edge::OrderingGraph;
 use crate::git;
 use crate::git::GitError;
 use crate::git::Reachability;
-use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
@@ -23,7 +22,6 @@ use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::CanonicalWorktreeRoot;
-use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::CommittedActionValidation;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
@@ -705,20 +703,9 @@ fn validate_absent_holder_integration(
     let work_head =
         HolderIntegration::observe_work_head(&holder_observation, &registry, reservation)
             .map_err(RecoveryRejection::from)?;
-    let claim_branch_at_target = match reservation.head_snapshot() {
-        ClaimHeadSnapshot::Branch { full_ref, .. } => {
-            match git::reference_lookup(repository.repository_root(), &full_ref.to_string())
-                .map_err(RecoveryRejection::Git)?
-            {
-                ReferenceLookup::Present(branch_tip) => {
-                    git::reachability(repository.repository_root(), &branch_tip, target.as_ref())
-                        .map_err(RecoveryRejection::Git)?
-                },
-                ReferenceLookup::Missing => Reachability::Ancestor,
-            }
-        },
-        ClaimHeadSnapshot::Detached { .. } => Reachability::Ancestor,
-    };
+    let claim_branch_at_target = reservation
+        .claim_branch_at_target(repository.repository_root(), target.as_ref())
+        .map_err(RecoveryRejection::Git)?;
     let trunk_head = reservation::current_trunk(&repository.object_reader(), trunk.short_name())
         .map_err(RecoveryRejection::Git)?;
     let work_head_at_target = git::reachability(
@@ -1295,34 +1282,44 @@ impl RecoveryRejection {
                 resolution_event_id,
                 resolved_at,
             ),
-            rejection => {
-                OutputEnvelope::invalid_input(command_verb, &rejection.message(reservation_id))
-            },
+            rejection => OutputEnvelope::invalid_with_recovery(
+                command_verb,
+                &rejection.message(reservation_id),
+            ),
         }
     }
 
     fn message(&self, reservation: ReservationId) -> String {
         match self {
-            Self::UnknownReservation => format!("Reservation {reservation} does not exist."),
+            Self::UnknownReservation => format!(
+                "Reservation {reservation} does not exist. Run `cargo-berth board --json` to list reservations."
+            ),
             Self::RecoveryPathMismatch(path) => {
                 format!(
-                    "Run --rehome for reservation {reservation} at its recorded holder path {path}."
+                    "Reservation {reservation} requires its recorded holder path {path}. Run `cd {} && cargo-berth resolve {reservation} --rehome --why 'Restored the holder path'` only after you verify the replacement.",
+                    crate::coordination_identity::shell_quote(&path.to_string())
                 )
             },
             Self::OldHolderStillLive(holder) => format!(
-                "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Recover from its current worktree."
+                "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Run `git worktree list` to find its current worktree."
             ),
             Self::OldHolderUnverifiable(holder) => format!(
-                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration first."
+                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration. Run `git worktree list` to verify it."
             ),
             Self::Registry(error) => {
-                format!("Cannot read the worktree registry for reservation {reservation}: {error}.")
+                format!(
+                    "Cannot read the worktree registry for reservation {reservation}: {error}. Restore registry access. Run `git worktree list`."
+                )
             },
             Self::Ledger(error) => {
-                format!("Cannot read the holder worktree of reservation {reservation}: {error}.")
+                format!(
+                    "Cannot read the holder worktree of reservation {reservation}: {error}. Restore worktree access. Run `cargo-berth board --reservation {reservation} --json`."
+                )
             },
             Self::UnknownIncursionIncident(incident_id) => {
-                format!("incursion incident {incident_id} does not exist")
+                format!(
+                    "incursion incident {incident_id} does not exist. Run `cargo-berth board --json` to check the incident ID."
+                )
             },
             Self::IncursionIncidentAlreadyResolvedByDifferentCoordinationActor {
                 incident_id,
@@ -1338,18 +1335,22 @@ impl RecoveryRejection {
                 incident_id,
                 reservation_id,
             } => format!(
-                "incursion incident {incident_id} does not belong to reservation {reservation_id}"
+                "incursion incident {incident_id} does not belong to reservation {reservation_id}. Run `cargo-berth board --json` to check the incident owner."
             ),
             Self::NoOutstandingIncursion(reservation_id) => {
-                format!("reservation {reservation_id} has no outstanding incursion incident")
+                format!(
+                    "reservation {reservation_id} has no outstanding incursion incident. Run `cargo-berth board --reservation {reservation_id} --json` to check its history."
+                )
             },
             Self::Replay(error) => error.to_string(),
             Self::CheckpointRequired => format!(
                 "Reservation {reservation} needs a protected checkpoint. Run `cargo-berth release {reservation}`."
             ),
-            Self::AlreadyResolved => format!("Reservation {reservation} is already resolved."),
+            Self::AlreadyResolved => format!(
+                "Reservation {reservation} is already resolved. Run `cargo-berth board --reservation {reservation} --json` to inspect the disposition."
+            ),
             Self::SameWorktreeRecovery => format!(
-                "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity."
+                "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity. Run `cargo-berth resolve {reservation} --recovered` there."
             ),
             Self::UnreachableIntegrationEvidence {
                 commit,
@@ -1361,7 +1362,7 @@ impl RecoveryRejection {
                     IntegrationEvidenceReachabilityBasis::RepositoryTrunk => "repository trunk",
                 };
                 format!(
-                    "Cargo-berth could not verify --integrated-as commit {} for reservation {reservation}. Use a commit reachable from {basis} {target}.",
+                    "Cargo-berth could not verify --integrated-as commit {} for reservation {reservation}. Use a commit reachable from {basis} {target}. Run `git log --oneline {target}`.",
                     commit.as_ref()
                 )
             },
@@ -1377,11 +1378,14 @@ impl RecoveryRejection {
                 commit,
                 protected_tip,
             } => format!(
-                "git could not compare the --integrated-as commit {} with protected tip {protected_tip}, so it cannot record that commit as carrying the work",
+                "git could not compare the --integrated-as commit {} with protected tip {protected_tip}, so it cannot record that commit as carrying the work. Restore the commits. Run `cargo-berth resolve {reservation} --integrated-as {}`.",
+                commit.as_ref(),
                 commit.as_ref()
             ),
             Self::Git(error) => {
-                format!("Cannot verify Git evidence for reservation {reservation}: {error}.")
+                format!(
+                    "Cannot verify Git evidence for reservation {reservation}: {error}. Run `git fsck --full` to check the Git objects."
+                )
             },
             Self::EdgeReplay(error) => error.to_string(),
         }
@@ -1418,7 +1422,7 @@ mod tests {
     use super::WorktreeId;
 
     #[test]
-    fn recovery_refusals_name_the_reservation_and_recorded_holder() {
+    fn refusal_recovery_resolve_name_the_reservation_and_recorded_holder() {
         let reservation: ReservationId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f"
             .parse()
             .expect("valid reservation");
@@ -1429,30 +1433,32 @@ mod tests {
         for (refusal, message) in [
             (
                 RecoveryRejection::UnknownReservation,
-                format!("Reservation {reservation} does not exist."),
+                format!(
+                    "Reservation {reservation} does not exist. Run `cargo-berth board --json` to list reservations."
+                ),
             ),
             (
                 RecoveryRejection::RecoveryPathMismatch(path),
                 format!(
-                    "Run --rehome for reservation {reservation} at its recorded holder path /recorded/holder."
+                    "Reservation {reservation} requires its recorded holder path /recorded/holder. Run `cd /recorded/holder && cargo-berth resolve {reservation} --rehome --why 'Restored the holder path'` only after you verify the replacement."
                 ),
             ),
             (
                 RecoveryRejection::OldHolderStillLive(holder),
                 format!(
-                    "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Recover from its current worktree."
+                    "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Run `git worktree list` to find its current worktree."
                 ),
             ),
             (
                 RecoveryRejection::OldHolderUnverifiable(holder),
                 format!(
-                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration first."
+                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration. Run `git worktree list` to verify it."
                 ),
             ),
             (
                 RecoveryRejection::SameWorktreeRecovery,
                 format!(
-                    "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity."
+                    "To use --recovered for reservation {reservation}, select a replacement worktree with a new identity. Run `cargo-berth resolve {reservation} --recovered` there."
                 ),
             ),
         ] {
@@ -1461,7 +1467,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_replay_rejection_preserves_reason_and_subject() {
+    fn refusal_recovery_ordering_replay_rejection_preserves_reason_and_subject() {
         let event = crate::ids::EventId::new();
         let ordering = RecoveryError::rejected(
             "/ledger/journal.ndjson".into(),
@@ -1471,7 +1477,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(ordering).expect("ordering response")["message"],
             format!(
-                "cargo-berth resolve failed. ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+                "cargo-berth resolve failed. ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
             )
         );
         let reservation_id = ReservationId::new();

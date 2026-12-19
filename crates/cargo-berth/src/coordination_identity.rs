@@ -14,6 +14,7 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::answer::OrderingReplacement;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
@@ -156,6 +157,20 @@ impl RecoveryCommandLine {
         process_arguments
             .next()
             .unwrap_or_else(|| OsString::from("cargo-berth"))
+    }
+
+    /// `ClaimArguments` encodes values that start with a dash as --flag=value.
+    pub(crate) fn claim_with_replacement(&self, replacement: OrderingReplacement) -> String {
+        let mut command = self.clone();
+        match replacement {
+            OrderingReplacement::Replace => command.arguments.push("--replace".into()),
+            OrderingReplacement::Keep => {
+                command.arguments.retain(|argument| argument != "--replace");
+            },
+        }
+        command
+            .render()
+            .unwrap_or_else(|| "cargo-berth claim --help".to_owned())
     }
 
     pub(crate) fn render(&self) -> Option<String> {
@@ -733,7 +748,7 @@ impl Display for SessionWorktreeMismatchRejection {
                 root: Some(root),
             } => write!(
                 formatter,
-                "This session works under the work name of {}. The step belongs to the work in {root} for reservation {reservation_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. ",
+                "This session works under the work name of {}. The step belongs to the work in {root} for reservation {reservation_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. ",
                 self.holding_root,
             ),
             MismatchRetry::NamedReservation {
@@ -745,7 +760,7 @@ impl Display for SessionWorktreeMismatchRejection {
             ),
             MismatchRetry::Git => write!(
                 formatter,
-                "This session works under the work name of {}. The step belongs to the work in {}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. ",
+                "This session works under the work name of {}. The step belongs to the work in {}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. ",
                 self.holding_root, self.issuing_root,
             ),
             MismatchRetry::HoldingFolder => {

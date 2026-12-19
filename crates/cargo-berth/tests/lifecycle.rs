@@ -1235,7 +1235,7 @@ fn unspawnable_git_preserves_the_complete_io_diagnostic() {
     assert_eq!(
         diagnostic,
         format!(
-            "cargo-berth init failed. Cannot run git worktree at {}: {}",
+            "cargo-berth init failed. Cannot run git worktree at {}: {}. Restore access to Git. Run `git worktree list`.",
             repository
                 .path()
                 .canonicalize()
@@ -1568,7 +1568,7 @@ fn assert_check_contention(root: &Path, output: &Output) {
     assert_eq!(
         envelope["message"],
         format!(
-            "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+            "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry. After the lock clears, run `cargo-berth board --json` to check the ledger.",
             root.canonicalize()
                 .expect("the worktree root should resolve")
                 .join(LOCK_PATH)
@@ -4881,6 +4881,37 @@ mod merge_extent {
         assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
     }
 
+    fn later_phase_id(repo: &IntegrationRepository) -> String {
+        let journal = events(repo.root());
+        let claim = journal
+            .iter()
+            .rev()
+            .find(|event| event["op"] == "claim")
+            .expect("the later phase should have a claim");
+        claim["reservation_id"]
+            .as_str()
+            .expect("the claim should have an id")
+            .to_owned()
+    }
+
+    #[test]
+    fn first_release_excludes_trunk_history_from_earlier_claim_conflicts() {
+        let (repo, earlier, _) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let id = later_phase_id(&repo);
+        commit(repo.root(), "phase.rs", "trunk work\n");
+        repo.git(repo.root(), &["revert", "--no-edit", "HEAD"]);
+        repo.git(&holder, &["merge", "--quiet", "--no-edit", "main"]);
+        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &id, "checkpointed", &tip);
+        assert_eq!(
+            snapshot(&repo.board(), &earlier)["lifecycle"]["stage"],
+            "active"
+        );
+    }
+
     #[test]
     fn first_release_checkpoints_after_a_trunk_sync_before_phase_work() {
         let (repo, id, _) = checkpoint_fixture(BOTH_SYNC_PARENTS_ON_TRUNK);
@@ -5472,10 +5503,23 @@ mod merge_extent {
         let response = json(release);
         assert_eq!(release.status.code(), Some(5), "{response}");
         assert_eq!(response["payload"]["kind"], "no_facts");
-        assert_eq!(response["message"], expected);
         let findings = response["payload"]["checkpoint_ownership"]
             .as_array()
             .expect("the refusal should carry ownership evidence");
+        let mut message = expected.to_owned();
+        for finding in findings {
+            if finding["check"] != "later_claim_suffix"
+                && let Some(command) = finding["command"].as_str()
+            {
+                let path = finding["path"].as_str().expect("ownership path");
+                write!(
+                    message,
+                    " For {path:?}, review ownership before you run `{command}`."
+                )
+                .expect("append recovery command");
+            }
+        }
+        assert_eq!(response["message"], message);
         assert!(!findings.is_empty(), "{response}");
         assert!(events(root).iter().all(|event| {
             event["reservation_id"] != id
@@ -5513,7 +5557,7 @@ mod merge_extent {
 
     fn closed_reservation_checkpoint_message(id: &str, commit: &str, owner: &str) -> String {
         format!(
-            "{} The checkpoint range shares unlanded commit {commit} with reservation {owner}.",
+            "{} The checkpoint range shares unlanded commit {commit} with reservation {owner}. Separate the shared commits from this checkpoint. Run `cargo-berth release {id}`.",
             ambiguous_release_message(id, &[])
         )
     }
@@ -5620,6 +5664,54 @@ mod merge_extent {
                 outcome.join().expect("the shared start case should pass");
             }
         });
+    }
+
+    #[test]
+    fn later_claim_ignores_work_already_on_trunk() {
+        let (repo, first, tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        commit(repo.root(), "trunk.rs", "work on main\n");
+        repo.git(&holder, &["merge", "--quiet", "--no-edit", "main"]);
+
+        let release = berth(&holder, &["release", &first, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &first, "checkpointed", &tip);
+    }
+
+    #[test]
+    fn first_release_proves_two_later_claim_boundaries() {
+        let (repo, first, tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let second = later_phase_id(&repo);
+        let third = session_claim(&holder, "file:last.rs", "third-owner");
+        commit(&holder, "last.rs", "third phase\n");
+
+        let release = berth(&holder, &["release", &first, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &first, "checkpointed", &tip);
+        let board = repo.board();
+        for id in [&second, &third] {
+            assert_eq!(snapshot(&board, id)["lifecycle"]["stage"], "active");
+        }
+    }
+
+    #[test]
+    fn first_release_refuses_interleaved_later_claims() {
+        let (repo, first, _) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let _third = session_claim(&holder, "file:last.rs", "third-owner");
+        commit(&holder, "later.rs", "second phase resumed\n");
+
+        let release = berth(&holder, &["release", &first, "--json"], FIRST_RUN);
+        assert_eq!(release.status.code(), Some(5));
+        assert!(
+            json(&release)["message"]
+                .as_str()
+                .expect("the refusal should have a message")
+                .contains("later.rs")
+        );
+        assert_eq!(
+            snapshot(&repo.board(), &first)["lifecycle"]["stage"],
+            "active"
+        );
     }
 
     #[test]
@@ -5969,7 +6061,7 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active.",
+                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
                 repo.recorded_lane(CHECKPOINT_LANE)
                     .canonicalize()
                     .expect("checkout root")
@@ -5995,7 +6087,7 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the merge history of {tip} ^{start} ^{trunk} for reservation {id}: git rev-list at {} exited 128. The reservation remains active.",
+                "Cannot read the merge history of {tip} ^{start} ^{trunk} for reservation {id}: git rev-list at {} exited 128. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
                 repo.recorded_lane(CHECKPOINT_LANE)
                     .canonicalize()
                     .expect("checkout root")
@@ -6109,7 +6201,7 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: {cause}. The reservation remains active."
+                "Cannot read the reservation scope for path \"bad\\xff.rs\" for reservation {id}: {cause}. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`."
             ),
         );
         assert_no_checkpoint_or_release_after(root, events_before);
@@ -6235,7 +6327,7 @@ mod merge_extent {
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read the kept commit {kept_tip} for reservation {id}: Commit lookup at {}: expression \"{kept_tip}\" does not resolve. The reservation remains active.",
+                "Cannot read the kept commit {kept_tip} for reservation {id}: Commit lookup at {}: expression \"{kept_tip}\" does not resolve. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
                 holder.canonicalize().expect("checkout root").display()
             ),
         );
@@ -6602,6 +6694,30 @@ mod merge_extent {
     }
 
     #[test]
+    fn release_settles_a_checkpoint_before_a_landed_claim_boundary_on_the_same_path() {
+        let fixture = Repository::new();
+        let holder = &fixture.holder;
+        let id = claim(holder, "file:plan.md", FIRST_RUN);
+        commit(holder, "plan.md", "checkpoint\n");
+        succeed(&berth(holder, &["release", &id, "--json"], FIRST_RUN));
+        commit(holder, "plan.md", "later boundary\n");
+        let boundary = GIT.stdout(holder, ["rev-parse", "HEAD"]);
+        let owner = claim(holder, "file:plan.md", SECOND_RUN);
+        commit(holder, "plan.md", "pending work\n");
+        GIT.run(
+            fixture.trunk(),
+            ["merge", "--quiet", "--ff-only", &boundary],
+        );
+
+        let release = berth(holder, &["release", &id, "--json"], FIRST_RUN);
+        succeed(&release);
+        assert_eq!(json(&release)["payload"]["data"]["status"], "released");
+        let observed = board(fixture.trunk());
+        assert_eq!(snapshot(&observed, &owner)["lifecycle"]["stage"], "active");
+        assert_refused(&fixture.outsider, "file:plan.md", THIRD_RUN, &owner);
+    }
+
+    #[test]
     fn overlapping_claim_does_not_settle_an_edit_that_predates_it() {
         std::thread::scope(|scope| {
             let outcomes = [FirstObservation::Release, FirstObservation::Board]
@@ -6612,19 +6728,47 @@ mod merge_extent {
         });
     }
 
+    fn claim_at_checkpoint<'journal>(
+        journal: &'journal [Value],
+        checkpoint: &str,
+    ) -> &'journal str {
+        let later_claim = journal
+            .iter()
+            .rev()
+            .find(|event| event["op"] == "claim")
+            .expect("find the later claim");
+        assert_eq!(later_claim["head_snapshot"]["head"], checkpoint);
+        later_claim["reservation_id"]
+            .as_str()
+            .expect("read the later reservation ID")
+    }
+
     fn assert_pending_edit_keeps_checkpoint(command: FirstObservation) {
         let (repo, id, checkpoint) = checkpoint_fixture(CHECKPOINT_WITH_EDIT_BEFORE_OVERLAP);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let journal = events(repo.root());
+        let later = claim_at_checkpoint(&journal, &checkpoint);
         if matches!(command, FirstObservation::Release) {
             let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
             succeed(&release);
             assert_eq!(json(&release)["payload"]["data"]["status"], "outstanding");
         }
         let observed = repo.board();
+        let earlier = snapshot(&observed, &id);
+        let owner = snapshot(&observed, later);
+        assert_eq!(earlier["lifecycle"]["stage"], "outstanding", "{observed}");
+        assert_eq!(owner["lifecycle"]["stage"], "active");
+        let extent = &earlier["merge_extent"];
+        assert_eq!(extent, &owner["merge_extent"]);
+        assert_eq!(extent["key"]["trunk"], checkpoint);
+        assert_ne!(extent["key"]["head"], checkpoint);
         assert_eq!(
-            snapshot(&observed, &id)["lifecycle"]["stage"],
-            "outstanding",
-            "{observed}"
+            extent["key"]["working_tree"],
+            serde_json::json!({"tracked_paths": [], "untracked_paths": []})
+        );
+        assert_eq!(
+            scope_paths(&extent["scopes"]),
+            BTreeSet::from(["phase.rs".to_owned()])
         );
         assert_eq!(
             GIT.stdout(
@@ -6711,15 +6855,7 @@ mod merge_extent {
         let (repo, id, checkpoint) = checkpoint_fixture(CHECKPOINT_BEFORE_DISJOINT_PHASE);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
         let journal = events(repo.root());
-        let later_claim = journal
-            .iter()
-            .rev()
-            .find(|event| event["op"] == "claim")
-            .expect("later claim should exist");
-        let later = later_claim["reservation_id"]
-            .as_str()
-            .expect("later claim should name its reservation");
-        assert_eq!(later_claim["head_snapshot"]["head"], checkpoint);
+        let later = claim_at_checkpoint(&journal, &checkpoint);
         if matches!(command, FirstObservation::Release) {
             let released = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
             succeed(&released);

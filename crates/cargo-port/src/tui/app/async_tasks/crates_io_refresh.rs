@@ -1,7 +1,10 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use super::background_services::CratesIoRefreshSelection;
 use super::background_services::CratesIoRefreshTarget;
+use super::background_services::DisplayedCratesIoVersion;
+use super::background_services::ReleaseAnnouncement;
 use super::constants::CRATES_IO_REFRESH_INTERVAL_SECS;
 use super::constants::CRATES_IO_REFRESH_MIN_AGE_SECS;
 use crate::project::CratesIoRelease;
@@ -36,21 +39,26 @@ impl App {
         if self.net.crates_io_status() != AvailabilityStatus::Reachable {
             return;
         }
-        let Some(target) = self.collect_crates_io_fetch_plan().take_stalest(
-            &self.crates_io_checked_at,
-            now,
-            Duration::from_secs(CRATES_IO_REFRESH_MIN_AGE_SECS),
-        ) else {
+        let CratesIoRefreshSelection::Ready(target) =
+            self.collect_crates_io_fetch_plan().take_stalest(
+                &self.crates_io_checked_at,
+                now,
+                Duration::from_secs(CRATES_IO_REFRESH_MIN_AGE_SECS),
+            )
+        else {
             return;
         };
         // Read `previous_version` through `displayed_crates_io_version` for `target.paths` before
         // `spawn_crates_io_refresh`, so `crates_io_refresh_messages` can distinguish a new release
         // from an initial fill.
-        let previous_version = target
-            .paths
-            .first()
-            .and_then(|path| self.displayed_crates_io_version(path))
-            .map(str::to_string);
+        let previous_version =
+            target
+                .paths
+                .first()
+                .and_then(|path| match self.displayed_crates_io_version(path) {
+                    DisplayedCratesIoVersion::Displayed(version) => Some(version.to_string()),
+                    DisplayedCratesIoVersion::NotDisplayed => None,
+                });
         self.crates_io_refresh_at = now;
         self.crates_io_checked_at.insert(target.name.clone(), now);
         self.spawn_crates_io_refresh(target, previous_version);
@@ -108,7 +116,8 @@ fn crates_io_refresh_messages(
     }
     if let Some(previous_version) = previous_version
         && previous_version != info.version
-        && let Some(display_name) = release_notification.into_name(name)
+        && let ReleaseAnnouncement::Named(display_name) =
+            release_notification.into_announcement(name)
     {
         messages.push(BackgroundMsg::CratesIoNewRelease {
             display_name,
@@ -133,6 +142,7 @@ mod tests {
     use std::time::Instant;
 
     use super::CRATES_IO_REFRESH_INTERVAL_SECS;
+    use super::CratesIoRefreshSelection;
     use super::crates_io_refresh_due;
     use super::crates_io_refresh_messages;
     use crate::config::CargoPortConfig;
@@ -218,9 +228,9 @@ mod tests {
         let mut checked_at = HashMap::new();
         let mut crates_io_refresh_targets = Vec::new();
         for _ in &paths {
-            if let Some(crates_io_refresh_target) =
-                app.collect_crates_io_fetch_plan()
-                    .take_stalest(&checked_at, now, Duration::ZERO)
+            if let CratesIoRefreshSelection::Ready(crates_io_refresh_target) = app
+                .collect_crates_io_fetch_plan()
+                .take_stalest(&checked_at, now, Duration::ZERO)
             {
                 checked_at.insert(crates_io_refresh_target.name.clone(), now);
                 crates_io_refresh_targets.push(crates_io_refresh_target);

@@ -6,7 +6,6 @@ use sha2::Digest as _;
 use crate::cache_paths;
 use crate::config::CargoPortConfig;
 use crate::constants::LINTS_CACHE_DIR;
-use crate::constants::LINTS_HISTORY_JSONL;
 use crate::constants::LINTS_LATEST_JSON;
 use crate::project::AbsolutePath;
 
@@ -21,17 +20,6 @@ pub(crate) fn lint_runs_root_for(cargo_port_config: &CargoPortConfig) -> Absolut
     cache_paths::configured_app_cache_root_for(cargo_port_config)
         .join(LINTS_CACHE_DIR)
         .into()
-}
-
-#[cfg(test)]
-pub(super) fn assert_not_default_user_cache_root(cache_root: &Path) {
-    let default_lint_root = cache_paths::default_app_cache_root().join(LINTS_CACHE_DIR);
-    assert_ne!(
-        cache_root,
-        default_lint_root.as_path(),
-        "tests must write lint artifacts under a temp cache root, not {}",
-        default_lint_root.display(),
-    );
 }
 
 /// Stable per-project cache key: `{name}-{sha256_prefix}` where name is the
@@ -83,12 +71,6 @@ pub fn output_dir_under(cache_root: &Path, project_root: &Path) -> AbsolutePath 
 pub fn latest_path_under(cache_root: &Path, project_root: &Path) -> AbsolutePath {
     project_dir_under(cache_root, project_root)
         .join(LINTS_LATEST_JSON)
-        .into()
-}
-
-pub fn history_path_under(cache_root: &Path, project_root: &Path) -> AbsolutePath {
-    project_dir_under(cache_root, project_root)
-        .join(LINTS_HISTORY_JSONL)
         .into()
 }
 

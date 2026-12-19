@@ -59,7 +59,10 @@ fn execute_after_reconciliation(
     let target = match IntegrationTarget::from_branch_argument(target_argument) {
         Ok(target) => target,
         Err(reason) => {
-            return OutputEnvelope::invalid_input(CommandVerb::Retarget, &reason.to_string());
+            return OutputEnvelope::invalid_with_recovery(
+                CommandVerb::Retarget,
+                &TargetRefusal::invalid_argument(reason).message(),
+            );
         },
     };
     let invocation_directory = match ledger::current_directory() {
@@ -75,7 +78,7 @@ fn execute_after_reconciliation(
         },
     };
     let Ok(target_commit) = claim::read_reference(&context, target.reference().as_str()) else {
-        return OutputEnvelope::invalid_input(
+        return OutputEnvelope::invalid_with_recovery(
             CommandVerb::Retarget,
             &TargetRefusal::unresolved(target_argument).message(),
         );
@@ -131,7 +134,7 @@ fn execute_after_reconciliation(
             OutputEnvelope::invalid_input(CommandVerb::Retarget, &error)
         },
         Ok(LedgerTransactionOutcome::Rejected(RetargetRejection::InvalidTarget(refusal))) => {
-            OutputEnvelope::invalid_input(CommandVerb::Retarget, &refusal.message())
+            OutputEnvelope::invalid_with_recovery(CommandVerb::Retarget, &refusal.message())
         },
         Ok(LedgerTransactionOutcome::Rejected(RetargetRejection::Replay(error))) => {
             OutputEnvelope::replay_failure(CommandVerb::Retarget, ledger.journal_path(), &error)

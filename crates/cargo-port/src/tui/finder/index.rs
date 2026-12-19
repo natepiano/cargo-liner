@@ -231,7 +231,7 @@ fn add_workspace_items(items: &mut Vec<FinderItem>, ws: &Workspace) {
     let root_branch = branch_for(ws.git_info());
     let cargo = &ws.cargo;
     let root_name = ws.root_directory_name().into_string();
-    let cargo_name = ws.package_name().into_string();
+    let cargo_name = ws.package_label().into_string();
     let cargo_name = (cargo_name != root_name).then_some(cargo_name);
     let root_typed_project_context = TypedProjectContext {
         project_name: &root_name,
@@ -248,7 +248,7 @@ fn add_workspace_items(items: &mut Vec<FinderItem>, ws: &Workspace) {
             let member_cargo = &package.cargo;
             let member_display_path = package.display_path();
             let member_abs_path = package.path();
-            let member_name = package.package_name().into_string();
+            let member_name = package.package_label().into_string();
             let member_typed_project_context = TypedProjectContext {
                 project_name: &member_name,
                 cargo_name:   None,
@@ -263,7 +263,7 @@ fn add_workspace_items(items: &mut Vec<FinderItem>, ws: &Workspace) {
         }
     }
 
-    let ws_package_name = ws.package_name().into_string();
+    let ws_package_name = ws.package_label().into_string();
     for vendored in ws.vendored() {
         add_vendored_items_typed(items, vendored, &ws_package_name);
     }
@@ -275,7 +275,7 @@ fn add_package_items(items: &mut Vec<FinderItem>, pkg: &Package) {
     let root_branch = branch_for(pkg.git_info());
     let cargo = &pkg.cargo;
     let root_name = pkg.root_directory_name().into_string();
-    let pkg_name = pkg.package_name().into_string();
+    let pkg_name = pkg.package_label().into_string();
     let cargo_name = (pkg_name != root_name).then_some(pkg_name);
     let root_typed_project_context = TypedProjectContext {
         project_name: &root_name,
@@ -287,7 +287,7 @@ fn add_package_items(items: &mut Vec<FinderItem>, pkg: &Package) {
 
     add_project_items_from_typed(items, &root_typed_project_context, cargo);
 
-    let pkg_parent_name = pkg.package_name().into_string();
+    let pkg_parent_name = pkg.package_label().into_string();
     for vendored_package in pkg.vendored() {
         add_vendored_items_typed(items, vendored_package, &pkg_parent_name);
     }
@@ -298,7 +298,7 @@ fn add_vendored_items_typed(
     project: &VendoredPackage,
     parent_name: &str,
 ) {
-    let project_name = project.package_name().into_string();
+    let project_name = project.package_label().into_string();
     let dir = project.display_path().into_string();
     let project_path: AbsolutePath = project.path().clone();
     let branch = String::new();

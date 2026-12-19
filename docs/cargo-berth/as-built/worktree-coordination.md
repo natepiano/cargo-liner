@@ -223,6 +223,11 @@ pub(crate) enum BerthExit {
 }
 ```
 
+Exit code `2` has two meanings.
+
+- An ordering rule blocks the command.
+- A repeated `release` finds that the recorded target lost evidence of integration. The message names the target and the missing commit. Restore the commit to the target. Run `cargo-berth release <id>` again.
+
 No status uses `3`.
 
 ### The harness hook surface
@@ -560,7 +565,17 @@ The rendered `reference-transaction` hook classifies phase/ref pairs in shell an
 
 Trunk-rename refresh keys on the deletion alone, since `git branch -m` emits only the delete. Candidate branches are those sharing the deleted trunk's tip, and a candidate is admitted only when its newest reflog subject matches `Branch: renamed {deleted} to {candidate}` exactly; `LocalBranchRenameProof` short-circuits to `MultipleMatches` at the second proof, and zero or several proofs leave the hook untouched. The rewrite runs in the hidden `__refresh-managed-hook-after-trunk-deletion` subcommand, spawned detached because it cannot run inside the hook that triggered it, and `PendingManagedHookReplacement` keeps the swap atomic so a failed write leaves the previous hook rather than an empty permissive one.
 
-A hook an earlier build wrote is replaced without `init`. The rendered hook exports `CARGO_BERTH_REFERENCE_TRANSACTION_TEMPLATE`, an FNV-1a fingerprint of the script rendered with every repository value empty, so a change to the template or to any constant it embeds changes it. `__reference-transaction` compares that value with its own before anything else; a match costs one comparison and starts nothing. Any other value, or none, sends it to `replace_outdated_reference_transaction_hook` with the policy worktree it runs in and the trunk ref the hook passed, which rewrites the hook through `PendingManagedHookReplacement` only when the file carries the marker, names that policy worktree, and differs from the current script. A missing hook, an unmanaged one, and one naming another policy worktree are left to `init`, and a hook that cannot be located or read is not identified as outdated; only a failed rewrite prints a diagnostic. The replacement is a new inode, so the hook in flight finishes from its open file and the next transaction runs the current one. A hand-edited hook that keeps the current fingerprint is current by this test, which is what lets fixtures pin an executable in hook text.
+The engine compares the version in the common Git directory with the package version, `FOLD_FORMAT_VERSION`, and fingerprints of both managed scripts.
+A match skips preparation. On a mismatch, the engine locks the shared ledger directory and checks the version again.
+The directory lock survives journal replacement. Required replay takes the journal lock for checkpoint publication.
+The engine refreshes `reference-transaction` and `post-commit` before the gate timer starts.
+It checks both executable scripts and the private context before it publishes the version atomically.
+Plain `init` records the same version after verification.
+
+The reference hook also exports `CARGO_BERTH_REFERENCE_TRANSACTION_TEMPLATE`.
+If the fingerprint differs or is absent, the engine checks the installed reference hook independently.
+It replaces an outdated managed script only when the policy worktree matches.
+The running hook finishes from its open file. The next transaction uses the replacement.
 
 `GitHookExecutionPolicy` normally enables hooks. Private reference writes in `git/refs/mod.rs` suppress hooks. Hook discovery in `init` and target updates in `integrate` retain the default policy. Git subprocesses append `core.hooksPath=/dev/null` to the Git configuration environment, so command traces keep the same arguments. Checkpoint repairs and deletions share one `update-ref --stdin` transaction per pass. Recorded HEAD edits use gix first when the repository supports it. If the edit fails, Git retries the complete batch. Both paths use zero wait for reference and packed reference locks. On termination signals the handler asks gix to remove its registered lock files before the default signal action.
 
@@ -682,7 +697,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Both managed hooks honor `CARGO_BERTH_BYPASS` in their first lines and carry their marker comment; installation never silently replaces an unmanaged hook.
 - The post-commit hook always exits 0. Drift warns, it never blocks a commit.
 - Alerts are a field on every envelope, orthogonal to `OutputFacts`.
-- Exit codes are stable and each names one condition. Reusing a code for a new condition is not allowed; `TerminalViewFailed` stays distinct from `LedgerUnreadable`.
+- Exit codes stay stable. Only exit code `2` has two meanings. Keep `TerminalViewFailed` separate from `LedgerUnreadable`.
 - The six frozen envelope fields and the `kind`/`data` tagging of `OutputFacts` are wire contract.
 - `Enrollment` keeps "not configured" as a reported state, never an error.
 - Git is reached only through `git/`. This module runs Git commands with `std::process::Command`. It uses gix for reads and recorded HEAD edits.

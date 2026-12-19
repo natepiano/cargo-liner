@@ -22,22 +22,17 @@ use cargo_berth_test_support::fixture_tempdir;
 use ledger_revision::observed_revision;
 use rusqlite::Connection;
 use serde::Deserialize;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 use stage_times_constants::STAGE_TIMES_ENV;
 use stage_times_constants::STAGE_TIMES_SCHEMA;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
-use support::parity_checkout;
 use support::process::start;
 
-const ORACLE: &[u8] = include_bytes!("next/oracle.py");
 const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
 
 #[derive(Deserialize)]
@@ -133,7 +128,7 @@ struct Projection {
     decision_files:    BTreeMap<PathBuf, Vec<u8>>,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq)]
 struct FindingRow {
     path:                 String,
     line:                 usize,
@@ -214,7 +209,6 @@ enum Effect {
     },
     Waive {
         finding_ids: Vec<String>,
-        reason:      String,
     },
     Close {
         issue:  String,
@@ -280,26 +274,6 @@ struct SiteCoordinate {
     line: usize,
 }
 
-struct DecisionReplay<'a> {
-    checkout: &'a ParityPython,
-    root:     &'a Path,
-    case:     &'a Path,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum DecisionReplayEffect<'a> {
-    Refresh {
-        issue:  &'a str,
-        parent: &'a str,
-    },
-    Waive {
-        finding_ids: &'a [String],
-        reason:      &'a str,
-        updated_at:  &'a str,
-    },
-}
-
 #[derive(Debug, Eq, PartialEq)]
 enum Entry {
     Directory,
@@ -330,10 +304,7 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
         &["request", "reply"],
     )?;
 
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let cases = oracle_cases(&checkout, root, "selected")?;
+    let cases = oracle_cases(root, "selected")?;
     let selected = cases
         .iter()
         .find(|case| case.name == "new-read")
@@ -349,7 +320,22 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
     )?;
 
     assert_eq!(cold.reuse["cells"]["misses"], 1);
-    assert_eq!(cold.reuse["cells"]["reasons"]["no_entry"], 1);
+    assert_eq!(cold.reuse["cells"]["reasons"]["unavailable"], 1);
+
+    for store in fresh_stores {
+        Connection::open(store.join("repo/selection.sqlite"))?
+            .execute_batch("DELETE FROM cell_summaries")?;
+    }
+    let (missing_reply, missing) = check_stage_report(
+        &mut command,
+        &reports,
+        fresh_stores,
+        0,
+        &["request", "ledger", "git", "cache", "selection", "reply"],
+    )?;
+    assert_eq!(cold_reply, missing_reply);
+    assert_eq!(missing.reuse["cells"]["misses"], 1);
+    assert_eq!(missing.reuse["cells"]["reasons"]["no_entry"], 1);
     let (warm_reply, warm) = check_stage_report(
         &mut command,
         &reports,
@@ -798,16 +784,13 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-decision-stores-");
     let root = fixture.path();
-    for case in oracle_cases(&checkout, root, "decision-stores")? {
+    for case in oracle_cases(root, "decision-stores")? {
         if case.name == "decision-in-former-store" {
             check_document_history_without_temp(root, &root.join(&case.name), &case.unit)?;
         }
-        compare_case(&checkout, root, case)?;
+        compare_case(root, case)?;
     }
     Ok(())
 }
@@ -884,14 +867,11 @@ fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> 
 
 #[test]
 fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-decision-work-tree-");
     let root = fixture.path();
-    for case in oracle_cases(&checkout, root, "relative-decision-store")? {
+    for case in oracle_cases(root, "relative-decision-store")? {
         let work_tree = root.join(&case.name).join("repo");
-        compare_case_with_work_tree(&checkout, root, case, Some(&work_tree))?;
+        compare_case_with_work_tree(root, case, Some(&work_tree))?;
     }
     Ok(())
 }
@@ -936,12 +916,9 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 
 #[test]
 fn next_preserves_the_reply_when_it_removes_the_old_table() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-next-");
     let root = fixture.path();
-    let case = oracle_cases(&checkout, root, "selected")?
+    let case = oracle_cases(root, "selected")?
         .into_iter()
         .find(|case| {
             matches!(case.staff_source, StaffSource::Local)
@@ -1636,12 +1613,9 @@ fn with_follow_memo_case(
     group: &str,
     check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-follow-memo-");
     let root = fixture.path();
-    let case = oracle_cases(&checkout, root, group)?
+    let case = oracle_cases(root, group)?
         .into_iter()
         .next()
         .ok_or("no follow fixture")?;
@@ -1864,27 +1838,18 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-next-");
     let root = fixture.path();
-    for case in oracle_cases(&checkout, root, group)? {
-        compare_case(&checkout, root, case)?;
+    for case in oracle_cases(root, group)? {
+        compare_case(root, case)?;
     }
     Ok(())
 }
 
 /// Build the fixtures of one oracle group under `root` and return its cases.
-fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
+fn oracle_cases(root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
     fs::create_dir(root.join("home"))?;
-    let output = output_with_input(
-        oracle_command(checkout, root)?
-            .arg("-")
-            .arg(root)
-            .arg(group),
-        ORACLE,
-    )?;
+    let output = support::restore(root, &format!("next/{group}"))?;
     assert!(
         output.status.success(),
         "Python next oracle ({group}): {}",
@@ -1898,30 +1863,11 @@ fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult
     Ok(cases)
 }
 
-fn oracle_command(checkout: &ParityPython, root: &Path) -> TestResult<FixtureCommand> {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let helpers = env::join_paths([tests.join("queue"), tests.join("oracle")])?;
-    let mut command = checkout.command();
-    command
-        .env("HOME", root.join("home"))
-        .env("XDG_CACHE_HOME", root.join("python-cache"))
-        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-        .env("CONF_DIR", root.join("config"))
-        .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-        .env("STYLE_TEST_READER_SOURCE", "python")
-        .env("PYTHONPATH", helpers)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
-    Ok(command)
-}
-
-fn compare_case(checkout: &ParityPython, root: &Path, case: NextCase) -> TestResult<()> {
-    compare_case_with_work_tree(checkout, root, case, None)
+fn compare_case(root: &Path, case: NextCase) -> TestResult<()> {
+    compare_case_with_work_tree(root, case, None)
 }
 
 fn compare_case_with_work_tree(
-    checkout: &ParityPython,
     root: &Path,
     case: NextCase,
     git_work_tree: Option<&Path>,
@@ -2004,13 +1950,8 @@ fn compare_case_with_work_tree(
             assert_eq!(notes, Value::Array(expected_notes), "{name} notes");
             before.assert_decision_files()?;
             let effects = serde_json::from_value::<Vec<Effect>>(effects)?;
-            let decision_replay = DecisionReplay {
-                checkout,
-                root,
-                case: &directory,
-            };
             assert_eq!(
-                before.apply(effects, &decision_replay)?,
+                before.apply(effects, &directory)?,
                 *after,
                 "{name} final state"
             );
@@ -2184,7 +2125,7 @@ impl Projection {
         Ok(())
     }
 
-    fn apply(mut self, effects: Vec<Effect>, replay: &DecisionReplay<'_>) -> TestResult<Self> {
+    fn apply(mut self, effects: Vec<Effect>, directory: &Path) -> TestResult<Self> {
         for (index, effect) in effects.into_iter().enumerate() {
             // Match the replay clock in next/oracle.py.
             let updated_at = format!("2100-01-01T00:00:00.{index:06}+00:00");
@@ -2228,10 +2169,9 @@ impl Projection {
                         row.follow(&tip, reading, &updated_at)?;
                     }
                 },
-                Effect::Waive {
-                    finding_ids,
-                    reason,
-                } => self.waive(replay, &finding_ids, &reason, &updated_at)?,
+                Effect::Waive { finding_ids, .. } => {
+                    self.waive(directory, index, &finding_ids, &updated_at)?
+                },
                 Effect::Close { issue, reason } => {
                     self.decision_commands.push(vec![
                         "close".into(),
@@ -2245,13 +2185,7 @@ impl Projection {
                         .decision_files
                         .get_mut(Path::new(&issue))
                         .ok_or_else(|| format!("missing decision {issue}"))?;
-                    *saved = replay.apply(
-                        &DecisionReplayEffect::Refresh {
-                            issue:  &issue,
-                            parent: &parent,
-                        },
-                        &self.findings,
-                    )?;
+                    *saved = recorded_result(directory, index)?;
                     self.decision_commands.push(vec![
                         "refresh".into(),
                         issue,
@@ -2282,19 +2216,12 @@ impl Projection {
 
     fn waive(
         &mut self,
-        replay: &DecisionReplay<'_>,
+        directory: &Path,
+        index: usize,
         finding_ids: &[String],
-        reason: &str,
         updated_at: &str,
     ) -> TestResult<()> {
-        self.judgments = replay.apply(
-            &DecisionReplayEffect::Waive {
-                finding_ids,
-                reason,
-                updated_at,
-            },
-            &self.findings,
-        )?;
+        self.judgments = recorded_result(directory, index)?;
         for id in finding_ids {
             let row = self.finding(id)?;
             row.state = "waived".into();
@@ -2358,31 +2285,14 @@ impl Projection {
     }
 }
 
-impl DecisionReplay<'_> {
-    fn apply<T: DeserializeOwned>(
-        &self,
-        effect: &DecisionReplayEffect<'_>,
-        findings: &BTreeMap<String, FindingRow>,
-    ) -> TestResult<T> {
-        let output = output_with_input(
-            oracle_command(self.checkout, self.root)?
-                .arg("-")
-                .arg(self.case)
-                .arg("replay-effect")
-                .arg(serde_json::to_string(&json!({
-                    "effect": effect,
-                    "findings": findings,
-                }))?),
-            ORACLE,
-        )?;
-        assert!(
-            output.status.success(),
-            "Python decision replay in {}: {}",
-            self.case.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(serde_json::from_slice(&output.stdout)?)
-    }
+// The test compares the full ordered effect list before it uses these Python results.
+fn recorded_result<T: DeserializeOwned>(directory: &Path, index: usize) -> TestResult<T> {
+    let mut results: BTreeMap<usize, Value> =
+        serde_json::from_slice(&fs::read(directory.join("replay.json"))?)?;
+    let value = results
+        .remove(&index)
+        .ok_or_else(|| format!("missing result for effect {index}"))?;
+    Ok(serde_json::from_value(value)?)
 }
 
 impl FindingRow {

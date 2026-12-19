@@ -37,5 +37,7 @@ pub use app::Repaint;
 pub use app::TerminalApp;
 pub(crate) use deadline::StatusDeadline;
 pub use deadline::VisualDeadline;
+pub use keys::dispatch_global_shortcuts_key;
 pub use keys::dispatch_key;
+pub use keys::dispatch_keymap_key;
 pub use lifecycle::run_terminal;

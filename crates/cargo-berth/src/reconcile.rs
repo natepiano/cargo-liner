@@ -3425,7 +3425,7 @@ fn later_holder_settlement_extent(
     path_case: Option<PathCase>,
 ) -> Option<MergeExtent> {
     let (
-        MergeExtent::Protected { key, .. },
+        MergeExtent::Protected { key, scopes },
         IntegrationEvidenceStatus::Integrated {
             trunk_oid,
             proof: IntegrationProof::ProtectedTipAncestor,
@@ -3443,10 +3443,43 @@ fn later_holder_settlement_extent(
         return None;
     }
     let snapshot = &plan.action.repository_snapshot;
-    let mut later = reservation::phase_boundary::later_holder_claims(reservations, reservation)
-        .filter(|other| {
-            snapshot.recorded_target(other.id()) == snapshot.recorded_target(reservation.id())
-        });
+    let later = || {
+        reservation::phase_boundary::later_holder_claims(reservations, reservation).filter(
+            |other| {
+                snapshot.recorded_target(other.id()) == snapshot.recorded_target(reservation.id())
+            },
+        )
+    };
+    // Several merged checkpoints can share a path with one active claim.
+    // Keep the active claim's full merge protection when the older checkpoints settle.
+    let mut active =
+        later().filter(|other| matches!(other.lifecycle(), ReservationLifecycle::Active));
+    if let Some(owner) = active.next()
+        && active.next().is_none()
+        && let MergeExtent::Protected {
+            key: owner_key,
+            scopes: protected,
+        } = planned_merge_extent(owner.id(), &plan.operations)
+            .unwrap_or_else(|| owner.merge_extent())
+        && owner_key == key
+        && scopes
+            .as_slice()
+            .iter()
+            .all(|scope| protected.as_slice().contains(scope))
+    {
+        let proof = reservation::phase_boundary::later_claim_protects_paths(
+            &plan.action.repository_root,
+            owner,
+            protected_tip.as_ref(),
+            key,
+            scopes,
+            path_case,
+        );
+        if later_claim_allows_settlement(&proof, reservation.id(), &mut std::io::stderr()) {
+            return Some(MergeExtent::Empty { key: key.clone() });
+        }
+    }
+    let mut later = later();
     let next = later.next()?;
     if later.next().is_some() {
         return None;
@@ -4537,7 +4570,7 @@ impl Display for GateReconciliationError {
             Self::Config(error) => error.fmt(formatter),
             Self::RewriteSubjectChanged(id) => write!(
                 formatter,
-                "reservation {id} changed during rewrite acceptance; retry reconciliation"
+                "reservation {id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
             ),
             Self::Reservation(error) => error.fmt(formatter),
             Self::Edge(error) => error.fmt(formatter),
@@ -6566,7 +6599,7 @@ impl ReconcileError {
             Self::RewriteSubjectChanged(reservation_id) => OutputEnvelope::contention(
                 command_verb,
                 &format!(
-                    "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
+                    "reservation {reservation_id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
                 ),
             ),
             error @ (Self::ConcurrentObservationWorkerPanicked(_)
@@ -6600,7 +6633,7 @@ impl Display for ReconcileError {
             },
             Self::RewriteSubjectChanged(reservation_id) => write!(
                 formatter,
-                "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
+                "reservation {reservation_id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
             ),
             Self::UnexpectedDriftPreflightMutation(path) => {
                 write!(
@@ -6746,7 +6779,7 @@ mod tests {
         assert_eq!(
             output["message"],
             format!(
-                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}",
+                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.",
                 root.display()
             )
         );

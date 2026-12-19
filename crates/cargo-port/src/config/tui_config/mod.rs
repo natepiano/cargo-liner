@@ -1,4 +1,3 @@
-mod git_settings;
 mod project_selection;
 
 use serde::Serialize;
@@ -10,6 +9,8 @@ use crate::constants::DEFAULT_CI_RUN_COUNT;
 use crate::constants::DEFAULT_DISCOVERY_SHIMMER_SECS;
 use crate::constants::DEFAULT_EDITOR;
 use crate::constants::DEFAULT_INLINE_DIR;
+use crate::constants::DEFAULT_MAIN_BRANCH;
+use crate::constants::DEFAULT_REMOTE_HOST_URL;
 
 /// TUI display and behaviour settings.
 #[derive(Clone, Debug, PartialEq, confique::Config, Serialize)]
@@ -100,9 +101,9 @@ impl Default for TuiConfig {
             include_non_rust:        NonRustInclusion::Exclude,
             editor:                  DEFAULT_EDITOR.to_string(),
             terminal_command:        String::new(),
-            main_branch:             git_settings::default_main_branch(),
+            main_branch:             DEFAULT_MAIN_BRANCH.to_string(),
             other_primary_branches:  Vec::new(),
-            default_remote_host_url: git_settings::default_remote_host_url(),
+            default_remote_host_url: DEFAULT_REMOTE_HOST_URL.to_string(),
             discovery_shimmer_secs:  DEFAULT_DISCOVERY_SHIMMER_SECS,
         }
     }

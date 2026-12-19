@@ -1,17 +1,21 @@
 mod background_services;
+mod checkout;
 mod config;
 mod constants;
 mod crates_io_refresh;
 mod dispatch;
+mod keymap;
 mod lint_runtime;
 mod metadata_handlers;
 mod poll;
+mod project_refresh;
+mod pull_requests;
 mod quota_refresh;
-mod repo_handlers;
 mod running_toasts;
 mod service_handlers;
 mod startup;
 mod startup_phase;
+mod theme;
 
 #[cfg(test)]
 mod deleted_rescan_tests;

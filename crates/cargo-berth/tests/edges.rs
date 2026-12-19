@@ -394,7 +394,7 @@ fn assert_cycle_claim_refused(root: &Path, output: &Output, before: &[u8], cycle
         .expect("refusal should explain the cycle");
     let traversal = message
         .strip_prefix("The requested ordering would create cycle ")
-        .and_then(|message| message.strip_suffix(". No ordering was recorded."))
+        .and_then(|message| message.strip_suffix(". No ordering was recorded. Run `cargo-berth board --json` to inspect the reservations and their order."))
         .expect("refusal should name a complete cycle")
         .split(" -> ")
         .collect::<Vec<_>>();
@@ -594,7 +594,8 @@ fn assert_explicit_witness_evidence(
     witness: &str,
 ) {
     let released = run_berth_with_git_trace(root, &["release", reservation_id, "--json"], "");
-    assert!(released.output.status.success());
+    let expected_exit = if status == "integrated" { 0 } else { 2 };
+    assert_eq!(released.output.status.code(), Some(expected_exit));
     assert_eq!(scoped_patch_comparison_count(&released), 0);
     let output = json_output(&released.output);
     assert_eq!(output["payload"]["data"]["status"], "already_settled");
@@ -1741,7 +1742,7 @@ fn deferred_ordering_is_replayable_and_duplicate_or_reverse_resolution_is_reject
         traversals.iter().any(|cycle| {
             *message
                 == format!(
-                    "The requested ordering would create cycle {cycle}. No ordering was recorded."
+                    "The requested ordering would create cycle {cycle}. No ordering was recorded. Run `cargo-berth board --json` to inspect the reservations and their order."
                 )
         }),
         "{message}"

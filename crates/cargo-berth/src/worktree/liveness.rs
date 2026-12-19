@@ -29,6 +29,7 @@ use super::identity::RegisteredWorktreeBacklink;
 use super::identity::RegisteredWorktreeIdentity;
 use super::identity::RegisteredWorktreeOwnerObservation;
 use super::identity::ValidatedWorktreeOwner;
+use crate::git;
 use crate::git::GitError;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
@@ -37,6 +38,7 @@ use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
@@ -152,7 +154,9 @@ impl WorktreeMarkerSweepContext {
                 RegisteredWorktreeIdentity::Resolved(worktree_id) => {
                     is_active(worktree_id, coordination_run_id)
                 },
-                RegisteredWorktreeIdentity::Unavailable => false,
+                RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable => {
+                    false
+                },
             })
     }
 }
@@ -184,8 +188,44 @@ impl WorktreeRegistry {
 
     /// Search every registration, including a moved or locked holder.
     pub(crate) fn holder_identity_presence(&self, holder: WorktreeId) -> HolderIdentityPresence {
+        Self::identity_presence(self.registrations.iter(), holder)
+    }
+
+    /// Only release can exclude unrelated registrations with no identity file.
+    pub(crate) fn release_holder_presence(
+        &self,
+        reservation: &Reservation,
+    ) -> HolderIdentityPresence {
+        Self::identity_presence(
+            self.release_candidates(reservation),
+            reservation.actor().worktree,
+        )
+    }
+
+    fn release_candidates<'a>(
+        &'a self,
+        reservation: &'a Reservation,
+    ) -> impl Iterator<Item = &'a WorktreeRegistration> {
+        self.registrations.iter().filter(move |registration| {
+            if !matches!(registration.location, RegisteredWorktreeLocation::Discovered {
+                identity: RegisteredWorktreeIdentity::Missing, ..
+            }) {
+                return true;
+            }
+            let holder: &Path = reservation.worktree_root().as_ref();
+            registration.root == holder || matches!(
+                (reservation.head_snapshot(), &registration.attachment),
+                (ClaimHeadSnapshot::Branch { full_ref, .. }, WorktreeBranchAttachment::Attached(branch)) if full_ref == branch
+            )
+        })
+    }
+
+    fn identity_presence<'a>(
+        registrations: impl Iterator<Item = &'a WorktreeRegistration>,
+        holder: WorktreeId,
+    ) -> HolderIdentityPresence {
         let mut presence = HolderIdentityPresence::Absent;
-        for registration in &self.registrations {
+        for registration in registrations {
             match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
                     identity: RegisteredWorktreeIdentity::Resolved(identity),
@@ -196,7 +236,8 @@ impl WorktreeRegistry {
                     ..
                 } => {},
                 RegisteredWorktreeLocation::Discovered {
-                    identity: RegisteredWorktreeIdentity::Unavailable,
+                    identity:
+                        RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable,
                     ..
                 }
                 | RegisteredWorktreeLocation::Unavailable => {
@@ -205,6 +246,53 @@ impl WorktreeRegistry {
             }
         }
         presence
+    }
+
+    /// Describe each registration that prevents proof of holder absence.
+    pub(crate) fn identity_blockers(&self, common: &Path, reservation: &Reservation) -> String {
+        self.release_candidates(reservation)
+            .filter_map(|registration| {
+                let root = &registration.root;
+                let (directory, reason) = match &registration.location {
+                    RegisteredWorktreeLocation::Discovered {
+                        context, identity, ..
+                    } => {
+                        let reason = match identity {
+                            RegisteredWorktreeIdentity::Resolved(_) => return None,
+                            RegisteredWorktreeIdentity::Missing => {
+                                let holder: &Path = reservation.worktree_root().as_ref();
+                                if root == holder {
+                                    "no cargo-berth identity at the recorded holder path".to_owned()
+                                } else if let WorktreeBranchAttachment::Attached(branch) = &registration.attachment {
+                                    format!("no cargo-berth identity on the recorded holder branch {branch}")
+                                } else {
+                                    "no cargo-berth identity".to_owned()
+                                }
+                            },
+                            RegisteredWorktreeIdentity::Unavailable => {
+                                "cannot read the cargo-berth identity".to_owned()
+                            },
+                        };
+                        (
+                            context.administrative_directory().display().to_string(),
+                            reason,
+                        )
+                    },
+                    RegisteredWorktreeLocation::Unavailable => (
+                        git::registration_directory(common, root).map_or_else(
+                            || "unknown Git directory".to_owned(),
+                            |path| path.display().to_string(),
+                        ),
+                        "cannot read the cargo-berth identity".to_owned(),
+                    ),
+                };
+                Some(format!(
+                    "{directory} (worktree {}): {reason}.",
+                    root.display()
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Enumerate enrollment candidates from the same registry observation.
@@ -292,25 +380,27 @@ impl WorktreeRegistry {
         observation(WorktreeLiveness::Orphaned, WorktreeHead::Unavailable)
     }
 
-    /// Check whether a different worktree identity now owns the same Git registration.
-    pub(crate) fn proves_holder_registration_replaced(
+    /// Find a different checkout at the recorded holder path.
+    pub(crate) fn replacement_at_holder_path(
         &self,
         common_git_directory: &Path,
         reservation: &Reservation,
-    ) -> bool {
-        self.registrations.iter().any(|registration| {
-            registration.root == reservation.worktree_root().as_ref()
-                && matches!(
-                    &registration.location,
-                    RegisteredWorktreeLocation::Discovered {
-                        context,
-                        identity: RegisteredWorktreeIdentity::Resolved(identity),
-                        backlink: RegisteredWorktreeBacklink::Matches,
-                    } if context.common_git_directory() == common_git_directory
-                        && context.administrative_locator() == reservation.worktree_locator()
-                        && *identity != reservation.actor().worktree
-                )
-        })
+    ) -> Option<(WorktreeId, &WorktreeContext)> {
+        self.registrations
+            .iter()
+            .find_map(|registration| match &registration.location {
+                RegisteredWorktreeLocation::Discovered {
+                    context,
+                    identity: RegisteredWorktreeIdentity::Resolved(identity),
+                    backlink: RegisteredWorktreeBacklink::Matches,
+                } if registration.root == reservation.worktree_root().as_ref()
+                    && context.common_git_directory() == common_git_directory
+                    && *identity != reservation.actor().worktree =>
+                {
+                    Some((*identity, context))
+                },
+                _ => None,
+            })
     }
 
     /// Discover contexts whose administrative directories are eligible for marker sweeping.

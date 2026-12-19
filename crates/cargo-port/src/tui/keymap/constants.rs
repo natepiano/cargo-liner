@@ -1,3 +1,8 @@
+#[cfg(test)]
+use std::cell::RefCell;
+#[cfg(test)]
+use std::path::PathBuf;
+
 // keymap migration keys
 
 pub(super) const CLEAN_ACTION_KEY: &str = "clean";
@@ -27,3 +32,40 @@ pub(super) const LEGACY_CLEAN_SCOPES: [&str; 6] = [
 ];
 pub(super) const REMOVED_PROJECT_LIST_GLOBAL_ACTIONS: [(&str, &str); 2] =
     [("open_editor", "open_editor"), ("rescan", "rescan")];
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static KEYMAP_PATH_OVERRIDE: RefCell<Option<PathBuf>> = const {
+        RefCell::new(None)
+    };
+}
+
+#[cfg(test)]
+pub(super) const APP_SIDE_ARRAY_TOML: &str = r#"
+[project_list]
+collapse_all = "-"
+collapse_row = ["shift-left", "h"]
+expand_all   = "+"
+expand_row   = ["shift-right", "l"]
+
+[package]
+activate = "enter"
+
+[git]
+activate = "enter"
+
+[targets]
+activate      = "enter"
+release_build = "r"
+
+[ci_runs]
+activate    = "enter"
+clear_cache = "d"
+fetch_more  = "f"
+show_all    = "a"
+show_branch = "b"
+
+[lints]
+activate      = "enter"
+clear_history = "d"
+"#;

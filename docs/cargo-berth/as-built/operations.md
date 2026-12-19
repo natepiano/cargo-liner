@@ -214,21 +214,28 @@ wrapper allows the edit, leaves a pending marker whose `action` is `editing`,
 and the next journal write imports it. The engine honors the variable the same
 way when it is invoked directly.
 
+## Engine upgrades
+
+Install the new binary once. The installer needs no repository list.
+Each enrolled repository prepares itself on the first engine call after a version change.
+All worktrees share the result through the common Git directory.
+
+The engine prepares the replay checkpoint and refreshes both managed hooks before the gate timer starts.
+The first call can take longer than the gate deadline if it must replay the full journal.
+Other calls wait for that preparation.
+The engine preserves unmanaged hooks.
+If preparation or verification fails, the command continues under its usual rules.
+The next call retries the repair.
+
 ## Recovery
 
-`init` has four branches:
+Plain `init` and the recovery commands have these effects.
 
-- After installing the binary, run `cargo berth init` in each enrolled repository before the next gate.
-  This step can replay the full journal outside the gate deadline.
-  If `init` reports `ledger_unreadable` for the checkpoint, correct the reported problem and run `init` again.
-- Plain `cargo berth init` creates a missing ledger and main-worktree config,
-  ensures the configuration is excluded through the common Git `info/exclude`,
-  installs or refreshes each managed hook without replacing an unmanaged hook,
-  and enrolls existing worktree work as described under
-  [Worktree enrollment](#worktree-enrollment). A hook change alone needs no
-  `init`: the first ref transaction a managed `reference-transaction` hook from
-  an earlier build sends to `cargo-berth` replaces that hook with the current
-  one.
+- Plain `cargo berth init` creates the ledger and main worktree configuration if necessary.
+  It adds the configuration to the common Git `info/exclude` file.
+  It prepares the checkpoint and installs both managed hooks.
+  It preserves unmanaged hooks and enrolls existing work as described under
+  [Worktree enrollment](#worktree-enrollment).
 - `cargo berth init --repair-projection` rebuilds `reservations.json` from
   journal truth and deletes `replay-checkpoint.json`, so the journal replays
   from byte 0, and `journal-compaction-refused.json`, so the next transaction
@@ -259,26 +266,24 @@ Reinitialized cargo-berth after confirmed order review; discarded 45 journal byt
 A ledger I/O error gives the operation, path and cause. For example, an identity read can report the following message.
 
 ```text
-cargo-berth check failed. Cannot read the repository identity at /repo/.git/cargo-berth/repo-instance-id: Permission denied (os error 13)
+cargo-berth check failed. Cannot read the repository identity at /repo/.git/cargo-berth/repo-instance-id: Permission denied (os error 13). Check the repository and ledger with `cargo-berth board --json`.
 ```
 
-A malformed record looks like this and is the case for confirmed
-reinitialization:
+A malformed record can produce this message.
 
 ```text
-cargo-berth init failed. journal replay failed: journal record 1 is corrupt: missing field `event_id` at line 1 column 44
+cargo-berth init failed. journal replay failed: journal record 1 is corrupt at /ledger/journal.ndjson: missing field `event_id` at line 1 column 44. Preserve journal.ndjson. Verify the journal with a compatible cargo-berth version. Run `cargo-berth board --json`.
 [exit 4]
 ```
 
-A record with a schema version this executable does not write is different:
+An unsupported schema version can produce this message.
 
 ```text
-cargo-berth init failed. journal replay failed: journal schema version 2 is unsupported
+cargo-berth init failed. journal replay failed: journal schema version 2 is unsupported at /ledger/journal.ndjson. Preserve journal.ndjson. Verify the journal with a compatible cargo-berth version. Run `cargo-berth board --json`.
 [exit 4]
 ```
 
-Upgrade `cargo-berth` for an unsupported schema version rather than
-reinitializing that journal.
+Upgrade `cargo-berth` for an unsupported schema version. Keep the journal.
 
 An outstanding reservation needs no command once its work reaches its
 recorded target (the target's upstream, when one is configured): ordinary reconciliation (`board`, `check`, the post-Bash hook,
@@ -397,7 +402,7 @@ old and no process holds its lock. Anything
 other than agreement is a refusal that leaves the journal unchanged:
 
 ```text
-cargo-berth init failed. journal compaction refused for /ledger/journal.ndjson: the compacted journal replays differently from the original journal. The journal is unchanged.
+cargo-berth init failed. journal compaction refused for /ledger/journal.ndjson: the compacted journal replays differently from the original journal. The journal is unchanged. Check the original journal with `cargo-berth board --json` before you retry compaction.
 [exit 4]
 ```
 

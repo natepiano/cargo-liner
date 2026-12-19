@@ -642,7 +642,8 @@ fn write_allow_notice(system_message: &'static str, detail: &str) -> ExitCode {
 
 fn refuse_hook_request(reason: &str) {
     write_stderr_line(&format!(
-        "cargo-berth refused this edit hook request: {reason}"
+        "cargo-berth refused this edit hook request: {}. Correct the hook request. Run `cargo-berth hook pre-tool-use` with the corrected JSON on standard input.",
+        reason.trim_end_matches('.')
     ));
 }
 

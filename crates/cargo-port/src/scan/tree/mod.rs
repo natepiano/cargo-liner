@@ -2,7 +2,6 @@ use std::cmp::Ordering;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::Component;
 use std::path::Path;
 
 use itertools::Itertools;
@@ -21,13 +20,11 @@ use crate::project::WorktreeGroup;
 
 mod build;
 mod vendored;
-mod workspace;
 mod worktrees;
 
 pub(crate) use build::build_tree;
+pub(crate) use tui_pane::normal_path_segments as normalize_workspace_path;
 use vendored::extract_vendored_new;
-pub(crate) use workspace::normalize_workspace_path;
-use workspace::workspace_member_paths_new;
 pub(super) fn merge_worktrees_new(items: &mut Vec<RootItem>) {
     worktrees::merge_worktrees_new(items);
 }

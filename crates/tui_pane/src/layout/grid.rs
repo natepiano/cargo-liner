@@ -1,4 +1,5 @@
 use ratatui::layout::Constraint;
+use ratatui::layout::Position;
 use ratatui::layout::Rect;
 
 /// Axis length spec for a pane in a grid layout.
@@ -109,6 +110,15 @@ impl<Id> ResolvedPaneLayout<Id> {
 }
 
 impl<Id: Copy + Eq> ResolvedPaneLayout<Id> {
+    /// Return the first pane at the pointer after the caller handles the excluded pane.
+    #[must_use]
+    pub fn pane_at_except(&self, position: Position, excluded: Id) -> Option<Id> {
+        self.panes
+            .iter()
+            .find(|resolved| resolved.pane != excluded && resolved.area.contains(position))
+            .map(|resolved| resolved.pane)
+    }
+
     /// Look up the rect for `pane`. Returns [`Rect::ZERO`] when absent.
     #[must_use]
     pub fn area(&self, pane: Id) -> Rect {

@@ -64,7 +64,7 @@ pub(super) use lints::LintsData;
 #[cfg(test)]
 pub(super) use lints::LintsProjectKind;
 pub(super) use lints::build_lints_data;
-pub(super) use lints::render_lints_pane_body;
+pub(super) use lints::constants as lint_constants;
 pub(super) use output::CapturedOutputRow;
 pub(super) use output::OutputCopyAvailability;
 pub(super) use output::OutputPane;
@@ -135,6 +135,7 @@ pub(super) use spec::PaneBehavior;
 pub(super) use spec::PaneId;
 pub(super) use spec::behavior;
 pub(super) use spec::size_spec;
+pub(super) use support::table_draw_window;
 pub(super) use system::Panes;
 pub(super) use targets::BuildMode;
 pub(super) use targets::RunTargetKind;

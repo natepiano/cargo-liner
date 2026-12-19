@@ -194,6 +194,13 @@ pub(crate) fn judge_checkpoint_integration(
     declared_scopes: &ReservationScopeSet,
     observed_target_path_case: Option<PathCase>,
 ) -> ReservationIntegrationJudgment {
+    // An unavailable checkout cannot erase a known negative result for the protected tip.
+    if matches!(evidence, IntegrationEvidenceStatus::NotIntegrated)
+        && matches!(extent, MergeExtent::Unavailable { .. })
+        && extent.observed_unmerged_work()
+    {
+        return ReservationIntegrationJudgment::NotIntegrated;
+    }
     if let (
         IntegrationEvidenceStatus::Integrated {
             trunk_oid,

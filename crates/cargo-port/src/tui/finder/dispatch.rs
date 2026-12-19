@@ -131,6 +131,21 @@ pub(in crate::tui) fn handle_finder_text_key(app: &mut App, key: KeyCode) {
     }
 }
 
+pub(in crate::tui) fn open_finder(app: &mut App) {
+    let (index, col_widths) = super::build_finder_index(&app.project_list);
+    let finder = &mut app.project_list.finder;
+    finder.index = index;
+    finder.col_widths = col_widths;
+    app.overlays.set_finder_return(*app.framework.focused());
+    app.set_focus(FocusedPane::App(AppPaneId::Finder));
+    app.overlays.open_finder();
+    let finder = &mut app.project_list.finder;
+    finder.query.clear();
+    finder.results.clear();
+    finder.total = 0;
+    app.overlays.finder_pane.viewport.home();
+}
+
 fn close_finder(app: &mut App) {
     let focused_pane = app
         .overlays

@@ -29,15 +29,10 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
-use support::output_with_input;
-use support::parity_checkout;
 use support::process;
 
-const ORACLE: &[u8] = include_bytes!("queue/oracle.py");
 const UNIT: &str = "101";
 
 #[derive(Deserialize)]
@@ -254,15 +249,12 @@ fn queue_excludes_widened_paths_and_rename_references_held_by_peers() -> TestRes
 /// changes.
 #[test]
 fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-queue-summary-");
     let root = fixture.path();
     let state = root.join("state");
     let database = state.join("repo").join(FACT_DATABASE_NAME);
     let mut planted_served = 0;
-    for mut case in oracle_cases(&checkout, root, "ordering")? {
+    for mut case in oracle_cases(root, "ordering")? {
         let ledger = root.join(&case.name).join("ledger.sqlite");
         clear_summaries(&database)?;
         drop_ledger_revision(&ledger)?;
@@ -356,37 +348,18 @@ fn sorted(mut reply: Value) -> Value {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-queue-");
     let root = fixture.path();
-    for case in oracle_cases(&checkout, root, group)? {
+    for case in oracle_cases(root, group)? {
         let state = fixture_tempdir("cargo-style-queue-state-");
         compare_case(root, state.path(), &case)?;
     }
     Ok(())
 }
 
-fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult<Vec<QueueCase>> {
+fn oracle_cases(root: &Path, group: &str) -> TestResult<Vec<QueueCase>> {
     fs::create_dir(root.join("home"))?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", root.join("home"))
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root)
-            .arg(group),
-        ORACLE,
-    )?;
+    let output = support::restore(root, &format!("queue/{group}"))?;
     assert!(
         output.status.success(),
         "Python queue oracle ({group}): {}",

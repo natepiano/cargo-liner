@@ -312,7 +312,7 @@ impl AppBuilder<Started> {
             mouse_pos: None,
             framework,
             framework_keymap: Rc::new(framework_keymap),
-            pending_nav_chord: Vec::new(),
+            pending_nav_chord: tui_pane::NavigationChord::default(),
             row_presentation: RowPresentationState::Unknown,
             #[cfg(test)]
             fixture_dirs: None,
