@@ -191,7 +191,10 @@ impl WorktreeContext {
             return Ok(RegisteredWorktreeAvailability::Unavailable);
         };
         let dot_git = repository_root.join(GIT_DIRECTORY_NAME);
-        if registered_path_type(&dot_git).is_some_and(|kind| kind.is_dir()) {
+        let Some(kind) = registered_path_type(&dot_git) else {
+            return Ok(RegisteredWorktreeAvailability::Unavailable);
+        };
+        if kind.is_dir() {
             let Ok(registered_git_directory) = fs::canonicalize(&dot_git) else {
                 return Ok(RegisteredWorktreeAvailability::Unavailable);
             };
@@ -206,7 +209,7 @@ impl WorktreeContext {
             )
             .map(RegisteredWorktreeAvailability::Readable);
         }
-        if registered_path_type(&dot_git).is_some_and(|kind| kind.is_file()) {
+        if kind.is_file() {
             let Ok(administrative_directory) = read_git_directory_file(&dot_git) else {
                 return Ok(RegisteredWorktreeAvailability::Unavailable);
             };
