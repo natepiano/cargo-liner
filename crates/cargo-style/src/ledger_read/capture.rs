@@ -7,6 +7,7 @@ use std::fs::DirEntry;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io;
+use std::io::Error;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
@@ -29,14 +30,26 @@ pub(super) struct Capture {
 
 impl Capture {
     pub(super) fn create(repository: &OsStr) -> io::Result<Self> {
-        let config = machine_config::config_directory()?.join(BUILD_CONFIG);
-        let text = outside_reads::read_to_string(&config)?;
-        let root = build_root(&text, &machine_config::short_host_name()?, &env::temp_dir())?;
+        let directory = machine_config::config_directory()
+            .map_err(|error| at_path(Path::new(BUILD_CONFIG), &error))?;
+        Self::create_in(repository, &directory, &env::temp_dir())
+    }
+
+    pub(super) fn create_in(
+        repository: &OsStr,
+        config_directory: &Path,
+        temporary: &Path,
+    ) -> io::Result<Self> {
+        let config = config_directory.join(BUILD_CONFIG);
+        let text =
+            outside_reads::read_to_string(&config).map_err(|error| at_path(&config, &error))?;
+        let host = machine_config::short_host_name().map_err(|error| at_path(&config, &error))?;
+        let root = build_root(&text, &host, temporary).map_err(|error| at_path(&config, &error))?;
         let folder = capture_folder(root, repository)?;
         // Hold the folder lock until the new directory has its own lock.
         let _guard = lock_directory(&folder)?;
-        for entry in fs::read_dir(&folder)? {
-            let entry = entry?;
+        for entry in fs::read_dir(&folder).map_err(|error| at_path(&folder, &error))? {
+            let entry = entry.map_err(|error| at_path(&folder, &error))?;
             if entry
                 .file_name()
                 .as_encoded_bytes()
@@ -44,13 +57,14 @@ impl Capture {
             {
                 match remove_stale(&entry) {
                     Err(error) if error.kind() == ErrorKind::NotFound => {},
-                    result => result?,
+                    result => result.map_err(|error| at_path(&entry.path(), &error))?,
                 }
             }
         }
         let directory = tempfile::Builder::new()
             .prefix(SNAPSHOT_PREFIX)
-            .tempdir_in(folder)?;
+            .tempdir_in(&folder)
+            .map_err(|error| at_path(&folder, &error))?;
         let lock = lock_directory(directory.path())?;
         Ok(Self {
             directory,
@@ -61,6 +75,10 @@ impl Capture {
     pub(super) fn path(&self) -> &Path { self.directory.path() }
 }
 
+fn at_path(path: &Path, error: &Error) -> Error {
+    io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 fn build_root(text: &str, host: &str, temporary: &Path) -> io::Result<PathBuf> {
     let settings = machine_config::machine_settings(text);
     let setting = |key: &str| {
@@ -69,15 +87,21 @@ fn build_root(text: &str, host: &str, temporary: &Path) -> io::Result<PathBuf> {
     let expand = |value: &str| {
         let path = value.replace(TEMP_DIRECTORY_VARIABLE, &temporary.to_string_lossy());
         machine_config::expand_home(Path::new(&path))
+            .map_err(|error| at_path(Path::new(&path), &error))
     };
     let root = expand(
         setting(BUILD_ROOT)
             .ok_or_else(|| io::Error::other("missing roots.build in build_folders.conf"))?,
     )?;
     if !root.is_absolute() {
-        return Err(io::Error::other("roots.build must be absolute"));
+        return Err(io::Error::other(format!(
+            "roots.build must be absolute: {}",
+            root.display()
+        )));
     }
-    let resolved = root.canonicalize()?;
+    let resolved = root
+        .canonicalize()
+        .map_err(|error| at_path(&root, &error))?;
     let configured = EXCLUDED_ROOTS.into_iter().filter_map(setting).map(expand);
     for excluded in std::iter::once(Ok(temporary.to_owned())).chain(configured) {
         let excluded = excluded?;
@@ -107,22 +131,26 @@ fn capture_folder(mut folder: PathBuf, repository: &OsStr) -> io::Result<PathBuf
         folder.push(component);
         match fs::create_dir(&folder) {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                if !folder.symlink_metadata()?.is_dir() {
+                if !folder
+                    .symlink_metadata()
+                    .map_err(|error| at_path(&folder, &error))?
+                    .is_dir()
+                {
                     return Err(io::Error::other(format!(
                         "invalid build folder {}",
                         folder.display()
                     )));
                 }
             },
-            result => result?,
+            result => result.map_err(|error| at_path(&folder, &error))?,
         }
     }
     Ok(folder)
 }
 
 fn lock_directory(path: &Path) -> io::Result<File> {
-    let directory = File::open(path)?;
-    directory.lock()?;
+    let directory = File::open(path).map_err(|error| at_path(path, &error))?;
+    directory.lock().map_err(|error| at_path(path, &error))?;
     Ok(directory)
 }
 

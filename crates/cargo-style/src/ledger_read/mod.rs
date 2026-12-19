@@ -8,6 +8,7 @@ mod selection;
 pub(crate) mod tickets;
 
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs;
 use std::io;
@@ -457,6 +458,14 @@ impl LedgerSnapshot<()> {
 
     pub(crate) fn read_projection<R, E: From<LedgerReadFailure>>(
         path: &Path,
+        read: impl FnMut(&Connection) -> Result<R, E>,
+    ) -> Result<R, E> {
+        Self::read_projection_with(path, Capture::create, read)
+    }
+
+    fn read_projection_with<R, E: From<LedgerReadFailure>>(
+        path: &Path,
+        capture: impl Fn(&OsStr) -> io::Result<Capture>,
         mut read: impl FnMut(&Connection) -> Result<R, E>,
     ) -> Result<R, E> {
         let absolute = fs::canonicalize(path).map_err(|error| {
@@ -475,12 +484,13 @@ impl LedgerSnapshot<()> {
                 }
             } else if files.uses_wal() {
                 let repository = absolute.parent().and_then(Path::file_name).ok_or_else(|| {
-                    LedgerReadFailure::BuildFolder(io::Error::other(
-                        "missing ledger repository name",
-                    ))
+                    LedgerReadFailure::BuildFolder(io::Error::other(format!(
+                        "missing ledger repository name for {}",
+                        absolute.display()
+                    )))
                 })?;
                 // The capture location does not affect the ledger values in the follow memo.
-                let directory = tip_reads::unrecorded(|| Capture::create(repository))
+                let directory = tip_reads::unrecorded(|| capture(repository))
                     .map_err(LedgerReadFailure::BuildFolder)?;
                 let copy = directory.path().join(LEDGER_FILE);
                 let copied = files.copy_wal_database(&absolute, &copy);
@@ -839,7 +849,6 @@ pub(crate) fn invalid_row(
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
-    use std::env;
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
@@ -848,12 +857,23 @@ mod tests {
 
     use super::LedgerReadFailure;
     use super::LedgerSnapshot;
+    use super::capture::Capture;
+    use super::constants::BUILD_CONFIG;
+    use super::constants::BUILD_ROOT;
     use super::constants::CAPTURE_FOLDER;
     use super::constants::LEDGER_FILE;
     use super::constants::SNAPSHOT_PREFIX;
     use crate::constants::LEDGER_SCHEMA_VERSIONS;
 
     fn open_writer(directory: &Path) -> (PathBuf, Connection) {
+        let build = directory.join("build");
+        fs::create_dir(&build).expect("create build folder");
+        fs::create_dir(directory.join("temp")).expect("create temporary folder");
+        fs::write(
+            directory.join(BUILD_CONFIG),
+            format!("{BUILD_ROOT}={}\n", build.display()),
+        )
+        .expect("write build settings");
         let repository = directory.join("fixture-repo");
         fs::create_dir(&repository).expect("create repository folder");
         let path = repository.join(LEDGER_FILE);
@@ -870,8 +890,20 @@ mod tests {
         (path, writer)
     }
 
+    fn read_fixture<R>(
+        path: &Path,
+        read: impl FnMut(&Connection) -> Result<R, LedgerReadFailure>,
+    ) -> Result<R, LedgerReadFailure> {
+        let root = path.parent().and_then(Path::parent).expect("fixture root");
+        LedgerSnapshot::read_projection_with(
+            path,
+            |repository| Capture::create_in(repository, root, &root.join("temp")),
+            read,
+        )
+    }
+
     fn read_copy_path(path: &Path) -> PathBuf {
-        LedgerSnapshot::read_projection(path, |connection| {
+        read_fixture(path, |connection| {
             let copy = PathBuf::from(connection.path().expect("read SQLite path"));
             assert_ne!(copy, path);
             assert!(copy.is_file());
@@ -886,7 +918,13 @@ mod tests {
         let (path, _writer) = open_writer(directory.path());
         let copy = read_copy_path(&path);
         assert!(
-            !copy.starts_with(env::temp_dir()),
+            copy.starts_with(
+                directory
+                    .path()
+                    .join("build")
+                    .canonicalize()
+                    .expect("resolve build folder")
+            ),
             "copy at {}",
             copy.display()
         );
@@ -904,7 +942,7 @@ mod tests {
     fn wal_capture_keeps_an_active_copy() {
         let directory = tempfile::tempdir().expect("create ledger folder");
         let (path, _writer) = open_writer(directory.path());
-        LedgerSnapshot::read_projection(&path, |connection| {
+        read_fixture(&path, |connection| {
             let active = Path::new(connection.path().expect("read SQLite path"));
             let second = read_copy_path(&path);
             assert_ne!(active, second);
