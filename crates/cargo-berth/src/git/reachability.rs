@@ -139,9 +139,22 @@ pub(crate) struct CommitTargetReachabilityObservation {
 /// Target intervals and ancestry shared by scoped replay and historical nomination.
 #[derive(Default)]
 pub(crate) struct PhaseStartTargetFirstParentHistories {
-    intervals:         HashMap<GitObjectId, Vec<GitObjectId>>,
+    intervals:         FirstParentIntervals,
     candidate_history: HistoricalCandidateHistory,
     target_merge:      OnceLock<TargetMergeContributions>,
+}
+
+/// Each phase interval is a prefix of the same first-parent chain.
+#[derive(Default)]
+struct FirstParentIntervals {
+    chain: Vec<GitObjectId>,
+    ends:  HashMap<GitObjectId, usize>,
+}
+
+impl FirstParentIntervals {
+    fn get(&self, phase_start: &GitObjectId) -> Option<&[GitObjectId]> {
+        self.ends.get(phase_start).map(|&end| &self.chain[..end])
+    }
 }
 
 /// Whether older merges can supply received history inside a phase interval.
@@ -344,7 +357,7 @@ impl CommitAncestryGraph {
         &self,
         target: &GitObjectId,
         candidates: impl Iterator<Item = &'candidates GitObjectId>,
-    ) -> HashMap<GitObjectId, Vec<GitObjectId>> {
+    ) -> FirstParentIntervals {
         let mut chain = Vec::new();
         let mut current = target;
         loop {
@@ -368,16 +381,17 @@ impl CommitAncestryGraph {
             .enumerate()
             .map(|(index, commit)| (commit.clone(), index))
             .collect::<HashMap<_, _>>();
-        let mut intervals = HashMap::new();
+        let mut ends = HashMap::new();
         for candidate in candidates {
-            if intervals.contains_key(candidate) {
+            if ends.contains_key(candidate) {
                 continue;
             }
             let boundary =
                 self.first_parent_ancestry_boundary(candidate, chain.len(), &mut boundaries);
-            intervals.insert(candidate.clone(), chain[..boundary].to_vec());
+            ends.insert(candidate.clone(), boundary);
         }
-        intervals
+        chain.truncate(ends.values().copied().max().unwrap_or_default());
+        FirstParentIntervals { chain, ends }
     }
 
     /// Memoize boundaries after visiting parents, stopping whenever the chain is reached.
@@ -1934,10 +1948,11 @@ mod tests {
                     },
                     resolutions,
                 );
-            assert_eq!(
-                phase_start_target_first_parent_histories.intervals,
-                expected
-            );
+            let intervals = phase_start_target_first_parent_histories.intervals;
+            assert_eq!(intervals.ends.len(), expected.len());
+            for (candidate, commits) in expected {
+                assert_eq!(intervals.get(&candidate), Some(commits.as_slice()));
+            }
             let mut expected_classes = candidates
                 .iter()
                 .map(|candidate| {
@@ -1989,7 +2004,8 @@ mod tests {
         let work = crate::test_work::WorkCounter::start();
         let (histories, classified) =
             super::classify_candidates_against_target(&ids[target_index], graph, candidates);
-        assert_eq!(histories.intervals.len(), 60);
+        assert_eq!(histories.intervals.ends.len(), 60);
+        assert_eq!(histories.intervals.chain.len(), target_index / 3);
         assert!(
             classified
                 .iter()
@@ -2000,7 +2016,10 @@ mod tests {
             let expected = (0..((target_index - candidate_index) / 3))
                 .map(|offset| ids[target_index - offset * 3].clone())
                 .collect::<Vec<_>>();
-            assert_eq!(histories.intervals[&ids[candidate_index + 1]], expected);
+            assert_eq!(
+                histories.intervals.get(&ids[candidate_index + 1]),
+                Some(expected.as_slice())
+            );
         }
         // All sixty candidates share the target traversal and memoized boundaries.
         let counts = work.finish();
