@@ -15,15 +15,14 @@ use tempfile::TempDir;
 
 use super::follow_memos;
 use crate::cache_constants::FACT_DATABASE_NAME;
-use crate::constants::ANSWER_TABLE;
 use crate::constants::BUSY_TIMEOUT;
 use crate::constants::CELL_TABLE;
 use crate::constants::CODE_IDENTITY_TABLE;
-use crate::constants::CREATE_ANSWERS;
 use crate::constants::CREATE_CELLS;
 use crate::constants::CREATE_CODE_IDENTITIES;
 use crate::constants::CREATE_HISTORIES;
 use crate::constants::CREATE_MEMBERSHIP;
+use crate::constants::DROP_OLD_ANSWERS;
 use crate::constants::HISTORY_TABLE;
 use crate::constants::MEMBERSHIP_TABLE;
 use crate::constants::SELECT_TABLE;
@@ -51,7 +50,6 @@ pub(super) enum StoreTable {
 pub(super) struct StoreTables {
     pub(super) membership: StoreTable,
     pub(super) cells:      StoreTable,
-    pub(super) answers:    StoreTable,
     pub(super) memos:      StoreTable,
     pub(super) histories:  StoreTable,
     pub(super) identities: StoreTable,
@@ -61,7 +59,6 @@ impl StoreTables {
     const CREATED: Self = Self {
         membership: StoreTable::Present,
         cells:      StoreTable::Present,
-        answers:    StoreTable::Present,
         memos:      StoreTable::Present,
         histories:  StoreTable::Present,
         identities: StoreTable::Present,
@@ -84,7 +81,6 @@ impl StoreTables {
         Ok(Self {
             membership: state(MEMBERSHIP_TABLE)?,
             cells:      state(CELL_TABLE)?,
-            answers:    state(ANSWER_TABLE)?,
             memos:      follow_memos::memo_schema(database)?,
             histories:  state(HISTORY_TABLE)?,
             identities: state(CODE_IDENTITY_TABLE)?,
@@ -274,7 +270,7 @@ impl FactStore {
         enable_wal(&database)?;
         database.execute_batch(CREATE_MEMBERSHIP)?;
         database.execute_batch(CREATE_CELLS)?;
-        database.execute_batch(CREATE_ANSWERS)?;
+        database.execute_batch(DROP_OLD_ANSWERS)?;
         follow_memos::prepare_memos(&mut database)?;
         database.execute_batch(CREATE_HISTORIES)?;
         database.execute_batch(CREATE_CODE_IDENTITIES)?;

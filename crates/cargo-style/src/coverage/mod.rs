@@ -80,6 +80,8 @@ use crate::sites::SiteMembership;
 use crate::sites::SiteProjection;
 use crate::sites::SitesFailure;
 use crate::sites::Tier;
+use crate::stage_times::Miss;
+use crate::stage_times::Reuse;
 
 enum RuleFilter {
     All,
@@ -502,10 +504,12 @@ pub(crate) fn project_cells(
             synced_tip,
         },
     )?;
-    if let Some(stored) = summary.cached(source)?
-        && let Ok(cells) = serde_json::from_slice(&stored)
-    {
-        return Ok(cells);
+    if let Some(stored) = summary.cached(source)? {
+        if let Ok(cells) = serde_json::from_slice(&stored) {
+            Reuse::Cells.hit();
+            return Ok(cells);
+        }
+        Reuse::Cells.miss(Miss::InvalidData);
     }
     let ledger = CoverageLedger::read(connection, synced_tip)?;
     let report = filter.report(ledger, source, inputs)?;

@@ -11,6 +11,7 @@ use super::store::ProgramVersion;
 use super::store::StoreTable;
 use crate::constants::INSERT_CELLS;
 use crate::constants::SELECT_CELLS;
+use crate::stage_times::Miss;
 
 /// A stored cell summary and the Git reads that produced it.
 pub(crate) struct StoredCells {
@@ -21,8 +22,7 @@ pub(crate) struct StoredCells {
 /// The storage state of one requested cell summary at the current program version.
 pub(crate) enum CachedCells {
     Found(StoredCells),
-    Missing,
-    Unavailable,
+    Missing(Miss),
 }
 
 /// One cell summary to store: the request shape it answers and its key.
@@ -35,7 +35,7 @@ pub(crate) struct CellRow<'a> {
 
 impl FactCache {
     pub(crate) fn lookup_cells(&mut self, request: &str, key: &str) -> CachedCells {
-        self.lookup(CachedCells::Unavailable, |store| {
+        self.lookup(CachedCells::Missing(Miss::Unavailable), |store| {
             store.lookup_cells(request, key)
         })
     }
@@ -52,19 +52,22 @@ impl FactCache {
 impl FactStore {
     fn lookup_cells(&self, request: &str, key: &str) -> Result<CachedCells, CacheFailure> {
         if matches!(self.tables.cells, StoreTable::Absent) {
-            return Ok(CachedCells::Missing);
+            return Ok(CachedCells::Missing(Miss::NoEntry));
         }
         let stored = self
             .database
             .prepare_cached(SELECT_CELLS)?
             .query_row(params![request, ProgramVersion::CURRENT.0, key], |row| {
-                Ok(StoredCells {
-                    reads:   row.get(0)?,
-                    summary: row.get(1)?,
-                })
+                if !row.get::<_, bool>(0)? {
+                    return Ok(CachedCells::Missing(Miss::InputsChanged));
+                }
+                Ok(CachedCells::Found(StoredCells {
+                    reads:   row.get(1)?,
+                    summary: row.get(2)?,
+                }))
             })
             .optional()?;
-        Ok(stored.map_or(CachedCells::Missing, CachedCells::Found))
+        Ok(stored.unwrap_or(CachedCells::Missing(Miss::NoEntry)))
     }
 
     fn insert_cells(&mut self, row: &CellRow<'_>) -> Result<(), CacheFailure> {

@@ -16,7 +16,6 @@ use super::constants::NOTHING_LEFT;
 use super::decisions::DecisionFiles;
 use super::decisions::DecisionPreflight;
 use super::follow_memo::FollowMemos;
-use super::follow_memo::MemoRecall;
 use super::reply::Effect;
 use super::reply::FollowNoteRefusal;
 use super::reply::FollowOutcome;
@@ -52,6 +51,7 @@ use crate::relocation_ledger::LinkedBuild;
 use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::SiteRows;
+use crate::stage_times::Reuse;
 use crate::tip_reads;
 use crate::tokenizer;
 
@@ -280,11 +280,13 @@ impl FollowInputs<'_> {
             };
             let key = memos.key(site);
             let (item, span) = match memos.recall(source, &id, &key, tip) {
-                MemoRecall::Hit(item) => {
+                Ok(item) => {
+                    Reuse::FollowMemos.hit();
                     let span = spool.append(&serde_json::to_vec(&item)?)?;
                     (*item, span)
                 },
-                MemoRecall::Miss => {
+                Err(reason) => {
+                    Reuse::FollowMemos.miss(reason);
                     tip_reads::start(tip);
                     let read = reader.declaration(site, tip, source);
                     let reads = tip_reads::finish();

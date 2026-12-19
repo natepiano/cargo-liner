@@ -18,6 +18,5 @@ mod take;
 mod worktree;
 
 pub(crate) use constants::SUBCOMMAND;
-pub(crate) use decision_staff::DecisionStaff;
 pub(crate) use phase_data::PhaseDataFailure;
 pub(crate) use selection::run;

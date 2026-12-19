@@ -46,7 +46,10 @@ use crate::rule_snapshot::RuleFamily;
 use crate::sites;
 use crate::sites::Catalog;
 use crate::stage_times;
+use crate::stage_times::Miss;
+use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
+use crate::tip_reads;
 
 #[derive(Default)]
 pub(super) struct DecisionFiles {
@@ -568,25 +571,35 @@ fn document_history_paths(
     let document = doc.to_string_lossy();
     let stable = finding_source::history_is_stable(parent);
     let history = HistorySnapshot::read(parent, stable);
-    if let HistorySnapshot::Pinned(pinned) = &history
-        && let CachedFact::Found(stored) = source.cached_document_history(&document, &pinned.key)
-        && let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored)
-    {
-        return paths;
-    }
+    let reason = match &history {
+        HistorySnapshot::Pinned(pinned) => {
+            match source.cached_document_history(&document, &pinned.key) {
+                CachedFact::Found(stored) => {
+                    if let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored) {
+                        Reuse::DocumentHistory.hit();
+                        return paths;
+                    }
+                    Miss::InvalidData
+                },
+                CachedFact::Missing => Miss::NoEntry,
+                CachedFact::Unavailable => Miss::Unavailable,
+            }
+        },
+        HistorySnapshot::Unkeyed => Miss::Unkeyed,
+    };
+    Reuse::DocumentHistory.miss(reason);
     let Ok((output, history)) = history.read_log(parent, name) else {
-        outside_reads::unrecordable();
+        tip_reads::outside();
         return BTreeSet::new();
     };
     if !output.status.success() {
-        // The unkeyed log records its exit status so recall can check the failure again.
         if matches!(history, HistorySnapshot::Pinned(_)) {
-            outside_reads::unrecordable();
+            tip_reads::outside();
         }
         return BTreeSet::new();
     }
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
-        outside_reads::unrecordable();
+        tip_reads::outside();
         return BTreeSet::new();
     };
     let paths: BTreeSet<String> = text
@@ -602,7 +615,7 @@ fn document_history_paths(
             source.store_document_history(&document, &pinned.key, &encoded);
         }
     } else if matches!(history, HistorySnapshot::Pinned(_)) || !stable {
-        outside_reads::unrecordable();
+        tip_reads::outside();
     }
     paths
 }
@@ -666,7 +679,7 @@ impl HistorySnapshot {
         stage_times::during!(Stage::Git, || match self {
             Self::Pinned(pinned) => pinned.start_log(&mut log(), name).map_or_else(
                 |_| {
-                    outside_reads::unrecordable();
+                    tip_reads::outside();
                     unkeyed_log()
                 },
                 |child| {
@@ -830,19 +843,9 @@ const fn machine() -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
-    use std::fs;
     use std::path::Path;
 
-    use cargo_berth_test_support::fixture_tempdir;
-
-    use super::document_history_paths;
     use super::read_path;
-    use crate::finding_source::FindingSource;
-    use crate::git_objects;
-    use crate::outside_reads;
-    use crate::outside_reads::ReadCheck;
-    use crate::outside_reads::RecordedReads;
     use crate::queue::request::QueueError;
 
     #[test]
@@ -855,36 +858,6 @@ mod tests {
             read_path(Path::new("unused/../decision.md"))?,
             read_path(Path::new("decision.md"))?
         );
-        Ok(())
-    }
-
-    #[test]
-    fn document_history_records_a_failed_unkeyed_log() -> Result<(), Box<dyn std::error::Error>> {
-        let fixture = fixture_tempdir("cargo-style-document-history-");
-        let repo = fixture.path();
-        let _ = git_objects::read(repo, &["init", "--quiet", "--template="])?;
-        let mut source = FindingSource::open(repo)?;
-        let folder = repo.join("docs");
-        fs::create_dir(&folder)?;
-        // A missing Git directory makes the log fail inside any parent checkout.
-        let git_file = folder.join(".git");
-        fs::write(&git_file, "gitdir: missing-git-directory\n")?;
-        let document = folder.join("production.md");
-        fs::write(&document, "# Production\n")?;
-
-        outside_reads::start();
-        let paths =
-            document_history_paths(&document, &folder, OsStr::new("production.md"), &mut source);
-        let recorded = outside_reads::finish();
-        assert!(paths.is_empty());
-        let RecordedReads::Checkable(reads) = recorded else {
-            return Err("the failed log must leave a checkable record".into());
-        };
-        assert!(matches!(outside_reads::check(&reads), ReadCheck::Unchanged));
-
-        fs::remove_file(git_file)?;
-        let _ = git_objects::read(&folder, &["init", "--quiet", "--template="])?;
-        assert!(matches!(outside_reads::check(&reads), ReadCheck::Changed));
         Ok(())
     }
 }
