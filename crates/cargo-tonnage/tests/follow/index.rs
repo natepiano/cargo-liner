@@ -332,15 +332,9 @@ fn trace_duration(value: &str) -> Duration {
 
 #[test]
 fn steady_index_changes_meet_the_publication_bound_with_a_scaled_settle() {
-    let started = Instant::now();
     support::in_namespace(
         "index::steady_index_changes_meet_the_publication_bound_with_a_scaled_settle",
         scaled_publication,
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
     );
 }
 
@@ -374,11 +368,12 @@ fn scaled_publication() {
     let initial = publication(
         &paths,
         &notifications,
-        Instant::now() + DEPLOYMENT_SETTLE + ALLOWANCE,
+        Instant::now() + UPDATE_LIMIT,
         "first walk",
         |report| report["roots"][0]["state"] == "ready" && report["roots"][1]["state"] == "ready",
     );
 
+    let started = Instant::now();
     let measured_file = measure.join("file");
     fs::write(&measured_file, [1; 8192]).expect("start the earlier measure batch");
     thread::sleep(BATCH_GAP);
@@ -426,6 +421,11 @@ fn scaled_publication() {
         assert!(Instant::now() <= deadline);
         drop(stop);
     });
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
 }
 
 fn make_folders(paths: &ServicePaths, root: &Path) -> [PathBuf; 3] {

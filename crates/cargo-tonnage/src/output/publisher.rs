@@ -30,6 +30,18 @@ use crate::roots::SharedLayout;
 // Bound the work before a rename if workers send reports faster than the writer.
 const MAX_QUEUED_REPORTS: usize = 256;
 
+/// Measure schedule times from the start of the run. Only the file needs Unix time.
+trait PublisherClock {
+    fn now(&self) -> Duration;
+    fn timestamp(&self) -> UnixSeconds;
+}
+
+impl PublisherClock for Instant {
+    fn now(&self) -> Duration { Self::now().saturating_duration_since(*self) }
+
+    fn timestamp(&self) -> UnixSeconds { UnixSeconds::now() }
+}
+
 /// Keeps the newest report of each drive and writes them to the sizes file.
 #[derive(Debug)]
 pub(crate) struct Publisher {
@@ -76,28 +88,32 @@ impl Publisher {
     /// Write the sizes file now, then each time it is due, until each drive
     /// thread stops. A failed write is tried again after the settle time.
     pub(crate) fn run(mut self, updates: &Receiver<ReportUpdate>) {
-        let mut schedule = WriteSchedule::new(self.settle, self.refresh, Instant::now());
-        self.write(&mut schedule);
-        while self.receive_and_publish(&mut schedule, updates) != ReceiveOutcome::ChannelClosed {}
+        let clock = Instant::now();
+        let mut schedule = WriteSchedule::new(self.settle, self.refresh, Duration::ZERO);
+        self.write(&mut schedule, &clock);
+        while self.receive_and_publish(&mut schedule, updates, &clock)
+            != ReceiveOutcome::ChannelClosed
+        {}
     }
 
     fn receive_and_publish(
         &mut self,
         schedule: &mut WriteSchedule,
         updates: &Receiver<ReportUpdate>,
+        clock: &impl PublisherClock,
     ) -> ReceiveOutcome {
-        let wait = schedule.remaining(Instant::now());
+        let wait = schedule.remaining(clock.now());
         match updates.recv_timeout(wait) {
             Ok(update) => schedule.note(self.keep(update)),
             Err(RecvTimeoutError::Timeout) => {},
             Err(RecvTimeoutError::Disconnected) => return ReceiveOutcome::ChannelClosed,
         }
-        if schedule.remaining(Instant::now()).is_zero() {
+        if schedule.remaining(clock.now()).is_zero() {
             // Include index sizes already in the queue when a measure or refresh is due.
             for update in updates.try_iter().take(MAX_QUEUED_REPORTS) {
                 self.keep(update);
             }
-            self.write(schedule);
+            self.write(schedule, clock);
         }
         ReceiveOutcome::Continue
     }
@@ -150,7 +166,7 @@ impl Publisher {
         report
     }
 
-    fn write(&mut self, schedule: &mut WriteSchedule) {
+    fn write(&mut self, schedule: &mut WriteSchedule, clock: &impl PublisherClock) {
         let roots: Vec<_> = {
             let layout = self
                 .layout
@@ -175,14 +191,14 @@ impl Publisher {
                 })
                 .collect()
         };
-        match self.writer.write(&roots) {
+        match self.writer.write(&roots, clock.timestamp()) {
             Ok(()) => {
                 self.published = roots.into_iter().map(|root| root.folders).collect();
-                schedule.wrote(Instant::now());
+                schedule.wrote(clock.now());
             },
             Err(error) => {
                 eprintln!("{BINARY_NAME}: cannot write the sizes file: {error}");
-                schedule.failed(Instant::now());
+                schedule.failed(clock.now());
             },
         }
     }
@@ -206,12 +222,12 @@ enum ReportChange {
 struct WriteSchedule {
     settle:     Duration,
     refresh:    Duration,
-    last_write: Instant,
+    last_write: Duration,
     pending:    ReportChange,
 }
 
 impl WriteSchedule {
-    const fn new(settle: Duration, refresh: Duration, last_write: Instant) -> Self {
+    const fn new(settle: Duration, refresh: Duration, last_write: Duration) -> Self {
         Self {
             settle,
             refresh,
@@ -221,12 +237,12 @@ impl WriteSchedule {
     }
 
     /// The time left before a write is due.
-    fn remaining(&self, now: Instant) -> Duration {
+    const fn remaining(&self, now: Duration) -> Duration {
         let interval = match self.pending {
             ReportChange::Changed => self.settle,
             ReportChange::Same => self.refresh,
         };
-        interval.saturating_sub(now.saturating_duration_since(self.last_write))
+        interval.saturating_sub(now.saturating_sub(self.last_write))
     }
 
     const fn note(&mut self, change: ReportChange) {
@@ -235,13 +251,13 @@ impl WriteSchedule {
         }
     }
 
-    const fn wrote(&mut self, at: Instant) {
+    const fn wrote(&mut self, at: Duration) {
         self.last_write = at;
         self.pending = ReportChange::Same;
     }
 
     /// A write at `at` failed: try again `settle` after it.
-    const fn failed(&mut self, at: Instant) {
+    const fn failed(&mut self, at: Duration) {
         self.last_write = at;
         self.pending = ReportChange::Changed;
     }
@@ -256,8 +272,8 @@ struct SizesWriter {
 }
 
 impl SizesWriter {
-    fn write(&self, drives: &[DriveReport]) -> io::Result<()> {
-        let file = SizesFile::new(&self.host, UnixSeconds::now(), drives);
+    fn write(&self, drives: &[DriveReport], at: UnixSeconds) -> io::Result<()> {
+        let file = SizesFile::new(&self.host, at, drives);
         let temporary_path = self.directory.join(SIZES_TEMPORARY_FILE_NAME);
         let temporary = OpenOptions::new()
             .create(true)
@@ -291,14 +307,14 @@ mod tests {
     use std::sync::Arc;
     use std::sync::RwLock;
     use std::sync::mpsc;
-    use std::sync::mpsc::TryRecvError;
     use std::thread;
     use std::time::Duration;
-    use std::time::Instant;
+    use std::time::UNIX_EPOCH;
 
     use serde_json::Value;
 
     use super::Publisher;
+    use super::PublisherClock;
     use super::ReceiveOutcome;
     use super::ReportChange;
     use super::SizesWriter;
@@ -319,6 +335,14 @@ mod tests {
     use crate::roots::RootConfig;
     use crate::roots::RootLayout;
 
+    struct FixedTime(Duration);
+
+    impl PublisherClock for FixedTime {
+        fn now(&self) -> Duration { self.0 }
+
+        fn timestamp(&self) -> UnixSeconds { UnixSeconds::from(UNIX_EPOCH + self.0) }
+    }
+
     const SETTLE: Duration = Duration::from_secs(2);
     const REFRESH: Duration = Duration::from_secs(60);
 
@@ -338,7 +362,7 @@ mod tests {
             })
             .collect();
         let layout = RootLayout::read(&roots)?;
-        let at = UnixSeconds::now();
+        let at = UnixSeconds::from(UNIX_EPOCH);
         let report = |path: &Path, state, sample| {
             let mut folders = FolderSizes::unread(path);
             folders.set(path.to_path_buf(), sample);
@@ -399,19 +423,17 @@ mod tests {
 
     #[test]
     fn a_due_measure_or_refresh_includes_a_queued_index_size() -> anyhow::Result<()> {
-        let started = Instant::now();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(SIZES_FILE_NAME);
-        // Scale the deployment times by 1/20.
-        let settle = Duration::from_millis(150);
-        let allowance = Duration::from_millis(50);
+        let settle = Duration::from_secs(3);
+        let allowance = Duration::from_secs(1);
         for reason in [ReportChange::Changed, ReportChange::Same] {
             let refresh = if reason == ReportChange::Changed {
                 REFRESH
             } else {
                 settle + allowance
             };
-            let at = UnixSeconds::now();
+            let at = UnixSeconds::from(UNIX_EPOCH);
             let measure = |folders| {
                 let mut report = reports_at(folders, at).remove(0);
                 report.follow = FollowMode::Measure;
@@ -438,16 +460,13 @@ mod tests {
                 })
                 .expect("queue the report");
             };
-            let start = Instant::now();
-            let last_write = start
-                .checked_sub(settle)
-                .expect("set the previous write time");
-            let mut schedule = WriteSchedule::new(settle, refresh, last_write);
+            let mut schedule = WriteSchedule::new(settle, refresh, Duration::ZERO);
+            let start = settle;
             let batch_end = start + settle;
-            thread::sleep(Duration::from_micros(12_500));
+            let first_update = FixedTime(start + Duration::from_millis(250));
             queue(0, measure(2));
             assert_eq!(
-                publisher.receive_and_publish(&mut schedule, &updates),
+                publisher.receive_and_publish(&mut schedule, &updates, &first_update),
                 ReceiveOutcome::Continue
             );
             let first_write = schedule.last_write;
@@ -460,7 +479,7 @@ mod tests {
 
             assert!(
                 (settle.saturating_sub(allowance)..settle)
-                    .contains(&batch_end.saturating_duration_since(first_write))
+                    .contains(&batch_end.saturating_sub(first_write))
             );
             let deadline = batch_end + settle + allowance;
             let wake = first_write + settle + allowance;
@@ -470,13 +489,11 @@ mod tests {
             } else {
                 2
             };
-            thread::sleep(batch_end.saturating_duration_since(Instant::now()));
             queue(0, measure(measure_folders));
             queue(1, reports_at(2, at).remove(0));
             // Let both reports reach the queue before the publisher wakes.
-            thread::sleep(wake.saturating_duration_since(Instant::now()));
             assert_eq!(
-                publisher.receive_and_publish(&mut schedule, &updates),
+                publisher.receive_and_publish(&mut schedule, &updates, &FixedTime(wake)),
                 ReceiveOutcome::Continue
             );
 
@@ -488,17 +505,12 @@ mod tests {
                 2_u64 << 30
             );
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            started.elapsed()
-        );
         Ok(())
     }
 
     #[test]
     fn a_change_is_written_one_settle_time_after_the_last_write() {
-        let start = Instant::now();
+        let start = Duration::ZERO;
         let mut schedule = WriteSchedule::new(SETTLE, REFRESH, start);
         schedule.note(ReportChange::Changed);
         assert_eq!(schedule.remaining(start), SETTLE);
@@ -512,7 +524,7 @@ mod tests {
 
     #[test]
     fn with_no_change_the_file_is_written_at_the_refresh_time() {
-        let start = Instant::now();
+        let start = Duration::ZERO;
         let mut schedule = WriteSchedule::new(SETTLE, REFRESH, start);
         schedule.note(ReportChange::Same);
         assert_eq!(schedule.remaining(start), REFRESH);
@@ -525,13 +537,15 @@ mod tests {
 
     #[test]
     fn a_failed_write_is_tried_again_after_the_settle_time() {
-        let start = Instant::now();
+        let start = Duration::ZERO;
         let mut schedule = WriteSchedule::new(SETTLE, REFRESH, start);
         schedule.failed(start);
         assert_eq!(schedule.remaining(start), SETTLE);
     }
 
-    fn reports(folders: usize) -> Vec<DriveReport> { reports_at(folders, UnixSeconds::now()) }
+    fn reports(folders: usize) -> Vec<DriveReport> {
+        reports_at(folders, UnixSeconds::from(UNIX_EPOCH))
+    }
 
     fn reports_at(folders: usize, at: UnixSeconds) -> Vec<DriveReport> {
         let mount = PathBuf::from("/build");
@@ -568,33 +582,44 @@ mod tests {
             host:      "natedev".to_owned(),
         };
         let path = directory.path().join(SIZES_FILE_NAME);
-        let (small, large) = (reports(10), reports(2_000));
+        let (small, large) = (reports(10), reports(512));
+        let at = UnixSeconds::from(UNIX_EPOCH);
         let temporary_path = directory.path().join(SIZES_TEMPORARY_FILE_NAME);
         fs::write(&temporary_path, vec![b'x'; 4096]).expect("leave a partial write");
         let leftover = File::open(temporary_path).expect("open the partial write");
-        writer.write(&small).expect("replace the partial write");
+        writer.write(&small, at).expect("replace the partial write");
         let published = read_whole(&path).expect("read the published file");
         let replaced: Value = serde_json::from_reader(leftover).expect("read the replaced file");
         assert_eq!(replaced, published);
 
-        let reads = thread::scope(|scope| {
-            let (stop, stopped) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            let (opened, ready) = mpsc::sync_channel(0);
+            let (renamed, written) = mpsc::sync_channel(0);
             let reader_path = &path;
-            let reader = scope.spawn(move || {
-                let mut reads = 0_u32;
-                while matches!(stopped.try_recv(), Err(TryRecvError::Empty)) {
-                    reads += u32::from(read_whole(reader_path).is_some());
+            scope.spawn(move || {
+                for (previous, current) in [(10_u64, 512_u64), (512, 10)] {
+                    let old = File::open(reader_path).expect("open the current report");
+                    opened.send(()).expect("signal the open file");
+                    written.recv().expect("wait for the rename");
+                    let before: Value =
+                        serde_json::from_reader(old).expect("read the previous report");
+                    let after = read_whole(reader_path).expect("read the new report");
+                    assert_eq!(
+                        before["roots"][0]["folders"]["/build"]["bytes"],
+                        previous << 30
+                    );
+                    assert_eq!(
+                        after["roots"][0]["folders"]["/build"]["bytes"],
+                        current << 30
+                    );
                 }
-                reads
             });
-            for round in 0..200 {
-                let drives = if round % 2 == 0 { &small } else { &large };
-                writer.write(drives).expect("the file is written");
+            for drives in [&large, &small] {
+                ready.recv().expect("wait for the open file");
+                writer.write(drives, at).expect("write the next report");
+                renamed.send(()).expect("signal the rename");
             }
-            stop.send(()).expect("the reader stops");
-            reader.join().expect("the reader ends")
         });
-        assert!(reads > 0, "the reader read the file");
         let mode = fs::metadata(&path)
             .expect("the file is there")
             .permissions()
@@ -602,33 +627,12 @@ mod tests {
         assert_eq!(mode & 0o777, SIZES_FILE_MODE);
     }
 
-    fn read_publication(
-        path: &Path,
-        within: Duration,
-        accepts: impl Fn(&File, &Value) -> bool,
-    ) -> (File, Value) {
-        let start = Instant::now();
-        loop {
-            assert!(start.elapsed() < within, "the publication is due");
-            match File::open(path) {
-                Ok(file) => {
-                    let value = serde_json::from_reader(&file).expect("read a whole publication");
-                    if accepts(&file, &value) {
-                        return (file, value);
-                    }
-                },
-                Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
-            }
-            thread::sleep(Duration::from_millis(3));
-        }
-    }
-
     #[test]
-    fn the_publisher_writes_a_change_then_refreshes_the_same_report() {
+    fn the_publisher_writes_a_change_then_refreshes_the_same_report() -> anyhow::Result<()> {
         let directory = tempfile::tempdir().expect("make the folder");
         let path = directory.path().join(SIZES_FILE_NAME);
         let refresh = Duration::from_millis(200);
-        let publisher = Publisher {
+        let mut publisher = Publisher {
             writer: SizesWriter {
                 directory: directory.path().to_path_buf(),
                 host:      "natedev".to_owned(),
@@ -640,46 +644,56 @@ mod tests {
             settle: Duration::from_millis(10),
             refresh,
         };
-        thread::scope(|scope| {
-            let (sender, updates) = mpsc::channel();
-            scope.spawn(move || publisher.run(&updates));
-            let (_, initial) = read_publication(&path, refresh, |_, _| true);
-            assert_eq!(initial["roots"][0]["attempt_id"], 1);
-            assert_eq!(
-                initial["roots"][0]["folders"]["/build"]["bytes"],
-                1_u64 << 30
-            );
+        let (sender, updates) = mpsc::channel();
+        let settle = publisher.settle;
+        let mut schedule = WriteSchedule::new(settle, refresh, Duration::ZERO);
+        publisher.write(&mut schedule, &FixedTime(Duration::ZERO));
+        let initial_file = File::open(&path)?;
+        let initial: Value = serde_json::from_reader(&initial_file)?;
+        assert_eq!(initial["roots"][0]["attempt_id"], 1);
+        assert_eq!(
+            initial["roots"][0]["folders"]["/build"]["bytes"],
+            1_u64 << 30
+        );
 
-            let at = UnixSeconds::now();
-            let send_report = || {
-                sender
-                    .send(ReportUpdate {
-                        drive:    DriveIndex(0),
-                        excluded: Vec::new(),
-                        report:   reports_at(2, at).remove(0),
-                    })
-                    .expect("send the report");
-            };
-            let sent = Instant::now();
-            send_report();
-            let (changed_file, changed) =
-                read_publication(&path, Duration::from_millis(150), |_, value| {
-                    value["roots"][0]["folders"]["/build"]["bytes"] == 2_u64 << 30
-                });
-            assert_eq!(changed["roots"][0]["attempt_id"], 1);
-            send_report();
-            let changed_inode = changed_file
-                .metadata()
-                .expect("read the file metadata")
-                .ino();
-            let (_, refreshed) = read_publication(&path, refresh * 2, |file, _| {
-                file.metadata().expect("read the file metadata").ino() != changed_inode
-            });
-            assert!(sent.elapsed() >= refresh);
-            assert_eq!(refreshed["roots"], changed["roots"]);
-            assert_eq!(refreshed["roots"][0]["attempt_id"], 1);
-            drop(sender);
-            drop(changed_file);
-        });
+        let send_report = || {
+            sender
+                .send(ReportUpdate {
+                    drive:    DriveIndex(0),
+                    excluded: Vec::new(),
+                    report:   reports(2).remove(0),
+                })
+                .expect("send the report");
+        };
+        let mut publish = |at| {
+            assert_eq!(
+                publisher.receive_and_publish(&mut schedule, &updates, &FixedTime(at)),
+                ReceiveOutcome::Continue
+            );
+            schedule.last_write
+        };
+        send_report();
+        assert_eq!(publish(Duration::ZERO), Duration::ZERO);
+        assert_eq!(initial_file.metadata()?.ino(), fs::metadata(&path)?.ino());
+        assert_eq!(publish(settle), settle);
+        let changed_file = File::open(&path)?;
+        let changed_inode = changed_file.metadata()?.ino();
+        assert_ne!(initial_file.metadata()?.ino(), changed_inode);
+        let changed: Value = serde_json::from_reader(&changed_file)?;
+        assert_eq!(changed["roots"][0]["attempt_id"], 1);
+        assert_eq!(
+            changed["roots"][0]["folders"]["/build"]["bytes"],
+            2_u64 << 30
+        );
+
+        send_report();
+        assert_eq!(publish(settle + settle), settle);
+        assert_eq!(fs::metadata(&path)?.ino(), changed_inode);
+        assert_eq!(publish(settle + refresh), settle + refresh);
+        assert_ne!(fs::metadata(&path)?.ino(), changed_inode);
+        let refreshed = read_whole(&path).expect("read the refreshed report");
+        assert_eq!(refreshed["roots"], changed["roots"]);
+        assert_eq!(refreshed["roots"][0]["attempt_id"], 1);
+        Ok(())
     }
 }
