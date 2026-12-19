@@ -90,6 +90,19 @@ def capture():
     mounts.extend(["--bind", store, p.LIVE, "--bind", root / "board", board, "--unshare-pid",
                    "--ro-bind", root / "refs", git / "refs", "--ro-bind", root / "packed-refs",
                    git / "packed-refs", "--"])
+    if split:
+        # The first run lost 487 decision inputs during the trial. Pin the earlier vault tree.
+        vault = Path.home() / "rust/hanadocs"
+        revision = "d3f2af68b4409ac0fb48bd380b9a9932ac5e49d8"
+        folder = root / "vault"
+        folder.mkdir()
+        archive = root / "inputs.tar"
+        with archive.open("wb") as out:
+            p.run("git", "--no-optional-locks", "-C", vault, "archive", revision, "issues", "archive", stdout=out)
+        p.run("tar", "-xf", archive, "-C", folder)
+        for name in ("issues", "archive"):
+            mounts[-1:-1] = ["--ro-bind", folder / name, vault / name]
+        print("fixed vault", revision)
     if journal_only:
         p.run(*mounts, sys.executable, "-I", "-B", "-u", script.parent / "journal.py", root, unit, timeout=600)
         return
@@ -124,7 +137,7 @@ def compact(raw, reply, adapter, stages, number):
         return buf[:n]
 
     scores = {}
-    for level in (3, 9, 15):
+    for level in (3, 5, 9, 15):
         start = perf_counter()
         wire = encode(raw, level)
         middle = perf_counter()
@@ -147,7 +160,7 @@ def compact(raw, reply, adapter, stages, number):
         groups = ("notes", "effects", "decisions_read")
         for key in (*groups, "other"):
             data = dump(reply[key] if key in groups else {k:v for k,v in reply.items() if k not in groups})
-            print("part", key, len(data), *(len(encode(data, level)) for level in (3, 9, 15)))
+            print("part", key, len(data), *(len(encode(data, level)) for level in (3, 5, 9, 15)))
         print("fields", {k: len(dump(v)) for k,v in reply.items()})
     return scores
 
