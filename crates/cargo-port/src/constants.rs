@@ -1,3 +1,5 @@
+pub(crate) use sccache_stats::CACHE_HIT_RATE_LABEL as SCCACHE_HIT_RATE_LABEL;
+pub(crate) use sccache_stats::CACHE_SIZE_LABEL as SCCACHE_CACHE_SIZE_LABEL;
 // `crate::config::cache_retention_policy::canonical_cache_size_unit` uses these byte units.
 pub(crate) use tui_pane::BYTES_PER_GIB;
 pub(crate) use tui_pane::BYTES_PER_KIB;
@@ -142,10 +144,3 @@ pub(crate) const DEFAULT_MAIN_BRANCH: &str = "main";
 pub(crate) const DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT: u8 = 85;
 pub(crate) const DEFAULT_REMOTE_HOST_URL: &str = "https://github.com/";
 pub(crate) const MIN_CPU_POLL_MS: u64 = 250;
-
-/// `sccache --show-stats` label whose value is the on-disk cache size.
-pub(crate) const SCCACHE_CACHE_SIZE_LABEL: &str = "Cache size";
-/// `sccache --show-stats` label whose value is the overall hit rate. The
-/// per-language `Cache hits rate (Rust)` is a different label and does not
-/// match.
-pub(crate) const SCCACHE_HIT_RATE_LABEL: &str = "Cache hits rate";
