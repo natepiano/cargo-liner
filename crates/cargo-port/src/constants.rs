@@ -143,12 +143,9 @@ pub(crate) const DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT: u8 = 85;
 pub(crate) const DEFAULT_REMOTE_HOST_URL: &str = "https://github.com/";
 pub(crate) const MIN_CPU_POLL_MS: u64 = 250;
 
-// `crate::sccache::read_stats` uses these command arguments and output labels.
-pub(crate) const SCCACHE_BINARY: &str = "sccache";
 /// `sccache --show-stats` label whose value is the on-disk cache size.
 pub(crate) const SCCACHE_CACHE_SIZE_LABEL: &str = "Cache size";
 /// `sccache --show-stats` label whose value is the overall hit rate. The
 /// per-language `Cache hits rate (Rust)` is a different label and does not
 /// match.
 pub(crate) const SCCACHE_HIT_RATE_LABEL: &str = "Cache hits rate";
-pub(crate) const SCCACHE_STATS_ARG: &str = "--show-stats";

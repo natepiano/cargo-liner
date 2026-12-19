@@ -14,12 +14,14 @@
 //! thing the display is meant to report on only when it is already
 //! there.
 
-use std::process::Command;
 use std::process::Output;
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
+
+use sccache_stats::SccacheStatFieldMatch;
+use sccache_stats::split_aligned_stat;
 
 use crate::constants::SCCACHE_BINARY;
 use crate::constants::SCCACHE_CACHE_WORD;
@@ -32,7 +34,6 @@ use crate::constants::SCCACHE_MISSES_LABEL;
 use crate::constants::SCCACHE_MISSES_WORD;
 use crate::constants::SCCACHE_POLL_SECONDS;
 use crate::constants::SCCACHE_SIZE_LABEL;
-use crate::constants::SCCACHE_STATS_ARG;
 
 /// Whether an sccache server is up, as the last process scan saw it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -286,12 +287,9 @@ pub(crate) fn apply(stats: &mut SccacheStats, summary: SccacheSummary) -> bool {
 
 /// Run `sccache --show-stats` and keep only the border's fields.
 fn read_summary() -> SccacheSummary {
-    Command::new(SCCACHE_BINARY)
-        .arg(SCCACHE_STATS_ARG)
-        .output()
-        .map_or(SccacheSummary::Unavailable, |output| {
-            summary_from_output(&output)
-        })
+    sccache_stats::show_stats().map_or(SccacheSummary::Unavailable, |output| {
+        summary_from_output(&output)
+    })
 }
 
 /// The summary in one command's output, or [`SccacheSummary::Unavailable`]
@@ -315,7 +313,13 @@ fn summary_from_output(output: &Output) -> SccacheSummary {
 fn summary_from_lines(lines: &[String]) -> SccacheSummary {
     let field = |label: &str| {
         lines.iter().find_map(|line| {
-            let (found, value) = split_aligned_stat(line.trim())?;
+            let SccacheStatFieldMatch::Field {
+                label: found,
+                value,
+            } = split_aligned_stat(line.trim())
+            else {
+                return None;
+            };
             (found == label).then(|| value.to_string())
         })
     };
@@ -335,31 +339,6 @@ fn summary_from_lines(lines: &[String]) -> SccacheSummary {
         size,
         max_size,
     }
-}
-
-/// Split one `sccache --show-stats` line at its value column: the first
-/// run of two or more spaces separates the label from the value.
-fn split_aligned_stat(text: &str) -> Option<(&str, &str)> {
-    let mut gap_start = None;
-    let mut gap_len = 0;
-    for (idx, ch) in text.char_indices() {
-        if ch.is_whitespace() {
-            gap_start.get_or_insert(idx);
-            gap_len += 1;
-            continue;
-        }
-        if gap_len >= 2 {
-            let start = gap_start?;
-            let label = text[..start].trim_end();
-            let value = text[idx..].trim();
-            if !label.is_empty() && !value.is_empty() {
-                return Some((label, value));
-            }
-        }
-        gap_start = None;
-        gap_len = 0;
-    }
-    None
 }
 
 /// sccache prints a percentage with a gap before the sign, `40.19 %`.

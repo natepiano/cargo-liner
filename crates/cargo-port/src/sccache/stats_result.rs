@@ -1,8 +1,4 @@
-use std::process::Command;
 use std::process::Output;
-
-use crate::constants::SCCACHE_BINARY;
-use crate::constants::SCCACHE_STATS_ARG;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum StatsResult {
@@ -11,13 +7,10 @@ pub(crate) enum StatsResult {
 }
 
 pub(crate) fn read_stats() -> StatsResult {
-    Command::new(SCCACHE_BINARY)
-        .arg(SCCACHE_STATS_ARG)
-        .output()
-        .map_or_else(
-            |err| StatsResult::Failed(vec![format!("Unable to run sccache: {err}")]),
-            |output| stats_from_output(&output),
-        )
+    sccache_stats::show_stats().map_or_else(
+        |err| StatsResult::Failed(vec![format!("Unable to run sccache: {err}")]),
+        |output| stats_from_output(&output),
+    )
 }
 
 fn stats_from_output(output: &Output) -> StatsResult {
