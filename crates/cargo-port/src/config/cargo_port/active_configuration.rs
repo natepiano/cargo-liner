@@ -15,8 +15,8 @@ pub(crate) fn active_config() -> CargoPortConfig {
 }
 
 pub(crate) fn set_active_config(cargo_port_config: &CargoPortConfig) {
-    if let Ok(mut active) = active_config_cell().write() {
-        *active = cargo_port_config
+    if let Ok(mut active_cargo_port_config) = active_config_cell().write() {
+        *active_cargo_port_config = cargo_port_config
             .clone()
             .normalize_config()
             .unwrap_or_else(|_| cargo_port_config.clone());

@@ -22,8 +22,8 @@ mod tests {
     /// Cache root override parses from TOML.
     #[test]
     fn cache_root_override_parses() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("config.toml");
         std::fs::write(&path, "[cache]\nroot = \"/tmp/cargo-port\"\n").expect("write");
 
         let cargo_port_config = CargoPortConfig::builder()
