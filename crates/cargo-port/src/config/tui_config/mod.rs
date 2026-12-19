@@ -108,11 +108,3 @@ impl Default for TuiConfig {
         }
     }
 }
-
-pub(super) fn normalize_non_negative_secs(secs: f64) -> f64 {
-    if secs.is_finite() && secs >= 0.0 {
-        secs
-    } else {
-        0.0
-    }
-}
