@@ -1,4 +1,4 @@
-import ast, hashlib, json, os, resource, signal, statistics, subprocess, sys, tarfile, time
+import io, ast, hashlib, json, os, resource, signal, statistics, subprocess, sys, tarfile, time
 from pathlib import Path
 
 home = Path.home()
@@ -13,22 +13,44 @@ def pack():
     def refs():
         return subprocess.check_output(['git','-C',live,'for-each-ref','--format=%(refname) %(objectname)'])
     initial = refs()
-    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|', format=tarfile.GNU_FORMAT) as out:
+    frozen = {}
+    for name in ['worktrees','refs','info','cargo-berth','config','config.worktree','HEAD','index','packed-refs','cargo-berth-worktree-id']:
+        source = git/name
+        for path in [source,*source.rglob('*')]:
+            if path.name.endswith('.lock'):
+                continue
+            assert not path.is_symlink()
+            frozen[path] = path.read_bytes() if path.is_file() else None
+    assert initial==refs()
+    assert before.st_ino==journal.stat().st_ino and before.st_mtime_ns==journal.stat().st_mtime_ns
+    assert before.st_size==len(frozen[journal])
+    with tarfile.open(fileobj=sys.stdout.buffer, mode='w|gz', compresslevel=1, format=tarfile.GNU_FORMAT) as out:
+        def blob(dest, data):
+            info = tarfile.TarInfo(dest)
+            info.size = len(data)
+            out.addfile(info,io.BytesIO(data))
+        blob('refs.snapshot',initial)
+        for path, data in frozen.items():
+            dest = 'repo/.git/'+str(path.relative_to(git))
+            if data is None:
+                out.add(path,dest,recursive=False)
+            else:
+                blob(dest,data)
         def add(path, dest):
             assert path.lstat().st_size < 2**30, path
             out.add(path, dest, recursive=False)
         add(script,'board.py')
         add(home/'.claude/scripts/lib/berth_board.py','berth_board.py')
         add(home/'.claude/scripts/style/style_next_adapter.py','adapter.py')
-        for name in ['objects','worktrees','refs','info','cargo-berth','config','config.worktree','HEAD','index','packed-refs','cargo-berth-worktree-id']:
+        for name in ['objects']:
             source = git/name
             add(source,'repo/.git/'+name)
             for path in source.rglob('*'):
                 if not path.name.endswith('.lock'):
                     add(path,'repo/.git/'+str(path.relative_to(git)))
         roots = [(live,'repo')]
-        for item in (git/'worktrees').iterdir():
-            dot = Path((item/'gitdir').read_text().strip())
+        for item in [path.parent for path in frozen if path.name=='gitdir']:
+            dot = Path(frozen[item/'gitdir'].decode().strip())
             if dot.is_file():
                 assert Path(dot.read_text().strip().removeprefix('gitdir: ')).resolve()==item
                 roots.append((dot.parent,'trees/'+item.name))
@@ -39,8 +61,6 @@ def pack():
                 path = root/name
                 if path.is_file() or path.is_symlink():
                     add(path,dest+'/'+name)
-        assert initial==refs()
-        assert before.st_ino==journal.stat().st_ino and before.st_size==journal.stat().st_size
         print('source',before.st_dev,before.st_ino,before.st_size,len(roots),len(initial.splitlines()),hashlib.sha256(initial).hexdigest(),file=sys.stderr)
 
 def prepare(root):
@@ -63,6 +83,7 @@ def prepare(root):
             dot.write_text('gitdir: '+str(item)+'\n')
     assert not (git/'objects/info/alternates').exists()
     refs = subprocess.check_output(['git','-C',repo,'for-each-ref','--format=%(refname) %(objectname)'])
+    assert refs==(root/'refs.snapshot').read_bytes()
     print('copy',len(refs.splitlines()),hashlib.sha256(refs).hexdigest())
     print(subprocess.check_output(['git','-C',repo,'worktree','list'],text=True))
     return repo,journal

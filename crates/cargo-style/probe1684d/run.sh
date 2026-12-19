@@ -26,7 +26,7 @@ trap 'exit 128' HUP INT TERM
 if [[ $1 == mac-child ]]; then
     cp "$HOME/build/cargo-liner/mac/target/release/cargo-berth" "$root/"
     grep -aq 'D 4 history' "$root/cargo-berth"
-    tar -xf - -C "$root"
+    tar -xzf - -C "$root"
     cd "$root"
     execpath=$PATH
     env -i HOME="$root" PATH="$execpath" TMPDIR="$root" python3 -I -B -u board.py
@@ -46,7 +46,7 @@ else
     fi
     cp "$binary" "$root/"
     grep -aq "D 4 history" "$root/cargo-berth"
-    python3 -I -B board.py pack | tar -xf - -C "$root"
+    python3 -I -B board.py pack | tar -xzf - -C "$root"
     cd "$root"
     env -i HOME="$root" PATH="$PATH" TMPDIR="$root" bwrap --die-with-parent --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /home --tmpfs /tmp --tmpfs /build --bind "$root" "$root" --chdir "$root" -- python3 -I -B -u board.py
     ' probe "$root" "$1"
