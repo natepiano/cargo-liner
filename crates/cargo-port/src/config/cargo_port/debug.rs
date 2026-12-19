@@ -32,3 +32,24 @@ pub struct DebugConfig {
     #[config(default = false)]
     pub force_github_rate_limit: GitHubRateLimitMode,
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use crate::config::CargoPortConfig;
+    use crate::config::GitHubRateLimitMode;
+
+    #[test]
+    fn bool_enums_from_toml() {
+        let table = toml::from_str("[debug]\nforce_github_rate_limit = true\n").expect("table");
+        let cargo_port_config =
+            CargoPortConfig::from_table(&table).expect("bool enums should parse");
+        assert_eq!(
+            cargo_port_config.debug.force_github_rate_limit,
+            GitHubRateLimitMode::Forced
+        );
+    }
+}

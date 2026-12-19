@@ -47,3 +47,33 @@ impl WatcherConfig {
 impl Default for WatcherConfig {
     fn default() -> Self { support::load() }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use toml::Table;
+
+    use crate::config::CargoPortConfig;
+
+    #[test]
+    fn operational_config_rejects_zero_workers_and_timing() {
+        for key in [
+            "debounce_ms",
+            "max_wait_ms",
+            "new_project_debounce_ms",
+            "poll_interval_ms",
+            "disk_concurrency",
+            "git_concurrency",
+        ] {
+            let table: Table =
+                toml::from_str(&format!("[watcher]\n{key} = 0")).expect("zero fixture");
+            assert!(
+                CargoPortConfig::from_table(&table).is_err(),
+                "watcher.{key} must reject zero"
+            );
+        }
+    }
+}

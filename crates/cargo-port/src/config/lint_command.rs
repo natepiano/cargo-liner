@@ -86,3 +86,40 @@ pub(crate) fn normalize_lint_commands(
         })
         .collect()
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use crate::config::CargoPortConfig;
+
+    #[test]
+    fn normalize_config_resolves_builtin_name_only_commands() {
+        let table = toml::from_str("[[lint.commands]]\nname = \"clippy\"").expect("table");
+        let cargo_port_config = CargoPortConfig::from_table(&table).expect("normalize config");
+
+        assert_eq!(cargo_port_config.lint.commands.len(), 1);
+        assert_eq!(cargo_port_config.lint.commands[0].name, "clippy");
+        assert!(
+            cargo_port_config.lint.commands[0]
+                .command
+                .contains("cargo clippy")
+        );
+    }
+
+    #[test]
+    fn normalize_config_names_raw_commands() {
+        let table =
+            toml::from_str("[[lint.commands]]\ncommand = \"cargo fmt --check\"").expect("table");
+        let cargo_port_config = CargoPortConfig::from_table(&table).expect("normalize config");
+
+        assert_eq!(cargo_port_config.lint.commands.len(), 1);
+        assert_eq!(cargo_port_config.lint.commands[0].name, "fmt");
+        assert_eq!(
+            cargo_port_config.lint.commands[0].command,
+            "cargo fmt --check"
+        );
+    }
+}
