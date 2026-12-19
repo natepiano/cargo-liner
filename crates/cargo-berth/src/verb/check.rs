@@ -580,6 +580,8 @@ mod cost_tests {
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
     use crate::gate;
+    use crate::gate::IssuingCheckout;
+    use crate::gate::ReferenceTransactionPhase;
     use crate::git::RepositorySnapshot;
     use crate::hook::pre_tool_use;
     use crate::ids::CoordinationRunId;
@@ -991,13 +993,13 @@ mod cost_tests {
                     .head_object_id()?
                     .clone();
                 let transaction = gate::parse_reference_transaction(
-                    gate::ReferenceTransactionPhase::Prepared,
+                    ReferenceTransactionPhase::Prepared,
                     &format!("{previous} {proposed} refs/heads/main\n"),
                 )?;
                 let before = ledger::WorktreeContext::registered_path_reads();
                 let results = gate::evaluate_reference_transaction(
                     root,
-                    gate::IssuingCheckout::Reported(root),
+                    IssuingCheckout::Reported(root),
                     &transaction,
                     &"refs/heads/main".parse()?,
                 )?;

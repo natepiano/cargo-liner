@@ -3,6 +3,7 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::fs::FileType;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
@@ -73,7 +74,7 @@ impl FromIterator<PathBuf> for DiscoveryCeilings {
 #[cfg(test)]
 static REGISTERED_PATH_READS: AtomicUsize = AtomicUsize::new(0);
 
-fn registered_path_type(path: &Path) -> Option<fs::FileType> {
+fn registered_path_type(path: &Path) -> Option<FileType> {
     #[cfg(test)]
     REGISTERED_PATH_READS.fetch_add(1, Ordering::Relaxed);
     fs::metadata(path).ok().map(|metadata| metadata.file_type())
