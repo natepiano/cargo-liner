@@ -136,3 +136,25 @@ impl TileSettings {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn demanded_rows(rows: usize) -> u16 {
+        TileSettings::default().demanded_rows(rows).stepped_framed()
+    }
+
+    /// Demand is quantised, so a cell has to gain a whole
+    /// [`TILE_DEMAND_STEP`] before it asks for anything more.
+    #[test]
+    fn demand_holds_still_until_it_has_a_whole_step_more_to_ask_for() {
+        assert_eq!(demanded_rows(1), demanded_rows(TILE_DEMAND_STEP));
+        assert!(demanded_rows(TILE_DEMAND_STEP + 1) > demanded_rows(TILE_DEMAND_STEP));
+        assert_eq!(
+            demanded_rows(0),
+            TILE_BORDER_ROWS,
+            "an empty cell asks for nothing beyond its border"
+        );
+    }
+}
