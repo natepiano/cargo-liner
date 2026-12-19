@@ -26,22 +26,31 @@ assert (p.GROUP / "memory.swap.max").read_text().strip() == "0"
 
 def snapshot():
     # Never open a live file with SQLite. Reject a concurrent write to either database.
-    before = p.input_stamps()
+    # The disposable cache and the authoritative ledger have independent revisions.
+    # On a race, read every byte again. Reuse only identical blocks in the private file.
     for source in ((p.LEDGER,) if journal_only else (p.FACTS, p.LEDGER)):
-        # The common snapshot interval starts when the ledger copy starts.
-        # Keep the original selection stamp through the end of both copies.
-        if source == p.LEDGER:
-            before[source.name] = p.file_stamps(source)
-        for suffix in p.SIDECARS:
-            assert before[source.name][source.name + suffix] is None, before
-        with p.readonly_file(source) as src, (store / source.name).open("xb") as dst:
-            shutil.copyfileobj(src, dst, 2**20)
-            assert dst.tell() == before[source.name][source.name][0]
-            print(source.name, dst.tell())
-    after = p.input_stamps()
-    assert before[p.LEDGER.name] == after[p.LEDGER.name]
-    assert journal_only or before == after
-    print("stable snapshot", before)
+        hashes = {}
+        with (store / source.name).open("xb") as dst:
+            for attempt in range(4):
+                before = p.file_stamps(source)
+                assert all(before[source.name + suffix] is None for suffix in p.SIDECARS), before
+                written = size = 0
+                with p.readonly_file(source) as src:
+                    while data := src.read(2**20):
+                        digest = hashlib.sha256(data).digest()
+                        if hashes.get(size) != digest:
+                            dst.seek(size)
+                            assert dst.write(data) == len(data)
+                            hashes[size] = digest
+                            written += len(data)
+                        size += len(data)
+                print(source.name, attempt, size, "written", written)
+                if before == p.file_stamps(source) and size == before[source.name][0]:
+                    dst.truncate(size)
+                    print("stable copy", before)
+                    break
+            else:
+                raise RuntimeError(f"{source.name} changed in every copy")
 
 
 def prepare(plan, unit):
