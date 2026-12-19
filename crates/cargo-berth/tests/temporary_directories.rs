@@ -195,7 +195,7 @@ fn run_scratch_proof_child(mode: &str) -> Result<(), Box<dyn std::error::Error>>
         },
         _ => return Err("unknown scratch proof mode".into()),
     };
-    let discovery = Command::new("git")
+    let discovery = cargo_berth_test_support::fixture_git_command()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(&root)
         .bounded_output()?;
