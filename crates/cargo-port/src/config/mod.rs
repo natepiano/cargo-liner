@@ -1,7 +1,6 @@
 mod branch_names;
 mod cache_retention_policy;
 mod cargo_port_config;
-mod configuration_defaults;
 mod cpu_config;
 mod crates_io;
 mod http_config;
@@ -9,6 +8,7 @@ mod lint;
 mod lint_command;
 mod path_resolution;
 mod scan_config;
+mod support;
 mod tui_config;
 mod watcher_config;
 

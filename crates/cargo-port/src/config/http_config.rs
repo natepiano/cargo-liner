@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::configuration_defaults;
+use super::support;
 
 /// HTTP request timing and recovery probes. All values must be positive.
 #[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
@@ -32,5 +32,5 @@ impl HttpConfig {
 }
 
 impl Default for HttpConfig {
-    fn default() -> Self { configuration_defaults::load() }
+    fn default() -> Self { support::load() }
 }
