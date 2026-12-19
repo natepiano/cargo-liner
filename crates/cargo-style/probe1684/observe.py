@@ -34,6 +34,8 @@ def inventory():
 
     def walk(base, kind, select=lambda path: True):
         add(base, kind)
+        if inputs[base][1] == -2:
+            return
         for parent, dirs, files in os.walk(base, onerror=fail):
             dirs[:] = sorted(set(dirs) - {".git", "target", "node_modules", "__pycache__"})
             add(parent, kind)
