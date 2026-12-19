@@ -37,7 +37,7 @@ trait PublisherClock {
 }
 
 impl PublisherClock for Instant {
-    fn now(&self) -> Duration { Instant::now().saturating_duration_since(*self) }
+    fn now(&self) -> Duration { Self::now().saturating_duration_since(*self) }
 
     fn timestamp(&self) -> UnixSeconds { UnixSeconds::now() }
 }
