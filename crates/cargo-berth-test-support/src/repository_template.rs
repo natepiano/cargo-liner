@@ -496,7 +496,7 @@ mod tests {
             {
                 let repository = fixture_tempdir("restore-");
                 template.repository.restore_into(repository.path());
-                let output = Command::new(&git)
+                let output = git_driver::fixture_git_command_with_program(&git)
                     .current_dir(repository.path())
                     .args(["status", "--porcelain", "--untracked-files=all"])
                     .bounded_output()
