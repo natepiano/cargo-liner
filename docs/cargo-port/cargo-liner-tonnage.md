@@ -302,6 +302,37 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 
 **Acceptance gate:** each limit passes on natedev, and the README records the medians and spreads.
 
+### Phase 10 — Namespace tests on CI runners, and fast publication tests  · status: done
+
+**Depends on:** Phase 8
+
+#### Work Order
+
+**Goal:** Every cargo-tonnage namespace test runs and proves its behavior on a GitHub runner with no unprivileged user namespaces. No cargo-tonnage test takes 1 s or more.
+
+**Spec:**
+1. CI run 50470517592 (Test Suite, ubuntu-latest) failed 3 tests in tests/support/namespace_test.rs:32: "unshare: write failed /proc/self/uid_map: Operation not permitted". Fail-fast stopped the run. Every test that uses `support::user_mount_namespace` fails the same way: tests/follow/index.rs, index_rewalk.rs, measure.rs, follow.rs and serve.rs.
+2. Make these tests run on such a runner. When `unshare -Urm` cannot write the uid map, run the same child in a mount namespace through `sudo -n unshare -m --` (GitHub runners have sudo with no password). Keep `unshare -Urm` first, so natedev runs as now. If you find a simpler correct way, use it and say why.
+3. No test may pass by a skip when namespaces are missing. Remove the `can_unshare` skips (follow.rs:52, serve.rs:387). When neither namespace path works, the test fails with both causes. Keep the kernel check only where it is still true for the path that runs.
+4. Change no CI file (.github, flake.nix). That needs nate's yes.
+5. Make the two slow tests fast, with the same bounds: `output::publisher::tests::a_due_measure_or_refresh_includes_a_queued_index_size` (about 8.5 s; real 3 s settle) and `index::steady_index_changes_meet_the_publication_bound_with_a_three_second_settle` (about 9.2 s; 3 s settle, 2.75 s batch gap). Scale the times down with the same ratios, or use a test clock. Do not weaken a bound.
+6. Failing first: before the time change, add a time check that fails on the current tests (each over 1 s). Then make it pass.
+
+**Constraints from prior phases:**
+- Live deadline tests measure from the first event of a batch to the `sizes.json` rename on one monotonic clock.
+- The Phase 8 `EPERM` probe runs in every run of the test namespace; keep it.
+
+**Files:**
+- `crates/cargo-tonnage/tests/` — the namespace runner, the skips, the slow index test
+- `crates/cargo-tonnage/src/output/publisher.rs` — the slow publisher test
+
+**Workers:** 1 writer.
+- `impl` — the fix; hub: none
+
+**Acceptance gate:** verify.sh test and lint pass on natedev; no cargo-tonnage test at 1 s or more; CI Test Suite on the pushed tonnage-p8 tip runs the namespace tests through the fallback and passes.
+
+**Source:** showrunner 12-19 16:17 +07 (fast tests, failing-first time check) and 16:34 +07 (CI red on the land group for c90d21e55; fix rules 1-4).
+
 ### natedev roots
 
 | Root | Depth | Follow | Tracked folders now |

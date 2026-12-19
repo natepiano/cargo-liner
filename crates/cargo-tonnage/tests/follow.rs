@@ -10,6 +10,7 @@ use std::env;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Error;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
@@ -26,7 +27,6 @@ use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::fs::inotify;
 use rustix::io::Errno;
-use rustix::mount;
 use serde_json::Value;
 
 use self::support::ServicePaths;
@@ -44,26 +44,31 @@ mod support;
 const UPDATE_LIMIT: Duration = Duration::from_secs(5);
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
 const FILE_DATA: [u8; 8192] = [1; 8192];
-const NAMESPACE_CHILD: &str = "CARGO_TONNAGE_FOLLOW_NAMESPACE";
+
 const EXT4_DIR: &str = "CARGO_TONNAGE_EXT4_DIR";
 
 #[test]
 fn a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk() {
-    if !support::can_unshare("the watch permission test") {
-        return;
-    }
+    support::in_namespace(
+        "a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk",
+        check_mark_refusal,
+    );
+}
+
+fn check_mark_refusal() {
     let paths = ServicePaths::new();
     let trace = paths.directory.path().join("mark.trace");
     File::create(&trace).expect("create the mark trace");
     let trace_changes = inotify::init(inotify::CreateFlags::CLOEXEC).expect("start inotify");
     inotify::add_watch(&trace_changes, &trace, inotify::WatchFlags::MODIFY)
         .expect("watch the mark trace");
-    let command = support::traced(
-        &paths.command(&["serve"]),
-        &trace,
-        &["-Z", "-e", "trace=fanotify_mark"],
-    );
-    let mut service = TonnageProcess::start(&mut support::user_mount_namespace(&command));
+    let mut options = vec!["-Z", "-e", "trace=fanotify_mark"];
+    // Root can mark the host filesystem. Reproduce the refusal under sudo.
+    if env::var_os("CARGO_TONNAGE_SUDO").is_some() {
+        options.extend(["-e", "inject=fanotify_mark:error=EPERM"]);
+    }
+    let mut command = support::traced(&paths.command(&["serve"]), &trace, &options);
+    let mut service = TonnageProcess::start(&mut command);
     let report = paths.first_sizes(&mut service);
     let error = mark_error(support::single_drive(&report, &paths.drive));
     let attempts = || {
@@ -115,7 +120,11 @@ fn mark_error(record: &Value) -> &str {
     assert_eq!(record["state"], "error", "{record}");
     assert!(record["walked_at"].is_null(), "{record}");
     let error = record["error"].as_str().expect("get the mark error");
-    assert!(support::mark_permission_error(error), "{error}");
+    assert!(
+        error.starts_with("cannot mark the filesystem with fanotify:")
+            && error.contains(&Error::from_raw_os_error(libc::EPERM).to_string()),
+        "{error}"
+    );
     assert!(!error.contains(['\n', '\r']), "{error}");
     error
 }
@@ -139,48 +148,13 @@ fn a_filesystem_watch_keeps_live_sizes_equal_to_du() {
         assert!(filesystem.status.success(), "{filesystem:?}");
         assert_eq!(filesystem.stdout, b"ext4\n");
         follow_changes(directory.path(), attribute_blocks);
-    } else if env::var_os(NAMESPACE_CHILD).is_some() {
-        let directory = tempfile::tempdir().expect("create the mount point");
-        let _mount = Tmpfs::mount(directory.path());
-        follow_changes(directory.path(), |_| {});
     } else {
-        let mut command = Command::new(env::current_exe().expect("locate the test binary"));
-        command.args([
-            "--ignored",
-            "--exact",
-            "a_filesystem_watch_keeps_live_sizes_equal_to_du",
-            "--nocapture",
-        ]);
-        let result = support::user_mount_namespace(&command)
-            .env(NAMESPACE_CHILD, "1")
-            .output()
-            .expect("start the test in a user and mount namespace");
-        let kernel_note = if support::kernel_predates_namespace_tmpfs_marks() {
-            "The tmpfs watch requires Linux 6.16 or later.\n"
-        } else {
-            ""
-        };
-        assert!(
-            result.status.success(),
-            "{kernel_note}{}\n{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
+        support::in_namespace("a_filesystem_watch_keeps_live_sizes_equal_to_du", || {
+            let directory = tempfile::tempdir().expect("create the mount point");
+            let _mount = namespace_test::Tmpfs::mount(directory.path());
+            follow_changes(directory.path(), |_| {});
+        });
     }
-}
-
-struct Tmpfs<'a>(&'a Path);
-
-impl<'a> Tmpfs<'a> {
-    fn mount(path: &'a Path) -> Self {
-        mount::mount("tmpfs", path, "tmpfs", mount::MountFlags::empty(), None)
-            .expect("mount a namespace-owned tmpfs");
-        Self(path)
-    }
-}
-
-impl Drop for Tmpfs<'_> {
-    fn drop(&mut self) { let _ = mount::unmount(self.0, mount::UnmountFlags::DETACH); }
 }
 
 type FolderSizes = BTreeMap<PathBuf, u64>;

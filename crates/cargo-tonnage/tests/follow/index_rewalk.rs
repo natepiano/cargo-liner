@@ -4,10 +4,12 @@
     reason = "tests should panic on unexpected values"
 )]
 
+use std::env;
 use std::ffi::CStr;
 use std::fs;
 use std::fs::File;
 use std::io::ErrorKind;
+use std::mem::offset_of;
 use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
@@ -23,6 +25,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
+use libc::c_ulong;
+use libc::seccomp_data;
+use libc::sock_filter;
+use libc::sock_fprog;
 use rustix::event;
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
@@ -32,8 +38,8 @@ use rustix::io::Errno;
 use rustix::net;
 use serde_json::Value;
 
-use super::namespace_test;
 use super::namespace_test::Tmpfs;
+use super::support;
 use crate::config::Config;
 use crate::constants::CONTROL_SOCKET_NAME;
 use crate::constants::SIZES_FILE_NAME;
@@ -114,7 +120,7 @@ fn a_parent_read_removes_a_deleted_folder_during_an_index_rewalk() {
         "::a_parent_read_removes_a_deleted_folder_during_an_index_rewalk"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, deleted_during_index_rewalk);
+    support::in_namespace(name, deleted_during_index_rewalk);
 }
 
 fn deleted_during_index_rewalk() {
@@ -207,7 +213,7 @@ fn the_first_ready_index_includes_a_write_through_the_new_nested_root() {
         "::the_first_ready_index_includes_a_write_through_the_new_nested_root"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, hard_link_during_ownership_rewalk);
+    support::in_namespace(name, hard_link_during_ownership_rewalk);
 }
 
 fn hard_link_during_ownership_rewalk() {
@@ -292,7 +298,7 @@ fn a_name_lookup_distinguishes_a_moved_parent_from_a_deleted_parent() {
         "::a_name_lookup_distinguishes_a_moved_parent_from_a_deleted_parent"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, check_name_lookup);
+    support::in_namespace(name, check_name_lookup);
 }
 
 fn check_name_lookup() {
@@ -337,7 +343,7 @@ fn a_refused_unnamed_update_rewalks_to_find_the_moved_file() {
         "::a_refused_unnamed_update_rewalks_to_find_the_moved_file"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || check_handle_recovery(RecoveryEvent::UnnamedUpdate));
+    support::in_namespace(name, || check_handle_recovery(RecoveryEvent::UnnamedUpdate));
 }
 
 #[test]
@@ -347,7 +353,7 @@ fn a_refused_hard_link_delete_rewalks_to_find_the_moved_link() {
         "::a_refused_hard_link_delete_rewalks_to_find_the_moved_link"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || {
+    support::in_namespace(name, || {
         check_handle_recovery(RecoveryEvent::HardLinkDelete);
     });
 }
@@ -359,7 +365,7 @@ fn a_refused_create_and_delete_batch_rewalks_to_find_the_new_link() {
         "::a_refused_create_and_delete_batch_rewalks_to_find_the_new_link"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || {
+    support::in_namespace(name, || {
         check_handle_recovery(RecoveryEvent::CreateAndDelete);
     });
 }
@@ -371,7 +377,7 @@ fn a_refused_delete_with_an_unnamed_update_needs_no_rewalk() {
         "::a_refused_delete_with_an_unnamed_update_needs_no_rewalk"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || {
+    support::in_namespace(name, || {
         check_handle_recovery(RecoveryEvent::DeleteWithUnnamedUpdate);
     });
 }
@@ -383,9 +389,68 @@ fn a_refused_delete_of_the_last_link_needs_no_rewalk() {
         "::a_refused_delete_of_the_last_link_needs_no_rewalk"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || {
+    support::in_namespace(name, || {
         check_handle_recovery(RecoveryEvent::LastLinkDelete);
     });
+}
+
+// Root needs CAP_DAC_READ_SEARCH to resolve the parent directory on older kernels.
+// Refuse only open_entry. The kernel must still accept open_directory.
+#[allow(unsafe_code, reason = "prctl installs a filter on the test thread")]
+fn refuse_file_handles() {
+    let instruction = |code, jf, k| sock_filter {
+        code: u16::try_from(code).expect("encode the filter instruction"),
+        jt: 0,
+        jf,
+        k,
+    };
+    let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
+    let equal = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
+    let syscall = u32::try_from(libc::SYS_open_by_handle_at).expect("encode the syscall number");
+    let flags = offset_of!(seccomp_data, args)
+        + 2 * size_of::<u64>()
+        + if cfg!(target_endian = "big") { 4 } else { 0 };
+    let nofollow = u32::try_from(libc::O_NOFOLLOW).expect("encode the file flag");
+    let denied = u32::try_from(libc::EPERM).expect("encode the refusal");
+    // Both false branches go to ALLOW. Only file handles use O_NOFOLLOW.
+    let mut filter = [
+        instruction(load, 0, 0),
+        instruction(equal, 3, syscall),
+        instruction(load, 0, u32::try_from(flags).expect("locate the flags")),
+        instruction(libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K, 1, nofollow),
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            libc::SECCOMP_RET_ERRNO | denied,
+        ),
+        instruction(libc::BPF_RET | libc::BPF_K, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let program = sock_fprog {
+        len:    u16::try_from(filter.len()).expect("encode the filter length"),
+        filter: filter.as_mut_ptr(),
+    };
+    let zero: c_ulong = 0;
+    // SAFETY: The first call takes integers. The kernel copies the live filter before return.
+    unsafe {
+        assert_eq!(
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                c_ulong::from(1_u8),
+                zero,
+                zero,
+                zero
+            ),
+            0
+        );
+        assert_eq!(
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                c_ulong::from(libc::SECCOMP_MODE_FILTER),
+                &raw const program
+            ),
+            0
+        );
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -467,6 +532,12 @@ fn check_handle_recovery(event: RecoveryEvent) {
             changes
         },
     };
+    if env::var_os("CARGO_TONNAGE_SUDO").is_some() {
+        refuse_file_handles();
+        parent
+            .open_directory(root.as_fd())
+            .expect("open the parent by handle under sudo");
+    }
     let refusal = handle
         .open_entry(root.as_fd())
         .expect_err("the namespace must refuse the file handle");

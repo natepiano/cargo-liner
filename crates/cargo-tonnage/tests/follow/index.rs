@@ -33,7 +33,7 @@ const SHRUNK_LENGTH: u64 = 4096;
 
 #[test]
 fn index_updates_publish_du_sizes_under_steady_changes() {
-    namespace_test::in_namespace(
+    support::in_namespace(
         "index::index_updates_publish_du_sizes_under_steady_changes",
         updates,
     );
@@ -147,7 +147,7 @@ fn updates() {
 
 #[test]
 fn an_indexed_shrink_replaces_a_nested_measure_charge_at_publication() {
-    namespace_test::in_namespace(SHRINK_TEST, || {
+    support::in_namespace(SHRINK_TEST, || {
         if let Some(trace) = env::var_os(SHRINK_TRACE) {
             mixed_shrink(Path::new(&trace));
             return;
@@ -331,17 +331,24 @@ fn trace_duration(value: &str) -> Duration {
 }
 
 #[test]
-fn steady_index_changes_meet_the_publication_bound_with_a_three_second_settle() {
-    namespace_test::in_namespace(
-        "index::steady_index_changes_meet_the_publication_bound_with_a_three_second_settle",
-        three_second_publication,
+fn steady_index_changes_meet_the_publication_bound_with_a_scaled_settle() {
+    let started = Instant::now();
+    support::in_namespace(
+        "index::steady_index_changes_meet_the_publication_bound_with_a_scaled_settle",
+        scaled_publication,
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
     );
 }
 
-fn three_second_publication() {
-    const DEPLOYMENT_SETTLE: Duration = Duration::from_secs(3);
-    const ALLOWANCE: Duration = Duration::from_secs(1);
-    const BATCH_GAP: Duration = Duration::from_millis(2750);
+fn scaled_publication() {
+    // Scale the deployment times by 1/20.
+    const DEPLOYMENT_SETTLE: Duration = Duration::from_millis(150);
+    const ALLOWANCE: Duration = Duration::from_millis(50);
+    const BATCH_GAP: Duration = Duration::from_micros(137_500);
 
     let paths = ServicePaths::new();
     let measure = paths.directory.path().join("measure");
@@ -358,9 +365,9 @@ fn three_second_publication() {
         serde_json::to_string(&paths.drive).expect("quote the index path"),
         serde_json::to_string(&measure).expect("quote the measure path")
     );
-    "0.01".clone_into(&mut settings[1].1);
+    "0.0005".clone_into(&mut settings[1].1);
     "1".clone_into(&mut settings[2].1);
-    settings[3].1 = DEPLOYMENT_SETTLE.as_secs().to_string();
+    settings[3].1 = DEPLOYMENT_SETTLE.as_secs_f64().to_string();
     paths.write_settings(&settings);
     let notifications = watch_publications(&paths);
     let _service = TonnageProcess::start(&mut paths.command(&["serve"]));
@@ -384,7 +391,7 @@ fn three_second_publication() {
         scope.spawn(move || {
             let busy_file = traffic.join("file");
             let mut size = 4096;
-            while done.recv_timeout(Duration::from_millis(80)) == Err(RecvTimeoutError::Timeout) {
+            while done.recv_timeout(Duration::from_millis(4)) == Err(RecvTimeoutError::Timeout) {
                 fs::write(&busy_file, vec![1; size]).expect("continue the index changes");
                 fs::write(&measured_file, vec![1; size]).expect("continue the measure changes");
                 size = 16_384 - size;
@@ -410,7 +417,7 @@ fn three_second_publication() {
         let measure_rename = measure_rename.expect("a measure publishes before the index size");
         assert!(
             (began..=began + ALLOWANCE).contains(&measure_rename),
-            "the measure rename must precede the batch end by two to three seconds"
+            "the measure rename must precede the batch end by 100 to 150 ms"
         );
         assert_eq!(
             updated["roots"][0]["walked_at"],
