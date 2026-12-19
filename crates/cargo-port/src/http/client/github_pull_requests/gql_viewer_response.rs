@@ -1,6 +1,9 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::support;
+use crate::http::client::HttpClient;
+use crate::http::client::HttpOutcome;
 use crate::project::PullRequestUnavailableReason;
 
 #[derive(Deserialize)]
@@ -19,7 +22,30 @@ struct GqlViewerResponse {
     errors: Option<Vec<Value>>,
 }
 
-pub(super) fn decode_viewer_login(body: &[u8]) -> Result<String, PullRequestUnavailableReason> {
+impl HttpClient {
+    pub(super) async fn github_viewer_login_async(
+        &self,
+    ) -> HttpOutcome<Result<String, PullRequestUnavailableReason>> {
+        if let Some(login) = self.cached_github_viewer_login() {
+            return (Some(Ok(login)), None);
+        }
+        let (body, signal) = self.github_graphql_async("{ viewer { login } }").await;
+        let Some(body) = body else {
+            return (
+                Some(Err(support::unavailable_reason_from_signal(signal))),
+                signal,
+            );
+        };
+        let login = match decode_viewer_login(&body) {
+            Ok(login) => login,
+            Err(reason) => return (Some(Err(reason)), signal),
+        };
+        self.store_github_viewer_login(&login);
+        (Some(Ok(login)), signal)
+    }
+}
+
+fn decode_viewer_login(body: &[u8]) -> Result<String, PullRequestUnavailableReason> {
     let Ok(gql_viewer_response) = serde_json::from_slice::<GqlViewerResponse>(body) else {
         return Err(PullRequestUnavailableReason::GraphQlError);
     };
