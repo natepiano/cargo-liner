@@ -3096,7 +3096,7 @@ fn claude_pid(environment: &[OsString]) -> Option<u32> {
 #[cfg(target_os = "linux")]
 fn read_windows() -> Option<Vec<WindowEntry>> {
     startup_log::startup_stage("kwin_evaluate", || {
-        desktop::parse_windows(&tui_pane::kwin_evaluate(WINDOW_LIST_EXPRESSION)?)
+        desktop::parse_windows(&tui_pane::kwin_evaluate(WINDOW_LIST_EXPRESSION).ok()?)
     })
 }
 

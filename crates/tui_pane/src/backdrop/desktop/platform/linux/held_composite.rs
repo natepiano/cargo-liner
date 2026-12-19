@@ -68,8 +68,8 @@ pub(super) fn composited_display(
     handle: u32,
     output: &Output,
 ) -> Option<(u16, u16, Vec<Color>)> {
-    let uuid = window::uuid_of(handle)?;
-    let layout = compose::layout_below(&uuid, output)?;
+    let uuid = window::uuid_of(handle).ok()?;
+    let layout = compose::layout_below(&uuid, output).ok()?;
     let composite_key = CompositeKey::of(metrics, output, layout.clone());
     let now = Instant::now();
     if let Ok(held) = HELD_COMPOSITE.lock()
@@ -78,7 +78,7 @@ pub(super) fn composited_display(
     {
         return Some((held.grid.0, held.grid.1, held.colors.clone()));
     }
-    let composite = layout.capture()?;
+    let composite = layout.capture().ok()?;
     let cell = metrics.cell_points(output.scale / composite.ratio);
     let reduced =
         reduction::reduce_capture(composite.image.as_raw(), composite.image.dimensions(), cell)

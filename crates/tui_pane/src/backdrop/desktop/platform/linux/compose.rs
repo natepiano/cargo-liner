@@ -67,6 +67,63 @@ use super::constants::SINK_PLACEHOLDER;
 use super::constants::STACKING_EXPRESSION;
 use super::display::Output;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LayoutUnavailable {
+    StackUnreadable,
+    WindowAbsent,
+    DesktopUncovered,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CompositeCaptureFailure {
+    SessionUnavailable,
+    ScreenshotInterfaceUnavailable,
+    DesktopCaptureFailed,
+    GeometryMismatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StackRowFailure {
+    MissingField,
+    InvalidCoordinate,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowCaptureFailure {
+    Transport,
+    ReplyLayout,
+    PixelBuffer,
+}
+
+/// The stage at which `KWin` script evaluation failed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum KWinEvaluationFailure {
+    /// The session bus is unavailable.
+    #[error("The session bus is unavailable")]
+    SessionUnavailable,
+    /// The callback endpoint is unavailable.
+    #[error("The callback endpoint is unavailable")]
+    CallbackUnavailable,
+    /// The script file could not be written.
+    #[error("The script file could not be written")]
+    ScriptFileUnavailable,
+    /// The script path is invalid.
+    #[error("The script path is invalid")]
+    ScriptPathInvalid,
+    /// The `KWin` scripting interface is unavailable.
+    #[error("The KWin scripting interface is unavailable")]
+    ScriptingInterfaceUnavailable,
+    /// `KWin` failed to load the script.
+    #[error("KWin failed to load the script")]
+    LoadFailed,
+    /// `KWin` failed to run the script.
+    #[error("KWin failed to run the script")]
+    RunFailed,
+    /// `KWin` did not return an answer.
+    #[error("KWin did not return an answer")]
+    AnswerUnavailable,
+}
+
 /// One display's pixels, holding everything that stands under this
 /// terminal's window.
 pub(super) struct Composite {
@@ -76,24 +133,34 @@ pub(super) struct Composite {
     pub(super) ratio: f64,
 }
 
-/// What one display's picture is assembled from: the display's own
-/// desktop window, and standing over it every window below this
-/// terminal's that shows beside it.
+/// Receives the one answer a `KWin` script sends back.
+struct Sink {
+    /// Carries the script's one answer back to the caller waiting on it.
+    sender: Sender<String>,
+}
+
+#[interface(name = "dev.tui_pane.Backdrop")]
+impl Sink {
+    /// Called once by the script, with the text of the expression it evaluated.
+    ///
+    /// The name is spelled out because `KWin`'s `callDBus` names the
+    /// method exactly as written and the macro would otherwise publish
+    /// it capitalized.
+    #[zbus(name = "result")]
+    fn result(&self, rows: String) { let _ = self.sender.send(rows); }
+}
+
+/// A rectangle in `KWin`'s logical coordinates.
 ///
-/// Read on its own, ahead of any picture, because it is cheap where the
-/// picture is not -- the stack read measures at five milliseconds, and a
-/// capture is a round trip and a pipe of pixels for every window in the
-/// list. Kept beside the picture it produced, it is also what says
-/// whether that picture still describes the display: a window that has
-/// moved, opened, closed, or been raised over another reads back as a
-/// different layout, and the picture is assembled again.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Layout {
-    /// The display's own desktop window, which everything else is drawn
-    /// over.
-    desktop: StackedWindow,
-    /// The windows standing over it, in the order `KWin` stacks them.
-    over:    Vec<StackedWindow>,
+/// Whole coordinates, so every conversion out of them is lossless.
+/// `KWin` itself does not always report them that way -- see
+/// [`whole_coordinate`] for the fraction a dragged window carries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Rectangle {
+    /// The rectangle's top-left corner.
+    origin: (i32, i32),
+    /// The rectangle's width and height.
+    size:   (i32, i32),
 }
 
 /// One window in `KWin`'s stacking order.
@@ -115,120 +182,28 @@ struct StackedWindow {
     frame:     Rectangle,
 }
 
-/// A rectangle in `KWin`'s logical coordinates.
-///
-/// Whole coordinates, so every conversion out of them is lossless.
-/// `KWin` itself does not always report them that way -- see
-/// [`whole_coordinate`] for the fraction a dragged window carries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Rectangle {
-    /// The rectangle's top-left corner.
-    origin: (i32, i32),
-    /// The rectangle's width and height.
-    size:   (i32, i32),
-}
-
-/// Receives the one answer a `KWin` script sends back.
-struct Sink {
-    /// Carries the script's one answer back to the caller waiting on it.
-    sender: Sender<String>,
-}
-
-#[interface(name = "dev.tui_pane.Backdrop")]
-impl Sink {
-    /// Called once by the script, with the text of the expression it evaluated.
-    ///
-    /// The name is spelled out because `KWin`'s `callDBus` names the
-    /// method exactly as written and the macro would otherwise publish
-    /// it capitalized.
-    #[zbus(name = "result")]
-    fn result(&self, rows: String) { let _ = self.sender.send(rows); }
-}
-
-/// What stands below `uuid` on `output`, ready to be drawn.
-///
-/// [`None`] wherever the stack cannot be read, the window is no longer
-/// in it, or nothing below it covers the display -- each of which leaves
-/// the caller reconstructing Plasma's wallpaper instead.
-pub(super) fn layout_below(uuid: &str, output: &Output) -> Option<Layout> {
-    let stack = stacking_order()?;
-    let ours = stack.iter().position(|window| window.uuid == uuid)?;
-    Layout::of(&stack[..ours], &stack[ours], output)
-}
-
-impl Layout {
-    /// Split the windows below ours into the display's desktop and the
-    /// windows standing over it.
-    ///
-    /// The desktop is the lowest window covering the whole of `output`,
-    /// which is the one Plasma paints the wallpaper and its icons onto.
-    /// [`None`] where nothing below ours covers the display, which is
-    /// what a window on another display or a stack read mid-layout
-    /// leaves.
-    fn of(below: &[StackedWindow], ours: &StackedWindow, output: &Output) -> Option<Self> {
-        let at = below
-            .iter()
-            .position(|window| window.output == ours.output && window.covers(output))?;
-        Some(Self {
-            desktop: below[at].clone(),
-            over:    below[at.saturating_add(1)..]
-                .iter()
-                .filter(|window| window.shows_beside(ours))
-                .cloned()
-                .collect(),
-        })
-    }
-
-    /// Draw every window of this layout over the display's desktop.
-    ///
-    /// [`None`] where the display's own desktop cannot be captured,
-    /// which is what `KWin` refusing the screenshot interface leaves. A
-    /// window that cannot be captured on its own is left out rather than
-    /// abandoning the picture: one window missing from the backdrop is a
-    /// smaller loss than all of them.
-    pub(super) fn capture(&self) -> Option<Composite> {
-        let connection = Connection::session().ok()?;
-        let screenshot = Proxy::new(
-            &connection,
-            KWIN_SERVICE,
-            SCREENSHOT_PATH,
-            SCREENSHOT_INTERFACE,
-        )
-        .ok()?;
-
-        let mut image = capture_window(&screenshot, &self.desktop.uuid)?;
-        let covered = self.desktop.frame;
-        let ratio = pixels_per_coordinate(&image, covered)?;
-        let across = image.width();
-        let down = image.height();
-        for window in &self.over {
-            let Some(captured) = capture_window(&screenshot, &window.uuid) else {
-                continue;
-            };
-            let (left, top) = placed(window.frame.origin, covered, (across, down));
-            imageops::overlay(&mut image, &captured, left, top);
-        }
-        Some(Composite { image, ratio })
-    }
-}
-
 impl StackedWindow {
-    /// One tab-separated row from the script, or [`None`] for a row it
+    /// One tab-separated row from the script, or [`StackRowFailure`] for a row it
     /// did not write.
-    fn parse(row: &str) -> Option<Self> {
+    fn parse(row: &str) -> Result<Self, StackRowFailure> {
         let mut fields = row.split('\t');
-        let mut next = || fields.next().map(str::to_owned);
+        let mut next = || {
+            fields
+                .next()
+                .map(str::to_owned)
+                .ok_or(StackRowFailure::MissingField)
+        };
         let uuid = next()?;
         let output = next()?;
         let minimized = next()? == "true";
         let on_all = next()? == "true";
         let desktops = next()?;
-        let mut edge = || whole_coordinate(fields.next()?);
+        let mut edge = || whole_coordinate(fields.next().ok_or(StackRowFailure::MissingField)?);
         let frame = Rectangle {
             origin: (edge()?, edge()?),
             size:   (edge()?, edge()?),
         };
-        Some(Self {
+        Ok(Self {
             uuid,
             output,
             minimized,
@@ -257,10 +232,111 @@ impl StackedWindow {
     }
 }
 
+/// What one display's picture is assembled from: the display's own
+/// desktop window, and standing over it every window below this
+/// terminal's that shows beside it.
+///
+/// Read on its own, ahead of any picture, because it is cheap where the
+/// picture is not -- the stack read measures at five milliseconds, and a
+/// capture is a round trip and a pipe of pixels for every window in the
+/// list. Kept beside the picture it produced, it is also what says
+/// whether that picture still describes the display: a window that has
+/// moved, opened, closed, or been raised over another reads back as a
+/// different layout, and the picture is assembled again.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Layout {
+    /// The display's own desktop window, which everything else is drawn
+    /// over.
+    desktop: StackedWindow,
+    /// The windows standing over it, in the order `KWin` stacks them.
+    over:    Vec<StackedWindow>,
+}
+
+impl Layout {
+    /// Split the windows below ours into the display's desktop and the
+    /// windows standing over it.
+    ///
+    /// The desktop is the lowest window covering the whole of `output`,
+    /// which is the one Plasma paints the wallpaper and its icons onto.
+    /// [`LayoutUnavailable::DesktopUncovered`] where nothing below ours covers the display, which
+    /// is what a window on another display or a stack read mid-layout
+    /// leaves.
+    fn of(
+        below: &[StackedWindow],
+        ours: &StackedWindow,
+        output: &Output,
+    ) -> Result<Self, LayoutUnavailable> {
+        let at = below
+            .iter()
+            .position(|window| window.output == ours.output && window.covers(output))
+            .ok_or(LayoutUnavailable::DesktopUncovered)?;
+        Ok(Self {
+            desktop: below[at].clone(),
+            over:    below[at.saturating_add(1)..]
+                .iter()
+                .filter(|window| window.shows_beside(ours))
+                .cloned()
+                .collect(),
+        })
+    }
+
+    /// Draw every window of this layout over the display's desktop.
+    ///
+    /// [`CompositeCaptureFailure`] where the display's own desktop cannot be captured,
+    /// which is what `KWin` refusing the screenshot interface leaves. A
+    /// window that cannot be captured on its own is left out rather than
+    /// abandoning the picture: one window missing from the backdrop is a
+    /// smaller loss than all of them.
+    pub(super) fn capture(&self) -> Result<Composite, CompositeCaptureFailure> {
+        let connection =
+            Connection::session().map_err(|_| CompositeCaptureFailure::SessionUnavailable)?;
+        let screenshot = Proxy::new(
+            &connection,
+            KWIN_SERVICE,
+            SCREENSHOT_PATH,
+            SCREENSHOT_INTERFACE,
+        )
+        .map_err(|_| CompositeCaptureFailure::ScreenshotInterfaceUnavailable)?;
+
+        let mut image = capture_window(&screenshot, &self.desktop.uuid)
+            .map_err(|_| CompositeCaptureFailure::DesktopCaptureFailed)?;
+        let covered = self.desktop.frame;
+        let ratio = pixels_per_coordinate(&image, covered)?;
+        let across = image.width();
+        let down = image.height();
+        for window in &self.over {
+            let Ok(captured) = capture_window(&screenshot, &window.uuid) else {
+                continue;
+            };
+            let (left, top) = placed(window.frame.origin, covered, (across, down));
+            imageops::overlay(&mut image, &captured, left, top);
+        }
+        Ok(Composite { image, ratio })
+    }
+}
+
+/// What stands below `uuid` on `output`, ready to be drawn.
+///
+/// [`LayoutUnavailable`] wherever the stack cannot be read, the window is no longer
+/// in it, or nothing below it covers the display -- each of which leaves
+/// the caller reconstructing Plasma's wallpaper instead.
+pub(super) fn layout_below(uuid: &str, output: &Output) -> Result<Layout, LayoutUnavailable> {
+    let stack = stacking_order()?;
+    let ours = stack
+        .iter()
+        .position(|window| window.uuid == uuid)
+        .ok_or(LayoutUnavailable::WindowAbsent)?;
+    Layout::of(&stack[..ours], &stack[ours], output)
+}
+
 /// Read `KWin`'s stacking order, bottom window first.
-fn stacking_order() -> Option<Vec<StackedWindow>> {
-    let answer = kwin_evaluate(STACKING_EXPRESSION)?;
-    Some(answer.lines().filter_map(StackedWindow::parse).collect())
+fn stacking_order() -> Result<Vec<StackedWindow>, LayoutUnavailable> {
+    let answer =
+        kwin_evaluate(STACKING_EXPRESSION).map_err(|_| LayoutUnavailable::StackUnreadable)?;
+    Ok(answer
+        .lines()
+        .filter_map(|row| StackedWindow::parse(row).ok())
+        .collect())
 }
 
 /// Evaluate one JavaScript `expression` inside `KWin` and return its
@@ -273,35 +349,50 @@ fn stacking_order() -> Option<Vec<StackedWindow>> {
 /// arrived, so a read that failed part way through leaves nothing loaded
 /// behind it.
 ///
-/// [`None`] where there is no session bus, `KWin` refuses the script, or
-/// no answer arrives within five seconds.
-#[must_use]
-pub fn kwin_evaluate(expression: &str) -> Option<String> {
+/// # Errors
+/// Returns the failed stage if setup or evaluation fails, or if no answer arrives within five
+/// seconds.
+pub fn kwin_evaluate(expression: &str) -> Result<String, KWinEvaluationFailure> {
     let (sender, receiver) = channel();
     let connection = Builder::session()
-        .ok()?
+        .map_err(|_| KWinEvaluationFailure::SessionUnavailable)?
         .serve_at(SINK_PATH, Sink { sender })
-        .ok()?
+        .map_err(|_| KWinEvaluationFailure::CallbackUnavailable)?
         .build()
-        .ok()?;
-    let sink = connection.unique_name()?.as_str().to_owned();
+        .map_err(|_| KWinEvaluationFailure::SessionUnavailable)?;
+    let sink = connection
+        .unique_name()
+        .ok_or(KWinEvaluationFailure::CallbackUnavailable)?
+        .as_str()
+        .to_owned();
     let path = script_path();
     let script = SCRIPT_TEMPLATE
         .replace(SINK_PLACEHOLDER, &sink)
         .replace(EXPRESSION_PLACEHOLDER, expression);
-    fs::write(&path, script).ok()?;
+    fs::write(&path, script).map_err(|_| KWinEvaluationFailure::ScriptFileUnavailable)?;
 
-    let plugin = path.file_stem()?.to_str()?.to_owned();
+    let plugin = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or(KWinEvaluationFailure::ScriptPathInvalid)?
+        .to_owned();
     let scripting = Proxy::new(
         &connection,
         KWIN_SERVICE,
         KWIN_SCRIPTING_PATH,
         KWIN_SCRIPTING_INTERFACE,
     )
-    .ok()?;
-    let loaded: Option<i32> = scripting
-        .call(KWIN_LOAD_SCRIPT_METHOD, &(path.to_str()?, plugin.as_str()))
-        .ok();
+    .map_err(|_| KWinEvaluationFailure::ScriptingInterfaceUnavailable)?;
+    let loaded: Result<i32, _> = scripting
+        .call(
+            KWIN_LOAD_SCRIPT_METHOD,
+            &(
+                path.to_str()
+                    .ok_or(KWinEvaluationFailure::ScriptPathInvalid)?,
+                plugin.as_str(),
+            ),
+        )
+        .map_err(|_| KWinEvaluationFailure::LoadFailed);
     let answer = loaded.and_then(|id| run_script(&connection, id, &receiver));
     let _: Result<bool, _> = scripting.call(KWIN_UNLOAD_SCRIPT_METHOD, &plugin.as_str());
     let _ = fs::remove_file(&path);
@@ -309,17 +400,23 @@ pub fn kwin_evaluate(expression: &str) -> Option<String> {
 }
 
 /// Run one loaded script and wait for the answer it calls back with.
-fn run_script(connection: &Connection, id: i32, receiver: &Receiver<String>) -> Option<String> {
+fn run_script(
+    connection: &Connection,
+    id: i32,
+    receiver: &Receiver<String>,
+) -> Result<String, KWinEvaluationFailure> {
     let script = Proxy::new(
         connection,
         KWIN_SERVICE,
         format!("{KWIN_SCRIPT_PATH_PREFIX}{id}"),
         KWIN_SCRIPT_INTERFACE,
     )
-    .ok()?;
+    .map_err(|_| KWinEvaluationFailure::ScriptingInterfaceUnavailable)?;
     let ran: Result<(), _> = script.call(KWIN_RUN_SCRIPT_METHOD, &());
-    ran.ok()?;
-    receiver.recv_timeout(COMPOSITE_ANSWER_DEADLINE).ok()
+    ran.map_err(|_| KWinEvaluationFailure::RunFailed)?;
+    receiver
+        .recv_timeout(COMPOSITE_ANSWER_DEADLINE)
+        .map_err(|_| KWinEvaluationFailure::AnswerUnavailable)
 }
 
 /// Where the next script is written.
@@ -341,7 +438,7 @@ fn script_path() -> PathBuf {
     ))
 }
 
-/// Capture one window, or [`None`] where `KWin` will not answer for it.
+/// Capture one window, or [`WindowCaptureFailure`] where `KWin` will not answer for it.
 ///
 /// What comes back covers the window's frame exactly: the decoration is
 /// asked for and the shadow is refused, which is the pair that leaves
@@ -352,8 +449,8 @@ fn script_path() -> PathBuf {
 /// describes them in its reply, so the bytes are read out of the pipe
 /// and turned back into the straight alpha [`RgbaImage`] compositing
 /// wants.
-fn capture_window(screenshot: &Proxy<'_>, uuid: &str) -> Option<RgbaImage> {
-    let (mut reader, writer) = UnixStream::pair().ok()?;
+fn capture_window(screenshot: &Proxy<'_>, uuid: &str) -> Result<RgbaImage, WindowCaptureFailure> {
+    let (mut reader, writer) = UnixStream::pair().map_err(|_| WindowCaptureFailure::Transport)?;
     let options: HashMap<&str, Value<'_>> = HashMap::from([
         (SCREENSHOT_DECORATION_OPTION, Value::Bool(true)),
         (SCREENSHOT_SHADOW_OPTION, Value::Bool(false)),
@@ -363,15 +460,18 @@ fn capture_window(screenshot: &Proxy<'_>, uuid: &str) -> Option<RgbaImage> {
             SCREENSHOT_WINDOW_METHOD,
             &(uuid, options, Fd::from(writer.as_fd())),
         )
-        .ok()?;
+        .map_err(|_| WindowCaptureFailure::Transport)?;
     drop(writer);
     let mut pixels = Vec::new();
-    reader.read_to_end(&mut pixels).ok()?;
+    reader
+        .read_to_end(&mut pixels)
+        .map_err(|_| WindowCaptureFailure::Transport)?;
 
-    let measure = |key: &str| -> Option<u32> {
+    let measure = |key: &str| -> Result<u32, WindowCaptureFailure> {
         described
             .get(key)
             .and_then(|value| u32::try_from(value.clone()).ok())
+            .ok_or(WindowCaptureFailure::ReplyLayout)
     };
     let width = measure(SCREENSHOT_WIDTH_RESULT)?;
     let height = measure(SCREENSHOT_HEIGHT_RESULT)?;
@@ -385,7 +485,12 @@ fn capture_window(screenshot: &Proxy<'_>, uuid: &str) -> Option<RgbaImage> {
         })
         .collect::<Option<Vec<Vec<u8>>>>()
         .map(|rows| rows.concat());
-    RgbaImage::from_vec(width, height, straight_alpha(&taken?))
+    RgbaImage::from_vec(
+        width,
+        height,
+        straight_alpha(&taken.ok_or(WindowCaptureFailure::PixelBuffer)?),
+    )
+    .ok_or(WindowCaptureFailure::PixelBuffer)
 }
 
 /// Turn `KWin`'s premultiplied little-endian ARGB pixels into the
@@ -408,19 +513,24 @@ fn straight_alpha(pixels: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// How many picture pixels one logical coordinate covers, or [`None`]
-/// where the picture does not cover the rectangle it was taken of.
+/// How many picture pixels one logical coordinate covers, or
+/// [`CompositeCaptureFailure::GeometryMismatch`] where the picture does not cover the rectangle it
+/// was taken of.
 ///
 /// `KWin` captures at whatever density it composites the display, which
 /// on a scaled output is that scale. Both axes carry the same density,
 /// so two that disagree say the display was rearranged between the stack
 /// read and the capture, and the caller reconstructs the wallpaper
 /// rather than drawing windows at the wrong size.
-fn pixels_per_coordinate(desktop: &RgbaImage, covered: Rectangle) -> Option<f64> {
+fn pixels_per_coordinate(
+    desktop: &RgbaImage,
+    covered: Rectangle,
+) -> Result<f64, CompositeCaptureFailure> {
     let across = f64::from(desktop.width()) / f64::from(covered.size.0);
     let down = f64::from(desktop.height()) / f64::from(covered.size.1);
     (across.is_finite() && across > 0.0 && (across - down).abs() <= COMPOSITE_RATIO_TOLERANCE)
         .then_some(across)
+        .ok_or(CompositeCaptureFailure::GeometryMismatch)
 }
 
 /// One edge of a `KWin` rectangle, as the whole coordinate a
@@ -435,9 +545,11 @@ fn pixels_per_coordinate(desktop: &RgbaImage, covered: Rectangle) -> Option<f64>
 /// showing what is underneath the moment the window is moved by hand.
 /// The fraction is under one coordinate of a desktop a few thousand
 /// wide, so it is cut rather than carried.
-fn whole_coordinate(edge: &str) -> Option<i32> {
+fn whole_coordinate(edge: &str) -> Result<i32, StackRowFailure> {
     let units = edge.split_once('.').map_or(edge, |(units, _)| units);
-    units.parse().ok()
+    units
+        .parse()
+        .map_err(|_| StackRowFailure::InvalidCoordinate)
 }
 
 /// Where a window's own corner falls inside the display's picture.
@@ -556,10 +668,16 @@ mod tests {
 
     #[test]
     fn a_row_the_script_did_not_write_is_refused() {
-        assert!(StackedWindow::parse("").is_none());
-        assert!(StackedWindow::parse("{one}\tDP-3\tfalse").is_none());
-        assert_eq!(whole_coordinate("north"), None);
-        assert_eq!(whole_coordinate(".5"), None);
+        assert!(StackedWindow::parse("").is_err());
+        assert!(StackedWindow::parse("{one}\tDP-3\tfalse").is_err());
+        assert_eq!(
+            whole_coordinate("north"),
+            Err(StackRowFailure::InvalidCoordinate)
+        );
+        assert_eq!(
+            whole_coordinate(".5"),
+            Err(StackRowFailure::InvalidCoordinate)
+        );
     }
 
     /// The desktop is the lowest window covering the display, and every
@@ -627,7 +745,7 @@ mod tests {
         let ours = StackedWindow::parse(&row("{window-ours}", "DP-3", "desk", (0, 0, 1720, 1440)))
             .expect("a row parses");
 
-        assert!(Layout::of(&below, &ours, &display()).is_none());
+        assert!(Layout::of(&below, &ours, &display()).is_err());
     }
 
     #[test]
@@ -670,9 +788,9 @@ mod tests {
 
         assert_eq!(
             pixels_per_coordinate(&RgbaImage::new(3440, 1440), covered),
-            Some(1.0)
+            Ok(1.0)
         );
-        assert!(pixels_per_coordinate(&RgbaImage::new(3440, 2880), covered).is_none());
+        assert!(pixels_per_coordinate(&RgbaImage::new(3440, 2880), covered).is_err());
     }
 
     /// `KWin` hands back premultiplied little-endian ARGB, so the blue

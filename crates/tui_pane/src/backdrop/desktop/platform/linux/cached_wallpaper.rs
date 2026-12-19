@@ -41,7 +41,7 @@ pub(super) fn reconstructed_wallpaper(
     output: &Output,
 ) -> Result<(u16, u16, Vec<Color>), CaptureFailure> {
     let wallpaper = wallpaper::snapshot(output.screen_index, output.size)
-        .ok_or(CaptureFailure::DisplayCaptureFailed)?;
+        .map_err(|_| CaptureFailure::DisplayCaptureFailed)?;
     reduced_wallpaper(metrics, output, wallpaper, metrics.cell_points(1.0))
 }
 
@@ -67,7 +67,7 @@ fn reduced_wallpaper(
     let rgba_image = wallpaper_cache_key
         .wallpaper
         .render(wallpaper_cache_key.output)
-        .ok_or(CaptureFailure::DisplayCaptureFailed)?;
+        .map_err(|_| CaptureFailure::DisplayCaptureFailed)?;
     let reduced = reduction::reduce_capture(rgba_image.as_raw(), wallpaper_cache_key.output, cell)?;
     if let Ok(mut cache) = WALLPAPER_CACHE.lock() {
         *cache = Some(CachedWallpaper {

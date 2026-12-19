@@ -47,6 +47,8 @@ pub use self::capture_attempt::CompletedCaptureAttemptDiagnostic;
 pub use self::capture_attempt::TerminalWindowCandidateSource;
 pub(super) use self::placement::Placement;
 #[cfg(target_os = "linux")]
+pub use self::platform::KWinEvaluationFailure;
+#[cfg(target_os = "linux")]
 pub use self::platform::kwin_evaluate;
 use self::support::cell_index;
 pub(super) use self::window_frame::Frame;
