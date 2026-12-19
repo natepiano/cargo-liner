@@ -75,8 +75,10 @@ fn normalize_lint_command(command: &LintCommandConfig) -> LintCommandResolution 
     })
 }
 
-pub(crate) fn normalize_lint_commands(commands: &[LintCommandConfig]) -> Vec<LintCommandConfig> {
-    commands
+pub(crate) fn normalize_lint_commands(
+    lint_command_configs: &[LintCommandConfig],
+) -> Vec<LintCommandConfig> {
+    lint_command_configs
         .iter()
         .filter_map(|command| match normalize_lint_command(command) {
             LintCommandResolution::UnrecognizedBuiltin => None,
