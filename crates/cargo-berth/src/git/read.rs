@@ -27,6 +27,7 @@ use gix::status::Item;
 use gix::status::UntrackedFiles;
 use gix::status::index_worktree::iter::Summary;
 use gix::status::tree_index::TrackRenames;
+use gix::worktree::IndexPersistedOrInMemory;
 
 use super::command;
 use super::constants::GIT_BRANCH_CONFIGURATION_SECTION;
@@ -434,6 +435,7 @@ pub(super) fn status_for_pathspecs(
     let changes = repository
         .status(Discard)
         .map_err(|error| failure(root, "configure status", error))?
+        .index(IndexPersistedOrInMemory::Persisted(index))
         .index_worktree_options_mut(|options| options.dirwalk_options = Some(dirwalk))
         .untracked_files(UntrackedFiles::Files)
         .index_worktree_rewrites(None)
