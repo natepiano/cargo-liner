@@ -319,6 +319,31 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 - `crates/cargo-tonnage/tests/follow.rs`, `serve.rs`, `follow/index.rs`, `follow/index_rewalk.rs`, `follow/measure.rs` — tests through `in_namespace`
 - `crates/cargo-tonnage/src/output/publisher.rs` — scaled publisher test
 
+### Phase 11 — Publisher tests without the wall clock  · status: done
+
+**Depends on:** Phase 10
+
+#### Work Order
+
+**Goal:** The publisher schedule tests give the same result on a slow host. They read no wall clock and do not sleep.
+
+**Spec:**
+1. CI run 50533251510 (integration tip 2b6aeb253) failed `output::publisher::tests::a_due_measure_or_refresh_includes_a_queued_index_size` at publisher.rs:461: `(settle.saturating_sub(allowance)..settle).contains(&batch_end.saturating_duration_since(first_write))`. The same tree passed on another run. The test uses `thread::sleep` and `Instant::now`, and Phase 10 cut its margins to 50 ms.
+2. Make the decision of when to write a function of a given time. `Publisher::receive_and_publish` and `WriteSchedule` take the current `Instant` from the caller (or from one small clock value that the run loop owns). The run loop passes `Instant::now()`. Tests pass fixed instants and do not sleep.
+3. Keep each assertion of the test: the first write lands within the allowance before the batch end; the second write is at or after the wake time and at or before the deadline; the queued index size is in the written file.
+4. Apply the same change to the other publisher tests that sleep or read `Instant::now` for a schedule bound (publisher.rs about lines 501, 515, 528, 610, 663), where the bound comes from the schedule and not from the OS.
+5. No new config key. No change to the production behavior: the same writes at the same times.
+
+**Files:**
+- `crates/cargo-tonnage/src/output/publisher.rs`
+
+**Workers:** 1 writer.
+- `impl` — the change; hub: none
+
+**Acceptance gate:** verify.sh final cargo-tonnage passes on natedev; each publisher test under 100 ms with no `thread::sleep` for a schedule bound; CI green on the pushed tip.
+
+**Source:** showrunner 12-20 03:14 +07: a timing flake in merge CI; make the test independent of real time, with no new config key and no production behavior change.
+
 ### natedev roots
 
 | Root | Depth | Follow | Tracked folders now |
