@@ -1,10 +1,10 @@
-mod project_selection;
+mod non_rust_inclusion;
 
 use serde::Serialize;
 use tui_pane::EdgeScroll;
 use tui_pane::VimMode;
 
-pub use self::project_selection::NonRustInclusion;
+pub use self::non_rust_inclusion::NonRustInclusion;
 use crate::constants::DEFAULT_CI_RUN_COUNT;
 use crate::constants::DEFAULT_DISCOVERY_SHIMMER_SECS;
 use crate::constants::DEFAULT_EDITOR;
