@@ -46,11 +46,16 @@ pub(crate) fn disable_git_auto_maintenance(command: &mut Command) {
     }
 }
 
-/// Start git for a fixture repository that runs no managed hook, with auto maintenance off.
-/// Every git command a unit test starts comes from this constructor.
+/// Start Git with the fixture repository's settings and no global or system settings.
 #[must_use]
-pub fn fixture_git_command() -> Command {
-    let mut command = Command::new("git");
+pub fn fixture_git_command() -> Command { fixture_git_command_with_program("git") }
+
+/// The restore test needs the absolute Git path because it clears PATH.
+pub(crate) fn fixture_git_command_with_program(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
     disable_git_auto_maintenance(&mut command);
     command
 }
@@ -395,16 +400,6 @@ mod tests {
     use crate::CommandDeadlineExt as _;
     use crate::FixtureCommand as Command;
 
-    /// A fixture git command that ignores this machine's global and system configuration, so
-    /// a developer's own `maintenance.auto=false` cannot hide a missing setting.
-    fn machine_independent_git() -> Command {
-        let mut command = fixture_git_command();
-        command
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1");
-        command
-    }
-
     #[test]
     fn fixture_reference_reads_need_no_git_for_loose_packed_and_linked_heads() {
         const PROBE: &str = "CARGO_BERTH_FIXTURE_REF_PROBE";
@@ -437,7 +432,7 @@ mod tests {
         let repository = tempdir().expect("fixture should exist");
         let root = repository.path();
         let run = |arguments: &[&str]| {
-            let output = machine_independent_git()
+            let output = fixture_git_command()
                 .args([
                     "-c",
                     "user.name=Test",
@@ -505,14 +500,14 @@ mod tests {
         let repository = tempdir().expect("temporary repository should exist");
         let trace = repository.path().join("git-trace2.log");
 
-        let initialized = machine_independent_git()
+        let initialized = fixture_git_command()
             .args(["init", "--quiet"])
             .current_dir(repository.path())
             .bounded_status()
             .expect("git init should run");
         assert!(initialized.success(), "git init should succeed");
 
-        let committed = machine_independent_git()
+        let committed = fixture_git_command()
             .args([
                 "-c",
                 "user.name=Test",
