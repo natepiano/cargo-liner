@@ -14,6 +14,8 @@ import pilot as p
 
 script = Path(__file__).resolve()
 root = Path(sys.argv[1])
+assert root.parent == Path("/build/cargo-liner/style/captures") and root.name.startswith("probeC.")
+assert root == Path(os.environ["TMPDIR"]) and root.stat().st_dev == Path("/build").stat().st_dev
 split = sys.argv[2:3] == ["split"]
 journal_only = sys.argv[2:] == ["journal"]
 store = root / "copy"
@@ -107,6 +109,49 @@ def capture():
         p.run(*mounts, sys.executable, "-I", "-B", "-u", script.parent / "journal.py", root, unit, timeout=600)
 
 
+def compact(raw, reply, adapter, stages, number):
+    import ctypes as c
+    from time import perf_counter
+    lib = c.CDLL("/nix/store/cwrzplb333jy04vyv5k3x80jkmc42sy8-zstd-1.5.7/lib/libzstd.so.1")
+    lib.ZSTD_compress.argtypes = [c.c_void_p, c.c_size_t, c.c_void_p, c.c_size_t, c.c_int]
+    lib.ZSTD_decompress.argtypes = [c.c_void_p, c.c_size_t, c.c_void_p, c.c_size_t]
+    lib.ZSTD_compress.restype = lib.ZSTD_decompress.restype = c.c_size_t
+
+    def encode(data, level):
+        buf = c.create_string_buffer(lib.ZSTD_compressBound(len(data)))
+        n = lib.ZSTD_compress(buf, len(buf), data, len(data), level)
+        assert n <= len(buf)
+        return buf[:n]
+
+    scores = {}
+    for level in (3, 9, 15):
+        start = perf_counter()
+        wire = encode(raw, level)
+        middle = perf_counter()
+        decoded = c.create_string_buffer(len(raw))
+        n = lib.ZSTD_decompress(decoded, len(raw), wire, len(wire))
+        assert n == len(raw)
+        recovered = decoded.raw
+        parsed = adapter._selection_reply("next", subprocess.CompletedProcess([], 0, recovered.decode(), ""))
+        end = perf_counter()
+        assert recovered == raw and parsed == reply
+        scores[f"size{level}"] = len(wire)
+        scores[f"serialize{level}"] = stages["encode"] + middle - start
+        scores[f"parse{level}"] = end - middle
+        scores[f"total{level}"] = stages["encode"] + end - start
+        scores[f"with_write{level}"] = scores[f"total{level}"] + stages["write_reply"]
+    if number == "1":
+        def dump(obj):
+            return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode()
+        assert dump(reply) + b"\n" == raw
+        groups = ("notes", "effects", "decisions_read")
+        for key in (*groups, "other"):
+            data = dump(reply[key] if key in groups else {k:v for k,v in reply.items() if k not in groups})
+            print("part", key, len(data), *(len(encode(data, level)) for level in (3, 9, 15)))
+        print("fields", {k: len(dump(v)) for k,v in reply.items()})
+    return scores
+
+
 def reply(unit, number):
     from time import perf_counter
     assert p.LEDGER.samefile(store / p.LEDGER.name)
@@ -136,6 +181,8 @@ def reply(unit, number):
     sample = dict(number=number, bytes=len(result.stdout), **counts, rust=rust, python=end-parse,
                   combined=required+(end-parse), wall=end-start, digest=hashlib.sha256(result.stdout).hexdigest())
     if parts:
+        sample.update(compact(result.stdout, reply, adapter, stages, number))
+        sample["output_counts"] = sample["combined"] + stages["evidence"]
         sample.update(parts, refill=rust-parts["write_reply"],
                       cleanup=sum(v for k,v in parts.items() if k.startswith("drop_")),
                       spool=parts["spool_read"]+parts["spool_decode"])
