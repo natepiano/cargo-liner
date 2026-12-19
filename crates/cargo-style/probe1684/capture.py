@@ -61,7 +61,7 @@ def prepare(plan, unit):
 
 def capture():
     store.mkdir()
-    shutil.copyfile(Path.home() / ".cargo/bin/cargo-style", binary)
+    shutil.copyfile(os.environ.get("PROBE_BINARY", Path.home() / ".cargo/bin/cargo-style"), binary)
     binary.chmod(0o700)
     print("binary", hashlib.sha256(binary.read_bytes()).hexdigest())
     p.archive(root)
@@ -88,9 +88,18 @@ def capture():
     (root / "sandbox.json").write_text(json.dumps(list(map(str, mounts))))
     for command in ("queue", "next"):
         target = root / (command + ".json")
-        with target.open("wb") as out:
-            p.run(*mounts, binary, command, "--repo", p.REPO, "--ledger", p.LEDGER, "--unit", unit,
-                  "--state", root / "state.json", stdout=out, timeout=1800)
+        tracing = command == "next" and "PROBE_BINARY" in os.environ
+        if tracing:
+            # The next call must compute all follow proofs, including those from a previous build.
+            with closing(sqlite3.connect(store / "selection.sqlite")) as db, db:
+                db.execute("DROP TABLE IF EXISTS follow_memos")
+        with target.open("wb") as out, (root / (command + ".trace")).open("wb") as trace:
+            launch = [sys.executable, "-I", "-B", "-c",
+                      "import subprocess,sys,resource; r=subprocess.run(sys.argv[1:]); "
+                      "print('selector RSS KiB',resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss,file=sys.stderr); "
+                      "sys.exit(r.returncode)"] if tracing else []
+            p.run(*mounts, *launch, binary, command, "--repo", p.REPO, "--ledger", p.LEDGER, "--unit", unit,
+                  "--state", root / "state.json", stdout=out, stderr=trace if tracing else None, timeout=1800)
         result = json.loads(target.read_bytes())
         print(command, target.stat().st_size, result["status"], result["observed"]["unit_tip"],
               {k: len(v) for k, v in result.items() if isinstance(v, list)})
