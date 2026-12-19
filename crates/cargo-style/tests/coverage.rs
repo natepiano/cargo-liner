@@ -408,7 +408,7 @@ fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
 
 fn oracle_cases(root: &Path, group: CoverageGroup) -> TestResult<Vec<CoverageCase>> {
     let name = group.name();
-    let output = fixed::command(root, &format!("coverage/{name}")).output()?;
+    let output = fixed::command(root, &format!("coverage/{name}"))?.output()?;
     assert!(
         output.status.success(),
         "Python coverage oracle ({name}): {}",

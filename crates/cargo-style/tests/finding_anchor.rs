@@ -337,6 +337,28 @@ fn finding_replies_match_the_python_anchors_in_request_order() -> TestResult<()>
 }
 
 #[test]
+fn only_wal_copies_require_build_settings() -> TestResult<()> {
+    let fixture = AnchorFixture::new()?;
+    let case = fixture.case("recorded")?;
+    let missing = fixture.ledger("missing-config");
+    let mut quiet = fixture.finding_command(&fixture.ledger("wal/wal.sqlite"), &[case.id()?]);
+    quiet.env("CONF_DIR", &missing);
+    let _ = case.assert_answer(&fixture.run(quiet, &[])?)?;
+
+    let mut command = fixture.finding_command(&fixture.ledger("orphan/wal.sqlite"), &[case.id()?]);
+    command.env("CONF_DIR", missing);
+    let output = output_with_input(&mut command, &[])?;
+    assert!(!output.status.success());
+    assert_eq!(output.stdout.as_slice(), b"");
+    let diagnostic = String::from_utf8(output.stderr)?;
+    assert!(
+        diagnostic.contains("cannot prepare the ledger capture in the build folder"),
+        "{diagnostic}"
+    );
+    Ok(())
+}
+
+#[test]
 fn ledger_failures_report_one_diagnostic_and_no_reply() -> TestResult<()> {
     let fixture = AnchorFixture::new()?;
     let missing = fixture.failure("missing.sqlite")?;

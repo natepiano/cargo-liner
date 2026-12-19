@@ -28,6 +28,7 @@ mod git_objects;
 mod history_reader;
 mod home_path;
 mod ledger_read;
+mod machine_config;
 mod module_scan;
 mod module_sites;
 mod name_sites;
