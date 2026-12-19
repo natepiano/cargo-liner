@@ -4,8 +4,6 @@ use std::path::Path;
 
 use rustix::mount;
 
-pub(super) use super::support::in_namespace;
-
 pub(super) struct Tmpfs<'a>(pub(super) &'a Path);
 
 impl<'a> Tmpfs<'a> {

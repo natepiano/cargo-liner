@@ -385,7 +385,7 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
 
 #[test]
 fn a_first_walk_reports_its_mount_and_null_history() {
-    namespace_test::in_namespace("a_first_walk_reports_its_mount_and_null_history", || {
+    support::in_namespace("a_first_walk_reports_its_mount_and_null_history", || {
         let paths = ServicePaths::new();
         let _mounted = namespace_test::Tmpfs::mount(&paths.drive);
         let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));

@@ -33,7 +33,7 @@ const SHRUNK_LENGTH: u64 = 4096;
 
 #[test]
 fn index_updates_publish_du_sizes_under_steady_changes() {
-    namespace_test::in_namespace(
+    support::in_namespace(
         "index::index_updates_publish_du_sizes_under_steady_changes",
         updates,
     );
@@ -147,7 +147,7 @@ fn updates() {
 
 #[test]
 fn an_indexed_shrink_replaces_a_nested_measure_charge_at_publication() {
-    namespace_test::in_namespace(SHRINK_TEST, || {
+    support::in_namespace(SHRINK_TEST, || {
         if let Some(trace) = env::var_os(SHRINK_TRACE) {
             mixed_shrink(Path::new(&trace));
             return;
@@ -333,7 +333,7 @@ fn trace_duration(value: &str) -> Duration {
 #[test]
 fn steady_index_changes_meet_the_publication_bound_with_a_scaled_settle() {
     let started = Instant::now();
-    namespace_test::in_namespace(
+    support::in_namespace(
         "index::steady_index_changes_meet_the_publication_bound_with_a_scaled_settle",
         scaled_publication,
     );

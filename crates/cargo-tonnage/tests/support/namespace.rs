@@ -57,13 +57,11 @@ fn select_namespace(
     }
 }
 
-pub(crate) fn in_namespace(test: &str, work: impl FnOnce()) { run_test(test, &[], work); }
-
 #[allow(
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
 )]
-pub(crate) fn run_test(test: &str, sudo_prefix: &[&str], work: impl FnOnce()) {
+pub(crate) fn in_namespace(test: &str, work: impl FnOnce()) {
     if env::var_os(CHILD).is_some() {
         work();
         return;
@@ -81,7 +79,7 @@ pub(crate) fn run_test(test: &str, sudo_prefix: &[&str], work: impl FnOnce()) {
     // Set the child marker after sudo clears the environment.
     command.args(["env", &format!("{CHILD}=1")]);
     if namespace == MountNamespace::Sudo {
-        command.arg("CARGO_TONNAGE_SUDO=1").args(sudo_prefix);
+        command.arg("CARGO_TONNAGE_SUDO=1");
     }
     let output = command
         .arg(env::current_exe().expect("locate the test binary"))

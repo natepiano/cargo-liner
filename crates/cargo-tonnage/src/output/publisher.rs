@@ -459,7 +459,7 @@ mod tests {
             );
 
             assert!(
-                (settle - allowance..settle)
+                (settle.saturating_sub(allowance)..settle)
                     .contains(&batch_end.saturating_duration_since(first_write))
             );
             let deadline = batch_end + settle + allowance;

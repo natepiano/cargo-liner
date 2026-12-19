@@ -49,7 +49,7 @@ const EXT4_DIR: &str = "CARGO_TONNAGE_EXT4_DIR";
 
 #[test]
 fn a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk() {
-    namespace_test::in_namespace(
+    support::in_namespace(
         "a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk",
         check_mark_refusal,
     );
@@ -149,7 +149,7 @@ fn a_filesystem_watch_keeps_live_sizes_equal_to_du() {
         assert_eq!(filesystem.stdout, b"ext4\n");
         follow_changes(directory.path(), attribute_blocks);
     } else {
-        namespace_test::in_namespace("a_filesystem_watch_keeps_live_sizes_equal_to_du", || {
+        support::in_namespace("a_filesystem_watch_keeps_live_sizes_equal_to_du", || {
             let directory = tempfile::tempdir().expect("create the mount point");
             let _mount = namespace_test::Tmpfs::mount(directory.path());
             follow_changes(directory.path(), |_| {});
