@@ -39,6 +39,7 @@ fn declaration_reading_matches_python() -> TestResult<()> {
     let mut mismatches = Vec::new();
     for (fixture, cases) in &oracle {
         let fixture_root = root.join(fixture);
+        support::parity::fixed::build_config(&fixture_root.join("home/.claude/config"))?;
         let ledger = fixture_root.join("ledger.sqlite");
         let saved = std::fs::read(&ledger)?;
         let repository = repository_state(&fixture_root)?;
@@ -70,7 +71,7 @@ fn file_rename_withdraws_after_its_source_merges_into_the_parent() -> TestResult
     let root = fixture.path();
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join("src/rate_limit"))?;
-    std::fs::create_dir(root.join("home"))?;
+    support::parity::fixed::build_config(&root.join("home/.claude/config"))?;
     std::fs::write(root.join("rules.json"), r#"{"rules":{}}"#)?;
     git(&repo, &["init", "-q", "--object-format=sha1"])?;
     git(&repo, &["config", "user.name", "Fixture"])?;

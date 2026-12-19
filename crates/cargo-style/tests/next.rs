@@ -1319,6 +1319,7 @@ fn document_history_rechecks_its_inputs() -> TestResult<()> {
         for folder in [&home, &alternate, &first_target, &second_target] {
             fs::create_dir_all(folder)?;
         }
+        support::fixed::build_config(&alternate.join(".claude/config"))?;
         symlink(&first_target, home.join("historic"))?;
         symlink(&second_target, alternate.join("historic"))?;
         fs::write(
@@ -1858,6 +1859,14 @@ fn oracle_cases(root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
         String::from_utf8_lossy(&output.stderr)
     );
     let cases: Vec<NextCase> = serde_json::from_slice(&output.stdout)?;
+    for case in &cases {
+        if matches!(
+            case.staff_source,
+            StaffSource::Remote | StaffSource::RemoteNamedHome(_) | StaffSource::RemoteEmptyHome(_)
+        ) {
+            support::fixed::build_config(&root.join(&case.name).join("config"))?;
+        }
+    }
     assert!(
         !cases.is_empty(),
         "Python returned no next cases for {group}"

@@ -1,7 +1,7 @@
 //! Run parity tests with private reader state.
 
 #[path = "fixed.rs"]
-mod fixed;
+pub(crate) mod fixed;
 #[path = "process.rs"]
 pub(crate) mod process;
 #[path = "../../src/state_directory.rs"]
@@ -22,5 +22,5 @@ pub(crate) fn output_with_input(command: &mut FixtureCommand, input: &[u8]) -> T
 }
 
 pub(crate) fn restore(root: &Path, group: &str) -> TestResult<Output> {
-    output_with_input(&mut fixed::command(root, group), &[])
+    output_with_input(&mut fixed::command(root, group)?, &[])
 }

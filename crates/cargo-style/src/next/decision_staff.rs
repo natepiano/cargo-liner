@@ -1,6 +1,5 @@
 //! Read the staff records that identify proposal owners.
 
-use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::io::ErrorKind;
@@ -16,7 +15,6 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use nix::unistd::gethostname;
 use serde::Deserialize;
 use serde::de::value::StrDeserializer;
 use serde_json::Value;
@@ -29,7 +27,7 @@ use super::constants::STAFF_FILE_ENV;
 use super::constants::STAFF_POLL_MILLIS;
 use super::constants::STAFF_SNAPSHOT_COMMAND;
 use crate::home_path;
-use crate::home_path::HomePathError;
+use crate::machine_config;
 use crate::outside_reads;
 use crate::queue::request::QueueError;
 use crate::tip_reads;
@@ -189,7 +187,9 @@ fn unique<'a>(mut rows: impl Iterator<Item = &'a Member>) -> Option<&'a Member> 
 impl StaffAuthority {
     fn find() -> Result<Self, QueueError> {
         if let Some(path) = outside_reads::var_os(STAFF_FILE_ENV).filter(|path| !path.is_empty()) {
-            return Ok(Self::Local(expand_home(Path::new(&path))?));
+            return Ok(Self::Local(
+                machine_config::expand_home(Path::new(&path)).map_err(|_| QueueError::StaffHome)?,
+            ));
         }
         if other_machine()? == STAFF_AUTHORITY {
             return Ok(Self::Natedev);
@@ -270,16 +270,20 @@ fn read_output(file: &mut File) -> Result<Vec<u8>, QueueError> {
 fn remote_seconds() -> Result<Duration, QueueError> {
     let explicit = outside_reads::var_os(STAFF_CONFIG_ENV).filter(|path| !path.is_empty());
     let path = match &explicit {
-        Some(path) => expand_home(Path::new(path))?,
-        None => config_directory()?.join("staff.conf"),
+        Some(path) => {
+            machine_config::expand_home(Path::new(path)).map_err(|_| QueueError::StaffHome)?
+        },
+        None => machine_config::config_directory()
+            .map_err(|_| QueueError::StaffHome)?
+            .join("staff.conf"),
     };
     let text = outside_reads::read_to_string(&path).map_err(|source| QueueError::StaffConfig {
         path: path.clone(),
         source,
     })?;
-    let settings = machine_settings(&text);
-    let host = short_host_name()?;
-    let seconds = effective_setting(&settings, REMOTE_SECONDS_KEY, &host)
+    let settings = machine_config::machine_settings(&text);
+    let host = machine_config::short_host_name().map_err(QueueError::HostName)?;
+    let seconds = machine_config::effective_setting(&settings, REMOTE_SECONDS_KEY, &host)
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|&value| value >= 0.001)
         .and_then(|value| Duration::try_from_secs_f64(value).ok())
@@ -288,7 +292,9 @@ fn remote_seconds() -> Result<Duration, QueueError> {
 }
 
 fn other_machine() -> Result<String, QueueError> {
-    let path = config_directory()?.join("machines.conf");
+    let path = machine_config::config_directory()
+        .map_err(|_| QueueError::StaffHome)?
+        .join("machines.conf");
     let text = match outside_reads::read_to_string(&path) {
         Ok(text) => text,
         Err(error)
@@ -304,90 +310,22 @@ fn other_machine() -> Result<String, QueueError> {
         },
         Err(source) => return Err(QueueError::WorkstationConfig { path, source }),
     };
-    let settings = machine_settings(&text);
-    let host = short_host_name()?;
+    let settings = machine_config::machine_settings(&text);
+    let host = machine_config::short_host_name().map_err(QueueError::HostName)?;
     let platform = if cfg!(target_os = "macos") {
         "darwin"
     } else {
         "linux"
     };
-    effective_setting(&settings, "aliases", &host)
+    machine_config::effective_setting(&settings, "aliases", &host)
         .into_iter()
         .flat_map(str::split_whitespace)
         .find(|alias| {
-            effective_setting(&settings, &format!("{alias}.platform"), &host)
+            machine_config::effective_setting(&settings, &format!("{alias}.platform"), &host)
                 .is_some_and(|value| value != platform)
         })
         .map(str::to_owned)
         .ok_or(QueueError::UnknownWorkstation(path))
-}
-
-fn config_directory() -> Result<PathBuf, QueueError> {
-    match outside_reads::var_os("CONF_DIR").filter(|value| !value.is_empty()) {
-        Some(path) => expand_home(Path::new(&path)),
-        None => Ok(home_path::directory()
-            .map_err(|_| QueueError::StaffHome)?
-            .join(".claude/config")),
-    }
-}
-
-fn short_host_name() -> Result<String, QueueError> {
-    let name = gethostname().map_err(|error| QueueError::HostName(error.into()))?;
-    let invalid = |error| QueueError::HostName(io::Error::new(ErrorKind::InvalidData, error));
-    let name = name
-        .to_str()
-        .ok_or_else(|| invalid("the host name is not UTF-8"))?;
-    let short = name
-        .split('.')
-        .next()
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| invalid("the short host name is empty"))?;
-    Ok(short.to_owned())
-}
-
-fn effective_setting<'a>(
-    settings: &HashMap<&str, &'a str>,
-    key: &str,
-    host: &str,
-) -> Option<&'a str> {
-    settings
-        .get(format!("{key}.{host}").as_str())
-        .or_else(|| settings.get(key))
-        .copied()
-}
-
-fn machine_settings(text: &str) -> HashMap<&str, &str> {
-    let mut settings = HashMap::new();
-    for line in text.lines().map(str::trim) {
-        if line.starts_with(['#', '[']) {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            let value = value.trim();
-            let end = value
-                .char_indices()
-                .find_map(|(index, character)| {
-                    (character == '#'
-                        && (index == 0 || value[..index].ends_with(char::is_whitespace)))
-                    .then_some(index)
-                })
-                .unwrap_or(value.len());
-            settings
-                .entry(key.trim())
-                .or_insert_with(|| value[..end].trim_end());
-        }
-    }
-    settings
-}
-
-fn expand_home(path: &Path) -> Result<PathBuf, QueueError> {
-    match home_path::expand(path) {
-        Ok(path) => Ok(path),
-        Err(HomePathError::UnknownUser | HomePathError::InvalidUser(_)) => Ok(path.to_owned()),
-        Err(HomePathError::MissingHome(_) | HomePathError::UserLookup) => {
-            Err(QueueError::StaffHome)
-        },
-    }
 }
 
 fn unknown_kind(kind: &str) -> bool {

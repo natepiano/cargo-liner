@@ -1,5 +1,6 @@
 //! Read one ledger snapshot for finding proofs and ticket selection.
 
+mod capture;
 mod constants;
 pub(crate) mod decisions;
 pub(crate) mod held;
@@ -20,6 +21,8 @@ use rusqlite::Row;
 use rusqlite::types::FromSql;
 use serde::Serialize;
 
+use self::capture::Capture;
+use self::constants::LEDGER_FILE;
 pub(crate) use self::selection::OpenFinding;
 pub(crate) use self::selection::OpenFindingState;
 pub(crate) use self::selection::SelectionRows;
@@ -37,6 +40,7 @@ use crate::site_ledger::SiteRows;
 use crate::sqlite_read;
 use crate::sqlite_read::DatabaseFiles;
 use crate::sqlite_read::DatabaseReadMode;
+use crate::tip_reads;
 
 const LEDGER_READ_ATTEMPTS: usize = 3;
 
@@ -274,6 +278,8 @@ impl JudgingRevisions {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LedgerReadFailure {
+    #[error("cannot prepare the ledger capture in the build folder")]
+    BuildFolder(#[source] io::Error),
     #[error("missing ledger at {0}")]
     Missing(PathBuf),
     #[error("unsupported ledger schema: {0}")]
@@ -468,8 +474,15 @@ impl LedgerSnapshot<()> {
                     return result;
                 }
             } else if files.uses_wal() {
-                let directory = tempfile::tempdir().map_err(LedgerReadFailure::from)?;
-                let copy = directory.path().join("ledger.sqlite");
+                let repository = absolute.parent().and_then(Path::file_name).ok_or_else(|| {
+                    LedgerReadFailure::BuildFolder(io::Error::other(
+                        "missing ledger repository name",
+                    ))
+                })?;
+                // The capture location does not affect the ledger values in the follow memo.
+                let directory = tip_reads::unrecorded(|| Capture::create(repository))
+                    .map_err(LedgerReadFailure::BuildFolder)?;
+                let copy = directory.path().join(LEDGER_FILE);
                 let copied = files.copy_wal_database(&absolute, &copy);
                 if files == DatabaseFiles::read(&absolute).map_err(LedgerReadFailure::from)? {
                     copied.map_err(LedgerReadFailure::from)?;
@@ -817,5 +830,106 @@ pub(crate) fn invalid_row(
         table,
         key: key.to_owned(),
         detail: format!("{column}: {reason}"),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use rusqlite::Connection;
+
+    use super::LedgerReadFailure;
+    use super::LedgerSnapshot;
+    use super::constants::CAPTURE_FOLDER;
+    use super::constants::LEDGER_FILE;
+    use super::constants::SNAPSHOT_PREFIX;
+    use crate::constants::LEDGER_SCHEMA_VERSIONS;
+
+    fn open_writer(directory: &Path) -> (PathBuf, Connection) {
+        let repository = directory.join("fixture-repo");
+        fs::create_dir(&repository).expect("create repository folder");
+        let path = repository.join(LEDGER_FILE);
+        let writer = Connection::open(&path).expect("create ledger");
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE schema_version(version INTEGER);")
+            .expect("create schema in WAL");
+        writer
+            .execute(
+                "INSERT INTO schema_version VALUES (?1)",
+                [LEDGER_SCHEMA_VERSIONS[0]],
+            )
+            .expect("write schema version");
+        (path, writer)
+    }
+
+    fn read_copy_path(path: &Path) -> PathBuf {
+        LedgerSnapshot::read_projection(path, |connection| {
+            let copy = PathBuf::from(connection.path().expect("read SQLite path"));
+            assert_ne!(copy, path);
+            assert!(copy.is_file());
+            Ok::<_, LedgerReadFailure>(copy)
+        })
+        .expect("read WAL snapshot")
+    }
+
+    #[test]
+    fn wal_capture_avoids_system_temp() {
+        let directory = tempfile::tempdir().expect("create ledger folder");
+        let (path, _writer) = open_writer(directory.path());
+        let copy = read_copy_path(&path);
+        assert!(
+            !copy.starts_with(env::temp_dir()),
+            "copy at {}",
+            copy.display()
+        );
+        let captures = copy
+            .parent()
+            .and_then(Path::parent)
+            .expect("capture folder");
+        assert!(
+            captures.ends_with(Path::new("fixture-repo/fixture-repo-style").join(CAPTURE_FOLDER))
+        );
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn wal_capture_keeps_an_active_copy() {
+        let directory = tempfile::tempdir().expect("create ledger folder");
+        let (path, _writer) = open_writer(directory.path());
+        LedgerSnapshot::read_projection(&path, |connection| {
+            let active = Path::new(connection.path().expect("read SQLite path"));
+            let second = read_copy_path(&path);
+            assert_ne!(active, second);
+            assert!(active.is_file());
+            Ok::<_, LedgerReadFailure>(())
+        })
+        .expect("read overlapping snapshots");
+    }
+
+    #[test]
+    fn wal_capture_removes_stale_copy_on_next_read() {
+        let directory = tempfile::tempdir().expect("create ledger folder");
+        let (path, _writer) = open_writer(directory.path());
+        let copy = read_copy_path(&path);
+        let captures = copy
+            .parent()
+            .and_then(Path::parent)
+            .expect("capture folder");
+        let staging = tempfile::tempdir_in(captures).expect("create staging folder");
+        let partial = staging.path().join("partial");
+        fs::create_dir(&partial).expect("create stale capture");
+        fs::write(partial.join(LEDGER_FILE), b"partial").expect("write partial copy");
+        let stale = captures.join(format!("{SNAPSHOT_PREFIX}{}", std::process::id()));
+        fs::rename(partial, &stale).expect("publish stale capture");
+        let _ = read_copy_path(&path);
+        assert!(!stale.exists());
     }
 }
