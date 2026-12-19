@@ -1,0 +1,467 @@
+{
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"--\", \"src\", \"crates\", \"vendor\"], \"\", \"4042252cb1004ef30d6e31ec7c0b998a73c577d71c9f4d672c68262f6bef0e25\"]": [
+    0,
+    "crates/beta/src/lib.rs\u0000crates/alpha/src/lib.rs\u0000crates/beta/Cargo.toml\u0000crates/alpha/Cargo.toml\u0000src/zz.rs\u0000src/next-ignore.md\u0000src/z.rs\u0000src/notes.md\u0000vendor/package/src/lib.rs\u0000src/separator.rs\u0000src/a.rs\u0000src/fmt-ignore.md\u0000src/tool-ignore.md\u0000src/generated/output.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"--\", \"src\", \"crates\", \"vendor\"], \"\", \"486782a2b88c76f644f673a2063bc2377f2754db58267148bb4d6fd4a9c1fe82\"]": [
+    0,
+    "crates/alpha/src/lib.rs\u0000crates/alpha/Cargo.toml\u0000vendor/package/src/lib.rs\u0000crates/beta/Cargo.toml\u0000crates/beta/src/lib.rs\u0000src/zz.rs\u0000src/z.rs\u0000src/next-ignore.md\u0000src/notes.md\u0000src/separator.rs\u0000src/fmt-ignore.md\u0000src/latin.rs\u0000src/a.rs\u0000src/tool-ignore.md\u0000src/generated/output.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"--\", \"src\", \"crates\", \"vendor\"], \"\", \"7ca08c4a94cac8e559db242cc8008c251fb103cad55c1e38246be35137ac314f\"]": [
+    0,
+    "vendor/package/src/lib.rs\u0000src/tool-ignore.md\u0000src/list.md\u0000src/fmt-ignore.md\u0000src/a.rs\u0000src/memo.md\u0000src/committed-ignore.md\u0000src/separator.rs\u0000src/notes.md\u0000src/z.rs\u0000src/zz.rs\u0000src/generated/output.rs\u0000crates/alpha/Cargo.toml\u0000crates/alpha/src/lib.rs\u0000crates/beta/Cargo.toml\u0000crates/beta/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"--\", \"src\", \"crates\", \"vendor\"], \"--ignore-file=./src/.myignore\\n\", \"b6c8d155f3aeafa98dcfb4ef975aa767571b86ec942140629e2388e45208dc2a\"]": [
+    0,
+    "vendor/package/src/lib.rs\u0000crates/alpha/src/lib.rs\u0000crates/alpha/Cargo.toml\u0000src/fmt-ignore.md\u0000src/a.rs\u0000src/z.rs\u0000src/next-ignore.md\u0000src/zz.rs\u0000src/notes.md\u0000src/separator.rs\u0000src/generated/output.rs\u0000crates/beta/Cargo.toml\u0000crates/beta/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"--\", \"src\", \"crates\", \"vendor\"], \"--vimgrep\\n--ignore-case\\n--ignore-file\\nsrc/tool-ignore.md\\n\\n\", \"4042252cb1004ef30d6e31ec7c0b998a73c577d71c9f4d672c68262f6bef0e25\"]": [
+    0,
+    "vendor/package/src/lib.rs\u0000crates/alpha/src/lib.rs\u0000crates/alpha/Cargo.toml\u0000src/notes.md\u0000src/fmt-ignore.md\u0000src/a.rs\u0000src/next-ignore.md\u0000src/z.rs\u0000src/zz.rs\u0000src/separator.rs\u0000src/generated/output.rs\u0000crates/beta/src/lib.rs\u0000crates/beta/Cargo.toml\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"--\", \"src\", \"crates\", \"vendor\"], \"--vimgrep\\n--ignore-file\\nsrc/notes.md\\n\\n\", \"4042252cb1004ef30d6e31ec7c0b998a73c577d71c9f4d672c68262f6bef0e25\"]": [
+    0,
+    "vendor/package/src/lib.rs\u0000src/next-ignore.md\u0000src/zz.rs\u0000src/separator.rs\u0000src/z.rs\u0000src/tool-ignore.md\u0000src/fmt-ignore.md\u0000src/a.rs\u0000crates/alpha/Cargo.toml\u0000src/generated/output.rs\u0000crates/alpha/src/lib.rs\u0000crates/beta/Cargo.toml\u0000crates/beta/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"--\", \"src\", \"crates\", \"vendor\"], \"--vimgrep\\n--ignore-file\\nsrc/tool-ignore.md\\n\\n\", \"4042252cb1004ef30d6e31ec7c0b998a73c577d71c9f4d672c68262f6bef0e25\"]": [
+    0,
+    "crates/alpha/Cargo.toml\u0000vendor/package/src/lib.rs\u0000src/fmt-ignore.md\u0000src/a.rs\u0000src/z.rs\u0000src/next-ignore.md\u0000src/zz.rs\u0000src/notes.md\u0000src/separator.rs\u0000crates/alpha/src/lib.rs\u0000src/generated/output.rs\u0000crates/beta/Cargo.toml\u0000crates/beta/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"--\", \".\"], \"\", \"037a5f163182801a88b1fe1d4819547d0f5aa627102aa8c5c223144770f25706\"]": [
+    0,
+    "./context.md\u0000./crates/beta/outside.md\u0000./docs/style/no-generator.md\u0000./docs/style/sites-d.md\u0000./docs/style/manifests-d.md\u0000./docs/style/sites-b.md\u0000./docs/style/manifest.md\u0000./docs/style/crate.md\u0000./docs/style/manual.md\u0000./docs/style/lint.md\u0000./docs/style/partial.md\u0000./docs/style/lint-open.md\u0000./docs/style/names.md\u0000./docs/style/modules.md\u0000./docs/style/lint-stale.md\u0000./crates/alpha/member.md\u0000./crates/alpha/ignored.md\u0000./notes.md\u0000./docs/alpha/style/prefilter.md\u0000./docs/alpha/style/member.md\u0000./docs/alpha/style/member-sites.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"--\", \".\"], \"\", \"34f67a9ce44ed4bea141e095d642d74ddba296510e17497df8f00f488019348f\"]": [
+    0,
+    "./context.md\u0000./notes.md\u0000./crates/alpha/ignored.md\u0000./crates/alpha/member.md\u0000./crates/beta/outside.md\u0000./docs/alpha/style/prefilter.md\u0000./docs/alpha/style/member.md\u0000./docs/alpha/style/member-sites.md\u0000./docs/style/no-generator.md\u0000./docs/style/sites-d.md\u0000./docs/style/manifests-d.md\u0000./docs/style/sites-b.md\u0000./docs/style/manifest.md\u0000./docs/style/crate.md\u0000./docs/style/partial.md\u0000./docs/style/manual.md\u0000./docs/style/lint-open.md\u0000./docs/style/names.md\u0000./docs/style/lint.md\u0000./docs/style/modules.md\u0000./docs/style/lint-stale.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"--\", \".\"], \"\", \"86ccc36928709e9f9953df4bc083d9f5d948d49fdc663182a10826a3073d0639\"]": [
+    0,
+    "./context.md\u0000./crates/alpha/ignored.md\u0000./docs/style/no-generator.md\u0000./docs/style/sites-d.md\u0000./docs/style/manifests-d.md\u0000./docs/style/sites-b.md\u0000./docs/style/manifest.md\u0000./docs/style/crate.md\u0000./docs/style/manual.md\u0000./docs/style/lint.md\u0000./docs/style/partial.md\u0000./docs/style/lint-open.md\u0000./docs/style/names.md\u0000./docs/style/modules.md\u0000./docs/style/lint-stale.md\u0000./crates/alpha/member.md\u0000./docs/alpha/style/prefilter.md\u0000./docs/alpha/style/member.md\u0000./docs/alpha/style/member-sites.md\u0000./notes.md\u0000./crates/beta/outside.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"--\", \".\"], \"\", \"c8d8d63d78894cfddb934b2a655d9edeeec1df003e8684dbfb925d7e5dc5fab5\"]": [
+    0,
+    "./context.md\u0000./notes.md\u0000./docs/style/no-generator.md\u0000./docs/style/sites-d.md\u0000./docs/style/manifests-d.md\u0000./docs/style/sites-b.md\u0000./docs/style/manifest.md\u0000./docs/style/crate.md\u0000./docs/style/manual.md\u0000./docs/style/lint.md\u0000./docs/style/partial.md\u0000./docs/style/lint-open.md\u0000./docs/style/names.md\u0000./docs/style/modules.md\u0000./docs/style/lint-stale.md\u0000./crates/beta/outside.md\u0000./crates/alpha/ignored.md\u0000./crates/alpha/member.md\u0000./docs/alpha/style/prefilter.md\u0000./docs/alpha/style/member.md\u0000./docs/alpha/style/member-sites.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"--\", \".\"], \"\", \"d262733972d015b3b496b1624ed4f99270b208f92943ac06e5e01b871bebda31\"]": [
+    0,
+    "./context.md\u0000./notes.md\u0000./docs/style/lint.md\u0000./docs/style/no-generator.md\u0000./docs/style/partial.md\u0000./docs/style/lint-open.md\u0000./docs/style/names.md\u0000./docs/style/modules.md\u0000./docs/style/sites-d.md\u0000./docs/style/lint-stale.md\u0000./docs/style/manifests-d.md\u0000./docs/style/crate.md\u0000./docs/style/sites-b.md\u0000./docs/style/manifest.md\u0000./docs/style/manual.md\u0000./crates/beta/outside.md\u0000./crates/alpha/ignored.md\u0000./crates/alpha/member.md\u0000./docs/alpha/style/prefilter.md\u0000./docs/alpha/style/member.md\u0000./docs/alpha/style/member-sites.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"037a5f163182801a88b1fe1d4819547d0f5aa627102aa8c5c223144770f25706\"]": [
+    0,
+    "./r\u00e9serve.rs\u0000./crates/alpha/src/comment.rs\u0000./crates/alpha/src/-glob.rs\u0000./crates/alpha/src/ignored.rs\u0000./crates/alpha/src/comments/lib.rs\u0000./crates/alpha/src/explicit.rs\u0000./crates/alpha/src/stale.rs\u0000./crates/alpha/src/branch.rs\u0000./crates/alpha/src/inactive.rs\u0000./crates/alpha/src/branch-removed.rs\u0000./crates/alpha/src/removed.rs\u0000./crates/alpha/src/removed-site.rs\u0000./crates/alpha/src/inner.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/alpha/src/b-glob.rs\u0000./crates/alpha/src/missing.rs\u0000./crates/alpha/nested/src/lib.rs\u0000./crates/beta/src/lib.rs\u0000./vendor/sample/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"15c97da3ddb4893bc1146feb7d9e46a60b71134460bf40a9f2245c539910751f\"]": [
+    0,
+    "./crates/alpha/src/busy.rs\u0000./crates/alpha/src/ranked.rs\u0000./crates/alpha/src/ready.rs\u0000./crates/alpha/src/unsynced.rs\u0000./crates/alpha/src/judged.rs\u0000./crates/alpha/src/first.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"18947bf56ba28d674b9a020625d172889dab82edda8f8bead8c9f3dd71737a53\"]": [
+    0,
+    "./crates/alpha/src/other.rs\u0000./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"26e645965cb2392195b6cb17713f063ea2992bbb9960d878b86a709f684cab80\"]": [
+    0,
+    "./crates/alpha/src/blocked.rs\u0000./crates/alpha/src/keep.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"34f67a9ce44ed4bea141e095d642d74ddba296510e17497df8f00f488019348f\"]": [
+    0,
+    "./r\u00e9serve.rs\u0000./vendor/sample/lib.rs\u0000./crates/beta/src/lib.rs\u0000./crates/alpha/src/comment.rs\u0000./crates/alpha/src/ignored.rs\u0000./crates/alpha/nested/src/lib.rs\u0000./crates/alpha/src/removed.rs\u0000./crates/alpha/src/removed-site.rs\u0000./crates/alpha/src/inner.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/alpha/src/missing.rs\u0000./crates/alpha/src/replaced-affix.rs\u0000./crates/alpha/src/branch.rs\u0000./crates/alpha/src/inactive.rs\u0000./crates/alpha/src/branch-removed.rs\u0000./crates/alpha/src/kept-affix.rs\u0000./crates/alpha/src/stale.rs\u0000./crates/alpha/src/explicit.rs\u0000./crates/alpha/src/comments/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"552915a20d13e9e148d7e8144a40a1eef1da61aa8e430112e885c4900b38b643\"]": [
+    0,
+    "./crates/cargo-port/src/scan/test_counts.rs\u0000./crates/cargo-port/src/scan/language_stats/mod.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/cargo-port/src/project/info.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"55dbf13f16ebde8dff234e0fdd22f3255aa515ac9eb7c5d780c36f64c6fffa40\"]": [
+    0,
+    "./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"6ae977888db1b7e2f79d774848d2d17a4c22e1de23ec3875411a03bb356d0e11\"]": [
+    0,
+    "./crates/alpha/src/other.rs\u0000./crates/alpha/src/moved.rs\u0000./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"73d8e3d97f6631b19c98e8dde474d5c12b8fda2a40ea8c46d4b7bfcfc3187191\"]": [
+    0,
+    "./crates/alpha/src/other.rs\u0000./crates/alpha/src/keep.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"86ccc36928709e9f9953df4bc083d9f5d948d49fdc663182a10826a3073d0639\"]": [
+    0,
+    "./r\u00e9serve.rs\u0000./crates/alpha/src/comment.rs\u0000./crates/alpha/src/ignored.rs\u0000./crates/alpha/src/comments/lib.rs\u0000./crates/alpha/src/explicit.rs\u0000./crates/alpha/src/stale.rs\u0000./crates/alpha/src/branch.rs\u0000./crates/alpha/src/inactive.rs\u0000./crates/alpha/src/branch-removed.rs\u0000./crates/alpha/src/removed.rs\u0000./crates/alpha/src/removed-site.rs\u0000./crates/alpha/src/inner.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/alpha/src/missing.rs\u0000./crates/alpha/nested/src/lib.rs\u0000./crates/beta/src/lib.rs\u0000./vendor/sample/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"8fa38c60df1ba509fa76ac78cdfada98947eb89b9e7af7c828d66259af414ea1\"]": [
+    0,
+    "./crates/epsilon/src/lib.rs\u0000./crates/beta/src/lib.rs\u0000./crates/gamma/src/lib.rs\u0000./crates/theta/src/lib.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/delta/src/lib.rs\u0000./crates/zeta/src/lib.rs\u0000./crates/zeta/src/extra.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"a6ca5ff0c3cbc4c165c85103c44760074ced7f4a2857273610282a42bf5ace6a\"]": [
+    0,
+    "./crates/alpha/src/other.rs\u0000./crates/alpha/src/third.rs\u0000./crates/alpha/src/keep.rs\u0000./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"b022555b0c26568f00ee09d7fd81b1213506639b74ed98a923a157e0c9f74a3d\"]": [
+    0,
+    "./crates/alpha/src/other.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/beta/src/other.rs\u0000./crates/beta/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"b27150004e6be093c5f50d6dc21003493431853cbbd816771217bb309dcf6c0b\"]": [
+    0,
+    "./crates/alpha/src/judged.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"b4015aca46b17b47aaff2feb294fb9e3ad7a0f97ad2e5ea92b181d41b329d847\"]": [
+    0,
+    "./crates/alpha/src/other.rs\u0000./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"baace9ed83d58bf0355fe684d31d87807abf5eb6753bd35b8b70a5abb0e238fb\"]": [
+    0,
+    "./crates/alpha/src/deleted.rs\u0000./crates/alpha/src/keep.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"be269c9a8ce3987ad88579d5ef712885e08a2d06dabe1c489e98d60c7e2713c3\"]": [
+    0,
+    "./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"bebe0c30fd2b6ac6323be4da57ddf529be2ef2f20e36aad3212af8634f0883fe\"]": [
+    0,
+    "./crates/alpha/src/other.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/beta/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"c8d8d63d78894cfddb934b2a655d9edeeec1df003e8684dbfb925d7e5dc5fab5\"]": [
+    0,
+    "./r\u00e9serve.rs\u0000./crates/alpha/src/missing.rs\u0000./vendor/sample/lib.rs\u0000./crates/alpha/src/branch.rs\u0000./crates/alpha/src/unreadable.rs\u0000./crates/alpha/src/comment.rs\u0000./crates/alpha/src/ignored.rs\u0000./crates/alpha/src/inactive.rs\u0000./crates/alpha/src/branch-removed.rs\u0000./crates/alpha/src/removed.rs\u0000./crates/alpha/src/removed-site.rs\u0000./crates/alpha/src/inner.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/alpha/src/stale.rs\u0000./crates/alpha/src/explicit.rs\u0000./crates/alpha/src/comments/lib.rs\u0000./crates/beta/src/lib.rs\u0000./crates/alpha/nested/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"d0c5298b55bc2715674a4ae945d7b46108e84eaf15a0cefae604a30838c7322b\"]": [
+    0,
+    "./crates/alpha/src/other.rs\u0000./crates/alpha/src/third.rs\u0000./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"d262733972d015b3b496b1624ed4f99270b208f92943ac06e5e01b871bebda31\"]": [
+    0,
+    "./r\u00e9serve.rs\u0000./crates/beta/src/lib.rs\u0000./vendor/sample/lib.rs\u0000./crates/alpha/src/comment.rs\u0000./crates/alpha/src/ignored.rs\u0000./crates/alpha/src/removed.rs\u0000./crates/alpha/src/removed-site.rs\u0000./crates/alpha/src/inner.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/alpha/src/missing.rs\u0000./crates/alpha/src/branch.rs\u0000./crates/alpha/src/stale.rs\u0000./crates/alpha/src/inactive.rs\u0000./crates/alpha/src/comments/lib.rs\u0000./crates/alpha/src/explicit.rs\u0000./crates/alpha/src/branch-removed.rs\u0000./crates/alpha/nested/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"ec419c9e2f298be515385af5ce406f8a05ea6a89a75ecd448ca337d5262f2693\"]": [
+    0,
+    "./crates/alpha/src/probe.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/beta/src/checkpoint.rs\u0000./crates/beta/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"eeec389cb0d0ef9653bccb7852b5af972112dfbfe62125db854c17856a688ea2\"]": [
+    0,
+    "./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"f3f31dab690a76583c325fc1e0026c0d79c47dc8986990ecae86232d9bb37944\"]": [
+    0,
+    "./crates/alpha/src/not-listed.rs\u0000./crates/alpha/src/b.rs\u0000./crates/alpha/src/a.rs\u0000./crates/alpha/src/c.rs\u0000./crates/alpha/src/d.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"--\", \".\"], \"\", \"037a5f163182801a88b1fe1d4819547d0f5aa627102aa8c5c223144770f25706\"]": [
+    0,
+    "./notes.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"--\", \".\"], \"\", \"34f67a9ce44ed4bea141e095d642d74ddba296510e17497df8f00f488019348f\"]": [
+    0,
+    "./notes.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"--\", \".\"], \"\", \"86ccc36928709e9f9953df4bc083d9f5d948d49fdc663182a10826a3073d0639\"]": [
+    0,
+    "./notes.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"--\", \".\"], \"\", \"c8d8d63d78894cfddb934b2a655d9edeeec1df003e8684dbfb925d7e5dc5fab5\"]": [
+    0,
+    "./notes.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"--\", \".\"], \"\", \"d262733972d015b3b496b1624ed4f99270b208f92943ac06e5e01b871bebda31\"]": [
+    0,
+    "./notes.md\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=scripts/*.sh\", \"--\", \".\"], \"\", \"bc785f1b308f8d735ddd5022a2cdc50685964feb2459cf9b9d0c955e503b8827\"]": [
+    0,
+    "./scripts/test.sh\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"--\", \".\"], \"\", \"be2db11d55536fc96012f6faafc1717c6c7be36dcd49b6d90b053af8f34d3231\"]": [
+    0,
+    "./src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"--\", \".\"], \"\", \"c6fcc067f3508d64e60084a27ac4df998312704bba23be44d4887622ac0f4b88\"]": [
+    0,
+    "./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"--\", \".\"], \"\", \"eeec389cb0d0ef9653bccb7852b5af972112dfbfe62125db854c17856a688ea2\"]": [
+    0,
+    "./crates/alpha/src/lib.rs\u0000",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"-e\", \"(\", \"--\", \"src\", \"crates\", \"vendor\"], \"\", \"e93242e3358999e975061db44389fc9cccfede922b0c70a37ebd3fdeccc6e4fa\"]": [
+    2,
+    "",
+    "rg: regex parse error:\n    (?:()\n    ^\nerror: unclosed group\n"
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"-e\", \"marker\", \"--\", \"src\", \"crates\", \"vendor\"], \"\", \"1b8a894cda86145389cf5ddde052fb2b42bfe4e157fab97cbc25eba4a941edd9\"]": [
+    0,
+    "vendor/package/src/lib.rs:1:marker in vendor\ncrates/alpha/src/lib.rs:1:// marker member\ncrates/beta/src/lib.rs:1:// marker member\nsrc/tool-ignore.md:1:marker tool ignore\nsrc/list.md:1:marker list\nsrc/fmt-ignore.md:1:marker format ignore\nsrc/a.rs:2:  marker marker\r\nsrc/a.rs:3:marker approved\r\nsrc/zz.rs:1:// marker duplicate source\nsrc/memo.md:1:marker memo\nsrc/z.rs:1:// marker duplicate source\nsrc/notes.md:1:marker caf\u00e9\nsrc/separator.rs:1:\u001fmarker unit separator\u001f\nsrc/generated/output.rs:1:marker exempt path\nsrc/committed-ignore.md:1:marker committed ignore\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"-e\", \"marker\", \"--\", \"src\", \"crates\", \"vendor\"], \"\", \"e93242e3358999e975061db44389fc9cccfede922b0c70a37ebd3fdeccc6e4fa\"]": [
+    0,
+    "vendor/package/src/lib.rs:1:marker in vendor\ncrates/alpha/src/lib.rs:1:// marker member\nsrc/z.rs:1:// marker duplicate source\nsrc/next-ignore.md:1:marker next ignore\nsrc/notes.md:1:marker caf\u00e9\nsrc/separator.rs:1:\u001fmarker unit separator\u001f\nsrc/tool-ignore.md:1:marker tool ignore\nsrc/zz.rs:1:// marker duplicate source\nsrc/generated/output.rs:1:marker exempt path\nsrc/a.rs:2:  marker marker\r\nsrc/a.rs:3:marker approved\r\nsrc/fmt-ignore.md:1:marker format ignore\ncrates/beta/src/lib.rs:1:// marker member\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"-e\", \"marker\", \"--\", \"src\", \"crates\", \"vendor\"], \"\", \"fad0537a3194058740de545246f56c05ba55b724f9e86ee17100265afe792e9f\"]": [
+    0,
+    "crates/alpha/src/lib.rs:1:// marker member\ncrates/beta/src/lib.rs:1:// marker member\nsrc/latin.rs:1:// marker caf\udce9\nsrc/tool-ignore.md:1:marker tool ignore\nsrc/notes.md:1:marker caf\u00e9\nsrc/fmt-ignore.md:1:marker format ignore\nsrc/z.rs:1:// marker duplicate source\nsrc/a.rs:2:  marker marker\r\nsrc/a.rs:3:marker approved\r\nsrc/next-ignore.md:1:marker next ignore\nsrc/zz.rs:1:// marker duplicate source\nsrc/separator.rs:1:\u001fmarker unit separator\u001f\nsrc/generated/output.rs:1:marker exempt path\nvendor/package/src/lib.rs:1:marker in vendor\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"-e\", \"marker\", \"--\", \"src\", \"crates\", \"vendor\"], \"--ignore-file=./src/.myignore\\n\", \"663b2e6a49f273a66930a49f92285ab53f59d1d0482bd454dc37782713d3c0b7\"]": [
+    0,
+    "crates/alpha/src/lib.rs:1:// marker member\nvendor/package/src/lib.rs:1:marker in vendor\ncrates/beta/src/lib.rs:1:// marker member\nsrc/fmt-ignore.md:1:marker format ignore\nsrc/separator.rs:1:\u001fmarker unit separator\u001f\nsrc/a.rs:2:  marker marker\r\nsrc/a.rs:3:marker approved\r\nsrc/notes.md:1:marker caf\u00e9\nsrc/z.rs:1:// marker duplicate source\nsrc/next-ignore.md:1:marker next ignore\nsrc/generated/output.rs:1:marker exempt path\nsrc/zz.rs:1:// marker duplicate source\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"-e\", \"marker\", \"--\", \"src\", \"crates\", \"vendor\"], \"--vimgrep\\n--ignore-case\\n--ignore-file\\nsrc/tool-ignore.md\\n\\n\", \"1a39e64544b6742b54fbfa2e1b81bc0b311e68274bf249a84f31ccd2a187e6c6\"]": [
+    0,
+    "crates/alpha/src/lib.rs:1:4:// marker member\nvendor/package/src/lib.rs:1:1:marker in vendor\nsrc/next-ignore.md:1:1:marker next ignore\nsrc/notes.md:1:1:marker caf\u00e9\nsrc/notes.md:2:1:MARKER capitalized\nsrc/fmt-ignore.md:1:1:marker format ignore\nsrc/zz.rs:1:4:// marker duplicate source\nsrc/z.rs:1:4:// marker duplicate source\nsrc/separator.rs:1:2:\u001fmarker unit separator\u001f\nsrc/a.rs:2:3:  marker marker\r\nsrc/a.rs:2:10:  marker marker\r\nsrc/a.rs:3:1:marker approved\r\nsrc/generated/output.rs:1:1:marker exempt path\ncrates/beta/src/lib.rs:1:4:// marker member\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"-e\", \"marker\", \"--\", \"src\", \"crates\", \"vendor\"], \"--vimgrep\\n--ignore-file\\nsrc/notes.md\\n\\n\", \"042dbe04154b5c3a142cbb420d4f9c8309dde86130d905db2353f99be1852662\"]": [
+    0,
+    "vendor/package/src/lib.rs:1:1:marker in vendor\ncrates/alpha/src/lib.rs:1:4:// marker member\ncrates/beta/src/lib.rs:1:4:// marker member\nsrc/separator.rs:1:2:\u001fmarker unit separator\u001f\nsrc/tool-ignore.md:1:1:marker tool ignore\nsrc/z.rs:1:4:// marker duplicate source\nsrc/next-ignore.md:1:1:marker next ignore\nsrc/fmt-ignore.md:1:1:marker format ignore\nsrc/zz.rs:1:4:// marker duplicate source\nsrc/a.rs:2:3:  marker marker\r\nsrc/a.rs:2:10:  marker marker\r\nsrc/a.rs:3:1:marker approved\r\nsrc/generated/output.rs:1:1:marker exempt path\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=!*.txt\", \"-e\", \"marker\", \"--\", \"src\", \"crates\", \"vendor\"], \"--vimgrep\\n--ignore-file\\nsrc/tool-ignore.md\\n\\n\", \"1a39e64544b6742b54fbfa2e1b81bc0b311e68274bf249a84f31ccd2a187e6c6\"]": [
+    0,
+    "vendor/package/src/lib.rs:1:1:marker in vendor\ncrates/alpha/src/lib.rs:1:4:// marker member\ncrates/beta/src/lib.rs:1:4:// marker member\nsrc/fmt-ignore.md:1:1:marker format ignore\nsrc/notes.md:1:1:marker caf\u00e9\nsrc/separator.rs:1:2:\u001fmarker unit separator\u001f\nsrc/a.rs:2:3:  marker marker\r\nsrc/a.rs:2:10:  marker marker\r\nsrc/a.rs:3:1:marker approved\r\nsrc/z.rs:1:4:// marker duplicate source\nsrc/zz.rs:1:4:// marker duplicate source\nsrc/next-ignore.md:1:1:marker next ignore\nsrc/generated/output.rs:1:1:marker exempt path\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"-e\", \"member_only\", \"--\", \".\"], \"\", \"1f3524e4cf45e6515b87ed32e14da57e66c24d56509098ab74e5ca0cbebb612b\"]": [
+    0,
+    "./crates/alpha/member.md:1:member_only coverage_marker\n./crates/alpha/ignored.md:1:member_only coverage_marker\n./crates/beta/outside.md:1:member_only coverage_marker\n./docs/alpha/style/member-sites.md:8:  pattern: 'member_only'\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"-e\", \"member_only\", \"--\", \".\"], \"\", \"7b7bdaf3b881edce267dfc870b7cf2bf81eb935bc5c9d91def72f82eeb68d768\"]": [
+    0,
+    "./crates/alpha/member.md:1:member_only coverage_marker\n./crates/alpha/ignored.md:1:member_only coverage_marker\n./crates/beta/outside.md:1:member_only coverage_marker\n./docs/alpha/style/member-sites.md:8:  pattern: 'member_only'\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"-e\", \"member_only\", \"--\", \".\"], \"\", \"7d42e76a71cd2523b0e943f28c833991ca560efeb83b076f189b235c92bf45e9\"]": [
+    0,
+    "./crates/alpha/member.md:1:member_only coverage_marker\n./crates/alpha/ignored.md:1:member_only coverage_marker\n./crates/beta/outside.md:1:member_only coverage_marker\n./docs/alpha/style/member-sites.md:8:  pattern: 'member_only'\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"-e\", \"member_only\", \"--\", \".\"], \"\", \"94b028f99d81e85a54835c0d67369ca34ce546b5be7e43d48d7a29f7d848da57\"]": [
+    0,
+    "./crates/alpha/member.md:1:member_only coverage_marker\n./crates/alpha/ignored.md:1:member_only coverage_marker\n./docs/alpha/style/member-sites.md:8:  pattern: 'member_only'\n./crates/beta/outside.md:1:member_only coverage_marker\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.md\", \"-e\", \"member_only\", \"--\", \".\"], \"\", \"9d74d750304be623d048ca92164de32fdc329fd885f2863617f21a41361dcaef\"]": [
+    0,
+    "./crates/alpha/ignored.md:1:member_only coverage_marker\n./crates/alpha/member.md:1:member_only coverage_marker\n./crates/beta/outside.md:1:member_only coverage_marker\n./docs/alpha/style/member-sites.md:8:  pattern: 'member_only'\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"(\", \"--\", \".\"], \"\", \"3a20b89d716966748332e8d0c1bf9ce65cbf0202d874646a4d9ad726aeab390e\"]": [
+    2,
+    "",
+    "rg: regex parse error:\n    (?:()\n    ^\nerror: unclosed group\n"
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"Ranked\", \"--\", \".\"], \"\", \"d6c689f3e3dee5da2aa2143bfe02297c685965be7fb1f44cbef949124b5bbde6\"]": [
+    0,
+    "./crates/alpha/src/ranked.rs:1:pub struct Ranked {\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"3a20b89d716966748332e8d0c1bf9ce65cbf0202d874646a4d9ad726aeab390e\"]": [
+    0,
+    "./crates/alpha/src/ignored.rs:1:// coverage_marker ignored\n./crates/alpha/src/lib.rs:2:// coverage_marker first\n./crates/alpha/src/lib.rs:3:// coverage_marker second\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"807518a436cd2ff0761d69f66c9c7ef262b99acd5ba819a5fa16ec9b062c1183\"]": [
+    0,
+    "./crates/alpha/src/ignored.rs:1:// coverage_marker ignored\n./crates/alpha/src/lib.rs:2:// coverage_marker first\n./crates/alpha/src/lib.rs:3:// coverage_marker second\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"953aa42aa0806ba8eef0136254f9ce2d0e1587b2e3240a8f18305cdab1307618\"]": [
+    0,
+    "./crates/alpha/src/ignored.rs:1:// coverage_marker ignored\n./crates/alpha/src/lib.rs:2:// coverage_marker first\n./crates/alpha/src/lib.rs:3:// coverage_marker second\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"a4b2b9d8ca6eb218c392668d4aea63eaf5a550d4a6d72cc8992d74aa45ba7853\"]": [
+    0,
+    "./crates/alpha/src/ignored.rs:1:// coverage_marker ignored\n./crates/alpha/src/lib.rs:2:// coverage_marker first\n./crates/alpha/src/lib.rs:3:// coverage_marker second\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"bdf00102290c0cee77f4371973337d5e256175da44d7f98013d3ff67cdb5bdba\"]": [
+    0,
+    "./crates/alpha/src/ignored.rs:1:// coverage_marker ignored\n./crates/alpha/src/removed-site.rs:2:// coverage_marker removed at the synced tip\n./crates/alpha/src/lib.rs:2:// coverage_marker first\n./crates/alpha/src/lib.rs:3:// coverage_marker second\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"ec531d9c91938cbc192c062079606d32416d64d456ebab3a0399028cf5ac33a3\"]": [
+    0,
+    "./crates/alpha/src/ignored.rs:1:// coverage_marker ignored\n./crates/alpha/src/lib.rs:2:// coverage_marker first\n./crates/alpha/src/lib.rs:3:// coverage_marker second\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"list_marker\", \"--\", \".\"], \"\", \"cfe4162fd2927d14c9411cd02369df1ce396549430d448a6f31e9d2aa0c10382\"]": [
+    0,
+    "./crates/alpha/src/c.rs:1:// list_marker 0\n./crates/alpha/src/b.rs:1:// list_marker 0\n./crates/alpha/src/b.rs:2:// list_marker 1\n./crates/alpha/src/b.rs:3:// list_marker 2\n./crates/alpha/src/b.rs:4:// list_marker 3\n./crates/alpha/src/b.rs:5:// list_marker 4\n./crates/alpha/src/b.rs:6:// list_marker 5\n./crates/alpha/src/b.rs:7:// list_marker 6\n./crates/alpha/src/b.rs:8:// list_marker 7\n./crates/alpha/src/b.rs:9:// list_marker 8\n./crates/alpha/src/b.rs:10:// list_marker 9\n./crates/alpha/src/b.rs:11:// list_marker 10\n./crates/alpha/src/b.rs:12:// list_marker 11\n./crates/alpha/src/b.rs:13:// list_marker 12\n./crates/alpha/src/b.rs:14:// list_marker 13\n./crates/alpha/src/b.rs:15:// list_marker 14\n./crates/alpha/src/b.rs:16:// list_marker 15\n./crates/alpha/src/b.rs:17:// list_marker 16\n./crates/alpha/src/b.rs:18:// list_marker 17\n./crates/alpha/src/b.rs:19:// list_marker 18\n./crates/alpha/src/b.rs:20:// list_marker 19\n./crates/alpha/src/b.rs:21:// list_marker 20\n./crates/alpha/src/b.rs:22:// list_marker 21\n./crates/alpha/src/b.rs:23:// list_marker 22\n./crates/alpha/src/b.rs:24:// list_marker 23\n./crates/alpha/src/b.rs:25:// list_marker 24\n./crates/alpha/src/b.rs:26:// list_marker 25\n./crates/alpha/src/b.rs:27:// list_marker 26\n./crates/alpha/src/b.rs:28:// list_marker 27\n./crates/alpha/src/b.rs:29:// list_marker 28\n./crates/alpha/src/b.rs:30:// list_marker 29\n./crates/alpha/src/b.rs:31:// list_marker 30\n./crates/alpha/src/b.rs:32:// list_marker 31\n./crates/alpha/src/b.rs:33:// list_marker 32\n./crates/alpha/src/b.rs:34:// list_marker 33\n./crates/alpha/src/b.rs:35:// list_marker 34\n./crates/alpha/src/b.rs:36:// list_marker 35\n./crates/alpha/src/b.rs:37:// list_marker 36\n./crates/alpha/src/b.rs:38:// list_marker 37\n./crates/alpha/src/b.rs:39:// list_marker 38\n./crates/alpha/src/b.rs:40:// list_marker 39\n./crates/alpha/src/b.rs:41:// list_marker 40\n./crates/alpha/src/b.rs:42:// list_marker 41\n./crates/alpha/src/b.rs:43:// list_marker 42\n./crates/alpha/src/b.rs:44:// list_marker 43\n./crates/alpha/src/b.rs:45:// list_marker 44\n./crates/alpha/src/b.rs:46:// list_marker 45\n./crates/alpha/src/b.rs:47:// list_marker 46\n./crates/alpha/src/b.rs:48:// list_marker 47\n./crates/alpha/src/b.rs:49:// list_marker 48\n./crates/alpha/src/b.rs:50:// list_marker 49\n./crates/alpha/src/b.rs:51:// list_marker 50\n./crates/alpha/src/b.rs:52:// list_marker 51\n./crates/alpha/src/b.rs:53:// list_marker 52\n./crates/alpha/src/b.rs:54:// list_marker 53\n./crates/alpha/src/b.rs:55:// list_marker 54\n./crates/alpha/src/b.rs:56:// list_marker 55\n./crates/alpha/src/b.rs:57:// list_marker 56\n./crates/alpha/src/b.rs:58:// list_marker 57\n./crates/alpha/src/b.rs:59:// list_marker 58\n./crates/alpha/src/b.rs:60:// list_marker 59\n./crates/alpha/src/b.rs:61:// list_marker 60\n./crates/alpha/src/b.rs:62:// list_marker 61\n./crates/alpha/src/b.rs:63:// list_marker 62\n./crates/alpha/src/b.rs:64:// list_marker 63\n./crates/alpha/src/b.rs:65:// list_marker 64\n./crates/alpha/src/b.rs:66:// list_marker 65\n./crates/alpha/src/b.rs:67:// list_marker 66\n./crates/alpha/src/b.rs:68:// list_marker 67\n./crates/alpha/src/b.rs:69:// list_marker 68\n./crates/alpha/src/b.rs:70:// list_marker 69\n./crates/alpha/src/d.rs:1:// list_marker 0\n./crates/alpha/src/d.rs:2:// list_marker 1\n./crates/alpha/src/d.rs:3:// list_marker 2\n./crates/alpha/src/d.rs:4:// list_marker 3\n./crates/alpha/src/d.rs:5:// list_marker 4\n./crates/alpha/src/d.rs:6:// list_marker 5\n./crates/alpha/src/d.rs:7:// list_marker 6\n./crates/alpha/src/d.rs:8:// list_marker 7\n./crates/alpha/src/d.rs:9:// list_marker 8\n./crates/alpha/src/a.rs:1:// list_marker 0\n./crates/alpha/src/a.rs:2:// list_marker 1\n./crates/alpha/src/a.rs:3:// list_marker 2\n./crates/alpha/src/a.rs:4:// list_marker 3\n./crates/alpha/src/a.rs:5:// list_marker 4\n./crates/alpha/src/a.rs:6:// list_marker 5\n./crates/alpha/src/a.rs:7:// list_marker 6\n./crates/alpha/src/a.rs:8:// list_marker 7\n./crates/alpha/src/a.rs:9:// list_marker 8\n./crates/alpha/src/a.rs:10:// list_marker 9\n./crates/alpha/src/a.rs:11:// list_marker 10\n./crates/alpha/src/a.rs:12:// list_marker 11\n./crates/alpha/src/a.rs:13:// list_marker 12\n./crates/alpha/src/a.rs:14:// list_marker 13\n./crates/alpha/src/a.rs:15:// list_marker 14\n./crates/alpha/src/a.rs:16:// list_marker 15\n./crates/alpha/src/a.rs:17:// list_marker 16\n./crates/alpha/src/a.rs:18:// list_marker 17\n./crates/alpha/src/a.rs:19:// list_marker 18\n./crates/alpha/src/a.rs:20:// list_marker 19\n./crates/alpha/src/a.rs:21:// list_marker 20\n./crates/alpha/src/a.rs:22:// list_marker 21\n./crates/alpha/src/a.rs:23:// list_marker 22\n./crates/alpha/src/a.rs:24:// list_marker 23\n./crates/alpha/src/a.rs:25:// list_marker 24\n./crates/alpha/src/a.rs:26:// list_marker 25\n./crates/alpha/src/a.rs:27:// list_marker 26\n./crates/alpha/src/a.rs:28:// list_marker 27\n./crates/alpha/src/a.rs:29:// list_marker 28\n./crates/alpha/src/a.rs:30:// list_marker 29\n./crates/alpha/src/a.rs:31:// list_marker 30\n./crates/alpha/src/a.rs:32:// list_marker 31\n./crates/alpha/src/a.rs:33:// list_marker 32\n./crates/alpha/src/a.rs:34:// list_marker 33\n./crates/alpha/src/a.rs:35:// list_marker 34\n./crates/alpha/src/a.rs:36:// list_marker 35\n./crates/alpha/src/a.rs:37:// list_marker 36\n./crates/alpha/src/a.rs:38:// list_marker 37\n./crates/alpha/src/a.rs:39:// list_marker 38\n./crates/alpha/src/a.rs:40:// list_marker 39\n./crates/alpha/src/a.rs:41:// list_marker 40\n./crates/alpha/src/a.rs:42:// list_marker 41\n./crates/alpha/src/a.rs:43:// list_marker 42\n./crates/alpha/src/a.rs:44:// list_marker 43\n./crates/alpha/src/a.rs:45:// list_marker 44\n./crates/alpha/src/a.rs:46:// list_marker 45\n./crates/alpha/src/a.rs:47:// list_marker 46\n./crates/alpha/src/a.rs:48:// list_marker 47\n./crates/alpha/src/a.rs:49:// list_marker 48\n./crates/alpha/src/a.rs:50:// list_marker 49\n./crates/alpha/src/a.rs:51:// list_marker 50\n./crates/alpha/src/a.rs:52:// list_marker 51\n./crates/alpha/src/a.rs:53:// list_marker 52\n./crates/alpha/src/a.rs:54:// list_marker 53\n./crates/alpha/src/a.rs:55:// list_marker 54\n./crates/alpha/src/a.rs:56:// list_marker 55\n./crates/alpha/src/a.rs:57:// list_marker 56\n./crates/alpha/src/a.rs:58:// list_marker 57\n./crates/alpha/src/a.rs:59:// list_marker 58\n./crates/alpha/src/a.rs:60:// list_marker 59\n./crates/alpha/src/a.rs:61:// list_marker 60\n./crates/alpha/src/a.rs:62:// list_marker 61\n./crates/alpha/src/a.rs:63:// list_marker 62\n./crates/alpha/src/a.rs:64:// list_marker 63\n./crates/alpha/src/a.rs:65:// list_marker 64\n./crates/alpha/src/a.rs:66:// list_marker 65\n./crates/alpha/src/a.rs:67:// list_marker 66\n./crates/alpha/src/a.rs:68:// list_marker 67\n./crates/alpha/src/a.rs:69:// list_marker 68\n./crates/alpha/src/a.rs:70:// list_marker 69\n./crates/alpha/src/a.rs:71:// list_marker 70\n./crates/alpha/src/a.rs:72:// list_marker 71\n./crates/alpha/src/a.rs:73:// list_marker 72\n./crates/alpha/src/a.rs:74:// list_marker 73\n./crates/alpha/src/a.rs:75:// list_marker 74\n./crates/alpha/src/a.rs:76:// list_marker 75\n./crates/alpha/src/a.rs:77:// list_marker 76\n./crates/alpha/src/a.rs:78:// list_marker 77\n./crates/alpha/src/a.rs:79:// list_marker 78\n./crates/alpha/src/a.rs:80:// list_marker 79\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"old\", \"--\", \".\"], \"\", \"a0880244b2971f19b37e7d6dad3e78b4ebc31d3b7766bbd43893a206206ba699\"]": [
+    0,
+    "./crates/alpha/src/keep.rs:2:    old: u32,\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"0be440f41fbdbd71691114135cfdfe62ec3a8d5040cdb38576245b6e11a5da23\"]": [
+    0,
+    "./crates/alpha/src/other.rs:1:fn sample() {}\n./crates/alpha/src/lib.rs:1:// sample\n./crates/alpha/src/lib.rs:2:fn sample() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"0c0be204ed4d92795b64dfe51d500b6b39e2a83ae0b886bd100eb92778f7ed58\"]": [
+    0,
+    "./crates/alpha/src/other.rs:1:fn sample() {}\n./crates/alpha/src/third.rs:1:fn sample() {}\n./crates/alpha/src/lib.rs:1:fn sample() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"526ec30206d9e0ac7711bdf432ddf2fee142c35329b0ead58cc4d12f9589decc\"]": [
+    0,
+    "./crates/alpha/src/lib.rs:1:fn sample() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"5b79308641942087213a6a421b2237e4ce3b9d3c00b1b4bab53b2d92d88a3892\"]": [
+    0,
+    "./crates/alpha/src/lib.rs:1:fn sample() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"7afcb6609fc2c392d0b12bff7e8ffe65e0e790365b838e2083b7e993c72b4dad\"]": [
+    0,
+    "./crates/alpha/src/lib.rs:1:fn sample() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"8a405aa7f2ed16938d5b2a40bef6ea059a039f204e2642b99ebec6cb07f78c48\"]": [
+    0,
+    "./crates/alpha/src/other.rs:1:fn sample() {}\n./crates/alpha/src/lib.rs:1:fn sample() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"struct Parent\", \"--\", \".\"], \"\", \"5e9afddcf3f30a1ac83d96e6a4b0e076e4b37ff4f2dd75e8a563570556f14282\"]": [
+    0,
+    "./crates/alpha/src/other.rs:1:pub struct Parent {\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_marker\", \"--\", \".\"], \"\", \"2503f368d1ccaf8491324613390d3c1e342ce40614745fa4fb95d9026c5925dc\"]": [
+    0,
+    "./crates/alpha/src/blocked.rs:1:// structure_marker\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_marker\", \"--\", \".\"], \"\", \"4f758f4059db97cb2deba5354038b803ae68e5e9972e04ca922c039b813ae17c\"]": [
+    0,
+    "./crates/alpha/src/other.rs:1:// structure_marker\n./crates/alpha/src/lib.rs:1:// structure_marker\n./crates/beta/src/other.rs:1:// structure_marker\n./crates/beta/src/lib.rs:1:// structure_marker\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_marker\", \"--\", \".\"], \"\", \"97e8c4a830d641151bc5ad7f4650994dbcefb849b044b26b822b9cbf7dbd9c93\"]": [
+    0,
+    "./crates/alpha/src/judged.rs:1:// structure_marker\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_marker\", \"--\", \".\"], \"\", \"d6f37e12a7662193ab80f2e01657ac1eff2dcde9967cf9c9f8ff5c50840f5a80\"]": [
+    0,
+    "./crates/beta/src/lib.rs:1:fn structure_marker() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_marker\", \"--\", \".\"], \"\", \"f821a1ec5de5a849c39cef3feea01b0fddfbc92b309b7d85ea66d6c49ccae64d\"]": [
+    0,
+    "./crates/gamma/src/lib.rs:1:// structure_marker\n./crates/zeta/src/lib.rs:1:// structure_marker\n./crates/beta/src/lib.rs:1:// structure_marker\n./crates/alpha/src/lib.rs:1:// structure_marker\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_marker\", \"--\", \".\"], \"\", \"fdb676decbc5fcbebc1e4cca30992aa9bbf92ce771c59f9a62ef090ea5c98d21\"]": [
+    0,
+    "./crates/alpha/src/deleted.rs:1:// structure_marker\n./crates/alpha/src/keep.rs:1:// structure_marker\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_probe\", \"--\", \".\"], \"\", \"41cb57b5f4b079841bb75f19c4795e41f50dd03c8b0b1e83c79936664b88ee41\"]": [
+    0,
+    "./crates/cargo-port/src/scan/test_counts.rs:1:fn structure_probe() {}\n./crates/cargo-port/src/scan/language_stats/mod.rs:1:fn structure_probe() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_probe\", \"--\", \".\"], \"\", \"464b715d6320cb876ba0455c440069d5a9d414c20a91c3b826d5fce972bbba73\"]": [
+    0,
+    "./crates/alpha/src/lib.rs:2:pub fn structure_probe() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_probe\", \"--\", \".\"], \"\", \"dd24e75e459a294f335bd486783c4209dd3d0543e3b1569104f9a4e471274e2e\"]": [
+    0,
+    "./crates/alpha/src/other.rs:1:pub fn structure_probe() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"16095b75daa1f0521f6499719aca72da892eb0d469138ed7a6db50176a904d1a\"]": [
+    0,
+    "./notes.md:1:coverage_marker changed\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"4af26c30c2e1cd6e4fe0d0079032315521ebf475d934e467c0026adbb171eda5\"]": [
+    0,
+    "./notes.md:1:coverage_marker changed\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"52f1283cef61ce88faeb950c071dfafd9202f81feccf3ba56f73240bb5cf7d85\"]": [
+    0,
+    "./notes.md:1:coverage_marker original\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"6fbddbcdbc9e6ae24d95f4864cea80dba462c973429d297517baca3773ff93f8\"]": [
+    0,
+    "./notes.md:1:coverage_marker changed\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=notes.md\", \"-e\", \"coverage_marker\", \"--\", \".\"], \"\", \"8bfb23ac5b840c522df7eea8ba44a4e54fcde5a3c4738fe497070380c07fdd0a\"]": [
+    0,
+    "./notes.md:1:coverage_marker changed\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=scripts/*.sh\", \"-e\", \"cargo test\", \"--\", \".\"], \"\", \"f832db358459667210048674d1b871fa74fabeab3ff399eff35214987e0fd1c2\"]": [
+    0,
+    "./scripts/test.sh:2:cargo test -p sample # forbidden_marker\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"-e\", \"(\", \"--\", \".\"], \"\", \"f8b43cd53130f53ddb20404bee98d30260fa80f45bc717144c6de482c26b7e85\"]": [
+    2,
+    "",
+    "rg: regex parse error:\n    (?:()\n    ^\nerror: unclosed group\n"
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"-e\", \"absent\", \"--\", \".\"], \"\", \"ddf7538131224687b65da8b42f1b5a206c28eaa43b902e3708098aa78da5b4f9\"]": [
+    1,
+    "",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--type\", \"rust\", \"-e\", \"sample\", \"--\", \".\"], \"\", \"526ec30206d9e0ac7711bdf432ddf2fee142c35329b0ead58cc4d12f9589decc\"]": [
+    0,
+    "./crates/alpha/src/lib.rs:1:fn sample() {}\n",
+    ""
+  ]
+}

@@ -2,6 +2,8 @@
 
 #[path = "../src/cache_constants.rs"]
 mod cache_constants;
+#[path = "support/search.rs"]
+mod search;
 
 use std::path::Path;
 use std::process::Output;
@@ -81,6 +83,7 @@ impl SitesCase {
         let before = std::fs::read(&ledger)?;
         let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
         command
+            .env("PATH", search::path()?)
             .env("HOME", root.join("home"))
             .env(STATE_DIRECTORY, state)
             .env_remove(PARSE_COUNT_ENV)

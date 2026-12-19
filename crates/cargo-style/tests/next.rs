@@ -2,6 +2,8 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/search.rs"]
+mod search;
 #[path = "../src/stage_times_constants.rs"]
 mod stage_times_constants;
 #[path = "support/parity.rs"]
@@ -2357,6 +2359,7 @@ fn next_command_with_state(
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .current_dir(directory)
+        .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("SHOWRUNNER_STATE_DIR", directory.join("showrunners"))
@@ -2464,7 +2467,7 @@ impl Projection {
                     }
                 },
                 Effect::Waive { finding_ids, .. } => {
-                    self.waive(directory, index, &finding_ids, &updated_at)?
+                    self.waive(directory, index, &finding_ids, &updated_at)?;
                 },
                 Effect::Close { issue, reason } => {
                     self.decision_commands.push(vec![
