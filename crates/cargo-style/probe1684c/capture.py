@@ -129,7 +129,7 @@ def reply(unit, number):
     parts = {}
     if "encode" in stages:
         parts = {k: stages[k] for k in ("reply", "decision_reads", "drop_projection", "spool_read",
-                 "spool_decode", "encode", "drop_reply", "drop_refill", "write_reply")}
+                 "spool_decode", "drop_spool", "evidence", "encode", "drop_reply", "drop_refill", "write_reply")}
     rust = sum(parts.values()) if parts else stages["reply"]
     required = stages["encode"] + stages["write_reply"] if parts else rust
     counts = {k: len(reply[k]) for k in ("notes", "effects", "decisions_read")}

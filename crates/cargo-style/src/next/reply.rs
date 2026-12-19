@@ -181,17 +181,21 @@ pub(super) enum FollowNoteRefusal {
 
 impl Serialize for FollowNoteRefusal {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use crate::stage_times::{measure, Stage};
         let refusal = match self {
             Self::None => FollowOutsideRefusal::None,
             Self::Staged { spool, span } => {
-                use crate::stage_times::{measure, Stage};
                 let data = measure(Stage::SpoolRead, || spool.read(*span)).map_err(S::Error::custom)?;
-                measure(Stage::SpoolDecode, || {
+                let decoded = measure(Stage::SpoolDecode, || {
                     serde_json::from_slice::<FollowResult>(&data).map(|result| result.outside_refusal)
-                }).map_err(S::Error::custom)?
+                }).map_err(S::Error::custom)?;
+                measure(Stage::DropSpool, || drop(data));
+                decoded
             },
         };
-        refusal.serialize_note(serializer)
+        let result = refusal.serialize_note(serializer);
+        measure(Stage::DropSpool, || drop(refusal));
+        result
     }
 }
 
@@ -239,7 +243,7 @@ impl FollowOutsideRefusal {
         match self {
             Self::None => RefusalNote::None,
             Self::Refused { proof } => {
-                let proof = proof.evidence_line();
+                let proof = crate::stage_times::measure(crate::stage_times::Stage::Evidence, || proof.evidence_line());
                 let summary = proof.summary();
                 RefusalNote::Refused { proof, summary }
             },

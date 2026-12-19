@@ -31,6 +31,8 @@ pub(crate) enum Stage {
     DropProjection,
     SpoolRead,
     SpoolDecode,
+    DropSpool,
+    Evidence,
     Encode,
     DropReply,
     DropRefill,
@@ -38,7 +40,7 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 17] = [
         Self::Request,
         Self::Ledger,
         Self::Git,
@@ -50,6 +52,8 @@ impl Stage {
         Self::DropProjection,
         Self::SpoolRead,
         Self::SpoolDecode,
+        Self::DropSpool,
+        Self::Evidence,
         Self::Encode,
         Self::DropReply,
         Self::DropRefill,
