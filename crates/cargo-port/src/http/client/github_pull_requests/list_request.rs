@@ -1,6 +1,5 @@
 use super::gql_node;
 use super::gql_node::GqlPullRequestNode;
-use super::gql_viewer_response;
 use super::support;
 use crate::ci::OwnerRepo;
 use crate::http::GithubAuthentication;
@@ -13,27 +12,6 @@ use crate::project::PullRequestCompleteness;
 use crate::project::PullRequestUnavailableReason;
 
 impl HttpClient {
-    async fn github_viewer_login_async(
-        &self,
-    ) -> HttpOutcome<Result<String, PullRequestUnavailableReason>> {
-        if let Some(login) = self.cached_github_viewer_login() {
-            return (Some(Ok(login)), None);
-        }
-        let (body, signal) = self.github_graphql_async("{ viewer { login } }").await;
-        let Some(body) = body else {
-            return (
-                Some(Err(support::unavailable_reason_from_signal(signal))),
-                signal,
-            );
-        };
-        let login = match gql_viewer_response::decode_viewer_login(&body) {
-            Ok(login) => login,
-            Err(reason) => return (Some(Err(reason)), signal),
-        };
-        self.store_github_viewer_login(&login);
-        (Some(Ok(login)), signal)
-    }
-
     pub(crate) async fn fetch_open_pull_requests_async(
         &self,
         owner_repo: OwnerRepo,

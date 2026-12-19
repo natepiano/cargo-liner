@@ -2,11 +2,7 @@ use crate::http::client::ServiceKind;
 use crate::http::client::ServiceSignal;
 use crate::project::PullRequestUnavailableReason;
 
-pub(super) fn graphql_string(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
-}
-
-pub(super) const fn unavailable_reason_from_signal(
+pub(in crate::http::client::github_pull_requests) const fn unavailable_reason_from_signal(
     service_signal: Option<ServiceSignal>,
 ) -> PullRequestUnavailableReason {
     match service_signal {
