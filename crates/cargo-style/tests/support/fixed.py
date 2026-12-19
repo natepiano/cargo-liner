@@ -6,6 +6,8 @@ import gzip
 import json
 import os
 from pathlib import Path
+import pwd
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -36,12 +38,38 @@ def relocate_manifest(root):
         db.execute("UPDATE sync SET tip=?", (updated.decode(),))
 
 
+def relocate_staff(root, name, data):
+    """Keep fixture worktrees local and the simulated staff authority remote."""
+    local, other = ("darwin", "linux") if sys.platform == "darwin" else ("linux", "darwin")
+    machine = "mac" if local == "darwin" else "natedev"
+    for relative, entry in data["files"].items():
+        path = Path(relative)
+        if path.name in {"staff.json", "staff-snapshot.json"}:
+            entry[1] = entry[1].replace('"machine": "natedev"', f'"machine": "{machine}"')
+        if name == "next/remote-staff" and path.name == "machines.conf":
+            platforms = f"natedev.platform={other}\nmac.platform={local}\n"
+            if path.parts[0] == "host-override-uses-natedev":
+                host = socket.gethostname().partition(".")[0]
+                platforms = (f"natedev.platform={local}\nmac.platform={other}\n"
+                             f"natedev.platform.{host}={other}\nmac.platform.{host}={local}\n")
+            entry[1] = entry[1].split("natedev.platform=", 1)[0] + platforms
+    if name == "next/remote-staff":
+        for case in data["reply"]:
+            if case["name"] == "named-home-remote-staff-config":
+                account = pwd.getpwuid(os.getuid())
+                config = root / case["name"] / "config"
+                relative = os.path.relpath(config.resolve(), Path(account.pw_dir).resolve())
+                case["staff_source"]["remote_named_home"] = f"~{account.pw_name}/{relative}"
+
+
 def restore(root, name):
     snapshot = Path(__file__).resolve().parents[1] / "fixed" / (name + ".json.gz")
     with gzip.open(snapshot, "rt", encoding="utf-8") as source:
         data = json.loads(source.read().replace("@FIXTURE@", json.dumps(str(root))[1:-1]))
     if not data["reply"] and name != "ledger_read/oracle":
         raise ValueError(f"No reply in {name}")
+    if name.startswith("next/"):
+        relocate_staff(root, name, data)
     links = []
     for relative, (kind, value) in data["files"].items():
         path = root / relative

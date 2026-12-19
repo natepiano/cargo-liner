@@ -2464,7 +2464,7 @@ impl Projection {
                     }
                 },
                 Effect::Waive { finding_ids, .. } => {
-                    self.waive(directory, index, &finding_ids, &updated_at)?
+                    self.waive(directory, index, &finding_ids, &updated_at)?;
                 },
                 Effect::Close { issue, reason } => {
                     self.decision_commands.push(vec![
