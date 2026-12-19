@@ -26,7 +26,6 @@ use super::crates_io;
 use super::crates_io::CratesIoConfig;
 use super::lint::LintConfig;
 use super::lint_command;
-use super::tui_config;
 use super::tui_config::TuiConfig;
 
 /// Top-level application configuration.
@@ -81,8 +80,10 @@ fn normalize_config(mut cargo_port_config: CargoPortConfig) -> Result<CargoPortC
         &cargo_port_config.tui.other_primary_branches,
         "tui.other_primary_branches",
     )?;
-    cargo_port_config.tui.discovery_shimmer_secs =
-        tui_config::normalize_non_negative_secs(cargo_port_config.tui.discovery_shimmer_secs);
+    let discovery_shimmer_secs = cargo_port_config.tui.discovery_shimmer_secs;
+    if !discovery_shimmer_secs.is_finite() || discovery_shimmer_secs < 0.0 {
+        cargo_port_config.tui.discovery_shimmer_secs = 0.0;
+    }
     Ok(cargo_port_config)
 }
 
