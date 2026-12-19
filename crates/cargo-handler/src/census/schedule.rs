@@ -824,30 +824,6 @@ fn spawn_staged_with(
     receiver
 }
 
-/// Adapt the completed-answer source used by the existing cadence tests.
-#[cfg(test)]
-fn spawn_with(
-    remotes: RemoteMachines,
-    runner: Arc<dyn RemoteRunner>,
-    mut scan_local: impl FnMut() -> Vec<AgentRow> + Send + 'static,
-    cadence: Cadence,
-) -> Receiver<CensusUpdate> {
-    spawn_staged_with(
-        remotes,
-        StaffFileSetting::new(HierarchySource::Off),
-        Arc::new(StaffFileReader::default()),
-        runner,
-        move |sender| {
-            if sender.send(scan_local()).is_ok() {
-                ScanSchedule::NextRound
-            } else {
-                ScanSchedule::Finished
-            }
-        },
-        cadence,
-    )
-}
-
 /// Run one real scheduler scan with a source the startup test can hold.
 #[cfg(test)]
 pub(crate) fn spawn_with_test_source(
@@ -1008,10 +984,6 @@ mod tests {
     const BLOCKED: &str = "blocked";
     /// The host whose probe answers at once.
     const QUICK: &str = "quick";
-    /// How long the test waits for any one answer before failing.
-    const PATIENCE: Duration = Duration::from_secs(5);
-    /// Bound channel waits for a late hierarchy answer while its source stays open.
-    const LATE_ANSWER_WAIT: Duration = Duration::from_millis(200);
 
     /// A completed answer with a visible discovery diagnostic and no retained links.
     fn noted(rows: Vec<AgentRow>, notice: HierarchyNotice) -> CensusUpdate {
@@ -1269,28 +1241,14 @@ mod tests {
         }
     }
 
-    /// Require the late failure while the fixture still keeps its scan source open.
-    fn expect_failed_hierarchy_completion(updates: &Receiver<CensusUpdate>) {
-        let deadline = Instant::now() + LATE_ANSWER_WAIT;
-        loop {
-            let update = updates
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .expect("late completion publishes without ending the source");
-            if matches!(
-                update,
-                CensusUpdate::Local {
-                    stage: ScanStage::Completed,
-                    hierarchy: HierarchySnapshot {
-                        facts: _,
-                        notice: HierarchyNotice::Failed(_),
-                        ..
-                    },
-                    ..
-                }
-            ) {
-                break;
-            }
-        }
+    /// Only the worker keeps the runner after publication. It drops the runner
+    /// after it queues `HierarchyReady`. Channel closure then lets the scan finish.
+    fn release_scan_runner(answers: &LocalAnswers) {
+        answers
+            .publications
+            .lock()
+            .expect("publications lock")
+            .runner = Arc::new(StaffFileReader::default());
     }
 
     /// A pending hierarchy run cannot withhold completed row details already scanned.
@@ -1313,9 +1271,7 @@ mod tests {
                 if self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                     return Ok(retained_edges());
                 }
-                self.entered
-                    .send(timeout)
-                    .expect("record the discovery deadline");
+                self.entered.send(timeout).expect("record the timeout");
                 self.release
                     .lock()
                     .expect("release lock")
@@ -1331,7 +1287,7 @@ mod tests {
             release: Mutex::new(released),
             attempts: AtomicUsize::new(0),
         });
-        let (finish, open) = mpsc::channel();
+        let (published, publication) = mpsc::channel();
         let rows = vec![session_row("worker", 2)];
         let expected = rows.clone();
         let updates = spawn_with_test_source(
@@ -1348,18 +1304,17 @@ mod tests {
                         Instant::now() + HIERARCHY_REFRESH_INTERVAL,
                     )
                     .expect("publish rows");
-                open.recv()
-                    .expect("keep detail source open for the late answer");
+                release_scan_runner(answers);
+                published
+                    .send(waiting.recv().expect("discovery starts"))
+                    .expect("signal publication");
+                assert_eq!(waiting.recv(), Err(mpsc::RecvError));
             },
         );
-        let timeout = waiting
-            .recv_timeout(LATE_ANSWER_WAIT)
-            .expect("discovery starts");
-        let initial = updates.recv_timeout(LATE_ANSWER_WAIT);
-        let answer = updates.recv_timeout(LATE_ANSWER_WAIT);
-        release
-            .send(())
-            .expect("release the command before assertions");
+        let timeout = publication.recv().expect("refresh starts");
+        let initial = updates.try_recv();
+        let answer = updates.try_recv();
+        release.send(()).expect("release the command");
         assert_eq!(timeout, Duration::from_secs(10));
         assert_eq!(
             initial.expect("initial successful answer"),
@@ -1381,8 +1336,20 @@ mod tests {
                 stage:     ScanStage::Classified,
             }
         );
-        expect_failed_hierarchy_completion(&updates);
-        finish.send(()).expect("release the source");
+        assert!(
+            updates.into_iter().any(|update| matches!(
+                update,
+                CensusUpdate::Local {
+                    stage: ScanStage::Completed,
+                    hierarchy: HierarchySnapshot {
+                        notice: HierarchyNotice::Failed(_),
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "the scheduler publishes the late failure"
+        );
     }
 
     /// A slow first command cannot delay safe rows or expose a possible unit as top level.
@@ -1409,7 +1376,6 @@ mod tests {
         let rows = expected.clone();
         let budget = HIERARCHY_FIRST_PUBLISH_BUDGET / 100;
         let deadline = budget + HIERARCHY_FIRST_PUBLISH_BUDGET / 5;
-        let (finish, details) = mpsc::channel();
         let started = Instant::now();
         let updates = spawn_with_test_source_and_budget(
             StaffFileSetting::new(HierarchySource::File("fixture".to_string())),
@@ -1422,14 +1388,11 @@ mod tests {
                 answers
                     .publish(ScanStage::Completed, rows.clone())
                     .expect("publish completion");
-                details
-                    .recv()
-                    .expect("keep the scan open for the late answer");
+                release_scan_runner(answers);
+                waiting.recv().expect("discovery starts");
+                assert_eq!(waiting.recv(), Err(mpsc::RecvError));
             },
         );
-        waiting
-            .recv_timeout(Duration::from_millis(200))
-            .expect("discovery starts");
         let early = updates.recv_timeout(deadline);
         let elapsed = started.elapsed();
         eprintln!("bounded first publication: {} ms", elapsed.as_millis());
@@ -1445,8 +1408,7 @@ mod tests {
                 stage:     ScanStage::Completed,
             }
         );
-        let late = updates.recv_timeout(deadline);
-        finish.send(()).expect("release details before assertions");
+        let late = updates.recv();
         assert_eq!(
             late.expect("failed discovery answers during detail reads"),
             noted(expected, HierarchyNotice::Failed(HierarchyError::TimedOut))
@@ -1480,7 +1442,8 @@ mod tests {
                     .expect("publish safe rows");
             },
         );
-        let safe = updates.recv_timeout(deadline);
+        let safe = updates.recv();
+        // A pending command must not retain the update sender after shutdown.
         let closed = updates.recv_timeout(deadline);
         release.send(()).expect("release command before assertions");
         assert!(safe.is_ok(), "safe startup rows publish");
@@ -1508,28 +1471,30 @@ mod tests {
                 }
             }
         }
-        let (entered, waiting) = mpsc::channel();
-        let (release, reports) = mpsc::channel();
-        let runner: Arc<dyn RemoteRunner> = Arc::new(GatedReports {
-            entered,
-            reports: Mutex::new(reports),
-        });
         let remotes = RemoteMachines::new(vec!["remote".to_string()]);
         let in_flight = InFlight::default();
         let answers = Arc::new(Mutex::new(RemoteHierarchyAnswers::default()));
-        let (sender, receiver) = mpsc::channel();
-        dispatch(
-            "remote".to_string(),
-            &remotes,
-            &runner,
-            &in_flight,
-            &answers,
-            &sender,
-        );
-        drop(sender);
-        waiting
-            .recv_timeout(Duration::from_millis(200))
-            .expect("probe started");
+        let dispatch_report = || {
+            let (entered, waiting) = mpsc::channel();
+            let (release, reports) = mpsc::channel();
+            let runner: Arc<dyn RemoteRunner> = Arc::new(GatedReports {
+                entered,
+                reports: Mutex::new(reports),
+            });
+            let (sender, receiver) = mpsc::channel();
+            dispatch(
+                "remote".to_string(),
+                &remotes,
+                &runner,
+                &in_flight,
+                &answers,
+                &sender,
+            );
+            drop(runner);
+            waiting.recv().expect("probe started");
+            (release, receiver)
+        };
+        let (release, receiver) = dispatch_report();
         remotes.replace(Vec::new());
         release
             .send(
@@ -1540,20 +1505,9 @@ mod tests {
                 .expect("serialize successful report"),
             )
             .expect("release removed host");
-        let removed_answer = receiver.recv_timeout(Duration::from_millis(200));
+        assert_eq!(receiver.recv(), Err(mpsc::RecvError));
         remotes.replace(vec!["remote".to_string()]);
-        let (sender, receiver) = mpsc::channel();
-        dispatch(
-            "remote".to_string(),
-            &remotes,
-            &runner,
-            &in_flight,
-            &answers,
-            &sender,
-        );
-        waiting
-            .recv_timeout(Duration::from_millis(200))
-            .expect("readded host starts probe");
+        let (release, receiver) = dispatch_report();
         let rows = vec![session_row("worker", 2)];
         release
             .send(
@@ -1566,9 +1520,7 @@ mod tests {
             .expect("release readded host");
         let facts = crate::census::CensusFacts::remote_rows(&rows);
         assert_eq!(
-            receiver
-                .recv_timeout(Duration::from_millis(200))
-                .expect("fresh row answer"),
+            receiver.recv().expect("fresh row answer"),
             CensusUpdate::Remote {
                 host:  "remote".to_string(),
                 state: MachineState::Answered(
@@ -1581,7 +1533,6 @@ mod tests {
                 ),
             }
         );
-        assert_eq!(removed_answer, Err(mpsc::RecvTimeoutError::Disconnected));
     }
 
     /// The production remote dispatch preserves successful links, not failed empty output.
@@ -1625,7 +1576,6 @@ mod tests {
         let runner: Arc<dyn RemoteRunner> = Arc::new(Reports(Mutex::new(reports)));
         let in_flight = InFlight::default();
         let answers = Arc::new(Mutex::new(RemoteHierarchyAnswers::default()));
-        let (sender, receiver) = mpsc::channel();
         let mut census = super::super::Census::new("local".to_string());
         let configured = vec!["remote".to_string()];
         let remotes = RemoteMachines::new(configured.clone());
@@ -1633,6 +1583,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
+            let (sender, receiver) = mpsc::channel();
             dispatch(
                 "remote".to_string(),
                 &remotes,
@@ -1641,11 +1592,8 @@ mod tests {
                 &answers,
                 &sender,
             );
-            census.apply(
-                receiver
-                    .recv_timeout(Duration::from_millis(200))
-                    .expect("remote answer"),
-            );
+            drop(sender);
+            census.apply(receiver.recv().expect("remote answer"));
             let rows = vec![session_row(
                 "worker",
                 u32::try_from(pid).expect("small pid"),
@@ -1756,20 +1704,40 @@ mod tests {
             local:  Duration::from_millis(5),
             remote: Duration::from_millis(5),
         };
-        let updates = spawn_with(
+        // End the scan even if a probe omits an answer. The scan owns the
+        // release sender so shutdown also releases the blocked probe.
+        let (stop, done) = mpsc::channel();
+        let mut rounds = 0;
+        let updates = spawn_staged_with(
             RemoteMachines::new(vec![BLOCKED.to_string(), QUICK.to_string()]),
+            StaffFileSetting::new(HierarchySource::Off),
+            Arc::new(StaffFileReader::default()),
             Arc::clone(&runner) as Arc<dyn RemoteRunner>,
-            Vec::new,
+            move |answers| {
+                let _release_on_shutdown = &release;
+                rounds += 1;
+                if rounds == 32 || done.try_recv().is_ok() || answers.send(Vec::new()).is_err() {
+                    ScanSchedule::Finished
+                } else {
+                    ScanSchedule::NextRound
+                }
+            },
             cadence,
         );
 
         let mut local = 0;
         let mut quick = 0;
-        while local < 3 || quick < 3 {
-            match updates
-                .recv_timeout(PATIENCE)
-                .expect("the census should keep answering")
-            {
+        let mut answered = false;
+        let mut stop = Some(stop);
+        for update in updates {
+            match update {
+                CensusUpdate::Remote { host, .. } if host == BLOCKED => {
+                    assert!(
+                        local >= 3 && quick >= 3,
+                        "both sources answer before release"
+                    );
+                    answered = true;
+                },
                 CensusUpdate::Local { rows, .. } => {
                     assert_eq!(rows, [] as [AgentRow; 0]);
                     local += 1;
@@ -1783,6 +1751,12 @@ mod tests {
                     quick += 1;
                 },
             }
+            if local >= 3
+                && quick >= 3
+                && let Some(stop) = stop.take()
+            {
+                let _ = stop.send(());
+            }
         }
         let blocked_probes = |runner: &Runner| {
             runner
@@ -1792,16 +1766,9 @@ mod tests {
                 .get(BLOCKED)
                 .copied()
         };
-        blocked_start
-            .recv_timeout(PATIENCE)
-            .expect("the blocked probe starts");
         assert_eq!(blocked_probes(&runner), Some(1));
-
-        release
-            .send(())
-            .expect("the blocked probe should be waiting");
-        let answered = std::iter::from_fn(|| updates.recv_timeout(PATIENCE).ok())
-            .any(|update| matches!(update, CensusUpdate::Remote { host, .. } if host == BLOCKED));
+        drop(runner);
+        blocked_start.recv().expect("the blocked probe starts");
         assert!(answered, "the blocked host should answer once let go");
     }
 }
