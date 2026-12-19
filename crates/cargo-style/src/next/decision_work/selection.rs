@@ -1101,9 +1101,11 @@ impl DecisionSelection<'_, '_> {
             let Some(site) = self.decisions.held.get(id) else {
                 continue;
             };
+            eprintln!("probe-begin {id}");
             let footprint = edits
                 .read(&site.finding, self.source)
                 .map_err(FindingFailure::from)?;
+            eprintln!("probe-end");
             let reason = footprint
                 .uncertain()
                 .first()

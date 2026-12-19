@@ -288,7 +288,9 @@ impl FollowInputs<'_> {
                 Err(reason) => {
                     Reuse::FollowMemos.miss(reason);
                     tip_reads::start(tip);
+                    eprintln!("probe-begin {id}");
                     let read = reader.declaration(site, tip, source);
+                    eprintln!("probe-end");
                     let reads = tip_reads::finish();
                     let (anchor, answer, outside) = read?;
                     let item = FollowResult {

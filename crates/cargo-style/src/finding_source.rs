@@ -481,7 +481,10 @@ impl<'a> FindingSource<'a> {
                 })
             },
         };
-        matches.paths(commit, search)
+        let result = matches.paths(commit, search);
+        let paths = result.as_ref().ok().map(|paths| paths.as_slice());
+        eprintln!("probe-search {}", serde_json::json!([commit, name, files, paths]));
+        result
     }
 
     pub(crate) fn raw_file(

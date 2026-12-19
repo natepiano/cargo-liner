@@ -149,6 +149,13 @@ pub(crate) fn capture<T>(make: impl FnOnce() -> T) -> (T, CapturedReads) {
 
 /// Record again the reads that made a kept value, at each later use of the value.
 pub(crate) fn replay(captured: &CapturedReads) {
+    if let CapturedReads::Recorded(TipReads::Scoped(reads)) = captured {
+        for read in &reads.tip {
+            if let TipRead::Name { name, files } = read {
+                eprintln!("probe-reuse {}", serde_json::json!([name, files]));
+            }
+        }
+    }
     RECORDING.with_borrow_mut(|recording| {
         if let Some(top) = recording.as_mut().and_then(Recording::top) {
             match captured {
