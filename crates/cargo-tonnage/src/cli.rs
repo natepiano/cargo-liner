@@ -1,5 +1,5 @@
 //! The command line. `serve` runs the service, and `rewalk` asks the service to
-//! walk a drive again.
+//! walk a root again.
 //!
 //! Cargo runs `cargo tonnage <command>` as `cargo-tonnage tonnage <command>`.
 //! The hidden command `tonnage` holds the same commands, so both forms parse
@@ -40,13 +40,13 @@ enum Invocation {
 
 #[derive(Debug, Subcommand)]
 enum Action {
-    /// Walk each drive, keep its folder sizes and write the sizes file.
+    /// Walk each root, keep its folder sizes and write the sizes file.
     Serve(ConfigArgument),
-    /// Ask the running service to walk a drive again.
+    /// Ask the running service to walk a root again.
     Rewalk {
-        /// The mount of the drive. Without it, the service walks each drive.
-        #[arg(long, value_name = "MOUNT")]
-        drive:  Option<PathBuf>,
+        /// The path of the root. Without it, the service walks each root.
+        #[arg(long, value_name = "PATH")]
+        root:   Option<PathBuf>,
         #[command(flatten)]
         config: ConfigArgument,
     },
@@ -68,8 +68,8 @@ impl Cli {
         let (Invocation::Direct(action) | Invocation::Cargo(action)) = self.invocation;
         match action {
             Action::Serve(config) => exit_code(service::serve(&config.path)),
-            Action::Rewalk { drive, config } => {
-                let target = drive.map_or(RewalkTarget::AllDrives, RewalkTarget::OneDrive);
+            Action::Rewalk { root, config } => {
+                let target = root.map_or(RewalkTarget::AllRoots, RewalkTarget::OneRoot);
                 exit_code(control::rewalk(&config.path, &target))
             },
         }
@@ -113,15 +113,15 @@ mod tests {
     #[test]
     fn both_forms_give_the_same_command() {
         for arguments in [
-            &[BINARY_NAME, "rewalk", "--drive", "/build"][..],
-            &[BINARY_NAME, SUBCOMMAND_NAME, "rewalk", "--drive", "/build"][..],
+            &[BINARY_NAME, "rewalk", "--root", "/build"][..],
+            &[BINARY_NAME, SUBCOMMAND_NAME, "rewalk", "--root", "/build"][..],
         ] {
             let parsed = action(arguments);
             assert!(
                 matches!(
                     &parsed,
-                    Some(Action::Rewalk { drive: Some(drive), config })
-                        if drive == Path::new("/build") && config.path == Path::new(DEFAULT_CONFIG_PATH)
+                    Some(Action::Rewalk { root: Some(root), config })
+                        if root == Path::new("/build") && config.path == Path::new(DEFAULT_CONFIG_PATH)
                 ),
                 "{arguments:?} gives {parsed:?}"
             );

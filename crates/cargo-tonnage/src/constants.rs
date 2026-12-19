@@ -36,6 +36,6 @@ pub(crate) const HANDLE_BYTES: u32 = 12;
 pub(crate) const RUNTIME_DIRECTORY_MODE: u32 = 0o755;
 pub(crate) const SIZES_FILE_MODE: u32 = 0o644;
 pub(crate) const SIZES_FILE_NAME: &str = "sizes.json";
-pub(crate) const SIZES_FILE_VERSION: u32 = 1;
+pub(crate) const SIZES_FILE_VERSION: u32 = 2;
 /// The file that the publisher renames to `sizes.json`.
 pub(crate) const SIZES_TEMPORARY_FILE_NAME: &str = "sizes.json.new";

@@ -1,22 +1,65 @@
 //! The changes that wait for one drive thread.
 
+use std::ffi::CString;
+
+use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 use thiserror::Error;
 
 use crate::file_handle::FileHandle;
 
 /// A change from one fanotify group.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Change {
     /// The folder needs a read.
     Folder(FileHandle),
+    DirectoryEntry(FileHandle),
     /// The folders with a name of this file may need a read.
-    LinkedFile(FileHandle),
+    LinkedFile(FileHandle, Operation),
+    Target(FileHandle, TargetChange),
     Lost(LostChanges),
 }
 
+/// How a name or its target changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Operation {
+    Create,
+    Delete,
+    MoveFrom,
+    MoveTo,
+    Change,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum EventName {
+    Named(CString),
+    Unnamed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TargetChange {
+    pub(crate) operation: Operation,
+    pub(crate) parent:    FileHandle,
+    pub(crate) name:      EventName,
+    pub(crate) kind:      TargetKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TargetKind {
+    File,
+    Directory,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TargetEvents {
+    pub(crate) at_parent:      FxHashSet<TargetChange>,
+    pub(crate) without_parent: FxHashSet<Operation>,
+}
+
+pub(crate) type ChangedTargets = FxHashMap<FileHandle, TargetEvents>;
+
 /// Why the drive needs another walk.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub(crate) enum LostChanges {
     #[error("fanotify queue overflow")]
     QueueOverflow,
@@ -24,13 +67,23 @@ pub(crate) enum LostChanges {
     MalformedBuffer(String),
 }
 
+/// Whether a directory name may have changed.
+#[derive(Debug)]
+pub(crate) enum DirectoryChanges {
+    Stable,
+    Entries(FxHashSet<FileHandle>),
+}
+
 /// The changes since the drive thread took its last batch.
 #[derive(Debug)]
 pub(crate) enum ChangeBatch {
     Empty,
     Pending {
-        folders: FxHashSet<FileHandle>,
-        links:   FxHashSet<FileHandle>,
+        folders:     FxHashSet<FileHandle>,
+        links:       FxHashSet<FileHandle>,
+        directories: DirectoryChanges,
+        targets:     ChangedTargets,
+        fallback:    FxHashSet<FileHandle>,
     },
     Lost(LostChanges),
 }
@@ -43,17 +96,15 @@ pub(super) enum WaitingChanges {
 
 impl From<Change> for WaitingChanges {
     fn from(change: Change) -> Self {
-        match change {
-            Change::Folder(handle) => Self::Pending(ChangedHandles {
-                folders: FxHashSet::from_iter([handle]),
-                links:   FxHashSet::default(),
-            }),
-            Change::LinkedFile(handle) => Self::Pending(ChangedHandles {
-                folders: FxHashSet::default(),
-                links:   FxHashSet::from_iter([handle]),
-            }),
-            Change::Lost(cause) => Self::Lost(cause),
-        }
+        let mut batch = Self::Pending(ChangedHandles {
+            folders:     FxHashSet::default(),
+            links:       FxHashSet::default(),
+            directories: DirectoryChanges::Stable,
+            targets:     FxHashMap::default(),
+            fallback:    FxHashSet::default(),
+        });
+        batch.add(change);
+        batch
     }
 }
 
@@ -65,9 +116,37 @@ impl WaitingChanges {
         match change {
             Change::Folder(handle) => {
                 handles.folders.insert(handle);
+                handles.fallback.insert(handle);
             },
-            Change::LinkedFile(handle) => {
+            Change::DirectoryEntry(handle) => {
+                handles.folders.insert(handle);
+                handles.fallback.insert(handle);
+                handles.note_directory(handle);
+            },
+            Change::LinkedFile(handle, operation) => {
                 handles.links.insert(handle);
+                if operation != Operation::Change {
+                    handles
+                        .targets
+                        .entry(handle)
+                        .or_default()
+                        .without_parent
+                        .insert(operation);
+                }
+            },
+            Change::Target(target, event) => {
+                handles.folders.insert(event.parent);
+                if event.kind == TargetKind::File {
+                    handles.links.insert(target);
+                } else if event.operation != Operation::Change {
+                    handles.note_directory(event.parent);
+                }
+                handles
+                    .targets
+                    .entry(target)
+                    .or_default()
+                    .at_parent
+                    .insert(event);
             },
             Change::Lost(cause) => *self = Self::Lost(cause),
         }
@@ -78,8 +157,11 @@ impl From<WaitingChanges> for ChangeBatch {
     fn from(changes: WaitingChanges) -> Self {
         match changes {
             WaitingChanges::Pending(handles) => Self::Pending {
-                folders: handles.folders,
-                links:   handles.links,
+                folders:     handles.folders,
+                links:       handles.links,
+                directories: handles.directories,
+                targets:     handles.targets,
+                fallback:    handles.fallback,
             },
             WaitingChanges::Lost(cause) => Self::Lost(cause),
         }
@@ -88,8 +170,24 @@ impl From<WaitingChanges> for ChangeBatch {
 
 /// The handles of a batch that has changes.
 pub(super) struct ChangedHandles {
-    folders: FxHashSet<FileHandle>,
-    links:   FxHashSet<FileHandle>,
+    folders:     FxHashSet<FileHandle>,
+    links:       FxHashSet<FileHandle>,
+    directories: DirectoryChanges,
+    targets:     ChangedTargets,
+    fallback:    FxHashSet<FileHandle>,
+}
+
+impl ChangedHandles {
+    fn note_directory(&mut self, handle: FileHandle) {
+        match &mut self.directories {
+            DirectoryChanges::Stable => {
+                self.directories = DirectoryChanges::Entries(FxHashSet::from_iter([handle]));
+            },
+            DirectoryChanges::Entries(parents) => {
+                parents.insert(handle);
+            },
+        }
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +201,7 @@ mod tests {
     use super::Change;
     use super::ChangeBatch;
     use super::LostChanges;
+    use super::Operation;
     use super::WaitingChanges;
     use crate::file_handle::FileHandle;
 
@@ -113,7 +212,7 @@ mod tests {
         let mut batch = WaitingChanges::from(Change::Folder(handle));
         for _ in 0..2 {
             batch.add(Change::Folder(handle));
-            batch.add(Change::LinkedFile(other));
+            batch.add(Change::LinkedFile(other, Operation::Change));
         }
         assert!(matches!(
             &batch,
