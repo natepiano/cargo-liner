@@ -139,6 +139,7 @@ pub(crate) fn execute(
             return BoardDisplayOutcome::FactsUnavailable(error.into_output(CommandVerb::Board));
         },
     };
+    eprintln!("D 6 render {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let outcome = match output_selection {
         BoardOutputSelection::CompleteBoard => {
             execute_complete_board(&invocation_directory, &report, output_format)

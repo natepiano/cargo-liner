@@ -1950,6 +1950,7 @@ fn reconcile_with_open_ledger_once(
     berth_config: &BerthConfig,
     request: ReconciliationRequest,
 ) -> Result<ReconciliationReport, ReconcileError> {
+    eprintln!("D 3 pass {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let worktree_context = initial_repository.context();
     let mut observation_pass = ReconciliationObservationPass::SharedInitial;
     let ledger_repository = ledger.repository_identity()?;
@@ -1957,6 +1958,7 @@ fn reconcile_with_open_ledger_once(
         .journal_mutation_actor_for(CoordinationRunId::new());
     retry_rewrite_reconciliation(
         || {
+            eprintln!("D 3 attempt {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
             let outcome = ledger
                 .transact_reconciliation_then(
                     journal_mutation_actor.worktree_id,
@@ -3131,6 +3133,7 @@ fn build_plan(
     reconciliation_evidence_context: &mut ReconciliationEvidenceContext<'_>,
 ) -> Result<ReconciliationPlan, ReconciliationBuildError> {
     let common_git_directory = worktree_context.common_git_directory();
+    eprintln!("D 4 history {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let ObservedRepositoryFacts {
         worktree_registry,
         repository_trunk,
@@ -3162,6 +3165,7 @@ fn build_plan(
         &worktree_registry,
         repository_evidence_observations,
     )?;
+    eprintln!("D 3 plan {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let observed_trunk = JudgedTargetTip::repository_trunk(&targets, &repository_trunk);
     let cross_target_predecessors = cross_target_predecessor_evidence(
         ordering_graph,
@@ -3222,9 +3226,11 @@ fn build_plan(
         reconciliation_evidence_context,
         &mut plan,
     )?;
+    eprintln!("D 4 retention {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     plan.action
         .prepare_retention(&landed_kept_work, &resolved_candidates)
         .map_err(ReconciliationBuildError::Git)?;
+    eprintln!("D 3 pending {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     Ok(plan)
 }
 
@@ -3250,6 +3256,7 @@ fn complete_reconciliation_plan(
     plan: &mut ReconciliationPlan,
 ) -> Result<(), ReservationReplayError> {
     append_cover_claims(reservations, worktree_registry, plan);
+    eprintln!("D 4 holders {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let extents = derive_merge_extents(
         context.repository,
         reservations,
@@ -3257,6 +3264,7 @@ fn complete_reconciliation_plan(
         &plan.operations,
         &mut plan.action.merge_extent_git_cost,
     )?;
+    eprintln!("D 3 settlement {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let covered_targets = covered_targets_for_pass(reservations, &extents, plan);
     plan.action.covered_targets.extend(covered_targets);
     plan.operations.extend(extents.operations);
@@ -3278,8 +3286,10 @@ fn complete_reconciliation_plan(
     };
     append_orphan_retirements(reservations, plan);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
+        eprintln!("D 4 stale {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         append_stale_unchanged_releases(context.repository, reservations, ordering_graph, plan)?;
     }
+    eprintln!("D 3 changes {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     for snapshot in &mut snapshots {
         if let Some(merged_run) = merged_runs
             .iter()

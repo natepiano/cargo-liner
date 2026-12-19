@@ -1374,11 +1374,13 @@ impl Ledger {
         LedgerReconciliationOutcome<Rejection, Output>,
         LedgerCommittedActionError<CommittedActionError>,
     > {
+        eprintln!("D 2 replay {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         let (transaction, validation) = self
             .prepare_mutation_from_replay(
                 MUTATING_VERB_CONTENTION_TOLERANCE,
                 CheckpointPolicy::BestEffort,
                 |replay, repository| {
+                    eprintln!("D 3 validation {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
                     PreparedReconciliationValidation::prepare(
                         validate(ReplayedLedgerState {
                             coordination_events: &replay.coordination_events,
@@ -1398,6 +1400,7 @@ impl Ledger {
             )
             .map_err(LedgerTransactionError::from)
             .map_err(LedgerCommittedActionError::Transaction)?;
+        eprintln!("D 5 commit {}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
         self.conclude_then(
             transaction,
             |transaction| match validation {

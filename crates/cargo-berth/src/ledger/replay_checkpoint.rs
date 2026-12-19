@@ -434,6 +434,7 @@ impl<'a> ReplayCheckpoint<'a> {
         let read = GateStep::JournalRead.enter();
         let start_offset = u64::from(start.end_offset);
         let start_record_count = start.record_count;
+        eprintln!("offset {start_offset} {} {start_record_count}", metadata.len());
         journal_file
             .seek(SeekFrom::Start(start_offset))
             .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
