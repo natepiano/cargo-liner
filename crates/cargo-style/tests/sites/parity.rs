@@ -1,5 +1,7 @@
 //! Run a sites oracle and compare its results with cargo-style.
 
+#[path = "../support/search.rs"]
+mod search;
 #[path = "../support/wal.rs"]
 mod wal;
 
@@ -37,6 +39,7 @@ impl SitesParityCase {
         let wal_before = read_wal(&ledger)?;
         let output = support::parity::output_with_input(
             FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+                .env("PATH", search::path()?)
                 .env("HOME", root.join("home"))
                 .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
                 .env("GIT_CONFIG_NOSYSTEM", "1")

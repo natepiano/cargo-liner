@@ -6,6 +6,8 @@ mod cache_constants;
 mod cell_summary;
 #[path = "support/fixed.rs"]
 mod fixed;
+#[path = "support/search.rs"]
+mod search;
 #[path = "../src/state_directory.rs"]
 mod state_directory;
 #[path = "support/wal.rs"]
@@ -447,6 +449,7 @@ fn run_case(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<Output
     let wal_before = read_wal(&ledger)?;
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
+        .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
         .env(STATE_DIRECTORY, state)
         .env_remove(PARSE_COUNT_ENV)

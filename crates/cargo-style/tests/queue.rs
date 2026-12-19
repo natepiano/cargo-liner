@@ -6,6 +6,8 @@ mod cache_constants;
 mod cell_summary;
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/search.rs"]
+mod search;
 #[path = "support/parity.rs"]
 mod support;
 
@@ -416,6 +418,7 @@ fn run_case(root: &Path, state: &Path, name: &str) -> TestResult<Output> {
     let output = process::start(
         FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
             .current_dir(&directory)
+            .env("PATH", search::path()?)
             .env("HOME", root.join("home"))
             .env(STATE_DIRECTORY, state)
             .env_remove(PARSE_COUNT_ENV)
