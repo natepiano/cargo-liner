@@ -12,5 +12,5 @@ trap 'exit 128' HUP INT TERM
 systemd-run --user --scope --slice-inherit --collect --quiet -p MemoryMax=2G -p MemorySwapMax=0 -p IOAccounting=yes -- \
     bash -ec '
     export TMPDIR="$1"
-    python3 -I -B -u capture.py "$1"
-    ' probe "$root"
+    python3 -I -B -u capture.py "$@"
+    ' probe "$root" "$@"

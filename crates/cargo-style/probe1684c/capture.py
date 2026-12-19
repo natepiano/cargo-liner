@@ -14,6 +14,7 @@ import pilot as p
 
 script = Path(__file__).resolve()
 root = Path(sys.argv[1])
+journal_only = sys.argv[2:] == ["journal"]
 store = root / "copy"
 binary = root / "cargo-style"
 assert int((p.GROUP / "memory.max").read_text()) == 2**31
@@ -23,14 +24,16 @@ assert (p.GROUP / "memory.swap.max").read_text().strip() == "0"
 def snapshot():
     # Never open a live file with SQLite. Reject a concurrent write to either database.
     before = p.input_stamps()
-    for source in (p.FACTS, p.LEDGER):
+    for source in ((p.LEDGER,) if journal_only else (p.FACTS, p.LEDGER)):
         for suffix in p.SIDECARS:
             assert before[source.name][source.name + suffix] is None, before
         with p.readonly_file(source) as src, (store / source.name).open("xb") as dst:
             shutil.copyfileobj(src, dst, 2**20)
             assert dst.tell() == before[source.name][source.name][0]
             print(source.name, dst.tell())
-    assert before == p.input_stamps(), "Discard this capture. The inputs changed."
+    after = p.input_stamps()
+    assert before[p.LEDGER.name] == after[p.LEDGER.name]
+    assert journal_only or before == after
     print("stable snapshot", before)
 
 
@@ -84,6 +87,9 @@ def capture():
     mounts.extend(["--bind", store, p.LIVE, "--bind", root / "board", board, "--unshare-pid",
                    "--ro-bind", root / "refs", git / "refs", "--ro-bind", root / "packed-refs",
                    git / "packed-refs", "--"])
+    if journal_only:
+        p.run(*mounts, sys.executable, "-I", "-B", "-u", script.parent / "journal.py", root, unit, timeout=600)
+        return
     p.run(*mounts, sys.executable, "-I", "-B", "-u", script, root, plan, unit, timeout=240)
     # Each request gets a new adapter process and a new Rust process.
     for number in range(1, 21):

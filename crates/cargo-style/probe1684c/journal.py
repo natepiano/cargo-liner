@@ -22,8 +22,11 @@ def inventory(db):
     tables = {t for t, in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
               if not t.startswith("sqlite_")}
     assert db.execute("SELECT version FROM schema_version").fetchall() == [(54,)]
-    assert {t for t in tables if not t.startswith("refill_")} == (
-        set(module.LEDGER_REVISION_TABLES) | {"ledger_revision", "schema_version"})
+    required = set(module.LEDGER_REVISION_TABLES) | {"ledger_revision", "schema_version"}
+    optional = {"ticket_berth_claims", "ticket_berth_claim_work", "ticket_berth_worktrees", "ticket_berth_releases"}
+    sources = {t for t in tables if not t.startswith("refill_")}
+    print("additional tables", sorted(sources - required))
+    assert required <= sources <= required | optional, (required - sources, sources - required - optional)
     keys = {}
     # The selector excludes private refill caches. Include the input cache to test its writer.
     for table in sorted(tables):
