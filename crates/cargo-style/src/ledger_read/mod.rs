@@ -862,7 +862,6 @@ mod tests {
     use super::constants::BUILD_ROOT;
     use super::constants::CAPTURE_FOLDER;
     use super::constants::LEDGER_FILE;
-    use super::constants::SNAPSHOT_PREFIX;
     use crate::constants::LEDGER_SCHEMA_VERSIONS;
 
     fn open_writer(directory: &Path) -> (PathBuf, Connection) {
@@ -953,21 +952,15 @@ mod tests {
     }
 
     #[test]
-    fn wal_capture_removes_stale_copy_on_next_read() {
+    fn wal_capture_leaves_an_abandoned_copy_unchanged() {
         let directory = tempfile::tempdir().expect("create ledger folder");
         let (path, _writer) = open_writer(directory.path());
         let copy = read_copy_path(&path);
-        let captures = copy
-            .parent()
-            .and_then(Path::parent)
-            .expect("capture folder");
-        let staging = tempfile::tempdir_in(captures).expect("create staging folder");
-        let partial = staging.path().join("partial");
-        fs::create_dir(&partial).expect("create stale capture");
-        fs::write(partial.join(LEDGER_FILE), b"partial").expect("write partial copy");
-        let stale = captures.join(format!("{SNAPSHOT_PREFIX}{}", std::process::id()));
-        fs::rename(partial, &stale).expect("publish stale capture");
-        let _ = read_copy_path(&path);
-        assert!(!stale.exists());
+        fs::create_dir(copy.parent().expect("snapshot folder")).expect("restore snapshot folder");
+        fs::write(&copy, b"partial").expect("write abandoned copy");
+
+        let second = read_copy_path(&path);
+        assert!(!second.exists());
+        assert_eq!(fs::read(copy).expect("read abandoned copy"), b"partial");
     }
 }

@@ -3,9 +3,6 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
-use std::fs::DirEntry;
-use std::fs::File;
-use std::fs::TryLockError;
 use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
@@ -25,7 +22,6 @@ use crate::outside_reads;
 
 pub(super) struct Capture {
     directory: TempDir,
-    _lock:     File,
 }
 
 impl Capture {
@@ -46,30 +42,11 @@ impl Capture {
         let host = machine_config::short_host_name().map_err(|error| at_path(&config, &error))?;
         let root = build_root(&text, &host, temporary).map_err(|error| at_path(&config, &error))?;
         let folder = capture_folder(root, repository)?;
-        // Hold the folder lock until the new directory has its own lock.
-        let _guard = lock_directory(&folder)?;
-        for entry in fs::read_dir(&folder).map_err(|error| at_path(&folder, &error))? {
-            let entry = entry.map_err(|error| at_path(&folder, &error))?;
-            if entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(SNAPSHOT_PREFIX.as_bytes())
-            {
-                match remove_stale(&entry) {
-                    Err(error) if error.kind() == ErrorKind::NotFound => {},
-                    result => result.map_err(|error| at_path(&entry.path(), &error))?,
-                }
-            }
-        }
         let directory = tempfile::Builder::new()
             .prefix(SNAPSHOT_PREFIX)
             .tempdir_in(&folder)
             .map_err(|error| at_path(&folder, &error))?;
-        let lock = lock_directory(directory.path())?;
-        Ok(Self {
-            directory,
-            _lock: lock,
-        })
+        Ok(Self { directory })
     }
 
     pub(super) fn path(&self) -> &Path { self.directory.path() }
@@ -146,24 +123,6 @@ fn capture_folder(mut folder: PathBuf, repository: &OsStr) -> io::Result<PathBuf
         }
     }
     Ok(folder)
-}
-
-fn lock_directory(path: &Path) -> io::Result<File> {
-    let directory = File::open(path).map_err(|error| at_path(path, &error))?;
-    directory.lock().map_err(|error| at_path(path, &error))?;
-    Ok(directory)
-}
-
-fn remove_stale(entry: &DirEntry) -> io::Result<()> {
-    if !entry.file_type()?.is_dir() {
-        return Ok(());
-    }
-    let directory = File::open(entry.path())?;
-    match directory.try_lock() {
-        Ok(()) => fs::remove_dir_all(entry.path()),
-        Err(TryLockError::WouldBlock) => Ok(()),
-        Err(TryLockError::Error(error)) => Err(error),
-    }
 }
 
 #[cfg(test)]
