@@ -52,6 +52,7 @@ reqwest = "0.13.5"
 rusqlite = "0.40.2"
 rustc-hash = "2"
 rustix = "1.1.5"
+sccache_stats = { path = "crates/sccache_stats", version = "0.1.0-dev" }
 schemars = "1"
 screencapturekit = "10.0.3"
 serde = "1"

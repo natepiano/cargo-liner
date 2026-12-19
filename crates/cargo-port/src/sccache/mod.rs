@@ -1,7 +1,4 @@
-mod aligned_field;
-mod command_output;
+mod stats_result;
 
-pub(crate) use aligned_field::SccacheStatFieldMatch;
-pub(crate) use aligned_field::split_aligned_stat;
-pub(crate) use command_output::StatsResult;
-pub(crate) use command_output::read_stats;
+pub(crate) use stats_result::StatsResult;
+pub(crate) use stats_result::read_stats;

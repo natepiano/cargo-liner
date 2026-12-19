@@ -1,6 +1,8 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use sccache_stats::SccacheStatFieldMatch;
+use sccache_stats::split_aligned_stat;
 use tui_pane::StatusLineNote;
 
 use super::constants::NOTE_LABEL;
@@ -9,7 +11,6 @@ use crate::constants::SCCACHE_CACHE_SIZE_LABEL;
 use crate::constants::SCCACHE_HIT_RATE_LABEL;
 use crate::scan::BackgroundMsg;
 use crate::sccache;
-use crate::sccache::SccacheStatFieldMatch;
 use crate::sccache::StatsResult;
 use crate::tui::app::App;
 
@@ -148,7 +149,7 @@ fn summary_from_lines(lines: &[String]) -> SccacheSummary {
     let field = |label: &str| {
         lines
             .iter()
-            .find_map(|line| match sccache::split_aligned_stat(line.trim()) {
+            .find_map(|line| match split_aligned_stat(line.trim()) {
                 SccacheStatFieldMatch::Field {
                     label: found,
                     value,

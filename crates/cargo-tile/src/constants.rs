@@ -1094,7 +1094,7 @@ pub(crate) const BUILD_FINISHED_MARKER: &str = "target(s) in ";
 /// name a scan recognises a running server by. `sccache --show-stats`
 /// starts a server when none is up, so the scan's answer is what keeps
 /// the read from creating the thing it reports on.
-pub(crate) const SCCACHE_BINARY: &str = "sccache";
+pub(crate) use sccache_stats::SCCACHE_BINARY;
 /// Word naming the cache span on the summary cell's border. The words
 /// there are the border's own, not sccache's: they are set beside the
 /// figures in a colour of their own and have to fit a top line.
@@ -1123,8 +1123,6 @@ pub(crate) const SCCACHE_MISSES_WORD: &str = "misses";
 pub(crate) const SCCACHE_POLL_SECONDS: u64 = 10;
 /// `sccache --show-stats` label for the disk the cache occupies.
 pub(crate) const SCCACHE_SIZE_LABEL: &str = "Cache size";
-/// The argument that makes sccache report its statistics.
-pub(crate) const SCCACHE_STATS_ARG: &str = "--show-stats";
 
 /// Shared displayed pid lets consumer fixtures vary lifetime without varying presentation.
 #[cfg(test)]

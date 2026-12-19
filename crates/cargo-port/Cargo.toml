@@ -34,6 +34,7 @@ ratatui              = { workspace = true }
 rayon                = { workspace = true }
 reqwest              = { workspace = true, features = ["json"] }
 rustix               = { workspace = true, features = ["process"] }
+sccache_stats        = { workspace = true }
 serde                = { workspace = true, features = ["derive"] }
 serde_json           = { workspace = true }
 sha2                 = { workspace = true }

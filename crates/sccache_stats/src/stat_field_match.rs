@@ -1,12 +1,21 @@
+/// The result of a search for an aligned statistic.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SccacheStatFieldMatch<'a> {
-    Field { label: &'a str, value: &'a str },
+pub enum SccacheStatFieldMatch<'a> {
+    /// A whitespace gap separates the label and value.
+    Field {
+        /// The text before the gap.
+        label: &'a str,
+        /// The text after the gap without surrounding whitespace.
+        value: &'a str,
+    },
+    /// The line has no aligned label and value.
     NotAlignedField,
 }
 
-/// Split one `sccache --show-stats` line at its value column: the first run
-/// of two or more whitespace characters separates the label from the value.
-pub(crate) fn split_aligned_stat(text: &str) -> SccacheStatFieldMatch<'_> {
+/// Split a statistic at the first gap of two or more whitespace characters between the label and
+/// value.
+#[must_use]
+pub fn split_aligned_stat(text: &str) -> SccacheStatFieldMatch<'_> {
     /// A whitespace run's byte offset and character count within a stats line.
     struct Gap {
         start: usize,
