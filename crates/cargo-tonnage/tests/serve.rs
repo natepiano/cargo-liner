@@ -33,6 +33,8 @@ use self::support::exit_output;
 use self::support::parse_sizes;
 use self::support::within_response_limit;
 
+#[path = "support/namespace_test.rs"]
+mod namespace_test;
 mod support;
 
 impl ServicePaths {
@@ -383,37 +385,15 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
 
 #[test]
 fn a_first_walk_reports_its_mount_and_null_history() {
-    let paths = ServicePaths::new();
-    if !support::can_unshare("the first walk") {
-        return;
-    }
-
-    let mut command = Command::new("sh");
-    command
-        .args([
-            "-c",
-            r#"mount -t tmpfs tmpfs "$1" && exec "$2" serve --config "$3""#,
-            "tonnage-test",
-        ])
-        .arg(&paths.drive)
-        .arg(BINARY)
-        .arg(paths.config_path());
-    let mut service = TonnageProcess::start(&mut support::user_mount_namespace(&command));
-    let sizes = paths.first_sizes(&mut service);
-    let drive = drive_record(&sizes, &paths, TRACKED_DEPTH);
-    if drive["state"] == "error"
-        && drive["error"]
-            .as_str()
-            .is_some_and(support::mark_permission_error)
-        && support::kernel_predates_namespace_tmpfs_marks()
-    {
-        eprintln!(
-            "Skip the first walk. The kernel refuses the filesystem mark on namespace-owned tmpfs."
-        );
-        return;
-    }
-    assert_eq!(drive["state"], "walking", "{sizes}");
-    assert_eq!(drive["attempt_id"], 1);
-    assert!(drive["walked_at"].is_null(), "{drive}");
-    assert!(drive["error"].is_null(), "{drive}");
+    namespace_test::in_namespace("a_first_walk_reports_its_mount_and_null_history", || {
+        let paths = ServicePaths::new();
+        let _mounted = namespace_test::Tmpfs::mount(&paths.drive);
+        let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+        let sizes = paths.first_sizes(&mut service);
+        let drive = drive_record(&sizes, &paths, TRACKED_DEPTH);
+        assert_eq!(drive["state"], "walking", "{sizes}");
+        assert_eq!(drive["attempt_id"], 1);
+        assert!(drive["walked_at"].is_null(), "{drive}");
+        assert!(drive["error"].is_null(), "{drive}");
+    });
 }

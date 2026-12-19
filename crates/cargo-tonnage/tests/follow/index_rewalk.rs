@@ -34,6 +34,7 @@ use serde_json::Value;
 
 use super::namespace_test;
 use super::namespace_test::Tmpfs;
+use super::support;
 use crate::config::Config;
 use crate::constants::CONTROL_SOCKET_NAME;
 use crate::constants::SIZES_FILE_NAME;
@@ -330,6 +331,15 @@ fn check_name_lookup() {
     assert!(matches!(lookup(), NameLookup::StaleParent));
 }
 
+fn with_refused_handles(name: &str, work: impl FnOnce()) {
+    // Root needs to lose CAP_DAC_READ_SEARCH for the file handle probe.
+    support::run_test(
+        name,
+        &["setpriv", "--bounding-set=-dac_read_search", "--"],
+        work,
+    );
+}
+
 #[test]
 fn a_refused_unnamed_update_rewalks_to_find_the_moved_file() {
     let name = concat!(
@@ -337,7 +347,7 @@ fn a_refused_unnamed_update_rewalks_to_find_the_moved_file() {
         "::a_refused_unnamed_update_rewalks_to_find_the_moved_file"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || check_handle_recovery(RecoveryEvent::UnnamedUpdate));
+    with_refused_handles(name, || check_handle_recovery(RecoveryEvent::UnnamedUpdate));
 }
 
 #[test]
@@ -347,7 +357,7 @@ fn a_refused_hard_link_delete_rewalks_to_find_the_moved_link() {
         "::a_refused_hard_link_delete_rewalks_to_find_the_moved_link"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || {
+    with_refused_handles(name, || {
         check_handle_recovery(RecoveryEvent::HardLinkDelete);
     });
 }
@@ -359,7 +369,7 @@ fn a_refused_create_and_delete_batch_rewalks_to_find_the_new_link() {
         "::a_refused_create_and_delete_batch_rewalks_to_find_the_new_link"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || {
+    with_refused_handles(name, || {
         check_handle_recovery(RecoveryEvent::CreateAndDelete);
     });
 }
@@ -371,7 +381,7 @@ fn a_refused_delete_with_an_unnamed_update_needs_no_rewalk() {
         "::a_refused_delete_with_an_unnamed_update_needs_no_rewalk"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || {
+    with_refused_handles(name, || {
         check_handle_recovery(RecoveryEvent::DeleteWithUnnamedUpdate);
     });
 }
@@ -383,7 +393,7 @@ fn a_refused_delete_of_the_last_link_needs_no_rewalk() {
         "::a_refused_delete_of_the_last_link_needs_no_rewalk"
     );
     let (_, name) = name.split_once("::").expect("remove the crate name");
-    namespace_test::in_namespace(name, || {
+    with_refused_handles(name, || {
         check_handle_recovery(RecoveryEvent::LastLinkDelete);
     });
 }

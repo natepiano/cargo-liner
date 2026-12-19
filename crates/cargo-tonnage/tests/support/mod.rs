@@ -19,8 +19,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 mod namespace;
-pub(super) use namespace::kernel_predates_namespace_tmpfs_marks;
-pub(super) use namespace::user_mount_namespace;
+pub(super) use namespace::in_namespace;
 
 pub(super) const BINARY: &str = env!("CARGO_BIN_EXE_cargo-tonnage");
 pub(super) const TRACKED_DEPTH: u8 = 2;
@@ -181,19 +180,6 @@ pub(super) fn single_drive<'a>(report: &'a Value, root: &Path) -> &'a Value {
     drive
 }
 
-pub(super) fn can_unshare(test: &str) -> bool {
-    let probe = user_mount_namespace(&Command::new("true")).output();
-    if probe.as_ref().is_ok_and(|output| output.status.success()) {
-        return true;
-    }
-    let reason = match probe {
-        Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        Err(error) => error.to_string(),
-    };
-    eprintln!("Skip {test}. unshare -Urm failed. {reason}");
-    false
-}
-
 pub(super) fn traced(command: &Command, trace_path: &Path, options: &[&str]) -> Command {
     let mut trace = Command::new("strace");
     trace
@@ -204,9 +190,4 @@ pub(super) fn traced(command: &Command, trace_path: &Path, options: &[&str]) -> 
         .arg(command.get_program())
         .args(command.get_args());
     trace
-}
-
-pub(super) fn mark_permission_error(error: &str) -> bool {
-    error.starts_with("cannot mark the filesystem with fanotify:")
-        && error.contains(&io::Error::from_raw_os_error(libc::EPERM).to_string())
 }

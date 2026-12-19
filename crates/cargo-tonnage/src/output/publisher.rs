@@ -399,10 +399,12 @@ mod tests {
 
     #[test]
     fn a_due_measure_or_refresh_includes_a_queued_index_size() -> anyhow::Result<()> {
+        let started = Instant::now();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(SIZES_FILE_NAME);
-        let settle = Duration::from_secs(3);
-        let allowance = Duration::from_secs(1);
+        // Scale the deployment times by 1/20.
+        let settle = Duration::from_millis(150);
+        let allowance = Duration::from_millis(50);
         for reason in [ReportChange::Changed, ReportChange::Same] {
             let refresh = if reason == ReportChange::Changed {
                 REFRESH
@@ -442,7 +444,7 @@ mod tests {
                 .expect("set the previous write time");
             let mut schedule = WriteSchedule::new(settle, refresh, last_write);
             let batch_end = start + settle;
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_micros(12_500));
             queue(0, measure(2));
             assert_eq!(
                 publisher.receive_and_publish(&mut schedule, &updates),
@@ -457,7 +459,7 @@ mod tests {
             );
 
             assert!(
-                (Duration::from_secs(2)..settle)
+                (settle - allowance..settle)
                     .contains(&batch_end.saturating_duration_since(first_write))
             );
             let deadline = batch_end + settle + allowance;
@@ -486,6 +488,11 @@ mod tests {
                 2_u64 << 30
             );
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            started.elapsed()
+        );
         Ok(())
     }
 
