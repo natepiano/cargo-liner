@@ -1,4 +1,70 @@
 use super::*;
+use crate::FRAME_POLL_MILLIS;
+use crate::tiles::constants::CONTENT_CHANGE_TEST_SPARE_SPANS;
+use crate::tiles::constants::SUMMARY_DONOR_TEST_SPANS;
+use crate::tiles::constants::SUMMARY_STEP_TEST_OPTIONAL_HEIGHTS;
+use crate::tiles::constants::SUMMARY_STEP_TEST_PIECES;
+use crate::tiles::constants::SUMMARY_STEP_TEST_ROWS;
+use crate::tiles::constants::TILE_ANIMATION_MILLIS;
+
+/// A summary with complete two-row entries beside three cut commands.
+struct PairedEntrySummaryCells;
+
+impl TileCells<u32> for PairedEntrySummaryCells {
+    fn summary_title(&self) -> &'static str { LENDING_TEST_SUMMARY_TITLE }
+
+    fn demands(&self, _: &[(TileContent<u32>, u16)]) -> TileDemands<u32> {
+        TileDemands {
+            summary:       usize::from(SUMMARY_STEP_TEST_ROWS[0]),
+            summary_width: 0,
+            groups:        SUMMARY_STEP_TEST_ROWS
+                .iter()
+                .enumerate()
+                .skip(1)
+                .map(|(index, &rows)| TileDemand {
+                    id:   u32::try_from(index).unwrap_or(u32::MAX),
+                    rows: usize::from(rows),
+                })
+                .collect(),
+        }
+    }
+
+    fn rows_drawn(&self, content: &TileContent<u32>, area: Rect) -> u16 {
+        match content {
+            TileContent::Summary if area.height < SUMMARY_STEP_TEST_ROWS[0] => {
+                let header = area.height.min(SUMMARY_STEP_TEST_HEADER_ROWS);
+                header.saturating_add(
+                    area.height.saturating_sub(header) / SUMMARY_STEP_TEST_ENTRY_ROWS
+                        * SUMMARY_STEP_TEST_ENTRY_ROWS,
+                )
+            },
+            TileContent::Summary => SUMMARY_STEP_TEST_ROWS[0],
+            TileContent::Group(id) => SUMMARY_STEP_TEST_ROWS
+                .get(usize::try_from(*id).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or_default()
+                .min(area.height),
+            TileContent::Empty(_) => 0,
+        }
+    }
+
+    fn rows_kept(&self, content: &TileContent<u32>, area: Rect) -> u16 {
+        let drawn = self.rows_drawn(content, area);
+        if let TileContent::Group(id) = content
+            && SUMMARY_STEP_TEST_OPTIONAL_HEIGHTS
+                .get(usize::try_from(id.saturating_sub(1)).unwrap_or(usize::MAX))
+                == Some(&area.height)
+        {
+            drawn.saturating_sub(1)
+        } else {
+            drawn
+        }
+    }
+
+    fn draw(&self, buffer: &mut Buffer, content: &TileContent<u32>, inner: Rect, _: Color) {
+        draw_stub_rows(buffer, inner, self.rows_drawn(content, inner));
+    }
+}
 
 #[test]
 fn a_cell_lends_no_row_it_must_take_back_within_one_key() {
@@ -2016,4 +2082,311 @@ fn assert_empty_numbers_once_through(
 ) {
     let grid = title_motion(TITLE_AREA, before, after, growth);
     assert_empty_numbers_once(name, &grid, growth);
+}
+
+#[test]
+fn a_toast_width_summary_never_draws_compact_with_room_above_its_foot()
+-> Result<(), Box<dyn std::error::Error>> {
+    let area = Rect::new(0, 0, 64, 50);
+    let growth = TileGrowth {
+        initial_rows:  12,
+        fill:          TileFill::Redistribute,
+        widen_summary: false,
+    };
+    let before = Toast64MotionCells {
+        groups:       5,
+        summary_rows: 13,
+    };
+    let after = Toast64MotionCells {
+        groups:       6,
+        summary_rows: 18,
+    };
+    let mut grid = TileGrid::new();
+    grid.set_view(TileView::Cells);
+    grid.set_min_tile_width(40);
+    grid.set_min_tile_height(6);
+    let mut buffer = Buffer::empty(area);
+    draw_tile_grid(
+        &mut buffer,
+        &mut grid,
+        area,
+        growth,
+        TileGridContents::Shown,
+        &before,
+        ColorMode::Colored,
+    );
+    grid.settle_for_test();
+    grid.collapse_queued_changes_for_test();
+
+    let mut mates_hide_rows = false;
+    // Sample the runner's 8 ms FRAME_POLL_MILLIS stride across the default
+    // 720 ms TILE_ANIMATION_MILLIS motion, including its first and last frame.
+    let frame_stride = usize::try_from(FRAME_POLL_MILLIS)?;
+    let frame_progress = (0..TILE_ANIMATION_MILLIS)
+        .step_by(frame_stride)
+        .map(|elapsed| u32::try_from(elapsed * u64::from(PROGRESS_SCALE) / TILE_ANIMATION_MILLIS))
+        .chain([Ok(PROGRESS_SCALE)]);
+    for raw in frame_progress {
+        let raw = raw?;
+        let drawing = fixed_motion_drawing(&mut grid, &after, area, growth, raw);
+        let summary = drawing
+            .placements()
+            .find(|placement| placement.content == TileContent::Summary);
+        assert!(summary.is_some(), "the motion keeps the summary");
+        let Some(summary) = summary else {
+            continue;
+        };
+        mates_hide_rows |= drawing.placements().any(|placement| {
+            matches!(placement.content, TileContent::Group(_))
+                && content_area(placement.frame.inner()).height < 18
+        });
+        assert!(
+            placement_fits(&after, summary),
+            "summary leaves a row at {raw}"
+        );
+    }
+    assert!(mates_hide_rows, "the motion hides rows from a command cell");
+    Ok(())
+}
+
+#[test]
+fn a_summary_losing_content_during_a_key_gives_its_spare_rows_at_once() {
+    let mut cells = ChangingSummaryCells {
+        entries: CONTENT_CHANGE_TEST_ENTRIES[1].saturating_add(1),
+        groups:  CONTENT_CHANGE_TEST_GROUPS.saturating_add(1),
+    };
+    let mut grid = changing_summary_grid(cells, 0);
+    grid.record_settled_spans_for_test(&SUMMARY_DONOR_TEST_SPANS);
+    grid.apply(TileAction::Add, changing_summary_growth());
+    assert_motion_content_is_filled(&mut grid, cells, CONTENT_CHANGE_TEST_PROGRESS[0]);
+    cells.entries = CONTENT_CHANGE_TEST_ENTRIES[1];
+    let clock = grid.motion_timing_for_test();
+    let mut last = Vec::new();
+    for sample in 0..=SLIDING_TEST_INTERVALS {
+        let raw = sample * PROGRESS_SCALE / SLIDING_TEST_INTERVALS;
+        if raw < CONTENT_CHANGE_TEST_PROGRESS[0] {
+            continue;
+        }
+        let drawing = assert_motion_content_is_filled(&mut grid, cells, raw);
+        let endpoint = grid.drawing_at(
+            COLUMN_FOOT_TEST_AREA,
+            changing_summary_growth(),
+            PROGRESS_SCALE,
+        );
+        assert_no_givable_spare_row(&cells, &drawing, &endpoint, raw);
+        assert_eq!(clock, grid.motion_timing_for_test());
+        last = column_geometry(&drawing);
+    }
+    grid.finish_motion_for_test();
+    let settled = assert_motion_content_is_filled(&mut grid, cells, PROGRESS_SCALE);
+    assert_eq!(last, column_geometry(&settled));
+    assert_no_givable_spare_row(&cells, &settled, &settled, PROGRESS_SCALE);
+    assert!(!grid.tick());
+}
+
+#[test]
+fn a_key_claimed_by_a_waiting_command_brings_no_second_empty_piece() {
+    let mut cells = ChangingSummaryCells {
+        entries: CONTENT_CHANGE_TEST_ENTRIES[0],
+        groups:  1,
+    };
+    let growth = changing_summary_growth();
+    let area = COLUMN_FOOT_TEST_AREA;
+    let mut grid = changing_summary_grid(cells, 0);
+    cells.groups = cells.groups.saturating_add(1);
+    fixed_motion_drawing(
+        &mut grid,
+        &cells,
+        area,
+        growth,
+        CONTENT_CHANGE_TEST_PROGRESS[0],
+    );
+    cells.groups = cells.groups.saturating_add(1);
+    let widths = measurement_widths(&grid, area, growth, GridDisplay::Cells);
+    let mut demands = cells.demands(&widths);
+    add_readout_rows(&mut demands, &widths);
+    grid.sync(&demands, growth);
+    grid.apply(TileAction::Add, growth);
+    let clock = grid.motion_timing_for_test();
+    let mut last = Vec::new();
+    for sample in 0..=SLIDING_TEST_INTERVALS {
+        let raw = sample * PROGRESS_SCALE / SLIDING_TEST_INTERVALS;
+        let drawing = assert_motion_content_is_filled(&mut grid, cells, raw);
+        assert_eq!(clock, grid.motion_timing_for_test());
+        assert_drawing_tiles_bands(&drawing, raw);
+        last = column_geometry(&drawing);
+    }
+    grid.finish_motion_for_test();
+    let settled = assert_motion_content_is_filled(&mut grid, cells, PROGRESS_SCALE);
+    assert_eq!(last, column_geometry(&settled));
+    assert!(
+        !grid.tick(),
+        "a claimed key leaves no second opening behind it"
+    );
+    assert_eq!(
+        settled.placements().count(),
+        usize::try_from(cells.groups).unwrap_or_default() + 1
+    );
+}
+
+#[test]
+fn no_cell_cuts_a_row_while_a_mate_holds_a_spare_row_it_could_give() {
+    let mut cells = ChangingSummaryCells {
+        entries: CONTENT_CHANGE_TEST_ENTRIES[0],
+        groups:  CONTENT_CHANGE_TEST_GROUPS,
+    };
+    let mut grid = changing_summary_grid(cells, 0);
+    grid.record_settled_spans_for_test(&CONTENT_CHANGE_TEST_SPARE_SPANS);
+    grid.apply(TileAction::Add, changing_summary_growth());
+    cells.entries = CONTENT_CHANGE_TEST_ENTRIES[1];
+    for sample in 0..=SLIDING_TEST_INTERVALS {
+        let raw = sample * PROGRESS_SCALE / SLIDING_TEST_INTERVALS;
+        if raw >= CONTENT_CHANGE_TEST_PROGRESS[0] {
+            cells.entries = CONTENT_CHANGE_TEST_ENTRIES[1];
+        }
+        let drawing = assert_motion_content_is_filled(&mut grid, cells, raw);
+        let endpoint = grid.drawing_at(
+            COLUMN_FOOT_TEST_AREA,
+            changing_summary_growth(),
+            PROGRESS_SCALE,
+        );
+        assert_no_givable_spare_row(&cells, &drawing, &endpoint, raw);
+    }
+    grid.finish_motion_for_test();
+    for sample in 0..=SLIDING_TEST_INTERVALS {
+        let raw = sample * PROGRESS_SCALE / SLIDING_TEST_INTERVALS;
+        let drawing = assert_motion_content_is_filled(&mut grid, cells, raw);
+        let endpoint = grid.drawing_at(
+            COLUMN_FOOT_TEST_AREA,
+            changing_summary_growth(),
+            PROGRESS_SCALE,
+        );
+        assert_no_givable_spare_row(&cells, &drawing, &endpoint, raw);
+    }
+}
+
+#[test]
+fn an_arriving_cell_keeps_advancing_when_content_retargets_its_key() {
+    let mut cells = ChangingSummaryCells {
+        entries: CONTENT_CHANGE_TEST_ENTRIES[0],
+        groups:  CONTENT_CHANGE_TEST_GROUPS,
+    };
+    let mut grid = changing_summary_grid(cells, 0);
+    grid.apply(TileAction::Add, changing_summary_growth());
+    let mut spans = Vec::new();
+    for sample in 0..=SLIDING_TEST_INTERVALS {
+        let raw = sample * PROGRESS_SCALE / SLIDING_TEST_INTERVALS;
+        if raw >= CONTENT_CHANGE_TEST_PROGRESS[0] {
+            cells.entries = CONTENT_CHANGE_TEST_ENTRIES[1];
+        }
+        let drawing = assert_motion_content_is_filled(&mut grid, cells, raw);
+        if raw < PROGRESS_SCALE {
+            let span = drawing
+                .placements()
+                .find(|piece| matches!(piece.content, TileContent::Empty(_)))
+                .map_or(0, |piece| piece.frame.clip().height.saturating_sub(1));
+            if span > 0 && spans.last() != Some(&span) {
+                spans.push(span);
+            }
+        }
+    }
+    assert!(
+        spans.len() >= SLIDING_TEST_MIN_CHANGES,
+        "the arrival advances through filled heights: {spans:?}"
+    );
+    assert!(spans.windows(2).all(|pair| pair[0] < pair[1]));
+    grid.finish_motion_for_test();
+    assert!(!grid.tick(), "the arrival ends within the key's motion");
+}
+
+#[test]
+fn a_resize_ends_a_content_retarget_for_good() {
+    let mut cells = ChangingSummaryCells {
+        entries: CONTENT_CHANGE_TEST_ENTRIES[0],
+        groups:  CONTENT_CHANGE_TEST_GROUPS,
+    };
+    let growth = changing_summary_growth();
+    let mut grid = changing_summary_grid(cells, CONTENT_CHANGE_TEST_EMPTY_CELLS);
+    grid.record_settled_spans_for_test(&CONTENT_CHANGE_TEST_SOURCE_SPANS);
+    grid.apply(TileAction::Remove, growth);
+    for sample in 0..SLIDING_TEST_INTERVALS {
+        let raw = sample * PROGRESS_SCALE / SLIDING_TEST_INTERVALS;
+        if raw >= CONTENT_CHANGE_TEST_PROGRESS[2] {
+            cells.entries = CONTENT_CHANGE_TEST_ENTRIES[1];
+        }
+        assert_motion_content_is_filled(&mut grid, cells, raw);
+    }
+    let area = COLUMN_FOOT_TEST_AREA;
+    let resized = Rect {
+        width: TEST_TILE_WIDTH.saturating_mul(2),
+        ..area
+    };
+    grid.set_draw_layout(resized, growth);
+    fixed_motion_drawing(&mut grid, &cells, resized, growth, PROGRESS_SCALE);
+    assert!(!grid.tick());
+    grid.set_draw_layout(area, growth);
+    let returned = fixed_motion_drawing(&mut grid, &cells, area, growth, PROGRESS_SCALE);
+    let mut fresh = changing_summary_grid(cells, CONTENT_CHANGE_TEST_EMPTY_CELLS.saturating_sub(1));
+    let expected = fixed_motion_drawing(&mut fresh, &cells, area, growth, PROGRESS_SCALE);
+    for piece in expected
+        .placements()
+        .filter(|piece| !matches!(piece.content, TileContent::Empty(_)))
+    {
+        assert_eq!(
+            returned
+                .placements()
+                .find(|other| other.content == piece.content)
+                .map(|other| other.frame.clip()),
+            Some(piece.frame.clip())
+        );
+    }
+    assert!(!grid.tick());
+}
+
+#[test]
+fn no_piece_rests_on_a_row_it_cannot_fill_while_a_mate_cuts_content() {
+    let cells = PairedEntrySummaryCells;
+    let area = COLUMN_FOOT_TEST_AREA;
+    let growth = TileGrowth {
+        initial_rows:  SLIDING_TEST_INITIAL_ROWS,
+        fill:          TileFill::Redistribute,
+        widen_summary: false,
+    };
+    let mut grid = TileGrid::new();
+    grid.set_view(TileView::Cells);
+    grid.set_min_tile_width(TEST_TILE_WIDTH);
+    grid.set_min_tile_height(COLUMN_FOOT_TEST_MIN_HEIGHT);
+    fixed_motion_drawing(&mut grid, &cells, area, growth, PROGRESS_SCALE);
+    grid.settle_for_test();
+    for key in SUMMARY_STEP_TEST_ROWS.len()..SUMMARY_STEP_TEST_PIECES {
+        let before = fixed_motion_drawing(&mut grid, &cells, area, growth, PROGRESS_SCALE);
+        assert_no_unusable_row(&cells, &before, key, PROGRESS_SCALE);
+        grid.apply(TileAction::Add, growth);
+        fixed_motion_drawing(&mut grid, &cells, area, growth, 0);
+        let after = grid.drawing_at(area, growth, PROGRESS_SCALE);
+        let mut previous = before
+            .placements()
+            .map(|placement| (placement.content.clone(), placement.frame.clip().height))
+            .collect::<Vec<_>>();
+        let mut last_geometry = Vec::new();
+        for raw in (0..SLIDING_TEST_INTERVALS)
+            .map(|sample| sample * PROGRESS_SCALE / SLIDING_TEST_INTERVALS)
+            .chain([PROGRESS_SCALE.saturating_sub(1), PROGRESS_SCALE])
+        {
+            let drawing = fixed_motion_drawing(&mut grid, &cells, area, growth, raw);
+            assert_no_unusable_row(&cells, &drawing, key, raw);
+            assert_key_frame_keeps_height_rules(&cells, &before, &after, &drawing, &mut previous);
+            last_geometry = column_geometry(&drawing);
+        }
+        grid.finish_motion_for_test();
+        let settled = fixed_motion_drawing(&mut grid, &cells, area, growth, PROGRESS_SCALE);
+        assert_eq!(settled.pieces.len(), key.saturating_add(1));
+        assert_eq!(settled.column_bands.len(), 1);
+        assert_no_unusable_row(&cells, &settled, key, PROGRESS_SCALE);
+        assert_eq!(
+            last_geometry,
+            column_geometry(&settled),
+            "key {key} ends where it rests"
+        );
+    }
 }

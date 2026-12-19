@@ -620,6 +620,20 @@ pub(super) fn summary_reach(
     }
 }
 
+/// Whether a moving piece can show the row on which an empty cell is named.
+fn name_row_is_visible(frame: PaneFrame) -> bool {
+    let body = frame.inner();
+    let clip_body = frame_inner(frame.clip());
+    if body.is_empty() || clip_body.is_empty() {
+        return false;
+    }
+    let row = i64::from(body.top()) + i64::from(frame.shift());
+    body.left() < clip_body.right()
+        && clip_body.left() < body.right()
+        && row >= i64::from(clip_body.top())
+        && row < i64::from(clip_body.bottom())
+}
+
 /// Which of a crossing cell's adjacent pieces owns its name.
 ///
 /// [`wrapping_cell`] adds the leaving piece immediately before the
@@ -649,8 +663,8 @@ fn piece_name<Id>(index: usize, pieces: &[BandPiece<Id>], frames: &[PaneFrame]) 
     } else {
         return PieceName::Shown;
     };
-    let entering_draws = draw::name_row_is_visible(entering_frame)
-        || (!draw::name_row_is_visible(leaving_frame) && entering_frame.clip().height >= 2);
+    let entering_draws = name_row_is_visible(entering_frame)
+        || (!name_row_is_visible(leaving_frame) && entering_frame.clip().height >= 2);
     if entering == entering_draws {
         PieceName::Shown
     } else {
@@ -1332,5 +1346,211 @@ pub(super) fn piece_frame(motion: BandPieceMotion, rect: Rect, band: Rect) -> Pa
             let shift = edge.shift_to_clip(base, rect);
             PaneFrame::shifted(base, shift, rect)
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tiles::grid::tests::*;
+    use crate::tiles::grid::*;
+
+    /// Place one cell motion through the same shared-band path as a frame.
+    fn placed_motion(
+        before: &Grid,
+        after: &Grid,
+        transition: CellTransition,
+        progress: u32,
+        drawn: CellAppearance<u32>,
+    ) -> Vec<TilePlacement<u32>> {
+        let bands: Vec<Rect> = (0..before.columns.len().max(after.columns.len()))
+            .map(|column| column_band(before, after, column, progress))
+            .collect();
+        let mut pieces = Vec::new();
+        moving_cell(before, after, transition, progress, drawn, &mut pieces);
+        let summary_reach = summary_reach(before, after, &bands, progress);
+        place_band_pieces(
+            before,
+            after,
+            &bands,
+            summary_reach,
+            pieces,
+            &HeightSnap::Off,
+        )
+        .into_iter()
+        .map(|piece| piece.placement)
+        .collect()
+    }
+
+    /// The pile of lines a closing column used to leave behind. A cell
+    /// crossing columns was drawn in the columns as they stood before
+    /// the step, so while the grid re-divided itself around it the two
+    /// pieces sat across the cells that had already widened past them --
+    /// their borders standing inside another cell rather than on a
+    /// boundary. A wrapping piece shares its edges with whatever stays
+    /// put in the column it is in.
+    #[test]
+    fn a_wrapping_cell_shares_its_column_edges_with_the_cells_that_stay() {
+        let area = test_area();
+        let before = Grid::new(area, &even(7), add_new(3), &TileSettings::default());
+        let after = Grid::new(area, &even(6), add_new(3), &TileSettings::default());
+        assert_eq!(before.widths, vec![3, 3, 1]);
+        assert_eq!(after.widths, vec![3, 3], "the last column goes too");
+        let half = PROGRESS_SCALE / 2;
+
+        // Cell four leaves the head of column two for the foot of
+        // column one, while cell five stays in column two throughout.
+        let bands: Vec<Rect> = (0..before.columns.len().max(after.columns.len()))
+            .map(|column| column_band(&before, &after, column, half))
+            .collect();
+        let mut pieces = Vec::new();
+        moving_cell(
+            &before,
+            &after,
+            CellTransition::PresentAtBothEnds {
+                before_cell: 4,
+                after_cell:  3,
+            },
+            half,
+            drawn(),
+            &mut pieces,
+        );
+        moving_cell(
+            &before,
+            &after,
+            CellTransition::PresentAtBothEnds {
+                before_cell: 5,
+                after_cell:  4,
+            },
+            half,
+            drawn(),
+            &mut pieces,
+        );
+        let summary_reach = summary_reach(&before, &after, &bands, half);
+        let placed = place_band_pieces(
+            &before,
+            &after,
+            &bands,
+            summary_reach,
+            pieces,
+            &HeightSnap::Off,
+        );
+
+        let column = |placement: &TilePlacement<u32>| {
+            let rect = placement.frame.rect();
+            (rect.x, rect.width)
+        };
+        assert_eq!(
+            column(&placed[0].placement),
+            column(&placed[2].placement),
+            "the piece on its way out stands in the column as it is now"
+        );
+    }
+
+    /// A cell whose column goes with it is squeezed off the right edge
+    /// by the columns widening behind it, rather than left standing
+    /// where its column used to be.
+    #[test]
+    fn a_wrapping_cell_leaving_with_its_column_is_squeezed_off_the_edge() {
+        let area = test_area();
+        let before = Grid::new(area, &even(7), add_new(3), &TileSettings::default());
+        let after = Grid::new(area, &even(6), add_new(3), &TileSettings::default());
+        let half = PROGRESS_SCALE / 2;
+
+        let out = placed_motion(
+            &before,
+            &after,
+            CellTransition::PresentAtBothEnds {
+                before_cell: 7,
+                after_cell:  6,
+            },
+            half,
+            drawn(),
+        );
+
+        let leaving = out[0].frame.rect();
+        assert!(
+            leaving.width < before.column_rect(2).width,
+            "the column it stands in is being taken away"
+        );
+        assert_eq!(leaving.right(), area.right(), "against the right edge");
+        assert_eq!(out[0].frame.clip(), leaving, "and it is cut off there");
+    }
+
+    /// Closing the one cell a column holds takes the column with it, so
+    /// the cell is squeezed off the right edge by the columns widening
+    /// behind it -- one line sweeping sideways, not a second one
+    /// sliding down at the same time.
+    #[test]
+    fn a_cell_taking_its_column_with_it_closes_off_the_right_edge() {
+        let area = test_area();
+        let before = Grid::new(area, &even(7), add_new(3), &TileSettings::default());
+        let after = Grid::new(area, &even(6), add_new(3), &TileSettings::default());
+        assert_eq!(
+            before.widths,
+            vec![3, 3, 1],
+            "cell seven is a column of one"
+        );
+        let closed = column_band(&before, &after, 2, PROGRESS_SCALE);
+        assert_eq!(closed.width, 1, "only its outer line remains");
+        assert_eq!(closed.x, area.right() - 1, "on the last drawable column");
+        assert_eq!(
+            (closed.y, closed.height),
+            (area.y, area.height),
+            "and travels nowhere vertically"
+        );
+    }
+
+    /// Closing the last cell of a column the grid keeps drops it onto
+    /// that column's floor, which the cell above expands down onto.
+    #[test]
+    fn a_cell_leaving_a_column_that_stays_closes_onto_its_floor() {
+        let area = test_area();
+        let before = Grid::new(area, &even(6), redistribute(4), &TileSettings::default());
+        let after = Grid::new(area, &even(5), redistribute(4), &TileSettings::default());
+        assert_eq!(before.widths, vec![3, 3], "cell six sits under cell five");
+        let bands = column_bands(&before, &after, PROGRESS_SCALE);
+        let mut pieces = Vec::new();
+        for cell in 1..=5 {
+            moving_cell(
+                &before,
+                &after,
+                CellTransition::PresentAtBothEnds {
+                    before_cell: cell,
+                    after_cell:  cell,
+                },
+                PROGRESS_SCALE,
+                drawn(),
+                &mut pieces,
+            );
+        }
+        moving_cell(
+            &before,
+            &after,
+            CellTransition::Departing { before_cell: 6 },
+            PROGRESS_SCALE,
+            drawn(),
+            &mut pieces,
+        );
+        let summary_reach = summary_reach(&before, &after, &bands, PROGRESS_SCALE);
+        let closed = place_band_pieces(
+            &before,
+            &after,
+            &bands,
+            summary_reach,
+            pieces,
+            &HeightSnap::Off,
+        )
+        .last()
+        .map_or_default(|piece| piece.placement.frame.clip());
+        assert_eq!(closed.height, 1, "only its edge remains");
+        assert_eq!(
+            closed.y,
+            after.column_rect(1).bottom() - 1,
+            "against the column floor"
+        );
+        assert_eq!(
+            (closed.x, closed.width),
+            (after.column_rect(1).x, after.column_rect(1).width)
+        );
     }
 }

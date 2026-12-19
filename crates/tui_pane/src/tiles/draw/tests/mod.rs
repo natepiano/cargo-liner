@@ -11,6 +11,7 @@ use crate::TileAction;
 use crate::TileDemand;
 use crate::TileFill;
 use crate::TileView;
+use crate::pane_background;
 use crate::tiles::constants::COLUMN_FOOT_TEST_AREA;
 use crate::tiles::constants::COLUMN_FOOT_TEST_GROUP_COUNT;
 use crate::tiles::constants::COLUMN_FOOT_TEST_KEY_SUMMARY_ROWS;
@@ -37,6 +38,7 @@ use crate::tiles::constants::LENDING_TEST_SUMMARY_TITLE;
 use crate::tiles::constants::LENDING_TEST_WHOLE_GROUP;
 use crate::tiles::constants::MIN_TILE_HEIGHT;
 use crate::tiles::constants::PROGRESS_SCALE;
+use crate::tiles::constants::SETTLED_SPARE_TEST_HEIGHTS;
 use crate::tiles::constants::SLIDING_TEST_INITIAL_ROWS;
 use crate::tiles::constants::SLIDING_TEST_INTERVALS;
 use crate::tiles::constants::SLIDING_TEST_MIN_CHANGES;
@@ -54,7 +56,7 @@ pub(super) const GROUP_TITLE_GLYPHS: &[u8] =
 
 pub(super) const MOTION_SNAPSHOTS: u32 = 24;
 
-pub(super) const TITLE_AREA: Rect = Rect::new(0, 0, 200, 50);
+pub(in crate::tiles) const TITLE_AREA: Rect = Rect::new(0, 0, 200, 50);
 
 pub(super) const TEST_TILE_WIDTH: u16 = 40;
 
@@ -64,7 +66,7 @@ pub(super) const STAYING_GROWTH: TileGrowth = TileGrowth {
     widen_summary: false,
 };
 
-pub(super) struct StubCells {
+pub(in crate::tiles) struct StubCells {
     pub(super) summary_foot:  SummaryFoot,
     pub(super) demands:       TileDemands<u32>,
     pub(super) row_counts:    Vec<StubRowCount>,
@@ -77,7 +79,7 @@ pub(super) struct StubRowCount {
 }
 
 impl StubCells {
-    pub(super) fn new(groups: impl IntoIterator<Item = u32>) -> Self {
+    pub(in crate::tiles) fn new(groups: impl IntoIterator<Item = u32>) -> Self {
         Self::demanding(1, groups.into_iter().map(|id| (id, 1)))
     }
 
@@ -1101,4 +1103,87 @@ impl TileCells<u32> for SegmentedTitleCells {
     }
 
     fn draw(&self, _: &mut Buffer, _: &TileContent<u32>, _: Rect, _: Color) {}
+}
+
+pub(super) fn ground_only_row_fixture() -> (Buffer, TileDrawing<u32>) {
+    crate::set_transparent_background(false);
+    let area = Rect::new(0, 0, 12, 9);
+    let drawing = TileDrawing {
+        pieces:       vec![
+            tile_piece(
+                TileContent::Group(7),
+                PaneFrame::new(Rect::new(0, 0, 12, 3)),
+                PieceName::Shown,
+            ),
+            tile_piece(
+                TileContent::Group(8),
+                PaneFrame::new(Rect::new(0, 6, 12, 3)),
+                PieceName::Shown,
+            ),
+        ],
+        column_bands: vec![area],
+    };
+    let ground = screen_ground().unwrap_or(Color::Reset);
+    assert_ne!(ground, Color::Reset, "the opaque screen has a ground");
+    let pane = pane_background(false);
+    let mut buffer = Buffer::empty(area);
+    buffer.set_style(area, Style::default().bg(ground));
+    let target = 4;
+    for y in frame_inner(area).top()..frame_inner(area).bottom() {
+        if y != target {
+            buffer[(area.left() + 1, y)].set_bg(pane);
+        }
+    }
+    buffer[(area.left() + 2, target)].set_symbol("x");
+
+    (buffer, drawing)
+}
+
+#[test]
+fn a_settled_spare_row_check_rejects_a_donor_beside_a_cutting_mate() {
+    let cells = ChangingSummaryCells {
+        entries: CONTENT_CHANGE_TEST_ENTRIES[0],
+        groups:  CONTENT_CHANGE_TEST_GROUPS,
+    };
+    let [donor_height, recipient_height] = SETTLED_SPARE_TEST_HEIGHTS;
+    let area = COLUMN_FOOT_TEST_AREA;
+    let drawing = TileDrawing {
+        pieces:       vec![
+            tile_piece(
+                TileContent::Group(1),
+                PaneFrame::new(Rect {
+                    height: donor_height,
+                    ..area
+                }),
+                PieceName::Shown,
+            ),
+            tile_piece(
+                TileContent::Group(2),
+                PaneFrame::new(Rect {
+                    y: donor_height - 1,
+                    height: recipient_height,
+                    ..area
+                }),
+                PieceName::Shown,
+            ),
+        ],
+        column_bands: vec![area],
+    };
+    let rejected = std::panic::catch_unwind(|| {
+        assert_no_givable_spare_row(&cells, &drawing, &drawing, PROGRESS_SCALE);
+    });
+    assert!(
+        rejected.is_err(),
+        "settled spare rows receive no take-back exemption"
+    );
+}
+
+#[test]
+fn content_glyphs_do_not_cover_ground_only_rows() {
+    let (buffer, drawing) = ground_only_row_fixture();
+    let failure = bare_band_row_failure(&buffer, &drawing, "fixture", 0);
+    assert!(
+        failure.is_some_and(|failure| failure.contains("row 4")),
+        "the content glyph must not hide the ground-only row"
+    );
 }

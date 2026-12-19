@@ -1,5 +1,6 @@
 use super::Debug;
 use super::GridDisplay;
+use super::PaneFrame;
 use super::Rect;
 use super::TileCells;
 use super::TileContent;
@@ -9,9 +10,15 @@ use super::TileGrid;
 use super::TileGridContents;
 use super::TileGrowth;
 use super::frame_inner;
-use super::has_visible_body_row;
 use super::rows_readout_height;
 use crate::tiles::grid::ColumnPreparation;
+
+pub(super) struct PreparedGrid<Id> {
+    pub(super) drawing: TileDrawing<Id>,
+    pub(super) widths:  Vec<(TileContent<Id>, u16)>,
+    pub(super) demands: TileDemands<Id>,
+}
+
 /// The grid keeps its next layout ready while an expanded cell covers it.
 pub(in crate::tiles) fn prepare_covered_grid<Id: Clone + Eq + Debug>(
     grid: &mut TileGrid<Id>,
@@ -31,12 +38,6 @@ pub(in crate::tiles) fn prepare_covered_grid<Id: Clone + Eq + Debug>(
         .map(|piece| piece.placement.frame.clip())
         .collect();
     grid.record_painted_body(prepared.drawing, TileGridContents::Shown, frames);
-}
-
-pub(super) struct PreparedGrid<Id> {
-    pub(super) drawing: TileDrawing<Id>,
-    pub(super) widths:  Vec<(TileContent<Id>, u16)>,
-    pub(super) demands: TileDemands<Id>,
 }
 
 pub(super) fn prepare_grid<Id: Clone + Eq + Debug>(
@@ -105,26 +106,6 @@ pub(super) fn measurement_widths<Id: Clone + Eq + Debug>(
     }
 }
 
-/// Row demands and the widths used to measure them for one tile frame.
-pub(in crate::tiles) struct TileMeasurements<'a, Id> {
-    pub(in crate::tiles) demands: &'a TileDemands<Id>,
-    pub(in crate::tiles) widths:  &'a [(TileContent<Id>, u16)],
-}
-
-impl<Id: Clone + Eq + Debug> TileMeasurements<'_, Id> {
-    pub(super) fn rows(&self, content: &TileContent<Id>) -> usize {
-        match content {
-            TileContent::Summary => self.demands.summary,
-            TileContent::Group(id) => self.demands.rows_for(id),
-            TileContent::Empty(_) => 0,
-        }
-    }
-
-    pub(super) fn width(&self, content: &TileContent<Id>) -> u16 {
-        measured_width(self.widths, content)
-    }
-}
-
 /// Add the readout's row to what every cell asks for.
 ///
 /// Each cell gets it at the width its contents were measured at, and
@@ -149,7 +130,10 @@ pub(in crate::tiles) fn add_readout_rows<Id: Clone + Eq>(
 /// The width `content` was measured at: its own entry in `widths`, or
 /// the narrowest cell on screen for a group that has no cell yet, which
 /// is the width it will have once the grid has opened one for it.
-fn measured_width<Id: Eq>(widths: &[(TileContent<Id>, u16)], content: &TileContent<Id>) -> u16 {
+pub(super) fn measured_width<Id: Eq>(
+    widths: &[(TileContent<Id>, u16)],
+    content: &TileContent<Id>,
+) -> u16 {
     widths
         .iter()
         .find(|(measured, _)| measured == content)
@@ -163,4 +147,20 @@ fn measured_width<Id: Eq>(widths: &[(TileContent<Id>, u16)], content: &TileConte
             },
             |&(_, width)| width,
         )
+}
+
+/// Whether a placement has a pane-interior row visible between its
+/// clip's frame rows.
+pub(in crate::tiles) fn has_visible_body_row(frame: PaneFrame) -> bool {
+    let body = frame.inner();
+    let clip_body = frame_inner(frame.clip());
+    if body.is_empty() || clip_body.is_empty() {
+        return false;
+    }
+    let shares_columns = body.left() < clip_body.right() && clip_body.left() < body.right();
+    let shifted_top = i64::from(body.top()) + i64::from(frame.shift());
+    let shifted_bottom = i64::from(body.bottom()) + i64::from(frame.shift());
+    shares_columns
+        && shifted_top < i64::from(clip_body.bottom())
+        && shifted_bottom > i64::from(clip_body.top())
 }

@@ -708,3 +708,267 @@ pub(super) const fn below(column: Rect, summary: Rect) -> Rect {
         ..column
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ratatui::layout::Margin;
+
+    use crate::tiles::constants::LARGE_CONTENT_TEST_CELLS;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_HEIGHT;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_INITIAL_ROWS;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_ROW_STEP;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_ROWS;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_WIDTHS;
+    use crate::tiles::constants::MIN_TILE_HEIGHT;
+    use crate::tiles::grid::tests::*;
+    use crate::tiles::grid::*;
+
+    #[test]
+    fn a_column_at_the_exact_floor_draws_no_piece_under_it() {
+        let floor = MIN_TILE_HEIGHT.saturating_mul(2);
+        let settings = TileSettings {
+            min_tile_height: NonZeroU16::MIN.saturating_add(floor - 1),
+            ..TileSettings::default()
+        };
+        for pieces in [2_u16, 3] {
+            for extra in [0, 1] {
+                let area = Rect::new(
+                    0,
+                    0,
+                    TEST_WIDTH,
+                    shared_run(pieces, floor).saturating_add(extra),
+                );
+                let grid = Grid::new(
+                    area,
+                    &even(usize::from(pieces)),
+                    add_new(usize::from(pieces)),
+                    &settings,
+                );
+                for cell in TABLE_CELL..TABLE_CELL + usize::from(pieces) {
+                    let rect = grid.cell(cell).expect("the column holds each piece");
+                    assert!(
+                        rect.height >= floor,
+                        "{pieces} pieces with {extra} extra rows gave cell {cell} {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_widened_summary_leaves_no_piece_under_the_floor() {
+        let floor = MIN_TILE_HEIGHT.saturating_mul(2);
+        let settings = TileSettings {
+            min_tile_height: NonZeroU16::MIN.saturating_add(floor - 1),
+            ..TileSettings::default()
+        };
+        let area = Rect::new(0, 0, TEST_WIDTH, shared_run(2, floor).saturating_mul(2));
+        let held = HeldCellLayout {
+            summary_span: 2,
+            ..even(4)
+        };
+        let grid = Grid::new(area, &held, widening(3), &settings);
+
+        assert_eq!(grid.span, 2);
+        for cell in TABLE_CELL..TABLE_CELL + held.rows.len() {
+            let rect = grid.cell(cell).expect("the widened grid holds each piece");
+            assert!(
+                rect.height >= floor,
+                "cell {cell} is under the floor: {rect:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn summary_redistribution_checks_the_remaining_resident_band() {
+        let settings = TileSettings {
+            min_tile_width: 40,
+            min_tile_height: NonZeroU16::MIN.saturating_add(6 - 1),
+            summary_row_allocation: SummaryRowAllocation::BeforeTiles,
+            ..TileSettings::default()
+        };
+        let held = HeldCellLayout {
+            rows: row_demands(&[40; 16]),
+            summary_span: 2,
+            ..even(16)
+        };
+        for (height, fits_summary) in [(47, false), (83, true)] {
+            let area = Rect::new(0, 0, 80, height);
+            let plan = match column_layout(16, 1, redistribute(4), area, &settings) {
+                ColumnPlan::Columns(plan) => plan.for_summary(area, &held, &settings),
+                unavailable => unavailable,
+            };
+            assert_eq!(matches!(plan, ColumnPlan::Columns(_)), fits_summary);
+            if fits_summary {
+                let grid = Grid::new(area, &held, redistribute(4), &settings);
+                assert_eq!(grid.span, 2);
+                assert_eq!(grid.resolved.panes.len(), 16);
+                assert!(grid.resolved.panes.iter().all(|pane| pane.area.height >= 6));
+            }
+        }
+    }
+
+    /// The summary asks for the fewest columns whose interior holds its
+    /// widest line, and for all of them when none does.
+    #[test]
+    fn the_summary_asks_for_the_fewest_columns_that_hold_its_width() {
+        let own = frame_inner(share_borders(
+            Rect::new(0, 0, TEST_WIDTH / 2, TEST_HEIGHT),
+            test_area(),
+        ))
+        .width;
+        assert_eq!(summary_span(test_area(), 2, 0), 1);
+        assert_eq!(summary_span(test_area(), 2, own), 1);
+        assert_eq!(summary_span(test_area(), 2, own + 1), 2);
+        assert_eq!(summary_span(test_area(), 2, u16::MAX), 2);
+        assert_eq!(summary_span(test_area(), 1, u16::MAX), 1);
+    }
+
+    /// Widened, the summary keeps the height its own column gives it and
+    /// the next column's cells divide what is left below it.
+    #[test]
+    fn a_widened_summary_keeps_its_height_and_the_next_column_starts_below_it() {
+        let settings = TileSettings::default();
+        let narrow = Grid::new(test_area(), &even(4), widening(3), &settings);
+        let held = HeldCellLayout {
+            summary_span: 2,
+            ..even(4)
+        };
+        let wide = Grid::new(test_area(), &held, widening(3), &settings);
+        let cell = |grid: &Grid, index: usize| {
+            grid.cell(index)
+                .expect("a four-cell grid holds cells one to three")
+        };
+        let was = cell(&narrow, TABLE_CELL);
+        let summary = cell(&wide, TABLE_CELL);
+        let under = cell(&wide, TABLE_CELL + 1);
+        let beside = cell(&wide, TABLE_CELL + 2);
+        assert_eq!(wide.span, 2);
+        assert_eq!((summary.y, summary.height), (was.y, was.height));
+        assert_eq!((summary.x, summary.right()), (0, TEST_WIDTH));
+        assert_eq!(
+            beside.y, under.y,
+            "the next column starts where the summary ends"
+        );
+        assert_eq!(beside.x, wide.column_rect(1).x);
+    }
+
+    /// A column whose cells would not fit below the summary stops it,
+    /// the same as the right edge does.
+    #[test]
+    fn a_column_with_no_room_below_the_summary_stops_it() {
+        let settings = TileSettings::default();
+        let mut held = HeldCellLayout {
+            summary_span: 2,
+            ..even(4)
+        };
+        assert_eq!(columns(4, widening(3)), vec![2, 2]);
+        assert_eq!(
+            Grid::new(test_area(), &held, widening(3), &settings).span,
+            2
+        );
+        held.rows[0] = row_demand(TEST_HEIGHT);
+        assert_eq!(
+            Grid::new(test_area(), &held, widening(3), &settings).span,
+            1
+        );
+    }
+
+    /// Divided by demand or evenly, the cells still tile their area
+    /// exactly.
+    #[test]
+    fn a_column_divided_by_demand_covers_its_area_the_way_an_even_one_does() {
+        let mut covered = blank_tally();
+        let mut interiors = blank_tally();
+        let share = usize::from(TEST_HEIGHT / 4);
+        let rows = vec![
+            demanded_rows(share * 2),
+            0,
+            demanded_rows(share + 1),
+            0,
+            demanded_rows(share * 2),
+        ];
+        let held = HeldCellLayout {
+            rows:          row_demands(&rows),
+            focused:       FocusLocation::Cell(2 + TABLE_CELL),
+            summary_span:  1,
+            summary_depth: 1,
+        };
+        let grid = Grid::new(
+            test_area(),
+            &held,
+            redistribute(4),
+            &TileSettings::default(),
+        );
+        for index in 1..=held.rows.len() {
+            let rect = grid.cell(index).expect("cell is in the grid");
+            paint(&mut covered, rect);
+            paint(&mut interiors, rect.inner(Margin::new(1, 1)));
+        }
+        assert!(
+            covered.iter().all(|hits| *hits >= 1),
+            "the division leaves a gap"
+        );
+        assert!(
+            interiors.iter().all(|hits| *hits <= 1),
+            "the division draws two cells into the same place"
+        );
+    }
+
+    /// A second column starts on the same screen column the first one
+    /// ends on. That single shared line is what the grid is drawn from.
+    #[test]
+    fn a_column_starts_where_the_one_before_it_ends() {
+        let grid = Grid::new(
+            test_area(),
+            &even(5),
+            redistribute(4),
+            &TileSettings::default(),
+        );
+        let first = grid.cell(1).expect("cell is in the grid");
+        let second = grid.cell(5).expect("cell is in the grid");
+        assert_eq!(first.right() - 1, second.left());
+    }
+
+    #[test]
+    fn a_large_cell_column_measures_each_allocation_once() {
+        for width in LARGE_CONTENT_TEST_WIDTHS {
+            for rows in LARGE_CONTENT_TEST_ROWS {
+                let area = Rect::new(0, 0, width, LARGE_CONTENT_TEST_HEIGHT);
+                let held = HeldCellLayout {
+                    rows:          row_demands(&[rows; LARGE_CONTENT_TEST_CELLS]),
+                    focused:       FocusLocation::Departing,
+                    summary_span:  1,
+                    summary_depth: 1,
+                };
+                let mut queries = Vec::new();
+                let grid = Grid::with_row_use(
+                    area,
+                    &held,
+                    add_new(LARGE_CONTENT_TEST_INITIAL_ROWS),
+                    &TileSettings::default(),
+                    &mut |index, area, purpose| {
+                        let retained = matches!(purpose, RowUsePurpose::RetainContent);
+                        let key = (index, area.width, area.height, retained);
+                        assert!(
+                            !queries.contains(&key),
+                            "repeated column allocation: {key:?}"
+                        );
+                        queries.push(key);
+                        if index == 0 {
+                            area.height.min(rows) / LARGE_CONTENT_TEST_ROW_STEP
+                                * LARGE_CONTENT_TEST_ROW_STEP
+                        } else {
+                            area.height.min(1)
+                        }
+                    },
+                );
+                assert_eq!(grid.resolved.panes.len(), held.rows.len());
+                assert!(
+                    (0..held.rows.len())
+                        .all(|index| queries.iter().any(|(known, ..)| *known == index))
+                );
+            }
+        }
+    }
+}
