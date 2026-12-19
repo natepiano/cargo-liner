@@ -34,6 +34,16 @@ use super::session_connection;
 use super::session_connection::SessionBus;
 use crate::backdrop::desktop::Frame;
 
+/// Why an output was selected for a terminal window.
+pub(super) enum OutputSelection<'a> {
+    /// The output contains the window's centre.
+    Containing(&'a Output),
+    /// An off-screen window uses the output with the nearest centre.
+    Nearest(&'a Output),
+    /// The successfully read layout has no active output.
+    NoActiveOutputs,
+}
+
 /// One enabled `KScreen` output.
 #[derive(Clone, Debug)]
 pub(super) struct Output {
@@ -57,11 +67,22 @@ impl Output {
     }
 }
 
-/// The portion of `kscreen-doctor -j` used by the capture backend.
+/// An integer `KScreen` coordinate.
 #[derive(Deserialize)]
-struct KScreenDocument {
-    /// Every connected and disconnected output known to `KScreen`.
-    outputs: Vec<KScreenOutput>,
+struct KScreenPoint {
+    /// Horizontal coordinate.
+    x: i32,
+    /// Vertical coordinate.
+    y: i32,
+}
+
+/// A physical `KScreen` extent.
+#[derive(Deserialize)]
+struct KScreenSize {
+    /// Height in pixels.
+    height: u32,
+    /// Width in pixels.
+    width:  u32,
 }
 
 /// Geometry and state for one `KScreen` output.
@@ -81,22 +102,11 @@ struct KScreenOutput {
     size:      KScreenSize,
 }
 
-/// An integer `KScreen` coordinate.
+/// The portion of `kscreen-doctor -j` used by the capture backend.
 #[derive(Deserialize)]
-struct KScreenPoint {
-    /// Horizontal coordinate.
-    x: i32,
-    /// Vertical coordinate.
-    y: i32,
-}
-
-/// A physical `KScreen` extent.
-#[derive(Deserialize)]
-struct KScreenSize {
-    /// Height in pixels.
-    height: u32,
-    /// Width in pixels.
-    width:  u32,
+struct KScreenDocument {
+    /// Every connected and disconnected output known to `KScreen`.
+    outputs: Vec<KScreenOutput>,
 }
 
 /// The most recent topology read, preserving a valid desktop with no active outputs.
@@ -106,6 +116,14 @@ pub(super) enum TopologyRead {
     Read(Vec<Output>),
     /// The layout could not be obtained or decoded.
     Unreadable,
+}
+
+/// A layout notification or loss of continuity in the backend subscription.
+enum TopologyNotification {
+    /// `KScreen` published a new configuration.
+    Changed,
+    /// The bus or `KScreen` owner ended its subscription lifetime.
+    Interrupted,
 }
 
 /// The lifetime of the process-wide display layout and its notification subscription.
@@ -288,14 +306,6 @@ fn follow_topology(
     Ok(())
 }
 
-/// A layout notification or loss of continuity in the backend subscription.
-enum TopologyNotification {
-    /// `KScreen` published a new configuration.
-    Changed,
-    /// The bus or `KScreen` owner ended its subscription lifetime.
-    Interrupted,
-}
-
 /// Publish a newly read layout without holding the state lock during subprocess execution.
 fn refresh_topology(
     topology: &Mutex<DisplayTopology>,
@@ -369,16 +379,6 @@ pub(super) fn under(outputs: &[Output], frame: Frame) -> OutputSelection<'_> {
         .map_or(OutputSelection::NoActiveOutputs, OutputSelection::Nearest)
 }
 
-/// Why an output was selected for a terminal window.
-pub(super) enum OutputSelection<'a> {
-    /// The output contains the window's centre.
-    Containing(&'a Output),
-    /// An off-screen window uses the output with the nearest centre.
-    Nearest(&'a Output),
-    /// The successfully read layout has no active output.
-    NoActiveOutputs,
-}
-
 /// Whether an output contains a logical coordinate.
 fn holds(output: &Output, point: (f64, f64)) -> bool {
     let size = output.logical_size();
@@ -402,19 +402,12 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
-
-    /// A high-density output beginning at the desktop origin.
-    const OUTPUT: Output = Output {
-        origin:       (0.0, 0.0),
-        screen_index: 0,
-        size:         (3840, 2160),
-        scale:        2.0,
-    };
+    use crate::backdrop::desktop::platform::linux::constants::DISPLAY_TEST_OUTPUT;
 
     #[test]
     fn output_containment_uses_logical_dimensions() {
-        assert!(holds(&OUTPUT, (1919.0, 1079.0)));
-        assert!(!holds(&OUTPUT, (1920.0, 1080.0)));
+        assert!(holds(&DISPLAY_TEST_OUTPUT, (1919.0, 1079.0)));
+        assert!(!holds(&DISPLAY_TEST_OUTPUT, (1920.0, 1080.0)));
     }
 
     #[test]
@@ -424,7 +417,7 @@ mod tests {
         assert!(matches!(topology.snapshot(), TopologyRead::Unreadable));
         topology.refresh(|| {
             reads.set(reads.get() + 1);
-            TopologyRead::Read(vec![OUTPUT])
+            TopologyRead::Read(vec![DISPLAY_TEST_OUTPUT])
         });
         for _ in 0..60 {
             assert!(
@@ -441,7 +434,7 @@ mod tests {
         let mut topology = DisplayTopology::Unread;
         let read = || {
             reads.set(reads.get() + 1);
-            TopologyRead::Read(vec![OUTPUT])
+            TopologyRead::Read(vec![DISPLAY_TEST_OUTPUT])
         };
         topology.refresh(read);
         topology.refresh(|| {
@@ -466,12 +459,12 @@ mod tests {
             topology,
             DisplayTopology::Recovering(TopologyRead::Unreadable)
         ));
-        topology.refresh(|| TopologyRead::Read(vec![OUTPUT]));
+        topology.refresh(|| TopologyRead::Read(vec![DISPLAY_TEST_OUTPUT]));
         topology.interrupted();
         assert!(matches!(topology.snapshot(), TopologyRead::Read(outputs) if outputs.len() == 1));
         topology.refresh(|| TopologyRead::Unreadable);
         assert!(matches!(topology.snapshot(), TopologyRead::Unreadable));
-        topology.refresh(|| TopologyRead::Read(vec![OUTPUT]));
+        topology.refresh(|| TopologyRead::Read(vec![DISPLAY_TEST_OUTPUT]));
         assert!(matches!(topology, DisplayTopology::Watching(_)));
     }
 
@@ -504,11 +497,11 @@ mod tests {
     #[test]
     fn off_screen_window_selects_nearest_output() {
         let outputs = [
-            OUTPUT,
+            DISPLAY_TEST_OUTPUT,
             Output {
                 origin: (1920.0, 0.0),
                 screen_index: 1,
-                ..OUTPUT
+                ..DISPLAY_TEST_OUTPUT
             },
         ];
         let selection = under(
@@ -538,16 +531,16 @@ mod tests {
         let read = || {
             reads.set(reads.get() + 1);
             let output = match reads.get() {
-                1 => OUTPUT,
+                1 => DISPLAY_TEST_OUTPUT,
                 2 => Output {
                     origin: (1920.0, -1080.0),
                     size: (2560, 1440),
-                    ..OUTPUT
+                    ..DISPLAY_TEST_OUTPUT
                 },
                 _ => Output {
                     origin: (-1280.0, 720.0),
                     size: (1280, 720),
-                    ..OUTPUT
+                    ..DISPLAY_TEST_OUTPUT
                 },
             };
             TopologyRead::Read(vec![output])
@@ -640,7 +633,7 @@ mod tests {
                         ));
                         follow_topology(&topology, [TopologyNotification::Interrupted], || {
                             reads.set(reads.get() + 1);
-                            TopologyRead::Read(vec![OUTPUT])
+                            TopologyRead::Read(vec![DISPLAY_TEST_OUTPUT])
                         })
                     },
                     _ => {
@@ -652,7 +645,7 @@ mod tests {
                             reads.set(reads.get() + 1);
                             TopologyRead::Read(vec![Output {
                                 size: (1280, 720),
-                                ..OUTPUT
+                                ..DISPLAY_TEST_OUTPUT
                             }])
                         })
                     },

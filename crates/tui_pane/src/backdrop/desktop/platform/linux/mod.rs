@@ -23,6 +23,7 @@ mod wallpaper;
 mod window;
 
 pub(in crate::backdrop::desktop) use self::capture::capture;
+pub use self::compose::KWinEvaluationFailure;
 pub use self::compose::kwin_evaluate;
 use crate::backdrop::desktop::Frame;
 use crate::backdrop::desktop::TerminalWindowSearchOutcome;

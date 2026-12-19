@@ -5,6 +5,7 @@ use super::display::OutputSelection;
 use super::display::TopologyRead;
 use super::held_composite;
 use super::window;
+use super::window::ClosestWindowMatch;
 use super::window::ListedWindow;
 use crate::backdrop::desktop::CaptureAttemptResult;
 use crate::backdrop::desktop::CaptureAttemptSequence;
@@ -40,9 +41,10 @@ pub(in crate::backdrop::desktop) fn capture(
         capture_window_target,
         &terminal_window_candidates,
         |window| window.handle,
-        || {
-            window::closest_size_match(&terminal_window_candidates.windows, &outputs, metrics)
-                .ok_or(CaptureFailure::TerminalWindowNotFound)
+        || match window::closest_size_match(&terminal_window_candidates.windows, &outputs, metrics)
+        {
+            ClosestWindowMatch::Matched(window) => Ok(window),
+            ClosestWindowMatch::NoCandidates => Err(CaptureFailure::TerminalWindowNotFound),
         },
     );
     let Ok((chosen, method)) = selected else {

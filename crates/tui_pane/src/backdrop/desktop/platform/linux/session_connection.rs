@@ -12,14 +12,6 @@ use super::constants::DESKTOP_RETRY_INTERVAL;
 static SESSION_CONNECTION: Mutex<SessionConnection<Connection>> =
     Mutex::new(SessionConnection::Unconnected);
 
-/// Access to the held session connection, cloned without opening another socket.
-pub(super) enum SessionBus<C = Connection> {
-    /// The bus is available for a desktop query.
-    Connected(C),
-    /// No usable connection exists yet, or the previously held connection closed.
-    Unavailable(ConnectionFailure),
-}
-
 /// Why the desktop session bus cannot be accessed.
 #[derive(Clone, Debug)]
 pub(super) enum ConnectionFailure {
@@ -29,6 +21,24 @@ pub(super) enum ConnectionFailure {
     Disconnected(String),
     /// Another worker panicked while accessing the connection state.
     StatePoisoned,
+}
+
+impl Display for ConnectionFailure {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NeverConnected(error) => write!(formatter, "session bus unavailable: {error}"),
+            Self::Disconnected(error) => write!(formatter, "session bus disconnected: {error}"),
+            Self::StatePoisoned => formatter.write_str("session connection state poisoned"),
+        }
+    }
+}
+
+/// Access to the held session connection, cloned without opening another socket.
+pub(super) enum SessionBus<C = Connection> {
+    /// The bus is available for a desktop query.
+    Connected(C),
+    /// No usable connection exists yet, or the previously held connection closed.
+    Unavailable(ConnectionFailure),
 }
 
 /// Lifetime and retry deadline of the shared desktop session connection.
@@ -85,16 +95,6 @@ impl<C: Clone> SessionConnection<C> {
                 };
                 SessionBus::Unavailable(failure)
             },
-        }
-    }
-}
-
-impl Display for ConnectionFailure {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NeverConnected(error) => write!(formatter, "session bus unavailable: {error}"),
-            Self::Disconnected(error) => write!(formatter, "session bus disconnected: {error}"),
-            Self::StatePoisoned => formatter.write_str("session connection state poisoned"),
         }
     }
 }

@@ -48,6 +48,42 @@ static TERMINAL_WINDOWS: LazyLock<Mutex<TerminalWindowInventory>> =
 /// Prevent overlapping temporary `KWin` scripts from colliding inside `kdotool`.
 static KDO_TOOL_ACCESS: Mutex<()> = Mutex::new(());
 
+/// Whether the window class names this process's terminal emulator.
+#[derive(Clone, Copy)]
+enum TerminalClass {
+    /// The class contains the terminal program name, ignoring ASCII case.
+    Matching,
+    /// A marker may identify this window even when its class is unknown or different.
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowHandleAllocationFailure {
+    HandleSpaceExhausted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum WindowUuidFailure {
+    InventoryPoisoned,
+    UnknownHandle,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowPropertyFailure {
+    Missing,
+    WrongType,
+}
+
+enum RegisteredWindowUuid {
+    UnknownHandle,
+    Known(String),
+}
+
+pub(super) enum ClosestWindowMatch<'a> {
+    NoCandidates,
+    Matched(&'a ListedWindow),
+}
+
 /// One terminal window returned by `KWin`.
 pub(super) struct ListedWindow {
     /// Process-local numeric handle used by the cross-platform monitor.
@@ -89,18 +125,28 @@ struct WindowRegistry {
 
 impl WindowRegistry {
     /// Return the existing handle for `uuid` or allocate the next one.
-    fn register(&mut self, uuid: String) -> Option<u32> {
+    fn register(&mut self, uuid: String) -> Result<u32, WindowHandleAllocationFailure> {
         if let Some(handle) = self.by_uuid.get(&uuid) {
-            return Some(*handle);
+            return Ok(*handle);
         }
-        let handle = u32::try_from(self.by_uuid.len().checked_add(1)?).ok()?;
+        let handle = self
+            .by_uuid
+            .len()
+            .checked_add(1)
+            .and_then(|next| u32::try_from(next).ok())
+            .ok_or(WindowHandleAllocationFailure::HandleSpaceExhausted)?;
         self.by_uuid.insert(uuid.clone(), handle);
         self.by_handle.insert(handle, uuid);
-        Some(handle)
+        Ok(handle)
     }
 
     /// Resolve a process-local handle back to `KWin`'s UUID.
-    fn uuid(&self, handle: u32) -> Option<String> { self.by_handle.get(&handle).cloned() }
+    fn uuid(&self, handle: u32) -> RegisteredWindowUuid {
+        self.by_handle.get(&handle).cloned().map_or(
+            RegisteredWindowUuid::UnknownHandle,
+            RegisteredWindowUuid::Known,
+        )
+    }
 }
 
 /// Why terminal-window discovery could not complete.
@@ -110,15 +156,6 @@ enum WindowSearchFailure {
     AccessPoisoned,
     /// The bounded command failed or expired.
     Command(DesktopReadFailure),
-}
-
-/// Whether the window class names this process's terminal emulator.
-#[derive(Clone, Copy)]
-enum TerminalClass {
-    /// The class contains the terminal program name, ignoring ASCII case.
-    Matching,
-    /// A marker may identify this window even when its class is unknown or different.
-    Other,
 }
 
 /// Terminal membership retained for a UUID until the window stops answering.
@@ -288,7 +325,7 @@ impl TerminalWindowInventory {
                 return false;
             };
             *classification = TerminalClassification::Known(window.terminal_class);
-            if let Some(handle) = self.registry.register(window.uuid) {
+            if let Ok(handle) = self.registry.register(window.uuid) {
                 windows.push(ListedWindow {
                     handle,
                     frame: window.frame,
@@ -311,7 +348,7 @@ impl TerminalWindowInventory {
         handle: u32,
         source: &mut impl TerminalWindowSource,
     ) -> WindowQuery {
-        let Some(uuid) = self.registry.uuid(handle) else {
+        let RegisteredWindowUuid::Known(uuid) = self.registry.uuid(handle) else {
             return WindowQuery::Unavailable;
         };
         let window = source.query(&uuid);
@@ -337,9 +374,7 @@ struct KWin;
 impl TerminalWindowSource for KWin {
     fn search(&mut self) -> Result<Vec<String>, WindowSearchFailure> { search_uuids() }
 
-    fn query(&mut self, uuid: &str) -> WindowQuery {
-        query_window(uuid).map_or(WindowQuery::Unavailable, WindowQuery::Answered)
-    }
+    fn query(&mut self, uuid: &str) -> WindowQuery { query_window(uuid) }
 }
 
 /// The same inventory serves captures and all identification passes.
@@ -365,7 +400,7 @@ pub(super) fn closest_size_match<'a>(
     windows: &[&'a ListedWindow],
     outputs: &[Output],
     metrics: Metrics,
-) -> Option<&'a ListedWindow> {
+) -> ClosestWindowMatch<'a> {
     let score = |window: &ListedWindow| {
         let scale = match display::under(outputs, window.frame) {
             OutputSelection::Containing(output) | OutputSelection::Nearest(output) => output.scale,
@@ -381,6 +416,10 @@ pub(super) fn closest_size_match<'a>(
         .iter()
         .min_by(|left, right| score(left).total_cmp(&score(right)))
         .copied()
+        .map_or(
+            ClosestWindowMatch::NoCandidates,
+            ClosestWindowMatch::Matched,
+        )
 }
 
 /// How far one frame axis is from containing the corresponding text axis.
@@ -406,8 +445,14 @@ pub(super) fn frame(handle: u32) -> Option<Frame> {
 }
 
 /// `KWin`'s own identifier for a previously registered window handle.
-pub(super) fn uuid_of(handle: u32) -> Option<String> {
-    TERMINAL_WINDOWS.lock().ok()?.registry.uuid(handle)
+pub(super) fn uuid_of(handle: u32) -> Result<String, WindowUuidFailure> {
+    let inventory = TERMINAL_WINDOWS
+        .lock()
+        .map_err(|_| WindowUuidFailure::InventoryPoisoned)?;
+    match inventory.registry.uuid(handle) {
+        RegisteredWindowUuid::Known(uuid) => Ok(uuid),
+        RegisteredWindowUuid::UnknownHandle => Err(WindowUuidFailure::UnknownHandle),
+    }
 }
 
 /// Titles of every current terminal window.
@@ -491,36 +536,37 @@ const fn search_arguments() -> [&'static str; 5] {
 }
 
 /// Read `KWin`'s current facts for one UUID.
-fn query_window(uuid: &str) -> Option<WindowInfo> {
+fn query_window(uuid: &str) -> WindowQuery {
     let connection = match session_connection::session_connection() {
         SessionBus::Connected(connection) => connection,
         SessionBus::Unavailable(failure) => {
             tracing::debug!(%failure, "desktop query has no session bus");
-            return None;
+            return WindowQuery::Unavailable;
         },
     };
-    let proxy = Proxy::new(&connection, KWIN_SERVICE, KWIN_PATH, KWIN_INTERFACE).ok()?;
-    let properties: HashMap<String, OwnedValue> = proxy.call("getWindowInfo", &uuid).ok()?;
-    if properties.is_empty() {
-        return None;
-    }
-    Some(WindowInfo {
+    let Ok(proxy) = Proxy::new(&connection, KWIN_SERVICE, KWIN_PATH, KWIN_INTERFACE) else {
+        return WindowQuery::Unavailable;
+    };
+    let Ok(properties): Result<HashMap<String, OwnedValue>, _> = proxy.call("getWindowInfo", &uuid)
+    else {
+        return WindowQuery::Unavailable;
+    };
+    let [Ok(x), Ok(y), Ok(width), Ok(height)] =
+        ["x", "y", "width", "height"].map(|key| property_f64(&properties, key))
+    else {
+        return WindowQuery::Unavailable;
+    };
+    WindowQuery::Answered(WindowInfo {
         frame:          Frame {
-            origin: (
-                property_f64(&properties, "x")?,
-                property_f64(&properties, "y")?,
-            ),
-            size:   (
-                property_f64(&properties, "width")?,
-                property_f64(&properties, "height")?,
-            ),
+            origin: (x, y),
+            size:   (width, height),
         },
         title:          property_text(&properties, "caption")
             .map_or(WindowTitle::Withheld, WindowTitle::Reported),
-        uuid:           property_text(&properties, "uuid").unwrap_or_else(|| uuid.to_owned()),
+        uuid:           property_text(&properties, "uuid").unwrap_or_else(|_| uuid.to_owned()),
         terminal_class: terminal_class(
             env::var(TERM_PROGRAM_ENV).as_deref(),
-            property_text(&properties, "resourceClass").as_deref(),
+            property_text(&properties, "resourceClass").ok().as_deref(),
         ),
     })
 }
@@ -541,18 +587,24 @@ fn terminal_class(program: Result<&str, &VarError>, class: Option<&str>) -> Term
 }
 
 /// Read a string property from `KWin`'s variant map.
-fn property_text(properties: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
-    <&str>::try_from(properties.get(key)?)
-        .ok()
+fn property_text(
+    properties: &HashMap<String, OwnedValue>,
+    key: &str,
+) -> Result<String, WindowPropertyFailure> {
+    <&str>::try_from(properties.get(key).ok_or(WindowPropertyFailure::Missing)?)
+        .map_err(|_| WindowPropertyFailure::WrongType)
         .map(str::to_owned)
 }
 
 /// Read a floating-point geometry property from `KWin`'s variant map.
-fn property_f64(properties: &HashMap<String, OwnedValue>, key: &str) -> Option<f64> {
-    let value = properties.get(key)?;
+fn property_f64(
+    properties: &HashMap<String, OwnedValue>,
+    key: &str,
+) -> Result<f64, WindowPropertyFailure> {
+    let value = properties.get(key).ok_or(WindowPropertyFailure::Missing)?;
     f64::try_from(value)
-        .ok()
-        .or_else(|| i32::try_from(value).ok().map(f64::from))
+        .or_else(|_| i32::try_from(value).map(f64::from))
+        .map_err(|_| WindowPropertyFailure::WrongType)
 }
 
 #[cfg(test)]
@@ -1193,6 +1245,7 @@ mod tests {
         let mut registry = WindowRegistry::default();
         let first = registry.register("{one}".to_owned());
         let second = registry.register("{one}".to_owned());
+        assert_eq!(first, Ok(1));
         assert_eq!(first, second);
     }
 }

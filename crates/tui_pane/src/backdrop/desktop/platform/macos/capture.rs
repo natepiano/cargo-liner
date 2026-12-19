@@ -1,15 +1,16 @@
 use objc2_core_graphics::CGPreflightScreenCaptureAccess;
 
-use super::constants::ALPHA;
-use super::constants::BLUE;
-use super::constants::BYTES_PER_PIXEL;
-use super::constants::GREEN;
-use super::constants::RED;
+use super::constants::CAPTURE_ALPHA;
+use super::constants::CAPTURE_BLUE;
+use super::constants::CAPTURE_BYTES_PER_PIXEL;
+use super::constants::CAPTURE_GREEN;
+use super::constants::CAPTURE_RED;
 use super::display;
 use super::display::Display;
 use super::stream;
 use super::window;
 use super::window::Listed;
+use super::window::TerminalWindowSizeMatch;
 use crate::backdrop::desktop::CaptureAttemptResult;
 use crate::backdrop::desktop::CaptureAttemptSequence;
 use crate::backdrop::desktop::CaptureAttemptWindowSelection;
@@ -67,13 +68,13 @@ pub(in crate::backdrop::desktop) fn capture(
         capture_window_target,
         &terminal_window_candidates,
         |window: &Listed| window.number,
-        || {
-            window::frontmost_window(
-                &terminal_window_candidates.windows,
-                &displays,
-                metrics.text_area,
-            )
-            .ok_or(CaptureFailure::TerminalWindowNotFound)
+        || match window::frontmost_window(
+            &terminal_window_candidates.windows,
+            &displays,
+            metrics.text_area,
+        ) {
+            TerminalWindowSizeMatch::NoCandidates => Err(CaptureFailure::TerminalWindowNotFound),
+            TerminalWindowSizeMatch::Matched(window) => Ok(window),
         },
     );
     let Ok((chosen, method)) = selected else {
@@ -178,7 +179,7 @@ fn points_to_u32(value: f64) -> Option<u32> {
 
 /// Convert padded BGRA rows from CoreGraphics into tightly packed RGBA pixels.
 fn bgra_rows_to_rgba(bytes: &[u8], width: usize, height: usize, stride: usize) -> Option<Vec<u8>> {
-    let row_bytes = width.checked_mul(BYTES_PER_PIXEL)?;
+    let row_bytes = width.checked_mul(CAPTURE_BYTES_PER_PIXEL)?;
     let required_bytes = height.checked_mul(stride)?;
     let capacity = height.checked_mul(row_bytes)?;
     if stride < row_bytes || bytes.len() < required_bytes {
@@ -189,8 +190,17 @@ fn bgra_rows_to_rgba(bytes: &[u8], width: usize, height: usize, stride: usize) -
     for row in 0..height {
         let start = row.checked_mul(stride)?;
         let end = start.checked_add(row_bytes)?;
-        for pixel in bytes.get(start..end)?.as_chunks::<BYTES_PER_PIXEL>().0 {
-            rgba.extend_from_slice(&[pixel[BLUE], pixel[GREEN], pixel[RED], pixel[ALPHA]]);
+        for pixel in bytes
+            .get(start..end)?
+            .as_chunks::<CAPTURE_BYTES_PER_PIXEL>()
+            .0
+        {
+            rgba.extend_from_slice(&[
+                pixel[CAPTURE_BLUE],
+                pixel[CAPTURE_GREEN],
+                pixel[CAPTURE_RED],
+                pixel[CAPTURE_ALPHA],
+            ]);
         }
     }
     Some(rgba)

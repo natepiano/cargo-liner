@@ -196,6 +196,8 @@ pub use backdrop::CaptureWindowSelectionMethod;
 pub use backdrop::CompletedCaptureAttemptDiagnostic;
 #[cfg(feature = "backdrop")]
 pub use backdrop::DriftingText;
+#[cfg(all(feature = "backdrop", target_os = "linux"))]
+pub use backdrop::KWinEvaluationFailure;
 #[cfg(feature = "backdrop")]
 pub use backdrop::LastSuccessfulCaptureWindowId;
 #[cfg(feature = "backdrop")]

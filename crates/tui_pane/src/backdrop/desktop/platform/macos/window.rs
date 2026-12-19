@@ -110,6 +110,26 @@ pub(super) trait TerminalProgramWindowCandidate {
     fn names(&self) -> Vec<String>;
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WindowDescriptionFailure {
+    IndexOutsideList,
+    MissingField,
+    WrongType,
+    InvalidNumber,
+    InvalidBounds,
+    Unnumbered,
+}
+
+enum WindowApplicationName {
+    Unreported,
+    Reported(String),
+}
+
+pub(super) enum TerminalWindowSizeMatch<'a> {
+    NoCandidates,
+    Matched(&'a Listed),
+}
+
 /// One window of a `CGWindowList` answer, read out of the
 /// dictionary describing it.
 pub(super) struct Listed {
@@ -119,7 +139,7 @@ pub(super) struct Listed {
     /// means the dictionary named no owner to match to a process.
     pub(super) owner:  TerminalWindowOwner,
     /// The name that application answers to, folded.
-    name:              Option<String>,
+    application_name:  WindowApplicationName,
     /// What it is titled. [`window_at`] is the path that does not need
     /// the window server to report a title.
     title:             WindowTitle,
@@ -147,31 +167,30 @@ impl Listed {
             return Vec::new();
         };
         (0..list.count())
-            .filter_map(|index| Self::read(entry(&list, index)?))
+            .filter_map(|index| entry(&list, index).and_then(Self::read).ok())
             .collect()
     }
 
-    /// One window, out of the dictionary describing it.
-    ///
-    /// [`None`] where the window server named no number for it or
-    /// would not say where it stands, since neither the search nor
-    /// the caller has any use for a window it cannot name or place.
-    /// Everything else is optional here because it is optional
-    /// there.
-    fn read(described: &CFDictionary) -> Option<Self> {
+    /// Decode a window description. Both callers need the number and bounds to identify and locate
+    /// the window. The window server can omit the other fields.
+    fn read(described: &CFDictionary) -> Result<Self, WindowDescriptionFailure> {
         let DescribedWindowNumber::Numbered { window_id } = number(described) else {
-            return None;
+            return Err(WindowDescriptionFailure::Unnumbered);
         };
-        Some(Self {
-            number: window_id,
-            owner:  integer(described, Key::Owner).map_or(TerminalWindowOwner::Unnamed, |pid| {
-                TerminalWindowOwner::Application { pid }
-            }),
-            name:   text(described, Key::OwnerName).map(|name| folded(&name)),
-            title:  text(described, Key::Title)
+        Ok(Self {
+            number:           window_id,
+            owner:            integer(described, Key::Owner)
+                .map_or(TerminalWindowOwner::Unnamed, |pid| {
+                    TerminalWindowOwner::Application { pid }
+                }),
+            application_name: text(described, Key::OwnerName)
+                .map_or(WindowApplicationName::Unreported, |name| {
+                    WindowApplicationName::Reported(folded(&name))
+                }),
+            title:            text(described, Key::Title)
                 .map_or(WindowTitle::Withheld, WindowTitle::Reported),
-            bounds: bounds(described)?,
-            layer:  integer(described, Key::Layer).unwrap_or_default(),
+            bounds:           bounds(described)?,
+            layer:            integer(described, Key::Layer).unwrap_or_default(),
         })
     }
 }
@@ -183,7 +202,12 @@ impl TerminalWindowCandidate for Listed {
 }
 
 impl TerminalProgramWindowCandidate for Listed {
-    fn names(&self) -> Vec<String> { self.name.clone().into_iter().collect() }
+    fn names(&self) -> Vec<String> {
+        match &self.application_name {
+            WindowApplicationName::Unreported => Vec::new(),
+            WindowApplicationName::Reported(name) => vec![name.clone()],
+        }
+    }
 }
 
 /// See [`crate::backdrop::desktop::window_titles`].
@@ -259,9 +283,9 @@ fn away(frame: CoreGraphicsRect, origin: (f64, f64)) -> f64 {
 /// given up by asking the cheaper of them.
 pub(in crate::backdrop::desktop) fn window_frame(window: u32) -> Option<Frame> {
     let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionIncludingWindow, window)?;
-    // `entry(&list, 0)` returns `None` if the window has been closed since the capture.
-    let described = entry(&list, 0)?;
-    let rect = bounds(described)?;
+    // If the window closed after capture, `entry` returns an error.
+    let described = entry(&list, 0).ok()?;
+    let rect = bounds(described).ok()?;
     Some(Frame {
         origin: (rect.origin.x, rect.origin.y),
         size:   (rect.size.width, rect.size.height),
@@ -283,9 +307,9 @@ pub(in crate::backdrop::desktop) fn window_frame(window: u32) -> Option<Frame> {
               accessors hand back untyped pointers, and the caller \
               carries the invariant above in their place"
 )]
-fn entry(list: &CFArray, index: isize) -> Option<&CFDictionary> {
+fn entry(list: &CFArray, index: isize) -> Result<&CFDictionary, WindowDescriptionFailure> {
     if !(0..list.count()).contains(&index) {
-        return None;
+        return Err(WindowDescriptionFailure::IndexOutsideList);
     }
     // SAFETY: `list.value_at_index(index)` is undefined outside the
     // array's own index space, and the check above is what holds
@@ -302,15 +326,18 @@ fn entry(list: &CFArray, index: isize) -> Option<&CFDictionary> {
     // is alive, and the borrow handed back is tied to `list` by
     // lifetime elision, so nothing can read it after the array has
     // gone.
-    let value = unsafe { value.cast::<CFType>().as_ref() }?;
+    let value =
+        unsafe { value.cast::<CFType>().as_ref() }.ok_or(WindowDescriptionFailure::MissingField)?;
     // That `value` is a dictionary in particular is asked rather
     // than assumed: `downcast_ref` compares `CFGetTypeID` and hands
     // back `None` for anything else.
-    value.downcast_ref::<CFDictionary>()
+    value
+        .downcast_ref::<CFDictionary>()
+        .ok_or(WindowDescriptionFailure::WrongType)
 }
 
-/// What a window's dictionary holds under `key`, or [`None`] where
-/// it holds nothing under it.
+/// What a window's dictionary holds under `key`, or [`WindowDescriptionFailure::MissingField`]
+/// where it holds nothing under it.
 ///
 /// A window server that will not answer a question leaves the entry
 /// out rather than emptying it, so this is missing far more often
@@ -327,7 +354,7 @@ fn entry(list: &CFArray, index: isize) -> Option<&CFDictionary> {
               accessors hand back untyped pointers, and the caller \
               carries the invariant above in their place"
 )]
-fn value(described: &CFDictionary, key: Key) -> Option<&CFType> {
+fn value(described: &CFDictionary, key: Key) -> Result<&CFType, WindowDescriptionFailure> {
     let key = std::ptr::from_ref(key.name()).cast::<c_void>();
     // SAFETY: `described.value(key)` wants a valid key pointer,
     // which is what `key` was just made from a live constant, and a
@@ -339,7 +366,7 @@ fn value(described: &CFDictionary, key: Key) -> Option<&CFType> {
     // function's invariant, so a non-null pointer to one points at a
     // live `CFType`, and `as_ref` answers `None` for the null.
     // `described` holds a reference to it and outlives this call.
-    unsafe { value.cast::<CFType>().as_ref() }
+    unsafe { value.cast::<CFType>().as_ref() }.ok_or(WindowDescriptionFailure::MissingField)
 }
 
 /// A whole number out of a window's dictionary.
@@ -349,17 +376,20 @@ fn value(described: &CFDictionary, key: Key) -> Option<&CFType> {
 /// `None` for anything else, so a window server answering something
 /// other than what it documents costs a missing field and not a
 /// misread one.
-fn integer(described: &CFDictionary, key: Key) -> Option<i32> {
-    value(described, key)?.downcast_ref::<CFNumber>()?.as_i32()
+fn integer(described: &CFDictionary, key: Key) -> Result<i32, WindowDescriptionFailure> {
+    value(described, key)?
+        .downcast_ref::<CFNumber>()
+        .ok_or(WindowDescriptionFailure::WrongType)?
+        .as_i32()
+        .ok_or(WindowDescriptionFailure::InvalidNumber)
 }
 
 /// A string out of a window's dictionary.
-fn text(described: &CFDictionary, key: Key) -> Option<String> {
-    Some(
-        value(described, key)?
-            .downcast_ref::<CFString>()?
-            .to_string(),
-    )
+fn text(described: &CFDictionary, key: Key) -> Result<String, WindowDescriptionFailure> {
+    Ok(value(described, key)?
+        .downcast_ref::<CFString>()
+        .ok_or(WindowDescriptionFailure::WrongType)?
+        .to_string())
 }
 
 /// A window's own number, out of the dictionary describing it, where
@@ -373,7 +403,9 @@ fn number(described: &CFDictionary) -> DescribedWindowNumber {
     // `number` reads a `u32` window number that CoreGraphics reports as a
     // signed one.
     integer(described, Key::Number)
-        .and_then(|number| u32::try_from(number).ok())
+        .and_then(|number| {
+            u32::try_from(number).map_err(|_| WindowDescriptionFailure::InvalidNumber)
+        })
         .map_or(DescribedWindowNumber::Unnumbered, |window_id| {
             DescribedWindowNumber::Numbered { window_id }
         })
@@ -391,12 +423,14 @@ fn number(described: &CFDictionary) -> DescribedWindowNumber {
               binding: it writes through an out pointer, which the \
               caller supplies and the SAFETY comment below covers"
 )]
-fn bounds(described: &CFDictionary) -> Option<CoreGraphicsRect> {
+fn bounds(described: &CFDictionary) -> Result<CoreGraphicsRect, WindowDescriptionFailure> {
     // `Key::Bounds` is documented to be a rect in dictionary form, and asked rather
     // than assumed, because the call below is undefined on something
     // that is not a dictionary at all. Given one that is but does
     // not describe a rect, it answers false and writes nothing.
-    let value = value(described, Key::Bounds)?.downcast_ref::<CFDictionary>()?;
+    let value = value(described, Key::Bounds)?
+        .downcast_ref::<CFDictionary>()
+        .ok_or(WindowDescriptionFailure::WrongType)?;
     let mut rect = CoreGraphicsRect::default();
     // SAFETY: the `rect` out pointer is to a live, aligned, already
     // initialised `CGRect` in this frame, so it stays valid to write
@@ -404,6 +438,7 @@ fn bounds(described: &CFDictionary) -> Option<CoreGraphicsRect> {
     // dictionary is the one type-checked just above.
     unsafe { CGRectMakeWithDictionaryRepresentation(Some(value), std::ptr::from_mut(&mut rect)) }
         .then_some(rect)
+        .ok_or(WindowDescriptionFailure::InvalidBounds)
 }
 
 /// Every on-screen window belonging to this process or one of its
@@ -517,7 +552,7 @@ pub(super) fn frontmost_window<'a>(
     windows: &'a [&'a Listed],
     displays: &[Display],
     text_pixels: (u16, u16),
-) -> Option<&'a Listed> {
+) -> TerminalWindowSizeMatch<'a> {
     // `score` compares each `Listed` candidate against the `backing_scale` of the display it
     // stands on rather than one scale for all of them, since a
     // machine with a Retina panel and an external monitor is
@@ -531,6 +566,10 @@ pub(super) fn frontmost_window<'a>(
         .iter()
         .min_by(|left, right| score(left).total_cmp(&score(right)))
         .copied()
+        .map_or(
+            TerminalWindowSizeMatch::NoCandidates,
+            TerminalWindowSizeMatch::Matched,
+        )
 }
 
 /// How far a window's frame is from holding a text area of
@@ -596,40 +635,44 @@ fn ancestor_pids() -> HashSet<i32> {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
-    /// The three names iTerm2 answers to, as
-    /// [`named_emulator_windows`](super::named_emulator_windows)
-    /// meets them: `TERM_PROGRAM`, the application's own name, and
-    /// its bundle identifier.
-    const TERM_PROGRAM: &str = "iTerm.app";
-    /// What `SCRunningApplication` calls iTerm2.
-    const APPLICATION: &str = "iTerm2";
-    /// iTerm2's bundle identifier.
-    const BUNDLE: &str = "com.googlecode.iterm2";
+    use crate::backdrop::desktop::platform::macos::constants::CAPTURE_APPLICATION;
+    use crate::backdrop::desktop::platform::macos::constants::CAPTURE_BUNDLE;
+    use crate::backdrop::desktop::platform::macos::constants::CAPTURE_TERM_PROGRAM;
 
     #[test]
     fn folding_keeps_an_extension_that_is_left_on() {
-        assert_eq!(super::folded(TERM_PROGRAM), "itermapp");
+        assert_eq!(super::folded(CAPTURE_TERM_PROGRAM), "itermapp");
     }
 
     #[test]
     fn folding_a_stripped_term_program_gives_the_bare_name() {
-        let stripped = TERM_PROGRAM.strip_suffix(".app").expect("names a bundle");
+        let stripped = CAPTURE_TERM_PROGRAM
+            .strip_suffix(".app")
+            .expect("names a bundle");
         assert_eq!(super::folded(stripped), "iterm");
     }
 
     #[test]
     fn an_extension_left_on_agrees_with_neither_name() {
-        let wanted = super::folded(TERM_PROGRAM);
-        assert!(!super::names_agree(&wanted, &super::folded(APPLICATION)));
-        assert!(!super::names_agree(&wanted, &super::folded(BUNDLE)));
+        let wanted = super::folded(CAPTURE_TERM_PROGRAM);
+        assert!(!super::names_agree(
+            &wanted,
+            &super::folded(CAPTURE_APPLICATION)
+        ));
+        assert!(!super::names_agree(&wanted, &super::folded(CAPTURE_BUNDLE)));
     }
 
     #[test]
     fn a_stripped_term_program_agrees_with_both_names() {
-        let stripped = TERM_PROGRAM.strip_suffix(".app").expect("names a bundle");
+        let stripped = CAPTURE_TERM_PROGRAM
+            .strip_suffix(".app")
+            .expect("names a bundle");
         let wanted = super::folded(stripped);
-        assert!(super::names_agree(&wanted, &super::folded(APPLICATION)));
-        assert!(super::names_agree(&wanted, &super::folded(BUNDLE)));
+        assert!(super::names_agree(
+            &wanted,
+            &super::folded(CAPTURE_APPLICATION)
+        ));
+        assert!(super::names_agree(&wanted, &super::folded(CAPTURE_BUNDLE)));
     }
 
     #[test]
