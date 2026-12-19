@@ -579,6 +579,7 @@ mod cost_tests {
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
+    use crate::gate;
     use crate::git::RepositorySnapshot;
     use crate::hook::pre_tool_use;
     use crate::ids::CoordinationRunId;
@@ -968,6 +969,62 @@ mod cost_tests {
             matches!(event.operation, JournalOperation::OverlapRefused { .. })
         }));
         Ok(())
+    }
+
+    #[test]
+    fn prepared_gate_reads_each_registration_once_and_keeps_both_dirty_paths()
+    -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::prepared_gate_reads_each_registration_once_and_keeps_both_dirty_paths",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                let root = fixture.root();
+                let answer = edit_check(root, UNRESERVED_PATH)?;
+                assert_eq!(answer.exit_code(), BerthExit::Clear);
+                fixture.commit_holder()?;
+                fs::write(fixture.foreign.join(HELD_PATH), "inside the update\n")?;
+                fs::write(root.join(UNRESERVED_PATH), "outside the update\n")?;
+                let previous = RepositorySnapshot::discover(root)?
+                    .head_object_id()?
+                    .clone();
+                let proposed = RepositorySnapshot::discover(&fixture.foreign)?
+                    .head_object_id()?
+                    .clone();
+                let transaction = gate::parse_reference_transaction(
+                    gate::ReferenceTransactionPhase::Prepared,
+                    &format!("{previous} {proposed} refs/heads/main\n"),
+                )?;
+                let before = ledger::WorktreeContext::registered_path_reads();
+                let results = gate::evaluate_reference_transaction(
+                    root,
+                    gate::IssuingCheckout::Reported(root),
+                    &transaction,
+                    &"refs/heads/main".parse()?,
+                )?;
+                let reads = ledger::WorktreeContext::registered_path_reads() - before;
+                assert_eq!(results.len(), 1);
+                assert!(matches!(
+                    results[0].decision,
+                    gate::GateDecision::Clear { .. }
+                ));
+                let holders = Ledger::open(root)?.read_validated_live_reservations()??;
+                assert_eq!(holders.len(), 2);
+                let foreign = fixture.holder_reservation_id()?;
+                for holder in &holders {
+                    let key = holder
+                        .merge_extent()
+                        .last_observed_key()
+                        .ok_or("missing merge evidence")?;
+                    if holder.id() == foreign {
+                        assert_eq!(key.working_tree.tracked_paths, [HELD_PATH.parse()?]);
+                    } else {
+                        assert_eq!(key.working_tree.untracked_paths, [UNRESERVED_PATH.parse()?]);
+                    }
+                }
+                assert_eq!(reads, holders.len());
+                Ok(())
+            },
+        )
     }
 
     #[test]

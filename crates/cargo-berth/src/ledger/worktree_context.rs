@@ -7,6 +7,10 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use uuid::Uuid;
 
@@ -64,6 +68,15 @@ impl FromIterator<PathBuf> for DiscoveryCeilings {
         ceilings.extend(paths.filter(|path| path.is_absolute()));
         Self(ceilings)
     }
+}
+
+#[cfg(test)]
+static REGISTERED_PATH_READS: AtomicUsize = AtomicUsize::new(0);
+
+fn registered_path_type(path: &Path) -> Option<fs::FileType> {
+    #[cfg(test)]
+    REGISTERED_PATH_READS.fetch_add(1, Ordering::Relaxed);
+    fs::metadata(path).ok().map(|metadata| metadata.file_type())
 }
 
 fn is_git_directory(directory: &Path) -> bool {
@@ -166,6 +179,9 @@ impl WorktreeContext {
         Err(LedgerError::RepositoryNotFound(invocation_directory))
     }
 
+    #[cfg(test)]
+    pub(crate) fn registered_path_reads() -> usize { REGISTERED_PATH_READS.load(Ordering::Relaxed) }
+
     /// Validate one root already returned by Git's worktree registry.
     pub(crate) fn from_registered_root(
         repository_root: &Path,
@@ -175,7 +191,7 @@ impl WorktreeContext {
             return Ok(RegisteredWorktreeAvailability::Unavailable);
         };
         let dot_git = repository_root.join(GIT_DIRECTORY_NAME);
-        if dot_git.is_dir() {
+        if registered_path_type(&dot_git).is_some_and(|kind| kind.is_dir()) {
             let Ok(registered_git_directory) = fs::canonicalize(&dot_git) else {
                 return Ok(RegisteredWorktreeAvailability::Unavailable);
             };
@@ -190,7 +206,7 @@ impl WorktreeContext {
             )
             .map(RegisteredWorktreeAvailability::Readable);
         }
-        if dot_git.is_file() {
+        if registered_path_type(&dot_git).is_some_and(|kind| kind.is_file()) {
             let Ok(administrative_directory) = read_git_directory_file(&dot_git) else {
                 return Ok(RegisteredWorktreeAvailability::Unavailable);
             };
