@@ -53,3 +53,24 @@ impl Default for AppearanceConfig {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use crate::config::CargoPortConfig;
+    use crate::config::FocusedPaneTint;
+
+    #[test]
+    fn bool_enums_from_toml() {
+        let table = toml::from_str("[appearance]\nfocused_pane_tint = false").expect("table");
+        let cargo_port_config =
+            CargoPortConfig::from_table(&table).expect("bool enums should parse");
+        assert_eq!(
+            cargo_port_config.appearance.focused_pane_tint,
+            FocusedPaneTint::Disabled
+        );
+    }
+}

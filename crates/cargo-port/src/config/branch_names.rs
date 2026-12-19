@@ -61,9 +61,14 @@ fn validate_branch_name(branch: &str, field: &str) -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
 mod tests {
     use super::normalize_branch_list;
     use super::normalize_branch_name;
+    use crate::config::CargoPortConfig;
 
     #[test]
     fn invalid_branch_names_are_rejected() {
@@ -75,6 +80,31 @@ mod tests {
                 "tui.other_primary_branches"
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn table_config_rejects_invalid_normalized_values() {
+        let table = toml::from_str::<toml::Table>("[tui]\nmain_branch = \"\"\n").expect("table");
+
+        let err = CargoPortConfig::from_table(&table).expect_err("invalid branch");
+
+        assert!(err.contains("tui.main_branch must not be empty"));
+    }
+
+    #[test]
+    fn normalize_config_trims_main_and_other_primary_branches() {
+        let table = toml::from_str(
+            "[tui]\nmain_branch = \"  primary  \"\n\
+             other_primary_branches = [\"  main  \", \" \", \"release\"]",
+        )
+        .expect("table");
+        let normalized = CargoPortConfig::from_table(&table).expect("normalize config");
+
+        assert_eq!(normalized.tui.main_branch, "primary");
+        assert_eq!(
+            normalized.tui.other_primary_branches,
+            vec!["main".to_string(), "release".to_string()]
         );
     }
 }

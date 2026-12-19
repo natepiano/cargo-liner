@@ -137,3 +137,64 @@ fn normalize_crate_name(value: &str, field: &str) -> Result<String, String> {
     }
     Ok(name.to_string())
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use crate::config::CargoPortConfig;
+    use crate::config::WorkspaceMemberInclusion;
+
+    #[test]
+    fn crates_io_release_groups_parse_and_normalize() {
+        let table = toml::from_str::<toml::Table>(
+            "[[crates_io.release_groups]]\n\
+             representative = \" bevy \"\n\
+             workspace_members = true\n\
+             members = [\" bevy-mobile \"]\n",
+        )
+        .expect("table");
+
+        let cargo_port_config = CargoPortConfig::from_table(&table).expect("config from table");
+        let release_group = &cargo_port_config.crates_io.release_groups[0];
+
+        assert_eq!(release_group.representative, "bevy");
+        assert_eq!(release_group.label, "bevy");
+        assert_eq!(
+            release_group.workspace_members,
+            WorkspaceMemberInclusion::Include
+        );
+        assert_eq!(release_group.members, vec!["bevy-mobile"]);
+    }
+
+    #[test]
+    fn crates_io_release_groups_reject_duplicate_crate_membership() {
+        let table = toml::from_str::<toml::Table>(
+            "[[crates_io.release_groups]]\n\
+             representative = \"bevy\"\n\
+             members = [\"bevy_ecs\"]\n\
+             [[crates_io.release_groups]]\n\
+             representative = \"other\"\n\
+             members = [\"bevy_ecs\"]\n",
+        )
+        .expect("table");
+
+        let err = CargoPortConfig::from_table(&table).expect_err("duplicate crate membership");
+
+        assert!(err.contains("duplicates crate `bevy_ecs`"));
+    }
+
+    #[test]
+    fn crates_io_release_groups_reject_a_representative_without_members() {
+        let table = toml::from_str::<toml::Table>(
+            "[[crates_io.release_groups]]\nrepresentative = \"bevy\"\n",
+        )
+        .expect("table");
+
+        let err = CargoPortConfig::from_table(&table).expect_err("inactive release group");
+
+        assert!(err.contains("must enable workspace_members or list at least one member"));
+    }
+}

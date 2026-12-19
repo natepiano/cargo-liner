@@ -4,6 +4,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 
+#[cfg(test)]
+pub(super) use self::tests::lint_defaults_from_golden_file;
 use super::CacheRetentionPolicy;
 use super::lint_command;
 use super::lint_command::LintCommandConfig;
@@ -123,4 +125,136 @@ impl LintConfig {
 
 impl Default for LintConfig {
     fn default() -> Self { support::load() }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use confique::Config as _;
+
+    use crate::config::CargoPortConfig;
+    use crate::config::LintConfig;
+    use crate::config::LintIndicator;
+
+    // Read lint defaults from the public template. This keeps the checks independent of
+    // LintConfig::default() and avoids duplicate literals.
+    pub(in crate::config) fn lint_defaults_from_golden_file() -> LintConfig {
+        let explicit_defaults = include_str!("../../tests/assets/default-config.toml")
+            .lines()
+            .map(|line| {
+                line.strip_prefix('#')
+                    .filter(|value| !value.starts_with(' '))
+                    .unwrap_or(line)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let table = toml::from_str(&explicit_defaults).expect("explicit golden defaults");
+        CargoPortConfig::from_table(&table)
+            .expect("valid golden defaults")
+            .lint
+    }
+
+    /// Older `[lint]` tables omit `idle_before_lint_secs` and use the default wait.
+    /// Saving and reloading preserves an explicit wait.
+    #[test]
+    fn lint_idle_before_lint_secs_defaults_when_missing_and_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[lint]\nenabled = true\ncache_size = \"1 GiB\"\n").expect("write");
+
+        let mut cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("lint config without the idle key should load");
+        assert_eq!(
+            cargo_port_config.lint.idle_before_lint_secs,
+            lint_defaults_from_golden_file().idle_before_lint_secs
+        );
+
+        cargo_port_config.lint.idle_before_lint_secs = 45;
+        let contents = toml::to_string_pretty(&cargo_port_config).expect("serialize");
+        std::fs::write(&path, &contents).expect("write");
+        let reloaded = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("reloaded config");
+        assert_eq!(reloaded.lint.idle_before_lint_secs, 45);
+    }
+
+    /// Lint command arrays parse from TOML and preserve ordering.
+    #[test]
+    fn lint_commands_parse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[lint]\n\
+             enabled = true\n\
+             include = [\"~/rust/cargo-port_report\"]\n\
+             exclude = [\"~/rust/archive\"]\n\
+             [[lint.commands]]\n\
+             name = \"fmt\"\n\
+             command = \"cargo fmt --check\"\n\
+             [[lint.commands]]\n\
+             name = \"clippy\"\n\
+             command = \"cargo clippy -- -D warnings\"\n",
+        )
+        .expect("write");
+
+        let cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("lint commands should parse");
+        assert_eq!(cargo_port_config.lint.enabled, LintIndicator::Enabled);
+        assert_eq!(
+            cargo_port_config.lint.include,
+            vec!["~/rust/cargo-port_report"]
+        );
+        assert_eq!(cargo_port_config.lint.exclude, vec!["~/rust/archive"]);
+        assert_eq!(cargo_port_config.lint.commands.len(), 2);
+        assert_eq!(cargo_port_config.lint.commands[0].name, "fmt");
+        assert_eq!(
+            cargo_port_config.lint.commands[0].command,
+            "cargo fmt --check"
+        );
+        assert_eq!(cargo_port_config.lint.commands[1].name, "clippy");
+    }
+
+    /// Empty lint command config falls back to the built-in clippy command.
+    #[test]
+    fn resolved_lint_commands_default_to_builtins() {
+        let cargo_port_config = CargoPortConfig::default();
+        let commands = cargo_port_config.lint.resolved_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, "clippy");
+        assert!(commands[0].command.contains("cargo clippy"));
+    }
+
+    #[test]
+    fn normalize_config_normalizes_cache_size_units() {
+        let table = toml::from_str("[lint]\ncache_size = \"1.50 gib\"").expect("table");
+        let cargo_port_config = CargoPortConfig::from_table(&table).expect("normalize config");
+
+        assert_eq!(cargo_port_config.lint.cache_size, "1.5 GiB");
+    }
+
+    #[test]
+    fn bool_enums_from_toml() {
+        let table = toml::from_str("[lint]\nenabled = true").expect("table");
+        let cargo_port_config =
+            CargoPortConfig::from_table(&table).expect("bool enums should parse");
+        assert_eq!(cargo_port_config.lint.enabled, LintIndicator::Enabled);
+    }
+
+    #[test]
+    fn stale_timeout_rejects_zero() {
+        let table = toml::from_str("[lint]\nstale_timeout_mins = 0").expect("zero fixture");
+        assert!(
+            CargoPortConfig::from_table(&table).is_err(),
+            "lint.stale_timeout_mins must reject zero"
+        );
+    }
 }

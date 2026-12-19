@@ -34,3 +34,25 @@ impl HttpConfig {
 impl Default for HttpConfig {
     fn default() -> Self { support::load() }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use toml::Table;
+
+    use crate::config::CargoPortConfig;
+
+    #[test]
+    fn operational_config_rejects_zero_workers_and_timing() {
+        for key in ["timeout_secs", "retry_secs", "unavailable_grace_secs"] {
+            let table: Table = toml::from_str(&format!("[http]\n{key} = 0")).expect("zero fixture");
+            assert!(
+                CargoPortConfig::from_table(&table).is_err(),
+                "http.{key} must reject zero"
+            );
+        }
+    }
+}

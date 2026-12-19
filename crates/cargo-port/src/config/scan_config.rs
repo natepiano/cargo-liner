@@ -74,3 +74,77 @@ impl ScanConfig {
 impl Default for ScanConfig {
     fn default() -> Self { support::load() }
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use toml::Table;
+    use toml::Value;
+
+    use crate::config::CacheRetentionPolicy;
+    use crate::config::CargoPortConfig;
+    use crate::config::ScanConfig;
+
+    #[test]
+    fn operational_config_rejects_inverted_storage_thresholds() {
+        let defaults = ScanConfig::default();
+        let ample = defaults.storage_ample_free.bytes();
+        for low in [ample, ample + 1] {
+            let table: Table = toml::from_str(&format!(
+                "[scan]\nstorage_ample_free = \"{ample} B\"\nstorage_low_free = \"{low} B\""
+            ))
+            .expect("threshold fixture");
+            let error = CargoPortConfig::from_table(&table).expect_err("inverted thresholds");
+            assert!(error.contains("scan.storage_low_free"), "{error}");
+            assert!(error.contains("scan.storage_ample_free"), "{error}");
+        }
+    }
+
+    #[test]
+    fn operational_config_sizes_reuse_cache_units_and_reject_unbounded_values() {
+        let defaults = CargoPortConfig::default();
+        let mut table: Table =
+            toml::from_str(&toml::to_string(&defaults).expect("defaults")).expect("table");
+        let configured = format!(
+            "{} mib",
+            defaults.scan.storage_ample_free.bytes() / crate::constants::BYTES_PER_MIB
+        );
+        table["scan"]["storage_ample_free"] = Value::String(configured.clone());
+        let loaded = CargoPortConfig::from_table(&table).expect("shared unit grammar");
+        let normalized = configured.replace("mib", "MiB");
+        assert_eq!(
+            super::parse_cache_size(&configured).expect("cache grammar"),
+            CacheRetentionPolicy::Limited {
+                bytes:      loaded.scan.storage_ample_free.bytes(),
+                normalized: normalized.clone(),
+            }
+        );
+        assert_eq!(
+            toml::Value::try_from(&loaded.scan).expect("serialize scan")["storage_ample_free"]
+                .as_str(),
+            Some(normalized.as_str())
+        );
+        for invalid in ["unlimited", "0", "not a size"] {
+            table["scan"]["storage_ample_free"] = Value::String(invalid.to_string());
+            assert!(CargoPortConfig::from_table(&table).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn operational_config_rejects_zero_workers_and_timing() {
+        for key in [
+            "disk_concurrency",
+            "metadata_concurrency",
+            "metadata_timeout_secs",
+        ] {
+            let table: Table = toml::from_str(&format!("[scan]\n{key} = 0")).expect("zero fixture");
+            assert!(
+                CargoPortConfig::from_table(&table).is_err(),
+                "scan.{key} must reject zero"
+            );
+        }
+    }
+}
