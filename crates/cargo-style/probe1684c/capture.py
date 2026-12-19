@@ -28,6 +28,10 @@ def snapshot():
     # Never open a live file with SQLite. Reject a concurrent write to either database.
     before = p.input_stamps()
     for source in ((p.LEDGER,) if journal_only else (p.FACTS, p.LEDGER)):
+        # The common snapshot interval starts when the ledger copy starts.
+        # Keep the original selection stamp through the end of both copies.
+        if source == p.LEDGER:
+            before[source.name] = p.file_stamps(source)
         for suffix in p.SIDECARS:
             assert before[source.name][source.name + suffix] is None, before
         with p.readonly_file(source) as src, (store / source.name).open("xb") as dst:
