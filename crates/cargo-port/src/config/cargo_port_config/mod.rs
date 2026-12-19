@@ -1,0 +1,822 @@
+mod appearance;
+mod cache;
+mod debug;
+mod mouse;
+
+use std::sync::OnceLock;
+use std::sync::RwLock;
+
+use confique::Config as _;
+use confique::Layer as _;
+use serde::Serialize;
+use toml::Table;
+use toml::Value;
+
+pub use self::appearance::AppearanceConfig;
+use self::cache::CacheConfig;
+use self::debug::DebugConfig;
+pub use self::debug::GitHubRateLimitMode;
+pub use self::mouse::MouseConfig;
+use super::CpuConfig;
+use super::HttpConfig;
+use super::ScanConfig;
+use super::WatcherConfig;
+use super::branch_names;
+use super::crates_io;
+use super::crates_io::CratesIoConfig;
+use super::lint::LintConfig;
+use super::lint_command;
+use super::tui_config;
+use super::tui_config::TuiConfig;
+
+/// Top-level application configuration.
+#[derive(Clone, Debug, Default, PartialEq, confique::Config, Serialize)]
+pub struct CargoPortConfig {
+    #[config(nested)]
+    pub(crate) scan:    ScanConfig,
+    #[config(nested)]
+    pub(crate) watcher: WatcherConfig,
+    #[config(nested)]
+    pub(crate) http:    HttpConfig,
+    #[config(nested)]
+    pub cache:          CacheConfig,
+    #[config(nested)]
+    pub crates_io:      CratesIoConfig,
+    #[config(nested)]
+    pub cpu:            CpuConfig,
+    #[config(nested)]
+    pub mouse:          MouseConfig,
+    #[config(nested)]
+    pub tui:            TuiConfig,
+    #[config(nested)]
+    pub lint:           LintConfig,
+    #[config(nested)]
+    pub debug:          DebugConfig,
+    #[config(nested)]
+    pub appearance:     AppearanceConfig,
+}
+
+impl CargoPortConfig {
+    pub(crate) fn from_table(table: &Table) -> Result<Self, String> {
+        let value = Value::Table(table.clone());
+        let layer: <Self as confique::Config>::Layer = value
+            .try_into()
+            .map_err(|err| format!("config from table: {err}"))?;
+        Self::from_layer(layer.with_fallback(<Self as confique::Config>::Layer::default_values()))
+            .map_err(|err| format!("config from table: {err}"))
+            .and_then(normalize_config)
+    }
+}
+
+fn normalize_config(mut cargo_port_config: CargoPortConfig) -> Result<CargoPortConfig, String> {
+    cargo_port_config.scan.validate_storage_thresholds()?;
+    crates_io::normalize_crates_io_release_groups(&mut cargo_port_config.crates_io.release_groups)?;
+    cargo_port_config.lint.commands =
+        lint_command::normalize_lint_commands(&cargo_port_config.lint.commands);
+    cargo_port_config.lint.cache_size = cargo_port_config.lint.normalized_cache_size()?;
+    cargo_port_config.cpu.normalize();
+    cargo_port_config.tui.main_branch =
+        branch_names::normalize_branch_name(&cargo_port_config.tui.main_branch, "tui.main_branch")?;
+    cargo_port_config.tui.other_primary_branches = branch_names::normalize_branch_list(
+        &cargo_port_config.tui.other_primary_branches,
+        "tui.other_primary_branches",
+    )?;
+    cargo_port_config.tui.discovery_shimmer_secs =
+        tui_config::normalize_non_negative_secs(cargo_port_config.tui.discovery_shimmer_secs);
+    Ok(cargo_port_config)
+}
+
+fn active_config_cell() -> &'static RwLock<CargoPortConfig> {
+    static ACTIVE_CONFIG: OnceLock<RwLock<CargoPortConfig>> = OnceLock::new();
+    ACTIVE_CONFIG.get_or_init(|| RwLock::new(CargoPortConfig::default()))
+}
+
+pub(crate) fn active_config() -> CargoPortConfig {
+    active_config_cell()
+        .read()
+        .map_or_else(|_| CargoPortConfig::default(), |cfg| cfg.clone())
+}
+
+pub(crate) fn set_active_config(cargo_port_config: &CargoPortConfig) {
+    if let Ok(mut active) = active_config_cell().write() {
+        *active = normalize_config(cargo_port_config.clone())
+            .unwrap_or_else(|_| cargo_port_config.clone());
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::time::Duration;
+
+    use tui_pane::EdgeScroll;
+    use tui_pane::VimMode;
+
+    use super::*;
+    use crate::config::CacheRetentionPolicy;
+    use crate::config::FocusedPaneTint;
+    use crate::config::LintCommandConfig;
+    use crate::config::LintIndicator;
+    use crate::config::NonRustInclusion;
+    use crate::config::ScrollDirection;
+    use crate::config::WorkspaceMemberInclusion;
+    use crate::config::parse_cache_size;
+    use crate::constants::CONFIG_FILE;
+    use crate::constants::DEFAULT_CI_RUN_COUNT;
+    use crate::constants::DEFAULT_CPU_POLL_MS;
+    use crate::constants::DEFAULT_DISCOVERY_SHIMMER_SECS;
+    use crate::constants::DEFAULT_EDITOR;
+    use crate::constants::DEFAULT_INLINE_DIR;
+    use crate::constants::DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT;
+    use crate::constants::DEFAULT_MAIN_BRANCH;
+    use crate::constants::DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT;
+    use crate::test_support;
+
+    // Keep the historical assertions pinned to the checked-in public template,
+    // independently of the Rust Default implementation and without duplicate literals.
+    fn lint_defaults_from_golden_file() -> LintConfig {
+        let explicit_defaults = include_str!("../../../tests/assets/default-config.toml")
+            .lines()
+            .map(|line| {
+                line.strip_prefix('#')
+                    .filter(|value| !value.starts_with(' '))
+                    .unwrap_or(line)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let table = toml::from_str(&explicit_defaults).expect("explicit golden defaults");
+        CargoPortConfig::from_table(&table)
+            .expect("valid golden defaults")
+            .lint
+    }
+
+    fn assert_default_config_subset(
+        cargo_port_config: &CargoPortConfig,
+        expected_ci_run_count: u32,
+    ) {
+        assert_eq!(cargo_port_config.cache.root, "");
+        assert_eq!(cargo_port_config.cpu.poll_ms, DEFAULT_CPU_POLL_MS);
+        assert_eq!(
+            cargo_port_config.cpu.low_utilization_max_percent,
+            DEFAULT_LOW_CPU_UTILIZATION_MAX_PERCENT
+        );
+        assert_eq!(
+            cargo_port_config.cpu.medium_utilization_max_percent,
+            DEFAULT_MEDIUM_CPU_UTILIZATION_MAX_PERCENT
+        );
+        assert_eq!(
+            cargo_port_config.tui.inline_dirs,
+            vec![DEFAULT_INLINE_DIR.to_string()]
+        );
+        assert_eq!(cargo_port_config.tui.ci_run_count, expected_ci_run_count);
+        assert_eq!(cargo_port_config.tui.include_dirs, [] as [String; 0]);
+        assert_eq!(
+            cargo_port_config.tui.include_non_rust,
+            NonRustInclusion::Exclude
+        );
+        assert_eq!(cargo_port_config.tui.editor, DEFAULT_EDITOR);
+        assert_eq!(cargo_port_config.tui.terminal_command, "");
+        assert_eq!(cargo_port_config.tui.main_branch, DEFAULT_MAIN_BRANCH);
+        assert_eq!(
+            cargo_port_config.tui.other_primary_branches,
+            [] as [String; 0]
+        );
+        assert!(
+            (cargo_port_config.tui.discovery_shimmer_secs - DEFAULT_DISCOVERY_SHIMMER_SECS).abs()
+                < f64::EPSILON
+        );
+        assert_eq!(cargo_port_config.tui.navigation_keys, VimMode::Disabled);
+        assert_eq!(cargo_port_config.tui.edge_scroll, EdgeScroll::Stops);
+        assert_eq!(
+            cargo_port_config.mouse.invert_scroll,
+            ScrollDirection::Inverted
+        );
+        assert_eq!(cargo_port_config.lint.enabled, LintIndicator::Disabled);
+        assert_eq!(cargo_port_config.lint.include, [] as [String; 0]);
+        assert_eq!(cargo_port_config.lint.exclude, [] as [String; 0]);
+        assert_eq!(
+            cargo_port_config.lint.commands,
+            [] as [LintCommandConfig; 0]
+        );
+        assert_eq!(
+            cargo_port_config.lint.cache_size,
+            lint_defaults_from_golden_file().cache_size
+        );
+        assert_eq!(
+            cargo_port_config.lint.idle_before_lint_secs,
+            lint_defaults_from_golden_file().idle_before_lint_secs
+        );
+    }
+
+    /// `Config::default()` returns correct values for every field.
+    #[test]
+    fn defaults_are_correct() {
+        let cargo_port_config = CargoPortConfig::default();
+        assert_default_config_subset(&cargo_port_config, DEFAULT_CI_RUN_COUNT);
+    }
+
+    /// Generated template parses back into a valid `CargoPortConfig` via confique.
+    #[test]
+    fn template_round_trips() {
+        let template =
+            confique::toml::template::<CargoPortConfig>(confique::toml::FormatOptions::default());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, &template).expect("write template");
+
+        // `template` comments out every setting, so
+        // `CargoPortConfig::builder().file(&path).load()` must succeed using defaults for all
+        // fields.
+        let cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("template should parse");
+        assert_default_config_subset(&cargo_port_config, DEFAULT_CI_RUN_COUNT);
+    }
+
+    /// A partial config file gets defaults for missing fields.
+    #[test]
+    fn partial_config_fills_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[tui]\nci_run_count = 10\n").expect("write");
+
+        let cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("partial config should load");
+        assert_default_config_subset(&cargo_port_config, 10);
+    }
+
+    /// A `[lint]` table written before `idle_before_lint_secs` existed loads
+    /// with the default wait, and a set value survives a save and reload.
+    #[test]
+    fn lint_idle_before_lint_secs_defaults_when_missing_and_round_trips() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[lint]\nenabled = true\ncache_size = \"1 GiB\"\n").expect("write");
+
+        let mut cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("lint config without the idle key should load");
+        assert_eq!(
+            cargo_port_config.lint.idle_before_lint_secs,
+            lint_defaults_from_golden_file().idle_before_lint_secs
+        );
+
+        cargo_port_config.lint.idle_before_lint_secs = 45;
+        let contents = toml::to_string_pretty(&cargo_port_config).expect("serialize");
+        std::fs::write(&path, &contents).expect("write");
+        let reloaded = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("reloaded config");
+        assert_eq!(reloaded.lint.idle_before_lint_secs, 45);
+    }
+
+    #[test]
+    fn table_config_fills_defaults() {
+        let table = toml::from_str::<toml::Table>("[tui]\nci_run_count = 10\n").expect("table");
+
+        let cargo_port_config = CargoPortConfig::from_table(&table).expect("config from table");
+
+        assert_default_config_subset(&cargo_port_config, 10);
+    }
+
+    #[test]
+    fn table_config_rejects_invalid_normalized_values() {
+        let table = toml::from_str::<toml::Table>("[tui]\nmain_branch = \"\"\n").expect("table");
+
+        let err = CargoPortConfig::from_table(&table).expect_err("invalid branch");
+
+        assert!(err.contains("tui.main_branch must not be empty"));
+    }
+
+    #[test]
+    fn crates_io_release_groups_parse_and_normalize() {
+        let table = toml::from_str::<toml::Table>(
+            "[[crates_io.release_groups]]\n\
+             representative = \" bevy \"\n\
+             workspace_members = true\n\
+             members = [\" bevy-mobile \"]\n",
+        )
+        .expect("table");
+
+        let cargo_port_config = CargoPortConfig::from_table(&table).expect("config from table");
+        let release_group = &cargo_port_config.crates_io.release_groups[0];
+
+        assert_eq!(release_group.representative, "bevy");
+        assert_eq!(release_group.label, "bevy");
+        assert_eq!(
+            release_group.workspace_members,
+            WorkspaceMemberInclusion::Include
+        );
+        assert_eq!(release_group.members, vec!["bevy-mobile"]);
+    }
+
+    #[test]
+    fn crates_io_release_groups_reject_duplicate_crate_membership() {
+        let table = toml::from_str::<toml::Table>(
+            "[[crates_io.release_groups]]\n\
+             representative = \"bevy\"\n\
+             members = [\"bevy_ecs\"]\n\
+             [[crates_io.release_groups]]\n\
+             representative = \"other\"\n\
+             members = [\"bevy_ecs\"]\n",
+        )
+        .expect("table");
+
+        let err = CargoPortConfig::from_table(&table).expect_err("duplicate crate membership");
+
+        assert!(err.contains("duplicates crate `bevy_ecs`"));
+    }
+
+    #[test]
+    fn crates_io_release_groups_reject_a_representative_without_members() {
+        let table = toml::from_str::<toml::Table>(
+            "[[crates_io.release_groups]]\nrepresentative = \"bevy\"\n",
+        )
+        .expect("table");
+
+        let err = CargoPortConfig::from_table(&table).expect_err("inactive release group");
+
+        assert!(err.contains("must enable workspace_members or list at least one member"));
+    }
+
+    /// An empty config file gets all defaults.
+    #[test]
+    fn empty_config_gets_defaults() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "").expect("write");
+
+        let cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("empty config should load");
+        assert_default_config_subset(&cargo_port_config, DEFAULT_CI_RUN_COUNT);
+    }
+
+    /// Saving and reloading preserves all values.
+    #[test]
+    fn save_and_reload_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+
+        let mut cargo_port_config = CargoPortConfig::default();
+        cargo_port_config.cache.root = "/tmp/cargo-port-cache".to_string();
+        cargo_port_config.tui.ci_run_count = 42;
+        cargo_port_config.tui.editor = "vim".to_string();
+        cargo_port_config.tui.terminal_command = "open -a Terminal .".to_string();
+        cargo_port_config.tui.main_branch = "primary".to_string();
+        cargo_port_config.tui.other_primary_branches =
+            vec!["main".to_string(), "release".to_string()];
+        cargo_port_config.tui.navigation_keys = VimMode::Enabled;
+        cargo_port_config.tui.discovery_shimmer_secs = 4.5;
+        cargo_port_config.cpu.poll_ms = 1500;
+        cargo_port_config.cpu.low_utilization_max_percent = 55;
+        cargo_port_config.cpu.medium_utilization_max_percent = 90;
+        cargo_port_config.mouse.invert_scroll = ScrollDirection::Normal;
+
+        let contents = toml::to_string_pretty(&cargo_port_config).expect("serialize");
+        std::fs::write(&path, &contents).expect("write");
+
+        let reloaded = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("reloaded config");
+        assert_eq!(reloaded.cache.root, "/tmp/cargo-port-cache");
+        assert_eq!(reloaded.tui.ci_run_count, 42);
+        assert_eq!(reloaded.tui.editor, "vim");
+        assert_eq!(reloaded.cpu.poll_ms, 1500);
+        assert_eq!(reloaded.cpu.low_utilization_max_percent, 55);
+        assert_eq!(reloaded.cpu.medium_utilization_max_percent, 90);
+        assert_eq!(reloaded.tui.terminal_command, "open -a Terminal .");
+        assert_eq!(reloaded.tui.main_branch, "primary");
+        assert_eq!(
+            reloaded.tui.other_primary_branches,
+            vec!["main".to_string(), "release".to_string()]
+        );
+        assert_eq!(reloaded.tui.navigation_keys, VimMode::Enabled);
+        assert!((reloaded.tui.discovery_shimmer_secs - 4.5).abs() < f64::EPSILON);
+        assert_eq!(reloaded.mouse.invert_scroll, ScrollDirection::Normal);
+        assert_eq!(reloaded.tui.include_dirs, [] as [String; 0]);
+        assert_eq!(reloaded.tui.include_non_rust, NonRustInclusion::Exclude);
+        assert_eq!(reloaded.lint.commands, [] as [LintCommandConfig; 0]);
+        assert_eq!(reloaded.lint.include, [] as [String; 0]);
+        assert_eq!(reloaded.lint.exclude, [] as [String; 0]);
+        assert_eq!(reloaded.lint.enabled, LintIndicator::Disabled);
+        assert_eq!(
+            reloaded.lint.cache_size,
+            lint_defaults_from_golden_file().cache_size
+        );
+    }
+
+    #[test]
+    fn legacy_toast_tui_keys_do_not_break_config_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[tui]\nstatus_flash_secs = 5.0\ntask_linger_secs = 1.0\n",
+        )
+        .expect("write legacy config");
+
+        let cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("legacy toast keys should be ignored by app config");
+
+        assert_eq!(cargo_port_config.tui.ci_run_count, DEFAULT_CI_RUN_COUNT);
+    }
+
+    /// Bool-based enums deserialize correctly from TOML booleans.
+    #[test]
+    fn bool_enums_from_toml() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[mouse]\ninvert_scroll = false\n\n[tui]\ninclude_non_rust = true\nnavigation_keys = true\nedge_scroll = true\n\n[lint]\nenabled = true\n\n[appearance]\nfocused_pane_tint = false\n\n[debug]\nforce_github_rate_limit = true\n",
+        )
+        .expect("write");
+
+        let cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("bool enums should parse");
+        assert_eq!(cargo_port_config.cache.root, "");
+        assert_eq!(
+            cargo_port_config.mouse.invert_scroll,
+            ScrollDirection::Normal
+        );
+        assert_eq!(
+            cargo_port_config.tui.include_non_rust,
+            NonRustInclusion::Include
+        );
+        assert_eq!(cargo_port_config.tui.navigation_keys, VimMode::Enabled);
+        assert_eq!(cargo_port_config.tui.edge_scroll, EdgeScroll::AdvancesPane);
+        assert_eq!(cargo_port_config.lint.enabled, LintIndicator::Enabled);
+        assert_eq!(
+            cargo_port_config.appearance.focused_pane_tint,
+            FocusedPaneTint::Disabled
+        );
+        assert_eq!(
+            cargo_port_config.debug.force_github_rate_limit,
+            GitHubRateLimitMode::Forced
+        );
+    }
+
+    /// Cache root override parses from TOML.
+    #[test]
+    fn cache_root_override_parses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[cache]\nroot = \"/tmp/cargo-port\"\n").expect("write");
+
+        let cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("cache root should parse");
+        assert_eq!(cargo_port_config.cache.root, "/tmp/cargo-port");
+        assert_eq!(cargo_port_config.lint.enabled, LintIndicator::Disabled);
+    }
+
+    /// Lint command arrays parse from TOML and preserve ordering.
+    #[test]
+    fn lint_commands_parse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[lint]\n\
+             enabled = true\n\
+             include = [\"~/rust/cargo-port_report\"]\n\
+             exclude = [\"~/rust/archive\"]\n\
+             [[lint.commands]]\n\
+             name = \"fmt\"\n\
+             command = \"cargo fmt --check\"\n\
+             [[lint.commands]]\n\
+             name = \"clippy\"\n\
+             command = \"cargo clippy -- -D warnings\"\n",
+        )
+        .expect("write");
+
+        let cargo_port_config = CargoPortConfig::builder()
+            .file(&path)
+            .load()
+            .expect("lint commands should parse");
+        assert_eq!(cargo_port_config.lint.enabled, LintIndicator::Enabled);
+        assert_eq!(
+            cargo_port_config.lint.include,
+            vec!["~/rust/cargo-port_report"]
+        );
+        assert_eq!(cargo_port_config.lint.exclude, vec!["~/rust/archive"]);
+        assert_eq!(cargo_port_config.lint.commands.len(), 2);
+        assert_eq!(cargo_port_config.lint.commands[0].name, "fmt");
+        assert_eq!(
+            cargo_port_config.lint.commands[0].command,
+            "cargo fmt --check"
+        );
+        assert_eq!(cargo_port_config.lint.commands[1].name, "clippy");
+    }
+
+    #[test]
+    fn normalize_config_resolves_builtin_name_only_commands() {
+        let cargo_port_config = normalize_config(CargoPortConfig {
+            lint: LintConfig {
+                commands: vec![LintCommandConfig {
+                    name:    "clippy".to_string(),
+                    command: String::new(),
+                }],
+                ..LintConfig::default()
+            },
+            ..CargoPortConfig::default()
+        })
+        .expect("normalize config");
+
+        assert_eq!(cargo_port_config.lint.commands.len(), 1);
+        assert_eq!(cargo_port_config.lint.commands[0].name, "clippy");
+        assert!(
+            cargo_port_config.lint.commands[0]
+                .command
+                .contains("cargo clippy")
+        );
+    }
+
+    #[test]
+    fn normalize_config_names_raw_commands() {
+        let cargo_port_config = normalize_config(CargoPortConfig {
+            lint: LintConfig {
+                commands: vec![LintCommandConfig {
+                    name:    String::new(),
+                    command: "cargo fmt --check".to_string(),
+                }],
+                ..LintConfig::default()
+            },
+            ..CargoPortConfig::default()
+        })
+        .expect("normalize config");
+
+        assert_eq!(cargo_port_config.lint.commands.len(), 1);
+        assert_eq!(cargo_port_config.lint.commands[0].name, "fmt");
+        assert_eq!(
+            cargo_port_config.lint.commands[0].command,
+            "cargo fmt --check"
+        );
+    }
+
+    /// Empty lint command config falls back to the built-in clippy command.
+    #[test]
+    fn resolved_lint_commands_default_to_builtins() {
+        let cargo_port_config = CargoPortConfig::default();
+        let commands = cargo_port_config.lint.resolved_commands();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, "clippy");
+        assert!(commands[0].command.contains("cargo clippy"));
+    }
+
+    #[test]
+    fn normalize_config_normalizes_cache_size_units() {
+        let cargo_port_config = normalize_config(CargoPortConfig {
+            lint: LintConfig {
+                cache_size: "1.50 gib".to_string(),
+                ..LintConfig::default()
+            },
+            ..CargoPortConfig::default()
+        })
+        .expect("normalize config");
+
+        assert_eq!(cargo_port_config.lint.cache_size, "1.5 GiB");
+    }
+
+    #[test]
+    fn normalize_config_clamps_invalid_tui_seconds_to_zero() {
+        let mut cargo_port_config = CargoPortConfig::default();
+        cargo_port_config.tui.discovery_shimmer_secs = f64::INFINITY;
+
+        let normalized = normalize_config(cargo_port_config).expect("normalize config");
+
+        assert!(normalized.tui.discovery_shimmer_secs.abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn normalize_config_trims_main_and_other_primary_branches() {
+        let mut cargo_port_config = CargoPortConfig::default();
+        cargo_port_config.tui.main_branch = "  primary  ".to_string();
+        cargo_port_config.tui.other_primary_branches = vec![
+            "  main  ".to_string(),
+            " ".to_string(),
+            "release".to_string(),
+        ];
+
+        let normalized = normalize_config(cargo_port_config).expect("normalize config");
+
+        assert_eq!(normalized.tui.main_branch, "primary");
+        assert_eq!(
+            normalized.tui.other_primary_branches,
+            vec!["main".to_string(), "release".to_string()]
+        );
+    }
+
+    #[test]
+    fn operational_config_file_overrides_every_tunable() {
+        let defaults = CargoPortConfig::default();
+        let mut table: Table =
+            toml::from_str(&toml::to_string(&defaults).expect("serialize defaults"))
+                .expect("default table");
+        let timing_keys = [
+            ("scan", "disk_concurrency"),
+            ("scan", "metadata_concurrency"),
+            ("scan", "metadata_timeout_secs"),
+            ("watcher", "debounce_ms"),
+            ("watcher", "max_wait_ms"),
+            ("watcher", "new_project_debounce_ms"),
+            ("watcher", "poll_interval_ms"),
+            ("watcher", "disk_concurrency"),
+            ("watcher", "git_concurrency"),
+            ("http", "timeout_secs"),
+            ("http", "retry_secs"),
+            ("http", "unavailable_grace_secs"),
+            ("lint", "stale_timeout_mins"),
+        ];
+        for (section, key) in timing_keys {
+            let value = table[section][key]
+                .as_integer()
+                .expect("positive integer default");
+            table[section][key] = Value::Integer(value + 1);
+        }
+        let ample = defaults.scan.storage_ample_free.bytes() * 2;
+        let low = defaults.scan.storage_low_free.bytes() / 2;
+        table["scan"]["storage_ample_free"] = Value::String(format!("{ample} B"));
+        table["scan"]["storage_low_free"] = Value::String(format!("{low} B"));
+        let dir = tempfile::tempdir().expect("config directory");
+        let path = dir.path().join(CONFIG_FILE);
+        std::fs::write(&path, toml::to_string(&table).expect("override TOML"))
+            .expect("write config");
+        let loaded = normalize_config(
+            CargoPortConfig::builder()
+                .file(&path)
+                .load()
+                .expect("load overrides"),
+        )
+        .expect("normalize overrides");
+        let seconds = |section: &str, key: &str| {
+            Duration::from_secs(
+                u64::try_from(table[section][key].as_integer().expect("seconds"))
+                    .expect("positive seconds"),
+            )
+        };
+        let millis = |key: &str| {
+            Duration::from_millis(
+                u64::try_from(table["watcher"][key].as_integer().expect("milliseconds"))
+                    .expect("positive milliseconds"),
+            )
+        };
+        let workers = |section: &str, key: &str| {
+            usize::try_from(table[section][key].as_integer().expect("workers"))
+                .expect("positive workers")
+        };
+        assert_eq!(
+            loaded.scan.disk_concurrency.get(),
+            workers("scan", "disk_concurrency")
+        );
+        assert_eq!(
+            loaded.scan.metadata_concurrency.get(),
+            workers("scan", "metadata_concurrency")
+        );
+        assert_eq!(
+            loaded.scan.metadata_timeout(),
+            seconds("scan", "metadata_timeout_secs")
+        );
+        assert_eq!(loaded.scan.storage_ample_free.bytes(), ample);
+        assert_eq!(loaded.scan.storage_low_free.bytes(), low);
+        assert_eq!(loaded.watcher.debounce(), millis("debounce_ms"));
+        assert_eq!(loaded.watcher.max_wait(), millis("max_wait_ms"));
+        assert_eq!(
+            loaded.watcher.new_project_debounce(),
+            millis("new_project_debounce_ms")
+        );
+        assert_eq!(loaded.watcher.poll_interval(), millis("poll_interval_ms"));
+        assert_eq!(
+            loaded.watcher.disk_concurrency.get(),
+            workers("watcher", "disk_concurrency")
+        );
+        assert_eq!(
+            loaded.watcher.git_concurrency.get(),
+            workers("watcher", "git_concurrency")
+        );
+        assert_eq!(loaded.http.timeout(), seconds("http", "timeout_secs"));
+        assert_eq!(loaded.http.retry(), seconds("http", "retry_secs"));
+        assert_eq!(
+            loaded.http.unavailable_grace(),
+            seconds("http", "unavailable_grace_secs")
+        );
+        assert_eq!(
+            loaded.lint.stale_timeout(),
+            seconds("lint", "stale_timeout_mins")
+                * u32::try_from(crate::constants::SECONDS_PER_MINUTE).expect("seconds per minute")
+        );
+    }
+
+    #[test]
+    fn operational_config_rejects_zero_workers_and_timing() {
+        for (section, keys) in [
+            (
+                "scan",
+                &[
+                    "disk_concurrency",
+                    "metadata_concurrency",
+                    "metadata_timeout_secs",
+                ][..],
+            ),
+            (
+                "watcher",
+                &[
+                    "debounce_ms",
+                    "max_wait_ms",
+                    "new_project_debounce_ms",
+                    "poll_interval_ms",
+                    "disk_concurrency",
+                    "git_concurrency",
+                ][..],
+            ),
+            (
+                "http",
+                &["timeout_secs", "retry_secs", "unavailable_grace_secs"][..],
+            ),
+            ("lint", &["stale_timeout_mins"][..]),
+        ] {
+            for key in keys {
+                let table: Table =
+                    toml::from_str(&format!("[{section}]\n{key} = 0")).expect("zero fixture");
+                assert!(
+                    CargoPortConfig::from_table(&table).is_err(),
+                    "{section}.{key} must reject zero"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn operational_config_rejects_inverted_storage_thresholds() {
+        let defaults = ScanConfig::default();
+        let ample = defaults.storage_ample_free.bytes();
+        for low in [ample, ample + 1] {
+            let table: Table = toml::from_str(&format!(
+                "[scan]\nstorage_ample_free = \"{ample} B\"\nstorage_low_free = \"{low} B\""
+            ))
+            .expect("threshold fixture");
+            let error = CargoPortConfig::from_table(&table).expect_err("inverted thresholds");
+            assert!(error.contains("scan.storage_low_free"), "{error}");
+            assert!(error.contains("scan.storage_ample_free"), "{error}");
+        }
+    }
+
+    #[test]
+    fn operational_config_sizes_reuse_cache_units_and_reject_unbounded_values() {
+        let defaults = CargoPortConfig::default();
+        let mut table: Table =
+            toml::from_str(&toml::to_string(&defaults).expect("defaults")).expect("table");
+        let configured = format!(
+            "{} mib",
+            defaults.scan.storage_ample_free.bytes() / crate::constants::BYTES_PER_MIB
+        );
+        table["scan"]["storage_ample_free"] = Value::String(configured.clone());
+        let loaded = CargoPortConfig::from_table(&table).expect("shared unit grammar");
+        let normalized = configured.replace("mib", "MiB");
+        assert_eq!(
+            parse_cache_size(&configured).expect("cache grammar"),
+            CacheRetentionPolicy::Limited {
+                bytes:      loaded.scan.storage_ample_free.bytes(),
+                normalized: normalized.clone(),
+            }
+        );
+        assert_eq!(
+            toml::Value::try_from(&loaded.scan).expect("serialize scan")["storage_ample_free"]
+                .as_str(),
+            Some(normalized.as_str())
+        );
+        for invalid in ["unlimited", "0", "not a size"] {
+            table["scan"]["storage_ample_free"] = Value::String(invalid.to_string());
+            assert!(CargoPortConfig::from_table(&table).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn default_config_template_matches_golden_file() {
+        let template =
+            confique::toml::template::<CargoPortConfig>(confique::toml::FormatOptions::default());
+        let expected = include_str!("../../../tests/assets/default-config.toml");
+
+        assert_eq!(
+            test_support::normalize_line_endings(&template),
+            test_support::normalize_line_endings(expected)
+        );
+    }
+}

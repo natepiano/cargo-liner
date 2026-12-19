@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An optional `approver` key in `.claude/config/berth.toml` names the absolute worktree path whose session chooses overlap answers; the main worktree's file supplies it whenever that file exists. An overlap refusal tells the approver's own session to choose, and tells every other session to send the overlap to the session in that worktree and record the order it chooses with the claim command. Blocked `claim` and `check` payloads carry `approver: {worktree, caller_is_approver}` when it is set. The engine does not check who records an answer. An empty or relative path is an invalid configuration value.
 
 - A disposable replay checkpoint, `replay-checkpoint.json` in the ledger directory, so a command replays only the journal records appended since it was written. The first command after upgrading replays the whole journal once and writes it; a checkpoint from another build, repository, or journal file, or one whose last record no longer matches the journal, is rebuilt the same way. `init --repair-projection` and `init --reinitialize-after-review` delete it.
+- After an upgrade, run `cargo berth init` in each enrolled repository. It verifies or rebuilds `replay-checkpoint.json` for nonempty journals and reports write failures.
 - `cargo-berth` compacts `journal.ndjson`: merge extent observations that later observations replace for every reservation they name are removed, automatically once 16 MiB of them accumulate or on `init --compact-journal [--json]`, which reports status `journal_compacted` with a `journal_compaction` payload of the records and bytes removed and remaining. Surviving records are unchanged and in order. The compacted journal replaces the original only when both replay alike; a refused compaction reports `ledger_unreadable` and leaves the journal unchanged, and a failed automatic one leaves `journal-compaction-refused.json`, which holds the next automatic attempt back until 16 MiB more is appended and which `init --repair-projection` deletes. The first command after upgrading a ledger with a large journal compacts it once, in several seconds.
 - A present non-trunk integration target's worktree holds a cover reservation against its own target. `target_uncovered` reports a present target with waiting reservations and no registered checkout.
 
@@ -42,6 +43,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Record each reservation's local integration target from `claim --target`, the claimant branch's `branch.<name>.cargoBerthTarget` setting, or the repository trunk; `init` pins older claims and `retarget` replaces a live target.
 
 ### Changed
+
+- Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
+
+- Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.
+  Release messages describe the outcome.
+  Commit and reference lookups name the directory. Checkpoint command failures include the Git command and its directory.
+  Replay hooks identify the journal, reason and subject.
+
+- Checkpoint, recovery, and forced integration refusals now name the failed
+  operation and its inputs in the JSON `message` value. Reconciliation and
+  resnapshot report failed evidence reads on stderr. Git diagnostics redact each
+  URL in Git stderr, including URLs in comma-separated lists. For `ssh`,
+  `git+ssh`, `ssh+git`, and `user@host:path`, they redact only passwords.
+  For all other URL schemes, they redact all user-info. They then limit
+  stderr to 1,024 bytes, including the truncation marker.
+- Edit and post-tool-use hook refusals name the path and the filesystem error.
+  The installed post-commit hook names the executable and its exit status when
+  available. Ledger, gate, and worktree errors name the affected paths, IDs,
+  or repository. A failed bypass audit reports why neither write succeeded.
+- Board JSON `merge_extent.failure` names the integration target, holder worktree,
+  or commits involved in the failure. The journal keeps the same text.
+  After an upgrade, reconciliation records the changed merge extent once for
+  each reservation that still stores the previous failure text.
 
 - Ambiguous edit refusals list the sessions mapped to each candidate phase reservation, so the director can select its phase without a lookup.
 - Incomplete overlap answers name the holders left unanswered and print the complete claim to retry; mixed ordering flags leave the remaining direction to choose, and overrides explain how to narrow the scopes.
@@ -94,6 +118,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A proposed ordering cycle returns `ordering_cycle` and exit code `2` during transaction validation.
+
+- Ledger failures identify the journal, projection or lock file. Drift errors from `GitOperation` name the failed step.
+- When reservation replay fails for a new batch, cargo-berth protects each new HEAD before it appends the batch. A failed reference write stops the append.
+
+- When Git cannot read the merge bases, `release` identifies the requesting
+  reservation and the holder of the second commit. The release still fails.
+  If the holder commit is missing, the refusal shows `cargo-berth resolve --retire-orphan` for the holder’s owner.
+
+- Every command that reads the repository trunk names the configuration file if the branch name is invalid.
+
+- Session mapping errors name the failed operation and the file. A failed replacement names the destination.
+
+- The nextest wrapper and template builder set `GIT_CONFIG_SYSTEM=/dev/null`. The in-process hook reader passes this path directly to gix because it blocks `GIT_` variables.
+
+- Ledger I/O errors name the operation, path and cause. Ledger failure messages name the command and show the source error.
+
 - A plan doc edit no longer makes a second ordinary reservation that holds only the plan. In a worktree with an active phase reservation, the edit joins that reservation. With no active phase, the edit takes an exact-path plan hold. The hold keeps the overlap checks against other worktrees. Drift does not select it for a phase, and reconciliation releases it after Git shows the plan change is integrated. A later phase that edits the held plan widens its own reservation and releases the hold in one transaction.
 
 - Drift no longer widens a phase's reservation with paths introduced by a sibling phase's checkpoint commit while that sibling is outstanding.
@@ -109,7 +150,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Incursion classification excludes commits already reachable from the integration target or its locally available upstream. An answered working-tree write stays answered when first committed; a further entering commit reopens it. Resolved paths retain commit-based coverage as holders grow, and reopen only for new entering commits; older incidents keep their original holder-based coverage.
 
 - `init` excludes `.claude/config/berth.toml` through the common Git `info/exclude` in every worktree, so a clean initialization leaves no untracked `.claude/` entry. Re-running `init` repairs older repositories without duplicating an existing exclude entry; tracked configurations remain visible.
-- A release that replaces its checkpoint without a current merge extent reports pending paths unavailable, omits `pending_paths`, and stays outstanding instead of reporting an empty list.
+- A checkpoint or resnapshot without a current merge extent names the holder worktree path and the cause. The release stays outstanding and omits `pending_paths`.
 
 - An orphan whose protected tip or scoped work reached trunk again suggests verifying the resolved trunk commit. Unlanded work keeps its unproven recovery alert; an unavailable checkout still prevents automatic settlement.
 
@@ -179,11 +220,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A post-commit drift check names only the paths the commit introduced or the
   working tree holds open, rather than re-reporting a path left unclaimed at every
   later commit on the branch.
-- The recovery command an ambiguous first touch prints now carries
-  `CARGO_BERTH_SESSION_ID=<session>` when that variable named the session, so
-  running it verbatim resolves the ambiguity instead of publishing no mapping
-  and refusing the next edit. A session Claude Code named gets the plain
-  command, which its Bash calls already bind through `CLAUDE_CODE_SESSION_ID`.
+- An ambiguous first touch gives the work-start command for the checkout.
+  Run the printed reservation selection command from the session that issued the check.
+- A mismatch for a named reservation or a Git hook names the session's work folder
+  and the step's work folder. Run the step from the session that has that work.
+  For unit work, dispatch the step to the worker of that phase.
+- Clear a stale session mapping only after its work finishes or someone abandons it.
+- Session mismatch responses omit the `claim_separately_here` and `clear_session_mapping` action records.
 - An incursion observation pairs each entered path with the holders that block it.
   Carried as two independent sets, an answered path stopped matching its own
   incident as soon as an unrelated path added a holder. The `incursion` record now

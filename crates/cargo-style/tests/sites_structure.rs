@@ -8,9 +8,7 @@ mod support;
 use parity::run_sites_parity;
 use support::TestResult;
 
-const ORACLE_SOURCE: &[u8] = include_bytes!("sites/structure_oracle.py");
-
 #[test]
 fn structure_sites_match_the_python_ledger() -> TestResult<()> {
-    run_sites_parity(ORACLE_SOURCE, "cargo-style-structure-sites-")
+    run_sites_parity("sites/structure_oracle", "cargo-style-structure-sites-")
 }

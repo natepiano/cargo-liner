@@ -34,16 +34,15 @@ use crate::declarations::DeclaredFile;
 use crate::declarations::DeclaredItem;
 use crate::declarations::ImplMembership;
 use crate::error::ReaderError;
-use crate::fact_store::AnswerRow;
 use crate::fact_store::BlobCodeIdentity;
-use crate::fact_store::CachedAnswer;
 use crate::fact_store::CachedCells;
 use crate::fact_store::CachedCodeIdentity;
 use crate::fact_store::CachedFact;
 use crate::fact_store::CellRow;
 use crate::fact_store::FactCache;
+use crate::fact_store::FollowMemo;
+use crate::fact_store::MemoUpdate;
 use crate::fact_store::PendingMemos;
-use crate::fact_store::StoredMemo;
 use crate::facts;
 use crate::facts::BlobSource;
 use crate::facts::StoredSyntax;
@@ -53,8 +52,6 @@ use crate::history_reader::HistoryReader;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerSnapshot;
 use crate::outside_reads;
-use crate::outside_reads::OutsideRead;
-use crate::outside_reads::ReadCheck;
 use crate::retained_reads::RetainedReads;
 use crate::source_lines::LineContinuity;
 use crate::source_lines::LineMapping;
@@ -62,6 +59,8 @@ use crate::source_lines::PatchLineMap;
 use crate::source_lines::SiteLine;
 use crate::source_lines::SourceLines;
 use crate::stage_times;
+use crate::stage_times::Miss;
+use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
 use crate::tip_reads;
 use crate::tip_view::RepositoryTip;
@@ -113,26 +112,6 @@ enum CellReadRecord {
 struct CellReads {
     commits:          BTreeMap<String, CommitResolution>,
     comparison_blobs: BTreeSet<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct AnswerReads {
-    outside:  Vec<OutsideRead>,
-    ancestry: Vec<AncestryRead>,
-}
-
-/// The result of one ancestry check that can change if Git loses a commit.
-#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
-struct AncestryRead {
-    base:     String,
-    tip:      String,
-    ancestor: bool,
-}
-
-/// Whether the stored reply still matches its inputs.
-pub(crate) enum AnswerRecall {
-    Hit(Vec<u8>),
-    Miss,
 }
 
 enum FollowMemoWrites {
@@ -332,12 +311,18 @@ impl<'a> FindingSource<'a> {
     /// cache holds a row for the current program.
     pub(crate) fn cached_membership(&mut self, key: &str) -> Option<String> {
         if !self.blob_reader.has_stable_objects() {
+            Reuse::Membership.miss(Miss::UnstableHistory);
             return None;
         }
         match stage_times::during!(Stage::Cache, || self.fact_cache.lookup_membership(key)) {
-            CachedFact::Found(membership) => Some(membership),
-            CachedFact::Missing | CachedFact::Unavailable => None,
+            CachedFact::Found(membership) => {
+                Reuse::Membership.hit();
+                return Some(membership);
+            },
+            CachedFact::Missing => Reuse::Membership.miss(Miss::NoEntry),
+            CachedFact::Unavailable => Reuse::Membership.miss(Miss::Unavailable),
         }
+        None
     }
 
     /// Store a membership summary, then reopen the read-only fact cache so that later fact
@@ -551,14 +536,20 @@ impl<'a> FindingSource<'a> {
             comparison_blobs: BTreeSet::new(),
         };
         if !self.can_memo_history() {
+            Reuse::Cells.miss(Miss::UnstableHistory);
             return Ok(None);
         }
-        let CachedCells::Found(stored) =
-            stage_times::during!(Stage::Cache, || self.fact_cache.lookup_cells(request, key))
-        else {
-            return Ok(None);
-        };
+        let stored =
+            match stage_times::during!(Stage::Cache, || self.fact_cache.lookup_cells(request, key))
+            {
+                CachedCells::Found(stored) => stored,
+                CachedCells::Missing(reason) => {
+                    Reuse::Cells.miss(reason);
+                    return Ok(None);
+                },
+            };
         let Ok(reads) = serde_json::from_str::<CellReads>(&stored.reads) else {
+            Reuse::Cells.miss(Miss::InvalidData);
             return Ok(None);
         };
         if matches!(
@@ -569,6 +560,7 @@ impl<'a> FindingSource<'a> {
             .iter()
             .all(|blob| matches!(self.blob_reader.raw_bytes(blob), Ok(Some(_))))
         {
+            Reuse::Cells.miss(Miss::GitChanged);
             return Ok(None);
         }
         Ok(Some(stored.summary))
@@ -618,77 +610,6 @@ impl<'a> FindingSource<'a> {
         });
     }
 
-    /// The stored `next` reply if its commit resolutions, ancestry and outside reads still hold.
-    pub(crate) fn cached_answer(&mut self, unit: &str, key: &str) -> AnswerRecall {
-        if !self.can_memo_history() {
-            return AnswerRecall::Miss;
-        }
-        let CachedAnswer::Found(stored) = self.fact_cache.lookup_answer(unit, key) else {
-            return AnswerRecall::Miss;
-        };
-        let (Ok(commits), Ok(reads)) = (
-            serde_json::from_str(&stored.commits),
-            serde_json::from_str::<AnswerReads>(&stored.reads),
-        ) else {
-            return AnswerRecall::Miss;
-        };
-        if matches!(self.confirm_commits(commits), Ok(RecordedCommits::Unchanged))
-            && matches!(outside_reads::check(&reads.outside), ReadCheck::Unchanged)
-            && reads.ancestry.iter().all(|read| {
-                matches!(self.read_ancestry(&read.base, &read.tip), Ok(current) if current == read.ancestor)
-            })
-        {
-            AnswerRecall::Hit(stored.reply)
-        } else {
-            AnswerRecall::Miss
-        }
-    }
-
-    /// Store a `next` reply with its Git and outside reads after the ledger confirms the read.
-    pub(crate) fn store_answer(
-        &mut self,
-        unit: &str,
-        key: &str,
-        outside: Vec<OutsideRead>,
-        reply: &[u8],
-    ) {
-        if !self.can_memo_history()
-            || self
-                .commits
-                .keys()
-                .any(|revision| !batch_checkable(revision))
-        {
-            return;
-        }
-        let recorded: BTreeMap<_, _> = self.commits.iter().collect();
-        let mut ancestry: Vec<_> = self
-            .ancestors
-            .iter()
-            .map(|((base, tip), &ancestor)| AncestryRead {
-                base: base.clone(),
-                tip: tip.clone(),
-                ancestor,
-            })
-            .collect();
-        ancestry.sort_unstable();
-        let (Ok(commits), Ok(reads)) = (
-            serde_json::to_string(&recorded),
-            serde_json::to_string(&AnswerReads { outside, ancestry }),
-        ) else {
-            return;
-        };
-        let mut writer = self.blob_reader.writable_fact_cache();
-        writer.store_answer(&AnswerRow {
-            unit,
-            key,
-            commits: &commits,
-            reads: &reads,
-            reply,
-        });
-        writer.finish();
-        self.fact_cache = self.blob_reader.existing_fact_cache();
-    }
-
     fn can_memo_history(&self) -> bool {
         matches!(self.history, HistoryReader::InProcess { .. }) && history_is_stable(self.repo)
     }
@@ -720,17 +641,22 @@ impl<'a> FindingSource<'a> {
         }
     }
 
-    pub(crate) fn follow_memo(&mut self, finding: &str) -> Option<StoredMemo> {
+    pub(crate) fn follow_memo(&mut self, finding: &str) -> Result<FollowMemo, Miss> {
         let FollowMemoWrites::Collecting { unit, .. } = &self.follow_memos else {
-            return None;
+            return Err(Miss::UnstableHistory);
         };
         if !self.can_memo_history() {
-            return None;
+            return Err(Miss::UnstableHistory);
         }
-        stage_times::during!(Stage::Cache, || self.fact_cache.lookup_memo(unit, finding))
+        let memo =
+            stage_times::during!(Stage::Cache, || self.fact_cache.lookup_memo(unit, finding));
+        memo.ok_or(match self.fact_cache {
+            FactCache::Unavailable(_) => Miss::Unavailable,
+            _ => Miss::NoEntry,
+        })
     }
 
-    pub(crate) fn keep_follow_memo(&mut self, memo: StoredMemo) {
+    pub(crate) fn keep_follow_memo(&mut self, memo: MemoUpdate) {
         if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos
             && rows.keep(memo).is_err()
         {
@@ -738,7 +664,7 @@ impl<'a> FindingSource<'a> {
         }
     }
 
-    /// Confirm fixed commit resolutions and add them to the enclosing answer record.
+    /// Confirm fixed commit resolutions for a follow memo.
     pub(crate) fn confirm_follow_commits(
         &mut self,
         mut commits: BTreeMap<String, CommitResolution>,
@@ -755,9 +681,11 @@ impl<'a> FindingSource<'a> {
         blob: &str,
     ) -> Result<CachedCodeIdentity, FindingSourceFailure> {
         if !self.blob_reader.has_stable_objects() {
+            Reuse::CodeIdentities.miss(Miss::UnstableHistory);
             return Ok(CachedCodeIdentity::Unavailable);
         }
         if let Some(identity) = self.pending_code.get(blob) {
+            Reuse::CodeIdentities.hit();
             return Ok(CachedCodeIdentity::Found(identity.clone()));
         }
         let identity =
@@ -765,7 +693,13 @@ impl<'a> FindingSource<'a> {
         if matches!(identity, CachedCodeIdentity::Found(_))
             && self.blob_reader.raw_bytes(blob)?.is_none()
         {
+            Reuse::CodeIdentities.miss(Miss::GitChanged);
             return Err(FindingSourceFailure::MissingBlob(blob.to_owned()));
+        }
+        match &identity {
+            CachedCodeIdentity::Found(_) => Reuse::CodeIdentities.hit(),
+            CachedCodeIdentity::Missing => Reuse::CodeIdentities.miss(Miss::NoEntry),
+            CachedCodeIdentity::Unavailable => Reuse::CodeIdentities.miss(Miss::Unavailable),
         }
         Ok(identity)
     }
@@ -1614,8 +1548,10 @@ mod tests {
     use std::env;
     use std::error::Error;
     use std::fs;
+    use std::process::Stdio;
 
     use cargo_berth_test_support::FixtureCommand;
+    use cargo_berth_test_support::TestProcessGroup;
     use cargo_berth_test_support::fixture_tempdir;
 
     use super::*;
@@ -1713,6 +1649,183 @@ mod tests {
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
         Ok(())
+    }
+
+    #[test]
+    fn touched_paths_come_from_history_without_reading_the_workspace() -> Result<(), Box<dyn Error>>
+    {
+        let directory = fixture_tempdir("cargo-style-history-");
+        let repo = directory.path();
+        let synced = initialize_history(repo)?;
+        fs::write(repo.join("README.md"), "Change in main.\n")?;
+        let pushed = commit_history(repo)?;
+        fs::write(repo.join("Cargo.toml"), "invalid workspace manifest = [\n")?;
+        fs::write(repo.join("source.rs"), "fn staged() {}\n")?;
+        let _ = history_git(repo, ["add", "source.rs"])?;
+
+        let source = FindingSource::open(repo)?;
+        assert_eq!(
+            source.touched_since(&synced, &pushed)?,
+            BTreeSet::from(["README.md".to_owned()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn touched_paths_include_only_the_destination_of_a_weak_copy() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-history-copy-");
+        let repo = directory.path();
+        let synced = initialize_history(repo)?;
+        let mut copied = fs::read_to_string(repo.join("source.rs"))?;
+        for index in 0..8 {
+            use std::fmt::Write as _;
+            writeln!(copied, "pub fn added_{index:02}() {{}}")?;
+        }
+        fs::write(repo.join("copied.rs"), copied)?;
+        let pushed = commit_history(repo)?;
+
+        let range = format!("{synced}..{pushed}");
+        let detected = history_git(
+            repo,
+            [
+                "log",
+                "--format=",
+                "--name-status",
+                "-C",
+                "--find-copies-harder",
+                &range,
+            ],
+        )?;
+        let fields: Vec<_> = detected.split('\t').collect();
+        assert!(
+            matches!(fields.as_slice(), [status, "source.rs", "copied.rs"]
+            if status.starts_with('C') && status[1..].parse::<u8>().is_ok_and(|score| (50..70).contains(&score))),
+            "{detected}"
+        );
+        let source = FindingSource::open(repo)?;
+        assert_eq!(
+            source.touched_since(&synced, &pushed)?,
+            BTreeSet::from(["copied.rs".to_owned()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn touched_paths_include_both_rename_endpoints() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-history-rename-");
+        let repo = directory.path();
+        let synced = initialize_history(repo)?;
+        let _ = history_git(repo, ["mv", "source.rs", "moved.rs"])?;
+        let pushed = commit_history(repo)?;
+
+        let source = FindingSource::open(repo)?;
+        assert_eq!(
+            source.touched_since(&synced, &pushed)?,
+            BTreeSet::from(["moved.rs".to_owned(), "source.rs".to_owned()])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn touched_paths_reject_non_utf8_history() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-history-text-");
+        let repo = directory.path();
+        let synced = initialize_history(repo)?;
+        let blob = history_git_input(
+            repo,
+            ["hash-object", "-w", "--stdin"],
+            b"fn new_file() {}\n",
+        )?;
+        // Put the byte path directly in Git's index so the filesystem does not have to accept it.
+        let mut entry = format!("100644 {blob}\t").into_bytes();
+        entry.extend_from_slice(b"non_utf8_\xff.rs\0");
+        let _ = history_git_input(repo, ["update-index", "-z", "--index-info"], &entry)?;
+        let tree = history_git(repo, ["write-tree"])?;
+        let pushed = history_git(
+            repo,
+            [
+                "-c",
+                "user.name=History fixture",
+                "-c",
+                "user.email=history@example.invalid",
+                "commit-tree",
+                &tree,
+                "-p",
+                &synced,
+                "-m",
+                "Add a non-UTF-8 path",
+            ],
+        )?;
+
+        let source = FindingSource::open(repo)?;
+        assert!(matches!(
+            source.touched_since(&synced, &pushed),
+            Err(FindingSourceFailure::GitText { command: "log", .. })
+        ));
+        Ok(())
+    }
+
+    fn initialize_history(repo: &Path) -> Result<String, Box<dyn Error>> {
+        use std::fmt::Write as _;
+
+        let _ = history_git(repo, ["init", "-q", "--initial-branch=main"])?;
+        let mut content = String::new();
+        for index in 0..10 {
+            writeln!(content, "pub fn shared_{index:02}() {{}}")?;
+        }
+        fs::write(repo.join("source.rs"), content)?;
+        commit_history(repo)
+    }
+
+    fn commit_history(repo: &Path) -> Result<String, Box<dyn Error>> {
+        let _ = history_git(repo, ["add", "--all"])?;
+        let _ = history_git(
+            repo,
+            [
+                "-c",
+                "user.name=History fixture",
+                "-c",
+                "user.email=history@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "-qm",
+                "Update fixture history",
+            ],
+        )?;
+        history_git(repo, ["rev-parse", "HEAD"])
+    }
+
+    fn history_git<const N: usize>(repo: &Path, args: [&str; N]) -> Result<String, Box<dyn Error>> {
+        history_git_input(repo, args, &[])
+    }
+
+    fn history_git_input<const N: usize>(
+        repo: &Path,
+        args: [&str; N],
+        input: &[u8],
+    ) -> Result<String, Box<dyn Error>> {
+        let output = TestProcessGroup::spawn(
+            FixtureCommand::new("git")
+                .current_dir(repo)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?
+        .output_with_input(input)?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
     }
 
     #[derive(Debug, thiserror::Error)]

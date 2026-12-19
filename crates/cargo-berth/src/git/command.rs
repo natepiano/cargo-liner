@@ -1,31 +1,49 @@
 //! Git command construction.
 
+use std::ffi::OsStr;
 use std::io;
 use std::io::Error;
+#[cfg(test)]
+use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
 use std::process::Command;
+#[cfg(test)]
+use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
 
 use super::child;
 use super::child::ChildProcess;
 use super::constants::BERTH_EXECUTABLE_ENVIRONMENT;
+use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_BINARY;
 use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
 use super::constants::GIT_CONFIG_VALUE_PREFIX;
 use super::constants::GIT_DIAGNOSTIC_LOCALE;
 use super::constants::GIT_LOCALE_ENVIRONMENT;
-use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_REPOSITORY_ENVIRONMENT;
 use super::constants::RETENTION_MAINTENANCE_CONFIG;
 use super::constants::RETENTION_REF_CONFIG;
+use super::error::GitError;
 #[cfg(not(test))]
 use super::spawn_lock;
 
+impl ChildProcess {
+    pub(super) fn git_error(&self, source: Error) -> GitError {
+        GitError::Io(child::process_error(self.command(), source))
+    }
+}
+
+pub(super) fn command_error(command: &Command, source: Error) -> Error {
+    child::process_error(&child::description(command), source)
+}
+
 /// Seal every piped stream before another child can inherit file descriptors.
 pub(super) fn spawn_with_piped_output(command: &mut Command) -> io::Result<ChildProcess> {
-    with_spawn_lock(|| ChildProcess::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())))?
+    with_spawn_lock(|| ChildProcess::spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped())))
+        .flatten()
+        .map_err(|error| command_error(command, error))
 }
 
 /// Include dependency-owned Git probes in the pipe-creation critical section.
@@ -40,6 +58,7 @@ pub(crate) fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T>
 /// Capture output without holding the spawn lock while the child runs.
 pub(super) fn command_output(command: &mut Command) -> io::Result<Output> {
     child::command_output(command, child::GIT_COMMAND_DEADLINE)
+        .map_err(|error| command_error(command, error))
 }
 
 /// Whether a git invocation may execute repository hooks.
@@ -54,7 +73,7 @@ pub(super) enum GitHookExecutionPolicy {
 }
 
 /// Whether a git invocation left a complete process output available.
-pub(crate) enum GitCommandOutputAvailability {
+pub(super) enum GitCommandOutputAvailability {
     /// The process ran to completion, including a possible non-zero exit status.
     Available(Output),
     /// No process output exists; the invocation returned this I/O error instead.
@@ -65,6 +84,16 @@ impl From<io::Result<Output>> for GitCommandOutputAvailability {
     fn from(output: io::Result<Output>) -> Self {
         output.map_or_else(Self::Unavailable, Self::Available)
     }
+}
+
+fn executable_error(root: &Path, source: &Error) -> Error {
+    Error::new(
+        source.kind(),
+        format!(
+            "Cannot locate the cargo-berth executable for Git hooks in repository {}: {source}",
+            root.display()
+        ),
+    )
 }
 
 /// Build a git subprocess rooted at `repository_root` without optional locks.
@@ -92,7 +121,9 @@ pub(super) fn git_command_with_hook_execution_policy(
             // Preserve deliberate overrides, including paths that are not UTF-8.
             let executable = match std::env::var_os(BERTH_EXECUTABLE_ENVIRONMENT) {
                 Some(executable) if !executable.is_empty() => executable,
-                Some(_) | None => std::env::current_exe()?.into_os_string(),
+                Some(_) | None => std::env::current_exe()
+                    .map_err(|source| executable_error(repository_root, &source))?
+                    .into_os_string(),
             };
             command.env(BERTH_EXECUTABLE_ENVIRONMENT, executable);
         },
@@ -127,22 +158,81 @@ fn append_config_overlay(command: &mut Command, entries: &[(&str, &str)]) {
     );
 }
 
+/// Keep the command description with the bytes it produced.
+pub(crate) struct GitReply {
+    pub(crate) source: String,
+    pub(crate) output: Output,
+}
+
+impl GitReply {
+    pub(super) fn failure(&self) -> GitError {
+        GitError::CommandFailed {
+            command: self.source.clone(),
+            stderr:  String::from_utf8_lossy(&self.output.stderr)
+                .trim()
+                .to_owned(),
+        }
+    }
+
+    pub(crate) fn success(self) -> Result<Self, GitError> {
+        if self.output.status.success() {
+            Ok(self)
+        } else {
+            Err(self.failure())
+        }
+    }
+}
+
+/// Construct a reply from the same command builder without starting Git.
+#[cfg(test)]
+pub(crate) fn command_fixture(
+    root: &Path,
+    operation: &str,
+    code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> io::Result<GitReply> {
+    let mut command = git_command(root)?;
+    command.arg(operation);
+    Ok(GitReply {
+        source: child::description(&command),
+        output: Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        },
+    })
+}
+
+pub(crate) fn query(
+    root: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<GitReply, GitError> {
+    let mut command = git_command(root).map_err(GitError::Io)?;
+    command.args(args);
+    let source = child::description(&command);
+    let output = command_output(&mut command).map_err(GitError::Io)?;
+    Ok(GitReply { source, output })
+}
+
+pub(super) fn query_with_input(
+    root: &Path,
+    args: &[String],
+    input: &[u8],
+) -> Result<GitReply, GitError> {
+    let mut command = git_command(root).map_err(GitError::Io)?;
+    command.args(args);
+    let source = child::description(&command);
+    let output = command_output_with_input(command, input).map_err(GitError::Io)?;
+    Ok(GitReply { source, output })
+}
+
 /// Run one git operation and return its complete output.
 pub(super) fn git_output<const ARGUMENT_COUNT: usize>(
     repository_root: &Path,
     arguments: [&str; ARGUMENT_COUNT],
 ) -> io::Result<Output> {
     command_output(git_command(repository_root)?.args(arguments))
-}
-
-/// Run one read-only git operation through the typed process-execution boundary.
-pub(crate) fn git_execution(
-    repository_root: &Path,
-    arguments: &[&str],
-) -> GitCommandOutputAvailability {
-    git_command(repository_root)
-        .and_then(|mut command| command_output(command.args(arguments)))
-        .into()
 }
 
 /// Run one git operation whose revision arguments are assembled at runtime.
@@ -154,6 +244,7 @@ pub(super) fn git_output_dynamic(
 }
 
 /// Run one dynamically assembled git operation with complete standard input.
+#[cfg(test)]
 pub(super) fn git_output_dynamic_with_input(
     repository_root: &Path,
     arguments: &[String],
@@ -165,41 +256,51 @@ pub(super) fn git_output_dynamic_with_input(
 }
 
 /// Run one dynamically assembled git operation with a repository-hook execution policy.
-pub(super) fn git_output_dynamic_with_hook_execution_policy(
+pub(super) fn query_with_policy(
     repository_root: &Path,
     arguments: &[String],
     hook_execution_policy: GitHookExecutionPolicy,
-) -> io::Result<Output> {
-    command_output(
-        git_command_with_hook_execution_policy(repository_root, hook_execution_policy)?
-            .args(arguments),
-    )
+) -> io::Result<GitReply> {
+    let mut command =
+        git_command_with_hook_execution_policy(repository_root, hook_execution_policy)?;
+    command.args(arguments);
+    let source = child::description(&command);
+    let output = command_output(&mut command)?;
+    Ok(GitReply { source, output })
 }
 
-/// Run one dynamically assembled git operation with a repository-hook execution policy.
-pub(super) fn git_output_dynamic_with_hook_execution_policy_and_input(
+/// Run a hook-aware command with input and keep its source.
+pub(super) fn query_with_policy_and_input(
     repository_root: &Path,
     arguments: &[String],
     hook_execution_policy: GitHookExecutionPolicy,
     input: &[u8],
-) -> io::Result<Output> {
+) -> io::Result<GitReply> {
     let mut command =
         git_command_with_hook_execution_policy(repository_root, hook_execution_policy)?;
     command.args(arguments);
-    command_output_with_input(command, input)
+    let child = spawn_with_piped_output(command.stdin(Stdio::piped()))?;
+    child_reply(child, input)
+}
+
+pub(super) fn child_reply(child: ChildProcess, input: &[u8]) -> io::Result<GitReply> {
+    let source = child.command().to_owned();
+    let output = child_output_with_input(child, input)?;
+    Ok(GitReply { source, output })
 }
 
 /// Run a configured git command while writing its complete standard input concurrently.
 fn command_output_with_input(mut command: Command, input: &[u8]) -> io::Result<Output> {
-    child_output_with_input(
-        spawn_with_piped_output(command.stdin(Stdio::piped()))?,
-        input,
-    )
+    let child = spawn_with_piped_output(command.stdin(Stdio::piped()))?;
+    child_output_with_input(child, input)
 }
 
 /// Finish an already started command while draining its output and supplying its input.
 pub(super) fn child_output_with_input(child: ChildProcess, input: &[u8]) -> io::Result<Output> {
-    child.output(input.to_vec(), child::GIT_COMMAND_DEADLINE, |_| {})
+    let description = child.command().to_owned();
+    child
+        .output(input.to_vec(), child::GIT_COMMAND_DEADLINE, |_| {})
+        .map_err(|error| child::process_error(&description, error))
 }
 
 #[cfg(test)]
@@ -226,6 +327,15 @@ mod tests {
     /// Input past every default pipe capacity, so a child that exits without reading it always
     /// leaves the writer facing a closed pipe.
     const UNREAD_INPUT_BYTES: usize = 256 * 1024;
+
+    #[test]
+    fn executable_lookup_names_the_repository() {
+        assert_eq!(
+            super::executable_error(super::Path::new("/repo"), &std::io::Error::other("denied"))
+                .to_string(),
+            "Cannot locate the cargo-berth executable for Git hooks in repository /repo: denied"
+        );
+    }
 
     #[test]
     fn stalled_child_exit_is_named_and_the_child_is_reaped() -> Result<(), Box<dyn Error>> {

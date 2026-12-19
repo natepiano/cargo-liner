@@ -3,10 +3,15 @@
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::fs::FileType;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 use uuid::Uuid;
 
@@ -64,6 +69,15 @@ impl FromIterator<PathBuf> for DiscoveryCeilings {
         ceilings.extend(paths.filter(|path| path.is_absolute()));
         Self(ceilings)
     }
+}
+
+#[cfg(test)]
+static REGISTERED_PATH_READS: AtomicUsize = AtomicUsize::new(0);
+
+fn registered_path_type(path: &Path) -> Option<FileType> {
+    #[cfg(test)]
+    REGISTERED_PATH_READS.fetch_add(1, Ordering::Relaxed);
+    fs::metadata(path).ok().map(|metadata| metadata.file_type())
 }
 
 fn is_git_directory(directory: &Path) -> bool {
@@ -125,14 +139,17 @@ impl WorktreeContext {
         invocation_directory: &Path,
         ceilings: &DiscoveryCeilings,
     ) -> Result<Self, LedgerError> {
-        let invocation_directory = fs::canonicalize(invocation_directory)?;
+        let invocation_directory = fs::canonicalize(invocation_directory).map_err(
+            LedgerError::io_at("resolve the invocation directory", invocation_directory),
+        )?;
         for repository_root in invocation_directory.ancestors() {
             if repository_root != invocation_directory && ceilings.contains(repository_root) {
                 break;
             }
             let dot_git = repository_root.join(GIT_DIRECTORY_NAME);
             if is_git_directory(&dot_git) {
-                let common_git_directory = fs::canonicalize(&dot_git)?;
+                let common_git_directory = fs::canonicalize(&dot_git)
+                    .map_err(LedgerError::io_at("resolve the Git directory", &dot_git))?;
                 return Self::build(
                     repository_root,
                     common_git_directory.clone(),
@@ -160,8 +177,11 @@ impl WorktreeContext {
                 };
             }
         }
-        Err(LedgerError::RepositoryNotFound)
+        Err(LedgerError::RepositoryNotFound(invocation_directory))
     }
+
+    #[cfg(test)]
+    pub(crate) fn registered_path_reads() -> usize { REGISTERED_PATH_READS.load(Ordering::Relaxed) }
 
     /// Validate one root already returned by Git's worktree registry.
     pub(crate) fn from_registered_root(
@@ -172,7 +192,10 @@ impl WorktreeContext {
             return Ok(RegisteredWorktreeAvailability::Unavailable);
         };
         let dot_git = repository_root.join(GIT_DIRECTORY_NAME);
-        if dot_git.is_dir() {
+        let Some(kind) = registered_path_type(&dot_git) else {
+            return Ok(RegisteredWorktreeAvailability::Unavailable);
+        };
+        if kind.is_dir() {
             let Ok(registered_git_directory) = fs::canonicalize(&dot_git) else {
                 return Ok(RegisteredWorktreeAvailability::Unavailable);
             };
@@ -187,7 +210,7 @@ impl WorktreeContext {
             )
             .map(RegisteredWorktreeAvailability::Readable);
         }
-        if dot_git.is_file() {
+        if kind.is_file() {
             let Ok(administrative_directory) = read_git_directory_file(&dot_git) else {
                 return Ok(RegisteredWorktreeAvailability::Unavailable);
             };
@@ -233,18 +256,33 @@ impl WorktreeContext {
         common_git_directory: PathBuf,
         worktree_kind: WorktreeKind,
     ) -> Result<Self, LedgerError> {
-        let repository_root = fs::canonicalize(repository_root)?;
+        let repository_root = fs::canonicalize(repository_root).map_err(LedgerError::io_at(
+            "resolve the worktree root",
+            repository_root,
+        ))?;
         let locator = match worktree_kind {
             WorktreeKind::Main => ".".to_owned(),
             WorktreeKind::Linked => worktree_administrative_directory
                 .strip_prefix(&common_git_directory)
-                .map_err(|_| LedgerError::AdministrativeDirectoryOutsideCommonGitDirectory)?
+                .map_err(
+                    |_| LedgerError::AdministrativeDirectoryOutsideCommonGitDirectory {
+                        administrative: worktree_administrative_directory.clone(),
+                        common:         common_git_directory.clone(),
+                    },
+                )?
                 .to_str()
-                .ok_or(LedgerError::NonUtf8AdministrativePath)?
+                .ok_or_else(|| {
+                    LedgerError::NonUtf8GitPath(worktree_administrative_directory.clone())
+                })?
                 .to_owned(),
         };
-        let administrative_locator = WorktreeAdministrativeLocator::from_str(&locator)
-            .map_err(|_| LedgerError::InvalidAdministrativeLocator(locator))?;
+        let administrative_locator =
+            WorktreeAdministrativeLocator::from_str(&locator).map_err(|_| {
+                LedgerError::InvalidAdministrativeLocator(
+                    repository_root.join(GIT_DIRECTORY_NAME),
+                    locator,
+                )
+            })?;
         let shared_ledger_directory =
             SharedLedgerDirectory(common_git_directory.join(LEDGER_DIRECTORY_NAME));
         Ok(Self {
@@ -269,13 +307,25 @@ impl WorktreeContext {
             WorktreeKind::Main => ".".to_owned(),
             WorktreeKind::Linked => worktree_administrative_directory
                 .strip_prefix(&common_git_directory)
-                .map_err(|_| LedgerError::AdministrativeDirectoryOutsideCommonGitDirectory)?
+                .map_err(
+                    |_| LedgerError::AdministrativeDirectoryOutsideCommonGitDirectory {
+                        administrative: worktree_administrative_directory.clone(),
+                        common:         common_git_directory.clone(),
+                    },
+                )?
                 .to_str()
-                .ok_or(LedgerError::NonUtf8AdministrativePath)?
+                .ok_or_else(|| {
+                    LedgerError::NonUtf8GitPath(worktree_administrative_directory.clone())
+                })?
                 .to_owned(),
         };
-        let administrative_locator = WorktreeAdministrativeLocator::from_str(&locator)
-            .map_err(|_| LedgerError::InvalidAdministrativeLocator(locator))?;
+        let administrative_locator =
+            WorktreeAdministrativeLocator::from_str(&locator).map_err(|_| {
+                LedgerError::InvalidAdministrativeLocator(
+                    repository_root.join(GIT_DIRECTORY_NAME),
+                    locator,
+                )
+            })?;
         let shared_ledger_directory =
             SharedLedgerDirectory(common_git_directory.join(LEDGER_DIRECTORY_NAME));
         Ok(Self {
@@ -301,6 +351,13 @@ impl WorktreeContext {
 
     /// Return the shared cargo-berth ledger directory.
     pub(crate) fn ledger_directory(&self) -> PathBuf { self.shared_ledger_directory.0.clone() }
+
+    /// Return the shared journal path for this worktree.
+    pub(crate) fn journal_path(&self) -> PathBuf {
+        self.shared_ledger_directory
+            .0
+            .join(super::JOURNAL_FILE_NAME)
+    }
 
     /// Return the common-directory-relative worktree administrative locator.
     pub(crate) const fn administrative_locator(&self) -> &WorktreeAdministrativeLocator {
@@ -355,11 +412,11 @@ impl WorktreeContext {
 
     /// Read the marker that a newly created cover should join.
     pub(crate) fn existing_coordination_run(&self) -> Result<ExistingCoordinationRun, LedgerError> {
-        match fs::read_to_string(
-            self.administrative_directory
-                .0
-                .join(COORDINATION_RUN_MARKER_FILE_NAME),
-        ) {
+        let marker_path = self
+            .administrative_directory
+            .0
+            .join(COORDINATION_RUN_MARKER_FILE_NAME);
+        match fs::read_to_string(&marker_path) {
             Ok(value) => Ok(value.trim().parse().map_or(
                 ExistingCoordinationRun::Absent,
                 ExistingCoordinationRun::Present,
@@ -367,7 +424,11 @@ impl WorktreeContext {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 Ok(ExistingCoordinationRun::Absent)
             },
-            Err(error) => Err(LedgerError::Io(error)),
+            Err(error) => Err(LedgerError::io(
+                "read the coordination-run marker",
+                &marker_path,
+                error,
+            )),
         }
     }
 
@@ -432,50 +493,73 @@ impl WorktreeContext {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 Ok(CoordinationRunMarkerAtRetirement::AlreadyAbsent)
             },
-            Err(error) => Err(LedgerError::Io(error)),
+            Err(error) => Err(LedgerError::io(
+                "detach the coordination-run marker",
+                &marker_path,
+                error,
+            )),
         }
     }
 }
 
 fn read_git_directory_file(dot_git_path: &Path) -> Result<PathBuf, LedgerError> {
-    let contents = fs::read_to_string(dot_git_path)?;
+    let contents = fs::read_to_string(dot_git_path).map_err(LedgerError::io_at(
+        "read the worktree Git locator",
+        dot_git_path,
+    ))?;
     let locator = contents
         .trim()
         .strip_prefix("gitdir:")
         .map(str::trim)
         .filter(|locator| !locator.is_empty())
-        .ok_or(LedgerError::InvalidGitDirectoryFile)?;
+        .ok_or_else(|| LedgerError::InvalidGitDirectoryFile(dot_git_path.to_owned()))?;
     let locator = PathBuf::from(locator);
     let repository_root = dot_git_path
         .parent()
-        .ok_or(LedgerError::InvalidGitDirectoryFile)?;
+        .ok_or_else(|| LedgerError::InvalidGitDirectoryFile(dot_git_path.to_owned()))?;
     let administrative_directory = if locator.is_absolute() {
         locator
     } else {
         repository_root.join(locator)
     };
-    fs::canonicalize(administrative_directory).map_err(LedgerError::Io)
+    fs::canonicalize(&administrative_directory).map_err(LedgerError::io_at(
+        "resolve the worktree administrative directory",
+        &administrative_directory,
+    ))
 }
 
 fn read_git_administrative_layout(
     worktree_administrative_directory: &Path,
 ) -> Result<GitAdministrativeLayout, LedgerError> {
-    let contents = match fs::read_to_string(worktree_administrative_directory.join("commondir")) {
+    let common_directory_file = worktree_administrative_directory.join("commondir");
+    let contents = match fs::read_to_string(&common_directory_file) {
         Ok(contents) => contents,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok(GitAdministrativeLayout::Main);
         },
-        Err(error) => return Err(LedgerError::Io(error)),
+        Err(error) => {
+            return Err(LedgerError::io(
+                "read the common Git directory locator",
+                &common_directory_file,
+                error,
+            ));
+        },
     };
     let locator = contents.trim();
     if locator.is_empty() {
-        return Err(LedgerError::InvalidCommonDirectoryFile);
+        return Err(LedgerError::InvalidCommonDirectoryFile(
+            common_directory_file,
+        ));
     }
-    fs::canonicalize(worktree_administrative_directory.join(locator))
+    let common_directory = worktree_administrative_directory.join(locator);
+    fs::canonicalize(&common_directory)
         .map(|common_git_directory| GitAdministrativeLayout::Linked {
             common_git_directory,
         })
-        .map_err(LedgerError::Io)
+        .map_err(LedgerError::io_at(
+            "resolve the common Git directory",
+            &common_directory,
+        ))
 }
 
 #[cfg(test)]
@@ -489,6 +573,7 @@ mod tests {
     use std::fs;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
+    use std::path::Path;
     use std::path::PathBuf;
 
     use tempfile::tempdir;
@@ -497,11 +582,90 @@ mod tests {
     use super::CoordinationRunMarkerAtRetirement;
     use super::CoordinationRunMarkerRemoval;
     use super::DiscoveryCeilings;
+    use super::GIT_DIRECTORY_NAME;
     use super::WorktreeContext;
+    use super::read_git_administrative_layout;
+    use super::read_git_directory_file;
     use crate::ids::CoordinationRunId;
     use crate::ids::WorktreeKind;
     use crate::ledger::LedgerError;
     use crate::ledger::test_support;
+
+    #[test]
+    fn worktree_context_failures_name_the_administrative_paths() {
+        let common = PathBuf::from("/repository/.git");
+        let outside = PathBuf::from("/other/.git/worktrees/linked");
+        let result = WorktreeContext::build_registered(
+            Path::new("/linked"),
+            outside,
+            common.clone(),
+            WorktreeKind::Linked,
+        );
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+            Some(
+                "worktree administrative directory /other/.git/worktrees/linked is outside common git directory /repository/.git"
+            ),
+        );
+
+        let error =
+            LedgerError::NonUtf8GitPath(common.join(OsStr::from_bytes(b"worktrees/bad\xff")));
+        assert_eq!(
+            error.to_string(),
+            "Git path /repository/.git/worktrees/bad\\xff is not UTF-8"
+        );
+    }
+
+    #[test]
+    fn linked_locator_names_the_checkout_file() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let root = directory.path().canonicalize()?;
+        let admin = root.join("admin");
+        fs::create_dir(&admin)?;
+        fs::write(root.join(".git"), "gitdir: admin")?;
+        fs::write(admin.join("commondir"), ".")?;
+        let error = WorktreeContext::discover(&root)
+            .err()
+            .ok_or("expected an empty locator")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid worktree administrative locator in {}: \"\"",
+                root.join(".git").display()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_worktree_locators_name_the_files() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let dot_git = directory.path().join(".git");
+        let common_directory_file = directory.path().join("commondir");
+        fs::write(&dot_git, "gitdir: \n")?;
+        fs::write(&common_directory_file, "\n")?;
+        let Err(gitdir_error) = read_git_directory_file(&dot_git) else {
+            return Err("expected an invalid gitdir locator".into());
+        };
+        let Err(common_directory_error) = read_git_administrative_layout(directory.path()) else {
+            return Err("expected an invalid commondir locator".into());
+        };
+        assert_eq!(
+            gitdir_error.to_string(),
+            format!(
+                "Worktree file {} has no valid gitdir locator.",
+                dot_git.display()
+            )
+        );
+        assert_eq!(
+            common_directory_error.to_string(),
+            format!(
+                "Worktree file {} has no common directory locator.",
+                common_directory_file.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_empty_git_directory_is_not_a_repository() {
@@ -518,7 +682,7 @@ mod tests {
 
         assert!(matches!(
             WorktreeContext::discover_with_ceilings(&child, &ceilings),
-            Err(LedgerError::RepositoryNotFound)
+            Err(LedgerError::RepositoryNotFound(_))
         ));
     }
 
@@ -532,7 +696,7 @@ mod tests {
 
         assert!(matches!(
             WorktreeContext::discover_with_ceilings(&child, &ceilings),
-            Err(LedgerError::RepositoryNotFound)
+            Err(LedgerError::RepositoryNotFound(_))
         ));
     }
 
@@ -549,7 +713,7 @@ mod tests {
 
         assert!(matches!(
             WorktreeContext::discover_with_ceilings(&child, &ceilings),
-            Err(LedgerError::RepositoryNotFound)
+            Err(LedgerError::RepositoryNotFound(_))
         ));
     }
 
@@ -638,7 +802,7 @@ mod tests {
                 &child,
                 &DiscoveryCeilings::from(list.as_os_str())
             ),
-            Err(LedgerError::RepositoryNotFound)
+            Err(LedgerError::RepositoryNotFound(_))
         ));
     }
 
@@ -650,7 +814,7 @@ mod tests {
         fs::create_dir(&repository_root).expect("worktree directory should exist");
         fs::create_dir(&administrative_directory).expect("administrative directory should exist");
         fs::write(
-            repository_root.join(".git"),
+            repository_root.join(GIT_DIRECTORY_NAME),
             format!("gitdir: {}\n", administrative_directory.display()),
         )
         .expect("git directory file should write");

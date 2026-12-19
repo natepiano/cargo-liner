@@ -1,10 +1,9 @@
 mod constants;
 mod project;
 
+pub(super) use constants::PROJECTS_HEADER;
 pub(super) use project::LintCell;
 pub(super) use project::LintColumnStatus;
-pub(super) use project::PROJECTS_HEADER;
-pub(super) use project::ProjectColumnLayout;
 pub(super) use project::ProjectDiskAnnotation;
 pub(super) use project::ProjectGitIndicator;
 pub(super) use project::ProjectListWidths;

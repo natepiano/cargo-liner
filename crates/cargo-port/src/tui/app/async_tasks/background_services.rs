@@ -29,6 +29,11 @@ use crate::tui::app::App;
 use crate::tui::project_list::ProjectPathLookup::Found;
 use crate::tui::startup_services::StartupEffect;
 
+pub(super) enum DisplayedCratesIoVersion<'a> {
+    NotDisplayed,
+    Displayed(&'a str),
+}
+
 impl App {
     /// Register file-system watchers for every item in the tree after a
     /// single-pass scan delivers the complete tree.
@@ -125,21 +130,34 @@ impl App {
     /// once the network is back.
     pub(in crate::tui::app) fn refetch_missing_crates_io_targets(&self) {
         let mut plan = self.collect_crates_io_fetch_plan();
-        plan.retain_paths(|path| self.displayed_crates_io_version(path).is_none());
+        plan.retain_paths(|path| {
+            matches!(
+                self.displayed_crates_io_version(path),
+                DisplayedCratesIoVersion::NotDisplayed
+            )
+        });
         self.dispatch_crates_io_fetches(plan);
     }
-    /// The crates.io version currently on display for `path`, if one has
-    /// landed. Looks the project up via either the rust-info or vendored
-    /// accessor; `None` for either resolution means "no version yet."
-    pub(super) fn displayed_crates_io_version(&self, path: &AbsolutePath) -> Option<&str> {
-        self.project_list
+    /// Use the vendored version only when `rust_info_at_path` finds no Rust entry.
+    pub(super) fn displayed_crates_io_version(
+        &self,
+        path: &AbsolutePath,
+    ) -> DisplayedCratesIoVersion<'_> {
+        let version = self
+            .project_list
             .rust_info_at_path(path.as_path())
-            .and_then(|rust| rust.crates_io.version())
-            .or_else(|| {
-                self.project_list
-                    .vendored_at_path(path.as_path())
-                    .and_then(|vendored| vendored.crates_io.version())
-            })
+            .map_or_else(
+                || {
+                    self.project_list
+                        .vendored_at_path(path.as_path())
+                        .and_then(|vendored| vendored.crates_io.version())
+                },
+                |rust| rust.crates_io.version(),
+            );
+        version.map_or(
+            DisplayedCratesIoVersion::NotDisplayed,
+            DisplayedCratesIoVersion::Displayed,
+        )
     }
     /// Fan the plan out to [`CRATES_IO_FETCH_WORKERS`] rayon workers, each
     /// driving its share through the crates.io fetch lifecycle — queued
@@ -226,6 +244,49 @@ pub(in crate::tui::app) struct CratesIoFetchPlan {
     by_name: BTreeMap<String, CratesIoFetchTarget>,
 }
 
+pub(super) enum CratesIoPathQuery<'a> {
+    NotPlanned,
+    Planned(&'a str),
+}
+
+#[derive(Clone, Copy)]
+enum WorkspaceReleasePolicy<'a> {
+    Independent,
+    Coordinated(&'a CratesIoReleaseGroupConfig),
+}
+
+impl WorkspaceReleasePolicy<'_> {
+    fn notification_for_entry(
+        self,
+        name: &str,
+
+        release_groups: &[CratesIoReleaseGroupConfig],
+    ) -> ReleaseNotification {
+        if let Self::Coordinated(release_group) = self {
+            return if name == release_group.representative {
+                ReleaseNotification::Group {
+                    label: release_group.toast_label().to_string(),
+                }
+            } else {
+                ReleaseNotification::Suppress
+            };
+        }
+
+        for release_group in release_groups {
+            if release_group.members.iter().any(|member| member == name) {
+                return ReleaseNotification::Suppress;
+            }
+            if !release_group.members.is_empty() && name == release_group.representative {
+                return ReleaseNotification::Group {
+                    label: release_group.toast_label().to_string(),
+                };
+            }
+        }
+
+        ReleaseNotification::Crate
+    }
+}
+
 struct CratesIoFetchTarget {
     paths:        Vec<AbsolutePath>,
     notification: ReleaseNotification,
@@ -257,6 +318,12 @@ pub(in crate::tui::app) enum PriorityFetchSelection {
     Selected(PriorityFetchTarget),
 }
 
+pub(super) enum CratesIoRefreshSelection {
+    NoTargets,
+    AgeGated,
+    Ready(CratesIoRefreshTarget),
+}
+
 pub(super) struct CratesIoRefreshTarget {
     pub(super) name:         String,
     pub(super) paths:        Vec<AbsolutePath>,
@@ -270,6 +337,11 @@ pub(super) enum ReleaseNotification {
     Suppress,
 }
 
+pub(super) enum ReleaseAnnouncement {
+    Suppressed,
+    Named(String),
+}
+
 impl ReleaseNotification {
     fn merged(self, incoming: Self) -> Self {
         match (self, incoming) {
@@ -279,11 +351,11 @@ impl ReleaseNotification {
         }
     }
 
-    pub(super) fn into_name(self, crate_name: String) -> Option<String> {
+    pub(super) fn into_announcement(self, crate_name: String) -> ReleaseAnnouncement {
         match self {
-            Self::Crate => Some(crate_name),
-            Self::Group { label } => Some(label),
-            Self::Suppress => None,
+            Self::Crate => ReleaseAnnouncement::Named(crate_name),
+            Self::Group { label } => ReleaseAnnouncement::Named(label),
+            Self::Suppress => ReleaseAnnouncement::Suppressed,
         }
     }
 }
@@ -316,7 +388,7 @@ impl CratesIoFetchPlan {
     /// a path and need the name to query for it must resolve it here, so
     /// the pair always comes from one project — a version fetched under
     /// one name is written back to that name's paths and no others.
-    pub(super) fn name_for_path(&self, path: &Path) -> Option<&str> {
+    pub(super) fn name_for_path(&self, path: &Path) -> CratesIoPathQuery<'_> {
         self.by_name
             .iter()
             .find(|(_, target)| {
@@ -325,17 +397,18 @@ impl CratesIoFetchPlan {
                     .iter()
                     .any(|candidate| candidate.as_path() == path)
             })
-            .map(|(name, _)| name.as_str())
+            .map_or(CratesIoPathQuery::NotPlanned, |(name, _)| {
+                CratesIoPathQuery::Planned(name)
+            })
     }
 
     /// The priority fetch target for `path`: the path paired with the
     /// crates.io query for the name published from it.
     pub(in crate::tui::app) fn priority_target(&self, path: AbsolutePath) -> PriorityFetchTarget {
-        let crates_io_query = self
-            .name_for_path(path.as_path())
-            .map_or(PriorityCratesIoQuery::Skip, |name| {
-                PriorityCratesIoQuery::Fetch(name.to_string())
-            });
+        let crates_io_query = match self.name_for_path(path.as_path()) {
+            CratesIoPathQuery::NotPlanned => PriorityCratesIoQuery::Skip,
+            CratesIoPathQuery::Planned(name) => PriorityCratesIoQuery::Fetch(name.to_string()),
+        };
         PriorityFetchTarget {
             path,
             crates_io_query,
@@ -352,32 +425,29 @@ impl CratesIoFetchPlan {
         });
     }
 
-    /// Remove and return the name whose last crates.io query is oldest,
-    /// provided that query is at least `min_age` old. A name missing from
-    /// `checked_at` has never been queried and sorts oldest. `None` means
-    /// the plan is empty or every name was queried more recently than
-    /// `min_age` — the steady state once the whole set has been covered.
+    /// Select the oldest query. Names absent from `checked_at` take priority.
+    /// Return `AgeGated` when all queries are younger than `min_age`.
     pub(super) fn take_stalest(
-        mut self,
+        self,
         checked_at: &HashMap<String, Instant>,
         now: Instant,
         min_age: Duration,
-    ) -> Option<CratesIoRefreshTarget> {
-        let name = self
+    ) -> CratesIoRefreshSelection {
+        let Some((name, target)) = self
             .by_name
-            .keys()
-            .max_by_key(|name| query_age(checked_at, name, now))?
-            .clone();
+            .into_iter()
+            .max_by_key(|(name, _)| query_age(checked_at, name, now))
+        else {
+            return CratesIoRefreshSelection::NoTargets;
+        };
         if query_age(checked_at, &name, now) < min_age {
-            return None;
+            return CratesIoRefreshSelection::AgeGated;
         }
-        self.by_name
-            .remove(&name)
-            .map(|target| CratesIoRefreshTarget {
-                name,
-                paths: target.paths,
-                notification: target.notification,
-            })
+        CratesIoRefreshSelection::Ready(CratesIoRefreshTarget {
+            name,
+            paths: target.paths,
+            notification: target.notification,
+        })
     }
 
     /// Split the plan into at most `workers` non-empty round-robin
@@ -410,46 +480,17 @@ fn collect_plan_children(
     plan: &mut CratesIoFetchPlan,
     release_groups: &[CratesIoReleaseGroupConfig],
 ) {
-    fn notification_for_entry(
-        name: &str,
-        workspace_group: Option<&CratesIoReleaseGroupConfig>,
-        release_groups: &[CratesIoReleaseGroupConfig],
-    ) -> ReleaseNotification {
-        if let Some(release_group) = workspace_group {
-            return if name == release_group.representative {
-                ReleaseNotification::Group {
-                    label: release_group.toast_label().to_string(),
-                }
-            } else {
-                ReleaseNotification::Suppress
-            };
-        }
-
-        for release_group in release_groups {
-            if release_group.members.iter().any(|member| member == name) {
-                return ReleaseNotification::Suppress;
-            }
-            if !release_group.members.is_empty() && name == release_group.representative {
-                return ReleaseNotification::Group {
-                    label: release_group.toast_label().to_string(),
-                };
-            }
-        }
-
-        ReleaseNotification::Crate
-    }
-
     fn push_entry(
         entry: &dyn ProjectFields,
         plan: &mut CratesIoFetchPlan,
-        workspace_group: Option<&CratesIoReleaseGroupConfig>,
+        workspace_policy: WorkspaceReleasePolicy<'_>,
         release_groups: &[CratesIoReleaseGroupConfig],
     ) {
         if let Some(name) = entry.crates_io_name() {
             plan.insert(
                 name,
                 entry.path(),
-                notification_for_entry(name, workspace_group, release_groups),
+                workspace_policy.notification_for_entry(name, release_groups),
             );
         }
     }
@@ -459,32 +500,48 @@ fn collect_plan_children(
         plan: &mut CratesIoFetchPlan,
         release_groups: &[CratesIoReleaseGroupConfig],
     ) {
-        let workspace_group = workspace.crates_io_name().and_then(|name| {
-            release_groups.iter().find(|release_group| {
-                release_group.workspace_members == WorkspaceMemberInclusion::Include
-                    && release_group.representative == name
+        let workspace_policy = workspace
+            .crates_io_name()
+            .and_then(|name| {
+                release_groups.iter().find(|release_group| {
+                    release_group.workspace_members == WorkspaceMemberInclusion::Include
+                        && release_group.representative == name
+                })
             })
-        });
-        push_entry(workspace, plan, workspace_group, release_groups);
+            .map_or(
+                WorkspaceReleasePolicy::Independent,
+                WorkspaceReleasePolicy::Coordinated,
+            );
+        push_entry(workspace, plan, workspace_policy, release_groups);
         for group in workspace.groups() {
             for member in group.members() {
-                push_package(member, plan, workspace_group, release_groups);
+                push_package(member, plan, workspace_policy, release_groups);
             }
         }
         for vendored in workspace.vendored() {
-            push_entry(vendored, plan, None, release_groups);
+            push_entry(
+                vendored,
+                plan,
+                WorkspaceReleasePolicy::Independent,
+                release_groups,
+            );
         }
     }
 
     fn push_package(
         package: &Package,
         plan: &mut CratesIoFetchPlan,
-        workspace_group: Option<&CratesIoReleaseGroupConfig>,
+        workspace_policy: WorkspaceReleasePolicy<'_>,
         release_groups: &[CratesIoReleaseGroupConfig],
     ) {
-        push_entry(package, plan, workspace_group, release_groups);
+        push_entry(package, plan, workspace_policy, release_groups);
         for vendored in package.vendored() {
-            push_entry(vendored, plan, None, release_groups);
+            push_entry(
+                vendored,
+                plan,
+                WorkspaceReleasePolicy::Independent,
+                release_groups,
+            );
         }
     }
 
@@ -493,7 +550,12 @@ fn collect_plan_children(
             push_workspace(workspace, plan, release_groups);
         },
         RootItem::Rust(RustProject::Package(package)) => {
-            push_package(package, plan, None, release_groups);
+            push_package(
+                package,
+                plan,
+                WorkspaceReleasePolicy::Independent,
+                release_groups,
+            );
         },
         RootItem::Worktrees(group) => {
             for entry in group.iter_entries() {
@@ -502,7 +564,12 @@ fn collect_plan_children(
                         push_workspace(workspace, plan, release_groups);
                     },
                     RustProject::Package(package) => {
-                        push_package(package, plan, None, release_groups);
+                        push_package(
+                            package,
+                            plan,
+                            WorkspaceReleasePolicy::Independent,
+                            release_groups,
+                        );
                     },
                 }
             }
@@ -512,10 +579,6 @@ fn collect_plan_children(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    reason = "tests should panic on unexpected values"
-)]
 mod tests {
     use super::*;
     use crate::config::WorkspaceMemberInclusion;
@@ -577,11 +640,12 @@ mod tests {
             ("stalest".to_string(), base),
         ]);
 
-        let target = plan
-            .take_stalest(&checked_at, now, min_age)
-            .expect("one name is past the age gate");
-        assert_eq!(target.name, "stalest", "the oldest query goes first");
-        assert_eq!(target.paths, vec![abs("/x/stalest")]);
+        assert!(
+            matches!(plan.take_stalest(&checked_at, now, min_age),
+                CratesIoRefreshSelection::Ready(target) if target.name == "stalest" && target.paths == vec![abs("/x/stalest")]
+            ),
+            "the oldest query goes first"
+        );
     }
 
     #[test]
@@ -594,12 +658,11 @@ mod tests {
         plan.insert("new", &abs("/x/new"), ReleaseNotification::Crate);
         let checked_at = HashMap::from([("queried".to_string(), base)]);
 
-        let target = plan
-            .take_stalest(&checked_at, now, min_age)
-            .expect("the unstamped name is eligible");
-        assert_eq!(
-            target.name, "new",
-            "a name discovered mid-session outranks every stamped one"
+        assert!(
+            matches!(plan.take_stalest(&checked_at, now, min_age),
+                CratesIoRefreshSelection::Ready(target) if target.name == "new"
+            ),
+            "a new name takes priority over every previous query"
         );
     }
 
@@ -613,13 +676,17 @@ mod tests {
         let checked_at = HashMap::from([("recent".to_string(), base)]);
 
         assert!(
-            plan.take_stalest(&checked_at, now, min_age).is_none(),
+            matches!(
+                plan.take_stalest(&checked_at, now, min_age),
+                CratesIoRefreshSelection::AgeGated
+            ),
             "a name queried inside the window is not re-queried"
         );
         assert!(
-            CratesIoFetchPlan::default()
-                .take_stalest(&HashMap::new(), now, min_age)
-                .is_none(),
+            matches!(
+                CratesIoFetchPlan::default().take_stalest(&HashMap::new(), now, min_age),
+                CratesIoRefreshSelection::NoTargets
+            ),
             "an empty plan yields nothing to refresh"
         );
     }

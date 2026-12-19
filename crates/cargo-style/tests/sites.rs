@@ -2,6 +2,8 @@
 
 #[path = "../src/cache_constants.rs"]
 mod cache_constants;
+#[path = "support/search.rs"]
+mod search;
 
 use std::path::Path;
 use std::process::Output;
@@ -16,17 +18,12 @@ use serde_json::Value;
 
 mod support;
 
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
 use support::git_input;
-use support::output_with_input;
 use support::parity::STATE_DIRECTORY;
 use support::parity::process;
-use support::parity_checkout;
 
-const ORACLE_SOURCE: &[u8] = include_bytes!("sites/oracle.py");
 const RIPGREP_CONFIG: &str = "RIPGREP_CONFIG_PATH";
 
 #[derive(Deserialize)]
@@ -55,7 +52,7 @@ struct SitesCase {
     expected: ExpectedSites,
 }
 
-fn oracle_cases(checkout: &ParityPython, root: &Path) -> TestResult<Vec<SitesCase>> {
+fn oracle_cases(root: &Path) -> TestResult<Vec<SitesCase>> {
     let repo = root.join("repo");
     std::fs::create_dir(&repo)?;
     git(
@@ -69,21 +66,7 @@ fn oracle_cases(checkout: &ParityPython, root: &Path) -> TestResult<Vec<SitesCas
     )?;
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE_SOURCE,
-    )?;
+    let output = support::restore(root, "sites/oracle")?;
     assert!(
         output.status.success(),
         "Python sites oracle: {}",
@@ -100,6 +83,7 @@ impl SitesCase {
         let before = std::fs::read(&ledger)?;
         let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
         command
+            .env("PATH", search::path()?)
             .env("HOME", root.join("home"))
             .env(STATE_DIRECTORY, state)
             .env_remove(PARSE_COUNT_ENV)
@@ -165,13 +149,10 @@ impl SitesCase {
 
 #[test]
 fn regex_sites_match_the_python_ledger() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let directory = fixture_tempdir("cargo-style-sites-");
     let root = directory.path();
     let state = root.join("state");
-    let cases = oracle_cases(&checkout, root)?;
+    let cases = oracle_cases(root)?;
     for case in &cases {
         case.compare(&case.run(root, &state)?)?;
     }

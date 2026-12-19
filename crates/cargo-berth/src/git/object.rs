@@ -9,8 +9,8 @@ use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 use std::process::Stdio;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -19,15 +19,17 @@ use std::sync::mpsc::Receiver;
 use super::child;
 use super::child::ChildProcess;
 use super::command;
+use super::command::GitReply;
 use super::constants::GIT_AMBIGUOUS_OBJECT_SUFFIX;
 use super::constants::GIT_BATCH_CHECK_OBJECT_FORMAT_ARG;
 use super::constants::GIT_CAT_FILE_COMMAND;
 use super::constants::GIT_COMMIT_OBJECT_TYPE;
 use super::constants::GIT_COMMIT_PEEL_SUFFIX;
+use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_MISSING_OBJECT_SUFFIX;
 use super::constants::GIT_REV_PARSE_COMMAND;
-use super::error;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::protocol::LineExchange;
 use super::read;
 use super::read::RepositoryRead;
@@ -42,6 +44,27 @@ pub(super) enum CommitObjectResolution {
     WrongType { object_type: String },
 }
 
+impl CommitObjectResolution {
+    pub(super) fn required(self, root: &Path, expression: &str) -> Result<GitObjectId, GitError> {
+        match self {
+            Self::Resolved(object_id) => Ok(object_id),
+            Self::Missing => Err(GitError::MissingCommitExpression {
+                root:       root.to_owned(),
+                expression: expression.to_owned(),
+            }),
+            Self::Ambiguous => Err(GitError::AmbiguousCommitExpression {
+                root:       root.to_owned(),
+                expression: expression.to_owned(),
+            }),
+            Self::WrongType { object_type } => Err(GitError::WrongCommitExpressionType {
+                root: root.to_owned(),
+                expression: expression.to_owned(),
+                object_type,
+            }),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum CommitAvailability {
     Available,
@@ -49,17 +72,10 @@ pub(super) enum CommitAvailability {
 }
 
 pub(super) fn object_id(repository_root: &Path, revision: &str) -> Result<GitObjectId, GitError> {
-    let output = error::completed_git_command(
-        command::git_output(repository_root, [GIT_REV_PARSE_COMMAND, revision]).into(),
-    )?;
-    if !output.status.success() {
-        return Err(GitError::CommandFailed {
-            command: GIT_REV_PARSE_COMMAND,
-            stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        });
-    }
-    let object_id = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
-    GitObjectId::from_str(object_id.trim()).map_err(GitError::InvalidObjectId)
+    let reply = command::query(repository_root, [GIT_REV_PARSE_COMMAND, revision])?.success()?;
+    let output = reply.output;
+    let source = GitOutputSource::Child(&reply.source);
+    source.object_id(source.text(output.stdout)?.trim())
 }
 
 /// One operation's object classifier. The child is owned until the operation ends;
@@ -77,10 +93,12 @@ struct CommitObjectProcess {
 impl CommitObjectReader {
     pub(super) fn open(repository_root: &Path) -> Result<Self, GitError> {
         let mut child = command::spawn_with_piped_output(
-            command::git_command(repository_root)?
+            command::git_command(repository_root)
+                .map_err(GitError::Io)?
                 .args([GIT_CAT_FILE_COMMAND, GIT_BATCH_CHECK_OBJECT_FORMAT_ARG])
                 .stdin(Stdio::piped()),
-        )?;
+        )
+        .map_err(GitError::Io)?;
         // These streams were piped above. Convert the standard library's optional
         // handles at this boundary, before publishing the running reader.
         let streams = {
@@ -88,13 +106,14 @@ impl CommitObjectReader {
             (pipes.stdin.take(), pipes.stdout.take(), pipes.stderr.take())
         };
         let (Some(input), Some(output), Some(diagnostics)) = streams else {
-            return Err(io::Error::other("git object reader omitted a piped stream").into());
+            return Err(child.git_error(io::Error::other("missing pipe for the object reader")));
         };
         Ok(Self {
             process: Mutex::new(CommitObjectProcess {
+                pipes: LineExchange::new(input, output).map_err(|error| child.git_error(error))?,
+                diagnostics: child::drain(Some(diagnostics))
+                    .map_err(|error| child.git_error(error))?,
                 child,
-                pipes: LineExchange::new(input, output)?,
-                diagnostics: child::drain(Some(diagnostics))?,
             }),
         })
     }
@@ -103,10 +122,12 @@ impl CommitObjectReader {
         &self,
         expressions: &[String],
     ) -> Result<Vec<CommitObjectResolution>, GitError> {
-        let mut process = self
-            .process
-            .lock()
-            .map_err(|_| io::Error::other("git object reader lock was poisoned"))?;
+        let mut process = self.process.lock().map_err(|error| {
+            error
+                .get_ref()
+                .child
+                .git_error(io::Error::other("object reader lock was poisoned"))
+        })?;
         expressions
             .iter()
             .map(|expression| process.resolve(expression))
@@ -118,8 +139,9 @@ impl CommitObjectProcess {
     fn resolve(&mut self, expression: &str) -> Result<CommitObjectResolution, GitError> {
         // A newline is the batch protocol boundary, never part of an expression.
         if expression.contains(['\n', '\r']) || expression.contains("@{") {
-            return Err(GitError::InvalidBatchObjectLine {
-                line: expression.to_owned(),
+            return Err(GitError::InvalidObjectExpression {
+                source:     self.child.command().into(),
+                expression: expression.to_owned(),
             });
         }
         let line = match self
@@ -130,31 +152,51 @@ impl CommitObjectProcess {
             // Git may close stdin before the protocol worker writes its request.
             // Preserve its repository diagnostic just as stdout EOF does.
             Err(error) if error.kind() == ErrorKind::BrokenPipe => return self.ended_reader(),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(self.child.git_error(error)),
         };
         if line.is_empty() {
             return self.ended_reader();
         }
-        commit_object_resolution(line.trim_end_matches('\n'))
+        commit_object_resolution(
+            GitOutputSource::Child(self.child.command()),
+            line.trim_end_matches('\n'),
+        )
     }
 
     fn ended_reader(&mut self) -> Result<CommitObjectResolution, GitError> {
-        let status = self.child.wait(child::GIT_COMMAND_DEADLINE)?;
-        let completion = self.child.finish_output()?;
-        let stderr = completion.receive(self.child.command(), &self.diagnostics)?;
-        completion.check(self.child.command())?;
-        Err(GitError::CommandFailed {
-            command: GIT_CAT_FILE_COMMAND,
-            stderr:  if stderr.is_empty() {
-                format!("object reader ended with {status}")
-            } else {
-                String::from_utf8_lossy(&stderr).trim().to_owned()
-            },
-        })
+        let status = self
+            .child
+            .wait(child::GIT_COMMAND_DEADLINE)
+            .map_err(|error| self.child.git_error(error))?;
+        let completion = self
+            .child
+            .finish_output()
+            .map_err(|error| self.child.git_error(error))?;
+        let stderr = completion
+            .receive(self.child.command(), &self.diagnostics)
+            .map_err(|error| self.child.git_error(error))?;
+        completion
+            .check(self.child.command())
+            .map_err(|error| self.child.git_error(error))?;
+        Err(reader_failure(self.child.command(), status, &stderr))
     }
 }
 
-pub(super) fn commit_object_resolution(line: &str) -> Result<CommitObjectResolution, GitError> {
+fn reader_failure(command: &str, status: ExitStatus, stderr: &[u8]) -> GitError {
+    GitError::CommandFailed {
+        command: command.to_owned(),
+        stderr:  if stderr.is_empty() {
+            format!("object reader ended with {status}")
+        } else {
+            String::from_utf8_lossy(stderr).trim().to_owned()
+        },
+    }
+}
+
+pub(super) fn commit_object_resolution(
+    source: GitOutputSource<'_>,
+    line: &str,
+) -> Result<CommitObjectResolution, GitError> {
     if line.ends_with(GIT_MISSING_OBJECT_SUFFIX) {
         return Ok(CommitObjectResolution::Missing);
     }
@@ -163,7 +205,8 @@ pub(super) fn commit_object_resolution(line: &str) -> Result<CommitObjectResolut
     }
     let Some((object_id, object_type)) = line.split_once(' ') else {
         return Err(GitError::InvalidBatchObjectLine {
-            line: line.to_owned(),
+            source: source.description(),
+            line:   line.to_owned(),
         });
     };
     if object_type != GIT_COMMIT_OBJECT_TYPE {
@@ -171,10 +214,9 @@ pub(super) fn commit_object_resolution(line: &str) -> Result<CommitObjectResolut
             object_type: object_type.to_owned(),
         });
     }
-    object_id
-        .parse()
+    source
+        .object_id(object_id)
         .map(CommitObjectResolution::Resolved)
-        .map_err(GitError::InvalidObjectId)
 }
 
 /// A branch's configured tracking reference, or its explicit lack of an upstream.
@@ -185,16 +227,14 @@ pub(super) enum BranchUpstream {
 }
 
 impl BranchUpstream {
-    pub(super) fn from_reference(reference: &str) -> Result<Self, GitError> {
+    pub(super) fn from_reference(
+        source: GitOutputSource<'_>,
+        reference: &str,
+    ) -> Result<Self, GitError> {
         if reference.is_empty() {
             Ok(Self::Unconfigured)
         } else {
-            reference
-                .parse()
-                .map(Self::Configured)
-                .map_err(|_| GitError::InvalidReferenceName {
-                    reference: reference.to_owned(),
-                })
+            source.reference(reference).map(Self::Configured)
         }
     }
 }
@@ -219,6 +259,8 @@ impl OperationObjectReader {
         }
     }
 
+    pub(super) fn root(&self) -> &Path { &self.repository_root }
+
     /// Resolve includes, remote fetch mappings and packed references once per operation.
     /// Optional upstream selectors must never enter the persistent batch protocol:
     /// Git treats an unconfigured selector as fatal, rather than a missing object.
@@ -233,34 +275,38 @@ impl OperationObjectReader {
 
     fn read_upstream_references(&self) -> Result<BTreeMap<String, BranchUpstream>, GitError> {
         read::upstreams(&self.repository_root)?.or_git(|| {
-            let output = command::git_output(
+            let reply = command::query(
                 &self.repository_root,
                 [
-                    "for-each-ref",
+                    GIT_FOR_EACH_REF_COMMAND,
                     "--format=%(refname)%00%(upstream)",
                     "refs/heads/",
                 ],
-            )?;
-            if !output.status.success() {
-                return Err(GitError::CommandFailed {
-                    command: "for-each-ref",
-                    stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                });
-            }
-            let text = String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
-            text.lines()
-                .map(|line| {
-                    line.split_once('\0')
-                        .ok_or_else(|| GitError::InvalidBatchObjectLine {
-                            line: line.to_owned(),
-                        })
-                        .and_then(|(branch, upstream)| {
-                            BranchUpstream::from_reference(upstream)
-                                .map(|upstream| (branch.to_owned(), upstream))
-                        })
-                })
-                .collect()
+            )?
+            .success()?;
+            Self::decode_upstreams(reply)
         })
+    }
+
+    pub(super) fn decode_upstreams(
+        reply: GitReply,
+    ) -> Result<BTreeMap<String, BranchUpstream>, GitError> {
+        let output = reply.output;
+        let source = GitOutputSource::Child(&reply.source);
+        let text = source.text(output.stdout)?;
+        text.lines()
+            .map(|line| {
+                line.split_once('\0')
+                    .ok_or_else(|| GitError::InvalidBatchObjectLine {
+                        source: source.description(),
+                        line:   line.to_owned(),
+                    })
+                    .and_then(|(branch, upstream)| {
+                        BranchUpstream::from_reference(source, upstream)
+                            .map(|upstream| (branch.to_owned(), upstream))
+                    })
+            })
+            .collect()
     }
 
     pub(super) fn resolve(
@@ -294,25 +340,16 @@ impl OperationObjectReader {
     /// Resolve one commit expression through this operation's existing child.
     pub(crate) fn commit(&self, expression: &str) -> Result<GitObjectId, GitError> {
         let resolutions = self.resolve(&[expression.to_owned()])?;
-        match resolutions.into_iter().next() {
-            Some(CommitObjectResolution::Resolved(object_id)) => Ok(object_id),
-            Some(CommitObjectResolution::Missing) => Err(GitError::MissingCommitExpression {
-                expression: expression.to_owned(),
-            }),
-            Some(CommitObjectResolution::Ambiguous) => Err(GitError::AmbiguousCommitExpression {
-                expression: expression.to_owned(),
-            }),
-            Some(CommitObjectResolution::WrongType { object_type }) => {
-                Err(GitError::WrongCommitExpressionType {
-                    expression: expression.to_owned(),
-                    object_type,
+        resolutions.into_iter().next().map_or_else(
+            || {
+                Err(GitError::InvalidBatchObjectCount {
+                    root:     self.repository_root.clone(),
+                    expected: 1,
+                    actual:   0,
                 })
             },
-            None => Err(GitError::InvalidBatchObjectCount {
-                expected: 1,
-                actual:   0,
-            }),
-        }
+            |resolution| resolution.required(self.root(), expression),
+        )
     }
 
     pub(super) fn commit_availability(
@@ -346,14 +383,34 @@ impl OperationObjectReader {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    use tempfile::tempdir;
+
     use super::CommitObjectReader;
     use super::CommitObjectResolution;
     use super::GitError;
+    use super::GitOutputSource;
+    use super::child;
+    use super::command;
     use super::commit_object_resolution;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
+
+    #[test]
+    fn object_reader_reports_the_exit_status() {
+        let status = std::process::ExitStatus::from_raw(23 << 8);
+        assert_eq!(
+            super::reader_failure("git cat-file at /repo", status, &[]).to_string(),
+            format!("git cat-file at /repo failed: object reader ended with {status}")
+        );
+        assert_eq!(
+            super::reader_failure("git cat-file at /repo", status, b"denied").to_string(),
+            "git cat-file at /repo failed: denied"
+        );
+    }
 
     #[test]
     fn concurrent_history_reads_finish_while_the_object_reader_remains_open() -> FixtureResult {
@@ -634,28 +691,70 @@ mod tests {
             .err()
             .ok_or("expected the repository failure")?;
         assert!(
-            matches!(error, GitError::CommandFailed { command: "cat-file", stderr } if stderr.contains("invalid gitfile format"))
+            matches!(error, GitError::CommandFailed { command, stderr } if command == format!("git cat-file at {}",directory.path().display()) && stderr.contains("invalid gitfile format"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_batch_input_names_the_reader() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let reader = CommitObjectReader::open(fixture.root())?;
+        let error = reader
+            .resolve(&["bad\ninput".to_owned()])
+            .err()
+            .ok_or("expected invalid expression")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r#"git cat-file at {}: invalid object expression: "bad\ninput""#,
+                fixture.root().display()
+            )
         );
         Ok(())
     }
 
     #[test]
     fn batch_object_records_preserve_every_resolution_failure() -> FixtureResult {
+        let directory = tempdir()?;
+        let mut query = command::git_command(directory.path())?;
+        let description = child::description(query.arg("cat-file"));
+        let source = GitOutputSource::Child(&description);
+        let incomplete = commit_object_resolution(source, "bad")
+            .err()
+            .ok_or("expected invalid record")?;
+        assert_eq!(
+            incomplete.to_string(),
+            format!(
+                r#"git cat-file at {}: invalid record: "bad""#,
+                directory.path().display()
+            )
+        );
+        let error = commit_object_resolution(source, "bad-id commit")
+            .err()
+            .ok_or("expected invalid batch id")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "git cat-file at {}: invalid lowercase full git object identifier: bad-id",
+                directory.path().display()
+            )
+        );
         let object_id = UNAVAILABLE_OBJECT_ID.parse::<GitObjectId>()?;
         assert_eq!(
-            commit_object_resolution(&format!("{object_id} commit"))?,
+            commit_object_resolution(source, &format!("{object_id} commit"))?,
             CommitObjectResolution::Resolved(object_id.clone())
         );
         assert_eq!(
-            commit_object_resolution("missing-expression missing")?,
+            commit_object_resolution(source, "missing-expression missing")?,
             CommitObjectResolution::Missing
         );
         assert_eq!(
-            commit_object_resolution("ambiguous-expression ambiguous")?,
+            commit_object_resolution(source, "ambiguous-expression ambiguous")?,
             CommitObjectResolution::Ambiguous
         );
         assert_eq!(
-            commit_object_resolution(&format!("{object_id} tree"))?,
+            commit_object_resolution(source, &format!("{object_id} tree"))?,
             CommitObjectResolution::WrongType {
                 object_type: "tree".to_owned(),
             }

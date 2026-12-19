@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::path::PathBuf;
 
 /// Expand `~` and `~/` with the home directory when it is available.
@@ -10,6 +11,17 @@ pub fn expand_home_path(raw: &str) -> PathBuf {
         return dirs::home_dir().map_or_else(|| PathBuf::from(raw), |home| home.join(rest));
     }
     PathBuf::from(raw)
+}
+
+/// Replace the home directory prefix with `~/`. Display other paths unchanged.
+#[must_use]
+pub fn home_relative_path(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rel.display());
+    }
+    path.display().to_string()
 }
 
 #[cfg(test)]

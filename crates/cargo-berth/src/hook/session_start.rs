@@ -13,6 +13,7 @@ use super::process_binding::HookWorkingDirectorySelection;
 use super::process_binding::HookWorkingDirectoryUnavailable;
 use super::told_record;
 use crate::cli::CliOutputFormat;
+use crate::git;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::presentation::EnvelopePresentation;
@@ -75,7 +76,22 @@ enum SessionStartReport {
 /// `SessionStart` is advisory: it starts no work and blocks none, so every route ends at
 /// exit 0 and the only question this verb answers is what the reader is told.
 pub(crate) fn execute() -> ExitCode {
-    publish(reconcile_session());
+    let (mut report, warnings) = git::capture_head_warnings(reconcile_session);
+    if !warnings.is_empty() {
+        match &mut report {
+            SessionStartReport::Stated { detail, .. } => {
+                detail.push_str("\n\n");
+                detail.push_str(&warnings.join("\n"));
+            },
+            SessionStartReport::NothingToRaise => {
+                report = SessionStartReport::Stated {
+                    summary: ENGINE_STATED_SUMMARY.to_owned(),
+                    detail:  warnings.join("\n"),
+                }
+            },
+        }
+    }
+    publish(report);
     ExitCode::SUCCESS
 }
 

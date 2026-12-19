@@ -334,7 +334,7 @@ impl Ledger {
         };
         let lock = match MutationLock::acquire(&self.paths.lock, Duration::ZERO) {
             Ok(lock) => lock,
-            Err(MutationLockError::AcquisitionTimedOut) => return Ok(None),
+            Err(MutationLockError::AcquisitionTimedOut(_)) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
         if !prepared.include_committed_tail(&self.paths.journal)? {
@@ -481,6 +481,7 @@ mod tests {
     use super::replays_agree;
     use crate::ids::ProjectionGeneration;
     use crate::ids::RecordedAt;
+    use crate::ledger::ClaimHeadSnapshot;
     use crate::ledger::compaction::fixtures;
     use crate::ledger::compaction::fixtures::CompactionFixture;
     use crate::ledger::compaction::journal_compaction::CompactionRefusal;
@@ -676,8 +677,14 @@ mod tests {
     #[test]
     fn compaction_retries_when_the_final_record_releases_history() -> Result<(), Box<dyn Error>> {
         let (mut events, _, _) = fixtures::finished_history_events()?;
-        let live_claim = events.pop().ok_or("the fixture has a live claim")?;
+        let mut live_claim = events.pop().ok_or("the fixture has a live claim")?;
         let fixture = CompactionFixture::holding(events)?;
+        let JournalOperation::Claim { head_snapshot, .. } = &mut live_claim.operation else {
+            return Err("expected a live claim".into());
+        };
+        let (ClaimHeadSnapshot::Branch { head, .. } | ClaimHeadSnapshot::Detached { head }) =
+            head_snapshot;
+        *head = crate::ledger::test_support::claim_base(fixture.repository.path()).into();
         let ledger = &fixture.ledger;
         let inode = fs::metadata(&ledger.paths.journal)?.ino();
         let replay = Journal::replay_read_only(&ledger.paths.journal)?;
@@ -935,6 +942,7 @@ mod tests {
             matches!(
                 refusal,
                 Err(JournalCompactionError::Refused(
+                    _,
                     CompactionRefusal::ReplayMismatch
                 ))
             ),

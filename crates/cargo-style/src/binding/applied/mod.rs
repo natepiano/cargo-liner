@@ -40,7 +40,9 @@ impl AppliedCompanions<'_> {
                 .checks
                 .iter()
                 .filter_map(|(rename, outcome)| match outcome {
-                    BindingOutcome::Applied => Some(rename.names()),
+                    BindingOutcome::Applied | BindingOutcome::InlineModule { .. } => {
+                        Some(rename.names())
+                    },
                     _ => None,
                 })
         })
@@ -50,6 +52,7 @@ impl AppliedCompanions<'_> {
 #[derive(Clone)]
 pub(crate) enum BindingOutcome {
     Applied,
+    InlineModule { parent_modules: Vec<String> },
     Unchanged,
     Unchecked,
     Blocked(OuterBinding),
@@ -120,6 +123,11 @@ impl BindingProof {
                     },
                     Presence::Clear => match edits.get(&key) {
                         Some(Ok(EditProof::Applied(_))) => BindingOutcome::Applied,
+                        Some(Ok(EditProof::InlineModule { parent_modules })) => {
+                            BindingOutcome::InlineModule {
+                                parent_modules: parent_modules.clone(),
+                            }
+                        },
                         Some(Ok(EditProof::Unchanged)) => BindingOutcome::Unchanged,
                         _ => BindingOutcome::Unchecked,
                     },
@@ -134,5 +142,52 @@ impl BindingProof {
             .get(rename)
             .cloned()
             .unwrap_or(BindingOutcome::Unchecked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BindingOutcome;
+    use super::BindingProof;
+    use super::ComparisonSource;
+    use crate::rename_admission::BindingRename;
+    use crate::rename_admission::MissingPolicyFlag;
+    use crate::rename_admission::OwnedRename;
+    use crate::rename_admission::PolicyInput;
+
+    const MODULE: &str = "#[cfg(test)]\nmod crates_io_tests { pub fn run() {} }\n\
+        fn check() { self::crates_io_tests::run(); }\n";
+    const RENAME: BindingRename<'_> = BindingRename {
+        line: 2,
+        text: "mod crates_io_tests { pub fn run() {} }",
+        old:  "crates_io_tests",
+        new:  "tests",
+    };
+
+    fn inline_module_outcome(target: String) -> Result<BindingOutcome, MissingPolicyFlag> {
+        let proof = BindingProof::read(
+            ComparisonSource::Text(MODULE.to_owned()),
+            ComparisonSource::Text(target),
+            &[RENAME],
+            &PolicyInput::ErrorOnMissingFlag,
+        )?;
+        Ok(proof.check(&OwnedRename::from(&RENAME)))
+    }
+
+    #[test]
+    fn proves_a_bare_inline_module_rename() -> Result<(), MissingPolicyFlag> {
+        let outcome = inline_module_outcome(MODULE.replace("crates_io_tests", "tests"))?;
+        assert!(matches!(
+            outcome,
+            BindingOutcome::InlineModule { parent_modules } if parent_modules.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_an_inline_module_rename_with_an_old_path() -> Result<(), MissingPolicyFlag> {
+        let outcome = inline_module_outcome(MODULE.replace("mod crates_io_tests", "mod tests"))?;
+        assert!(matches!(outcome, BindingOutcome::Unchecked));
+        Ok(())
     }
 }

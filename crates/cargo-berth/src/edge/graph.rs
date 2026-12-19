@@ -219,13 +219,29 @@ impl OrderingGraph {
     }
 
     /// Check the graph after applying one complete declaration, including replacements.
-    pub(super) fn check_acyclic(&self) -> Result<(), OrderingDeclarationError> {
+    pub(super) fn check_acyclic(
+        &self,
+        declaration: EventId,
+    ) -> Result<(), OrderingDeclarationError> {
         #[cfg(test)]
         ORDERING_WORK.update(|mut work| {
             work.cycle_checks += 1;
             work
         });
-        cycle::ensure_acyclic(&self.adjacency).map_err(OrderingDeclarationError::Cycle)
+        cycle::ensure_acyclic(&self.adjacency).map_err(|cycle| {
+            // The graph was acyclic before this declaration.
+            let Some(proposed) = self.edges.iter().rev().find(|edge| {
+                edge.declaration_event_id == declaration
+                    && cycle.contains_edge(edge.before, edge.after)
+            }) else {
+                return OrderingDeclarationError::Replay(EdgeReplayError::Cycle);
+            };
+            OrderingDeclarationError::Cycle {
+                cycle,
+                before: proposed.before,
+                after: proposed.after,
+            }
+        })
     }
 
     pub(super) fn apply_operation(

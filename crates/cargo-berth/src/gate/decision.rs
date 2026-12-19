@@ -27,6 +27,8 @@ use crate::edge::IntegrationConstraintProjection;
 use crate::edge::IntegrationHold;
 use crate::edge::IntegrationReservationFacts;
 use crate::edge::IntegrationSubject;
+use crate::edge::ReadinessError;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::GitError;
 use crate::git::IntegrationProofRef;
@@ -50,9 +52,7 @@ use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
-use crate::ledger::LedgerError;
 use crate::ledger::LedgerReconciliationOutcome;
-use crate::ledger::LedgerTransactionError;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::SkippedDeferral;
@@ -165,6 +165,7 @@ pub(super) fn hook_move_integration(
     repository_trunk: &IntegrationTarget,
     purpose: &GatePurpose,
 ) -> Result<HookMoveIntegration, GitError> {
+    let _step = GateStep::Reconciliation.enter();
     if !matches!(purpose, GatePurpose::Hook { .. }) || &update.target != repository_trunk {
         return Ok(HookMoveIntegration::SubjectToGatePolicy);
     }
@@ -208,7 +209,9 @@ pub(crate) fn evaluate_integration(
     let identity_validation = CoordinationIdentityValidationContext::for_user_command(
         resolved_edit_authorization,
         &worktree_context,
-        recovery_command_line,
+        &recovery_command_line
+            .clone()
+            .with_reservation(Some(reservation_id)),
     );
     let proposed_target_move = ProposedTargetMove {
         target,
@@ -259,7 +262,7 @@ pub(super) fn evaluate_updates<StandAside>(
     let identity_validation = purpose.identity_validation()?;
     let repository_trunk = berth_config
         .repository_trunk()
-        .map_err(|reason| GateError::Ledger(LedgerError::InvalidRepositoryTrunk(reason)))?;
+        .map_err(GateError::invalid_trunk)?;
     let ledger = match purpose {
         GatePurpose::Hook { .. } => Ledger::open_for_reference_transaction(worktree_context),
         GatePurpose::Integrate { .. } => Ledger::open_from_discovered_worktree(worktree_context),
@@ -388,6 +391,7 @@ fn prepare_selected_update(
         )
     };
     let (decision, operations) = decide(
+        repository.repository_root(),
         observation.state().coordination_events(),
         prepared.constraints(),
         &entering,
@@ -412,6 +416,7 @@ fn update_history_is_complete(
     repository: &RepositorySnapshot,
     update: &ProposedTargetMove,
 ) -> bool {
+    let _step = GateStep::Reconciliation.enter();
     let root = repository.repository_root();
     match &update.previous {
         PreviousTargetTip::Existing(previous) => {
@@ -430,6 +435,7 @@ pub(super) fn prepare_gate_reconciliation(
     proposed_target_move: &ProposedTargetMove,
     gate_reconciliation_purpose: GateReconciliationPurpose,
 ) -> Result<GateReconciliation, GateTransactionRejection> {
+    let _step = GateStep::Reconciliation.enter();
     let rewrite_preflight = reconcile::prepare_rewrite_reconciliation(
         generation_bound_reconciliation.repository(),
         ledger,
@@ -458,8 +464,8 @@ pub(super) fn retry_rewrite_reconciliation<Output>(
         )
     })
     .map_err(|error| match error {
-        GateError::Planning(GateReconciliationError::RewriteSubjectChanged(_)) => {
-            GateError::Transaction(LedgerTransactionError::LockContention)
+        GateError::Planning(GateReconciliationError::RewriteSubjectChanged(id)) => {
+            GateError::RewriteSubjectChanged(id)
         },
         error => error,
     })
@@ -475,8 +481,8 @@ fn validate_gate_identity(
             CoordinationIdentityValidationError::Rejected(rejection) => {
                 GateTransactionRejection::CoordinationIdentity(rejection)
             },
-            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
-                GateTransactionRejection::InvalidCanonicalWorktreeRoot
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                GateTransactionRejection::InvalidCanonicalWorktreeRoot(path)
             },
         })
 }
@@ -541,6 +547,7 @@ fn entering_for_purpose(
 }
 
 pub(super) fn decide(
+    repository_root: &Path,
     events: &[JournalEvent],
     integration_constraint_projection: &IntegrationConstraintProjection,
     entering: &[ReservationId],
@@ -559,10 +566,19 @@ pub(super) fn decide(
         }
         let reservation = integration_constraint_projection
             .reservation(*reservation_id)
-            .map_err(GateTransactionRejection::MissingConstraintFact)?
+            .map_err(|fact| {
+                GateTransactionRejection::MissingConstraintFact(ReadinessError::at(
+                    repository_root,
+                    fact,
+                ))
+            })?
             .clone();
-        let blocking_reservations =
-            blocking_reservations(integration_constraint_projection, *reservation_id, &holds)?;
+        let blocking_reservations = blocking_reservations(
+            repository_root,
+            integration_constraint_projection,
+            *reservation_id,
+            &holds,
+        )?;
         violations.push(IntegrationViolation {
             reservation,
             blocking_reservations,
@@ -597,6 +613,7 @@ pub(super) fn newly_reachable_commits(
     repository_root: &Path,
     proposed_target_move: &ProposedTargetMove,
 ) -> Result<Vec<GitObjectId>, GitError> {
+    let _step = GateStep::Reconciliation.enter();
     match &proposed_target_move.previous {
         PreviousTargetTip::Existing(previous) => {
             git::newly_reachable_commits(repository_root, previous, &proposed_target_move.proposed)
@@ -608,6 +625,7 @@ pub(super) fn newly_reachable_commits(
 }
 
 fn blocking_reservations(
+    repository_root: &Path,
     integration_constraint_projection: &IntegrationConstraintProjection,
     subject: ReservationId,
     holds: &[IntegrationHold],
@@ -631,7 +649,12 @@ fn blocking_reservations(
             integration_constraint_projection
                 .reservation(blocker_id)
                 .cloned()
-                .map_err(GateTransactionRejection::MissingConstraintFact)
+                .map_err(|fact| {
+                    GateTransactionRejection::MissingConstraintFact(ReadinessError::at(
+                        repository_root,
+                        fact,
+                    ))
+                })
         })
         .collect()
 }
@@ -757,7 +780,7 @@ fn decide_integration(
                     Vec::new(),
                 ));
             }
-            let skipped_holds = skipped_holds(&integration_violation.holds)?;
+            let skipped_holds = skipped_holds(reservation_id, &integration_violation.holds)?;
             let permit_id = ForcedIntegrationPermitId::new();
             Ok((
                 GateDecision::PermitIssued {
@@ -796,6 +819,7 @@ fn decide_integration(
 }
 
 fn skipped_holds(
+    reservation_id: ReservationId,
     holds: &[IntegrationHold],
 ) -> Result<SkippedIntegrationHoldSet, GateTransactionRejection> {
     let mut edges = Vec::new();
@@ -823,7 +847,7 @@ fn skipped_holds(
         }
     }
     SkippedIntegrationHoldSet::new(edges, deferrals)
-        .map_err(|_| GateTransactionRejection::MissingSkippedHold)
+        .map_err(|_| GateTransactionRejection::NoHoldToForce(reservation_id))
 }
 
 fn skipped_set_covers(
@@ -892,10 +916,46 @@ impl GatePurpose {
 #[cfg(test)]
 mod tests {
     use super::GateError;
+    use super::skipped_holds;
     use crate::ids::ReservationId;
-    use crate::ledger::LedgerTransactionError;
     use crate::reconcile::GateReconciliationError;
     use crate::reconcile::ReconcileError;
+
+    #[test]
+    fn gate_protects_batch_heads_before_a_failed_replay_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        super::Ledger::check_failed_batch_heads(|root, tip| {
+            let repository = super::RepositorySnapshot::discover(root)?;
+            let config = super::BerthConfig::default();
+            let target = config.repository_trunk()?;
+            let purpose = super::GatePurpose::Hook {
+                phase:             super::ReferenceTransactionPhase::Prepared,
+                issuing_directory: root.to_owned(),
+            };
+            let result = super::evaluate_updates::<()>(&repository, &config, &purpose, |_, _| {
+                Ok(super::ProposedTargetMove {
+                    target:   target.clone(),
+                    previous: super::PreviousTargetTip::Absent,
+                    proposed: tip.clone(),
+                })
+            });
+            assert!(matches!(
+                result,
+                Err(GateError::Reconciliation(ReconcileError::Replay(..)))
+            ));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn empty_forced_integration_holds_name_the_reservation() {
+        let reservation = ReservationId::new();
+        let result = skipped_holds(reservation, &[]).map_err(GateError::from);
+        assert!(matches!(
+            result,
+            Err(ref error) if error.to_string() == format!("reservation {reservation} has no integration hold to force")
+        ));
+    }
 
     #[test]
     fn gate_retries_rejected_subjects_and_reports_persistent_contention() {
@@ -910,9 +970,7 @@ mod tests {
         assert_eq!(attempts, 3);
         assert!(matches!(
             result,
-            Err(GateError::Transaction(
-                LedgerTransactionError::LockContention
-            ))
+            Err(GateError::RewriteSubjectChanged(changed)) if changed == id
         ));
 
         attempts = 0;

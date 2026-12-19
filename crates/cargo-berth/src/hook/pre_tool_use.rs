@@ -222,8 +222,11 @@ pub(crate) fn execute() -> ExitCode {
             ResolvedEditTarget::OutsideCoordinationDomain => return ExitCode::SUCCESS,
             ResolvedEditTarget::Unresolved { reason } => return refuse(&reason),
         };
-    if std::env::set_current_dir(repository_root).is_err() {
-        return refuse("the selected repository working directory is unavailable");
+    if let Err(error) = std::env::set_current_dir(&repository_root) {
+        return refuse(&format!(
+            "cannot enter repository working directory {}: {error}",
+            repository_root.display(),
+        ));
     }
     harness_session_id_availability.select_for_current_process();
     let recovery_command_line = match check_recovery_command_line(&repository_relative_path) {
@@ -248,6 +251,12 @@ fn read_request() -> Result<PreToolUseEditAuthorizationRequest, PreToolUsePayloa
     PreToolUseEditAuthorizationRequest::from_value(&value)
 }
 
+#[expect(
+    clippy::unnecessary_debug_formatting,
+    reason = "Keep quotes, escaped control characters, and invalid Unicode in path diagnostics."
+)]
+fn quoted_hook_path(path: &Path) -> String { format!("{path:?}") }
+
 /// Place one named edit path in the repository selected by the hook working directory.
 fn resolve_named_edit_target(
     edit_path: &Path,
@@ -255,29 +264,42 @@ fn resolve_named_edit_target(
 ) -> ResolvedEditTarget {
     if !edit_path.is_absolute() {
         return ResolvedEditTarget::Unresolved {
-            reason: "the edit target must be an absolute path".to_owned(),
+            reason: format!(
+                "the edit target {} must be an absolute path",
+                quoted_hook_path(edit_path)
+            ),
         };
     }
-    let Ok(working_directory) = working_directory.resolve() else {
-        return ResolvedEditTarget::Unresolved {
-            reason: "the hook working directory is unavailable".to_owned(),
-        };
+    let working_directory = match working_directory.resolve() {
+        Ok(directory) => directory,
+        Err(error) => {
+            return ResolvedEditTarget::Unresolved {
+                reason: format!(
+                    "cannot read the hook process working directory for {}: {error}",
+                    quoted_hook_path(edit_path)
+                ),
+            };
+        },
     };
     let Ok(normalized_working_directory) = ledger::normalize_absolute_path(&working_directory)
     else {
         return ResolvedEditTarget::Unresolved {
-            reason: "the hook working directory must be an absolute path".to_owned(),
+            reason: format!(
+                "the hook working directory {} must be an absolute path",
+                quoted_hook_path(&working_directory)
+            ),
         };
     };
     let worktree_context = match WorktreeContext::discover(&normalized_working_directory) {
         Ok(worktree_context) => worktree_context,
-        Err(LedgerError::RepositoryNotFound) => {
+        Err(LedgerError::RepositoryNotFound(_)) => {
             return ResolvedEditTarget::OutsideCoordinationDomain;
         },
         Err(error) => {
             return ResolvedEditTarget::Unresolved {
                 reason: format!(
-                    "the hook working directory's repository could not be read: {error}"
+                    "cannot read the repository for hook working directory {}: {error}",
+                    quoted_hook_path(&working_directory)
                 ),
             };
         },
@@ -352,15 +374,9 @@ fn place_in_repository(
     let resolved_edit_path =
         match ledger::canonicalize_through_nearest_existing_ancestor(payload_edit_path) {
             Ok(resolved_edit_path) => resolved_edit_path,
-            Err(AncestorCanonicalizationError::NoExistingAncestor) => {
+            Err(error) => {
                 return ResolvedEditTarget::Unresolved {
-                    reason: "no existing ancestor of the edit target could be resolved".to_owned(),
-                };
-            },
-            Err(AncestorCanonicalizationError::AncestorUnavailable) => {
-                return ResolvedEditTarget::Unresolved {
-                    reason: "the edit target's nearest existing ancestor could not be resolved"
-                        .to_owned(),
+                    reason: edit_ancestor_failure(payload_edit_path, &error),
                 };
             },
         };
@@ -375,6 +391,21 @@ fn place_in_repository(
                 )
             },
         )
+}
+
+fn edit_ancestor_failure(path: &Path, error: &AncestorCanonicalizationError) -> String {
+    let (operation, cause) = match error {
+        AncestorCanonicalizationError::NoExistingAncestor(cause) => {
+            ("find an existing ancestor", cause)
+        },
+        AncestorCanonicalizationError::AncestorUnavailable(cause) => {
+            ("resolve the nearest existing ancestor", cause)
+        },
+    };
+    format!(
+        "cannot {operation} of edit target {}: {cause}",
+        quoted_hook_path(path)
+    )
 }
 
 /// Place an edit path that escaped the repository when canonicalized, using payload names.
@@ -444,7 +475,10 @@ fn repository_relative_edit_target(
     }
     let Some(repository_relative_path) = repository_relative_path.to_str() else {
         return ResolvedEditTarget::Unresolved {
-            reason: "the repository-relative edit target is not valid Unicode".to_owned(),
+            reason: format!(
+                "the repository-relative edit target {} must be valid Unicode",
+                quoted_hook_path(repository_relative_path)
+            ),
         };
     };
     ResolvedEditTarget::WithinRepository {
@@ -484,29 +518,31 @@ fn refuse(reason: &str) -> ExitCode {
 }
 
 fn render_environment_bypass() -> ExitCode {
-    let retention = std::env::current_dir().map_or(
-        EnvironmentBypassRetentionOutcome::Unrecorded,
+    let retention = std::env::current_dir().map_or_else(
+        |error| EnvironmentBypassRetentionOutcome::Unrecorded {
+            cause: format!("Cannot read the hook process working directory: {error}"),
+        },
         |invocation_directory| {
             permit::record_environment_bypass(&invocation_directory, BypassedAction::Editing)
         },
     );
     let audit = match retention {
-        EnvironmentBypassRetentionOutcome::Journalled => "the bypass was recorded in the journal",
+        EnvironmentBypassRetentionOutcome::Journalled => {
+            "The journal records the bypass.".to_owned()
+        },
         EnvironmentBypassRetentionOutcome::PendingMarker => {
-            "a pending-bypass marker records it for the next journal write"
+            "A pending-bypass marker records it for the next journal write.".to_owned()
         },
         EnvironmentBypassRetentionOutcome::Unenrolled => {
-            "the repository is not enrolled, so nothing was recorded"
+            "The repository has no enrollment, so cargo-berth recorded nothing.".to_owned()
         },
-        EnvironmentBypassRetentionOutcome::Unrecorded => {
-            "the bypass could not be recorded; rerun cargo-berth init after restoring cargo-berth"
-        },
+        EnvironmentBypassRetentionOutcome::Unrecorded { cause } => format!(
+            "Cargo-berth could not record the bypass. {cause}. Restore repository write access, then rerun cargo-berth init."
+        ),
     };
     write_allow_notice(
         BYPASSED_SYSTEM_MESSAGE,
-        &format!(
-            "CARGO_BERTH_BYPASS=1 is set, so this write was allowed without a check; {audit}."
-        ),
+        &format!("CARGO_BERTH_BYPASS=1 allowed this write without a check. {audit}"),
     )
 }
 
@@ -606,7 +642,8 @@ fn write_allow_notice(system_message: &'static str, detail: &str) -> ExitCode {
 
 fn refuse_hook_request(reason: &str) {
     write_stderr_line(&format!(
-        "cargo-berth refused this edit hook request: {reason}"
+        "cargo-berth refused this edit hook request: {}. Correct the hook request. Run `cargo-berth hook pre-tool-use` with the corrected JSON on standard input.",
+        reason.trim_end_matches('.')
     ));
 }
 
@@ -614,4 +651,24 @@ fn write_stderr_line(detail: &str) {
     let mut standard_error = std::io::stderr().lock();
     std::mem::drop(standard_error.write_all(detail.as_bytes()));
     std::mem::drop(standard_error.write_all(b"\n"));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Error;
+    use std::path::Path;
+
+    use super::edit_ancestor_failure;
+    use crate::ledger::AncestorCanonicalizationError;
+
+    #[test]
+    fn unavailable_edit_ancestor_names_the_path_and_filesystem_error() {
+        let error = AncestorCanonicalizationError::AncestorUnavailable(Error::other(
+            "ancestor disappeared",
+        ));
+        assert_eq!(
+            edit_ancestor_failure(Path::new("/work/new/target.rs"), &error),
+            "cannot resolve the nearest existing ancestor of edit target \"/work/new/target.rs\": ancestor disappeared"
+        );
+    }
 }

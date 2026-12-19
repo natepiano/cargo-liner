@@ -4,26 +4,43 @@ use std::io::Write;
 use std::path::Path;
 
 use super::pruning;
-use super::pruning::CacheRetentionPolicy;
 use super::pruning::ProtectedHistoryRun;
 use super::pruning::PruneStats;
-use crate::lint::artifacts;
-use crate::lint::artifacts::LatestLintRecord;
+use crate::constants::LINTS_HISTORY_JSONL;
 use crate::lint::cache_size_index;
+use crate::lint::history_file;
+use crate::lint::latest_lint_record;
+use crate::lint::latest_lint_record::LatestLintRecord;
 use crate::lint::paths;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunStatus;
+#[cfg(test)]
+use crate::lint::support;
+use crate::project::AbsolutePath;
+
+/// The byte limit for retained lint artifacts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheRetentionLimit {
+    Unlimited,
+    Bytes(u64),
+}
+
+pub(in crate::lint) fn history_path_under(cache_root: &Path, project_root: &Path) -> AbsolutePath {
+    paths::project_dir_under(cache_root, project_root)
+        .join(LINTS_HISTORY_JSONL)
+        .into()
+}
 
 pub(in crate::lint) fn append_history_under(
     cache_root: &Path,
     project_root: &Path,
     run: &LintRun,
-    cache_retention: CacheRetentionPolicy,
+    cache_retention: CacheRetentionLimit,
 ) -> io::Result<PruneStats> {
     #[cfg(test)]
-    paths::assert_not_default_user_cache_root(cache_root);
+    support::assert_not_default_user_cache_root(cache_root);
 
-    let path = paths::history_path_under(cache_root, project_root);
+    let path = history_path_under(cache_root, project_root);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -42,8 +59,8 @@ pub(in crate::lint) fn append_history_under(
     let line_bytes = u64::try_from(json.len().saturating_add(1)).unwrap_or(u64::MAX);
     cache_size_index::adjust(cache_root, i64::try_from(line_bytes).unwrap_or(i64::MAX));
     match cache_retention {
-        CacheRetentionPolicy::Unlimited => Ok(PruneStats::default()),
-        CacheRetentionPolicy::Limited { bytes } => pruning::prune_runs_under(
+        CacheRetentionLimit::Unlimited => Ok(PruneStats::default()),
+        CacheRetentionLimit::Bytes(bytes) => pruning::prune_runs_under(
             cache_root,
             bytes,
             ProtectedHistoryRun {
@@ -60,12 +77,12 @@ pub fn read_history(project_root: &Path) -> Vec<LintRun> {
 
 pub(in crate::lint) fn read_history_under(cache_root: &Path, project_root: &Path) -> Vec<LintRun> {
     let mut runs: Vec<LintRun> =
-        artifacts::read_history_file(&paths::history_path_under(cache_root, project_root))
+        history_file::read_history_file(&history_path_under(cache_root, project_root))
             .into_iter()
             .filter(|run| !matches!(run.status, LintRunStatus::Running))
             .collect();
     if let LatestLintRecord::Readable(latest_run) =
-        artifacts::read_latest_file(&paths::latest_path_under(cache_root, project_root))
+        latest_lint_record::read_latest_file(&paths::latest_path_under(cache_root, project_root))
         && !matches!(latest_run.status, LintRunStatus::Running)
         && runs
             .last()
@@ -114,14 +131,14 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &completed,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
         append_history_under(
             cache_dir.path(),
             project_dir.path(),
             &running,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append running history");
         runtime::write_latest_under(cache_dir.path(), project_dir.path(), &running)
@@ -150,7 +167,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &completed,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
         runtime::write_latest_under(cache_dir.path(), project_dir.path(), &completed)
@@ -172,7 +189,7 @@ mod tests {
             cache_dir.path(),
             project_dir.path(),
             &completed,
-            CacheRetentionPolicy::Unlimited,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append");
 

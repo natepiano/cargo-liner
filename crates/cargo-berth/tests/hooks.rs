@@ -1,9 +1,7 @@
 //! Built-binary acceptance tests for the public Claude hook verbs.
 //!
-//! Each test drives a raw harness payload through `cargo-berth hook <event>` and reads
-//! only what the harness reads back: the process exit status, and the response object
-//! the verb writes. The frozen front-end corpus supplies the text these comparisons are
-//! held to, so a change to what a user is told fails here rather than reaching a user.
+//! These tests exercise `cargo-berth hook <event>` with raw harness payloads.
+//! The frozen front-end corpus supplies expected response text.
 
 #[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
@@ -38,8 +36,6 @@ mod hook_evidence_templates;
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
 
-#[path = "support/lock_contention.rs"]
-mod lock_contention;
 #[path = "support/reader_compat_hooks.rs"]
 mod reader_compat_hooks;
 
@@ -63,10 +59,16 @@ use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
 use hook_evidence_templates::EVIDENCE_SESSION;
 use hook_evidence_templates::INCURSION_SESSION;
 use hook_evidence_templates::observed_incursions;
+use hook_repository::BUSY_EDIT_FOREIGN_ID_PATH;
+use hook_repository::BUSY_EDIT_REPOSITORY;
+use hook_repository::BUSY_EDIT_SESSION;
 use hook_repository::CONFIGURATION_PATH;
 use hook_repository::CONFIGURED_REPOSITORY;
 use hook_repository::GIT_REPOSITORY;
+use hook_repository::HELD_EDIT_REPOSITORY;
+use hook_repository::HELD_EDIT_SESSION;
 use hook_repository::INITIALIZED_REPOSITORY;
+use hook_repository::UNBORN_REPOSITORY;
 use hook_repository::bash_payload;
 use hook_repository::checkpoint_phase;
 use hook_repository::claimed_reservation_id;
@@ -77,6 +79,7 @@ use hook_repository::require_success;
 use hook_repository::required_array;
 use hook_repository::required_string;
 use hook_repository::run_berth;
+use hook_repository::run_berth_with_claude_code_session;
 use hook_repository::run_berth_with_session;
 use hook_repository::run_git;
 use hook_repository::run_post_tool_use;
@@ -100,6 +103,7 @@ use std::error::Error;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Error as IoError;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::os::unix::fs::PermissionsExt;
@@ -112,7 +116,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use cargo_berth_test_support::FixtureCommand as Command;
-use lock_contention::LOCK_CONTENTION_TOLERANCE;
 use serde_json::Value;
 use tempfile::TempDir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
@@ -197,10 +200,7 @@ const POST_TOOL_USE_INVALID_PAYLOAD_SUMMARY: &str =
 const POST_TOOL_USE_INVALID_PAYLOAD_DETAIL: &str = "STOP: `cargo-berth hook post-tool-use` requires valid JSON, tool_name Bash, a session_id of 1 to 256 characters with no control characters, and a cwd that is a string when it is present. Run `cargo-berth drift --reservation <id> --json` by hand.";
 /// The summary `hook post-tool-use` states for a working directory it cannot enter.
 const POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_SUMMARY: &str =
-    "cargo-berth could not inspect this Bash call.";
-/// The detail `hook post-tool-use` states for a working directory it cannot enter.
-const POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_DETAIL: &str =
-    "STOP: the hook working directory does not exist or is unavailable.";
+    "cargo-berth could not enter the working directory for this Bash call.";
 const REPOSITORY_FIXTURE_ROOT: &str = "{FIXTURE_ROOT}/repository";
 const RESERVATION_LIMIT_SUMMARY: &str =
     "cargo-berth rejected this edit because it could not accept the request.";
@@ -264,14 +264,8 @@ fn silent_allow_emits_nothing() -> TestResult {
 
 #[test]
 fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> TestResult {
-    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
     let root = repository.path();
-    let claimed = run_berth_with_claude_code_session(
-        root,
-        &["check", "file:held.rs", "--json"],
-        "locked-edit-session",
-    )?;
-    require_success(&claimed, "claim the edit path")?;
     let journal = journal_events(root)?;
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH))?;
     let lock = File::options()
@@ -279,8 +273,9 @@ fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> T
         .write(true)
         .open(root.join(MUTATION_LOCK_PATH))?;
     lock.try_lock()?;
-    let payload = edit_payload(root, "held.rs", Some("locked-edit-session"));
-    let started = Instant::now();
+    let payload = edit_payload(root, "held.rs", Some(HELD_EDIT_SESSION));
+    let signals = TempDir::new()?;
+    let ready_path = signals.path().join("ready");
     let mut child = berth_command(BERTH_EXECUTABLE)
         .args(["hook", "pre-tool-use"])
         .current_dir(root)
@@ -288,6 +283,7 @@ fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> T
         .env_remove("CARGO_BERTH_SESSION_ID")
         .env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT)
         .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "50")
+        .env(MUTATION_LOCK_READY_ENVIRONMENT, &ready_path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -298,8 +294,11 @@ fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> T
         .ok_or_else(|| failure("hook stdin"))?
         .write_all(&serde_json::to_vec(&payload)?)?;
     let output = child.wait_with_output()?;
-    assert!(started.elapsed() < Duration::from_millis(500), "{output:?}");
     assert_hook_output(&output, 0, b"", b"")?;
+    assert!(
+        !ready_path.with_extension("acquisitions").try_exists()?,
+        "the held edit attempted to acquire the mutation lock"
+    );
     assert_eq!(journal_events(root)?, journal);
     assert_eq!(fs::read(root.join(SESSION_MAPPING_PATH))?, mappings);
     Ok(())
@@ -538,10 +537,14 @@ fn a_rejected_request_states_the_engine_message() -> TestResult {
         ),
     )?;
 
+    let journal = repository.path().canonicalize()?.join(JOURNAL_PATH);
     assert_engine_authored_refusal(
         &output,
         RESERVATION_LIMIT_SUMMARY,
-        "permits at most 0 live reservations",
+        &format!(
+            "Cannot reserve paths during check. The journal at {} has reached the limit of 0 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order.",
+            journal.display()
+        ),
         "reservation limit refusal",
     )
 }
@@ -692,32 +695,26 @@ fn a_contended_ledger_states_the_engine_message() -> TestResult {
     )?;
     drop(competing_lock);
 
-    assert_engine_authored_refusal(
-        &output,
-        LOCK_CONTENTION_SUMMARY,
-        "another cargo-berth operation is still running",
-        "lock contention refusal",
-    )
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(output.stdout, [] as [u8; 0]);
+    let lock = repository.path().canonicalize()?.join(MUTATION_LOCK_PATH);
+    assert_eq!(
+        String::from_utf8(output.stderr)?,
+        format!(
+            "{LOCK_CONTENTION_SUMMARY}\n\nTimed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry. After the lock clears, run `cargo-berth board --json` to check the ledger.\n",
+            lock.display()
+        )
+    );
+    Ok(())
 }
 
 #[test]
 fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -> TestResult {
-    let repository = prepared_lock_tests::HOOK_WORKTREE.instantiate();
+    const TOLERANCE: Duration = Duration::from_millis(5);
+
+    let repository = BUSY_EDIT_REPOSITORY.instantiate();
     let root = repository.path();
-    let foreign_root = root.join(".git/fixture-worktrees/busy-ledger-holder");
-    let foreign = run_berth_with_session(
-        &foreign_root,
-        &["claim", "file:foreign.rs", "--json"],
-        "foreign-busy-session",
-    )?;
-    require_success(&foreign, "live foreign reservation requires reconciliation")?;
-    fs::write(foreign_root.join("foreign.rs"), "live foreign work\n")?;
-    let foreign_id = claimed_reservation_id(&foreign)?;
-    let session = "busy-edit-session";
-    require_success(
-        &run_berth_with_session(root, &["check", "file:held.rs", "--json"], session)?,
-        "claim the acting session's first path",
-    )?;
+    let foreign_id = fs::read_to_string(root.join(BUSY_EDIT_FOREIGN_ID_PATH))?;
     let journal = journal_events(root)?;
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH))?;
     let lock = File::options()
@@ -725,18 +722,24 @@ fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -
         .write(true)
         .open(root.join(MUTATION_LOCK_PATH))?;
     lock.try_lock()?;
-    let started = Instant::now();
+    let signals = TempDir::new()?;
+    let check_ready = signals.path().join("check");
+    let hook_ready = signals.path().join("hook");
     let checked_child = TestProcessGroup::spawn(
         berth_command(BERTH_EXECUTABLE)
             .args(["check", "file:unheld.rs", "--json"])
             .current_dir(root)
             .env_remove("CARGO_BERTH_RUN")
-            .env("CARGO_BERTH_SESSION_ID", session)
-            .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "5")
+            .env("CARGO_BERTH_SESSION_ID", BUSY_EDIT_SESSION)
+            .env(
+                LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
+                TOLERANCE.as_millis().to_string(),
+            )
+            .env(MUTATION_LOCK_READY_ENVIRONMENT, &check_ready)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
     )?;
-    let payload = edit_payload(root, "unheld.rs", Some(session));
+    let payload = edit_payload(root, "unheld.rs", Some(BUSY_EDIT_SESSION));
     let mut child = TestProcessGroup::spawn(
         berth_command(BERTH_EXECUTABLE)
             .args(["hook", "pre-tool-use"])
@@ -744,7 +747,11 @@ fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -
             .env_remove("CARGO_BERTH_RUN")
             .env_remove("CARGO_BERTH_SESSION_ID")
             .env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT)
-            .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "5")
+            .env(
+                LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
+                TOLERANCE.as_millis().to_string(),
+            )
+            .env(MUTATION_LOCK_READY_ENVIRONMENT, &hook_ready)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),
@@ -762,7 +769,13 @@ fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -
     assert_eq!(envelope["blocked_by"], serde_json::json!([]));
     assert_eq!(envelope["reservations"], serde_json::json!([]));
     let output = child.wait_with_output()?;
-    assert!(started.elapsed() < Duration::from_millis(500), "{output:?}");
+    let expected_wait = format!("{TOLERANCE:?}\n");
+    assert_eq!(
+        fs::read_to_string(check_ready)?,
+        expected_wait,
+        "check wait"
+    );
+    assert_eq!(fs::read_to_string(hook_ready)?, expected_wait, "hook wait");
     assert_engine_authored_refusal(
         &output,
         LOCK_CONTENTION_SUMMARY,
@@ -868,12 +881,7 @@ fn a_claim_under_only_the_claude_code_session_binds_that_session() -> TestResult
     )
 }
 
-/// A pre-edit ambiguity prints a plain recovery command that resolves it as printed.
-///
-/// The hook took its session from the payload, and the Bash tool runs each command of that
-/// Claude Code session with `CLAUDE_CODE_SESSION_ID` set to the same id, so the command
-/// binds the session without a `CARGO_BERTH_SESSION_ID=` assignment. That assignment would
-/// take the command outside a `Bash(cargo-berth *)` permission rule.
+/// The Claude Code session can select a reservation with the printed check command.
 #[test]
 fn a_pre_edit_ambiguity_prints_a_plain_command_its_claude_code_session_runs() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -900,7 +908,7 @@ fn a_pre_edit_ambiguity_prints_a_plain_command_its_claude_code_session_runs() ->
     assert_eq!(refused.status.code(), Some(2));
     let refusal = String::from_utf8(refused.stderr)?;
     let printed_command = refusal
-        .split("Run `")
+        .split("To select a candidate for this edit, run `")
         .nth(1)
         .and_then(|rest| rest.split('`').next())
         .ok_or_else(|| {
@@ -1159,7 +1167,11 @@ fn path_normalization_preserves_scope_and_filesystem_parent_semantics() -> TestR
             },
             NormalizedEdit::Unresolvable => assert_refusal_states(
                 &output,
-                "no existing ancestor of the edit target could be resolved",
+                &format!(
+                    "cannot find an existing ancestor of edit target {:?}: {}",
+                    working_directory.join(path).as_os_str(),
+                    IoError::from_raw_os_error(libc::ENOENT),
+                ),
                 session,
             )?,
         }
@@ -1176,7 +1188,46 @@ fn path_normalization_preserves_scope_and_filesystem_parent_semantics() -> TestR
 }
 
 #[test]
-fn a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
+fn pre_tool_use_names_the_edit_when_the_process_directory_disappears() -> TestResult {
+    let directory = TempDir::new()?;
+    let removed = directory.path().join("removed");
+    fs::create_dir(&removed)?;
+    let edit = directory.path().join("target.rs");
+    let payload = serde_json::json!({
+        "tool_name": "Edit",
+        "tool_input": {"file_path": edit},
+        "session_id": "missing-directory-session",
+    });
+    let child = TestProcessGroup::spawn(
+        berth_command("sh")
+            .args([
+                "-c",
+                r#"rmdir "$2" && exec "$1" hook pre-tool-use"#,
+                "sh",
+                BERTH_EXECUTABLE,
+            ])
+            .arg(&removed)
+            .current_dir(&removed)
+            .env_remove("CARGO_BERTH_BYPASS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let output = child.output_with_input(&serde_json::to_vec(&payload)?)?;
+
+    assert_refusal_states(
+        &output,
+        &format!(
+            "cannot read the hook process working directory for {:?}: {}",
+            edit.as_os_str(),
+            IoError::from_raw_os_error(libc::ENOENT),
+        ),
+        "a removed process directory",
+    )
+}
+
+#[test]
+fn refusal_recovery_a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     let output = run_pre_tool_use(
         repository.path(),
@@ -1188,9 +1239,13 @@ fn a_relative_edit_target_is_refused_for_not_being_absolute() -> TestResult {
         }),
     )?;
 
+    assert_eq!(
+        String::from_utf8(output.stderr.clone())?,
+        "cargo-berth refused this edit hook request: the edit target \"relative/target.rs\" must be an absolute path. Correct the hook request. Run `cargo-berth hook pre-tool-use` with the corrected JSON on standard input.\n"
+    );
     assert_refusal_states(
         &output,
-        "the edit target must be an absolute path",
+        "the edit target \"relative/target.rs\" must be an absolute path",
         "a relative edit target",
     )
 }
@@ -1219,7 +1274,8 @@ fn replay_failure_emits_a_fail_open_object() -> TestResult {
     let corpus_detail = corpus_expected_permission_reason(
         "test_typed_replay_failure_routes_without_message_in_every_consumer",
     )?;
-    assert!(reason.contains(&corpus_detail));
+    let journal = replay_journal(&repository)?;
+    assert!(reason.contains(&corpus_detail.replace(&journal.frozen, &journal.observed)));
     Ok(())
 }
 
@@ -1281,6 +1337,9 @@ fn stale_session_recovery_preserves_the_frozen_corpus_text() -> TestResult {
     assert!(refusal.contains(STALE_SESSION_REJECTION_KIND));
     assert!(refusal.contains("identity"));
     assert!(refusal.contains("clear-session"));
+    assert!(refusal.contains("Clear the mapping only for finished or abandoned work."));
+    assert!(refusal.contains("In the same session, run"));
+    assert!(!refusal.contains("CARGO_BERTH_SESSION_ID"));
     assert!(
         refusal.starts_with(COORDINATION_IDENTITY_EDIT_SUMMARY),
         "a refused edit should announce itself as a refused edit: {refusal}"
@@ -1328,140 +1387,49 @@ fn pre_tool_use_foreign_session_recovery(repository: &TempDir) -> TestResult {
             Some(session_id),
         )?,
     )?;
-    assert_phase_identity_claim_offered(
-        &output,
-        repository.path(),
-        &issuing_root,
-        session_id,
-        "source file.rs",
-    )?;
-    Ok(())
-}
-
-/// Assert that an edit refusal offers only a claim under the session's phase identity.
-///
-/// The edited path is in the issuing worktree, so a rerun in the holding worktree checks
-/// another file and clearing the session mapping strands the session's other phase.
-/// It returns the phase identity the offered command names.
-fn assert_phase_identity_claim_offered(
-    output: &Output,
-    holding_root: &Path,
-    issuing_root: &Path,
-    session_id: &str,
-    relative_path: &str,
-) -> TestResult<String> {
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(output.status.code(), Some(2));
     assert_eq!(output.stdout, [] as [u8; 0]);
-    let refusal = String::from_utf8(output.stderr.clone())?;
+    let refusal = String::from_utf8(output.stderr)?;
     assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
-    assert!(!refusal.contains("clear-session"), "{refusal}");
-    let holding_root = fs::canonicalize(holding_root)?;
+    let holding_root = fs::canonicalize(repository.path())?;
+    let rerun = format!(
+        "To continue the mapped work, run `cd {} && cargo-berth check --json --path 'file:source file.rs'`.",
+        shell_quote(&holding_root.to_string_lossy())
+    );
+    assert!(refusal.contains(&rerun), "{refusal}");
     assert!(
-        !refusal.contains(&format!(
-            "cd {} &&",
-            shell_quote(&holding_root.to_string_lossy())
+        refusal.contains(&format!(
+            "--phase <work id> --repo {}`.",
+            shell_quote(&issuing_root.canonicalize()?.to_string_lossy())
         )),
         "{refusal}"
     );
-    let phase_session = refusal
-        .split("CARGO_BERTH_SESSION_ID=")
-        .nth(1)
-        .and_then(|remainder| remainder.split_whitespace().next())
-        .ok_or_else(|| {
-            failure(format!(
-                "the refusal should name a phase identity: {refusal}"
-            ))
-        })?
-        .to_owned();
-    assert!(
-        phase_session.starts_with(&format!("{session_id}.phase-")),
-        "{refusal}"
-    );
-    let issuing_root = fs::canonicalize(issuing_root)?;
-    let action = format!(
-        "`cd {} && env CARGO_BERTH_SESSION_ID={phase_session} cargo-berth check --json --path {}`",
-        shell_quote(&issuing_root.to_string_lossy()),
-        shell_quote(&format!("file:{relative_path}")),
-    );
-    assert!(refusal.contains(&action), "{action}\n{refusal}");
-    Ok(phase_session)
-}
-
-/// An edit in the home worktree runs under the session's phase identity that holds it.
-///
-/// The session maps to its newest claim, in a linked phase worktree. Its phase identity
-/// holds the home worktree, so the edit passes and widens that phase reservation.
-#[test]
-fn pre_tool_use_adopts_the_phase_identity_that_holds_the_issuing_worktree() -> TestResult {
-    let repository = INITIALIZED_REPOSITORY.instantiate();
-    let home = repository.path();
-    let session = "director";
-    let home_claim = run_berth_with_session(
-        home,
-        &["claim", "file:home.rs", "--run", FIRST_RUN, "--json"],
-        "director.phase-10",
-    )?;
-    require_success(&home_claim, "phase identity claim in the home worktree")?;
-    let home_reservation = claimed_reservation_id(&home_claim)?;
-    let (_phase_directory, phase_root) = add_worktree(&repository, "phase-11")?;
-    let phase_claim = run_berth_with_session(
-        &phase_root,
-        &["claim", "file:phase.rs", "--run", SECOND_RUN, "--json"],
-        session,
-    )?;
-    require_success(&phase_claim, "session claim in the phase worktree")?;
-    let phase_reservation = claimed_reservation_id(&phase_claim)?;
-    let before = journal_events(home)?;
-
-    let output = run_pre_tool_use(home, &edit_payload(home, "next.rs", Some(session)))?;
-
-    assert_hook_output(&output, 0, b"", b"")?;
-    assert_one_widen_under(home, before.len(), &home_reservation, "director.phase-10")?;
-    let mappings: Value = serde_json::from_slice(&fs::read(home.join(SESSION_MAPPING_PATH))?)?;
-    assert_eq!(
-        mappings["identities"][session]["reservation_id"],
-        phase_reservation
-    );
-    assert_eq!(
-        mappings["identities"]["director.phase-10"]["reservation_id"],
-        home_reservation
-    );
+    assert!(!refusal.contains("CARGO_BERTH_SESSION_ID"), "{refusal}");
+    assert!(!refusal.contains("clear-session"), "{refusal}");
     Ok(())
 }
 
-/// After its own reservation is released, a session edit joins the issuing worktree's reservation.
 #[test]
-fn pre_tool_use_joins_the_issuing_worktree_reservation_after_a_release() -> TestResult {
+fn edit_check_uses_the_supplied_work_name() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     let home = repository.path();
-    let session = "director";
-    let home_claim = run_berth_with_session(
-        home,
-        &["claim", "file:home.rs", "--run", FIRST_RUN, "--json"],
-        "director.phase-10",
-    )?;
-    require_success(&home_claim, "phase identity claim in the home worktree")?;
-    let home_reservation = claimed_reservation_id(&home_claim)?;
-    let (_phase_directory, phase_root) = add_worktree(&repository, "phase-11")?;
-    let phase_claim = run_berth_with_session(
-        &phase_root,
-        &["claim", "file:phase.rs", "--run", SECOND_RUN, "--json"],
-        session,
-    )?;
-    require_success(&phase_claim, "session claim in the phase worktree")?;
-    let phase_reservation = claimed_reservation_id(&phase_claim)?;
-    let released = run_berth_with_session(
-        &phase_root,
-        &["release", &phase_reservation, "--json"],
-        session,
-    )?;
-    require_success(&released, "release of the session reservation")?;
+    let name = "director.team.2026-12-14.12:13:07";
+    let claim = run_berth_with_session(home, &["claim", "file:home.rs", "--json"], name)?;
+    require_success(&claim, "claim under the stored work name")?;
+    let reservation = claimed_reservation_id(&claim)?;
+    let (_lane_directory, lane) = add_worktree(&repository, "other-work")?;
+    let other = run_berth_with_session(&lane, &["claim", "file:other.rs", "--json"], "director")?;
+    require_success(&other, "claim under the harness session")?;
+
     let before = journal_events(home)?;
+    let refused = run_pre_tool_use(home, &edit_payload(home, "next.rs", Some("director")))?;
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(journal_events(home)?.len(), before.len());
 
-    let output = run_pre_tool_use(home, &edit_payload(home, "next.rs", Some(session)))?;
-
-    assert_hook_output(&output, 0, b"", b"")?;
-    assert_one_widen_under(home, before.len(), &home_reservation, session)
+    let checked =
+        run_berth_with_session(home, &["check", "--path", "file:next.rs", "--json"], name)?;
+    require_success(&checked, "edit check under the stored work name")?;
+    assert_one_widen_under(home, before.len(), &reservation, name)
 }
 
 /// Exactly one widen follows `first_new_event`, on `reservation_id` under `session_id`.
@@ -1480,167 +1448,6 @@ fn assert_one_widen_under(
     assert_eq!(widened[0]["reservation_id"], reservation_id);
     assert_eq!(widened[0]["resolved_session"]["session_id"], session_id);
     Ok(())
-}
-
-/// Without a phase identity in the issuing worktree, the offered claim makes the edit pass.
-#[test]
-fn pre_tool_use_offers_a_phase_identity_claim_that_lets_the_edit_pass() -> TestResult {
-    let repository = INITIALIZED_REPOSITORY.instantiate();
-    let home = repository.path();
-    let session = "director";
-    let (_phase_directory, phase_root) = add_worktree(&repository, "phase-11")?;
-    let phase_claim = run_berth_with_session(
-        &phase_root,
-        &["claim", "file:phase.rs", "--run", SECOND_RUN, "--json"],
-        session,
-    )?;
-    require_success(&phase_claim, "session claim in the phase worktree")?;
-    let payload = edit_payload(home, "next.rs", Some(session));
-
-    let refused = run_pre_tool_use(home, &payload)?;
-
-    let phase_session =
-        assert_phase_identity_claim_offered(&refused, &phase_root, home, session, "next.rs")?;
-    let claimed = run_berth_with_session(
-        home,
-        &["check", "--json", "--path", "file:next.rs"],
-        &phase_session,
-    )?;
-    require_success(&claimed, "the offered phase identity claim")?;
-    let retried = run_pre_tool_use(home, &payload)?;
-    assert_hook_output(&retried, 0, b"", b"")
-}
-
-/// Claim `home.rs` and `other.rs` in the home worktree under two phase identities of the
-/// director, and claim `phase.rs` under the bare session in a linked phase worktree.
-///
-/// It returns the home and the two home reservations, under `director.phase-10` and
-/// `director.phase-12`.
-fn two_phase_identities_hold_the_home_worktree(
-    repository: &TempDir,
-) -> TestResult<(TempDir, String, String)> {
-    let home = repository.path();
-    let mut home_reservations = Vec::new();
-    for (path, phase_session) in [
-        ("file:home.rs", "director.phase-10"),
-        ("file:other.rs", "director.phase-12"),
-    ] {
-        let claimed = run_berth_with_session(
-            home,
-            &["claim", path, "--run", FIRST_RUN, "--json"],
-            phase_session,
-        )?;
-        require_success(&claimed, "phase identity claim in the home worktree")?;
-        home_reservations.push(claimed_reservation_id(&claimed)?);
-    }
-    let (phase_directory, phase_root) = add_worktree(repository, "phase-11")?;
-    let phase_claim = run_berth_with_session(
-        &phase_root,
-        &["claim", "file:phase.rs", "--run", SECOND_RUN, "--json"],
-        "director",
-    )?;
-    require_success(&phase_claim, "session claim in the phase worktree")?;
-    let [phase_10, phase_12] =
-        <[String; 2]>::try_from(home_reservations).map_err(|_| failure("two home reservations"))?;
-    Ok((phase_directory, phase_10, phase_12))
-}
-
-/// With two phase identities in the home worktree, the edit runs under the one whose scope
-/// holds the edited path.
-#[test]
-fn pre_tool_use_adopts_the_phase_identity_whose_scope_holds_the_edited_path() -> TestResult {
-    let repository = INITIALIZED_REPOSITORY.instantiate();
-    let home = repository.path();
-    let (_phase_directory, _, _) = two_phase_identities_hold_the_home_worktree(&repository)?;
-    let before = journal_events(home)?;
-
-    let output = run_pre_tool_use(home, &edit_payload(home, "other.rs", Some("director")))?;
-
-    assert_hook_output(&output, 0, b"", b"")?;
-    let added = journal_events(home)?.len() - before.len();
-    assert_eq!(
-        added, 0,
-        "the edit is in a held scope, so it records nothing"
-    );
-    Ok(())
-}
-
-/// With two phase identities in the home worktree and the edited path in neither scope, the
-/// refusal offers the check under each identity, and the next edit passes after one runs.
-#[test]
-fn pre_tool_use_offers_the_check_under_each_holding_phase_identity() -> TestResult {
-    let repository = INITIALIZED_REPOSITORY.instantiate();
-    let home = repository.path();
-    let (_phase_directory, _, phase_12) = two_phase_identities_hold_the_home_worktree(&repository)?;
-    let payload = edit_payload(home, "next.rs", Some("director"));
-
-    let refused = run_pre_tool_use(home, &payload)?;
-
-    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
-    let refusal = String::from_utf8(refused.stderr)?;
-    assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
-    let home_root = fs::canonicalize(home)?;
-    for phase_session in ["director.phase-10", "director.phase-12"] {
-        let action = format!(
-            "`cd {} && env CARGO_BERTH_SESSION_ID={phase_session} cargo-berth check --json --path {}`",
-            shell_quote(&home_root.to_string_lossy()),
-            shell_quote("file:next.rs"),
-        );
-        assert!(refusal.contains(&action), "{action}\n{refusal}");
-    }
-    let before = journal_events(home)?;
-    let claimed = run_berth_with_session(
-        home,
-        &["check", "--json", "--path", "file:next.rs"],
-        "director.phase-12",
-    )?;
-    require_success(&claimed, "the offered check under director.phase-12")?;
-    assert_one_widen_under(home, before.len(), &phase_12, "director.phase-12")?;
-    let retried = run_pre_tool_use(home, &payload)?;
-    assert_hook_output(&retried, 0, b"", b"")
-}
-
-/// The offered check under the worktree recovery identity maps it to the reservation that
-/// already holds the edited path, so the next edit passes.
-///
-/// Another session holds the home worktree, so no phase identity of the director holds it.
-#[test]
-fn pre_tool_use_recovery_identity_joins_the_reservation_that_holds_the_path() -> TestResult {
-    let repository = INITIALIZED_REPOSITORY.instantiate();
-    let home = repository.path();
-    let home_claim = run_berth_with_session(
-        home,
-        &["claim", "file:home.rs", "--run", FIRST_RUN, "--json"],
-        "other-director",
-    )?;
-    require_success(&home_claim, "another session's claim in the home worktree")?;
-    let home_reservation = claimed_reservation_id(&home_claim)?;
-    let (_phase_directory, phase_root) = add_worktree(&repository, "phase-11")?;
-    let phase_claim = run_berth_with_session(
-        &phase_root,
-        &["claim", "file:phase.rs", "--run", SECOND_RUN, "--json"],
-        "director",
-    )?;
-    require_success(&phase_claim, "session claim in the phase worktree")?;
-    let payload = edit_payload(home, "home.rs", Some("director"));
-
-    let refused = run_pre_tool_use(home, &payload)?;
-
-    let phase_session =
-        assert_phase_identity_claim_offered(&refused, &phase_root, home, "director", "home.rs")?;
-    let claimed = run_berth_with_session(
-        home,
-        &["check", "--json", "--path", "file:home.rs"],
-        &phase_session,
-    )?;
-    require_success(&claimed, "the offered recovery check")?;
-    let mappings: Value = serde_json::from_slice(&fs::read(home.join(SESSION_MAPPING_PATH))?)?;
-    assert_eq!(
-        mappings["identities"][phase_session.as_str()]["reservation_id"],
-        home_reservation
-    );
-    let retried = run_pre_tool_use(home, &payload)?;
-    assert_hook_output(&retried, 0, b"", b"")
 }
 
 #[test]
@@ -1805,7 +1612,7 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
     let ceiling = outside
         .path()
         .parent()
-        .ok_or_else(|| std::io::Error::other("temporary directory should have a parent"))?;
+        .ok_or_else(|| IoError::other("temporary directory should have a parent"))?;
     let payload = bash_payload(outside.path(), "outside-any-repository-session");
 
     let hook = spawn_hook_verb_with_ceiling(
@@ -1825,10 +1632,13 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
         .env_remove("CARGO_BERTH_SESSION_ID")
         .env("GIT_CEILING_DIRECTORIES", ceiling)
         .output()?;
-    let stated = String::from_utf8(by_hand.stdout)?;
-    assert!(
-        stated.contains("no containing git worktree could be found"),
-        "a direct caller still reads the failure: {stated}"
+    let stated: Value = serde_json::from_slice(&by_hand.stdout)?;
+    assert_eq!(
+        stated["message"],
+        format!(
+            "cargo-berth drift failed. no containing git worktree could be found for {}. Enter the repository worktree. Run `git status`.",
+            outside.path().canonicalize()?.display(),
+        )
     );
 
     Ok(())
@@ -1891,12 +1701,13 @@ fn ambiguity_and_replay_preserve_the_frozen_corpus_text() -> TestResult {
     {
         ambiguity_stderr = ambiguity_stderr.replace(actual, expected);
     }
+    let folder = ambiguity.repository_root.display();
     let ambiguity_expected = corpus_expected_stderr(
         "test_pre_edit_renders_an_ambiguous_first_touch_from_the_engine_message",
     )?
     .replace(
-        "cargo-berth check --reservation <reservation-id> <path>...",
-        PLAIN_AMBIGUITY_RECOVERY_COMMAND,
+        "Run `cargo-berth check --reservation <reservation-id> <path>...` with one candidate id to select it.",
+        &format!("Start work with `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {folder}`. To select a candidate for this edit, run `cargo-berth check --reservation <reservation-id> --path <path>`."),
     );
     assert!(
         ambiguity_stderr.contains(ambiguity_expected.trim_end()),
@@ -1922,7 +1733,8 @@ fn ambiguity_and_replay_preserve_the_frozen_corpus_text() -> TestResult {
     let replay_expected = corpus_expected_permission_reason(
         "test_typed_replay_failure_routes_without_message_in_every_consumer",
     )?;
-    assert!(replay_reason.contains(&replay_expected));
+    let journal = replay_journal(&replay_repository)?;
+    assert!(replay_reason.contains(&replay_expected.replace(&journal.frozen, &journal.observed)));
     Ok(())
 }
 
@@ -2050,6 +1862,7 @@ fn git_binary() -> TestResult<String> {
 }
 
 struct AmbiguityHookOutput {
+    repository_root:        PathBuf,
     output:                 Output,
     actual_reservation_ids: Vec<String>,
     corpus_reservation_ids: Vec<String>,
@@ -2105,6 +1918,7 @@ fn ambiguous_first_touch_hook() -> TestResult<AmbiguityHookOutput> {
     })
     .collect::<TestResult<Vec<_>>>()?;
     Ok(AmbiguityHookOutput {
+        repository_root: repository.path().canonicalize()?,
         output,
         actual_reservation_ids,
         corpus_reservation_ids,
@@ -2129,6 +1943,34 @@ fn create_stale_session_mapping(repository: &TempDir, session_id: &str) -> TestR
     require_success(&settled, "settle mapped reservation")?;
     fs::write(mapping_path, stale_mapping)?;
     Ok(())
+}
+
+#[test]
+fn board_names_the_journal_and_unknown_reservation() -> TestResult {
+    let repository = typed_replay_failure_repository()?;
+    let board = run_berth(repository.path(), &["board", "--json"])?;
+    assert_eq!(board.status.code(), Some(4));
+    let journal = repository.path().canonicalize()?.join(JOURNAL_PATH);
+    assert_eq!(
+        json_output(&board)?["message"],
+        format!(
+            "reservation replay failed for {}: journal operation names unknown reservation {UNKNOWN_RESERVATION_ID}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.",
+            journal.display()
+        )
+    );
+    Ok(())
+}
+
+fn replay_journal(repository: &TempDir) -> TestResult<CorpusIdentifier> {
+    Ok(CorpusIdentifier {
+        observed: repository
+            .path()
+            .canonicalize()?
+            .join(JOURNAL_PATH)
+            .display()
+            .to_string(),
+        frozen:   "/ledger/journal".to_owned(),
+    })
 }
 
 fn typed_replay_failure_repository() -> TestResult<TempDir> {
@@ -2622,22 +2464,6 @@ fn add_worktree_without_configuration(
     Ok((directory, root))
 }
 
-/// Run `cargo-berth` the way a Claude Code session's Bash tool does: its session named by
-/// `CLAUDE_CODE_SESSION_ID` alone.
-fn run_berth_with_claude_code_session(
-    repository_root: &Path,
-    arguments: &[&str],
-    session_id: &str,
-) -> TestResult<Output> {
-    Ok(berth_command(BERTH_EXECUTABLE)
-        .args(arguments)
-        .current_dir(repository_root)
-        .env_remove("CARGO_BERTH_RUN")
-        .env_remove("CARGO_BERTH_SESSION_ID")
-        .env(CLAUDE_CODE_SESSION_ENVIRONMENT, session_id)
-        .output()?)
-}
-
 /// Defer `path` behind `holder_id` under only the Claude Code session, in one claim.
 fn defer_claim_with_claude_code_session(
     repository_root: &Path,
@@ -2771,7 +2597,7 @@ enum OrphanedCommitAvailability {
 struct OrphanedReservations {
     repository: TempDir,
     orphans:    Vec<ObservedOrphan>,
-    _worktrees: TempDir,
+    worktrees:  TempDir,
 }
 
 impl OrphanedReservations {
@@ -2892,6 +2718,11 @@ fn orphaned_reservations_with(
                 repository.path(),
                 &["branch", "-D", &format!("orphan-{index}")],
             )?;
+            let recorded_head = format!(
+                "refs/cargo-berth/heads/{}/{}",
+                orphan.reservation_id, orphan.protected_tip
+            );
+            run_git(repository.path(), &["update-ref", "-d", &recorded_head])?;
             run_git(
                 repository.path(),
                 &[
@@ -2910,7 +2741,7 @@ fn orphaned_reservations_with(
     Ok(OrphanedReservations {
         repository,
         orphans,
-        _worktrees: worktrees,
+        worktrees,
     })
 }
 
@@ -2997,9 +2828,10 @@ fn run_post_tool_use_stdin(working_directory: &Path, stdin: &[u8]) -> TestResult
 }
 
 fn run_contended_hook(repository_root: &Path, event: &str, payload: &Value) -> TestResult<Output> {
+    const TOLERANCE: Duration = Duration::from_millis(25);
+
     let ready_directory = TempDir::new()?;
     let ready_path = ready_directory.path().join("ready");
-    let started_at = Instant::now();
     let mut child = berth_command(BERTH_EXECUTABLE)
         .args(["hook", event])
         .current_dir(repository_root)
@@ -3007,7 +2839,7 @@ fn run_contended_hook(repository_root: &Path, event: &str, payload: &Value) -> T
         .env_remove("CARGO_BERTH_SESSION_ID")
         .env(
             LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
-            LOCK_CONTENTION_TOLERANCE.as_millis().to_string(),
+            TOLERANCE.as_millis().to_string(),
         )
         .env(MUTATION_LOCK_READY_ENVIRONMENT, &ready_path)
         .stdin(Stdio::piped())
@@ -3019,25 +2851,11 @@ fn run_contended_hook(repository_root: &Path, event: &str, payload: &Value) -> T
         .take()
         .ok_or_else(|| failure("hook stdin should be piped"))?
         .write_all(&serde_json::to_vec(payload)?)?;
-    while !ready_path.exists() && started_at.elapsed() < SCHEDULING_ALLOWANCE {
-        thread::sleep(POLL_INTERVAL);
-    }
-    if !ready_path.exists() {
-        child.kill()?;
-        child.wait()?;
-        return Err(failure(
-            "contending hook did not report mutation lock readiness",
-        ));
-    }
     let output = child.wait_with_output()?;
-    let elapsed = started_at.elapsed();
-    assert!(
-        elapsed >= LOCK_CONTENTION_TOLERANCE,
-        "contention returned too early: {elapsed:?}"
-    );
-    assert!(
-        elapsed < LOCK_CONTENTION_TOLERANCE + SCHEDULING_ALLOWANCE,
-        "contention took too long: {elapsed:?}"
+    assert_eq!(
+        fs::read_to_string(ready_path)?,
+        format!("{TOLERANCE:?}\n"),
+        "mutation lock wait for {event}"
     );
     Ok(output)
 }
@@ -4163,7 +3981,7 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
     assert!(
         standing
             .iter()
-            .any(|line| line.contains("The reservation ledger could not be read")),
+            .any(|line| line.contains("cargo-berth drift failed. journal replay failed:")),
         "the main agent should be told the standing notice: {standing:?}"
     );
     assert_eq!(stated(&main)?, Vec::<String>::new());
@@ -4185,18 +4003,10 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
 
 /// An exhausted lock deadline after Bash is silent: the next Bash call's drift covers the change.
 ///
-/// The hook only has to reach the mutation lock, so the repository needs no commit.
+/// The hook reaches the mutation lock in a repository with an unborn trunk.
 #[test]
 fn post_tool_use_stays_silent_when_the_ledger_lock_is_held() -> TestResult {
-    let repository = TempDir::new()?;
-    run_git(
-        repository.path(),
-        &["init", "--quiet", "--initial-branch", TRUNK_BRANCH],
-    )?;
-    require_success(
-        &run_berth(repository.path(), &["init", "--json"])?,
-        "cargo-berth init",
-    )?;
+    let repository = UNBORN_REPOSITORY.instantiate();
     let competing_lock = File::options()
         .read(true)
         .write(true)
@@ -4300,7 +4110,11 @@ fn post_tool_use_states_the_replay_failure_route() -> TestResult {
         &bash_payload(repository.path(), REPLAY_DRIFT_SESSION),
     )?;
 
-    assert_post_tool_use_feedback_matches_corpus(&output, POST_TOOL_USE_REPLAY_ENTRY, &[])
+    assert_post_tool_use_feedback_matches_corpus(
+        &output,
+        POST_TOOL_USE_REPLAY_ENTRY,
+        &[replay_journal(&repository)?],
+    )
 }
 
 #[test]
@@ -4393,22 +4207,22 @@ fn assert_post_tool_use_foreign_session_recovery(repository: &TempDir) -> TestRe
             .contains("session_worktree_mismatch"),
         "{feedback:?}"
     );
-    let issuing_root = fs::canonicalize(&issuing_root)?;
-    for action in [
-        format!(
-            "cd {} && cargo-berth drift --json",
-            shell_quote(&repository_root.to_string_lossy())
-        ),
-        format!(
-            "cd {} && cargo-berth identity clear-session --json",
-            shell_quote(&issuing_root.to_string_lossy())
-        ),
-    ] {
-        assert!(
-            feedback.additional_context.contains(&format!("`{action}`")),
-            "{feedback:?}"
-        );
-    }
+    let rerun = format!(
+        "To continue the mapped work, run `cd {} && cargo-berth drift --json`.",
+        shell_quote(&repository_root.to_string_lossy())
+    );
+    assert!(feedback.additional_context.contains(&rerun), "{feedback:?}");
+    assert!(
+        !feedback.additional_context.contains("clear-session"),
+        "{feedback:?}"
+    );
+    assert!(
+        feedback.additional_context.contains(&format!(
+            "--phase <work id> --repo {}`.",
+            shell_quote(&issuing_root.canonicalize()?.to_string_lossy())
+        )),
+        "{feedback:?}"
+    );
     Ok(())
 }
 
@@ -4483,7 +4297,7 @@ fn post_tool_use_states_the_unreadable_ledger_message() -> TestResult {
     assert!(
         feedback
             .additional_context
-            .contains("The reservation ledger could not be read"),
+            .contains("cargo-berth drift failed. journal replay failed:"),
         "an unreadable ledger should reach the user as the engine's own message: {feedback:?}"
     );
     Ok(())
@@ -4501,14 +4315,7 @@ fn post_tool_use_on_an_unconfigured_repository_says_nothing() -> TestResult {
     assert_hook_output(&output, 0, b"", b"")
 }
 
-/// The two refusals this verb can state are different refusals, and the reader is told which.
-///
-/// Both conditions stop the reader, so the word `STOP` cannot tell them apart, and the
-/// working-directory summary is byte-identical to the unstated-condition summary a
-/// post-Bash response falls back to, so a summary alone cannot either. Each refusal is
-/// therefore asserted against the exact summary and detail its own condition states, which
-/// pins which condition produced the response rather than only that the two responses
-/// differ.
+/// Check the summary and detail of each `PostToolUse` refusal.
 #[test]
 fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
@@ -4533,11 +4340,12 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
          stops the reader and names the drift command to run by hand"
         );
 
+        let absent_path = repository.path().join("no-such-working-directory");
         let absent_working_directory = run_post_tool_use(
             repository.path(),
             &serde_json::json!({
                 "tool_name": "Bash",
-                "cwd": repository.path().join("no-such-working-directory"),
+                "cwd": absent_path,
                 "tool_input": {"command": "true"},
                 "session_id": UNREADABLE_DRIFT_SESSION,
             }),
@@ -4553,7 +4361,12 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
          summary"
         );
         assert_eq!(
-            absent_feedback.additional_context, POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_DETAIL,
+            absent_feedback.additional_context,
+            format!(
+                "STOP: cargo-berth could not enter {}: {}.",
+                absent_path.display(),
+                IoError::from_raw_os_error(libc::ENOENT),
+            ),
             "a working directory the hook cannot enter should state the unavailable-directory \
          detail, which stops the reader and names the working directory"
         );
@@ -4643,7 +4456,11 @@ fn session_start_states_the_replay_failure_route() -> TestResult {
         &AmbientHarnessSession::Absent,
     )?;
 
-    assert_session_start_feedback_matches_corpus(&output, SESSION_START_REPLAY_ENTRY, &[])
+    assert_session_start_feedback_matches_corpus(
+        &output,
+        SESSION_START_REPLAY_ENTRY,
+        &[replay_journal(&repository)?],
+    )
 }
 
 /// The board verb states this condition itself, rather than session-start restating it.
@@ -4674,7 +4491,7 @@ fn session_start_states_the_unreadable_ledger_presentation() -> TestResult {
     assert!(
         feedback
             .additional_context
-            .contains("The reservation ledger could not be read"),
+            .contains("cargo-berth board failed. journal replay failed:"),
         "an unreadable ledger should reach the user as the engine's own message: {feedback:?}"
     );
     assert!(
@@ -5534,6 +5351,40 @@ fn session_start_states_the_unresolvable_trunk_evidence_recovery(
     )
 }
 
+#[test]
+fn session_start_reports_the_complete_missing_commit_answer() -> TestResult {
+    let orphans = orphaned_reservations_with(1, OrphanedCommitAvailability::Unavailable)?;
+    let root = orphans.repository.path();
+    let output = run_session_start(
+        root,
+        &session_start_payload(root, Some(BOARD_SESSION)),
+        &AmbientHarnessSession::Absent,
+    )?;
+    let [orphan] = orphans.orphans.as_slice() else {
+        return Err(failure("expected one orphan"));
+    };
+    let id = &orphan.reservation_id;
+    let tip = &orphan.protected_tip;
+    let holder = orphans.worktrees.path().canonicalize()?.join("orphan-0");
+    let summary = "cargo-berth found 2 actionable coordination notice(s).";
+    let detail = format!(
+        "{summary}\n\nReservation {id} retains its previous merge protection: cannot derive merge extent: holder worktree {} is unavailable.\n\
+         ORPHANED OUTSTANDING: reservation {id} at protected tip {tip} is commit_unavailable. Answer it with `cargo-berth resolve {id} --retire-orphan --why <reason>` or `cargo-berth resolve {id} --abandon --why <reason>` after reviewing the work.\n\n\
+         Reservation {id} cannot retain its recorded HEAD {tip} because the commit is missing. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {id} --retire-orphan --why <why>`.",
+        holder.display()
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stderr, b"");
+    assert_eq!(
+        json_output(&output)?,
+        serde_json::json!({
+            "systemMessage": summary,
+            "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": detail}
+        })
+    );
+    Ok(())
+}
+
 /// An orphan whose commit is gone can only be retired or abandoned, never recovered.
 #[test]
 fn session_start_states_the_unavailable_orphan_recovery_actions() -> TestResult {
@@ -5918,7 +5769,7 @@ fn a_refused_target_run_merging_a_covered_branch_reports_no_incursion() -> TestR
     fixture.fast_forward_covered_contribution()?;
     let output = fixture.refused_hook()?;
     assert!(
-        String::from_utf8_lossy(&output.stdout).contains("cannot take work here"),
+        String::from_utf8_lossy(&output.stdout).contains("cannot acquire work here."),
         "{output:?}"
     );
     fixture.assert_no_incursion(&output)

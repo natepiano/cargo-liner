@@ -369,7 +369,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
             checkpoint["message"]
                 .as_str()
                 .expect("checkpoint message")
-                .ends_with(&format!("; pending paths: {path}.")),
+                .ends_with(&format!("; pending paths: {path}. The checkpoint still needs integration. Run `cargo-berth integrate {id}`.")),
             "{checkpoint}"
         );
     }

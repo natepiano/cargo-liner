@@ -8,18 +8,14 @@ use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
+use rusqlite::Connection;
+use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
+use support::parity::output_with_input;
 
-const ORACLE: &[u8] = include_bytes!("oracle/declaration.py");
-const RELOCATION_ORACLE: &[u8] = include_bytes!("oracle/same_declaration.py");
-const OUTSIDE_ORACLE: &[u8] = include_bytes!("oracle/outside_rename.py");
 const READING_FIELDS: [&str; 3] = ["declaration", "site_evidence", "approvals"];
 /// The oracle's fixtures, in the order a sorted map holds them.
 const FIXTURES: [&str; 3] = ["outside", "relocation", "renames"];
@@ -33,12 +29,9 @@ struct ReadingCase {
 
 #[test]
 fn declaration_reading_matches_python() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let temporary = fixture_tempdir("cargo-style-declaration-reading-");
     let root = temporary.path();
-    let oracle = oracle_replies(&checkout, root)?;
+    let oracle = oracle_replies(root)?;
     assert_eq!(
         oracle.keys().map(String::as_str).collect::<Vec<_>>(),
         FIXTURES
@@ -63,6 +56,107 @@ fn declaration_reading_matches_python() -> TestResult<()> {
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     approval_questions_without_file(&root.join("renames"), &oracle["renames"])
+}
+
+#[test]
+fn file_rename_withdraws_after_its_source_merges_into_the_parent() -> TestResult<()> {
+    const QUOTAS: &str = "src/rate_limit/quotas.rs";
+    const PARENT: &str = "src/rate_limit.rs";
+    const FUNCTION: &str = "pub fn check() {}";
+    const FINDING: &str = "0000000000000001";
+    const AFTER: &str = "Rename quotas.rs to github.rs. Update the module declaration and re-exports in rate_limit/mod.rs.";
+
+    let fixture = fixture_tempdir("cargo-style-missing-rename-source-");
+    let root = fixture.path();
+    let repo = root.join("repo");
+    std::fs::create_dir_all(repo.join("src/rate_limit"))?;
+    std::fs::create_dir(root.join("home"))?;
+    std::fs::write(root.join("rules.json"), r#"{"rules":{}}"#)?;
+    git(&repo, &["init", "-q", "--object-format=sha1"])?;
+    git(&repo, &["config", "user.name", "Fixture"])?;
+    git(&repo, &["config", "user.email", "fixture@example.invalid"])?;
+    std::fs::write(repo.join(QUOTAS), format!("{FUNCTION}\n"))?;
+    std::fs::write(repo.join(PARENT), "mod quotas;\n")?;
+    git(&repo, &["add", "."])?;
+    git(&repo, &["commit", "-qm", "Add the quota module"])?;
+    let judged = git(&repo, &["rev-parse", "HEAD"])?;
+
+    let ledger = file_rename_ledger(root)?;
+    ledger.execute("INSERT INTO sync VALUES (1, ?1, 'style')", [&judged])?;
+    ledger.execute(
+        "INSERT INTO held_findings VALUES (
+            ?1, ?2, 1, ?3, '', ?4, '', 'rule', '', 'rename', 'quotas.rs', ?5,
+            '', 0, '', '', 'filed', 'decision.md', '')",
+        params![FINDING, QUOTAS, FUNCTION, judged, AFTER],
+    )?;
+    assert_eq!(
+        file_rename_answer(root, FINDING)?["declaration"]["status"],
+        "declaration_in_place"
+    );
+
+    std::fs::remove_file(repo.join(QUOTAS))?;
+    std::fs::write(repo.join(PARENT), format!("{FUNCTION}\n"))?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-qm", "Merge quotas into the parent"])?;
+    let tip = git(&repo, &["rev-parse", "HEAD"])?;
+    ledger.execute("UPDATE sync SET tip=?1", [&tip])?;
+    std::fs::write(repo.join(QUOTAS), format!("{FUNCTION}\n"))?;
+    let removed = serde_json::json!({
+        "status": "declaration_removed",
+        "declaration": QUOTAS,
+        "evidence": "no_outside_evidence"
+    });
+    assert_eq!(file_rename_answer(root, FINDING)?["declaration"], removed);
+
+    ledger.execute(
+        "UPDATE held_findings SET path=?1, followed_from=?2, followed_from_line=1,
+         followed_at=?3, followed_from_commit=anchor_commit, before='change the file name',
+         after='Rename quotas.rs to github.rs.'",
+        params![PARENT, QUOTAS, tip],
+    )?;
+    assert_eq!(file_rename_answer(root, FINDING)?["declaration"], removed);
+
+    ledger.execute("INSERT INTO tickets VALUES ('1', '', '', 'assigned')", [])?;
+    ledger.execute("UPDATE held_findings SET build_ticket='1'", [])?;
+    assert_eq!(
+        file_rename_answer(root, FINDING)?["declaration"],
+        serde_json::json!({"status": "kept_for_open_build", "ticket": "1"})
+    );
+    Ok(())
+}
+
+fn file_rename_ledger(root: &Path) -> TestResult<Connection> {
+    let ledger = Connection::open(root.join("ledger.sqlite"))?;
+    ledger.execute_batch(
+        "CREATE TABLE schema_version (version INTEGER NOT NULL);
+         INSERT INTO schema_version VALUES (52);
+         CREATE TABLE sync (id, tip, style_branch);
+         CREATE TABLE held_findings (
+             finding_id, path, line, text, followed_at, anchor_commit, ticket,
+             rule, rule_blob, kind, before, after, followed_from, followed_from_line,
+             followed_from_commit, build_ticket, state, proposal, created_at
+         );
+         CREATE TABLE tickets (id, checkpoint, base, state);
+         CREATE TABLE finding_needs (finding_id, path);
+         CREATE TABLE rule_texts (blob, text);
+         CREATE TABLE judgments (
+             id, path, rule, ticket, rule_blob, input_fingerprint, \"commit\",
+             verdict, input_scope, declared_scope, read_files, recorded_at
+         );
+         CREATE VIEW active_judgments AS SELECT * FROM judgments;",
+    )?;
+    Ok(ledger)
+}
+
+fn file_rename_answer(root: &Path, id: &str) -> TestResult<Value> {
+    let output = finding_with(root, &[id], Approvals::NoFile)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    Ok(reply["findings"][0].clone())
 }
 
 /// A request without an approvals file answers each approval question as unobserved.
@@ -140,30 +234,10 @@ fn approvals_need_rules() -> TestResult<()> {
     Ok(())
 }
 
-fn oracle_replies(
-    checkout: &ParityPython,
-    root: &Path,
-) -> TestResult<BTreeMap<String, Vec<ReadingCase>>> {
+fn oracle_replies(root: &Path) -> TestResult<BTreeMap<String, Vec<ReadingCase>>> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    std::fs::write(root.join("same_declaration.py"), RELOCATION_ORACLE)?;
-    std::fs::write(root.join("outside_rename.py"), OUTSIDE_ORACLE)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONPATH", root)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE,
-    )?;
+    let output = support::restore(root, "oracle/declaration")?;
     assert!(
         output.status.success(),
         "The Python declaration oracle failed: {}",

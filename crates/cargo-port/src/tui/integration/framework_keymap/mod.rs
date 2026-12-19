@@ -34,7 +34,6 @@ mod targets_pane;
 use std::rc::Rc;
 
 pub use app_context::AppGlobalAction;
-pub use app_context::AppPaneId;
 use app_context::ci_runs_is_tabbable;
 use app_context::cpu_is_tabbable;
 use app_context::git_is_tabbable;
@@ -87,6 +86,7 @@ use tui_pane::TrackedItemKey;
 use tui_pane::VimMode;
 use tui_pane::Visibility;
 
+use super::app_pane_id::AppPaneId;
 use super::constants::CI_RUNS_TAB_ORDER;
 use super::constants::CPU_TAB_ORDER;
 use super::constants::GIT_TAB_ORDER;

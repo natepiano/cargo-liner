@@ -46,7 +46,10 @@ use crate::rule_snapshot::RuleFamily;
 use crate::sites;
 use crate::sites::Catalog;
 use crate::stage_times;
+use crate::stage_times::Miss;
+use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
+use crate::tip_reads;
 
 #[derive(Default)]
 pub(super) struct DecisionFiles {
@@ -568,22 +571,35 @@ fn document_history_paths(
     let document = doc.to_string_lossy();
     let stable = finding_source::history_is_stable(parent);
     let history = HistorySnapshot::read(parent, stable);
-    if let HistorySnapshot::Pinned(pinned) = &history
-        && let CachedFact::Found(stored) = source.cached_document_history(&document, &pinned.key)
-        && let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored)
-    {
-        return paths;
-    }
+    let reason = match &history {
+        HistorySnapshot::Pinned(pinned) => {
+            match source.cached_document_history(&document, &pinned.key) {
+                CachedFact::Found(stored) => {
+                    if let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored) {
+                        Reuse::DocumentHistory.hit();
+                        return paths;
+                    }
+                    Miss::InvalidData
+                },
+                CachedFact::Missing => Miss::NoEntry,
+                CachedFact::Unavailable => Miss::Unavailable,
+            }
+        },
+        HistorySnapshot::Unkeyed => Miss::Unkeyed,
+    };
+    Reuse::DocumentHistory.miss(reason);
     let Ok((output, history)) = history.read_log(parent, name) else {
-        outside_reads::unrecordable();
+        tip_reads::outside();
         return BTreeSet::new();
     };
     if !output.status.success() {
-        outside_reads::unrecordable();
+        if matches!(history, HistorySnapshot::Pinned(_)) {
+            tip_reads::outside();
+        }
         return BTreeSet::new();
     }
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
-        outside_reads::unrecordable();
+        tip_reads::outside();
         return BTreeSet::new();
     };
     let paths: BTreeSet<String> = text
@@ -599,7 +615,7 @@ fn document_history_paths(
             source.store_document_history(&document, &pinned.key, &encoded);
         }
     } else if matches!(history, HistorySnapshot::Pinned(_)) || !stable {
-        outside_reads::unrecordable();
+        tip_reads::outside();
     }
     paths
 }
@@ -663,7 +679,7 @@ impl HistorySnapshot {
         stage_times::during!(Stage::Git, || match self {
             Self::Pinned(pinned) => pinned.start_log(&mut log(), name).map_or_else(
                 |_| {
-                    outside_reads::unrecordable();
+                    tip_reads::outside();
                     unkeyed_log()
                 },
                 |child| {

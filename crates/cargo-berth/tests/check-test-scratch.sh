@@ -6,9 +6,10 @@ case $1 in
     */*) executable=$PWD/$1 ;;
     *) executable=$(command -v "$1") || exit 127 ;;
 esac
-profile=${executable%/*}
-case $profile in */deps) profile=${profile%/*} ;; esac
-parent=${CARGO_BERTH_TEST_SCRATCH_PARENT:-${profile%/*}/tmp/cargo-berth-templates/private}
+. "${0%/*}/../../cargo-berth-test-support/src/fixture-storage.sh" || exit 1
+fixture_select_storage "$executable" test
+export CARGO_BERTH_FIXTURE_ROOT
+parent=${CARGO_BERTH_TEST_SCRATCH_PARENT:-$CARGO_BERTH_FIXTURE_ROOT/private}
 if [ ! -d "$parent" ]; then
     mkdir -p "$parent" || exit 1
 fi
@@ -34,6 +35,11 @@ TMPDIR=$root TMP=$root TEMP=$root CARGO_BERTH_TEST_SCRATCH_ROOT=$root
 # Git must never discover the checkout that contains the fixture cache.
 GIT_CEILING_DIRECTORIES=$parent
 export TMPDIR TMP TEMP CARGO_BERTH_TEST_SCRATCH_ROOT GIT_CEILING_DIRECTORIES
+# Keep user and system Git configuration out of the test.
+HOME=$root XDG_CONFIG_HOME=$root
+GIT_CONFIG_SYSTEM=/dev/null
+export HOME XDG_CONFIG_HOME GIT_CONFIG_SYSTEM
+unset GIT_CONFIG GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 
 "$@"
 status=$?

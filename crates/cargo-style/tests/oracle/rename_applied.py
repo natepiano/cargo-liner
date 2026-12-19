@@ -25,6 +25,7 @@ EDITED = LOCAL.replace("old", "fresh")
 MISSING_BLOB_SOURCE = "// Unique source for the failed read.\n" + LOCAL
 MISSING_BLOB_PATH = "src/failed-read.rs"
 REVERTED_PATH = "src/reverted.rs"
+INLINE_MODULE_RENAME = "inline module rename"
 
 
 class Revision(Enum):
@@ -114,6 +115,15 @@ def binding_rows(cases: Cases) -> None:
     """Vary the source evidence for a single local edit."""
     cases.binding("applied snippet", before="(old, old)", after="(fresh, fresh)")
     cases.binding("unchanged", edited=LOCAL, expect="not_applied")
+    module = ("#[cfg(test)]\nmod crates_io_tests { pub fn run() {} }\n"
+              "mod caller { use super::{crates_io_tests}; fn check() { crates_io_tests::run(); } }\n")
+    cases.binding(INLINE_MODULE_RENAME, module, module.replace("crates_io_tests", "tests"),
+                  before="crates_io_tests", after="tests", state="built")
+    cases.binding("inline module rename with an old path", module, module.replace("mod crates_io_tests", "mod tests"),
+                  before="crates_io_tests", after="tests", expect="no_applied_check", state="built")
+    cases.binding("inline module rename with an old declaration", module,
+                  module.replace("crates_io_tests", "tests").replace("mod tests", "mod crates_io_tests"),
+                  before="crates_io_tests", after="tests", expect="not_applied", state="built")
     cases.binding("partial and missed use", edited=LOCAL.replace("let old", "let fresh"), expect="no_applied_check")
     cases.binding("unrelated token edit", edited=EDITED.replace("input", "value"), expect="unproved")
     shadow = LOCAL.replace("    consume", "    { let old = inner; consume(old); }\n    consume")
@@ -150,6 +160,11 @@ def binding_rows(cases: Cases) -> None:
     cases.binding("raw pair", before="r#old", expect="no_applied_check")
     parameter = "fn f(old: T, fresh: T) { consume(old); }\n"
     cases.binding("parameter collision", parameter, parameter.replace("old", "fresh"), line=1, expect="unproved")
+    compact = "fn normalize(old: &[Config]) -> usize {\n    old.len()\n}\n"
+    wrapped = "fn normalize(\n    fresh: &[Config],\n) -> usize {\n    fresh.len()\n}\n"
+    cases.binding("wrapped function parameter", compact, wrapped, line=1)
+    cases.binding("wrapped function parameter changed type", compact, wrapped.replace("Config", "Other"),
+                  line=1, expect="unproved")
     capture_collision = 'fn f() {\n    let old = input;\n    println!("{old} {fresh}");\n}\n'
     cases.binding("capture collision", capture_collision, capture_collision.replace("old", "fresh"),
                   expect="no_applied_check")
@@ -456,6 +471,8 @@ def seed_ledger(database: Path, revisions: dict[Revision, str], cases: Cases) ->
 
 
 def result_value(result: renames.AppliedCheck) -> dict[str, object]:
+    if isinstance(result, renames.AppliedInlineModuleRename):
+        return {"status": "applied_in_code", "inline_module": asdict(result)}
     if isinstance(result, renames.AppliedInCode):
         return {"status": "applied_in_code"}
     if isinstance(result, renames.RenameNotApplied):
@@ -502,7 +519,10 @@ def answers(ledger: Ledger, tip: str, cases: Cases, ids: list[str]) -> list[dict
             readings.append({"name": "unknown finding", "id": UNKNOWN, "result": {"status": "unknown_finding"}})
             continue
         row = cases.findings[identity]
-        result = result_value(ledger.applied_check(ledger._held(identity), tip))
+        proof = ledger.applied_check(ledger._held(identity), tip)
+        if row.name == INLINE_MODULE_RENAME:
+            assert isinstance(proof, renames.AppliedInlineModuleRename), proof
+        result = result_value(proof)
         assert result["status"] == row.expect, (row.name, result, row.expect)
         readings.append({"name": row.name, "id": identity, "result": result})
     return readings

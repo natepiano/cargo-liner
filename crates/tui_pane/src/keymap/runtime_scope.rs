@@ -31,6 +31,16 @@ use crate::BarSlot;
 use crate::ShortcutState;
 use crate::Visibility;
 
+/// The result of a typed application scope lookup.
+pub enum AppGlobalsLookup<'a, A: Copy + Eq + std::hash::Hash> {
+    /// The application has no global scope.
+    Unregistered,
+    /// The application registered a different action type.
+    ActionTypeMismatch,
+    /// The registered scope matches the requested type.
+    Registered(&'a ScopeMap<A>),
+}
+
 /// Crate-private vtable for per-pane keymap operations.
 pub(crate) trait RuntimeScope<Ctx: AppContext>: 'static {
     /// Resolve `bind` to an action and call the pane's dispatcher.

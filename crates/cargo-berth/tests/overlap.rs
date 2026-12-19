@@ -5,6 +5,9 @@
 
 //! Behavior tests for overlap.
 
+#[path = "support/identity_refusals.rs"]
+mod identity_refusals;
+
 #[path = "support/overlap_fixtures.rs"]
 mod overlap_fixtures;
 use overlap_fixtures::AFirstTouchHolderBlockNamesTheVerbsThatClearItState;
@@ -673,7 +676,11 @@ fn explicit_claim_distinguishes_a_nonbranch_target_from_an_unresolved_branch() {
         assert!(!output.status.success());
         let response = json(&output);
         assert_eq!(response["status"], "invalid_input");
-        assert_eq!(response["message"], message, "target argument: {target}");
+        assert_eq!(
+            response["message"],
+            format!("{message}. Run `git branch --list` to select another local branch."),
+            "target argument: {target}"
+        );
     }
 }
 
@@ -1170,9 +1177,7 @@ fn no_session_with_two_eligible_reservations_reports_ambiguity_without_mutation(
         .join(", ");
     assert_eq!(
         envelope["message"],
-        format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
-        )
+        identity_refusals::ambiguous_first_touch_message(repository.path(), &candidates)
     );
     assert_eq!(envelope["reservations"], expected_candidates);
     assert_eq!(envelope["blocked_by"], serde_json::json!([]));
@@ -1231,9 +1236,7 @@ fn ambiguous_phase_refusal_names_each_candidates_session() {
     assert_eq!(envelope["status"], "ambiguous_active_run_reservations");
     assert_eq!(
         envelope["message"],
-        format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
-        )
+        identity_refusals::ambiguous_first_touch_message(root, &candidates)
     );
     assert!(
         !envelope["message"]
@@ -1328,9 +1331,7 @@ fn ambiguous_refusal_does_not_claim_no_sessions_when_the_index_is_unreadable() {
         );
         assert_eq!(
             envelope["message"],
-            format!(
-                "No session names one phase's reservation among {labels}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
-            )
+            identity_refusals::ambiguous_first_touch_message(root, &labels)
         );
         let detail = envelope["presentation"]["blocks"][0]["detail"]
             .as_str()
@@ -1917,10 +1918,16 @@ fn blocked_check_message_names_only_the_foreign_holder_run() {
     let envelope = json_output(&blocked);
     assert_eq!(envelope["status"], "blocked_by_overlap");
     let message = envelope["message"].as_str().expect("blocked check message");
+    let (_, guidance) = envelope["presentation"]["blocks"][0]["detail"]
+        .as_str()
+        .expect("blocked check detail")
+        .split_once("\n\n")
+        .expect("holder facts and answer commands");
+    assert!(guidance.contains(&format!("--after {holder_id}")));
     assert_eq!(
         message,
         format!(
-            "Reservation {holder_id} (coordination run {holder_run}) on refs/heads/main (explicit claim, update the holder library) holds paths that overlap the requested paths; reduce the requested scopes or coordinate with the holder, then retry."
+            "Reservation {holder_id} (coordination run {holder_run}) on refs/heads/main (explicit claim, update the holder library) holds paths that overlap the requested paths; reduce the requested scopes or coordinate with the holder, then retry. Run `cargo-berth board --json` to inspect the holders.\n\n{guidance}"
         )
     );
     assert!(

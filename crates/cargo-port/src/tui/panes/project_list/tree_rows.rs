@@ -639,9 +639,9 @@ fn render_root_item(
     let origin_sync = ctx.project_list.git_sync(item.path());
     let main_sync = ctx.project_list.git_main(item.path());
     let git_status = ctx.project_list.git_status_for_item(item);
-    let deleted = ctx.project_list.is_deleted(item.path());
+    let lifecycle = ctx.project_list.row_lifecycle(item.path());
     let worktree_health = item.worktree_health();
-    let disk_cell = DiskCell::for_row(disk, RowLifecycle::from(deleted), worktree_health);
+    let disk_cell = DiskCell::for_row(disk, lifecycle, worktree_health);
     let row = columns::build_row_cells(ProjectRow {
         prefix,
         name,
@@ -665,7 +665,7 @@ fn render_root_item(
         git_origin_sync: &origin_sync,
         git_main: &main_sync,
         ci: ci.into(),
-        lifecycle: RowLifecycle::from(deleted),
+        lifecycle,
         worktree_health,
     });
     project_row_item(ctx, item.path(), row, DiscoveryRowKind::Root).with_disk_bytes(disk_bytes)
@@ -679,7 +679,7 @@ fn render_child_item<P: project::ProjectFields>(
     name: &str,
     sorted: &[u64],
     prefix: &str,
-    inherited_deleted: bool,
+    ancestor_lifecycle: RowLifecycle,
 ) -> ProjectRowPresentation {
     let path = project.path();
     let disk = disk::formatted_disk(ctx.project_list, path);
@@ -726,9 +726,11 @@ fn render_child_item<P: project::ProjectFields>(
     } else {
         ctx.project_list.git_main(path)
     };
-    let deleted = inherited_deleted || ctx.project_list.is_deleted(project.path());
+    let lifecycle = ctx
+        .project_list
+        .descendant_row_lifecycle(ancestor_lifecycle, project.path());
     let git_status = ctx.project_list.git_row_status_for(path);
-    let disk_cell = DiskCell::for_row(disk, RowLifecycle::from(deleted), WorktreeHealth::Normal);
+    let disk_cell = DiskCell::for_row(disk, lifecycle, WorktreeHealth::Normal);
     let row = columns::build_row_cells(ProjectRow {
         prefix,
         name,
@@ -752,7 +754,7 @@ fn render_child_item<P: project::ProjectFields>(
         git_origin_sync: &origin_sync,
         git_main: &main_sync,
         ci: ci.into(),
-        lifecycle: RowLifecycle::from(deleted),
+        lifecycle,
         worktree_health: project.worktree_health(),
     });
     project_row_item(ctx, path, row, DiscoveryRowKind::PathOnly).with_disk_bytes(disk_bytes)
@@ -806,10 +808,10 @@ fn render_worktree_entry(
         .ci_status_using_lookup(worktree_path, ctx.ci_status_lookup);
     let origin_sync = ctx.project_list.git_sync(worktree_path);
     let main_sync = ctx.project_list.git_main(worktree_path);
-    let deleted = ctx.project_list.is_deleted(worktree_path);
+    let lifecycle = ctx.project_list.row_lifecycle(worktree_path);
     let git_status = ctx.project_list.git_row_status_for(worktree_path);
     let worktree_health = worktree_health_for_entry(item, wi);
-    let disk_cell = DiskCell::for_row(disk, RowLifecycle::from(deleted), worktree_health);
+    let disk_cell = DiskCell::for_row(disk, lifecycle, worktree_health);
     let row = columns::build_row_cells(ProjectRow {
         prefix,
         name: &worktree_name,
@@ -833,7 +835,7 @@ fn render_worktree_entry(
         git_origin_sync: &origin_sync,
         git_main: &main_sync,
         ci: ci.into(),
-        lifecycle: RowLifecycle::from(deleted),
+        lifecycle,
         worktree_health,
     });
     project_row_item(ctx, worktree_path, row, DiscoveryRowKind::WorktreeEntry)
@@ -900,9 +902,9 @@ fn render_wt_member(
                 let m = &g.members()[mi];
                 (
                     Some(m),
-                    m.package_name().into_string(),
-                    ws.package_name().into_string(),
-                    member_sibling_prefix(&m.package_name().into_string(), g.members()),
+                    m.package_label().into_string(),
+                    ws.package_label().into_string(),
+                    member_sibling_prefix(&m.package_label().into_string(), g.members()),
                 )
             },
             RustProject::Package(_) => (None, String::new(), String::new(), 0),
@@ -915,14 +917,14 @@ fn render_wt_member(
             ProjectRowPresentation::plain(row)
         },
         |m| {
-            let inherited_deleted = match &item.root_item {
+            let ancestor_lifecycle = match &item.root_item {
                 RootItem::Worktrees(group) => ctx
                     .project_list
-                    .is_deleted(group.entry(wi).unwrap_or(&group.primary).path()),
-                _ => false,
+                    .row_lifecycle(group.entry(wi).unwrap_or(&group.primary).path()),
+                _ => RowLifecycle::Present,
             };
             with_shared_prefix(
-                render_child_item(ctx, m, &member_name, sorted, prefix, inherited_deleted),
+                render_child_item(ctx, m, &member_name, sorted, prefix, ancestor_lifecycle),
                 &member_name,
                 &root_name,
                 sibling_prefix,
@@ -935,7 +937,7 @@ fn render_wt_member(
 fn member_sibling_prefix(name: &str, siblings: &[Package]) -> usize {
     siblings
         .iter()
-        .map(|sibling| sibling.package_name().into_string())
+        .map(|sibling| sibling.package_label().into_string())
         .filter(|sibling| sibling != name)
         .map(|sibling| columns::shared_name_prefix(name, &sibling))
         .max()
@@ -969,9 +971,9 @@ fn render_member_item(
             let m = &group.members()[member_index];
             (
                 Some(m),
-                m.package_name().into_string(),
-                ws.package_name().into_string(),
-                member_sibling_prefix(&m.package_name().into_string(), group.members()),
+                m.package_label().into_string(),
+                ws.package_label().into_string(),
+                member_sibling_prefix(&m.package_label().into_string(), group.members()),
             )
         },
         RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
@@ -984,9 +986,9 @@ fn render_member_item(
             let m = &group.members()[member_index];
             (
                 Some(m),
-                m.package_name().into_string(),
-                ws.package_name().into_string(),
-                member_sibling_prefix(&m.package_name().into_string(), group.members()),
+                m.package_label().into_string(),
+                ws.package_label().into_string(),
+                member_sibling_prefix(&m.package_label().into_string(), group.members()),
             )
         },
         _ => (None, String::new(), String::new(), 0),
@@ -997,9 +999,9 @@ fn render_member_item(
             ProjectRowPresentation::plain(row)
         },
         |m| {
-            let inherited_deleted = ctx.project_list.is_deleted(item.path());
+            let ancestor_lifecycle = ctx.project_list.row_lifecycle(item.path());
             with_shared_prefix(
-                render_child_item(ctx, m, &member_name, sorted, prefix, inherited_deleted),
+                render_child_item(ctx, m, &member_name, sorted, prefix, ancestor_lifecycle),
                 &member_name,
                 &root_name,
                 sibling_prefix,
@@ -1051,18 +1053,18 @@ fn render_vendored_item(
     let (vendored, vendored_display_name) = match &item.root_item {
         RootItem::Rust(RustProject::Workspace(ws)) => {
             let v = &ws.vendored()[vendored_index];
-            (Some(v), v.package_name().into_string())
+            (Some(v), v.package_label().into_string())
         },
         RootItem::Rust(RustProject::Package(pkg)) => {
             let v = &pkg.vendored()[vendored_index];
-            (Some(v), v.package_name().into_string())
+            (Some(v), v.package_label().into_string())
         },
         RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
             let entry = worktree_group
                 .single_live()
                 .unwrap_or(&worktree_group.primary);
             let v = &entry.rust_info().vendored()[vendored_index];
-            (Some(v), v.package_name().into_string())
+            (Some(v), v.package_label().into_string())
         },
         _ => (None, String::new()),
     };
@@ -1073,8 +1075,8 @@ fn render_vendored_item(
             ProjectRowPresentation::plain(row)
         },
         |v| {
-            let inherited_deleted = ctx.project_list.is_deleted(item.path());
-            render_child_item(ctx, v, &name, sorted, prefix, inherited_deleted)
+            let ancestor_lifecycle = ctx.project_list.row_lifecycle(item.path());
+            render_child_item(ctx, v, &name, sorted, prefix, ancestor_lifecycle)
         },
     )
 }
@@ -1086,7 +1088,7 @@ fn render_missing_vendored(prefix: &str) -> ProjectRowPresentation {
 
 fn render_vendored_child(
     ctx: &PaneRenderCtx<'_>,
-    inherited_deleted_path: &Path,
+    ancestor_path: &Path,
     vendored: Option<&VendoredPackage>,
     prefix: &str,
     sorted: &[u64],
@@ -1094,9 +1096,9 @@ fn render_vendored_child(
     let Some(vendored) = vendored else {
         return render_missing_vendored(prefix);
     };
-    let name = constants::vendored_row_label(vendored.package_name().as_str());
-    let inherited_deleted = ctx.project_list.is_deleted(inherited_deleted_path);
-    render_child_item(ctx, vendored, &name, sorted, prefix, inherited_deleted)
+    let name = constants::vendored_row_label(vendored.package_label().as_str());
+    let ancestor_lifecycle = ctx.project_list.row_lifecycle(ancestor_path);
+    render_child_item(ctx, vendored, &name, sorted, prefix, ancestor_lifecycle)
 }
 
 fn render_submodule_item(
@@ -1118,7 +1120,7 @@ fn render_submodule_item(
 fn render_path_only_entry(
     ctx: &PaneRenderCtx<'_>,
     entry: &impl crate::project::ProjectFields,
-    inherited_deleted_path: &Path,
+    ancestor_path: &Path,
     prefix: &str,
     name: &str,
     sorted: &[u64],
@@ -1127,13 +1129,10 @@ fn render_path_only_entry(
     let disk = disk::formatted_disk(ctx.project_list, path);
     let ds = disk::disk_style(entry.info().disk.total(), sorted);
     let git_status = ctx.project_list.git_row_status_for(path);
-    let deleted =
-        ctx.project_list.is_deleted(inherited_deleted_path) || ctx.project_list.is_deleted(path);
-    let disk_cell = DiskCell::for_row(
-        disk,
-        RowLifecycle::from(deleted),
-        entry.info().worktree_health,
-    );
+    let lifecycle = ctx
+        .project_list
+        .descendant_row_lifecycle(ctx.project_list.row_lifecycle(ancestor_path), path);
+    let disk_cell = DiskCell::for_row(disk, lifecycle, entry.info().worktree_health);
     let row = columns::build_row_cells(ProjectRow {
         prefix,
         name,
@@ -1157,7 +1156,7 @@ fn render_path_only_entry(
         git_origin_sync: "",
         git_main: "",
         ci: None.into(),
-        lifecycle: RowLifecycle::from(deleted),
+        lifecycle,
         worktree_health: entry.info().worktree_health,
     });
     project_row_item(ctx, path, row, DiscoveryRowKind::PathOnly)
@@ -1183,7 +1182,7 @@ fn render_wt_vendored_item(
         _ => None,
     };
     let vendored_display_name =
-        vendored_pkg.map_or_else(String::new, |p| p.package_name().into_string());
+        vendored_pkg.map_or_else(String::new, |p| p.package_label().into_string());
     let name = constants::vendored_row_label(&vendored_display_name);
     vendored_pkg.map_or_else(
         || {
@@ -1191,13 +1190,13 @@ fn render_wt_vendored_item(
             ProjectRowPresentation::plain(row)
         },
         |v| {
-            let inherited_deleted = match &item.root_item {
+            let ancestor_lifecycle = match &item.root_item {
                 RootItem::Worktrees(group) => ctx
                     .project_list
-                    .is_deleted(group.entry(worktree_index).unwrap_or(&group.primary).path()),
-                _ => false,
+                    .row_lifecycle(group.entry(worktree_index).unwrap_or(&group.primary).path()),
+                _ => RowLifecycle::Present,
             };
-            render_child_item(ctx, v, &name, sorted, prefix, inherited_deleted)
+            render_child_item(ctx, v, &name, sorted, prefix, ancestor_lifecycle)
         },
     )
 }
@@ -1216,7 +1215,7 @@ fn render_wt_member_vendored_item(
         vendored,
     } = row;
     let item = &ctx.project_list[node];
-    let (vendored, inherited_deleted_path) = match &item.root_item {
+    let (vendored, ancestor_path) = match &item.root_item {
         RootItem::Worktrees(worktree_group) => {
             let entry = worktree_group
                 .entry(worktree)
@@ -1230,7 +1229,7 @@ fn render_wt_member_vendored_item(
         },
         _ => (None, item.path()),
     };
-    render_vendored_child(ctx, inherited_deleted_path, vendored, prefix, sorted)
+    render_vendored_child(ctx, ancestor_path, vendored, prefix, sorted)
 }
 
 #[derive(Clone, Copy)]

@@ -64,29 +64,6 @@
               "type": "object"
             },
             {
-              "description": "Repeat the original command from the reservation holder's checkout.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete original command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical holder root in which to run the command."
-                },
-                "kind": {
-                  "const": "rerun_from_holding_worktree",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
               "description": "Release the incumbent reservation occupying the issuing worktree.",
               "properties": {
                 "argv": {
@@ -99,52 +76,6 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Claim the edited path here under the session's phase identity for this worktree.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_under_phase_identity",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Remove the foreign session mapping before starting independent work here.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete clear-session command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_separately_here",
                   "type": "string"
                 }
               },
@@ -173,6 +104,34 @@
           "minItems": 1,
           "type": "array"
         },
+        "session_worktree_mismatch_recovery_action": {
+          "description": "One executable response to a session and worktree mismatch.",
+          "oneOf": [
+            {
+              "description": "Repeat the original command from the reservation holder's checkout.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The complete original command."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical holder root in which to run the command."
+                },
+                "kind": {
+                  "const": "rerun_from_holding_worktree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "session_worktree_mismatch_rejection": {
           "description": "The complete holder and issuer facts for a session-to-worktree mismatch.",
           "properties": {
@@ -197,8 +156,11 @@
               "description": "The worktree that issued this command."
             },
             "recovery_actions": {
-              "$ref": "#/$defs/coordination_identity_recovery_actions",
-              "description": "The complete alternatives for continuing or claiming separately."
+              "description": "Commands that can be repeated from the holding folder.",
+              "items": {
+                "$ref": "#/$defs/session_worktree_mismatch_recovery_action"
+              },
+              "type": "array"
             },
             "reservation_id": {
               "$ref": "#/$defs/uuid_v7_identifier",
@@ -347,152 +309,6 @@
       "title": "coordination_identity_rejection"
     },
     "identity_payload": {
-      "$defs": {
-        "GitObjectId": {
-          "description": "A full lowercase hexadecimal git object identifier in either object format.",
-          "minLength": 1,
-          "type": "string"
-        },
-        "HarnessSessionId": {
-          "description": "One harness session identifier supplied to a single command invocation.",
-          "type": "string"
-        },
-        "PhaseDelegation": {
-          "description": "A director assigned its source acquisition to one phase.",
-          "properties": {
-            "director": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "phase_record": {
-              "type": "string"
-            },
-            "reservation_id": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "session_id": {
-              "$ref": "#/$defs/HarnessSessionId"
-            }
-          },
-          "required": [
-            "director",
-            "session_id",
-            "phase_record",
-            "reservation_id"
-          ],
-          "type": "object"
-        },
-        "RebindReceipt": {
-          "description": "The result committed under one operation ID.",
-          "properties": {
-            "baseline": {
-              "$ref": "#/$defs/GitObjectId"
-            },
-            "caller": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "checkout": {
-              "$ref": "#/$defs/canonical_worktree_root"
-            },
-            "operation_id": {
-              "type": "string"
-            },
-            "phase_record": {
-              "type": "string"
-            },
-            "run": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "scopes": {
-              "$ref": "#/$defs/ReservationScopeSet"
-            },
-            "session_id": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "source": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "target": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "worktree_id": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            }
-          },
-          "required": [
-            "operation_id",
-            "caller",
-            "session_id",
-            "phase_record",
-            "source",
-            "target",
-            "run",
-            "worktree_id",
-            "checkout",
-            "baseline",
-            "scopes"
-          ],
-          "type": "object"
-        },
-        "ReservationScope": {
-          "oneOf": [
-            {
-              "description": "One repository path paired with its declared reservation semantics.",
-              "properties": {
-                "kind": {
-                  "const": "file",
-                  "type": "string"
-                },
-                "path": {
-                  "description": "The normalized repository-relative path.",
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "required": [
-                "path",
-                "kind"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "One repository path paired with its declared reservation semantics.",
-              "properties": {
-                "kind": {
-                  "const": "tree",
-                  "type": "string"
-                },
-                "path": {
-                  "description": "The normalized repository-relative path.",
-                  "minLength": 1,
-                  "type": "string"
-                }
-              },
-              "required": [
-                "path",
-                "kind"
-              ],
-              "type": "object"
-            }
-          ]
-        },
-        "ReservationScopeSet": {
-          "description": "The non-empty atomic footprint protected by one reservation.",
-          "items": {
-            "$ref": "#/$defs/ReservationScope"
-          },
-          "minItems": 1,
-          "type": "array"
-        },
-        "canonical_worktree_root": {
-          "description": "A canonical, absolute, UTF-8 worktree root stored for identity validation.",
-          "type": "string"
-        },
-        "uuid_v7_identifier": {
-          "description": "An opaque UUID-v7 ReservationId.",
-          "minLength": 1,
-          "type": "string"
-        }
-      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Typed outcomes returned by `identity`.",
       "oneOf": [
@@ -532,70 +348,6 @@
           },
           "required": [
             "status"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The source assignment is durable.",
-          "properties": {
-            "delegation": {
-              "$ref": "#/$defs/PhaseDelegation"
-            },
-            "status": {
-              "const": "delegated",
-              "type": "string"
-            }
-          },
-          "required": [
-            "status",
-            "delegation"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "No receipt exists for the operation ID.",
-          "properties": {
-            "status": {
-              "const": "uncommitted",
-              "type": "string"
-            }
-          },
-          "required": [
-            "status"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The journal contains the receipt and the target remains active.",
-          "properties": {
-            "receipt": {
-              "$ref": "#/$defs/RebindReceipt"
-            },
-            "status": {
-              "const": "committed",
-              "type": "string"
-            }
-          },
-          "required": [
-            "status",
-            "receipt"
-          ],
-          "type": "object"
-        },
-        {
-          "description": "The journal contains the historical receipt.",
-          "properties": {
-            "receipt": {
-              "$ref": "#/$defs/RebindReceipt"
-            },
-            "status": {
-              "const": "superseded",
-              "type": "string"
-            }
-          },
-          "required": [
-            "status",
-            "receipt"
           ],
           "type": "object"
         }
@@ -1534,29 +1286,6 @@
               "type": "object"
             },
             {
-              "description": "Repeat the original command from the reservation holder's checkout.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete original command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical holder root in which to run the command."
-                },
-                "kind": {
-                  "const": "rerun_from_holding_worktree",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
               "description": "Release the incumbent reservation occupying the issuing worktree.",
               "properties": {
                 "argv": {
@@ -1569,52 +1298,6 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Claim the edited path here under the session's phase identity for this worktree.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_under_phase_identity",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Remove the foreign session mapping before starting independent work here.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete clear-session command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_separately_here",
                   "type": "string"
                 }
               },
@@ -1954,6 +1637,34 @@
           "minItems": 1,
           "type": "array"
         },
+        "session_worktree_mismatch_recovery_action": {
+          "description": "One executable response to a session and worktree mismatch.",
+          "oneOf": [
+            {
+              "description": "Repeat the original command from the reservation holder's checkout.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The complete original command."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical holder root in which to run the command."
+                },
+                "kind": {
+                  "const": "rerun_from_holding_worktree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "session_worktree_mismatch_rejection": {
           "description": "The complete holder and issuer facts for a session-to-worktree mismatch.",
           "properties": {
@@ -1978,8 +1689,11 @@
               "description": "The worktree that issued this command."
             },
             "recovery_actions": {
-              "$ref": "#/$defs/coordination_identity_recovery_actions",
-              "description": "The complete alternatives for continuing or claiming separately."
+              "description": "Commands that can be repeated from the holding folder.",
+              "items": {
+                "$ref": "#/$defs/session_worktree_mismatch_recovery_action"
+              },
+              "type": "array"
             },
             "reservation_id": {
               "$ref": "#/$defs/uuid_v7_identifier",
@@ -4590,10 +4304,6 @@
           "minLength": 1,
           "type": "string"
         },
-        "HarnessSessionId": {
-          "description": "One harness session identifier supplied to a single command invocation.",
-          "type": "string"
-        },
         "HolderBranch": {
           "oneOf": [
             {
@@ -5503,30 +5213,6 @@
           "minLength": 1,
           "type": "string"
         },
-        "PhaseDelegation": {
-          "description": "A director assigned its source acquisition to one phase.",
-          "properties": {
-            "director": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "phase_record": {
-              "type": "string"
-            },
-            "reservation_id": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "session_id": {
-              "$ref": "#/$defs/HarnessSessionId"
-            }
-          },
-          "required": [
-            "director",
-            "session_id",
-            "phase_record",
-            "reservation_id"
-          ],
-          "type": "object"
-        },
         "PostWriteFreePathProtection": {
           "description": "The protection result for free paths observed alongside a post-write incursion.",
           "oneOf": [
@@ -5622,58 +5308,6 @@
           "required": [
             "relation",
             "reservation"
-          ],
-          "type": "object"
-        },
-        "RebindReceipt": {
-          "description": "The result committed under one operation ID.",
-          "properties": {
-            "baseline": {
-              "$ref": "#/$defs/GitObjectId"
-            },
-            "caller": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "checkout": {
-              "$ref": "#/$defs/canonical_worktree_root"
-            },
-            "operation_id": {
-              "type": "string"
-            },
-            "phase_record": {
-              "type": "string"
-            },
-            "run": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "scopes": {
-              "$ref": "#/$defs/ReservationScopeSet"
-            },
-            "session_id": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "source": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "target": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "worktree_id": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            }
-          },
-          "required": [
-            "operation_id",
-            "caller",
-            "session_id",
-            "phase_record",
-            "source",
-            "target",
-            "run",
-            "worktree_id",
-            "checkout",
-            "baseline",
-            "scopes"
           ],
           "type": "object"
         },
@@ -7300,11 +6934,6 @@
               "type": "string"
             },
             {
-              "const": "configuration",
-              "description": "The configured repository trunk is not a local branch.",
-              "type": "string"
-            },
-            {
               "const": "unavailable",
               "description": "Git retains a registration whose checkout cannot be used.",
               "type": "string"
@@ -7312,6 +6941,11 @@
             {
               "const": "record_too_large",
               "description": "The complete claim exceeds the journal's single-record limit.",
+              "type": "string"
+            },
+            {
+              "const": "reservation_limit_reached",
+              "description": "The repository has reached its limit of live reservations.",
               "type": "string"
             }
           ]
@@ -8118,29 +7752,6 @@
               "type": "object"
             },
             {
-              "description": "Repeat the original command from the reservation holder's checkout.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete original command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical holder root in which to run the command."
-                },
-                "kind": {
-                  "const": "rerun_from_holding_worktree",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
               "description": "Release the incumbent reservation occupying the issuing worktree.",
               "properties": {
                 "argv": {
@@ -8153,52 +7764,6 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Claim the edited path here under the session's phase identity for this worktree.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_under_phase_identity",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Remove the foreign session mapping before starting independent work here.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete clear-session command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_separately_here",
                   "type": "string"
                 }
               },
@@ -8647,70 +8212,6 @@
               },
               "required": [
                 "status"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The source assignment is durable.",
-              "properties": {
-                "delegation": {
-                  "$ref": "#/$defs/PhaseDelegation"
-                },
-                "status": {
-                  "const": "delegated",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "delegation"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "No receipt exists for the operation ID.",
-              "properties": {
-                "status": {
-                  "const": "uncommitted",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The journal contains the receipt and the target remains active.",
-              "properties": {
-                "receipt": {
-                  "$ref": "#/$defs/RebindReceipt"
-                },
-                "status": {
-                  "const": "committed",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "receipt"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The journal contains the historical receipt.",
-              "properties": {
-                "receipt": {
-                  "$ref": "#/$defs/RebindReceipt"
-                },
-                "status": {
-                  "const": "superseded",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "receipt"
               ],
               "type": "object"
             }
@@ -9994,26 +9495,6 @@
               "type": "string"
             },
             {
-              "const": "phase_delegation_recorded",
-              "description": "The director assigned the source reservation to the phase.",
-              "type": "string"
-            },
-            {
-              "const": "session_rebind_uncommitted",
-              "description": "No rebind event has this operation ID.",
-              "type": "string"
-            },
-            {
-              "const": "session_rebind_committed",
-              "description": "The rebind committed and the target remains active.",
-              "type": "string"
-            },
-            {
-              "const": "session_rebind_superseded",
-              "description": "The rebind committed and its binding is no longer current.",
-              "type": "string"
-            },
-            {
               "const": "incursion_resolved",
               "description": "A user disposition answered one outstanding incursion incident.",
               "type": "string"
@@ -11118,6 +10599,34 @@
             }
           ]
         },
+        "session_worktree_mismatch_recovery_action": {
+          "description": "One executable response to a session and worktree mismatch.",
+          "oneOf": [
+            {
+              "description": "Repeat the original command from the reservation holder's checkout.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The complete original command."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical holder root in which to run the command."
+                },
+                "kind": {
+                  "const": "rerun_from_holding_worktree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "session_worktree_mismatch_rejection": {
           "description": "The complete holder and issuer facts for a session-to-worktree mismatch.",
           "properties": {
@@ -11142,8 +10651,11 @@
               "description": "The worktree that issued this command."
             },
             "recovery_actions": {
-              "$ref": "#/$defs/coordination_identity_recovery_actions",
-              "description": "The complete alternatives for continuing or claiming separately."
+              "description": "Commands that can be repeated from the holding folder.",
+              "items": {
+                "$ref": "#/$defs/session_worktree_mismatch_recovery_action"
+              },
+              "type": "array"
             },
             "reservation_id": {
               "$ref": "#/$defs/uuid_v7_identifier",
@@ -13397,10 +12909,6 @@
           "minLength": 1,
           "type": "string"
         },
-        "HarnessSessionId": {
-          "description": "One harness session identifier supplied to a single command invocation.",
-          "type": "string"
-        },
         "HolderBranch": {
           "oneOf": [
             {
@@ -14232,30 +13740,6 @@
           "minLength": 1,
           "type": "string"
         },
-        "PhaseDelegation": {
-          "description": "A director assigned its source acquisition to one phase.",
-          "properties": {
-            "director": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "phase_record": {
-              "type": "string"
-            },
-            "reservation_id": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "session_id": {
-              "$ref": "#/$defs/HarnessSessionId"
-            }
-          },
-          "required": [
-            "director",
-            "session_id",
-            "phase_record",
-            "reservation_id"
-          ],
-          "type": "object"
-        },
         "PostWriteFreePathProtection": {
           "description": "The protection result for free paths observed alongside a post-write incursion.",
           "oneOf": [
@@ -14351,58 +13835,6 @@
           "required": [
             "relation",
             "reservation"
-          ],
-          "type": "object"
-        },
-        "RebindReceipt": {
-          "description": "The result committed under one operation ID.",
-          "properties": {
-            "baseline": {
-              "$ref": "#/$defs/GitObjectId"
-            },
-            "caller": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "checkout": {
-              "$ref": "#/$defs/canonical_worktree_root"
-            },
-            "operation_id": {
-              "type": "string"
-            },
-            "phase_record": {
-              "type": "string"
-            },
-            "run": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "scopes": {
-              "$ref": "#/$defs/ReservationScopeSet"
-            },
-            "session_id": {
-              "$ref": "#/$defs/HarnessSessionId"
-            },
-            "source": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "target": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            },
-            "worktree_id": {
-              "$ref": "#/$defs/uuid_v7_identifier"
-            }
-          },
-          "required": [
-            "operation_id",
-            "caller",
-            "session_id",
-            "phase_record",
-            "source",
-            "target",
-            "run",
-            "worktree_id",
-            "checkout",
-            "baseline",
-            "scopes"
           ],
           "type": "object"
         },
@@ -15967,11 +15399,6 @@
               "type": "string"
             },
             {
-              "const": "configuration",
-              "description": "The configured repository trunk is not a local branch.",
-              "type": "string"
-            },
-            {
               "const": "unavailable",
               "description": "Git retains a registration whose checkout cannot be used.",
               "type": "string"
@@ -15979,6 +15406,11 @@
             {
               "const": "record_too_large",
               "description": "The complete claim exceeds the journal's single-record limit.",
+              "type": "string"
+            },
+            {
+              "const": "reservation_limit_reached",
+              "description": "The repository has reached its limit of live reservations.",
               "type": "string"
             }
           ]
@@ -16433,29 +15865,6 @@
               "type": "object"
             },
             {
-              "description": "Repeat the original command from the reservation holder's checkout.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete original command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical holder root in which to run the command."
-                },
-                "kind": {
-                  "const": "rerun_from_holding_worktree",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
               "description": "Release the incumbent reservation occupying the issuing worktree.",
               "properties": {
                 "argv": {
@@ -16468,52 +15877,6 @@
                 },
                 "kind": {
                   "const": "release_incumbent_reservation",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Claim the edited path here under the session's phase identity for this worktree.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The original check, run under `CARGO_BERTH_SESSION_ID=<session>.phase-<label>`."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_under_phase_identity",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "kind",
-                "argv",
-                "cwd"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "Remove the foreign session mapping before starting independent work here.",
-              "properties": {
-                "argv": {
-                  "$ref": "#/$defs/runnable_recovery_argv",
-                  "description": "The complete clear-session command."
-                },
-                "cwd": {
-                  "$ref": "#/$defs/canonical_worktree_root",
-                  "description": "The canonical issuing root in which to run the command."
-                },
-                "kind": {
-                  "const": "claim_separately_here",
                   "type": "string"
                 }
               },
@@ -16923,70 +16286,6 @@
               },
               "required": [
                 "status"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The source assignment is durable.",
-              "properties": {
-                "delegation": {
-                  "$ref": "#/$defs/PhaseDelegation"
-                },
-                "status": {
-                  "const": "delegated",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "delegation"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "No receipt exists for the operation ID.",
-              "properties": {
-                "status": {
-                  "const": "uncommitted",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The journal contains the receipt and the target remains active.",
-              "properties": {
-                "receipt": {
-                  "$ref": "#/$defs/RebindReceipt"
-                },
-                "status": {
-                  "const": "committed",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "receipt"
-              ],
-              "type": "object"
-            },
-            {
-              "description": "The journal contains the historical receipt.",
-              "properties": {
-                "receipt": {
-                  "$ref": "#/$defs/RebindReceipt"
-                },
-                "status": {
-                  "const": "superseded",
-                  "type": "string"
-                }
-              },
-              "required": [
-                "status",
-                "receipt"
               ],
               "type": "object"
             }
@@ -18764,6 +18063,34 @@
             }
           ]
         },
+        "session_worktree_mismatch_recovery_action": {
+          "description": "One executable response to a session and worktree mismatch.",
+          "oneOf": [
+            {
+              "description": "Repeat the original command from the reservation holder's checkout.",
+              "properties": {
+                "argv": {
+                  "$ref": "#/$defs/runnable_recovery_argv",
+                  "description": "The complete original command."
+                },
+                "cwd": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The canonical holder root in which to run the command."
+                },
+                "kind": {
+                  "const": "rerun_from_holding_worktree",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "argv",
+                "cwd"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "session_worktree_mismatch_rejection": {
           "description": "The complete holder and issuer facts for a session-to-worktree mismatch.",
           "properties": {
@@ -18788,8 +18115,11 @@
               "description": "The worktree that issued this command."
             },
             "recovery_actions": {
-              "$ref": "#/$defs/coordination_identity_recovery_actions",
-              "description": "The complete alternatives for continuing or claiming separately."
+              "description": "Commands that can be repeated from the holding folder.",
+              "items": {
+                "$ref": "#/$defs/session_worktree_mismatch_recovery_action"
+              },
+              "type": "array"
             },
             "reservation_id": {
               "$ref": "#/$defs/uuid_v7_identifier",

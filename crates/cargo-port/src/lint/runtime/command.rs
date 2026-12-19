@@ -39,12 +39,12 @@ use super::PauseState;
 use super::Read;
 use super::Sender;
 use super::Stdio;
-use super::artifacts;
 use super::cache_size_index;
 use super::handle::LintChildOwnership;
 use super::history;
 use super::io;
 use super::io::ErrorKind;
+use super::latest_lint_record;
 use super::paths;
 use super::project_still_runnable;
 use super::run_origin::LintRunOrigin;
@@ -53,6 +53,7 @@ use super::thread;
 #[cfg(all(test, not(windows)))]
 use crate::constants::ENVRC;
 use crate::lint;
+use crate::lint::CacheRetentionLimit;
 use crate::lint::LintCommandDuration;
 use crate::lint::LintCommandExitCode;
 use crate::lint::LintRunDuration;
@@ -61,12 +62,11 @@ use crate::lint::LintRunFinishTime;
 use crate::lint::constants::ENV_PROBE_COMMAND;
 #[cfg(not(windows))]
 use crate::lint::constants::ENV_PROBE_NAME;
-use crate::lint::history::CacheRetentionPolicy;
 
 pub(super) struct RunCommandsConfig<'a> {
     pub(super) cache_root:      &'a Path,
     pub(super) commands:        &'a [LintCommandConfig],
-    pub(super) cache_retention: CacheRetentionPolicy,
+    pub(super) cache_retention: CacheRetentionLimit,
     /// Checked between commands so a global or project pause kills the run
     /// mid-flight and leaves no terminal record.
     pub(super) pause_state:     &'a PauseState,
@@ -326,11 +326,11 @@ fn clear_latest_if_running_under(
     project_root: &Path,
 ) -> io::Result<LatestRunCleanup> {
     let path = paths::latest_path_under(cache_root, project_root);
-    let LatestLintRecord::Readable(run) = artifacts::read_latest_file(&path) else {
+    let LatestLintRecord::Readable(run) = latest_lint_record::read_latest_file(&path) else {
         return Ok(LatestRunCleanup::Retained);
     };
     if matches!(run.status, LintRunStatus::Running) {
-        artifacts::clear_latest_under(cache_root, project_root)?;
+        latest_lint_record::clear_latest_under(cache_root, project_root)?;
         return Ok(LatestRunCleanup::Cleared);
     }
     Ok(LatestRunCleanup::Retained)
@@ -343,7 +343,7 @@ pub(in crate::lint) fn write_latest_under(
 ) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(run)
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
-    artifacts::write_latest_bytes_under(cache_root, project_root, &json)
+    latest_lint_record::write_latest_bytes_under(cache_root, project_root, &json)
 }
 
 /// The bytes of `latest.json` as they are on disk, or
@@ -376,9 +376,11 @@ fn restore_latest_under(
     prior_latest: &PriorLatestRecord,
 ) -> io::Result<()> {
     match prior_latest {
-        PriorLatestRecord::Absent => artifacts::clear_latest_under(cache_root, project_root),
+        PriorLatestRecord::Absent => {
+            latest_lint_record::clear_latest_under(cache_root, project_root)
+        },
         PriorLatestRecord::Bytes(bytes) => {
-            artifacts::write_latest_bytes_under(cache_root, project_root, bytes)
+            latest_lint_record::write_latest_bytes_under(cache_root, project_root, bytes)
         },
     }
 }
@@ -450,19 +452,19 @@ pub(super) fn run_commands_for_project(
         #[cfg(not(windows))]
         CommandsResult::EnvUnavailable => LintRunStatus::EnvUnavailable,
         CommandsResult::ProjectRemoved => {
-            let _ = artifacts::clear_latest_under(cache_root, project_root);
+            let _ = latest_lint_record::clear_latest_under(cache_root, project_root);
             finalize.publish(LintStatus::NoLog);
             return Ok(RunAttempt::Ended);
         },
         CommandsResult::Interrupted => {
-            // `CommandsResult::Interrupted` means a pause stopped this
-            // source-change run before its outcome was known, so the prior
-            // terminal status is stale. `artifacts::clear_latest_under`
-            // removes `LintRunStatus::Running`, making `RunFinalizeGuard::drop`
-            // a no-op, then `finalize.publish` sends `LintStatus::Stale`.
-            // The supervisor retains the project through `remember_catch_up`
-            // and retries it on resume.
-            let _ = artifacts::clear_latest_under(cache_root, project_root);
+            // `CommandsResult::Interrupted` means a pause stopped the source-change run
+            // before it had an outcome. The prior terminal status is stale.
+            // `latest_lint_record::clear_latest_under` removes `LintRunStatus::Running`
+            // so `RunFinalizeGuard::drop` has no record to clear.
+            // `finalize.publish` sends `LintStatus::Stale`.
+            // The supervisor retains the project through `remember_catch_up` and retries it on
+            // resume.
+            let _ = latest_lint_record::clear_latest_under(cache_root, project_root);
             finalize.publish(LintStatus::Stale);
             return Ok(RunAttempt::Ended);
         },
@@ -505,7 +507,7 @@ fn write_terminal_run(
     cache_root: &Path,
     project_root: &Path,
     mut run: LintRun,
-    cache_retention: CacheRetentionPolicy,
+    cache_retention: CacheRetentionLimit,
     background_tx: &Sender<BackgroundMsg>,
 ) -> io::Result<()> {
     match history::archive_run_output(cache_root, project_root, &run) {
@@ -884,7 +886,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root:      cache_root.as_path(),
                 commands:        &commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -896,7 +898,8 @@ mod tests {
 
         let report_dir = paths::output_dir_under(&cache_root, project_dir.path());
         let latest_path = paths::latest_path_under(&cache_root, project_dir.path());
-        let history_path = paths::history_path_under(&cache_root, project_dir.path());
+        let history_path =
+            crate::lint::history::history_path_under(&cache_root, project_dir.path());
         let report = std::fs::read_to_string(report_dir.join("echo-latest.log"))
             .expect("read command report");
         let latest = std::fs::read_to_string(latest_path).expect("read latest report");
@@ -945,7 +948,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root,
                 commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state: &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -985,7 +988,8 @@ mod tests {
         let (first_attempt, _) = run_once(project_dir.path(), &cache_root, &[echo]);
         assert_eq!(first_attempt, RunAttempt::Ended);
         let latest_path = paths::latest_path_under(&cache_root, project_dir.path());
-        let history_path = paths::history_path_under(&cache_root, project_dir.path());
+        let history_path =
+            crate::lint::history::history_path_under(&cache_root, project_dir.path());
         let prior_latest = std::fs::read(&latest_path).expect("read prior latest");
         let prior_history = std::fs::read(&history_path).expect("read prior history");
 
@@ -1155,7 +1159,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root:      cache_root.as_path(),
                 commands:        &commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1208,7 +1212,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root:      cache_root.as_path(),
                 commands:        &commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1223,7 +1227,7 @@ mod tests {
             "no lint command may run once the environment probe fails"
         );
 
-        let run = match artifacts::read_latest_file(&paths::latest_path_under(
+        let run = match latest_lint_record::read_latest_file(&paths::latest_path_under(
             &cache_root,
             project_dir.path(),
         )) {
@@ -1278,7 +1282,7 @@ mod tests {
             &RunCommandsConfig {
                 cache_root:      cache_dir.path(),
                 commands:        &commands,
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1289,7 +1293,8 @@ mod tests {
         .expect("run commands");
 
         let latest_path = paths::latest_path_under(cache_dir.path(), project_dir.path());
-        let history_path = paths::history_path_under(cache_dir.path(), project_dir.path());
+        let history_path =
+            crate::lint::history::history_path_under(cache_dir.path(), project_dir.path());
         assert!(!latest_path.exists());
         assert!(!history_path.exists());
     }

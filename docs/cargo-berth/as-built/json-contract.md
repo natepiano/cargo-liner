@@ -668,6 +668,17 @@ Journal `claim.target` is absent only on records written before claims recorded 
 
 A clear first-touch `check` that the repository's `default_answer = "first_ready"` permitted carries `payload.data.answered`: the reservation ids of every holder the recorded answer authorized the edit against, with no integration order recorded. The field is absent when no foreign holder overlapped. A `claim` that the default answered reports status `answered` with the same payload shape as an explicit answer claim.
 
+When a new claim records only answers, its message says that this worktree may
+edit those paths. The message gives the command form that acquires a reservation.
+
+```text
+cargo-berth claim --head <phase start> --after <holder-id> --overlap-why "<reason>" --path <file> ... --json
+```
+
+The message fills in one `--after` argument for each holder ID.
+Use `--before` for each holder this work must precede.
+Supply the phase-start commit, the overlap reason, and the paths.
+
 ## Initialization enrollment report
 
 `cargo-berth init --json` returns `payload.kind = "init"`. Beside `ledger`,
@@ -683,9 +694,12 @@ enrollment. `enrollment` is optional when decoding and defaults to three empty a
   `shared_scopes` is a non-empty scope array. `sequence_commands` holds exactly
   two runnable commands, one per order.
 - `failures[]`: `{ "worktree_root", "reason", "diagnostic" }`. `reason` is
-  `operation_in_progress`, `no_merge_base`, `git_failure`, `configuration`,
-  `unavailable`, or `record_too_large`. One candidate's failure does not stop
-  the others.
+  `operation_in_progress`, `no_merge_base`, `git_failure`,
+  `unavailable`, `record_too_large`, or `reservation_limit_reached`.
+  Enrollment continues after each failure.
+
+If the limit blocks any worktree, `init` returns status `reservation_limit_reached` and exit code 1.
+The report includes each blocked worktree and each successful enrollment.
 
 ## Journal compaction report
 
@@ -702,7 +716,7 @@ tagged by `status`:
   records the compacted journal holds. Byte counts include each record's newline.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
-a `message` that names the cause and ends `the journal is unchanged`. Lock
+a `message` that names the cause and ends with `The journal is unchanged.`. Lock
 contention and I/O failures report as they do for any other `init` request.
 
 ## Coordination identity rejections
@@ -731,61 +745,34 @@ The rejection object is one of these tagged alternatives:
   `reservation_id`, `holding_worktree_id`, `issuing_worktree_id`,
   `holding_root`, `issuing_root`, and `recovery_actions`.
 
-`recovery_actions` is always a non-empty array. Every action contains a
-non-empty `argv` array holding the complete executable and arguments, plus a
-canonical absolute `cwd`. Every published `argv` is directly executable without
-argument substitution. An action whose complete command cannot be represented
-as text is omitted instead of being published in a degraded form. The action
-alternatives are:
+`recovery_actions` is an array of executable actions.
+Each action contains a non-empty `argv` and a canonical absolute `cwd`.
+Run the action in its `cwd`.
 
-- `clear_session_mapping`, whose command is
-  `["cargo-berth", "identity", "clear-session", "--json"]`;
-- `reconcile_and_sweep_marker`, whose command is
-  `["cargo-berth", "board", "--json"]`;
-- `rerun_from_holding_worktree`, whose command is the original process argv and
-  whose `cwd` is `holding_root`;
-- `release_incumbent_reservation`, whose command is
-  `["cargo-berth", "release", "<incumbent-reservation-id>", "--json"]` and whose
-  `cwd` is the occupied worktree;
-- `claim_separately_here`, whose command is
-  `["cargo-berth", "identity", "clear-session", "--json"]` and whose `cwd` is
-  `issuing_root`. After it succeeds, the caller starts a separate harness
-  session, claims work in that checkout, and reruns the rejected command.
-- `claim_under_phase_identity`, whose command is `["env",
-  "CARGO_BERTH_SESSION_ID=<session>.phase-<label>"]` followed by the edit
-  hook's check argv, and whose `cwd` is `issuing_root`. It claims the edited
-  path under that phase identity of the session.
+- `clear_session_mapping` runs `cargo-berth identity clear-session --json` in the session that selected the finished or abandoned work.
+- `reconcile_and_sweep_marker` runs `cargo-berth board --json` before work starts in the checkout.
+- `release_incumbent_reservation` runs `cargo-berth release <incumbent-reservation-id> --json` in the occupied worktree. If the incumbent still works there, start work in a separate checkout.
+- `rerun_from_holding_worktree` runs the rejected command in the session's holding worktree when the caller intends to continue the mapped work.
 
-A stale session mapping has only `clear_session_mapping`; a stale marker has
-only `reconcile_and_sweep_marker`; a worktree held by another run has only
-`release_incumbent_reservation`, which checkpoints the incumbent out of `Active`
-and so ends the occupancy the refusal names, and when the incumbent is still
-working the remedy is a separate checkout, which the message states and no argv
-performs; and a worktree mismatch has both `rerun_from_holding_worktree` and
-`claim_separately_here`, in that order. A
-consumer executes the supplied argv in the supplied cwd without adding flags or
-paths. A managed reference-transaction hook cannot replay Git's stdin-backed
-private command. Its mismatch response therefore supplies only
-`clear_session_mapping`; after the repair succeeds, the user retries the
-original Git command. If the original process argv contains an argument that is
-not text, `rerun_from_holding_worktree` is omitted and the mismatch response
-supplies only the always-runnable `claim_separately_here` action.
+Only a `session_worktree_mismatch` can have an empty `recovery_actions` array.
+A mismatch can publish only `rerun_from_holding_worktree`.
+A Git hook mismatch has an empty array.
+A command that explicitly names a reservation in a different checkout also has an empty array.
+In both cases, the message names the session's work folder and the step's work folder.
+Run the step from the session that has that work.
+For unit work, dispatch the step to the worker of that phase.
+If a command argument contains non-text bytes, the array omits the rerun action.
+The mismatch message names the mapped reservation, both checkouts, and the session keys that select the mapped reservation.
 
-An edit hook's mismatch response has only `claim_under_phase_identity`
-actions. The edited path is in the issuing worktree, so a rerun in the holding
-worktree checks another file, and clearing the session mapping strands the
-session's other phase. When the session's mapped reservation is not active in
-the issuing worktree (active in another worktree, released or absent), the edit
-hook first looks for the phase identities `<session>.phase-<label>` of the same
-session that map to a reservation active in the issuing worktree. With exactly
-one, or with exactly one whose reservation scope holds every edited path, the
-edit runs under that identity and records against its reservation. With
-several and none or several holding the paths, the response has one
-`claim_under_phase_identity` action for each of them, in session order. With
-none, the response has one action, under
-`<session>.phase-<issuing-worktree-id>`. When that recovery check finds the
-paths already held by a reservation of its run in the issuing worktree, it maps
-the identity to that reservation, so the next edit adopts it.
+The work-start command uses the unit run directory and work ID.
+Cargo-berth fills in the checkout when it knows it.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo <folder>
+```
+
+For phase work, the caller supplies the stored work name with
+`CARGO_BERTH_SESSION_ID`.
 
 `cargo-berth identity clear-session --json` returns `verb = "identity"` and
 `payload.kind = "identity"`. A removed or already-absent mapping returns
@@ -793,49 +780,13 @@ the identity to that reservation, so the next edit adopts it.
 `payload.data.status = "session_mapping_removed"` or
 `"session_mapping_already_absent"`. The command selects the current harness
 session from `CARGO_BERTH_SESSION_ID`, or from `CLAUDE_CODE_SESSION_ID` when the
-first is unset; a set but unusable `CARGO_BERTH_SESSION_ID` selects none. When
-no usable session is selected, the repair did not run: the response has
+first is unset. An unusable `CARGO_BERTH_SESSION_ID` selects no session.
+With no usable session, the response tells the caller to clear the mapping from the session that selected the work.
+It has
 `status = "session_mapping_unavailable"`, `exit_code = 5`, and
 `payload.data.status = "current_session_unavailable"`. A removal appends
 `clear_session_selection` for the selected session. The reservation and its
 ownership stay the same.
-
-## Rebind a phase session
-
-Run the rebind from the target checkout as the phase director's harness session.
-Hold the phase lock while you run the command.
-If the director claimed the source under its bare session, first record the
-assignment from the source checkout when the phase accepts the acquisition.
-`identity delegate-phase --source ID --phase-record PATH --json` records the
-assignment. It reports `phase_delegation_recorded` with
-`payload.data.status = "delegated"` and `payload.data.delegation`.
-
-```sh
-cargo-berth identity rebind --operation-id "$operation" --source "$source" \
-  --target "$target" --phase-record "$phase_record" --json
-cargo-berth identity rebind-receipt --operation-id "$operation" --json
-```
-
-The operation ID is a UUID. The phase record is the absolute path to
-`delegated_phase_reservation_state.json`. Its directory contains `phase_baseline`
-and `files`. A path that ends with `/` requires a tree scope.
-
-Both commands return `verb = "identity"` and `payload.kind = "identity"`.
-
-| Envelope status | Payload status | Exit code | Meaning |
-| --- | --- | --- | --- |
-| `session_rebind_uncommitted` | `uncommitted` | 0 | The journal has no receipt for the ID. |
-| `session_rebind_committed` | `committed` | 0 | The immutable receipt exists and its binding is current. |
-| `session_rebind_superseded` | `superseded` | 5 | The immutable receipt exists and its binding has ended or changed. |
-
-The two receipt states include `payload.data.receipt`. It contains
-`operation_id`, `caller`, `session_id`, `phase_record`, `source`, `target`,
-`run`, `worktree_id`, `checkout`, `baseline`, and `scopes`.
-Reusing an operation ID with different arguments returns `invalid_input`.
-The receipt query confirms journal durability and checks the current target.
-A retry of the move also publishes the session index.
-A failed publication can leave a durable receipt. Query the operation ID
-before you apply any admission checks for a new move.
 
 ## Ambiguous first-touch reservation selection
 
@@ -864,20 +815,12 @@ that same list, while `blocked_by` is empty because the candidates are not
 foreign conflicts. This outcome appends or widens no reservation and publishes
 no harness-session mapping.
 
-The response names
-`cargo-berth check --reservation <reservation-id> <path>...` as the recovery
-command. The pre-tool-use edit hook keeps its mapping-or-single-reservation
-selection and can also return this ambiguity under a usable, unmapped session.
-When `CARGO_BERTH_SESSION_ID` named the refusing invocation's harness
-session, the command is prefixed with `CARGO_BERTH_SESSION_ID=<session>`, quoted
-for `sh`, so it runs verbatim from a plain shell that names none. When Claude
-Code named the session, through a `cargo-berth hook` payload's `session_id` or
-through `CLAUDE_CODE_SESSION_ID`, the command is printed without the prefix:
-Claude Code runs each Bash command of that session with `CLAUDE_CODE_SESSION_ID`
-set to the same id, so the plain command already binds it. An invocation with
-no harness session also prints it without the prefix. The user chooses an id
-from `candidate_reservation_ids`; the named reservation must already be active
-for the acting coordination run and worktree. A valid explicit selection
+The response gives the work-start command for the repository folder.
+The user can select a candidate for the edit with `cargo-berth check --reservation <reservation-id> --path <path>`.
+The pre-tool-use hook can also report this ambiguity under a usable, unmapped session.
+It lists a check command for each candidate and fills in the edit scope.
+Choose an ID from `candidate_reservation_ids`.
+The reservation must already be active for the acting coordination run and worktree. A valid explicit selection
 publishes the harness-session mapping onto that reservation, so the next
 ordinary `check` under that session selects it without returning this ambiguity.
 A usable session id with no mapping instead opens a new reservation in the
@@ -987,12 +930,18 @@ code `5`.
 
 ## Ordering cycle refusal
 
-A `claim`, including one that widens a reservation, or a `sequence` whose new
-ordering edges would close a cycle with the live edges returns
-`status = "ordering_cycle"` and exit code `2`, and appends nothing. One claim checks all its new edges together. The
-`message` names the cycle in order as reservation ids joined by ` -> `. A
-`claim` carries `payload.kind = "no_facts"`; a `sequence` keeps its rejected
-sequence payload.
+A `claim` or `sequence` that would close a cycle returns `ordering_cycle` and
+exit code `2`. The command appends nothing. A claim checks all new edges
+together, including edges that widen a reservation.
+
+During command validation, `message` lists the reservation IDs in cycle order
+with ` -> ` between them. A `claim` returns `payload.kind = "no_facts"`.
+A `sequence` keeps its rejected sequence payload.
+
+If transaction validation detects the proposed cycle, it returns the same
+status and exit code with `payload.kind = "no_facts"`. The message reads
+``proposed ordering edge X -> Y creates a cycle. Run `cargo-berth board --json` to inspect the reservations and their order.``. A cycle already in the
+journal causes a replay failure with `ledger_unreadable` and exit code `4`.
 
 `cargo-berth init --repair-ordering-cycle --json` returns `verb = "init"`,
 `status = "clear"`, exit code `0`, and `payload.kind = "no_facts"`. It appends
@@ -1067,7 +1016,7 @@ accepts any reservation of the incident's run in its worktree.
 
 ## Release outcomes
 
-A successful `release` response carries `payload.kind = "release"`.
+A completed `release` response carries `payload.kind = "release"`.
 `payload.data` carries `reservation_id` and one of these status values.
 
 - `checkpointed`: an active reservation recorded its checkpoint. It carries
@@ -1075,14 +1024,14 @@ A successful `release` response carries `payload.kind = "release"`.
   `pending_paths`, the paths in the reservation's freshly observed merge
   extent (`[]` when that extent is empty).
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
-  extent was not freshly observed. It has no `pending_paths` member.
+  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `outstanding`: the reservation's own merge extent still holds work. It
   carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
   and `pending_paths` (`[]` when the observed extent is empty).
 - `resnapshotted_pending_paths_unavailable`: the same resnapshot when the
-  extent was not freshly observed. It has no `pending_paths` member.
+  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `target_uncovered`: integration is proved but the present non-trunk target
   has no fresh cover. It carries `target`.
 - `evidence_revalidated`: the evidence changed without settling and no
@@ -1096,6 +1045,13 @@ A successful `release` response carries `payload.kind = "release"`.
 The first six have envelope `status = "outstanding"`. `evidence_revalidated`
 and `already_settled` take the envelope status from `evidence` (`integrated`,
 `outstanding` for `not_integrated`, `trunk_rewritten`, or `object_unknown`).
+For `already_settled` and `evidence_revalidated`, a prior
+`integrated` or `rewritten_integration`
+disposition with current `trunk_rewritten` or `not_integrated` evidence
+returns exit 2. The message names the recorded target and the missing commit.
+Restore the commit to the target. Run `cargo-berth release <id>` again.
+Current `integrated` evidence still returns exit 0.
+
 `released` has `integrated` for an `integrated` or `rewritten_integration`
 disposition and `released` otherwise.
 
@@ -1121,12 +1077,25 @@ contain both types of entry.
 - A path entry has `path`, `commit`, `check`, and `command`. The check is
   `ordinary_commit`, `merge_conflict`, `merge_resolution`, `merge_attribution`,
   `merge_first_parent`, `later_claim_suffix`, or `protected_by_other_work`.
+  The `merge_conflict` check also covers unowned paths that conflict in the
+  inherited replay.
   For `protected_by_other_work`, `reservation_id` names the protecting
   reservation and the command releases it with `--keep-work`. Other path
   entries give a command to request scope. Several entries can name the same
   path.
 - A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the
   blocking reservation, and `commit` for the shared unlanded commit.
+
+Release runs the scope proof before it checks for shared work. The ownership
+refusal includes the path findings from the proof and any shared work. If the
+scope proof returns unavailable evidence, sharing an unlanded commit with an
+open reservation still causes an ownership refusal. This case requires a shared
+commit that the releasing reservation's target does not reach.
+
+The message gives the other open reservation's ID and tip. It gives the unit if
+the claim records one. The tip can be later than the shared commit. The message
+tells the user to create a new branch from the releasing reservation's target
+with their own commits. It also gives the command to abandon the old claim.
 
 ## The journal record
 
@@ -1243,8 +1212,8 @@ The operation union is:
 | `relocate_worktree` | `reservation_id`, `worktree_id`, `previous_root`, `current_root` |
 | `select_session_reservation` | `session_id`, `reservation_id` |
 | `clear_session_selection` | `session_id` |
-| `rebind_session_reservation` | `receipt` |
-| `delegate_phase_reservation` | `delegation` |
+| `rebind_session_reservation` (legacy) | `receipt` |
+| `delegate_phase_reservation` (legacy) | `delegation` |
 
 These operation fields use the following tagged values:
 

@@ -11,7 +11,11 @@ use crate::gate::GateDecision;
 use crate::gate::GateError;
 use crate::gate::IntegrationRequest;
 use crate::git;
+use crate::git::GitError;
+use crate::git::RepositorySnapshot;
+use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ledger;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
@@ -68,22 +72,16 @@ fn execute_for_target(
     repository_root: &Path,
     target: IntegrationTarget,
 ) -> OutputEnvelope {
-    let repository = match git::RepositorySnapshot::discover(repository_root) {
+    let repository = match RepositorySnapshot::discover(repository_root) {
         Ok(repository) => repository,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
         },
     };
-    let previous = match git::branch_object_id(&repository.object_reader(), target.short_name()) {
-        Ok(previous) => previous,
+    let (previous, proposed) = match integration_tips(&repository, &target) {
+        Ok(tips) => tips,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string());
-        },
-    };
-    let proposed = match repository.head_object_id().cloned() {
-        Ok(proposed) => proposed,
-        Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error);
         },
     };
     let result = match gate::evaluate_integration(
@@ -104,7 +102,13 @@ fn execute_for_target(
                 &expected_configuration_path,
             );
         },
-        Err(error) => return gate_error(integrate_request.reservation_id, error),
+        Err(error) => {
+            return gate_error(
+                integrate_request.reservation_id,
+                &repository.context().journal_path(),
+                error,
+            );
+        },
     };
     let (generation, gate) = match result.decision {
         GateDecision::Blocked {
@@ -149,9 +153,11 @@ fn execute_for_target(
     {
         return OutputEnvelope::ledger_unreadable(
             CommandVerb::Integrate,
-            &format!(
-                "the validated {} update failed: {error}",
-                target.short_name()
+            &crate::ledger::ReferenceError::new(
+                "update the validated integration branch",
+                repository_root,
+                target.reference().to_string(),
+                error,
             ),
         )
         .with_alerts(result.alerts);
@@ -165,6 +171,15 @@ fn execute_for_target(
         gate,
     })
     .with_alerts(result.alerts)
+}
+
+fn integration_tips(
+    repository: &RepositorySnapshot,
+    target: &IntegrationTarget,
+) -> Result<(GitObjectId, GitObjectId), GitError> {
+    let previous = git::branch_object_id(&repository.object_reader(), target.short_name())?;
+    let proposed = repository.head_object_id()?.clone();
+    Ok((previous, proposed))
 }
 
 fn integration_target(
@@ -187,6 +202,7 @@ fn integration_target(
         .map_err(|error| {
             Box::new(OutputEnvelope::replay_failure(
                 CommandVerb::Integrate,
+                ledger.journal_path(),
                 &error,
             ))
         })?;
@@ -195,6 +211,7 @@ fn integration_target(
         .map_err(|error| {
             Box::new(OutputEnvelope::replay_failure(
                 CommandVerb::Integrate,
+                ledger.journal_path(),
                 &error,
             ))
         })?;
@@ -203,7 +220,7 @@ fn integration_target(
         .map_err(|error| {
             Box::new(OutputEnvelope::ledger_unreadable(
                 CommandVerb::Integrate,
-                &error.to_string(),
+                &error,
             ))
         })?;
     Ok(judging.target().clone())
@@ -211,18 +228,18 @@ fn integration_target(
 
 /// Resolve the issuing directory and its repository without losing either identity.
 fn integration_directories() -> Result<(PathBuf, PathBuf), Box<OutputEnvelope>> {
-    let invocation_directory = std::env::current_dir().map_err(|error| {
+    let invocation_directory = ledger::current_directory().map_err(|error| {
         Box::new(OutputEnvelope::ledger_unreadable(
             CommandVerb::Integrate,
-            &error.to_string(),
+            &error,
         ))
     })?;
-    let repository_root = git::RepositorySnapshot::discover(&invocation_directory)
+    let repository_root = RepositorySnapshot::discover(&invocation_directory)
         .map(|snapshot| snapshot.repository_root().to_path_buf())
         .map_err(|error| {
             Box::new(OutputEnvelope::ledger_unreadable(
                 CommandVerb::Integrate,
-                &error.to_string(),
+                &error,
             ))
         })?;
     Ok((invocation_directory, repository_root))
@@ -249,51 +266,64 @@ fn read_integration_configuration(
     }
 }
 
-fn gate_error(reservation_id: ReservationId, error: GateError) -> OutputEnvelope {
+fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> OutputEnvelope {
     match error {
-        GateError::Transaction(LedgerTransactionError::LockContention) => {
+        GateError::Transaction(error @ LedgerTransactionError::LockContention(_)) => {
             OutputEnvelope::contention(
                 CommandVerb::Integrate,
                 &format!(
-                    "The 10-second cargo-berth lock deadline was exhausted; no integration decision was made. Run cargo-berth integrate {reservation_id} again."
+                    "{error} No integration decision was made. Run cargo-berth integrate {reservation_id} again."
                 ),
             )
         },
-        GateError::Transaction(LedgerTransactionError::CorrectableInput(error)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Integrate, &error.to_string())
-        },
-        GateError::Transaction(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string())
+        GateError::RewriteSubjectChanged(_) => OutputEnvelope::contention(
+            CommandVerb::Integrate,
+            &format!(
+                "Integration with journal {}: {error} Run cargo-berth integrate {reservation_id} again.",
+                path.display()
+            ),
+        ),
+        GateError::Transaction(error) => {
+            OutputEnvelope::transaction_error(CommandVerb::Integrate, &error)
         },
         GateError::CoordinationIdentity(rejection) => {
             OutputEnvelope::integration_rejected(reservation_id, rejection)
         },
-        GateError::ReservationNotEntering(_)
-        | GateError::NoHoldToForce(_)
-        | GateError::MissingSkippedHold
-        | GateError::HookReportedNoIssuingDirectory => {
-            OutputEnvelope::invalid_input(CommandVerb::Integrate, &error.to_string())
+        GateError::ReservationNotEntering(_) | GateError::NoHoldToForce(_) => {
+            OutputEnvelope::invalid_with_recovery(
+                CommandVerb::Integrate,
+                &format!(
+                    "Integration with journal {}: {error}. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the target and holds.",
+                    path.display()
+                ),
+            )
         },
+        GateError::HookReportedNoIssuingDirectory(_) => OutputEnvelope::invalid_with_recovery(
+            CommandVerb::Integrate,
+            &format!("{error}. Run `cargo-berth init` to reinstall the hook."),
+        ),
         GateError::Config(error) => {
             OutputEnvelope::ledger_error(CommandVerb::Integrate, &LedgerError::Config(error))
         },
-        GateError::Ledger(error)
-        | GateError::Transaction(LedgerTransactionError::LedgerUnreadable(error)) => {
-            OutputEnvelope::ledger_error(CommandVerb::Integrate, &error)
-        },
-        GateError::Reconciliation(ReconcileError::Replay(error)) => {
-            OutputEnvelope::replay_failure(CommandVerb::Integrate, &error)
-        },
-        GateError::PermitReplay(error) => {
-            OutputEnvelope::forced_integration_permit_replay_failure(&error)
-        },
-        GateError::Reconciliation(_)
+        GateError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Integrate, &error),
+        // Integration reports these prerequisite failures as unreadable ledger errors.
+        GateError::Reconciliation(
+            ReconcileError::RewriteSubjectChanged(_)
+            | ReconcileError::Ledger(_)
+            | ReconcileError::Transaction(
+                LedgerTransactionError::LockContention(_)
+                | LedgerTransactionError::CorrectableInput(_)
+                | LedgerTransactionError::LedgerUnreadable(_),
+            ),
+        )
         | GateError::Planning(_)
         | GateError::MissingConstraintFact(_)
         | GateError::UnsupportedSymbolicTargetUpdate(_)
         | GateError::MultipleGatedReferences(_)
-        | GateError::Git(_) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error.to_string())
+        | GateError::Git(_) => OutputEnvelope::ledger_unreadable(CommandVerb::Integrate, &error),
+        GateError::Reconciliation(error) => error.into_output(CommandVerb::Integrate),
+        GateError::PermitReplay(error) => {
+            OutputEnvelope::forced_integration_permit_replay_failure(path, &error)
         },
     }
 }
@@ -304,7 +334,10 @@ fn gate_error(reservation_id: ReservationId, error: GateError) -> OutputEnvelope
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::path::Path;
+
     use super::GateError;
+    use super::LedgerTransactionError;
     use super::ReconcileError;
     use super::ReservationId;
     use super::gate_error;
@@ -313,17 +346,126 @@ mod tests {
     use crate::reservation::ReservationReplayError;
 
     #[test]
+    fn integration_names_the_changed_reservation_and_retries_the_requested_one() {
+        let requested = ReservationId::new();
+        let changed = ReservationId::new();
+        let output = gate_error(
+            requested,
+            Path::new("/ledger/journal.ndjson"),
+            GateError::RewriteSubjectChanged(changed),
+        );
+        let value = serde_json::to_value(output).expect("integration response should serialize");
+        assert_eq!(value["status"], "contention");
+        assert_eq!(
+            value["message"],
+            format!(
+                "Integration with journal /ledger/journal.ndjson: Reservation {changed} changed during rewrite acceptance. No integration decision was made. Run cargo-berth integrate {requested} again."
+            )
+        );
+    }
+
+    #[test]
+    fn integration_refusals_name_the_journal_and_reservation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        for (error, reason) in [
+            (
+                GateError::ReservationNotEntering(id),
+                "is not newly reachable in the proposed target update",
+            ),
+            (
+                GateError::NoHoldToForce(id),
+                "has no integration hold to force",
+            ),
+        ] {
+            let output = gate_error(id, Path::new("/ledger/journal"), error);
+            assert_eq!(
+                serde_json::to_value(output)?["message"],
+                format!(
+                    "Integration with journal /ledger/journal: reservation {id} {reason}. Run `cargo-berth board --reservation {id} --json` to inspect the target and holds."
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn integration_timeout_names_the_lock() {
+        let id = ReservationId::new();
+        let failure = LedgerTransactionError::LockContention("/ledger/mutation.lock".into());
+        let output = gate_error(
+            id,
+            Path::new("/ledger/journal.ndjson"),
+            GateError::Transaction(failure),
+        );
+        let value = serde_json::to_value(output).expect("integration response should serialize");
+        assert_eq!(
+            value["message"],
+            format!(
+                "Timed out waiting for the ledger lock at /ledger/mutation.lock. Another cargo-berth operation is still running. Please wait for it to finish, then retry. No integration decision was made. Run cargo-berth integrate {id} again."
+            )
+        );
+    }
+
+    #[test]
+    fn integration_preserves_a_proposed_cycle_during_reconciliation() {
+        let before = ReservationId::new();
+        let after = ReservationId::new();
+        let failure = LedgerTransactionError::ProposedOrderingCycle(before, after);
+        let output = gate_error(
+            before,
+            Path::new("/ledger/journal.ndjson"),
+            GateError::Reconciliation(ReconcileError::Transaction(failure)),
+        );
+        let value = serde_json::to_value(output).expect("integration response should serialize");
+        assert_eq!(value["status"], "ordering_cycle");
+        assert_eq!(value["exit_code"], 2);
+        assert_eq!(
+            value["message"],
+            format!(
+                "proposed ordering edge {before} -> {after} creates a cycle. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
+        );
+        assert_eq!(value["payload"]["kind"], "no_facts");
+    }
+
+    #[test]
+    fn integration_keeps_a_reconciliation_lock_failure_separate_from_a_gate_timeout() {
+        let failure = LedgerTransactionError::LockContention("/ledger/mutation.lock".into());
+        let message = format!(
+            "cargo-berth integrate failed. {failure} After the lock clears, run `cargo-berth board --json` to check the ledger."
+        );
+        let output = gate_error(
+            ReservationId::new(),
+            Path::new("/ledger/journal.ndjson"),
+            GateError::Reconciliation(ReconcileError::Transaction(failure)),
+        );
+        let value = serde_json::to_value(output).expect("integration response should serialize");
+        assert_eq!(value["status"], "ledger_unreadable");
+        assert_eq!(value["exit_code"], 4);
+        assert_eq!(value["message"], message);
+    }
+
+    #[test]
     fn reconciliation_replay_error_preserves_reason_and_subject() {
         let reservation_id = ReservationId::new();
         let output_envelope = gate_error(
             reservation_id,
+            Path::new("/ledger/journal.ndjson"),
             GateError::Reconciliation(ReconcileError::Replay(
+                "/ledger/journal.ndjson".into(),
                 ReservationReplayError::UnknownReservation(reservation_id),
             )),
         );
         let value =
             serde_json::to_value(output_envelope).expect("integration response should serialize");
         assert_eq!(value["payload"]["kind"], "replay_failure");
+        assert_eq!(
+            value["message"],
+            format!(
+                "reservation replay failed for /ledger/journal.ndjson: journal operation names unknown reservation {reservation_id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
+            )
+        );
         assert_eq!(value["payload"]["data"]["reason"], "unknown_reservation");
         assert_eq!(value["payload"]["data"]["subject"]["kind"], "reservation");
         assert_eq!(
@@ -338,11 +480,18 @@ mod tests {
         let permit_id = ForcedIntegrationPermitId::new();
         let output_envelope = gate_error(
             reservation_id,
+            Path::new("/ledger/journal.ndjson"),
             GateError::PermitReplay(ForcedIntegrationPermitReplayError::UnknownPermit(permit_id)),
         );
         let value =
             serde_json::to_value(output_envelope).expect("integration response should serialize");
         assert_eq!(value["payload"]["kind"], "replay_failure");
+        assert_eq!(
+            value["message"],
+            format!(
+                "forced-integration permit replay failed for /ledger/journal.ndjson: forced-integration permit {permit_id} was consumed before it was issued. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
+            )
+        );
         assert_eq!(value["payload"]["data"]["reason"], "unknown_permit");
         assert_eq!(
             value["payload"]["data"]["subject"]["kind"],

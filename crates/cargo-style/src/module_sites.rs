@@ -158,9 +158,9 @@ enum ModulePath {
 }
 
 /// The source prefix and use keyword for every use tree segment.
-struct UseTrees {
-    prefixes: BTreeMap<usize, Vec<String>>,
-    keywords: BTreeMap<usize, usize>,
+pub(crate) struct UseTrees {
+    pub(crate) prefixes: BTreeMap<usize, Vec<String>>,
+    keywords:            BTreeMap<usize, usize>,
 }
 
 /// The recognized and uncertain path attributes of module items.
@@ -587,7 +587,7 @@ pub(crate) fn joined_path(source: &str, named: &str) -> String {
 }
 
 /// The source prefix and keyword for each segment and alias of a use tree.
-fn use_trees(words: &[String], starts: &BTreeSet<usize>) -> UseTrees {
+pub(crate) fn use_trees(words: &[String], starts: &BTreeSet<usize>) -> UseTrees {
     let mut prefixes = BTreeMap::new();
     let mut keywords = BTreeMap::new();
     for (keyword, value) in words.iter().enumerate() {

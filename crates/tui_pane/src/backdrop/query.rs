@@ -26,6 +26,9 @@
 use std::io;
 use std::io::Write;
 
+#[cfg(target_os = "macos")]
+use platform::reply;
+
 use super::constants::POSITION_QUERY;
 
 /// What the emulator said about where the window this app is drawn
@@ -105,9 +108,6 @@ fn parse_position(reply: &[u8]) -> Option<(f64, f64)> {
 }
 
 #[cfg(target_os = "macos")]
-use platform::reply;
-
-#[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::c_int;
     use std::time::Duration;
@@ -120,6 +120,101 @@ mod platform {
     use crate::backdrop::constants::POSITION_REPLY_BYTES;
     use crate::backdrop::constants::POSITION_REPLY_END;
     use crate::backdrop::constants::POSITION_REPLY_WAIT;
+
+    enum TerminalQueryHandle {
+        Unavailable,
+        Open(Tty),
+    }
+
+    enum TerminalReplyRead {
+        Byte(u8),
+        NoByteAvailable,
+    }
+
+    /// The controlling terminal, opened for this query alone and closed
+    /// with the value.
+    ///
+    /// Its own descriptor, so `O_NONBLOCK` sits on it rather than on
+    /// the one the app reads keystrokes through -- the flag belongs to
+    /// the open file description, and setting it on a shared one would
+    /// hand the keyboard reader an `EAGAIN` it treats as the input
+    /// ending.
+    struct Tty(c_int);
+
+    impl Tty {
+        /// A process without a controlling terminal has no window to query.
+        /// In that case, `open` returns `TerminalQueryHandle::Unavailable`.
+        #[allow(
+            unsafe_code,
+            reason = "opening a descriptor with the flags this needs                       has no safe binding: `File::open` cannot ask for                       `O_NONBLOCK`, and the standard library offers no                       way to set it afterwards"
+        )]
+        fn open() -> TerminalQueryHandle {
+            // SAFETY: `open` reads the path it is handed as a C string,
+            // and this one is a literal with its own terminator. The
+            // flags are the two this reads with.
+            let fd = unsafe { libc::open(c"/dev/tty".as_ptr(), O_RDONLY | O_NONBLOCK) };
+            if fd >= 0 {
+                TerminalQueryHandle::Open(Self(fd))
+            } else {
+                TerminalQueryHandle::Unavailable
+            }
+        }
+
+        /// Whether the terminal has something to say inside `within`.
+        #[allow(
+            unsafe_code,
+            reason = "a timed wait on a descriptor has no safe binding                       in the standard library, which reads only without                       a deadline"
+        )]
+        fn readable(&self, within: Duration) -> bool {
+            let mut watched = libc::pollfd {
+                fd:      self.0,
+                events:  POLLIN,
+                revents: 0,
+            };
+            let millis = i32::try_from(within.as_millis()).unwrap_or(i32::MAX);
+            // SAFETY: `poll` reads and writes the array it is handed for
+            // exactly the count that comes with it, and that count is
+            // one for the one `pollfd` this pointer is to. It writes
+            // only `revents`, which the wait below is the only reader
+            // of.
+            let ready = unsafe { libc::poll(&raw mut watched, 1, millis) };
+            ready > 0 && watched.revents & POLLIN != 0
+        }
+
+        /// Read one byte or return `TerminalReplyRead::NoByteAvailable`.
+        /// If another reader takes the byte after the poll, `O_NONBLOCK` prevents an indefinite
+        /// wait.
+        #[allow(
+            unsafe_code,
+            reason = "reading the raw descriptor is what keeps the read                       to the single byte `readable` reported, where the                       standard library's own buffering would take the                       reader's keystrokes along with it"
+        )]
+        fn next_byte(&self) -> TerminalReplyRead {
+            let mut read = [0_u8; 1];
+            // SAFETY: `read` writes at most the byte count it is
+            // handed, and that count is one for the one-byte array this
+            // pointer is to.
+            let taken = unsafe { libc::read(self.0, read.as_mut_ptr().cast(), 1) };
+            if taken == 1 {
+                TerminalReplyRead::Byte(read[0])
+            } else {
+                TerminalReplyRead::NoByteAvailable
+            }
+        }
+    }
+
+    impl Drop for Tty {
+        #[allow(
+            unsafe_code,
+            reason = "the descriptor was opened by hand above and has                       no owning handle to close it"
+        )]
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `open` above and is closed
+            // once, here, because nothing else holds a copy of it.
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
 
     /// Whatever the terminal sent back, up to and including the
     /// reply's terminator.
@@ -147,7 +242,7 @@ mod platform {
     /// carries. What matters is that failing costs a wait rather than
     /// the process.
     pub(super) fn reply() -> Vec<u8> {
-        let Some(tty) = Tty::open() else {
+        let TerminalQueryHandle::Open(tty) = Tty::open() else {
             return Vec::new();
         };
         let deadline = Instant::now() + POSITION_REPLY_WAIT;
@@ -157,7 +252,7 @@ mod platform {
             if left.is_zero() || !tty.readable(left) {
                 break;
             }
-            let Some(byte) = tty.next_byte() else {
+            let TerminalReplyRead::Byte(byte) = tty.next_byte() else {
                 break;
             };
             reply.push(byte);
@@ -166,87 +261,6 @@ mod platform {
             }
         }
         reply
-    }
-
-    /// The controlling terminal, opened for this query alone and closed
-    /// with the value.
-    ///
-    /// Its own descriptor, so `O_NONBLOCK` sits on it rather than on
-    /// the one the app reads keystrokes through -- the flag belongs to
-    /// the open file description, and setting it on a shared one would
-    /// hand the keyboard reader an `EAGAIN` it treats as the input
-    /// ending.
-    struct Tty(c_int);
-
-    impl Tty {
-        /// Open the controlling terminal, or [`None`] where there is
-        /// none to open -- a process with no terminal has no window to
-        /// ask about either.
-        #[allow(
-            unsafe_code,
-            reason = "opening a descriptor with the flags this needs                       has no safe binding: `File::open` cannot ask for                       `O_NONBLOCK`, and the standard library offers no                       way to set it afterwards"
-        )]
-        fn open() -> Option<Self> {
-            // SAFETY: `open` reads the path it is handed as a C string,
-            // and this one is a literal with its own terminator. The
-            // flags are the two this reads with.
-            let fd = unsafe { libc::open(c"/dev/tty".as_ptr(), O_RDONLY | O_NONBLOCK) };
-            (fd >= 0).then_some(Self(fd))
-        }
-
-        /// Whether the terminal has something to say inside `within`.
-        #[allow(
-            unsafe_code,
-            reason = "a timed wait on a descriptor has no safe binding                       in the standard library, which reads only without                       a deadline"
-        )]
-        fn readable(&self, within: Duration) -> bool {
-            let mut watched = libc::pollfd {
-                fd:      self.0,
-                events:  POLLIN,
-                revents: 0,
-            };
-            let millis = i32::try_from(within.as_millis()).unwrap_or(i32::MAX);
-            // SAFETY: `poll` reads and writes the array it is handed for
-            // exactly the count that comes with it, and that count is
-            // one for the one `pollfd` this pointer is to. It writes
-            // only `revents`, which the wait below is the only reader
-            // of.
-            let ready = unsafe { libc::poll(&raw mut watched, 1, millis) };
-            ready > 0 && watched.revents & POLLIN != 0
-        }
-
-        /// One byte of the terminal's answer, or [`None`] where there
-        /// is none to be had.
-        ///
-        /// Cannot wait: the descriptor carries `O_NONBLOCK`, so a byte
-        /// another reader took between the poll and here comes back as
-        /// an error rather than as a read that never returns.
-        #[allow(
-            unsafe_code,
-            reason = "reading the raw descriptor is what keeps the read                       to the single byte `readable` reported, where the                       standard library's own buffering would take the                       reader's keystrokes along with it"
-        )]
-        fn next_byte(&self) -> Option<u8> {
-            let mut read = [0_u8; 1];
-            // SAFETY: `read` writes at most the byte count it is
-            // handed, and that count is one for the one-byte array this
-            // pointer is to.
-            let taken = unsafe { libc::read(self.0, read.as_mut_ptr().cast(), 1) };
-            (taken == 1).then(|| read[0])
-        }
-    }
-
-    impl Drop for Tty {
-        #[allow(
-            unsafe_code,
-            reason = "the descriptor was opened by hand above and has                       no owning handle to close it"
-        )]
-        fn drop(&mut self) {
-            // SAFETY: `self.0` came from `open` above and is closed
-            // once, here, because nothing else holds a copy of it.
-            unsafe {
-                libc::close(self.0);
-            }
-        }
     }
 }
 

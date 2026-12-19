@@ -13,7 +13,8 @@
 //! budget grows with the complete journal bytes appended since the checkpoint.
 //! One replay per journal file can publish at a time. The writer checks the current
 //! header before serialization. It publishes by rename. A failed write never fails
-//! the replay. Projection repair and reinitialization delete the checkpoint.
+//! the replay. Plain initialization also requires a usable checkpoint for a nonempty journal.
+//! Projection repair and reinitialization delete the checkpoint.
 //!
 //! Only the last checkpointed record is compared with the journal. An edit to, or corruption of,
 //! an earlier record inside the checkpointed prefix goes undetected until the checkpoint is
@@ -40,11 +41,16 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
+use super::FileOperationError;
 use super::compaction::SupersededExtents;
 use super::constants::FOLD_FORMAT_VERSION;
+use super::constants::INSPECT_JOURNAL;
+use super::constants::OPEN_JOURNAL;
+use super::constants::READ_JOURNAL;
 use super::constants::REPLAY_CHECKPOINT_INTERVAL_BYTES;
 use super::constants::REPLAY_CHECKPOINT_INTERVAL_RECORDS;
 use super::constants::REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO;
+use super::constants::SEEK_JOURNAL;
 use super::history::FinishedHistory;
 use super::journal::CheckpointCoordinationRecord;
 use super::journal::CheckpointOrderingRecord;
@@ -60,6 +66,7 @@ use super::journal::ReservationReplay;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingGraph;
 use crate::edge::OrderingReplayRecord;
+use crate::gate_timing::GateStep;
 use crate::ids::JournalByteOffset;
 use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
@@ -70,6 +77,13 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 
 const CHECKPOINT_PART_COUNT: usize = 7;
+
+/// Plain initialization must leave a usable checkpoint for the next gate.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum CheckpointPolicy {
+    BestEffort,
+    Required,
+}
 
 /// A ledger's replay checkpoint file and the repository it belongs to.
 pub(super) struct ReplayCheckpoint<'a> {
@@ -400,24 +414,57 @@ impl<'a> ReplayCheckpoint<'a> {
         &self,
         journal_path: &Path,
     ) -> Result<(JournalReplay, JournalReplaySource), JournalError> {
-        let mut journal_file = File::open(journal_path)?;
-        let metadata = journal_file.metadata()?;
+        self.replay_with_policy(journal_path, CheckpointPolicy::BestEffort)
+    }
+
+    pub(super) fn replay_with_policy(
+        &self,
+        journal_path: &Path,
+        policy: CheckpointPolicy,
+    ) -> Result<(JournalReplay, JournalReplaySource), JournalError> {
+        let load = GateStep::CheckpointLoad.enter();
+        let mut journal_file =
+            File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
+        let metadata = journal_file
+            .metadata()
+            .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
         let journal = JournalFileIdentity::from(&metadata);
         let (start, replay_start) = self.load(&mut journal_file, journal, metadata.len());
+        drop(load);
+        let read = GateStep::JournalRead.enter();
         let start_offset = u64::from(start.end_offset);
         let start_record_count = start.record_count;
-        journal_file.seek(SeekFrom::Start(start_offset))?;
+        journal_file
+            .seek(SeekFrom::Start(start_offset))
+            .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
         let mut appended = Vec::new();
-        journal_file.read_to_end(&mut appended)?;
+        journal_file
+            .read_to_end(&mut appended)
+            .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
 
-        let (replay, complete_end) = start.extended_over(&appended)?;
+        drop(read);
+        let decode = GateStep::RecordDecode.enter();
+        let (replay, complete_end) = start
+            .replay_tail(&appended)
+            .map_err(JournalError::at(journal_path))?;
+        drop(decode);
         let growth = u64::from(replay.end_offset) - start_offset;
         let write_budget = replay_start.write_budget(growth, self.interval.maximum_write_ratio);
-        if !matches!(write_budget, WriteBudget::Exceeded)
+        let required = policy == CheckpointPolicy::Required;
+        let rebuild =
+            required && growth > 0 && matches!(replay_start, ReplayStart::Beginning { .. });
+        let refresh = !matches!(write_budget, WriteBudget::Exceeded)
             && (growth >= self.interval.bytes
-                || replay.record_count - start_record_count >= self.interval.records)
-            && journal_file.try_lock().is_ok()
-        {
+                || replay.record_count - start_record_count >= self.interval.records);
+        if rebuild || refresh {
+            if required {
+                journal_file.lock().map_err(FileOperationError::at(
+                    "lock the journal for checkpoint publication",
+                    journal_path,
+                ))?;
+            } else if journal_file.try_lock().is_err() {
+                return Ok((replay, JournalReplaySource::new(journal_file, journal)));
+            }
             if matches!(
                 self.publication_decision(
                     journal_path,
@@ -426,15 +473,32 @@ impl<'a> ReplayCheckpoint<'a> {
                 ),
                 PublicationDecision::Write
             ) {
-                // A replay that cannot write the checkpoint is still complete.
-                std::mem::drop(self.store(
-                    &replay,
-                    journal,
-                    &appended[..complete_end],
-                    write_budget,
-                ));
+                let publication =
+                    self.store(&replay, journal, &appended[..complete_end], write_budget);
+                if required {
+                    publication.map_err(FileOperationError::at(
+                        "store the replay checkpoint",
+                        self.path,
+                    ))?;
+                }
             }
-            journal_file.unlock()?;
+            // Another writer can publish first. Check its result with the same reader.
+            if required
+                && !matches!(
+                    self.load(&mut journal_file, journal, metadata.len()).1,
+                    ReplayStart::Checkpoint { .. }
+                )
+            {
+                return Err(FileOperationError::new(
+                    "verify the replay checkpoint",
+                    self.path,
+                    io::Error::other("The checkpoint cannot resume journal replay."),
+                )
+                .into());
+            }
+            journal_file
+                .unlock()
+                .map_err(FileOperationError::at("unlock the journal", journal_path))?;
         }
         Ok((replay, JournalReplaySource::new(journal_file, journal)))
     }
@@ -456,8 +520,11 @@ impl<'a> ReplayCheckpoint<'a> {
         &self,
         journal_path: &Path,
     ) -> Result<Option<(DeferredReplay, JournalReplaySource)>, JournalError> {
-        let mut file = File::open(journal_path)?;
-        let metadata = file.metadata()?;
+        let mut file =
+            File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
+        let metadata = file
+            .metadata()
+            .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
         let identity = JournalFileIdentity::from(&metadata);
         let (body, start) = self.open_parts(&mut file, identity, metadata.len());
         let (Some(body), ReplayStart::Checkpoint { header, .. }) = (body, &start) else {
@@ -465,9 +532,15 @@ impl<'a> ReplayCheckpoint<'a> {
         };
         let mut appended = Vec::new();
         if metadata.len() > u64::from(header.end_offset) {
-            file.seek(SeekFrom::Start(u64::from(header.end_offset)))?;
-            file.read_to_end(&mut appended)?;
-            if appended.last() != Some(&b'\n') || start.should_refresh(&appended, self.interval)? {
+            file.seek(SeekFrom::Start(u64::from(header.end_offset)))
+                .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
+            file.read_to_end(&mut appended)
+                .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
+            if appended.last() != Some(&b'\n')
+                || start
+                    .should_refresh(&appended, self.interval)
+                    .map_err(JournalError::at(journal_path))?
+            {
                 return Ok(None);
             }
         }
@@ -475,7 +548,8 @@ impl<'a> ReplayCheckpoint<'a> {
             return Ok(None);
         };
         Ok(replay
-            .extend(appended)?
+            .extend(appended)
+            .map_err(JournalError::at(journal_path))?
             .map(|replay| (replay, JournalReplaySource::new(file, identity))))
     }
 
@@ -760,7 +834,7 @@ impl ReplayStart {
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |index| index + 1);
-        let growth = u64::try_from(complete_end).map_err(JournalError::JournalTooLarge)?;
+        let growth = u64::try_from(complete_end).map_err(JournalError::too_large)?;
         let records = usize::try_from(interval.records).unwrap_or(usize::MAX);
         Ok(!matches!(
             self.write_budget(growth, interval.maximum_write_ratio),
@@ -943,7 +1017,7 @@ mod tests {
             .ok_or("expected a bypass record")?;
         let appended = JournalEvent::for_operation(
             bypass.actor.clone(),
-            handle::next_projection_generation(whole.generation)?,
+            handle::next_projection_generation(whole.generation, fixture.directory.path())?,
             bypass.operation.clone(),
         );
         fixture.journal.append(&appended)?;
@@ -1019,6 +1093,71 @@ mod tests {
             assert_eq!(fixture.header()?.end_offset, replay.end_offset);
         }
         Ok(())
+    }
+
+    #[test]
+    fn valid_checkpoint_replays_only_the_tail() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        let events = journal::fold_sequence_events()?;
+        let (prefix, tail) = events.split_at(events.len() / 2);
+        fixture.journal.append_events(prefix)?;
+        let saved = fixture.write_checkpoint()?;
+        fixture.journal.append_events(tail)?;
+        let before = CHECKPOINT_PART_DECODES.get();
+        let (actual, _) = fixture
+            .kept_checkpoint()
+            .replay_journal(&fixture.journal_path)?;
+        assert!(CHECKPOINT_PART_DECODES.get() > before);
+        assert_eq!(actual, Journal::replay_read_only(&fixture.journal_path)?);
+        assert_eq!(fixture.load(&fixture.checkpoint())?, Some(saved));
+        Ok(())
+    }
+
+    fn assert_rebuilt_once(invalidation: Invalidation) -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::fold_sequence_events()?)?;
+        fixture.write_checkpoint()?;
+        fixture.invalidate(invalidation)?;
+        let expected = Journal::replay_read_only(&fixture.journal_path)?;
+        let checkpoint = fixture.rewritten_checkpoint();
+        assert_eq!(fixture.load(&checkpoint)?, None);
+        assert_eq!(
+            checkpoint.replay_journal(&fixture.journal_path)?.0,
+            expected
+        );
+        assert_eq!(fixture.load(&checkpoint)?.as_ref(), Some(&expected));
+        let published = File::open(&fixture.checkpoint_path)?;
+        assert_eq!(
+            checkpoint.replay_journal(&fixture.journal_path)?.0,
+            expected
+        );
+        assert_eq!(
+            JournalFileIdentity::from(&published.metadata()?),
+            JournalFileIdentity::from(&fs::metadata(&fixture.checkpoint_path)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_checkpoint_rebuilds_once() -> Result<(), Box<dyn Error>> {
+        assert_rebuilt_once(Invalidation::Missing)
+    }
+
+    #[test]
+    fn corrupt_checkpoint_rebuilds_once() -> Result<(), Box<dyn Error>> {
+        assert_rebuilt_once(Invalidation::Unparsable)
+    }
+
+    #[test]
+    fn shorter_journal_rebuilds_checkpoint_once() -> Result<(), Box<dyn Error>> {
+        assert_rebuilt_once(Invalidation::JournalShortened)
+    }
+
+    #[test]
+    fn changed_fold_format_rebuilds_checkpoint_once() -> Result<(), Box<dyn Error>> {
+        assert_rebuilt_once(Invalidation::FoldFormatVersion)
     }
 
     #[test]
@@ -1204,7 +1343,10 @@ mod tests {
             .ok_or("expected a bypass record")?;
         let ordering = JournalEvent::for_operation(
             second.actor.clone(),
-            handle::next_projection_generation(bypass.projection_generation())?,
+            handle::next_projection_generation(
+                bypass.projection_generation(),
+                fixture.directory.path(),
+            )?,
             JournalOperation::Sequence {
                 predecessor: *predecessor,
                 successor:   *successor,
@@ -1679,6 +1821,35 @@ mod tests {
     }
 
     #[test]
+    fn required_refresh_waits_for_the_journal_lock() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        let events = journal::fold_sequence_events()?;
+        let (prefix, tail) = events.split_at(events.len() / 2);
+        fixture.journal.append_events(prefix)?;
+        fixture.write_checkpoint()?;
+        fixture.journal.append_events(tail)?;
+        let holder = File::open(&fixture.journal_path)?;
+        holder.try_lock()?;
+
+        let (finished, completion) = std::sync::mpsc::channel::<()>();
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let early = completion.recv_timeout(std::time::Duration::from_millis(50));
+                drop(holder);
+                assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            });
+            let replay = fixture
+                .rewritten_checkpoint()
+                .replay_with_policy(&fixture.journal_path, super::CheckpointPolicy::Required);
+            drop(finished);
+            replay
+        });
+        let (replay, _) = result?;
+        assert_eq!(fixture.header()?.end_offset, replay.end_offset);
+        Ok(())
+    }
+
+    #[test]
     fn a_checkpoint_writer_defers_to_a_held_journal_lock() -> Result<(), Box<dyn Error>> {
         let fixture = CheckpointFixture::new()?;
         let events = journal::fold_sequence_events()?;
@@ -1840,7 +2011,7 @@ mod tests {
             let generation = Journal::replay_read_only(&self.journal_path)?.generation;
             self.journal.append(&JournalEvent::for_operation(
                 claim.actor.clone(),
-                handle::next_projection_generation(generation)?,
+                handle::next_projection_generation(generation, self.directory.path())?,
                 operation,
             ))?;
             Ok(())

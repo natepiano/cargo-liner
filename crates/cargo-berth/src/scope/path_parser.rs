@@ -124,7 +124,7 @@ fn path_metadata(path: &Path) -> Result<Option<Metadata>, DeclaredReservationSco
 pub(crate) enum DeclaredReservationScopeError {
     NonUtf8(OsString),
     InvalidPath(InvalidReservationScopePath),
-    CommandDirectory(io::Error),
+    CommandDirectory(LedgerError),
     CommandWorktree(LedgerError),
     InspectPath {
         path:  PathBuf,
@@ -149,10 +149,9 @@ impl Display for DeclaredReservationScopeError {
                 formatter,
                 "{error}; use a normalized repository-relative path and retry"
             ),
-            Self::CommandDirectory(error) => write!(
-                formatter,
-                "scope_command_directory_unavailable: Cannot read the command directory ({error})."
-            ),
+            Self::CommandDirectory(error) => {
+                write!(formatter, "scope_command_directory_unavailable: {error}.")
+            },
             Self::CommandWorktree(error) => write!(
                 formatter,
                 "scope_worktree_unavailable: Cannot find the command worktree ({error})."
@@ -178,3 +177,22 @@ impl Display for DeclaredReservationScopeError {
 }
 
 impl std::error::Error for DeclaredReservationScopeError {}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::DeclaredReservationScopeError;
+    use super::LedgerError;
+
+    #[test]
+    fn scope_names_the_current_directory_failure() {
+        let error = DeclaredReservationScopeError::CommandDirectory(
+            LedgerError::current_directory(io::Error::other("directory removed")),
+        );
+        assert_eq!(
+            error.to_string(),
+            "scope_command_directory_unavailable: Cannot resolve the current directory: directory removed."
+        );
+    }
+}

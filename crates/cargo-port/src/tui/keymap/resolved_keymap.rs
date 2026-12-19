@@ -1,7 +1,8 @@
-use std::fmt::Write as _;
-
 use crossterm::event::KeyCode;
 use tui_pane::Action;
+use tui_pane::ScopeResolveContext;
+use tui_pane::resolve_scope;
+use tui_pane::write_keymap_toml_section;
 
 use super::KeyBind;
 use super::ScopeMap;
@@ -63,26 +64,16 @@ impl ResolvedKeymap {
         actions: &[A],
         toml_key: fn(A) -> &'static str,
     ) {
-        let _ = writeln!(out, "[{header}]");
-        let mut entries: Vec<(&str, String)> = actions
+        let mut entries: Vec<_> = actions
             .iter()
             .map(|&action| {
                 let key_str = scope
                     .key_for(action)
                     .map_or_else(String::new, KeyBind::display);
-                (toml_key(action), key_str)
+                (toml_key(action), format!("\"{key_str}\""))
             })
             .collect();
-        entries.sort_by_key(|(name, _)| *name);
-        let max_len = entries
-            .iter()
-            .map(|(name, _)| name.len())
-            .max()
-            .unwrap_or(0);
-        for (name, value) in &entries {
-            let _ = writeln!(out, "{name:<max_len$} = \"{value}\"");
-        }
-        out.push('\n');
+        write_keymap_toml_section(out, header, &mut entries);
     }
 
     /// Generate the default TOML content for `keymap.toml`.
@@ -155,12 +146,179 @@ impl ResolvedKeymap {
     }
 }
 
+pub(super) fn resolve_pane_scopes(
+    ctx: &mut ScopeResolveContext<'_>,
+    defaults: &ResolvedKeymap,
+    keymap: &mut ResolvedKeymap,
+) {
+    resolve_scope(
+        ctx,
+        "project_list",
+        <ProjectListAction as Action>::ALL,
+        actions::action_from_toml_key::<ProjectListAction>,
+        actions::action_toml_key::<ProjectListAction>,
+        &defaults.project_list,
+        &mut keymap.project_list,
+    );
+    resolve_scope(
+        ctx,
+        "package",
+        <PackageAction as Action>::ALL,
+        actions::action_from_toml_key::<PackageAction>,
+        actions::action_toml_key::<PackageAction>,
+        &defaults.package,
+        &mut keymap.package,
+    );
+    resolve_scope(
+        ctx,
+        "git",
+        <GitAction as Action>::ALL,
+        actions::action_from_toml_key::<GitAction>,
+        actions::action_toml_key::<GitAction>,
+        &defaults.git,
+        &mut keymap.git,
+    );
+    resolve_scope(
+        ctx,
+        "targets",
+        <TargetsAction as Action>::ALL,
+        actions::action_from_toml_key::<TargetsAction>,
+        actions::action_toml_key::<TargetsAction>,
+        &defaults.targets,
+        &mut keymap.targets,
+    );
+    resolve_scope(
+        ctx,
+        "ci_runs",
+        <CiRunsAction as Action>::ALL,
+        actions::action_from_toml_key::<CiRunsAction>,
+        actions::action_toml_key::<CiRunsAction>,
+        &defaults.ci_runs,
+        &mut keymap.ci_runs,
+    );
+    resolve_scope(
+        ctx,
+        "lints",
+        <LintsAction as Action>::ALL,
+        actions::action_from_toml_key::<LintsAction>,
+        actions::action_toml_key::<LintsAction>,
+        &defaults.lints,
+        &mut keymap.lints,
+    );
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "tests")]
 mod tests {
+    use crossterm::event::KeyModifiers;
     use toml::Table;
+    use tui_pane::VimMode;
 
     use super::*;
+    use crate::tui::keymap::load_keymap_from_str;
+
+    /// List the `scope.action` names that conflict with Vim navigation in `ResolvedKeymap`.
+    fn vim_mode_conflicts(keymap: &ResolvedKeymap) -> Vec<String> {
+        fn check_scope<A: Copy + Eq + std::hash::Hash>(
+            scope_name: &str,
+            scope: &ScopeMap<A>,
+            vim_keys: &[KeyCode; 4],
+            toml_key: fn(A) -> &'static str,
+            conflicts: &mut Vec<String>,
+        ) {
+            for (bind, &action) in scope.bindings() {
+                if bind.mods == KeyModifiers::NONE && vim_keys.contains(&bind.code) {
+                    conflicts.push(format!("{scope_name}.{}", toml_key(action)));
+                }
+            }
+        }
+
+        let vim_keys: [KeyCode; 4] = [
+            KeyCode::Char('h'),
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Char('l'),
+        ];
+        let mut conflicts = Vec::new();
+
+        check_scope(
+            "project_list",
+            &keymap.project_list,
+            &vim_keys,
+            actions::action_toml_key::<ProjectListAction>,
+            &mut conflicts,
+        );
+        check_scope(
+            "package",
+            &keymap.package,
+            &vim_keys,
+            actions::action_toml_key::<PackageAction>,
+            &mut conflicts,
+        );
+        check_scope(
+            "git",
+            &keymap.git,
+            &vim_keys,
+            actions::action_toml_key::<GitAction>,
+            &mut conflicts,
+        );
+        check_scope(
+            "targets",
+            &keymap.targets,
+            &vim_keys,
+            actions::action_toml_key::<TargetsAction>,
+            &mut conflicts,
+        );
+        check_scope(
+            "ci_runs",
+            &keymap.ci_runs,
+            &vim_keys,
+            actions::action_toml_key::<CiRunsAction>,
+            &mut conflicts,
+        );
+        check_scope(
+            "lints",
+            &keymap.lints,
+            &vim_keys,
+            actions::action_toml_key::<LintsAction>,
+            &mut conflicts,
+        );
+
+        conflicts
+    }
+
+    #[test]
+    fn vim_mode_conflicts_detected() {
+        let defaults = ResolvedKeymap::defaults();
+        let conflicts = vim_mode_conflicts(&defaults);
+        // Default keymap doesn't use bare hjkl.
+        assert_eq!(conflicts, [] as [String; 0]);
+
+        // Build a keymap with 'h' bound.
+        let toml = r#"
+[package]
+activate = "h"
+"#;
+        let result = load_keymap_from_str(toml, VimMode::Disabled);
+        let conflicts = vim_mode_conflicts(&result.keymap);
+        assert!(!conflicts.is_empty(), "expected conflict for 'h' binding");
+    }
+
+    #[test]
+    fn action_description_and_display_key() {
+        let km = ResolvedKeymap::defaults();
+        assert_eq!(
+            <ProjectListAction as tui_pane::Action>::description(ProjectListAction::ExpandAll),
+            "Expand all"
+        );
+        assert_eq!(
+            km.project_list
+                .display_key_for(ProjectListAction::ExpandAll),
+            "="
+        );
+        assert_eq!(km.ci_runs.display_key_for(CiRunsAction::ShowBranch), "b");
+        assert_eq!(km.ci_runs.display_key_for(CiRunsAction::ShowAll), "a");
+    }
 
     #[test]
     fn project_list_defaults_match_framework_bindings() {

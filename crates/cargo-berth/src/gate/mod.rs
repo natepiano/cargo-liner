@@ -1,6 +1,7 @@
 //! Locked target-update decisions shared by `integrate` and the git hook.
 
 mod audit;
+mod constants;
 mod decision;
 mod error;
 pub(crate) mod install;

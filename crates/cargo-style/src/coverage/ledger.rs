@@ -3,6 +3,7 @@
 use rusqlite::Connection;
 use rusqlite::Row;
 use rusqlite::Statement;
+use serde::Serialize;
 
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
@@ -26,11 +27,15 @@ impl DeclaredScope {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Verdict {
+    Clean,
+    Exception,
+    Fixed,
     Held,
     Removed,
-    Other,
+    Waived,
 }
 
 pub(super) struct Judgment {
@@ -65,9 +70,12 @@ impl Judgment {
             value => return Err(invalid("declared_scope", value)),
         };
         let verdict = match text("verdict")?.as_str() {
+            "clean" => Verdict::Clean,
+            "exception" => Verdict::Exception,
+            "fixed" => Verdict::Fixed,
             "held" => Verdict::Held,
             "removed" => Verdict::Removed,
-            "clean" | "fixed" | "exception" | "waived" => Verdict::Other,
+            "waived" => Verdict::Waived,
             value => return Err(invalid("verdict", value)),
         };
         let reads = match text("read_files")?.as_str() {

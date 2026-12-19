@@ -26,11 +26,40 @@ pub(crate) enum Declaration {
 
 enum Candidate {
     Local,
+    Item,
     NonLocal,
 }
 
 impl BindingScan {
     pub(crate) fn declare(&self, rename: &BindingRename<'_>) -> Result<Declaration, RefusalCause> {
+        let (index, candidate) = self.declaration_candidate(rename)?;
+        match candidate {
+            Candidate::Local => self.scope_at(index).map(Declaration::Local),
+            Candidate::Item | Candidate::NonLocal => Ok(Declaration::NonLocal),
+        }
+    }
+
+    pub(super) fn inline_module_declaration(&self, rename: &BindingRename<'_>) -> Option<usize> {
+        self.tokens
+            .iter()
+            .enumerate()
+            .filter(|&(index, token)| {
+                token.line == rename.line
+                    && token.kind == TokenKind::Identifier
+                    && token.value == rename.old
+                    && self.lead(index) == "mod"
+                    && self.word(index + 1) == "{"
+            })
+            .find_map(|(index, _)| {
+                matches!(self.declaration_candidate(rename), Ok((site, Candidate::Item)) if site == index)
+                    .then_some(index)
+            })
+    }
+
+    fn declaration_candidate(
+        &self,
+        rename: &BindingRename<'_>,
+    ) -> Result<(usize, Candidate), RefusalCause> {
         let indexes: BTreeSet<_> = self
             .tokens
             .iter()
@@ -54,12 +83,9 @@ impl BindingScan {
             }
         }
         if candidates.len() == 1
-            && let Some((index, candidate)) = candidates.into_iter().next()
+            && let Some(candidate) = candidates.into_iter().next()
         {
-            return match candidate {
-                Candidate::Local => self.scope_at(index).map(Declaration::Local),
-                Candidate::NonLocal => Ok(Declaration::NonLocal),
-            };
+            return Ok(candidate);
         }
         Err(RefusalCause::DeclarationNotUnique(rename.old.to_owned()))
     }
@@ -99,7 +125,7 @@ impl BindingScan {
                 word == "macro_rules" || word == "static" && self.word(keyword + 1) == "mut",
             );
         if (NAMED_ITEMS.contains(&word) || word == "macro_rules") && indexes.contains(&name) {
-            candidates.entry(name).or_insert(Candidate::NonLocal);
+            candidates.entry(name).or_insert(Candidate::Item);
         }
         if !matches!(word, "struct" | "enum" | "union") {
             return;

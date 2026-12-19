@@ -1348,6 +1348,20 @@ fn claim_unreadable_phase_start_reservation(
             &phase_start_parent,
         ],
     );
+    // The claim also records this checkout's HEAD for the other reservations.
+    let recorded_heads = git_stdout(
+        repository_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--points-at",
+            &phase_start,
+            "refs/cargo-berth/heads/",
+        ],
+    );
+    for reference in recorded_heads.lines() {
+        git(repository_root, &["update-ref", "-d", reference]);
+    }
     delete_reservation_retention_and_prune(repository_root, &reservation_id);
     let object_status = git_output(
         repository_root,
@@ -2222,7 +2236,7 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
     assert_coordination_identity_rejection(
         &json_output(&mismatch_rejection),
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
 }
 
@@ -2797,7 +2811,7 @@ fn linked_worktree_resolve_reports_recorded_same_actor_and_foreign_actor_outcome
     assert_eq!(
         mismatch_envelope["message"],
         format!(
-            "incursion incident {incident_id} does not belong to reservation {wrong_subject_id}"
+            "incursion incident {incident_id} does not belong to reservation {wrong_subject_id}. Run `cargo-berth board --json` to check the incident owner."
         )
     );
 
@@ -4081,16 +4095,14 @@ fn post_commit_refuses_another_run_here_and_reports_another_worktree_as_foreign(
     assert!(same_worktree_warning.contains(SECOND_RUN));
     assert!(
         same_worktree_warning.contains(&format!(
-            "Acquisition is all this refuses: no reservation was taken or widened for \
+            "No reservation was taken or widened for \
              coordination run {SECOND_RUN}."
         )),
         "the refusal should name what it refused, not claim the invocation recorded nothing: \
          {same_worktree_warning}"
     );
     assert!(
-        same_worktree_warning.contains(
-            "Whatever else this invocation reports, it observed and recorded regardless."
-        ),
+        same_worktree_warning.contains("This command still reports any observations it recorded."),
         "the refusal should say the observation it did not condition still stands: \
          {same_worktree_warning}"
     );
@@ -4989,6 +5001,68 @@ fn unchanged_full_drift_carries_reconciliation_alerts() {
         .find(|alert| alert["kind"] == "orphaned_outstanding")
         .expect("the missing worktree retains its orphan alert");
     assert_eq!(orphan["data"]["reservation_id"], orphan_id);
+}
+
+#[derive(Clone, Copy)]
+enum LocalTarget {
+    Present,
+    Removed,
+}
+
+fn released_tip_alert(local: LocalTarget, trunk_start: &str) -> Option<serde_json::Value> {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let id = claim(root, "file:released.txt", FIRST_RUN);
+    let tip = commit_entering_path(root, "released.txt", "released work\n");
+    let release = run_berth(root, &["release", &id, "--json"]);
+    assert_success(&release);
+    assert_eq!(json_output(&release)["status"], "integrated");
+
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "switch",
+            "-c",
+            "trunk",
+            trunk_start,
+        ],
+    );
+    let path = root.join(CONFIGURATION_PATH);
+    let config = fs::read_to_string(&path).expect("read the trunk configuration");
+    fs::write(path, config.replace("\"main\"", "\"trunk\"")).expect("select the new trunk");
+    configure_local_target_upstream(root, &tip);
+    git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    if matches!(local, LocalTarget::Removed) {
+        git(root, &["update-ref", "-d", "refs/heads/main"]);
+    }
+
+    // The first board records the evidence. The second board confirms any loss.
+    assert_success(&run_berth(root, &["board", "--json"]));
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    json_output(&board)["payload"]["data"]["alerts"]["entries"]
+        .as_array()?
+        .iter()
+        .find(|alert| alert["kind"] == "lost_integration_evidence" && alert["reservation_id"] == id)
+        .cloned()
+}
+
+#[test]
+fn released_tip_on_trunk_survives_a_missing_upstream() {
+    assert_eq!(released_tip_alert(LocalTarget::Present, "HEAD"), None);
+}
+
+#[test]
+fn released_tip_on_trunk_survives_a_missing_branch_and_upstream() {
+    assert_eq!(released_tip_alert(LocalTarget::Removed, "HEAD"), None);
+}
+
+#[test]
+fn released_tip_outside_trunk_keeps_the_alert_without_branch_or_upstream() {
+    let alert = released_tip_alert(LocalTarget::Removed, "HEAD^").expect("lost evidence");
+    assert_eq!(alert["kind"], "lost_integration_evidence");
 }
 
 /// A trunk rewrite is reported by the drift reconciliation that agrees with the one before it, not

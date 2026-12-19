@@ -27,30 +27,36 @@ pub(crate) struct WorktreeIdentity {
 }
 
 pub(super) fn read_repo_instance_id(path: &Path) -> Result<RepoInstanceId, LedgerError> {
-    fs::read_to_string(path)?
+    fs::read_to_string(path)
+        .map_err(LedgerError::io_at("read the repository identity", path))?
         .trim()
         .parse()
-        .map_err(LedgerError::InvalidRepoInstanceId)
+        .map_err(|error| LedgerError::InvalidRepoInstanceId(path.to_owned(), error))
 }
 
 pub(super) fn validate_journal_repository(
+    path: &Path,
     repo_instance_id: RepoInstanceId,
     replay: &JournalReplay,
 ) -> Result<(), LedgerError> {
-    validate_repositories(repo_instance_id, &replay.repositories)
+    validate_repositories(path, repo_instance_id, &replay.repositories)
 }
 
 pub(super) fn validate_repositories(
+    path: &Path,
     repo_instance_id: RepoInstanceId,
     repositories: &BTreeSet<RepoInstanceId>,
 ) -> Result<(), LedgerError> {
-    if repositories
+    match repositories
         .iter()
-        .any(|repository| *repository != repo_instance_id)
+        .find(|&&recorded| recorded != repo_instance_id)
     {
-        Err(LedgerError::RepositoryIdentityMismatch)
-    } else {
-        Ok(())
+        Some(&recorded) => Err(LedgerError::RepositoryIdentityMismatch {
+            path: path.to_owned(),
+            recorded,
+            expected: repo_instance_id,
+        }),
+        None => Ok(()),
     }
 }
 
@@ -60,7 +66,7 @@ pub(super) fn read_or_create_repo_instance_id(path: &Path) -> Result<RepoInstanc
         Ok(identifier) => identifier
             .trim()
             .parse()
-            .map_err(LedgerError::InvalidRepoInstanceId),
+            .map_err(|error| LedgerError::InvalidRepoInstanceId(path.to_owned(), error)),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let repo_instance_id = RepoInstanceId::new();
             let mut identity_file = match OpenOptions::new().write(true).create_new(true).open(path)
@@ -69,13 +75,23 @@ pub(super) fn read_or_create_repo_instance_id(path: &Path) -> Result<RepoInstanc
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     return read_or_create_repo_instance_id(path);
                 },
-                Err(error) => return Err(LedgerError::Io(error)),
+                Err(error) => {
+                    return Err(LedgerError::io(
+                        "create the repository identity",
+                        path,
+                        error,
+                    ));
+                },
             };
-            identity_file.write_all(format!("{repo_instance_id}\n").as_bytes())?;
-            identity_file.sync_all()?;
+            identity_file
+                .write_all(format!("{repo_instance_id}\n").as_bytes())
+                .map_err(LedgerError::io_at("write the repository identity", path))?;
+            identity_file
+                .sync_all()
+                .map_err(LedgerError::io_at("sync the repository identity", path))?;
             Ok(repo_instance_id)
         },
-        Err(error) => Err(LedgerError::Io(error)),
+        Err(error) => Err(LedgerError::io("read the repository identity", path, error)),
     }
 }
 
@@ -113,7 +129,7 @@ fn create_or_read_worktree_id(administrative_directory: &Path) -> Result<Worktre
         Ok(identifier) => identifier
             .trim()
             .parse()
-            .map_err(LedgerError::InvalidWorktreeId),
+            .map_err(|error| LedgerError::InvalidWorktreeId(identity_path, error)),
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let new_id = WorktreeId::new();
             let mut identity_file = match OpenOptions::new()
@@ -125,13 +141,31 @@ fn create_or_read_worktree_id(administrative_directory: &Path) -> Result<Worktre
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                     return create_or_read_worktree_id(administrative_directory);
                 },
-                Err(error) => return Err(LedgerError::Io(error)),
+                Err(error) => {
+                    return Err(LedgerError::io(
+                        "create the worktree identity",
+                        &identity_path,
+                        error,
+                    ));
+                },
             };
-            identity_file.write_all(format!("{new_id}\n").as_bytes())?;
-            identity_file.sync_all()?;
+            identity_file
+                .write_all(format!("{new_id}\n").as_bytes())
+                .map_err(LedgerError::io_at(
+                    "write the worktree identity",
+                    &identity_path,
+                ))?;
+            identity_file.sync_all().map_err(LedgerError::io_at(
+                "sync the worktree identity",
+                &identity_path,
+            ))?;
             Ok(new_id)
         },
-        Err(error) => Err(LedgerError::Io(error)),
+        Err(error) => Err(LedgerError::io(
+            "read the worktree identity",
+            &identity_path,
+            error,
+        )),
     }
 }
 
@@ -143,10 +177,12 @@ pub(crate) fn read_worktree_identity(
 }
 
 fn read_worktree_id(administrative_directory: &Path) -> Result<WorktreeId, LedgerError> {
-    fs::read_to_string(administrative_directory.join(WORKTREE_ID_FILE_NAME))?
+    let path = administrative_directory.join(WORKTREE_ID_FILE_NAME);
+    fs::read_to_string(&path)
+        .map_err(LedgerError::io_at("read the worktree identity", &path))?
         .trim()
         .parse()
-        .map_err(LedgerError::InvalidWorktreeId)
+        .map_err(|error| LedgerError::InvalidWorktreeId(path, error))
 }
 
 #[cfg(test)]
@@ -155,12 +191,30 @@ fn read_worktree_id(administrative_directory: &Path) -> Result<WorktreeId, Ledge
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
 
     use tempfile::tempdir;
 
+    use super::Path;
+    use super::validate_repositories;
     use super::worktree_identity;
+    use crate::ids::RepoInstanceId;
     use crate::ids::WorktreeKind;
+
+    #[test]
+    fn journal_validation_names_both_repository_instances() {
+        let expected = RepoInstanceId::new();
+        let recorded = RepoInstanceId::new();
+        let repositories = BTreeSet::from([expected, recorded]);
+        let result = validate_repositories(Path::new("/repo/journal"), expected, &repositories);
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string),
+            Some(format!(
+                "journal at /repo/journal records repository instance {recorded}, but the ledger expects {expected}"
+            ))
+        );
+    }
 
     #[test]
     fn recycled_administrative_directory_creates_a_new_worktree_identity() {

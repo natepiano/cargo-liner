@@ -1305,6 +1305,8 @@ def record_group(script: Path, root: Path, group: str, snapshot: Path) -> None:
         "CONF_DIR": str(root / "config"),
         "STYLE_HISTORY_NATE_STYLE_DIR": str(root / "global-rules"),
         "STYLE_TEST_READER_SOURCE": "python",
+        "STYLE_TEST_SELECTION_SOURCE": "python",
+        "STYLE_TEST_MEMBERSHIP_SOURCE": "python",
         "PYTHONHASHSEED": "0",
         "PYTHONUTF8": "1",
         "LC_ALL": "C",

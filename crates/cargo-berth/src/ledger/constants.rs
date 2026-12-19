@@ -10,13 +10,34 @@ pub(super) const GATE_TARGETS_TEMPORARY_FILE_NAME: &str = "gate-targets.tmp";
 pub(super) const HISTORY_COMPACTION_CHECK_FILE_NAME: &str = "history-compaction-checked";
 pub(super) const JOURNAL_COMPACTION_REFUSAL_FILE_NAME: &str = "journal-compaction-refused.json";
 pub(super) const JOURNAL_COMPACTION_TEMPORARY_FILE_NAME: &str = "journal.ndjson.compact.tmp";
-pub(super) const JOURNAL_FILE_NAME: &str = "journal.ndjson";
+pub(crate) const JOURNAL_FILE_NAME: &str = "journal.ndjson";
 pub(super) const LOCK_FILE_NAME: &str = "mutation.lock";
 pub(super) const PROJECTION_FILE_NAME: &str = "reservations.json";
 pub(super) const PROJECTION_TEMPORARY_FILE_NAME: &str = "reservations.json.tmp";
 pub(super) const REPLAY_CHECKPOINT_FILE_NAME: &str = "replay-checkpoint.json";
 pub(super) const REPO_INSTANCE_ID_FILE_NAME: &str = "repo-instance-id";
 pub(super) const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
+
+// file operations
+pub(super) const ACQUIRE_LEDGER_MUTATION_LOCK: &str = "acquire the ledger mutation lock";
+pub(super) const CREATE_JOURNAL: &str = "create the journal";
+pub(super) const CREATE_TEMPORARY_PROJECTION: &str = "create the temporary projection";
+pub(super) const INSPECT_JOURNAL: &str = "inspect the journal";
+pub(super) const OPEN_JOURNAL: &str = "open the journal";
+pub(super) const OPEN_LEDGER_MUTATION_LOCK: &str = "open the ledger mutation lock";
+pub(super) const OPEN_LOCK_ACQUISITION_LOG: &str = "open the lock acquisition log";
+pub(super) const OPEN_LOCK_WAIT_LOG: &str = "open the lock wait log";
+pub(super) const READ_JOURNAL: &str = "read the journal";
+pub(super) const READ_PROJECTION: &str = "read the projection";
+pub(super) const REPLACE_PROJECTION: &str = "replace the projection";
+pub(super) const SEEK_JOURNAL: &str = "seek in the journal";
+pub(super) const START_WAITER_LEDGER_MUTATION_LOCK: &str =
+    "start the waiter for the ledger mutation lock";
+pub(super) const SYNC_JOURNAL: &str = "sync the journal";
+pub(super) const TRUNCATE_JOURNAL: &str = "truncate the journal";
+pub(super) const WRITE_LOCK_ACQUISITION_LOG: &str = "write the lock acquisition log";
+pub(super) const WRITE_LOCK_WAIT_LOG: &str = "write the lock wait log";
+pub(super) const WRITE_TEMPORARY_PROJECTION: &str = "write the temporary projection";
 
 // git reference validation
 pub(super) const DELETE_CONTROL_BYTE: u8 = 0x7f;
@@ -64,8 +85,8 @@ pub(super) const MUTATION_RETRY_WINDOW_BASE_MILLISECONDS: u64 = 2;
 
 // lock acquisition
 pub(crate) const MUTATING_VERB_CONTENTION_TOLERANCE: Duration = Duration::from_secs(60);
-/// Test-only signal path that makes a waiting `MutationLock::acquire` observable.
-/// Each acquisition attempt appends one line to its `.acquisitions` sibling.
+/// Test-only path. Each queued wait appends its timeout.
+/// Each lock attempt appends one line to the sibling file with the `.acquisitions` extension.
 pub(super) const MUTATION_LOCK_READY_PATH_ENVIRONMENT: &str =
     "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
 
@@ -76,6 +97,12 @@ pub(super) const COORDINATION_RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
 pub(super) const GIT_COMMON_DIRECTORY_ENVIRONMENT: &str = "GIT_COMMON_DIR";
 pub(super) const GIT_DIRECTORY_ENVIRONMENT: &str = "GIT_DIR";
 pub(crate) const HARNESS_SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
+
+// parallel journal replay
+pub(super) const DECODE_BATCH_BYTES: usize = 256 * 1_024;
+pub(super) const DECODE_WORKERS: usize = 8;
+pub(super) const PARALLEL_REPLAY_BYTES: usize = 16 * 1_024 * 1_024;
+pub(super) const QUEUED_BATCHES_PER_WORKER: usize = 3;
 
 // replay checkpoint
 /// Allow a refresh after this many journal bytes when the write budget covers it.

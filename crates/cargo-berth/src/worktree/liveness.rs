@@ -29,6 +29,7 @@ use super::identity::RegisteredWorktreeBacklink;
 use super::identity::RegisteredWorktreeIdentity;
 use super::identity::RegisteredWorktreeOwnerObservation;
 use super::identity::ValidatedWorktreeOwner;
+use crate::git;
 use crate::git::GitError;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
@@ -37,6 +38,7 @@ use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
@@ -98,7 +100,7 @@ pub(crate) struct WorktreeLivenessObservation {
     pub(crate) head:       WorktreeHead,
 }
 
-/// Parsed registered worktrees from one `git worktree list --porcelain` call.
+/// Worktrees from one registry read.
 pub(crate) struct WorktreeRegistry {
     registrations: Vec<WorktreeRegistration>,
 }
@@ -152,7 +154,9 @@ impl WorktreeMarkerSweepContext {
                 RegisteredWorktreeIdentity::Resolved(worktree_id) => {
                     is_active(worktree_id, coordination_run_id)
                 },
-                RegisteredWorktreeIdentity::Unavailable => false,
+                RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable => {
+                    false
+                },
             })
     }
 }
@@ -169,7 +173,7 @@ impl WorktreeRegistry {
     pub(crate) fn read(snapshot: &RepositorySnapshot) -> Result<Self, WorktreeRegistryError> {
         let worktree_context = snapshot.context();
         let porcelain = snapshot.worktree_list_porcelain()?;
-        let mut registry = Self::parse(porcelain)?;
+        let mut registry = Self::parse(worktree_context.repository_root(), porcelain)?;
         for registration in &mut registry.registrations {
             if matches!(registration.state, WorktreeRegistrationState::Prunable) {
                 continue;
@@ -184,8 +188,44 @@ impl WorktreeRegistry {
 
     /// Search every registration, including a moved or locked holder.
     pub(crate) fn holder_identity_presence(&self, holder: WorktreeId) -> HolderIdentityPresence {
+        Self::identity_presence(self.registrations.iter(), holder)
+    }
+
+    /// Only release can exclude unrelated registrations with no identity file.
+    pub(crate) fn release_holder_presence(
+        &self,
+        reservation: &Reservation,
+    ) -> HolderIdentityPresence {
+        Self::identity_presence(
+            self.release_candidates(reservation),
+            reservation.actor().worktree,
+        )
+    }
+
+    fn release_candidates<'a>(
+        &'a self,
+        reservation: &'a Reservation,
+    ) -> impl Iterator<Item = &'a WorktreeRegistration> {
+        self.registrations.iter().filter(move |registration| {
+            if !matches!(registration.location, RegisteredWorktreeLocation::Discovered {
+                identity: RegisteredWorktreeIdentity::Missing, ..
+            }) {
+                return true;
+            }
+            let holder: &Path = reservation.worktree_root().as_ref();
+            registration.root == holder || matches!(
+                (reservation.head_snapshot(), &registration.attachment),
+                (ClaimHeadSnapshot::Branch { full_ref, .. }, WorktreeBranchAttachment::Attached(branch)) if full_ref == branch
+            )
+        })
+    }
+
+    fn identity_presence<'a>(
+        registrations: impl Iterator<Item = &'a WorktreeRegistration>,
+        holder: WorktreeId,
+    ) -> HolderIdentityPresence {
         let mut presence = HolderIdentityPresence::Absent;
-        for registration in &self.registrations {
+        for registration in registrations {
             match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
                     identity: RegisteredWorktreeIdentity::Resolved(identity),
@@ -196,7 +236,8 @@ impl WorktreeRegistry {
                     ..
                 } => {},
                 RegisteredWorktreeLocation::Discovered {
-                    identity: RegisteredWorktreeIdentity::Unavailable,
+                    identity:
+                        RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable,
                     ..
                 }
                 | RegisteredWorktreeLocation::Unavailable => {
@@ -205,6 +246,53 @@ impl WorktreeRegistry {
             }
         }
         presence
+    }
+
+    /// Describe each registration that prevents proof of holder absence.
+    pub(crate) fn identity_blockers(&self, common: &Path, reservation: &Reservation) -> String {
+        self.release_candidates(reservation)
+            .filter_map(|registration| {
+                let root = &registration.root;
+                let (directory, reason) = match &registration.location {
+                    RegisteredWorktreeLocation::Discovered {
+                        context, identity, ..
+                    } => {
+                        let reason = match identity {
+                            RegisteredWorktreeIdentity::Resolved(_) => return None,
+                            RegisteredWorktreeIdentity::Missing => {
+                                let holder: &Path = reservation.worktree_root().as_ref();
+                                if root == holder {
+                                    "no cargo-berth identity at the recorded holder path".to_owned()
+                                } else if let WorktreeBranchAttachment::Attached(branch) = &registration.attachment {
+                                    format!("no cargo-berth identity on the recorded holder branch {branch}")
+                                } else {
+                                    "no cargo-berth identity".to_owned()
+                                }
+                            },
+                            RegisteredWorktreeIdentity::Unavailable => {
+                                "cannot read the cargo-berth identity".to_owned()
+                            },
+                        };
+                        (
+                            context.administrative_directory().display().to_string(),
+                            reason,
+                        )
+                    },
+                    RegisteredWorktreeLocation::Unavailable => (
+                        git::registration_directory(common, root).map_or_else(
+                            || "unknown Git directory".to_owned(),
+                            |path| path.display().to_string(),
+                        ),
+                        "cannot read the cargo-berth identity".to_owned(),
+                    ),
+                };
+                Some(format!(
+                    "{directory} (worktree {}): {reason}.",
+                    root.display()
+                ))
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     /// Enumerate enrollment candidates from the same registry observation.
@@ -292,25 +380,27 @@ impl WorktreeRegistry {
         observation(WorktreeLiveness::Orphaned, WorktreeHead::Unavailable)
     }
 
-    /// Check whether a different worktree identity now owns the same Git registration.
-    pub(crate) fn proves_holder_registration_replaced(
+    /// Find a different checkout at the recorded holder path.
+    pub(crate) fn replacement_at_holder_path(
         &self,
         common_git_directory: &Path,
         reservation: &Reservation,
-    ) -> bool {
-        self.registrations.iter().any(|registration| {
-            registration.root == reservation.worktree_root().as_ref()
-                && matches!(
-                    &registration.location,
-                    RegisteredWorktreeLocation::Discovered {
-                        context,
-                        identity: RegisteredWorktreeIdentity::Resolved(identity),
-                        backlink: RegisteredWorktreeBacklink::Matches,
-                    } if context.common_git_directory() == common_git_directory
-                        && context.administrative_locator() == reservation.worktree_locator()
-                        && *identity != reservation.actor().worktree
-                )
-        })
+    ) -> Option<(WorktreeId, &WorktreeContext)> {
+        self.registrations
+            .iter()
+            .find_map(|registration| match &registration.location {
+                RegisteredWorktreeLocation::Discovered {
+                    context,
+                    identity: RegisteredWorktreeIdentity::Resolved(identity),
+                    backlink: RegisteredWorktreeBacklink::Matches,
+                } if registration.root == reservation.worktree_root().as_ref()
+                    && context.common_git_directory() == common_git_directory
+                    && *identity != reservation.actor().worktree =>
+                {
+                    Some((*identity, context))
+                },
+                _ => None,
+            })
     }
 
     /// Discover contexts whose administrative directories are eligible for marker sweeping.
@@ -382,7 +472,7 @@ impl WorktreeRegistry {
         }
     }
 
-    fn parse(porcelain: &[u8]) -> Result<Self, WorktreeRegistryError> {
+    fn parse(repository_root: &Path, porcelain: &[u8]) -> Result<Self, WorktreeRegistryError> {
         let mut registrations = Vec::new();
         let mut fields = porcelain.split(|byte| *byte == b'\0');
         while let Some(root_field) = fields.next() {
@@ -391,13 +481,15 @@ impl WorktreeRegistry {
             }
             let root = root_field
                 .strip_prefix(WORKTREE_FIELD_PREFIX.as_bytes())
-                .ok_or(WorktreeRegistryError::MissingRoot)?;
+                .ok_or_else(|| WorktreeRegistryError::MissingRoot(repository_root.to_path_buf()))?;
             #[cfg(unix)]
             let root = PathBuf::from(OsStr::from_bytes(root));
             #[cfg(not(unix))]
             let root = String::from_utf8(root.to_vec())
                 .map(PathBuf::from)
-                .map_err(WorktreeRegistryError::InvalidPathEncoding)?;
+                .map_err(|error| {
+                    WorktreeRegistryError::InvalidPathEncoding(repository_root.to_owned(), error)
+                })?;
             let mut state = WorktreeRegistrationState::Available;
             let mut head = WorktreeHead::Unavailable;
             let mut attachment = WorktreeBranchAttachment::Unreported;
@@ -406,13 +498,15 @@ impl WorktreeRegistry {
                     break;
                 }
                 if let Some(head_field) = field.strip_prefix(HEAD_FIELD_PREFIX.as_bytes()) {
-                    let head_text = std::str::from_utf8(head_field)
-                        .map_err(WorktreeRegistryError::InvalidHeadEncoding)?;
-                    head = WorktreeHead::Resolved(
-                        head_text
-                            .parse()
-                            .map_err(WorktreeRegistryError::InvalidHead)?,
-                    );
+                    let head_text = std::str::from_utf8(head_field).map_err(|error| {
+                        WorktreeRegistryError::InvalidHeadEncoding(
+                            repository_root.to_owned(),
+                            error,
+                        )
+                    })?;
+                    head = WorktreeHead::Resolved(head_text.parse().map_err(|error| {
+                        WorktreeRegistryError::InvalidHead(repository_root.to_owned(), error)
+                    })?);
                 } else if let Some(branch) = field.strip_prefix(BRANCH_FIELD_PREFIX.as_bytes()) {
                     attachment = std::str::from_utf8(branch)
                         .ok()
@@ -483,26 +577,30 @@ pub(crate) enum WorktreeRegistryError {
     /// Git could not list registered worktrees.
     Git(GitError),
     /// The isolated registry observer stopped before returning a result.
-    ObservationWorkerPanicked,
+    ObservationWorkerPanicked(PathBuf),
     /// A readable registered root produced an invalid administrative context.
     InvalidRegisteredWorktreeContext { root: PathBuf, error: LedgerError },
     /// One porcelain record did not begin with its required worktree root.
-    MissingRoot,
+    MissingRoot(PathBuf),
     /// A porcelain HEAD field was not UTF-8.
-    InvalidHeadEncoding(Utf8Error),
+    InvalidHeadEncoding(PathBuf, Utf8Error),
     /// A porcelain HEAD field was not a full git object id.
-    InvalidHead(InvalidGitObjectId),
+    InvalidHead(PathBuf, InvalidGitObjectId),
     /// A non-Unix platform could not decode git's worktree root representation.
     #[cfg(not(unix))]
-    InvalidPathEncoding(FromUtf8Error),
+    InvalidPathEncoding(PathBuf, FromUtf8Error),
 }
 
 impl Display for WorktreeRegistryError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Git(error) => error.fmt(formatter),
-            Self::ObservationWorkerPanicked => {
-                formatter.write_str("the worktree registry observer stopped unexpectedly")
+            Self::ObservationWorkerPanicked(root) => {
+                write!(
+                    formatter,
+                    "the worktree registry observer stopped unexpectedly in {}",
+                    root.display()
+                )
             },
             Self::InvalidRegisteredWorktreeContext { root, error } => {
                 write!(
@@ -511,20 +609,29 @@ impl Display for WorktreeRegistryError {
                     root.display()
                 )
             },
-            Self::MissingRoot => {
-                formatter.write_str("git worktree porcelain omitted a worktree root")
-            },
-            Self::InvalidHeadEncoding(error) => {
+            Self::MissingRoot(root) => {
                 write!(
                     formatter,
-                    "git worktree porcelain returned a non-UTF-8 HEAD: {error}"
+                    "the worktree registry lacks a worktree root in {}",
+                    root.display()
                 )
             },
-            Self::InvalidHead(error) => error.fmt(formatter),
+            Self::InvalidHeadEncoding(root, error) => write!(
+                formatter,
+                "the worktree registry at {} returned a non-UTF-8 HEAD: {error}",
+                root.display()
+            ),
+            Self::InvalidHead(root, error) => write!(
+                formatter,
+                "the worktree registry at {} returned an invalid HEAD: {error}",
+                root.display()
+            ),
             #[cfg(not(unix))]
-            Self::InvalidPathEncoding(error) => {
-                write!(formatter, "git returned an invalid worktree path: {error}")
-            },
+            Self::InvalidPathEncoding(root, error) => write!(
+                formatter,
+                "the worktree registry at {} returned an invalid worktree path: {error}",
+                root.display()
+            ),
         }
     }
 }
@@ -548,9 +655,49 @@ mod tests {
     use tempfile::tempdir;
 
     use super::RegisteredWorktreeLocation;
+    use super::WorktreeRegistry;
+    use super::WorktreeRegistryError;
     use super::registered_worktree_location;
     use crate::ids::WorktreeKind;
     use crate::ledger::WorktreeContext;
+
+    #[test]
+    fn registry_failures_name_the_repository() {
+        let root = Path::new("/recorded/repository");
+        let bytes = u8::MAX.to_ne_bytes();
+        let cause = std::str::from_utf8(&bytes).expect_err("invalid HEAD");
+        for (field, expected) in [
+            (bytes.as_slice(), format!("the worktree registry at /recorded/repository returned a non-UTF-8 HEAD: {cause}")),
+            (b"bad".as_slice(), "the worktree registry at /recorded/repository returned an invalid HEAD: invalid lowercase full git object identifier: bad".to_owned())
+        ] {
+            let record = [b"worktree /repo\0HEAD ".as_slice(), field].concat();
+            assert_eq!(
+                WorktreeRegistry::parse(root, &record).err().map(|error| error.to_string()),
+                Some(expected)
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let cause = String::from_utf8(bytes.to_vec()).expect_err("invalid path");
+            assert_eq!(
+                WorktreeRegistry::parse(root, b"worktree \xff")
+                    .err()
+                    .map(|error| error.to_string()),
+                Some(format!(
+                    "the worktree registry at /recorded/repository returned an invalid worktree path: {cause}"
+                ))
+            );
+        }
+        let result = WorktreeRegistry::parse(root, b"HEAD unknown\0");
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+            Some("the worktree registry lacks a worktree root in /recorded/repository"),
+        );
+        assert_eq!(
+            WorktreeRegistryError::ObservationWorkerPanicked(root.to_path_buf()).to_string(),
+            "the worktree registry observer stopped unexpectedly in /recorded/repository",
+        );
+    }
 
     #[test]
     fn registered_separate_git_directory_main_worktree_is_readable_as_main() {

@@ -118,7 +118,7 @@ pub(crate) fn execute(
         Err(error) => {
             return BoardDisplayOutcome::FactsUnavailable(OutputEnvelope::ledger_unreadable(
                 CommandVerb::Board,
-                &error.to_string(),
+                &error,
             ));
         },
     };
@@ -144,7 +144,7 @@ pub(crate) fn execute(
             execute_complete_board(&invocation_directory, &report, output_format)
         },
         BoardOutputSelection::ReservationLifecycleFor(reservation_id) => {
-            execute_reservation_lifecycle(&report, reservation_id)
+            execute_reservation_lifecycle(&invocation_directory, &report, reservation_id)
         },
     };
     match outcome {
@@ -184,7 +184,7 @@ fn execute_complete_board(
         Err(error) => {
             return BoardDisplayOutcome::FactsUnavailable(OutputEnvelope::ledger_unreadable(
                 CommandVerb::Board,
-                &error.to_string(),
+                &error,
             ));
         },
     };
@@ -238,6 +238,7 @@ fn execute_complete_board(
                                 board,
                                 &alert_routing,
                                 rendering,
+                                invocation_directory,
                                 &failure.to_string(),
                             ),
                         )
@@ -245,6 +246,7 @@ fn execute_complete_board(
                     Err(BoardTerminalViewRunFailure::AfterOpening(failure)) => {
                         BoardDisplayOutcome::TerminalFailedAfterOpening(
                             OutputEnvelope::terminal_view_failed_after_board_opened(
+                                invocation_directory,
                                 &failure.to_string(),
                             )
                             .with_retention_maintenance(&source.maintenance.pending)
@@ -258,6 +260,7 @@ fn execute_complete_board(
 }
 
 fn execute_reservation_lifecycle(
+    invocation_directory: &Path,
     report: &ReconciliationReport,
     reservation_id: ReservationId,
 ) -> BoardDisplayOutcome {
@@ -274,7 +277,7 @@ fn execute_reservation_lifecycle(
         ),
         Err(error) => BoardDisplayOutcome::FactsUnavailable(OutputEnvelope::ledger_unreadable(
             CommandVerb::Board,
-            &error.to_string(),
+            &error.at(invocation_directory),
         )),
     }
 }
@@ -356,7 +359,7 @@ mod tests {
         else {
             return Err("expected refusal".into());
         };
-        let deferred = RetentionMaintenance::Deferred(lock);
+        let deferred = RetentionMaintenance::defer_retention(lock);
         let mut terminal = TerminalMaintenance {
             pending: RetentionMaintenance::Completed,
         };

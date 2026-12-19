@@ -28,7 +28,6 @@ use super::writes::PhaseCommitOrigin;
 use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
 use crate::git;
-use crate::git::IncursionPathLogInvocation;
 use crate::git::LocalTargetUpstream;
 use crate::ids::CommitterTime;
 use crate::ids::GitObjectId;
@@ -118,7 +117,11 @@ fn record_released_sibling_checkpoints(
             repository_root,
             std::slice::from_ref(sibling.phase_start_head().as_ref()),
             tip.as_ref(),
-        )?;
+        )
+        .map_err(DriftFingerprintError::query_at(
+            "read commit history",
+            repository_root,
+        ))?;
         for anchor in anchors.values_mut() {
             anchor.released_checkpoints.extend(
                 interval
@@ -625,6 +628,22 @@ fn committed_incursion_paths(
         .collect()
 }
 
+fn attribution_anchor_ids(subjects: &IncursionAttributionSubjects) -> Vec<GitObjectId> {
+    let mut subject_anchor_ids = subjects
+        .anchors
+        .iter()
+        .map(|anchor| anchor.object_id.clone())
+        .collect::<Vec<_>>();
+    for anchor in subjects.covers.holders.values() {
+        if let CoveredBranchAnchor::Resolved(tip) = anchor
+            && !subject_anchor_ids.contains(tip)
+        {
+            subject_anchor_ids.push(tip.clone());
+        }
+    }
+    subject_anchor_ids
+}
+
 fn attribution_batch(
     repository_root: &Path,
     subjects: &IncursionAttributionSubjects,
@@ -656,38 +675,33 @@ fn attribution_batch(
             covered_integration: CoveredIntegrationHistory::default(),
         });
     }
-    let mut subject_anchor_ids = subjects
-        .anchors
-        .iter()
-        .map(|anchor| anchor.object_id.clone())
-        .collect::<Vec<_>>();
-    for anchor in subjects.covers.holders.values() {
-        if let CoveredBranchAnchor::Resolved(tip) = anchor
-            && !subject_anchor_ids.contains(tip)
-        {
-            subject_anchor_ids.push(tip.clone());
-        }
-    }
+    let subject_anchor_ids = attribution_anchor_ids(subjects);
     let (commits, range_commits_by_anchor) = thread::scope(|scope| {
         let path_log_worker = scope.spawn(|| {
-            let path_log_invocation: IncursionPathLogInvocation =
-                git::incursion_path_log(repository_root, &subjects.target, &subjects.paths);
-            let path_log = git_output::completed_git_output(
-                path_log_invocation.output_availability,
-                &path_log_invocation.arguments,
-            )?;
-            git_output::parse_incursion_path_log(&path_log.stdout)
+            let path_log = git_output::completed_git_output(git::incursion_path_log(
+                repository_root,
+                &subjects.target,
+                &subjects.paths,
+            ))?;
+            git_output::parse_incursion_path_log(&path_log.output.stdout)
+                .map_err(|error| error.output_at(&path_log.source))
         });
         let commit_graph_worker = scope.spawn(|| {
             git::incursion_range_commits(repository_root, &subject_anchor_ids, &subjects.target)
+                .map_err(DriftFingerprintError::query_at(
+                    "read commit history",
+                    repository_root,
+                ))
         });
         let commits = path_log_worker.join().map_err(|_| {
             DriftFingerprintError::IncursionAttributionWorkerPanicked {
+                root:     repository_root.to_owned(),
                 activity: IncursionAttributionActivity::PathLog,
             }
         })??;
         let range_commits_by_anchor = commit_graph_worker.join().map_err(|_| {
             DriftFingerprintError::IncursionAttributionWorkerPanicked {
+                root:     repository_root.to_owned(),
                 activity: IncursionAttributionActivity::CommitGraph,
             }
         })??;

@@ -3,6 +3,7 @@ use std::io;
 use std::io::Stdout;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -30,6 +31,8 @@ use tui_pane::PERF_LOG_TARGET;
 use super::event_loop;
 use super::tree_state;
 use crate::config;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+use crate::constants::GNU_MALLOC_ARENA_LIMIT;
 use crate::http::HttpClient;
 use crate::project::AbsolutePath;
 use crate::project::WorkspaceMetadataStore;
@@ -160,7 +163,27 @@ fn report_fatal(message: &str) {
     eprintln!("cargo-port: {message}");
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(
+    unsafe_code,
+    reason = "GNU libc arena policy runs before worker threads"
+)]
+fn limit_allocator_arenas() {
+    // SAFETY: `mallopt` takes integer arguments. `run` calls it before it starts worker threads.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, GNU_MALLOC_ARENA_LIMIT) };
+}
+
+fn init_perf_log() -> PathBuf {
+    let perf_log_path = std::env::temp_dir().join(PERF_LOG_FILE);
+    let previous_perf_log_path = std::env::temp_dir().join(PREVIOUS_PERF_LOG_FILE);
+    tui_pane::init_perf_log(&perf_log_path, &previous_perf_log_path);
+    perf_log_path
+}
+
 pub fn run() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    limit_allocator_arenas();
+
     let startup_settings = match settings::load_cargo_port_settings_for_startup() {
         Ok(settings) => settings,
         Err(err) => {
@@ -170,9 +193,7 @@ pub fn run() -> ExitCode {
     };
     let cargo_port_config = startup_settings.cargo_port_config.clone();
     config::set_active_config(&cargo_port_config);
-    let perf_log_path = std::env::temp_dir().join(PERF_LOG_FILE);
-    let previous_perf_log_path = std::env::temp_dir().join(PREVIOUS_PERF_LOG_FILE);
-    tui_pane::init_perf_log(&perf_log_path, &previous_perf_log_path);
+    let perf_log_path = init_perf_log();
 
     let Ok(rt) = tokio::runtime::Runtime::new() else {
         report_fatal("failed to create async runtime");

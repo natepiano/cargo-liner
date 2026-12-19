@@ -1,19 +1,13 @@
 //! Named values owned by flat top-level modules.
 
+// gate timings
+pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
+
 // `OVERLAP_WHY_ARGUMENT`, `OVERLAP_WHY_ARGUMENT_ID` and `OVERLAP_WHY_VALUE_NAME` name claim-overlap
 // arguments.
 pub(crate) const OVERLAP_WHY_ARGUMENT: &str = "overlap-why";
 pub(crate) const OVERLAP_WHY_ARGUMENT_ID: &str = "overlap_why";
 pub(crate) const OVERLAP_WHY_VALUE_NAME: &str = "REASON";
-
-// `MERGE_EXTENT_TRUNK_UNAVAILABLE` and `MERGE_EXTENT_WORKTREE_UNAVAILABLE` explain merge-extent
-// failures.
-/// A missing integration target cannot prove that a branch's merge surface is empty.
-pub(crate) const MERGE_EXTENT_TRUNK_UNAVAILABLE: &str =
-    "cannot derive merge extent: integration target is unavailable";
-/// Failed holder validation preserves the prior surface instead of observing a recycled path.
-pub(crate) const MERGE_EXTENT_WORKTREE_UNAVAILABLE: &str =
-    "cannot derive merge extent: holder worktree is unavailable";
 
 // orphan retirement
 /// The explanation `OrphanRetirementReason::derived` records when reconciliation, rather than the
@@ -27,3 +21,9 @@ pub(crate) const DERIVED_ORPHAN_RETIREMENT_REASON: &str = "berth retired this or
 /// Summary shared by all renderers of deferred retention maintenance.
 pub(crate) const RETENTION_MAINTENANCE_DEFERRED_SUMMARY: &str =
     "Retention-ref maintenance deferred.";
+
+// refusal recovery
+pub(crate) const LIST_RESERVATIONS: &str = "Run `cargo-berth board --json` to list reservations.";
+pub(crate) const REVIEW_JOURNAL: &str = "Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.";
+pub(crate) const REVIEW_ORDER: &str =
+    "Run `cargo-berth board --json` to inspect the reservations and their order.";

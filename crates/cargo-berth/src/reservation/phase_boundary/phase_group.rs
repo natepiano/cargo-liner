@@ -1,4 +1,4 @@
-//! Scope ownership for claims with the same base session.
+//! Scope ownership for claims with the same unit part.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -7,7 +7,6 @@ use super::checkpoint;
 use crate::git;
 use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRefusal;
-use crate::git::Reachability;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::JournalEvent;
@@ -20,7 +19,7 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::HarnessSessionId;
 
-/// Claims in one worktree with the same base session.
+/// Claims in one worktree with the same unit part.
 pub(super) struct PhaseGroup<'claim> {
     pub(super) reservation: &'claim Reservation,
     members:                Vec<&'claim Reservation>,
@@ -36,11 +35,9 @@ pub(super) struct PhaseCheckpointRange<'commit> {
 
 /// Which paths the checkpoint must prove.
 #[derive(Clone, Copy)]
-pub(super) enum CheckpointScopeProof<'history> {
+pub(super) enum CheckpointScopeProof {
     ExcludeEarlierWork,
-    RequireOwnership {
-        landed: &'history [&'history GitObjectId],
-    },
+    RequireOwnership,
 }
 
 impl<'claim> PhaseGroup<'claim> {
@@ -61,21 +58,33 @@ impl<'claim> PhaseGroup<'claim> {
         if checkout_claims.is_empty() {
             return group;
         }
-        let selections = coordination_events
+        let worktree_events = coordination_events
             .iter()
             .rev()
-            .filter(|event| event.actor.worktree == reservation.actor().worktree)
-            .filter_map(reservation_session);
+            .filter(|event| event.actor.worktree == reservation.actor().worktree);
+        let claimed_units: HashMap<_, _> = worktree_events
+            .clone()
+            .filter(|event| matches!(event.operation, JournalOperation::Claim { .. }))
+            .filter_map(reservation_session)
+            .map(|(id, session)| (id, session::unit_part(session.as_str())))
+            .collect();
+        let selections = worktree_events.filter_map(reservation_session);
         let Some(session) = selections
             .clone()
             .find_map(|(id, session)| (id == reservation.id()).then_some(session))
         else {
             return group;
         };
-        let base = session::phase_session_base(session.as_str());
+        let units = [
+            Some(session::unit_part(session.as_str())),
+            claimed_units.get(&reservation.id()).copied(),
+        ];
         for (reservation_id, claim_session) in selections {
+            let selected_unit = session::unit_part(claim_session.as_str());
+            let claimed_unit = claimed_units.get(&reservation_id).copied();
             if let Some(claim) = checkout_claims.remove(&reservation_id)
-                && session::phase_session_base(claim_session.as_str()) == base
+                && (units.contains(&Some(selected_unit))
+                    || claimed_unit.is_some_and(|unit| units.contains(&Some(unit))))
             {
                 group.members.push(claim);
                 // Activity can resume an earlier active claim in the same session.
@@ -118,23 +127,18 @@ impl<'claim> PhaseGroup<'claim> {
         &self,
         repository_root: &Path,
         range: PhaseCheckpointRange<'_>,
-        proof: CheckpointScopeProof<'_>,
+        proof: CheckpointScopeProof,
+        landed: &[&GitObjectId],
         path_case: PathCase,
         protecting_claim: impl Fn(&ReservationScope) -> Option<ReservationId>,
     ) -> Result<(), CheckpointRefusal> {
         if range.start == range.tip {
             return Ok(());
         }
-        match git::reachability(repository_root, range.start, range.tip) {
-            Ok(Reachability::Ancestor) => {},
-            Ok(Reachability::NotAncestor | Reachability::ObjectUnknown) | Err(_) => {
-                return Err(CheckpointRefusal::UnavailableEvidence);
-            },
-        }
+        git::require_checkpoint_ancestry(repository_root, range.start, range.tip)?;
         let assess = |path: &[u8]| {
-            let scope =
-                checkpoint::file_scope(path).ok_or(CheckpointRefusal::UnavailableEvidence)?;
-            if matches!(proof, CheckpointScopeProof::RequireOwnership { .. })
+            let scope = checkpoint::file_scope(path)?;
+            if matches!(proof, CheckpointScopeProof::RequireOwnership)
                 && !self.owns_scope(&scope, path_case)
             {
                 return Ok(CheckpointPathOwnership::OutsideGroup(scope.path));
@@ -153,24 +157,8 @@ impl<'claim> PhaseGroup<'claim> {
                 None => CheckpointPathOwnership::Owned,
             })
         };
-        match proof {
-            CheckpointScopeProof::ExcludeEarlierWork => {
-                CheckpointPathOwnership::prove_commit_diffs(
-                    repository_root,
-                    range.start,
-                    range.tip,
-                    std::convert::identity,
-                    assess,
-                )
-            },
-            CheckpointScopeProof::RequireOwnership { landed } => git::unlanded_commit_paths_fit(
-                repository_root,
-                range.start,
-                range.tip,
-                landed,
-                assess,
-            ),
-        }
+        // A trunk merge can import paths that an earlier claim protects.
+        git::unlanded_commit_paths_fit(repository_root, range.start, range.tip, landed, assess)
     }
 }
 
@@ -184,5 +172,75 @@ fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessS
             session_id,
         } => Some((*reservation_id, session_id)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use serde_json::Error as JsonError;
+    use serde_json::json;
+
+    use super::PhaseGroup;
+    use crate::ledger::JournalEvent;
+    use crate::reservation::RetainedReservationSet;
+
+    #[test]
+    fn groups_claims_by_unit_part_in_one_worktree() -> Result<(), Box<dyn Error>> {
+        let first = "editor.tools.2026-12-14.12:13:07";
+        for (second, grouped) in [
+            ("editor.tools.2026-12-14.12:13:08", true),
+            ("harness-id.phase-one", false),
+            ("builder.tools.2026-12-14.12:13:08", false),
+        ] {
+            let events = [
+                claim_event("01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b", first, "a.rs", 1)?,
+                claim_event("01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c", second, "b.rs", 2)?,
+            ];
+            let reservations = RetainedReservationSet::replay(&events)?;
+            for reservation in reservations.iter() {
+                let group = PhaseGroup::from_claims(&reservations, reservation, &events);
+                assert_eq!(
+                    group.members.len(),
+                    usize::from(grouped),
+                    "{first}, {second}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn claim_event(
+        id: &str,
+        name: &str,
+        path: &str,
+        generation: u64,
+    ) -> Result<JournalEvent, JsonError> {
+        let head = "1111111111111111111111111111111111111111";
+        serde_json::from_value(json!({
+            "schema_version": 2,
+            "event_id": id,
+            "actor": {
+                "repository": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d",
+                "worktree": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e",
+                "run": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f"
+            },
+            "at": "2026-12-14T12:13:08.000Z",
+            "projection_generation": generation,
+            "resolved_session": {"status": "available", "session_id": name},
+            "op": "claim",
+            "reservation_id": id,
+            "scopes": [{"path": path, "kind": "file"}],
+            "source": {"kind": "explicit"},
+            "purpose": {"kind": "not_provided_by_caller"},
+            "trunk_at_claim": head,
+            "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/unit", "head": head},
+            "phase_start_head": head,
+            "worktree_root": "/repo",
+            "worktree_administrative_locator": ".",
+            "authorization": {"kind": "no_conflict"},
+            "coordination_identity_provenance": "presented"
+        }))
     }
 }

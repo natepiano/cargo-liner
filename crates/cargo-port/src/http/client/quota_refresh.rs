@@ -67,36 +67,16 @@ mod tests {
     use std::io::Read;
     use std::io::Write as _;
     use std::net::TcpListener;
-    use std::sync::Arc;
-    use std::sync::Mutex;
     use std::thread;
 
     use serde_json::json;
-    use tokio::runtime::Handle;
 
     use super::HttpClient;
-    use crate::http::client::GithubViewerIdentity;
-    use crate::http::client::connection;
-    use crate::http::client::connection::ProxyPolicy;
+    use crate::config::HttpConfig;
     use crate::http::github_auth::GithubAuth;
     use crate::http::rate_limit::GitHubRateLimit;
     use crate::http::rate_limit::RateLimitQuota;
     use crate::test_support;
-
-    fn test_client(handle: &Handle) -> HttpClient {
-        HttpClient {
-            client:              connection::build_client(
-                ProxyPolicy::Disabled,
-                &crate::config::HttpConfig::default(),
-            )
-            .expect("build http client"),
-            github_auth:         GithubAuth::Unauthenticated,
-            github_viewer_login: Arc::new(Mutex::new(GithubViewerIdentity::Unresolved)),
-            github_quota_state:  Arc::default(),
-            handle:              handle.clone(),
-            retry_timeout:       crate::config::HttpConfig::default().retry(),
-        }
-    }
 
     #[test]
     fn quota_refresh_keeps_cached_buckets_when_replies_omit_them() {
@@ -141,7 +121,11 @@ mod tests {
             }
         });
         let runtime = test_support::test_runtime();
-        let mut client = test_client(runtime.handle());
+        let mut client = HttpClient::new_without_github_auth_with_config_for_test(
+            runtime.handle().clone(),
+            &HttpConfig::default(),
+        )
+        .expect("build http client");
         client.github_auth = GithubAuth::Authenticated("quota-test".to_string());
         let url = format!("http://{addr}/rate_limit");
         let mut snapshots = Vec::new();

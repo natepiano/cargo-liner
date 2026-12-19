@@ -35,16 +35,9 @@ pub(crate) enum CachedCodeIdentity {
 
 impl FactCache {
     pub(crate) fn lookup_code_identity(&mut self, blob: &str) -> CachedCodeIdentity {
-        let Self::Open(store) = self else {
-            return CachedCodeIdentity::Unavailable;
-        };
-        match store.lookup_code_identity(blob) {
-            Ok(found) => found,
-            Err(reason) => {
-                *self = Self::Unavailable(reason);
-                CachedCodeIdentity::Unavailable
-            },
-        }
+        self.lookup(CachedCodeIdentity::Unavailable, |store| {
+            store.lookup_code_identity(blob)
+        })
     }
 
     pub(crate) fn store_code_identities(&mut self, identities: &HashMap<String, BlobCodeIdentity>) {
@@ -61,7 +54,6 @@ impl FactStore {
         if matches!(self.tables.identities, StoreTable::Absent) {
             return Ok(CachedCodeIdentity::Missing);
         }
-        self.access.verify()?;
         let identity = self
             .database
             .prepare_cached(SELECT_CODE_IDENTITY)?
@@ -69,7 +61,6 @@ impl FactStore {
                 row.get::<_, String>(0)
             })
             .optional()?;
-        self.access.verify()?;
         Ok(match identity {
             Some(identity) => CachedCodeIdentity::Found(serde_json::from_str(&identity)?),
             None => CachedCodeIdentity::Missing,

@@ -462,3 +462,57 @@ fn joined(paths: BTreeSet<String>) -> String { paths.into_iter().collect::<Vec<_
 fn footprint_error(message: &str) -> QueueError {
     FindingSourceFailure::History(message.to_owned()).into()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::overlap;
+    use crate::next::constants::WORKSPACE_BUILD_INPUTS;
+    use crate::queue::request::QueueError;
+
+    const SOURCE: &str = "crates/alpha/src/lib.rs";
+    const DESTINATION: &str = "crates/alpha/src/moved.rs";
+    const DOCUMENT: &str = "docs/style/names.md";
+
+    #[test]
+    fn checkpoint_build_inputs_and_rename_paths_block_in_both_directions() -> Result<(), QueueError>
+    {
+        let crates = ["crates/alpha".to_owned(), "crates/beta".to_owned()];
+        let endpoints = HashSet::from([SOURCE.to_owned(), DESTINATION.to_owned()]);
+        let blocked = [
+            SOURCE,
+            DESTINATION,
+            "crates/alpha/Cargo.toml",
+            "crates/alpha/build.rs",
+        ];
+        for path in blocked
+            .into_iter()
+            .chain(WORKSPACE_BUILD_INPUTS.iter().copied())
+        {
+            let files = HashSet::from([path.to_owned()]);
+            assert!(
+                overlap(&endpoints, &files, &crates)?.contains(path),
+                "{path}"
+            );
+            assert!(
+                overlap(&files, &endpoints, &crates)?.contains(path),
+                "{path}"
+            );
+        }
+        for path in [
+            "crates/alpha/src/other.rs",
+            "crates/beta/src/lib.rs",
+            DOCUMENT,
+        ] {
+            let files = HashSet::from([path.to_owned()]);
+            assert!(overlap(&endpoints, &files, &crates)?.is_empty(), "{path}");
+            assert!(overlap(&files, &endpoints, &crates)?.is_empty(), "{path}");
+        }
+        let document = HashSet::from([DOCUMENT.to_owned()]);
+        assert!(overlap(&document, &document, &crates)?.contains(DOCUMENT));
+        let unknown = HashSet::from(["unknown/file.rs".to_owned()]);
+        assert!(overlap(&endpoints, &unknown, &crates).is_err());
+        Ok(())
+    }
+}

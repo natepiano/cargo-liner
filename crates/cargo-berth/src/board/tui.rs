@@ -1513,15 +1513,19 @@ mod tests {
         let mut source = ScriptedModelSource::new(fixture.model()?);
         source
             .models
-            .push_front(Err(BoardRefreshFailure::LedgerRead(LedgerError::Io(
-                io::Error::other("cannot read repository"),
+            .push_front(Err(BoardRefreshFailure::LedgerRead(LedgerError::io(
+                "read the journal",
+                std::path::Path::new("/repo/journal.ndjson"),
+                io::Error::other("permission denied"),
             ))));
         application.refresh(&mut source);
         assert_eq!(application.journal_position, initial.journal_position());
         let screen = rendered_application(&mut application)?;
         assert!(screen.contains("previous.rs"));
         assert!(!screen.contains("arrived.rs"));
-        assert!(screen.contains("Refresh failed: ledger I/O failed: cannot read repository"));
+        assert!(screen.contains(
+            "Refresh failed: Cannot read the journal at /repo/journal.ndjson: permission denied"
+        ));
         application.refresh(&mut source);
         assert_eq!(source.rebuilds, 2);
         assert_eq!(application.journal_position, source.position);
@@ -1625,12 +1629,14 @@ mod tests {
 
     #[test]
     fn refresh_failures_keep_their_source_and_name_missing_configuration() {
-        let failure = BoardRefreshFailure::LedgerRead(LedgerError::Io(io::Error::other(
-            "journal unavailable",
-        )));
+        let failure = BoardRefreshFailure::LedgerRead(LedgerError::io(
+            "read the journal",
+            std::path::Path::new("/repo/journal.ndjson"),
+            io::Error::other("journal unavailable"),
+        ));
         assert_eq!(
             failure.to_string(),
-            "ledger I/O failed: journal unavailable"
+            "Cannot read the journal at /repo/journal.ndjson: journal unavailable"
         );
         assert!(failure.source().is_some());
         let missing =
@@ -1842,7 +1848,7 @@ mod tests {
                 SessionReservationIdentity::new(run, first.reservation_id),
             ),
             (
-                "7393c2a2-b68d-4697-85a2-2146a7146aff.phase-2",
+                "director.2026-12-14.12:13:07",
                 SessionReservationIdentity::new(run, second.reservation_id),
             ),
         ]);
@@ -1854,8 +1860,12 @@ mod tests {
 
         let rendered = render_overview(&board.model()?)?;
         for (claim, path, session) in [
-            (first, "a.rs", "2146a7146aff.phase-1"),
-            (second, "b.rs", "2146a7146aff.phase-2"),
+            (
+                first,
+                "a.rs",
+                "7393c2a2-b68d-4697-85a2-2146a7146aff.phase-1",
+            ),
+            (second, "b.rs", "director.2026-12-14.12:13:07"),
         ] {
             let row = rendered
                 .lines()
@@ -1881,11 +1891,11 @@ mod tests {
         let run = reservations.reservation(claim.reservation_id)?.actor().run;
         let identities = BTreeMap::from([
             (
-                "7393c2a2-b68d-4697-85a2-2146a7146aff.phase-9",
+                "dir.2026-12-14.12:13:07",
                 SessionReservationIdentity::new(run, claim.reservation_id),
             ),
             (
-                "8393c2a2-b68d-4697-85a2-3146a7146aff.phase-9",
+                "dir.2026-12-14.12:13:08",
                 SessionReservationIdentity::new(run, claim.reservation_id),
             ),
         ]);
@@ -1898,9 +1908,9 @@ mod tests {
         let rendered = render_overview(&board.model()?)?;
         let row = rendered
             .lines()
-            .find(|line| line.contains("2146a7146aff.phase-9"))
-            .ok_or_else(|| io::Error::other("Overview should show the compact phase session"))?;
-        assert!(row.contains("3146a7146aff.phase-9"), "{row}");
+            .find(|line| line.contains("dir.2026-12-14.12:13:07"))
+            .ok_or_else(|| io::Error::other("Overview should show the complete name"))?;
+        assert!(row.contains("dir.2026-12-14.12:13:08"), "{row}");
         assert!(row.contains("src/phase.rs"), "{row}");
         assert!(row.ends_with('│'), "{row}");
         Ok(())

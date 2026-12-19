@@ -12,6 +12,7 @@
 //! when the registry has nothing that applies.
 
 mod accessors;
+mod backdrop;
 mod blend;
 mod constants;
 mod fallback;
@@ -51,6 +52,10 @@ pub use self::accessors::success_color;
 pub use self::accessors::text_default;
 pub use self::accessors::title_color;
 pub use self::accessors::warning_color;
+pub use self::backdrop::BackdropPolicy;
+pub use self::backdrop::FrameBackdrop;
+pub use self::backdrop::TerminalAppearance;
+pub use self::backdrop::resolve_frame_backdrop;
 pub(crate) use self::blend::BlendRounding;
 pub use self::blend::blend_color;
 pub(crate) use self::blend::blend_color_with_rounding;

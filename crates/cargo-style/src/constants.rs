@@ -57,6 +57,9 @@ pub(crate) const ITEMS: &[&str] = &[
 // import resolution
 pub(crate) const IMPORT_EXPANSION_LIMIT: usize = 32;
 
+/// Macro names that can hide a name from the rename proof.
+pub(crate) const NAME_MACROS: &[&str] = &["concat_idents", "include", "paste"];
+
 // ledger
 pub(crate) const LEDGER_SCHEMA_VERSIONS: [i64; 5] = [47, 51, 52, 53, 54];
 
@@ -143,25 +146,15 @@ pub(crate) const CREATE_CELLS: &str = "CREATE TABLE IF NOT EXISTS cell_summaries
     summary BLOB NOT NULL
 )";
 pub(crate) const CELL_TABLE: &str = "cell_summaries";
-pub(crate) const SELECT_CELLS: &str = "SELECT commits, summary FROM cell_summaries \
-     WHERE request = ?1 AND program_version = ?2 AND summary_key = ?3";
+pub(crate) const SELECT_CELLS: &str = "SELECT program_version = ?2 AND summary_key = ?3 AS current, \
+     CASE WHEN program_version = ?2 AND summary_key = ?3 THEN commits END, \
+     CASE WHEN program_version = ?2 AND summary_key = ?3 THEN summary END \
+     FROM cell_summaries WHERE request = ?1";
 pub(crate) const INSERT_CELLS: &str = "INSERT OR REPLACE INTO cell_summaries \
      (request, program_version, summary_key, commits, summary) VALUES (?1, ?2, ?3, ?4, ?5)";
 
-// One row for each unit, so that a new answer replaces the old one and the table stays small.
-pub(crate) const CREATE_ANSWERS: &str = "CREATE TABLE IF NOT EXISTS next_answers (
-    unit TEXT PRIMARY KEY,
-    program_version TEXT NOT NULL,
-    answer_key TEXT NOT NULL,
-    commits TEXT NOT NULL,
-    reads TEXT NOT NULL,
-    reply BLOB NOT NULL
-)";
-pub(crate) const ANSWER_TABLE: &str = "next_answers";
-pub(crate) const SELECT_ANSWER: &str = "SELECT commits, reads, reply FROM next_answers \
-     WHERE unit = ?1 AND program_version = ?2 AND answer_key = ?3";
-pub(crate) const INSERT_ANSWER: &str = "INSERT OR REPLACE INTO next_answers \
-     (unit, program_version, answer_key, commits, reads, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+/// Remove whole replies from stores that predate per-request selection.
+pub(crate) const DROP_OLD_ANSWERS: &str = "DROP TABLE IF EXISTS next_answers";
 
 // One row for each followed finding of a unit. A result is large, so the table keeps its rowid.
 pub(crate) const CREATE_MEMOS: &str = "CREATE TABLE IF NOT EXISTS follow_memos (
@@ -191,7 +184,6 @@ pub(crate) const INSERT_HISTORY: &str = "INSERT OR REPLACE INTO document_histori
      (document, program_version, refs, folders) VALUES (?1, ?2, ?3, ?4)";
 pub(crate) const SELECT_MEMO: &str = "SELECT memo_key, tip, reads, result FROM follow_memos \
      WHERE unit = ?1 AND program_version = ?2 AND finding_id = ?3";
-pub(crate) const SELECT_MEMO_IDS: &str = "SELECT finding_id FROM follow_memos WHERE unit = ?1";
 pub(crate) const DELETE_MEMO: &str = "DELETE FROM follow_memos WHERE unit = ?1 AND finding_id = ?2";
 pub(crate) const INSERT_MEMO: &str = "INSERT INTO follow_memos \
      (unit, finding_id, program_version, memo_key, tip, reads, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \

@@ -2,6 +2,18 @@
 
 use std::time::Duration;
 
+#[cfg(test)]
+use super::display::Output;
+
+/// A high-density output beginning at the desktop origin.
+#[cfg(test)]
+pub(super) const DISPLAY_TEST_OUTPUT: Output = Output {
+    origin:       (0.0, 0.0),
+    screen_index: 0,
+    size:         (3840, 2160),
+    scale:        2.0,
+};
+
 // `DESKTOP_RETRY_INTERVAL` configures connection recovery.
 /// Failed desktop services retry slowly without creating traffic on every capture tick.
 pub(super) const DESKTOP_RETRY_INTERVAL: Duration = Duration::from_secs(30);

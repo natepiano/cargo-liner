@@ -25,9 +25,6 @@ use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use cargo_berth_test_support::SECOND_RUN;
 
-#[path = "support/session_rebind.rs"]
-mod session_rebind;
-
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
 
@@ -1424,6 +1421,236 @@ fn new_space_named_write_can_run_the_holding_worktree_recovery() {
 }
 
 #[test]
+fn mismatch_names_the_session_key_and_the_work_start_command() {
+    let repository = initialized_repository();
+    let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing-check");
+    let session = "only-holder-key";
+    let reservation = reservation_id(&run_berth_with_session(
+        repository.path(),
+        &["claim", "held.rs", "--run", FIRST_RUN, "--json"],
+        session,
+    ));
+
+    let start_root = issuing_root
+        .canonicalize()
+        .expect("canonical issuing folder");
+    let work_start = format!(
+        "~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {}",
+        start_root.display()
+    );
+    let refused = run_edit_hook(&issuing_root, "held.rs", session);
+    let detail = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(2), "{detail}");
+    for expected in [
+        "session_worktree_mismatch",
+        &format!("Reservation {reservation} for coordination run"),
+        "Session key \"only-holder-key\" selects this reservation.",
+        &work_start,
+    ] {
+        assert!(detail.contains(expected), "{detail}");
+    }
+    assert!(!detail.contains("also selects"), "{detail}");
+    assert!(!detail.contains("clear-session"), "{detail}");
+    assert!(detail.trim_end().ends_with("No state changed."), "{detail}");
+}
+
+#[test]
+fn identity_refusal_output_has_no_manual_session_assignment() {
+    let repository = initialized_repository();
+    let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing");
+    let session = "reserved-work";
+    let claim = run_berth_with_session(repository.path(), &["claim", "held.rs", "--json"], session);
+    assert!(claim.status.success(), "{claim:?}");
+
+    for output in [
+        run_berth_with_session(&issuing_root, &["check", "held.rs", "--json"], session),
+        run_berth_with_session(&issuing_root, &["drift", "--full", "--json"], session),
+        run_edit_hook(&issuing_root, "held.rs", session),
+    ] {
+        assert!(!output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stdout.contains("phase_reservation.py claim")
+                || stderr.contains("phase_reservation.py claim"),
+            "{output:?}"
+        );
+        assert!(!stdout.contains(SESSION_ENVIRONMENT), "{stdout}");
+        assert!(!stderr.contains(SESSION_ENVIRONMENT), "{stderr}");
+    }
+}
+
+#[test]
+fn explicit_check_claim_and_drift_name_the_reservations_checkout() {
+    let repository = initialized_repository();
+    let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing-explicit");
+    let (_target_directory, target_root) = foreign_worktree(&repository, "target-explicit");
+    let target_root = target_root
+        .canonicalize()
+        .expect("canonical reservation folder");
+    let mapped_session = "mapped-work";
+    let target_session = "target-work";
+    let mapped = run_berth_with_session(
+        repository.path(),
+        &["claim", "file:mapped.rs", "--run", FIRST_RUN, "--json"],
+        mapped_session,
+    );
+    assert!(mapped.status.success(), "{mapped:?}");
+    let mapped_id = reservation_id(&mapped);
+    let claim = run_berth_with_session(
+        &target_root,
+        &["claim", "file:issued.rs", "--run", SECOND_RUN, "--json"],
+        target_session,
+    );
+    assert!(claim.status.success(), "{claim:?}");
+    let reservation = reservation_id(&claim);
+    let holder = repository.path().canonicalize().expect("canonical holder");
+    let issuer = issuing_root.canonicalize().expect("canonical issuer");
+    let holding_root = holder.display();
+    let issuing_folder = issuer.display();
+    let target_folder = target_root.display();
+    let commands: [&[&str]; 3] = [
+        &[
+            "check",
+            "--reservation",
+            &reservation,
+            "file:issued.rs",
+            "--json",
+        ],
+        &[
+            "claim",
+            "--reservation",
+            &reservation,
+            "file:more.rs",
+            "--json",
+        ],
+        &["drift", "--full", "--reservation", &reservation, "--json"],
+    ];
+    for arguments in commands {
+        let refused = run_berth_with_session(&issuing_root, arguments, mapped_session);
+        assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+        let envelope = json_output(&refused);
+        assert_coordination_identity_rejection(&envelope, "session_worktree_mismatch", &[]);
+        let facts = &envelope["payload"]["data"];
+        let holding_worktree_id = facts["holding_worktree_id"].as_str().expect("holder id");
+        let issuing_worktree_id = facts["issuing_worktree_id"].as_str().expect("issuer id");
+        assert_eq!(
+            envelope["message"],
+            format!(
+                "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {issuing_folder} ({issuing_worktree_id}). Session key {mapped_session:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {target_folder} for reservation {reservation}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. No state changed."
+            )
+        );
+        let retried = run_berth_with_session(&target_root, arguments, target_session);
+        assert!(retried.status.success(), "{retried:?}");
+    }
+
+    let unknown = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0ab0";
+    let refused = run_berth_with_session(
+        &issuing_root,
+        &[
+            "check",
+            "--reservation",
+            unknown,
+            "file:issued.rs",
+            "--json",
+        ],
+        mapped_session,
+    );
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    let envelope = json_output(&refused);
+    assert_coordination_identity_rejection(&envelope, "session_worktree_mismatch", &[]);
+    let facts = &envelope["payload"]["data"];
+    let holding_worktree_id = facts["holding_worktree_id"].as_str().expect("holder id");
+    let issuing_worktree_id = facts["issuing_worktree_id"].as_str().expect("issuer id");
+    assert_eq!(
+        envelope["message"],
+        format!(
+            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {issuing_folder} ({issuing_worktree_id}). Session key {mapped_session:?} selects this reservation. The original command names unknown reservation {unknown}. Run `cargo-berth board --json` to find an active reservation. No state changed."
+        )
+    );
+}
+
+#[test]
+fn mismatch_keeps_the_same_recovery_actions_when_two_keys_select_the_reservation() {
+    let repository = initialized_repository();
+    let root = repository
+        .path()
+        .canonicalize()
+        .expect("canonical holder folder");
+    let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing-check");
+    let issuing_root = issuing_root
+        .canonicalize()
+        .expect("canonical issuing folder");
+    let worker = "holder-worker";
+    let director = "holder-director";
+    let reservation = reservation_id(&run_berth_with_session(
+        &root,
+        &["claim", "held.rs", "--run", FIRST_RUN, "--json"],
+        worker,
+    ));
+    let issuing_reservation = reservation_id(&run_berth_with_session(
+        &issuing_root,
+        &["claim", "other.rs", "--run", SECOND_RUN, "--json"],
+        "issuing-owner",
+    ));
+    assert_ne!(reservation, issuing_reservation);
+    let arguments = ["check", "held.rs", "--json"];
+    let original = json_output(&run_berth_with_session(&issuing_root, &arguments, worker));
+    assert_coordination_identity_rejection(
+        &original,
+        "session_worktree_mismatch",
+        &["rerun_from_holding_worktree"],
+    );
+
+    let selection = run_berth_with_session(
+        &root,
+        &["check", "--reservation", &reservation, "held.rs", "--json"],
+        director,
+    );
+    assert!(selection.status.success(), "{:#}", json_output(&selection));
+
+    let mismatch = json_output(&run_berth_with_session(&issuing_root, &arguments, worker));
+    let facts = &mismatch["payload"]["data"];
+    assert_eq!(
+        facts["recovery_actions"],
+        original["payload"]["data"]["recovery_actions"],
+    );
+    let message = mismatch["message"].as_str().expect("read the refusal");
+    assert_eq!(
+        refusal_detail(&mismatch),
+        format!("COORDINATION IDENTITY: session_worktree_mismatch. {message}")
+    );
+    let holding_worktree_id = facts["holding_worktree_id"].as_str().expect("holder id");
+    let issuing_worktree_id = facts["issuing_worktree_id"].as_str().expect("issuer id");
+    let holding_folder = root.display();
+    let issuing_folder = issuing_root.display();
+    assert_eq!(
+        message,
+        format!(
+            "Reservation {reservation} for coordination run {FIRST_RUN} is active in {holding_folder} ({holding_worktree_id}). This command ran in {issuing_folder} ({issuing_worktree_id}). Session key {worker:?} selects this reservation. Session key {director:?} also selects this reservation. To continue the mapped work, run `cd {holding_folder} && {BERTH_EXECUTABLE} check --json --path held.rs`. For work in the issuing folder, start it with `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo {issuing_folder}`. Run the command from the session for that work. No state changed."
+        )
+    );
+    assert_eq!(facts["reservation_id"], reservation.as_str());
+
+    let rerun = &facts["recovery_actions"][0];
+    assert_eq!(rerun["cwd"].as_str(), root.to_str());
+    let argv: Vec<String> = serde_json::from_value(rerun["argv"].clone()).expect("read rerun argv");
+    let result = berth_command(&argv[0])
+        .args(&argv[1..])
+        .current_dir(rerun["cwd"].as_str().expect("read the holder folder"))
+        .env_remove(RUN_ENVIRONMENT)
+        .env(SESSION_ENVIRONMENT, worker)
+        .output()
+        .expect("execute the rerun from the holder folder");
+    let rerun_result = json_output(&result);
+    assert!(result.status.success(), "{rerun_result:#}");
+    assert_eq!(
+        rerun_result["payload"]["data"]["acquisition"]["reservation_id"],
+        reservation
+    );
+}
+
+#[test]
 fn named_check_binds_the_session_and_edit_hooks_choose_the_path_owner() {
     let repository = initialized_repository();
     let root = repository.path();
@@ -2089,7 +2316,7 @@ fn a_sequence_answer_naming_a_reservation_that_does_not_conflict_is_refused() {
 
 /// `--override` names one holder, so it is refused while a second holder of the path conflicts.
 #[test]
-fn an_override_naming_one_of_two_holders_is_refused() {
+fn refusal_recovery_an_override_naming_one_of_two_holders_is_refused() {
     let repository = initialized_repository();
     let (_second_directory, second_root) = foreign_worktree(&repository, "second");
     let (_third_directory, third_root) = foreign_worktree(&repository, "third");
@@ -2117,7 +2344,7 @@ fn an_override_naming_one_of_two_holders_is_refused() {
     assert_eq!(blocked_envelope["status"], "blocked_by_overlap");
     assert_eq!(blocked_envelope["blocked_by"], serde_json::json!(holders));
     let message = format!(
-        "The answer names {} but not {}, which also holds paths that overlap the requested paths; one claim answers every holder. --override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.",
+        "The answer names {} but not {}, which also holds paths that overlap the requested paths; one claim answers every holder. --override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer. Run `cargo-berth board --json` to inspect the holders.",
         holders[0], holders[1],
     );
     assert_eq!(blocked_envelope["message"], message);
@@ -2590,17 +2817,14 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
     assert!(run_berth(second_root, ["board", "--json"]).status.success());
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
 
-    let rejected = run_berth_with_session(
-        second_root,
-        &[
-            "claim",
-            "file:new.txt",
-            "--why",
-            "protect a new file",
-            "--json",
-        ],
-        session_id,
-    );
+    let arguments = [
+        "claim",
+        "file:new.txt",
+        "--why",
+        "protect a new file",
+        "--json",
+    ];
+    let rejected = run_berth_with_session(second_root, &arguments, session_id);
     let rejected_envelope = json_output(&rejected);
 
     assert_eq!(rejected.status.code(), Some(5));
@@ -2613,6 +2837,42 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
         rejected_envelope["payload"]["data"]["recovery_actions"][0]["argv"],
         serde_json::json!(["cargo-berth", "identity", "clear-session", "--json"])
     );
+    let message = rejected_envelope["message"]
+        .as_str()
+        .expect("refusal message");
+    let issuing_root = second_root.canonicalize().expect("canonical issuer");
+    assert_eq!(
+        message,
+        format!(
+            "Harness session mapping points to inactive reservation {mapped_reservation_id} for coordination run {THIRD_RUN}. Clear the mapping only for finished or abandoned work. In the same session, run `cd {} && cargo-berth identity clear-session --json`. Then retry the original command. No reservation or edit decision changed.",
+            issuing_root.display()
+        )
+    );
+    let named_claim = run_berth_with_session(
+        second_root,
+        &[
+            "claim",
+            "--reservation",
+            &mapped_reservation_id,
+            "file:new.txt",
+            "--json",
+        ],
+        session_id,
+    );
+    assert_eq!(named_claim.status.code(), Some(5), "{named_claim:?}");
+    let named_envelope = json_output(&named_claim);
+    assert_coordination_identity_rejection(
+        &named_envelope,
+        "stale_session_mapping",
+        &["clear_session_mapping"],
+    );
+    assert_eq!(named_envelope["message"], message);
+    let command = message.split('`').nth(1).expect("printed clear command");
+    let result = run_printed_berth(second_root, command, Some(session_id));
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(json_output(&result)["status"], "session_mapping_cleared");
+    let retried = run_berth_with_session(second_root, &arguments, session_id);
+    assert!(retried.status.success(), "{retried:?}");
 }
 
 fn assert_foreign_claim_session_rejection(repository: &TempDir, second_root: &Path) {
@@ -2649,7 +2909,7 @@ fn assert_foreign_claim_session_rejection(repository: &TempDir, second_root: &Pa
     assert_coordination_identity_rejection(
         &rejected_envelope,
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
     assert_eq!(
         rejected_envelope["payload"]["data"]["holding_root"],
@@ -2669,11 +2929,7 @@ fn assert_foreign_claim_session_rejection(repository: &TempDir, second_root: &Pa
             .expect("second root should be UTF-8")
     );
     let recovery_actions = &rejected_envelope["payload"]["data"]["recovery_actions"];
-    assert_eq!(
-        recovery_actions[1]["argv"],
-        serde_json::json!(["cargo-berth", "identity", "clear-session", "--json"])
-    );
-    assert_ne!(recovery_actions[1]["argv"], recovery_actions[0]["argv"]);
+    assert_eq!(recovery_actions[0]["kind"], "rerun_from_holding_worktree");
 }
 
 #[test]
@@ -2761,7 +3017,9 @@ fn identity_clear_session_removes_only_the_current_mapping() {
     assert!(
         unavailable_envelope["message"]
             .as_str()
-            .is_some_and(|message| message.contains("CARGO_BERTH_SESSION_ID"))
+            .is_some_and(|message| message.contains(
+                "In the session that selected the finished or abandoned work, run `cargo-berth identity clear-session --json`."
+            ))
     );
 }
 
@@ -3537,12 +3795,14 @@ fn assert_coordination_identity_rejection(
     expected_kind: &str,
     expected_action_kinds: &[&str],
 ) {
-    assert_eq!(envelope["payload"]["kind"], "coordination_identity");
+    assert_eq!(
+        envelope["payload"]["kind"], "coordination_identity",
+        "{envelope:#}"
+    );
     assert_eq!(envelope["payload"]["data"]["kind"], expected_kind);
     let actions = envelope["payload"]["data"]["recovery_actions"]
         .as_array()
         .expect("identity rejection should carry recovery actions");
-    assert_ne!(actions.as_slice(), [] as [serde_json::Value; 0]);
     assert_eq!(
         actions
             .iter()
@@ -3813,6 +4073,37 @@ fn ordering_pair(holder: &serde_json::Value, edge_id: &serde_json::Value) -> (St
             .expect("an ordering edge should name its edge id")
             .to_owned(),
     )
+}
+
+#[test]
+fn a_default_answer_names_the_claim_that_acquires_with_every_holder() {
+    let repository = initialized_repository();
+    let (_second_directory, second_root) = foreign_worktree(&repository, "second");
+    let (_third_directory, third_root) = foreign_worktree(&repository, "third");
+    let holders = two_holders_of_the_library(repository.path(), &third_root);
+    set_default_answer(repository.path());
+
+    let answered = run_berth(
+        &second_root,
+        ["claim", "--path", "file:src/lib.rs", "--json"],
+    );
+    let envelope = json_output(&answered);
+    assert!(answered.status.success(), "{envelope}");
+    assert_eq!(envelope["status"], "answered");
+    let message = envelope["message"].as_str().expect("read the answer");
+    assert_eq!(holders.len(), 2, "{holders:?}");
+    let first = &holders[0];
+    let second = &holders[1];
+    let command = format!(
+        "`cargo-berth claim --head <phase start> --after {first} --after {second} --overlap-why \"<reason>\" --path <file> ... --json`."
+    );
+    assert!(
+        message.contains("this worktree may edit those paths"),
+        "{message}"
+    );
+    assert!(message.ends_with(&command), "{message}");
+    assert!(!message.contains("--defer"), "{message}");
+    assert_eq!(refusal_detail(&envelope), message);
 }
 
 #[test]

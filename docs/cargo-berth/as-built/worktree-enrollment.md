@@ -21,7 +21,9 @@
 
 ### Enrollment flow
 
-`initialize_ledger` in `cli.rs` calls `worktree::enroll_worktrees(&RepositorySnapshot, &BerthConfig) -> Result<WorktreeEnrollmentReport, LedgerError>` after configuration and hooks are set up. An `Err` (opening or reading the ledger, reading `PathCase`) turns into `initialization_error`. Anything that goes wrong for a single worktree goes into `report.failures` instead.
+After hook installation, `initialize_new_ledger` passes the configured `maximum_reservations` to `worktree::enroll_worktrees`.
+Ledger and `PathCase` errors cause an initialization error.
+The report lists individual worktree failures in `report.failures`.
 
 1. **Read state once.** It reads validated events and the worktree registry (`WorktreeRegistry::read(snapshot)`). If `WorktreeRegistry::read` fails, it records one `git_failure` for the invoking root and still reports unresolved overlaps.
 2. **List candidates.** `WorktreeRegistry::enrollment_candidates()` returns a `WorktreeEnrollmentCandidate` per registration from that one read:
@@ -31,20 +33,25 @@
 3. **Check history.** `reservation_history(events, worktree_id)` returns `AlreadyReserved` if any `JournalOperation::Claim` has that worktree as actor, whatever its source or lifecycle. Otherwise it returns `NeverReserved`.
 4. **Observe the footprint** (`observe_footprint`, all Git, no lock):
    - `git::WorktreeOperation::observe` names a pending rebase, merge, cherry-pick, or revert in the administrative directory → `operation_in_progress`. Drift reads the same type and defers acquisition and incursions until the operation ends. A completed `--no-commit` cherry-pick or revert leaves no pending marker, so its dirty paths count as this worktree's edits.
-   - HEAD via `git::head_object_id`, then `read_enrollment_target`: `ledger::resolve_claim_target` with `TargetSelectionRequest::AutomaticAcquisition` selects `branch.<name>.cargoBerthTarget`, else the repository trunk (always for a detached HEAD). The trunk comes from `BerthConfig::repository_trunk()`; `enroll_worktrees` checks it once before any footprint, so a trunk that is not a local branch fails `init`, and `read_enrollment_target` repeats the check as `configuration`. A setting naming the claimant's own branch or a branch that does not resolve falls back to the trunk and records `fallback: Some(TargetFallback { requested, reason })`. The target commit comes from `git::branch_object_id`. A `GitError::CommandFailed` here → `no_merge_base`; other errors → `git_failure`.
+   - HEAD via `git::head_object_id`, then `read_enrollment_target`: `ledger::resolve_claim_target` with `TargetSelectionRequest::AutomaticAcquisition` selects `branch.<name>.cargoBerthTarget`, else the repository trunk (always for a detached HEAD). The function `pin_unrecorded_targets` parses the trunk once before enrollment. An invalid trunk stops `init`. A setting naming the claimant's own branch or a branch that does not resolve falls back to the trunk and records `fallback: Some(TargetFallback { requested, reason })`. The target commit comes from `git::branch_object_id`. A `GitError::CommandFailed` here → `no_merge_base`; other errors → `git_failure`.
    - `git merge-base target head`, skipped when target and head are the same commit (a commit is its own merge base). Exit code `MERGE_BASE_NO_COMMON_ANCESTOR_EXIT_CODE` (1) → `no_merge_base`; any other failure → `git_failure`.
-   - Paths = `RepositorySnapshot::unmerged_branch_paths(root, target, head)` ∪ `drift::observe_merge_working_tree(root)` tracked ∪ untracked. The result becomes exact file scopes via `DeclaredReservationScopeSet::from_file_paths(..).into_exact_file_antichain(path_case)`. No paths → `FootprintObservation::Empty`, which is neither enrolled nor reported.
+   - Skip the merge if HEAD equals the merge base. Otherwise, include the paths from `EnrollmentMerges::paths`.
+   - Add the tracked and untracked changes from `drift::observe_merge_working_tree`. Convert the paths to exact file scopes. Skip empty footprints.
    - `git::head_attachment` gives `ClaimHeadSnapshot::Branch { full_ref, head }` or `Detached { head }`, and the display string (the full ref, or `detached at <sha>`).
    - Footprints are also observed for worktrees that already have history. Those are used only to compute the pairwise overlap checks below, and their observation failures are dropped silently.
+   - Before enrollment, `EnrollmentComparisons::observe` groups comparisons by checkout. Each pair must include at least one candidate.
+   - Compare one checkout at a time. The journal keeps the original enrollment order.
+   - Each checkout uses one `EnrollmentMerges` batch for all distinct opposing heads. Only the paths or the error survive the batch.
 5. **Enroll each `NeverReserved` footprint** (`enroll_candidate`):
    - Outside the lock:
-     - Read the replayed `RetainedReservationSet` through `Ledger::read_validated_journal`.
-     - Call `ActingHeadContainment::observe_at_head(&reservations, &context, worktree_id, &target, &repository_trunk, &head)`, with the candidate's selected target as the acting target and the configured repository trunk.
-     - Compute `mutual_remainders` against every other observed footprint. For each pair, `MutualWorkRemainder { candidate_paths, holder_paths }` holds what each side would still bring to the other's HEAD: `unmerged_branch_paths(other_head, this_head)` through the invoking snapshot, plus its working-tree paths.
+     - Borrow the reservation facts through `Ledger::with_validated_reservation_facts`. The transaction can reuse the replay.
+     - Call `ActingHeadContainment::observe_at_head` with the candidate's HEAD and target. Release the candidate's Git process and ancestry cache after this call.
+     - Compute `mutual_remainders` for each other footprint. Each side contributes its merge paths against the other HEAD and its working tree paths.
      - Build the `CanonicalWorktreeRoot` and the purpose `Enroll existing work on <branch>`.
      - Generate a new `ReservationId` and `CoordinationRunId`.
    - `Ledger::transact(worktree_id, run, validate)` then does all of the following under the lock:
      - Re-checks history on the locked replay. `AlreadyReserved` means a skip, not a failure.
+     - Count nonterminal reservations under the lock, including earlier enrollments. At the limit, report `reservation_limit_reached` for this worktree and continue with the next candidate.
      - Clones the locked replay's `RetainedReservationSet` and applies `.with_acting_head_containment(containment)`, which sets `ForeignProtectionPolicy::ExcludeContainedWork`.
      - `enrollment_authorization` runs `conflicts_for_claim(&scopes, worktree_id, path_case)` and narrows each conflict's `overlapping_scopes` to scopes found in both sides of that holder's `MutualWorkRemainder`. A conflict with nothing left is dropped. A holder with no remainder entry (not observed this run) keeps its full overlap. The remaining conflicts become `AuthorizedOverlap::from(&conflict)`, then `ConflictAuthorization::Enrollment { overlaps }`, or `NoConflict` if none remain.
      - Appends `JournalOperation::Claim` with:
@@ -66,7 +73,7 @@
 | `WorktreeEnrollmentReport { enrolled, overlaps, failures }` | `worktree/enrollment.rs` | Added to `InitializationPayload.enrollment` (`#[serde(default)]`) |
 | `EnrolledWorktree { reservation_id, worktree_root, branch }` | same | One per new reservation |
 | `EnrollmentOverlap { first_reservation_id, second_reservation_id, shared_scopes, sequence_commands: [String; 2] }` | same | Commands are `cargo berth sequence <a> <b> --why 'Order enrolled work'` in both orders |
-| `WorktreeEnrollmentFailure { worktree_root, reason, diagnostic }` | same | Wire labels come from `WorktreeEnrollmentFailureReason::as_str`: `operation_in_progress`, `no_merge_base`, `git_failure`, `configuration`, `unavailable`, `record_too_large` |
+| `WorktreeEnrollmentFailure { worktree_root, reason, diagnostic }` | same | Wire labels come from `WorktreeEnrollmentFailureReason::as_str`: `operation_in_progress`, `no_merge_base`, `git_failure`, `unavailable`, `record_too_large`, `reservation_limit_reached` |
 | `ClaimSource::Enrolled` (wire `{"kind":"enrolled"}`) | `ledger/journal.rs` | Permanent marker of an enrolled claim |
 | `ConflictAuthorization::Enrollment { overlaps: AuthorizedOverlapSet }` | `answer/conflict_authorization.rs` | Binds each counterpart and the shared scopes recorded at enrollment; has no blocker or reason field |
 | `OverlapAuthorizationReason::enrollment()` | `answer/request.rs`, text in `answer/constants.rs` (`ENROLLMENT_AUTHORIZATION_REASON`) | Engine-written reason on enrollment deferrals; the wording is not a contract |
@@ -102,7 +109,9 @@
 - One candidate's failure never stops the others.
 - `Enrollment` authorization never takes away edit access. It and the recorded answers cover their recorded shared scopes at any counterpart revision; only `ExistingAnswersCoverEveryOverlap` keeps revision-equality coverage.
 - An enrolled reservation ends like any other run: checkpoint and release, or automatically once its work reaches its target. Journal history is never removed.
-- Wire changes are additive only. Older journals replay unchanged, `tests/fixtures/reader_compat` bytes stay the same, `InitializationPayload.enrollment` stays serde-default, and `docs/cargo-berth/generated/output-contract.json` must match the generator (regenerate with `CARGO_BERTH_REGENERATE_OUTPUT_CONTRACT=1` on `generated_artifacts_are_reproducible_from_the_checked_in_contract`).
+- The version 6 schema removed the enrollment failure reason `configuration`. No command ever emitted that value.
+- Older journals replay unchanged. Keep the bytes in `tests/fixtures/reader_compat` and the Serde default for `InitializationPayload.enrollment`.
+- The generator must reproduce `docs/cargo-berth/generated/output-contract.json` exactly. To regenerate it, run `generated_artifacts_are_reproducible_from_the_checked_in_contract` with `CARGO_BERTH_REGENERATE_OUTPUT_CONTRACT=1`.
 - A journal record is at most 16 KiB. An enrolled claim that does not fit is reported as `record_too_large`, never split.
 - `AuthorizedOverlap` still requires `scope_revision` on the wire, even though edit coverage for `Enrollment` and the recorded answers ignores it. It is a fixed-size digest of the counterpart's scopes, so a counterpart with hundreds of scopes cannot push an answer or enrollment record past the 16 KiB limit; records written before the digest carry the scope array and decode unchanged.
 - Adding a variant to `ClaimSource` or `ConflictAuthorization` means updating its exhaustive match sites, including `verb/claim/acquisition.rs`, `verb/claim/authorization.rs` and `output.rs`.
@@ -121,7 +130,7 @@
 - **Config errors.** An invalid linked `berth.toml` makes `init` from that worktree fail before the main file exists. A present main file is accepted without reading the linked file.
 - **Test fixtures.** `tests/hooks.rs` `add_worktree` copies the main configuration into the new worktree. Fixtures that need a linked-only or unconfigured worktree use `add_worktree_without_configuration` or remove the file after adding. The shared cargo target directory can serve integration binaries built in another worktree; `touch crates/cargo-berth/tests/*.rs` forces a rebuild.
 - **Not automatic.** Enrollment does not happen at later hook contacts. A worktree added after `init` that already has commits needs `init` run again before its first edit.
-- **Out of scope** (single user, a few worktrees): unordered overlap dismissal, capacity limits during enrollment, reporting config disagreement, crash recovery partway through `init`, squash merges, stashes, bare repositories, coordination across clones.
+- **Out of scope** (single user, a few worktrees): unordered overlap dismissal, reporting config disagreement, crash recovery partway through `init`, squash merges, stashes, bare repositories, coordination across clones.
 - **Ruled out:**
   - Letting a clean active counterpart edit through the other side's `Enrollment` authorization. It is rare, and a contained counterpart ends automatically.
   - Refreshing existing holders' merge extents from fresh footprints before recording overlaps. Enrollment follows the edit check's containment instead.

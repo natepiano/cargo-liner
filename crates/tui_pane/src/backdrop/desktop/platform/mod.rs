@@ -22,6 +22,8 @@ pub(super) use self::fallback::window_titled;
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(super) use self::fallback::window_titles;
 #[cfg(target_os = "linux")]
+pub use self::linux::KWinEvaluationFailure;
+#[cfg(target_os = "linux")]
 pub(super) use self::linux::capture;
 #[cfg(target_os = "linux")]
 pub use self::linux::kwin_evaluate;

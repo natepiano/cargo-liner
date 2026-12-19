@@ -13,14 +13,10 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
+use support::parity::output_with_input;
 
-const ORACLE_SOURCE: &[u8] = include_bytes!("oracle/original_site.py");
 const BUILD_CASE: &str = "unchanged crate inputs with build history";
 
 #[derive(Deserialize)]
@@ -57,9 +53,6 @@ struct OracleAnswers {
 
 #[test]
 fn original_site_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let directory = fixture_tempdir("cargo-style-original-site-");
     let root = directory.path();
     let repository = root.join("repo");
@@ -73,7 +66,7 @@ fn original_site_matches_python_in_request_order() -> TestResult<()> {
             "--initial-branch=main",
         ],
     )?;
-    let oracle = original_site_answers(&checkout, root)?;
+    let oracle = original_site_answers(root)?;
     let ledger = root.join("ledger.sqlite");
     let before = std::fs::read(&ledger)?;
 
@@ -88,24 +81,10 @@ fn original_site_matches_python_in_request_order() -> TestResult<()> {
     Ok(())
 }
 
-fn original_site_answers(checkout: &ParityPython, root: &Path) -> TestResult<OracleAnswers> {
+fn original_site_answers(root: &Path) -> TestResult<OracleAnswers> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE_SOURCE,
-    )?;
+    let output = support::restore(root, "oracle/original_site")?;
     assert!(
         output.status.success(),
         "Python site oracle: {}",

@@ -46,9 +46,9 @@ use super::Sender;
 use super::StdReceiver;
 use super::StdSender;
 use super::SupervisorMsg;
-use super::artifacts;
 use super::handle::DispatchedTrigger;
 use super::handle::LintChildOwnership;
+use super::latest_lint_record;
 use super::mpsc;
 use super::paths;
 use super::publish_status;
@@ -58,7 +58,10 @@ use super::run_origin;
 use super::run_origin::LintRunOrigin;
 use super::status;
 use super::thread;
+use crate::config;
+use crate::config::CacheRetentionPolicy;
 use crate::lint;
+use crate::lint::CacheRetentionLimit;
 #[cfg(test)]
 use crate::lint::LintRunDuration;
 #[cfg(test)]
@@ -74,7 +77,6 @@ use crate::lint::constants::RUNTIME_TEST_DELETE_DEBOUNCE;
 use crate::lint::constants::RUNTIME_TEST_IDLE;
 #[cfg(test)]
 use crate::lint::constants::RUNTIME_TEST_STOP_POLL;
-use crate::lint::history::CacheRetentionPolicy;
 use crate::lint::run_lock;
 use crate::lint::run_lock::LintRunExclusion;
 use crate::lint::run_lock::RunLockAttempt;
@@ -220,7 +222,7 @@ pub(super) struct ProjectWorker {
 pub(super) struct WorkerConfig {
     pub(super) cache_root:      AbsolutePath,
     pub(super) commands:        Vec<LintCommandConfig>,
-    pub(super) cache_retention: CacheRetentionPolicy,
+    pub(super) cache_retention: CacheRetentionLimit,
     pub(super) status_cache:    Arc<Mutex<HashMap<String, CachedLintStatus>>>,
     /// Every worker reads this before starting a run and bails mid-run when a
     /// global or project pause kills its child.
@@ -252,7 +254,7 @@ struct WorkerContext {
     project_label:   String,
     cache_root:      AbsolutePath,
     commands:        Vec<LintCommandConfig>,
-    cache_retention: CacheRetentionPolicy,
+    cache_retention: CacheRetentionLimit,
     status_cache:    Arc<Mutex<HashMap<String, CachedLintStatus>>>,
     child_slot:      ChildSlot,
     background_tx:   Sender<BackgroundMsg>,
@@ -510,13 +512,10 @@ pub(super) fn spawn_with_timing(
     }
 
     let cache_root = paths::lint_runs_root_for(cargo_port_config);
-    let cache_retention = cargo_port_config
-        .lint
-        .cache_size_bytes()
-        .unwrap_or(None)
-        .map_or(CacheRetentionPolicy::Unlimited, |bytes| {
-            CacheRetentionPolicy::Limited { bytes }
-        });
+    let cache_retention = match config::parse_cache_size(&cargo_port_config.lint.cache_size) {
+        Ok(CacheRetentionPolicy::Limited { bytes, .. }) => CacheRetentionLimit::Bytes(bytes),
+        Ok(CacheRetentionPolicy::Unlimited { .. }) | Err(_) => CacheRetentionLimit::Unlimited,
+    };
     let lint = cargo_port_config.lint.clone();
     let (supervisor_sender, supervisor_receiver) = mpsc::channel();
     let pause_state = Arc::new(PauseState::default());
@@ -551,7 +550,7 @@ fn supervisor_loop(
     supervisor_receiver: &StdReceiver<SupervisorMsg>,
     cache_root: &AbsolutePath,
     lint: &LintConfig,
-    cache_retention: CacheRetentionPolicy,
+    cache_retention: CacheRetentionLimit,
     background_tx: &Sender<BackgroundMsg>,
     pause_state: &Arc<PauseState>,
     timing: LintTiming,
@@ -952,7 +951,7 @@ fn covering_status(
     requested_at: DateTime<FixedOffset>,
 ) -> ForeignLintCoverage {
     let LatestLintRecord::Readable(run) =
-        artifacts::read_latest_file(&paths::latest_path_under(cache_root, project_root))
+        latest_lint_record::read_latest_file(&paths::latest_path_under(cache_root, project_root))
     else {
         return ForeignLintCoverage::DoesNotCoverRequest;
     };
@@ -1473,7 +1472,7 @@ mod tests {
                     name:    "policy".to_string(),
                     command: format!("exit {DEFER_EXIT_CODE}"),
                 }],
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1914,7 +1913,7 @@ mod tests {
         let config = WorkerConfig {
             cache_root:      cache_dir.path().into(),
             commands:        Vec::new(),
-            cache_retention: CacheRetentionPolicy::Unlimited,
+            cache_retention: CacheRetentionLimit::Unlimited,
             status_cache:    Arc::new(Mutex::new(HashMap::new())),
             pause_state:     Arc::new(PauseState::default()),
             catch_up:        Arc::new(Mutex::new(HashSet::new())),
@@ -1957,7 +1956,7 @@ mod tests {
         let config = WorkerConfig {
             cache_root:      cache_dir.path().into(),
             commands:        Vec::new(),
-            cache_retention: CacheRetentionPolicy::Unlimited,
+            cache_retention: CacheRetentionLimit::Unlimited,
             status_cache:    Arc::new(Mutex::new(HashMap::new())),
             pause_state:     Arc::new(PauseState::default()),
             catch_up:        Arc::new(Mutex::new(HashSet::new())),

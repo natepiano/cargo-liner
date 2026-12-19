@@ -54,6 +54,8 @@ mod sqlite_read;
 mod stage_times;
 mod stage_times_constants;
 mod state_directory;
+mod ticket;
+mod ticket_work;
 mod tip_reads;
 mod tip_view;
 mod tokenizer;
@@ -87,6 +89,8 @@ enum ReaderCommand {
     Next(IntoIter<OsString>),
     Queue(IntoIter<OsString>),
     Sites(IntoIter<OsString>),
+    Ticket(IntoIter<OsString>),
+    TicketWork(IntoIter<OsString>),
     Version,
 }
 
@@ -110,6 +114,10 @@ impl From<Vec<OsString>> for ReaderCommand {
             Some(argument) if argument == OsStr::new(next::SUBCOMMAND) => Self::Next(arguments),
             Some(argument) if argument == OsStr::new(queue::SUBCOMMAND) => Self::Queue(arguments),
             Some(argument) if argument == OsStr::new(SITES_SUBCOMMAND) => Self::Sites(arguments),
+            Some(argument) if argument == OsStr::new(ticket::SUBCOMMAND) => Self::Ticket(arguments),
+            Some(argument) if argument == OsStr::new(ticket_work::SUBCOMMAND) => {
+                Self::TicketWork(arguments)
+            },
             _ => Self::Facts,
         }
     }
@@ -124,6 +132,8 @@ fn main() -> ExitCode {
         ReaderCommand::Coverage(arguments) => return coverage::run(arguments),
         ReaderCommand::Next(arguments) => return stage_times::record(|| next::run(arguments)),
         ReaderCommand::Queue(arguments) => return queue::run(arguments),
+        ReaderCommand::Ticket(arguments) => return ticket::run(arguments),
+        ReaderCommand::TicketWork(arguments) => return ticket_work::run(arguments),
         ReaderCommand::Version => {
             println!(
                 "cargo-style {} protocol {PROTOCOL_VERSION}",

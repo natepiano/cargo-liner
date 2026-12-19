@@ -359,6 +359,18 @@ pub(crate) fn load_cached_repo_data(
         .map_or(RepoCacheLookup::Miss, RepoCacheLookup::Hit)
 }
 
+pub(crate) fn store_polled_pull_request_data(
+    repo_cache: &RepoCache,
+    repo: &OwnerRepo,
+    data: &ProjectPrData,
+) {
+    let RepoCacheLookup::Hit(mut cached_repo_data) = load_cached_repo_data(repo_cache, repo) else {
+        return;
+    };
+    cached_repo_data.pr_data = data.clone();
+    store_cached_repo_data(repo_cache, repo, cached_repo_data);
+}
+
 pub(crate) fn store_cached_repo_data(
     repo_cache: &RepoCache,
     owner_repo: &OwnerRepo,

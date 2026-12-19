@@ -330,7 +330,11 @@ pub(crate) fn evaluate_reference_transaction(
     // one this binary installed, and there is no fallback to the process's working directory.
     let issuing_directory = match issuing_checkout {
         IssuingCheckout::Reported(directory) => directory,
-        IssuingCheckout::Unreported => return Err(GateError::HookReportedNoIssuingDirectory),
+        IssuingCheckout::Unreported => {
+            return Err(GateError::HookReportedNoIssuingDirectory(
+                invocation_directory.to_path_buf(),
+            ));
+        },
     };
     let local_branch_updates = transaction.local_branch_updates();
     if transaction.phase == ReferenceTransactionPhase::Prepared
@@ -432,6 +436,7 @@ fn evaluate_prepared_updates(
     let result = decision::evaluate_updates(repository, berth_config, &purpose, |state, _| {
         let reservations = state.reservations().map_err(|error| {
             GatePreparationRejection::Failed(GateError::Ledger(LedgerError::ReservationReplay(
+                repository.context().journal_path(),
                 error,
             )))
         })?;
@@ -453,7 +458,12 @@ fn evaluate_prepared_updates(
 fn read_gate_reservations(context: &WorktreeContext) -> Result<Vec<Reservation>, GateError> {
     Ledger::open_from_discovered_worktree(context)?
         .read_validated_live_reservations()?
-        .map_err(|error| GateError::Ledger(LedgerError::ReservationReplay(error)))
+        .map_err(|error| {
+            GateError::Ledger(LedgerError::ReservationReplay(
+                context.journal_path(),
+                error,
+            ))
+        })
 }
 
 fn committed_target_candidates<'transaction>(
@@ -464,10 +474,12 @@ fn committed_target_candidates<'transaction>(
     let gate_targets_path = worktree_context
         .ledger_directory()
         .join(GATE_TARGETS_FILE_NAME);
-    let gate_targets = match fs::read_to_string(gate_targets_path) {
+    let gate_targets = match fs::read_to_string(&gate_targets_path) {
         Ok(contents) => contents,
         Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(GateError::Ledger(LedgerError::Io(error))),
+        Err(error) => {
+            return Err(LedgerError::io("read the gate targets", &gate_targets_path, error).into());
+        },
     };
     Ok(updates
         .into_iter()

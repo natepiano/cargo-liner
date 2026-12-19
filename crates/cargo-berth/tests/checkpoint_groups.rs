@@ -1,0 +1,137 @@
+#![allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+
+//! Release tests for claims that share a checkpoint start.
+
+use std::fs;
+use std::path::Path;
+use std::process::Output;
+
+use cargo_berth_test_support::CommandDeadlineExt as _;
+use cargo_berth_test_support::FIRST_RUN;
+use cargo_berth_test_support::GitDriver;
+use cargo_berth_test_support::IntegrationRepository;
+use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::assert_success;
+use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::json;
+use serde_json::Value;
+use tempfile::TempDir;
+use tempfile::tempdir;
+
+const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");
+const CLAIM_SESSION: &str = "widget.2026-12-14.12:13:07";
+const GIT: GitDriver = GitDriver {
+    executable:          BERTH,
+    optional_locks:      OptionalLocks::Taken,
+    cleared_environment: &["CARGO_BERTH_RUN", "CARGO_BERTH_SESSION_ID"],
+};
+
+#[test]
+fn later_selection_preserves_checkpoint_group_from_claims() {
+    let (repository, [first, second]) = shared_checkpoint_start(CLAIM_SESSION);
+    let root = repository.path();
+    let selector = "handoff.2026-12-14.12:13:08";
+    let selected = berth(
+        root,
+        &["check", "--reservation", &first, "file:a.rs", "--json"],
+        selector,
+    );
+    assert_success(&selected);
+    assert!(events(root).iter().any(|event| {
+        event["op"] == "select_session_reservation"
+            && event["reservation_id"] == first
+            && event["session_id"] == selector
+    }));
+
+    for id in [&first, &second] {
+        let checkpoint = berth(root, &["release", id, "--json"], selector);
+        assert_success(&checkpoint);
+        assert_eq!(
+            json(&checkpoint)["payload"]["data"]["status"],
+            "checkpointed"
+        );
+    }
+
+    GIT.run_without_hooks(root, ["branch", "--force", "main", "HEAD"]);
+    for id in [&first, &second] {
+        let release = berth(root, &["release", id, "--json"], selector);
+        assert_success(&release);
+        assert_eq!(json(&release)["status"], "integrated");
+    }
+    let journal = events(root);
+    for id in [&first, &second] {
+        assert!(
+            journal
+                .iter()
+                .any(|event| { event["op"] == "release" && event["reservation_id"] == *id })
+        );
+    }
+}
+
+#[test]
+fn checkpoint_groups_keep_unrelated_units_separate() {
+    let (repository, [first, second]) = shared_checkpoint_start("builder.2026-12-14.12:13:08");
+    let root = repository.path();
+
+    let commit = GIT.stdout(root, ["rev-parse", "HEAD"]);
+    for (id, owner, path) in [(&first, &second, "b.rs"), (&second, &first, "a.rs")] {
+        let release = berth(root, &["release", id, "--json"], CLAIM_SESSION);
+        let response = json(&release);
+        assert_eq!(release.status.code(), Some(5), "{response:#}");
+        assert_eq!(
+            response["message"],
+            format!(
+                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Cannot prove ownership of path {path:?} in commit {commit}. Reservation {owner} protects this path. For {path:?}, review ownership before you run `cargo-berth release {owner} --keep-work --why 'Preserve the work on its branch'`."
+            )
+        );
+    }
+    assert!(
+        events(root)
+            .iter()
+            .all(|event| { !matches!(event["op"].as_str(), Some("checkpoint" | "release")) })
+    );
+}
+
+fn shared_checkpoint_start(second_session: &str) -> (TempDir, [String; 2]) {
+    let repository = tempdir().expect("create the repository folder");
+    let root = repository.path();
+    IntegrationRepository::build_main_template(root, BERTH);
+    GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "phase"]);
+    let ids =
+        [("file:a.rs", CLAIM_SESSION), ("file:b.rs", second_session)].map(|(scope, session)| {
+            let claim = berth(root, &["claim", scope, "--json"], session);
+            assert_success(&claim);
+            json(&claim)["payload"]["data"]["reservation_id"]
+                .as_str()
+                .expect("read the reservation ID")
+                .to_owned()
+        });
+    assert_ne!(ids[0], ids[1]);
+
+    fs::write(root.join("a.rs"), "// First claim.\n").expect("write a.rs");
+    fs::write(root.join("b.rs"), "// Second claim.\n").expect("write b.rs");
+    GIT.run(root, ["add", "a.rs", "b.rs"]);
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "Commit both paths"]);
+    (repository, ids)
+}
+
+fn berth(root: &Path, arguments: &[&str], session: &str) -> Output {
+    berth_command(BERTH)
+        .args(arguments)
+        .current_dir(root)
+        .env("CARGO_BERTH_RUN", FIRST_RUN)
+        .env("CARGO_BERTH_SESSION_ID", session)
+        .bounded_output()
+        .expect("run cargo-berth")
+}
+
+fn events(root: &Path) -> Vec<Value> {
+    fs::read_to_string(root.join(".git/cargo-berth/journal.ndjson"))
+        .expect("read the journal")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("decode the journal event"))
+        .collect()
+}

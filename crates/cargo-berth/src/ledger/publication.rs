@@ -3,30 +3,63 @@
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
-use std::io;
 use std::io::Write;
 use std::path::Path;
+
+use super::FileOperationError;
+
+fn write_temporary_file(
+    file: &mut impl Write,
+    temporary_path: &Path,
+    bytes: &[u8],
+) -> Result<(), FileOperationError> {
+    file.write_all(bytes).map_err(FileOperationError::at(
+        "write the temporary file",
+        temporary_path,
+    ))
+}
 
 pub(crate) fn replace(
     directory: &Path,
     path: &Path,
     temporary_path: &Path,
     bytes: &[u8],
-) -> io::Result<()> {
+) -> Result<(), FileOperationError> {
     let publication = (|| {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(temporary_path)?;
-        file.write_all(bytes)?;
+            .open(temporary_path)
+            .map_err(FileOperationError::at(
+                "create the temporary file",
+                temporary_path,
+            ))?;
+        write_temporary_file(&mut file, temporary_path, bytes)?;
         #[cfg(test)]
-        sync_tests::observe(path, sync_tests::SyncStep::File)?;
-        file.sync_all()?;
-        fs::rename(temporary_path, path)?;
-        let directory = File::open(directory)?;
+        sync_tests::observe(path, sync_tests::SyncStep::File).map_err(FileOperationError::at(
+            "sync the temporary file",
+            temporary_path,
+        ))?;
+        file.sync_all().map_err(FileOperationError::at(
+            "sync the temporary file",
+            temporary_path,
+        ))?;
+        fs::rename(temporary_path, path)
+            .map_err(FileOperationError::at("replace the file", path))?;
+        let directory_error = |operation: &'static str| {
+            move |source| {
+                FileOperationError::new(
+                    format!("{operation} the directory for {}", path.display()),
+                    directory,
+                    source,
+                )
+            }
+        };
+        let parent = File::open(directory).map_err(directory_error("open"))?;
         #[cfg(test)]
-        sync_tests::observe(path, sync_tests::SyncStep::Directory)?;
-        directory.sync_all()
+        sync_tests::observe(path, sync_tests::SyncStep::Directory)
+            .map_err(directory_error("sync"))?;
+        parent.sync_all().map_err(directory_error("sync"))
     })();
     if publication.is_err() {
         std::mem::drop(fs::remove_file(temporary_path));
@@ -91,5 +124,91 @@ pub(crate) mod sync_tests {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sync_tests;
+    use super::sync_tests::SyncStep;
+
+    #[test]
+    fn temporary_write_failure_names_the_temporary_file() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let path = std::path::Path::new("/repo/marker.tmp");
+        let mut full: &mut [u8] = &mut [];
+        let error = super::write_temporary_file(&mut full, path, b"marker")
+            .err()
+            .ok_or("expected short write")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot write the temporary file at /repo/marker.tmp: {}",
+                error.cause()
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn publication_reports_the_failed_step() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let directory = root.path();
+        let path = directory.join("marker");
+        let temp = directory.join("marker.tmp");
+        for (step, operation, file) in [
+            (
+                SyncStep::File,
+                "sync the temporary file".to_owned(),
+                temp.as_path(),
+            ),
+            (
+                SyncStep::Directory,
+                format!("sync the directory for {}", path.display()),
+                directory,
+            ),
+        ] {
+            let (result, _) = sync_tests::record(directory, Some(step), || {
+                super::replace(directory, &path, &temp, b"marker")
+            });
+            let error = result.err().ok_or("expected sync failure")?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Cannot {operation} at {}: injected {step:?} sync failure",
+                    file.display()
+                )
+            );
+        }
+        let missing = directory.join("missing");
+        let error = super::replace(&missing, &path, &temp, b"marker")
+            .err()
+            .ok_or("expected missing directory")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot open the directory for {} at {}: {}",
+                path.display(),
+                missing.display(),
+                error.cause()
+            )
+        );
+        for (destination, temporary, operation) in [
+            (path.as_path(), directory, "create the temporary file"),
+            (directory, temp.as_path(), "replace the file"),
+        ] {
+            let error = super::replace(directory, destination, temporary, b"marker")
+                .err()
+                .ok_or("expected publication failure")?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Cannot {operation} at {}: {}",
+                    directory.display(),
+                    error.cause()
+                )
+            );
+        }
+        Ok(())
     }
 }

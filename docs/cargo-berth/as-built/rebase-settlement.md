@@ -6,7 +6,15 @@ A checkpointed (`Outstanding`) reservation protects a phase interval `phase_star
 
 ## How it works
 
-Reconciliation judges each reservation at its judged branch: its recorded integration target, or the repository trunk when that target ref is missing. For a lane targeting an integration branch, reaching that branch is final: settlement releases the lane there once the branch has a cover, a reservation held in that branch's checkout against the branch's own target. Until then the lane stays outstanding. The retained field name `trunk_oid` denotes the judged branch's commit in this context. That commit comes from `IntegrationProofRef` (`src/git/refs.rs`) through `reservation::current_trunk`: the branch's upstream commit when an upstream is configured (`Upstream`), else the local branch (`LocalOnly`). A configured upstream that cannot be read is unavailable evidence, never the local branch, so a local merge that is not pushed stays `not_integrated`. The holder checkout is observed once per worktree and target, and each reservation's merge extent is its share of that observation ([parallel-phases.md](parallel-phases.md)), so a change unique to the integration branch does not enter the lane's extent.
+Reconciliation judges each reservation at its judged branch: its recorded integration target, or the repository trunk when that target ref is missing. For a lane targeting an integration branch, reaching that branch is final: settlement releases the lane there once the branch has a cover, a reservation held in that branch's checkout against the branch's own target. Until then the lane stays outstanding. The retained field name `trunk_oid` denotes the judged branch's commit in this context. That commit comes from `IntegrationProofRef` (`src/git/refs/mod.rs`) through `reservation::current_trunk`: the branch's upstream commit when an upstream is configured (`Upstream`), else the local branch (`LocalOnly`). A configured upstream that cannot be read is unavailable evidence, never the local branch, so a local merge that is not pushed stays `not_integrated`. The holder checkout is observed once per worktree and target, and each reservation's merge extent is its share of that observation ([parallel-phases.md](parallel-phases.md)), so a change unique to the integration branch does not enter the lane's extent.
+
+For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
+
+For a released reservation, reconciliation checks the current tip but can keep an earlier `trunk_oid` in the journal.
+It skips `EvidenceRevalidated` only when both proofs are `ProtectedTipAncestor` with the same witness and only `trunk_oid` changes.
+Git must confirm that the current tip descends from the stored proving commit.
+A later rewrite uses that stored commit for comparison.
+Retention maintenance, outstanding settlement and explicit release continue as before.
 
 ### Settlement
 
@@ -42,7 +50,7 @@ Two later steps of the same plan also release by themselves, and neither claims 
 
 `release` reconciles first. A reservation the reconcile pass settled answers `Released` with that disposition whatever the request. `ReleaseRequest.selection` is a `ReleaseSelection`: `IntegrationCheckpoint` for a bare `release`, `KeepWork(KeptWorkReason)` for `--keep-work --why`, or `Abandon(AbandonmentReason)` for `--abandon --why`. The two explicit selections skip every integration judgment below. `release_operation_for_request` appends `Release` with `KeptOnBranch(reason)` or `Abandoned(reason)`, source `Command`, and `ReleaseRetentionPlan::Preserve`, for an active or outstanding reservation; a released one is `AlreadyReleased`. For `IntegrationCheckpoint`: when the reservation's evidence is `Integrated` but `cover_is_missing` holds for it, `release` returns envelope status `outstanding` with payload `TargetUncovered { reservation_id, target }` and releases nothing. Otherwise it judges the checkpoint at the branch `IntegrationTarget::judging_branch` returns: the recorded target, or the repository trunk when that ref is missing. If the reconcile pass settled the requested reservation, the verb returns `Released { disposition, marker: AlreadyAbsent, session_mapping_publication }` with that reservation's alerts removed. Otherwise an outstanding reservation goes through `outstanding_operation`, which calls `judge_integration` against the share the leading reconcile just recorded. An `Integrated` judgment appends `EvidenceRevalidated` and then `Release` in one locked transaction (`CommittedActionValidation::AppendWithPrerequisites`), so a release after the merge answers `released` in one call. An `Outstanding` judgment answers `outstanding` (or `resnapshotted` when the holder's HEAD moved past the protected tip) and names the pending paths. A later call on a released reservation reaches `released_evidence_operation`, which appends `EvidenceRevalidated` and reports `AlreadySettled`. `Abandoned`, `RetiredOrphan`, `KeptOnBranch` and `UnchangedScopes` dispositions (`ReleaseRevalidationSubject::None`) are rejected as `AlreadyReleased`.
 
-`ReleaseRetentionPlan` (`src/verb/release.rs`) picks the ref action that runs after the append:
+`ReleaseRetentionPlan` (`src/verb/release/mod.rs`) picks the ref action that runs after the append:
 
 - `Preserve` when evidence is `ObjectUnknown`, or when an `Integrated` disposition's evidence carries a `Historical` witness.
 - `RetainProtectedTip { reservation_id, protected_tip }` for ordinary checkpoints.
@@ -204,7 +212,7 @@ Hook notices route these alerts through `AlertRouting` (`src/alert.rs`), built b
 - Git work stays bounded at one cold scoped admission per observed target tip per pass. Historical discovery, certification, current-tip replay, and mapped rewrite acceptance all share that slot.
 - A historical proof that could not be evaluated is never journalled as a negative verdict. It stays retryable.
 - Older journal records and pending markers decode and replay unchanged. New fields are optional, and an absent field means preserve or legacy. Bytes under `tests/fixtures/reader_compat` stay unchanged.
-- The wire contract grows only by additive variants and fields. `output-contract.json` matches the generator byte for byte.
+- Rebase settlement adds variants and fields to the wire contract. `output-contract.json` matches the generator byte for byte.
 
 ## Calibration and gotchas
 

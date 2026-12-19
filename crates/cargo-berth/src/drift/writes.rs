@@ -88,13 +88,11 @@ impl CommittedWriteSelection {
             return Ok(Self::Unclassified);
         }
         let invocation = git::incursion_path_log(repository.repository_root(), target, paths);
-        let output = git_output::completed_git_output(
-            invocation.output_availability,
-            &["log", "unit-authored paths"],
-        )?;
+        let output = git_output::completed_git_output(invocation)?;
         // Dense combined merge diffs name only paths changed relative to every parent:
         // the resolution is the unit's write, while a path copied from a parent is not.
-        let commits = git_output::parse_incursion_path_log(&output.stdout)?;
+        let commits = git_output::parse_incursion_path_log(&output.output.stdout)
+            .map_err(|error| error.output_at(&output.source))?;
         if no_new_target_history {
             return Ok(Self::writes_from_first_parent_intervals(
                 ancestry,
@@ -119,7 +117,11 @@ impl CommittedWriteSelection {
         anchors.extend(anchor_states.iter().filter_map(|(anchor, state)| {
             (*state != IncursionAttributionAnchorState::ObjectUnknown).then_some(anchor.clone())
         }));
-        let ranges = git::incursion_range_commits(repository.repository_root(), &anchors, target)?;
+        let ranges = git::incursion_range_commits(repository.repository_root(), &anchors, target)
+            .map_err(DriftFingerprintError::query_at(
+            "read commit history",
+            repository.repository_root(),
+        ))?;
         // Intersecting HEAD-minus-each-target excludes the union of integrated history.
         let mut authored = ranges[0].clone();
         for range in &ranges[1..tips.len()] {

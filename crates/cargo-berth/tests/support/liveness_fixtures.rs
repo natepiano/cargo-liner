@@ -672,7 +672,9 @@ pub(super) const HISTORY_MANUAL_ORPHAN_RECOVERY_ACCEPTS_THE_RESERVATION_TARGET:
         assert_eq!(refusal["status"], "invalid_input");
         assert_eq!(
             refusal["message"],
-            "the --integrated-as commit must resolve in this repository and be reachable from the reservation's target"
+            format!(
+                "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}. Run `git log --oneline {target_before}`."
+            )
         );
 
         recorded_history::save(
@@ -988,7 +990,9 @@ pub(super) fn assert_retire_orphan_is_already_resolved(repository: &Path, reserv
     assert_eq!(refused_json["status"], "invalid_input");
     assert_eq!(
         refused_json["message"],
-        "the reservation is already resolved"
+        format!(
+            "Reservation {reservation_id} is already resolved. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the disposition."
+        )
     );
 }
 

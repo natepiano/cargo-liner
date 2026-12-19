@@ -13,15 +13,10 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
+use support::parity::output_with_input;
 
-const ORACLE: &[u8] = include_bytes!("oracle/outside_rename.py");
-const RELOCATION_ORACLE: &[u8] = include_bytes!("oracle/same_declaration.py");
 const REPAIR_CASES: &[&str] = &[
     "nested_trait_crate",
     "raw_cfg_argument",
@@ -51,9 +46,6 @@ struct OracleReplies {
 
 #[test]
 fn outside_rename_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let temporary = fixture_tempdir("cargo-style-outside-rename-");
     let root = temporary.path();
     let repo = root.join("repo");
@@ -68,7 +60,7 @@ fn outside_rename_matches_python_in_request_order() -> TestResult<()> {
         ],
     )?;
 
-    let oracle = oracle_replies(&checkout, root)?;
+    let oracle = oracle_replies(root)?;
     for name in REPAIR_CASES {
         assert!(
             oracle.cases.iter().any(|case| case.name == *name),
@@ -84,26 +76,10 @@ fn outside_rename_matches_python_in_request_order() -> TestResult<()> {
     Ok(())
 }
 
-fn oracle_replies(checkout: &ParityPython, root: &Path) -> TestResult<OracleReplies> {
+fn oracle_replies(root: &Path) -> TestResult<OracleReplies> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    std::fs::write(root.join("same_declaration.py"), RELOCATION_ORACLE)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONPATH", root)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE,
-    )?;
+    let output = support::restore(root, "oracle/outside_rename")?;
     assert!(
         output.status.success(),
         "The Python outside rename oracle failed: {}",

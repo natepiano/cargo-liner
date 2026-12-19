@@ -2,6 +2,7 @@
 //! publish.
 
 use std::convert::Infallible;
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -43,6 +44,7 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::RepositorySnapshot;
+use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
 use crate::ids::ReservationId;
@@ -62,6 +64,7 @@ use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reconcile::ReconciledDriftPreflight;
+use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
@@ -136,7 +139,7 @@ pub(crate) fn execute(
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error);
         },
     };
     // This must precede reconciliation as well as fingerprint observation: no comparison
@@ -179,7 +182,7 @@ pub(crate) fn execute(
             &repository,
             &ledger,
             prepared,
-            &reconciliation_report.repository_snapshot,
+            &reconciliation_report,
             recovery_command_line,
             &mut capacity_recovery,
         )
@@ -190,33 +193,30 @@ pub(crate) fn execute(
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path),
-        Err(DriftExecutionError::Selection(error)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Drift, &error.to_string())
-        },
+        Err(DriftExecutionError::Selection(error)) => OutputEnvelope::invalid_input(
+            CommandVerb::Drift,
+            &error.diagnostic(repository.context().repository_root()),
+        ),
         Err(DriftExecutionError::PostWriteClaimRejected(rejection)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Drift, &rejection.to_string())
+            OutputEnvelope::invalid_with_recovery(
+                CommandVerb::Drift,
+                &rejection.diagnostic(repository.context().repository_root()),
+            )
         },
         Err(DriftExecutionError::CoordinationIdentity(rejection)) => {
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
         },
         Err(DriftExecutionError::Claim(error)) => error.into_output(CommandVerb::Drift),
-        Err(DriftExecutionError::Transaction(LedgerTransactionError::LockContention)) => {
-            OutputEnvelope::contention(
-                CommandVerb::Drift,
-                &LedgerTransactionError::LockContention.to_string(),
-            )
+        Err(DriftExecutionError::Transaction(error)) => {
+            OutputEnvelope::transaction_error(CommandVerb::Drift, &error)
         },
-        Err(DriftExecutionError::Transaction(LedgerTransactionError::CorrectableInput(error))) => {
-            OutputEnvelope::invalid_input(CommandVerb::Drift, &error.to_string())
+        Err(DriftExecutionError::Ledger(error)) => {
+            OutputEnvelope::ledger_error(CommandVerb::Drift, &error)
         },
-        Err(
-            DriftExecutionError::Ledger(error)
-            | DriftExecutionError::Transaction(LedgerTransactionError::LedgerUnreadable(error)),
-        ) => OutputEnvelope::ledger_error(CommandVerb::Drift, &error),
         Err(DriftExecutionError::Replay(error)) => {
-            OutputEnvelope::replay_failure(CommandVerb::Drift, &error)
+            OutputEnvelope::replay_failure(CommandVerb::Drift, ledger.journal_path(), &error)
         },
-        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error.to_string()),
+        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error),
     };
     // `alert_routing` uses `EngineAnswerOccasion::current`: hook-driven drift answers one
     // worktree's session, so it carries only that worktree's alerts; drift run by hand carries
@@ -269,8 +269,12 @@ fn prepare_drift_execution(
         worktree_context,
         recovery_command_line,
     );
-    let acting_identity =
-        validated_drift_identity(worktree_id, &initial_reservations, &identity_validation)?;
+    let acting_identity = validated_drift_identity(
+        worktree_context.repository_root(),
+        worktree_id,
+        &initial_reservations,
+        &identity_validation,
+    )?;
     let initial_subjects = request
         .reservation
         .resolve(&initial_reservations, acting_identity)?;
@@ -301,7 +305,7 @@ fn execute_inner(
     repository: &crate::git::RepositorySnapshot,
     ledger: &Ledger,
     prepared: PreparedDriftExecution,
-    repository_snapshot: &RepositorySnapshot,
+    reconciliation_report: &ReconciliationReport,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
@@ -322,7 +326,7 @@ fn execute_inner(
     };
     observation.changes.select_unit_writes(
         repository,
-        repository_snapshot,
+        &reconciliation_report.repository_snapshot,
         &initial_reservations,
     )?;
     if !observation
@@ -384,7 +388,7 @@ fn execute_inner(
         initial_subjects.reporting.as_slice(),
         &observation,
         acting_identity,
-        repository_snapshot,
+        &reconciliation_report.repository_snapshot,
         path_case,
     )?;
     let drift_mutation_context = DriftMutationContext {
@@ -399,7 +403,8 @@ fn execute_inner(
         pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
         acting_head_containment: &acting_head_containment,
     };
-    let mut report = transact_classification(&drift_mutation_context)?;
+    let (mut report, maintenance) = transact_classification(&drift_mutation_context)?;
+    maintenance.report_new_deletion(&reconciliation_report.retention_maintenance);
     provenance::name_incursion_commits(
         &initial_reservations,
         &observation.changes,
@@ -505,6 +510,7 @@ fn classify_foreign_paths_before_lock(
 }
 
 fn validated_drift_identity(
+    root: &Path,
     worktree_id: WorktreeId,
     reservations: &RetainedReservationSet,
     identity_validation: &CoordinationIdentityValidationContext,
@@ -512,7 +518,11 @@ fn validated_drift_identity(
     let resolved_edit_authorization = identity_validation.resolved_edit_authorization();
     if resolved_edit_authorization.worktree_id != worktree_id {
         return Err(DriftExecutionError::Ledger(
-            LedgerError::WorktreeIdentityMismatch,
+            LedgerError::WorktreeIdentityMismatch {
+                path:        root.to_owned(),
+                observed_id: worktree_id,
+                holder:      resolved_edit_authorization.worktree_id,
+            },
         ));
     }
     coordination_identity::validate_coordination_identity(reservations, identity_validation)?;
@@ -559,7 +569,7 @@ fn comparable_worktree(
                 if matches!(
                     request.reservation,
                     DriftReservationSelection::EveryActiveForPostCommit { .. }
-                ) && error.kind() == ErrorKind::NotFound =>
+                ) && error.cause().kind() == ErrorKind::NotFound =>
             {
                 return Ok(WorktreeComparability::IdentityNotRecorded);
             },
@@ -729,7 +739,7 @@ fn paths_from_scopes(
 /// Prepare classification before acquisition, then commit only against its journal generation.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
-) -> Result<DriftReport, DriftExecutionError> {
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
     let actor_run = context
         .acting_identity
         .run_for_mutation(context.request.reservation)?
@@ -820,10 +830,20 @@ fn transact_classification(
                 },
             }
         },
-        |report, _, _| Ok::<DriftReport, Infallible>(report),
+        |report, _, failures| Ok::<_, Infallible>((report, failures.head_maintenance.clone())),
     );
+    finish_classification(outcome)
+}
+
+/// Return pending deletions with the report.
+fn finish_classification(
+    outcome: Result<
+        LedgerReconciliationOutcome<DriftTransactionRejection, (DriftReport, RetentionMaintenance)>,
+        LedgerCommittedActionError<Infallible>,
+    >,
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
     match outcome {
-        Ok(LedgerReconciliationOutcome::Appended { output: report, .. }) => Ok(report),
+        Ok(LedgerReconciliationOutcome::Appended { output, .. }) => Ok(output),
         Ok(LedgerReconciliationOutcome::Rejected(rejection)) => Err(rejection.into()),
         Err(LedgerCommittedActionError::Transaction(error)) => {
             Err(DriftExecutionError::Transaction(error))
@@ -835,7 +855,6 @@ fn transact_classification(
 /// A drift command failed before it could publish a coherent result.
 #[derive(Debug)]
 enum DriftExecutionError {
-    Io(std::io::Error),
     Ledger(LedgerError),
     Replay(ReservationReplayError),
     Selection(DriftSelectionError),
@@ -858,7 +877,6 @@ enum PostWriteClaimRejection {
 impl Display for DriftExecutionError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
             Self::Replay(error) => error.fmt(formatter),
             Self::Selection(error) => error.fmt(formatter),
@@ -869,6 +887,26 @@ impl Display for DriftExecutionError {
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
             Self::PostWriteClaimRejected(rejection) => rejection.fmt(formatter),
         }
+    }
+}
+
+impl PostWriteClaimRejection {
+    fn diagnostic(&self, root: &Path) -> String {
+        let action = match self {
+            Self::InvalidDeclaredScopes(_) | Self::MissingChangedPath => {
+                "Run `git status --short` to check the changed paths."
+            },
+            Self::ReservationLimitReached(_) => {
+                "Run `cargo-berth board --json` to find finished reservations to release."
+            },
+            Self::EnrollmentDisappeared(_) => {
+                "Restore the configuration. Run `cargo-berth board --json` to verify enrollment."
+            },
+        };
+        format!(
+            "Cannot claim after the write in {}: {self}. {action}",
+            root.display()
+        )
     }
 }
 
@@ -885,18 +923,12 @@ impl Display for PostWriteClaimRejection {
                 "repository enrollment disappeared while claiming; expected {}",
                 expected_configuration_path.display()
             ),
-            Self::MissingChangedPath => {
-                formatter.write_str("the post-write claim had no changed path")
-            },
+            Self::MissingChangedPath => formatter.write_str("no path changed"),
         }
     }
 }
 
-impl std::error::Error for DriftExecutionError {}
-
-impl From<std::io::Error> for DriftExecutionError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
-}
+impl Error for DriftExecutionError {}
 
 impl From<LedgerError> for DriftExecutionError {
     fn from(error: LedgerError) -> Self { Self::Ledger(error) }
@@ -928,8 +960,8 @@ impl From<CoordinationIdentityValidationError> for DriftExecutionError {
             CoordinationIdentityValidationError::Rejected(rejection) => {
                 Self::CoordinationIdentity(rejection)
             },
-            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
-                Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot)
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot(path))
             },
         }
     }
@@ -950,6 +982,8 @@ mod tests {
     use tempfile::TempDir;
     use tempfile::tempdir;
 
+    use super::DriftSelectionError;
+    use super::PostWriteClaimRejection;
     use super::PreparedDriftExecution;
     use super::prepare_drift_execution;
     use crate::coordination_identity::RecoveryCommandLine;
@@ -967,6 +1001,7 @@ mod tests {
     use crate::ledger::WorktreeContext;
     use crate::output::OutputEnvelope;
     use crate::reservation::RetainedReservationSet;
+    use crate::scope::DeclaredReservationScopeSetError;
 
     struct WorktreeComparisonFixture {
         repository:       TempDir,
@@ -1016,8 +1051,38 @@ mod tests {
             let LedgerError::Io(error) = error else {
                 panic!("missing worktree identity should report a filesystem error");
             };
-            assert_eq!(error.kind(), ErrorKind::NotFound);
+            assert_eq!(error.cause().kind(), ErrorKind::NotFound);
         }
+    }
+
+    #[test]
+    fn invalid_drift_input_names_the_worktree() {
+        let root = PathBuf::from("/repo");
+        assert_eq!(
+            DriftSelectionError::NoPostCommitCandidate.diagnostic(&root),
+            "Cannot select a reservation for drift in /repo: post-commit drift found no active reservation candidate"
+        );
+        assert_eq!(
+            DriftSelectionError::UnidentifiedActingRun.diagnostic(&root),
+            "Cannot select a reservation for drift in /repo: drift requires a live session mapping, active coordination-run marker, or CARGO_BERTH_RUN"
+        );
+        assert_eq!(
+            PostWriteClaimRejection::ReservationLimitReached(4).diagnostic(&root),
+            "Cannot claim after the write in /repo: repository policy permits at most 4 live reservations. Run `cargo-berth board --json` to find finished reservations to release."
+        );
+        assert_eq!(
+            PostWriteClaimRejection::InvalidDeclaredScopes(DeclaredReservationScopeSetError::Empty)
+                .diagnostic(&root),
+            "Cannot claim after the write in /repo: provide at least one reservation path and retry. Run `git status --short` to check the changed paths."
+        );
+        assert_eq!(
+            PostWriteClaimRejection::EnrollmentDisappeared("/repo/config".into()).diagnostic(&root),
+            "Cannot claim after the write in /repo: repository enrollment disappeared while claiming; expected /repo/config. Restore the configuration. Run `cargo-berth board --json` to verify enrollment."
+        );
+        assert_eq!(
+            PostWriteClaimRejection::MissingChangedPath.diagnostic(&root),
+            "Cannot claim after the write in /repo: no path changed. Run `git status --short` to check the changed paths."
+        );
     }
 
     #[test]

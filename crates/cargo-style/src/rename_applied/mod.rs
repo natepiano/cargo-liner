@@ -21,10 +21,32 @@ use crate::rename_admission::RenameRefusal;
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum RenameApplied {
     AppliedInCode,
-    NotApplied { path: String },
-    NoAppliedCheck { kind: String },
+    #[serde(rename = "applied_in_code")]
+    AppliedInlineModule {
+        inline_module: InlineModuleRename,
+    },
+    NotApplied {
+        path: String,
+    },
+    NoAppliedCheck {
+        kind: String,
+    },
     Blocked(OuterBinding),
     Unproved(RenameRefusal),
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct InlineModuleRename {
+    pair:           InlineModulePair,
+    parent_modules: Vec<String>,
+}
+
+#[derive(Clone, Serialize)]
+struct InlineModulePair {
+    qualifier: Vec<String>,
+    parent:    String,
+    old:       String,
+    new:       String,
 }
 
 #[derive(Debug, thiserror::Error)]

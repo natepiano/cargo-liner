@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
 use std::path::Path;
 
+use super::CratesIoReleaseState;
 use super::cargo::CargoParseResult;
 use super::cargo::Package;
 use super::cargo::RustInfo;
@@ -36,6 +37,33 @@ pub(crate) enum RootItem {
 }
 
 impl RootItem {
+    pub(crate) fn transfer_lint_runs(&mut self, old: &Self, path: &AbsolutePath) {
+        if let Some(source) = old.lint_at_path(path.as_path()).cloned()
+            && let Some(target) = self.lint_at_path_mut(path.as_path())
+        {
+            *target = source;
+        }
+    }
+
+    /// Copy the complete crates.io release from `old` onto the freshly-scanned
+    /// `self` for the node at `path`. The node is either a `RustInfo` (workspace
+    /// root, member, or standalone package) or a `VendoredPackage`; both store the
+    /// values set by `BackgroundMsg::CratesIoVersion`.
+    pub(crate) fn transfer_crates_io(&mut self, old: &Self, path: &AbsolutePath) {
+        if let Some(source_rust_info) = old.rust_info_at_path(path)
+            && let CratesIoReleaseState::Released(_) = &source_rust_info.crates_io
+            && let Some(target_rust_info) = self.rust_info_at_path_mut(path)
+        {
+            target_rust_info.crates_io = source_rust_info.crates_io.clone();
+        }
+        if let Some(source_vendored_package) = old.vendored_at_path(path)
+            && let CratesIoReleaseState::Released(_) = &source_vendored_package.crates_io
+            && let Some(target_vendored_package) = self.vendored_at_path_mut(path)
+        {
+            target_vendored_package.crates_io = source_vendored_package.crates_io.clone();
+        }
+    }
+
     pub(crate) fn visibility(&self) -> Visibility {
         match self {
             Self::Rust(p) => p.visibility(),

@@ -2,24 +2,22 @@ use std::io::Result;
 use std::path::Path;
 use std::rc::Rc;
 
-use tui_pane::AppContext;
-use tui_pane::FocusedPane;
 use tui_pane::FrameworkOverlayId;
 use tui_pane::GlobalAction as FrameworkGlobalAction;
 use tui_pane::KeyBind;
 
 use super::open_paths_in_editor;
 use crate::project::AbsolutePath;
-use crate::project::ProjectFields;
-use crate::project::RootItem;
-use crate::project::RustProject;
 use crate::tui::app::App;
 use crate::tui::app::SelectedRootItem;
-use crate::tui::finder;
 use crate::tui::integration::AppGlobalAction;
-use crate::tui::integration::AppPaneId;
 use crate::tui::settings;
 use crate::tui::state::KeymapFilePath;
+
+enum OverlayEditorTarget {
+    File(AbsolutePath),
+    Unavailable,
+}
 
 pub(in crate::tui) fn open_in_editor(app: &mut App) {
     if app.project_list.selected_project_is_deleted() {
@@ -30,46 +28,28 @@ pub(in crate::tui) fn open_in_editor(app: &mut App) {
         );
         return;
     }
-    let Some(selected_path) = app
-        .project_list
-        .selected_project_path()
-        .map(std::path::Path::to_path_buf)
-    else {
+    let Some(selected_path) = app.project_list.selected_project_path() else {
         return;
     };
-    let abs_path = app
-        .project_list
-        .iter()
-        .find_map(|item| match &item.root_item {
-            RootItem::Rust(RustProject::Workspace(ws))
-                if ws.groups().iter().any(|g| {
-                    g.members()
-                        .iter()
-                        .any(|m| m.path() == selected_path.as_path())
-                }) =>
-            {
-                Some(ws.path().to_path_buf())
-            },
-            _ => None,
-        })
-        .unwrap_or(selected_path);
-
-    let _ = open_paths_in_editor(app.config.editor(), [&abs_path]);
+    let path = app.project_list.editor_path(selected_path);
+    let _ = open_paths_in_editor(app.config.editor(), [path]);
 }
 
 fn open_path_in_editor(editor: &str, path: &Path) -> Result<()> {
     open_paths_in_editor(editor, [path])
 }
 
-pub(super) fn framework_overlay_editor_target_path(
+fn framework_overlay_editor_target_path(
     overlay: FrameworkOverlayId,
     config_path: Option<&Path>,
-    keymap_path: Option<&Path>,
-) -> Option<AbsolutePath> {
-    match overlay {
-        FrameworkOverlayId::Settings => config_path.map(AbsolutePath::from),
-        FrameworkOverlayId::Keymap => keymap_path.map(AbsolutePath::from),
-        FrameworkOverlayId::GlobalShortcuts => None,
+    keymap_path: KeymapFilePath<'_>,
+) -> OverlayEditorTarget {
+    match (overlay, config_path, keymap_path) {
+        (FrameworkOverlayId::Settings, Some(path), _)
+        | (FrameworkOverlayId::Keymap, _, KeymapFilePath::Resolved(path)) => {
+            OverlayEditorTarget::File(AbsolutePath::from(path))
+        },
+        _ => OverlayEditorTarget::Unavailable,
     }
 }
 
@@ -91,11 +71,8 @@ pub(super) fn handle_framework_overlay_editor_key(
         FrameworkOverlayId::Keymap => "Keymap editor failed",
         FrameworkOverlayId::GlobalShortcuts => return false,
     };
-    let keymap_path = match app.keymap.path() {
-        KeymapFilePath::Unavailable => None,
-        KeymapFilePath::Resolved(path) => Some(path),
-    };
-    let Some(path) = framework_overlay_editor_target_path(overlay, app.config.path(), keymap_path)
+    let OverlayEditorTarget::File(path) =
+        framework_overlay_editor_target_path(overlay, app.config.path(), app.keymap.path())
     else {
         return false;
     };
@@ -106,31 +83,8 @@ pub(super) fn handle_framework_overlay_editor_key(
     true
 }
 
-pub(in crate::tui) fn open_finder(app: &mut App) {
-    let (index, col_widths) = finder::build_finder_index(&app.project_list);
-    let finder = &mut app.project_list.finder;
-    finder.index = index;
-    finder.col_widths = col_widths;
-    app.overlays.set_finder_return(*app.framework.focused());
-    app.set_focus(FocusedPane::App(AppPaneId::Finder));
-    app.overlays.open_finder();
-    let finder = &mut app.project_list.finder;
-    finder.query.clear();
-    finder.results.clear();
-    finder.total = 0;
-    app.overlays.finder_pane.viewport.home();
-}
-
-fn shell_escape_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if path.is_empty() {
-        return "''".to_string();
-    }
-    format!("'{}'", path.replace('\'', "'\\''"))
-}
-
 pub(super) fn terminal_shell_command(command: &str, selected_path: &Path) -> String {
-    command.replace("{path}", &shell_escape_path(selected_path))
+    command.replace("{path}", &tui_pane::shell_escape_path(selected_path))
 }
 
 fn open_settings_to_terminal_command(app: &mut App) {

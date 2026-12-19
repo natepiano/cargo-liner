@@ -5,6 +5,7 @@ mod path_parser;
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -16,6 +17,7 @@ pub(crate) use path_parser::DeclaredReservationScopeError;
 use path_parser::ScopePathParser;
 
 use crate::ids::ReservationScopePath;
+use crate::ledger::FileOperationError;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ScopeKind;
@@ -42,8 +44,16 @@ pub(crate) struct DeclaredReservationScopeSet(ReservationScopeSet);
 impl PathCase {
     /// Read `core.ignoreCase` from the common git configuration without a subprocess.
     pub(crate) fn read(common_git_directory: &Path) -> Result<Self, PathCaseError> {
-        let configuration = fs::read_to_string(common_git_directory.join(GIT_CONFIG_FILE_NAME))?;
-        parse_path_case(&configuration)
+        let path = common_git_directory.join(GIT_CONFIG_FILE_NAME);
+        let configuration = fs::read_to_string(&path)
+            .map_err(PathCaseError::at("read the Git path-case policy", &path))?;
+        parse_path_case(&configuration).map_err(|cause| {
+            PathCaseError::new(
+                "parse the Git path-case policy",
+                &path,
+                std::io::Error::other(cause),
+            )
+        })
     }
 
     pub(super) fn component_eq(self, left: &str, right: &str) -> bool {
@@ -234,31 +244,7 @@ impl ReservationScopeSet {
     }
 }
 
-/// A failure while reading or interpreting `core.ignoreCase`.
-#[derive(Debug)]
-pub(crate) enum PathCaseError {
-    /// The common git configuration could not be read.
-    Io(std::io::Error),
-    /// `core.ignoreCase` used a value git does not recognize as Boolean.
-    InvalidValue(String),
-}
-
-impl Display for PathCaseError {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "could not read git path-case policy: {error}"),
-            Self::InvalidValue(value) => {
-                write!(formatter, "invalid core.ignoreCase Boolean value: {value}")
-            },
-        }
-    }
-}
-
-impl std::error::Error for PathCaseError {}
-
-impl From<std::io::Error> for PathCaseError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
-}
+pub(crate) type PathCaseError = FileOperationError;
 
 /// A failure while constructing a non-empty declared scope set.
 #[derive(Debug)]
@@ -278,13 +264,13 @@ impl Display for DeclaredReservationScopeSetError {
     }
 }
 
-impl std::error::Error for DeclaredReservationScopeSetError {}
+impl Error for DeclaredReservationScopeSetError {}
 
 impl From<DeclaredReservationScopeError> for DeclaredReservationScopeSetError {
     fn from(error: DeclaredReservationScopeError) -> Self { Self::InvalidScope(error) }
 }
 
-fn parse_path_case(configuration: &str) -> Result<PathCase, PathCaseError> {
+fn parse_path_case(configuration: &str) -> Result<PathCase, String> {
     let mut in_core_section = false;
     let mut path_case = PathCase::Sensitive;
     for line in configuration.lines() {
@@ -311,7 +297,12 @@ fn parse_path_case(configuration: &str) -> Result<PathCase, PathCaseError> {
         path_case = match value.trim().to_ascii_lowercase().as_str() {
             "true" | "yes" | "on" | "1" => PathCase::Insensitive,
             "false" | "no" | "off" | "0" => PathCase::Sensitive,
-            _ => return Err(PathCaseError::InvalidValue(value.trim().to_owned())),
+            _ => {
+                return Err(format!(
+                    "invalid core.ignoreCase Boolean value: {}",
+                    value.trim()
+                ));
+            },
         };
     }
     Ok(path_case)
@@ -328,8 +319,47 @@ mod tests {
     use super::DeclaredReservationScopeSet;
     use super::PathCase;
     use super::parse_path_case;
+    use crate::git::GitError;
     use crate::ledger::ReservationScope;
     use crate::ledger::ScopeKind;
+
+    #[test]
+    fn path_case_errors_distinguish_read_and_parse() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join(super::GIT_CONFIG_FILE_NAME);
+        let cause = std::fs::read(&path)
+            .err()
+            .ok_or("expected missing config")?;
+        let read = PathCase::read(root.path())
+            .err()
+            .ok_or("expected read failure")?;
+        assert_eq!(
+            read.to_string(),
+            format!(
+                "Cannot read the Git path-case policy at {}: {cause}",
+                path.display()
+            )
+        );
+        assert_eq!(
+            GitError::PathCase(read).to_string(),
+            format!(
+                "Cannot read the Git path-case policy at {}: {cause}",
+                path.display()
+            )
+        );
+        std::fs::write(&path, "[core]\nignoreCase = invalid\n")?;
+        let parse = PathCase::read(root.path())
+            .err()
+            .ok_or("expected parse failure")?;
+        assert_eq!(
+            parse.to_string(),
+            format!(
+                "Cannot parse the Git path-case policy at {}: invalid core.ignoreCase Boolean value: invalid",
+                path.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn parsing_is_lexical_and_accepts_future_paths() {

@@ -12,6 +12,7 @@ use super::declaration::Declaration;
 use super::pairs::PairIndex;
 use super::pairs::RenamePairs;
 use super::patterns::BindingScope;
+use super::patterns::PatternKind;
 use super::presence;
 use super::presence::Presence;
 use super::presence::PresenceRefusal;
@@ -52,7 +53,8 @@ pub(super) struct BindingEdit {
 
 pub(super) struct Alignment {
     pub(super) edits:     Vec<BindingEdit>,
-    pub(super) locations: Vec<usize>,
+    /// Each old token has a new index unless the comparison skips that token.
+    pub(super) locations: Vec<Option<usize>>,
 }
 
 pub(super) enum AlignmentProof {
@@ -120,10 +122,12 @@ pub(super) fn map_approved_renames(
         },
         Err(cause) => return refused(cause, rename),
     };
-    let Some(&current_index) = aligned
+    let Some(current_index) = aligned
         .alignment
         .locations
         .get(old_scope.declaration - aligned.old_start)
+        .copied()
+        .flatten()
     else {
         return refused(RefusalCause::DeclarationPositionUnproved, rename);
     };
@@ -159,11 +163,13 @@ pub(super) fn map_approved_renames(
             .locations
             .into_iter()
             .enumerate()
-            .map(|(old, new)| {
-                (
-                    previous.token_offset(aligned.old_start + old),
-                    scan.token_offset(aligned.start + new),
-                )
+            .filter_map(|(old, location)| {
+                location.map(|new| {
+                    (
+                        previous.token_offset(aligned.old_start + old),
+                        scan.token_offset(aligned.start + new),
+                    )
+                })
             })
             .collect(),
     })
@@ -280,7 +286,7 @@ fn align_region(
     if previous.words[before.clone()] == scan.words[after.clone()] {
         return AlignmentProof::Proved(Alignment {
             edits:     Vec::new(),
-            locations: (0..before.len()).collect(),
+            locations: (0..before.len()).map(Some).collect(),
         });
     }
     let Ok(before) = BindingScan::read(previous.region(before)) else {
@@ -301,9 +307,18 @@ pub(super) fn binding_alignment(
     let mut locations = Vec::with_capacity(before.words.len());
     let (mut old_index, mut new_index) = (0, 0);
     while old_index < before.words.len() && new_index < after.words.len() {
-        locations.push(new_index);
         let old = before.word(old_index);
         let new = after.word(new_index);
+        if old == ")" && wrapped_parameter_comma(after, new_index) {
+            new_index += 1;
+            continue;
+        }
+        if new == ")" && wrapped_parameter_comma(before, old_index) {
+            locations.push(None);
+            old_index += 1;
+            continue;
+        }
+        locations.push(Some(new_index));
         if new == old
             && after.word(new_index + 1) == ":"
             && let Some(pair) = pairs.index(old, after.word(new_index + 2))
@@ -324,7 +339,7 @@ pub(super) fn binding_alignment(
             && let Some(pair) = pairs.index(before.word(old_index + 2), new)
             && after.shorthand(new_index)
         {
-            locations.extend([new_index, new_index]);
+            locations.extend([Some(new_index); 2]);
             edits.push(BindingEdit {
                 before: old_index + 2,
                 after: new_index,
@@ -365,6 +380,19 @@ pub(super) fn binding_alignment(
     } else {
         AlignmentProof::Unproved
     }
+}
+
+fn wrapped_parameter_comma(scan: &BindingScan, index: usize) -> bool {
+    scan.word(index) == ","
+        && scan.word(index + 1) == ")"
+        && scan.tokens[index].line != scan.tokens[index + 1].line
+        && scan.parents.get(&index).is_some_and(|opening| {
+            scan.ends.get(opening) == Some(&(index + 1))
+                && scan.sites.iter().any(|site| {
+                    site.kind == PatternKind::FunctionParameter
+                        && scan.parents.get(&site.pattern.start) == Some(opening)
+                })
+        })
 }
 
 fn capture_alignment(left: &str, right: &str, pairs: &RenamePairs<'_>) -> Option<Vec<PairIndex>> {
@@ -498,4 +526,68 @@ fn restored_presence(
         |_| unproved_presence(RefusalCause::TokensUnread, rename),
         |restored| restored.presence(scope, rename.new, policy),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::AlignmentProof;
+    use super::BindingScan;
+    use super::RenamePairs;
+    use super::binding_alignment;
+
+    const COMPACT: &str = "fn normalize(commands: &[Config]) -> usize {\n    commands.len()\n}\n";
+    const WRAPPED: &str =
+        "fn normalize(\n    commands: &[Config],\n) -> usize {\n    commands.len()\n}\n";
+    const OLD_NAME: &str = "commands";
+    const NEW_NAME: &str = "lint_command_configs";
+
+    #[test]
+    fn aligns_an_added_or_removed_wrapped_parameter_comma() -> Result<(), Box<dyn Error>> {
+        let pairs: RenamePairs<'_> = std::iter::once((OLD_NAME, NEW_NAME)).collect();
+        for (original, edited) in [(COMPACT, WRAPPED), (WRAPPED, COMPACT)] {
+            let before = BindingScan::read(original.to_owned())?;
+            let after = BindingScan::read(edited.replace(OLD_NAME, NEW_NAME))?;
+            let AlignmentProof::Proved(alignment) = binding_alignment(&before, &after, &pairs)
+            else {
+                return Err(format!("Could not align {original:?} and {edited:?}").into());
+            };
+            assert_eq!(alignment.edits.len(), 2);
+            assert_eq!(alignment.locations.len(), before.words.len());
+            assert_eq!(
+                alignment.locations.iter().flatten().count(),
+                before.words.len().min(after.words.len())
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_other_token_changes() -> Result<(), Box<dyn Error>> {
+        let pairs: RenamePairs<'_> = std::iter::once((OLD_NAME, NEW_NAME)).collect();
+        let tuple = "fn normalize(commands: (First, Second)) { consume(commands); }";
+        let call = "fn normalize(commands: Config) { consume(commands); }";
+        for (original, edited) in [
+            (COMPACT, WRAPPED.replace("Config", "Other")),
+            (COMPACT, WRAPPED.replace(".len()", ".count()")),
+            (COMPACT, COMPACT.replace("[Config])", "[Config],)")),
+            (tuple, tuple.replace("Second))", "Second,\n))")),
+            (
+                call,
+                call.replace("consume(commands)", "consume(commands,\n)"),
+            ),
+        ] {
+            let before = BindingScan::read(original.to_owned())?;
+            let after = BindingScan::read(edited.replace(OLD_NAME, NEW_NAME))?;
+            assert!(
+                matches!(
+                    binding_alignment(&before, &after, &pairs),
+                    AlignmentProof::Unproved
+                ),
+                "Accepted {edited:?}"
+            );
+        }
+        Ok(())
+    }
 }

@@ -34,6 +34,7 @@ pub(crate) use snapshot::EdgeOrderingTarget;
 pub(crate) use snapshot::JudgedTargetTip;
 pub(crate) use snapshot::MissingReadinessFact;
 pub(crate) use snapshot::PredecessorSuccessorIncorporation;
+pub(crate) use snapshot::ReadinessError;
 pub(crate) use snapshot::RepositoryReservationEvidence;
 pub(crate) use snapshot::RepositoryReservationSnapshot;
 pub(crate) use snapshot::RepositorySnapshot;

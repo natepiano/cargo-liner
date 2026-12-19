@@ -97,6 +97,19 @@ pub struct CiJob {
     pub timing:    CiJobTiming,
 }
 
+pub(crate) fn run_conclusion(jobs: &[CiJob]) -> CiStatus {
+    if jobs.iter().any(|j| j.ci_status.is_failure()) {
+        return CiStatus::Failed;
+    }
+    if jobs.iter().any(|j| j.ci_status == CiStatus::Cancelled) {
+        return CiStatus::Cancelled;
+    }
+    if jobs.iter().any(|j| j.ci_status.is_success()) {
+        return CiStatus::Passed;
+    }
+    CiStatus::Skipped
+}
+
 /// Extract `owner/repo` from a GitHub URL like `https://github.com/owner/repo`.
 pub(crate) fn parse_owner_repo(url: &str) -> Option<OwnerRepo> {
     let stripped = url.strip_prefix("https://github.com/")?;
