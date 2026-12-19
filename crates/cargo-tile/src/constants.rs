@@ -1090,6 +1090,8 @@ pub(crate) const LOCK_WAIT_MARKER: &str = "waiting for file lock on build direct
 pub(crate) const BUILD_FINISHED_MARKER: &str = "target(s) in ";
 
 // sccache
+pub(crate) use sccache_stats::CACHE_HIT_RATE_LABEL as SCCACHE_HIT_RATE_LABEL;
+pub(crate) use sccache_stats::CACHE_SIZE_LABEL as SCCACHE_SIZE_LABEL;
 /// The sccache executable: what the stats read runs, and the process
 /// name a scan recognises a running server by. `sccache --show-stats`
 /// starts a server when none is up, so the scan's answer is what keeps
@@ -1103,10 +1105,6 @@ pub(crate) const SCCACHE_CACHE_WORD: &str = "cache";
 pub(crate) const SCCACHE_HITS_LABEL: &str = "Cache hits";
 /// Word naming the hits figure on the summary cell's border.
 pub(crate) const SCCACHE_HITS_WORD: &str = "hits";
-/// `sccache --show-stats` label for the overall hit rate. The
-/// per-language rates are printed under labels of their own, which is
-/// why a field is matched on the whole label rather than a prefix.
-pub(crate) const SCCACHE_HIT_RATE_LABEL: &str = "Cache hits rate";
 /// Word naming the hit rate on the summary cell's border.
 pub(crate) const SCCACHE_HIT_RATE_WORD: &str = "hit rate";
 /// `sccache --show-stats` label for the cache's ceiling, past which it
@@ -1121,8 +1119,6 @@ pub(crate) const SCCACHE_MISSES_WORD: &str = "misses";
 /// that reading them at the process poll's cadence would spend a
 /// process a quarter second to redraw the same line.
 pub(crate) const SCCACHE_POLL_SECONDS: u64 = 10;
-/// `sccache --show-stats` label for the disk the cache occupies.
-pub(crate) const SCCACHE_SIZE_LABEL: &str = "Cache size";
 
 /// Shared displayed pid lets consumer fixtures vary lifetime without varying presentation.
 #[cfg(test)]
