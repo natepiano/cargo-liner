@@ -124,6 +124,8 @@ def replay():
         changes.append(("negative control", None, None, "probe.rs"))
     print("tip dependent results", scalar("""SELECT count(DISTINCT result) FROM dependency
                                            JOIN search USING(id) WHERE tree=?""", tree(tip)))
+    sides = root / "changes"
+    sides.mkdir()
     for label, rev, old, new in changes:
         paths = []
         for i, path in enumerate((old, new)):
@@ -132,15 +134,15 @@ def replay():
                 if label == "declaration":
                     assert (b"enum LayoutUnavailable" in data) == bool(i)
                 if path.endswith((".rs", ".md")):
-                    file = root / f"side{i}{Path(path).suffix}"
+                    file = sides / f"side{i}{Path(path).suffix}"
                     file.write_bytes(data)
-                    paths.append(file)
+                    paths.append(file.name)
         touches = set()
         for name, in db.execute("SELECT DISTINCT name FROM search"):
             if not paths:
                 break
             match = subprocess.run(["git", "-c", "grep.threads=1", "grep", "--no-index", "-l", "-w", "-F",
-                                    "-e", name, "--", *paths], cwd=root, capture_output=True)
+                                    "-e", name, "--", *paths], cwd=sides, capture_output=True)
             assert match.returncode in (0, 1) and not match.stderr, match.stderr
             for file in match.stdout.splitlines():
                 scopes = ["rust_and_markdown"]
