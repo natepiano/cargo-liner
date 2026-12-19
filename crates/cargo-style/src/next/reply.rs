@@ -184,11 +184,11 @@ impl Serialize for FollowNoteRefusal {
         let refusal = match self {
             Self::None => FollowOutsideRefusal::None,
             Self::Staged { spool, span } => {
-                serde_json::from_slice::<FollowResult>(
-                    &spool.read(*span).map_err(S::Error::custom)?,
-                )
-                .map_err(S::Error::custom)?
-                .outside_refusal
+                use crate::stage_times::{measure, Stage};
+                let data = measure(Stage::SpoolRead, || spool.read(*span)).map_err(S::Error::custom)?;
+                measure(Stage::SpoolDecode, || {
+                    serde_json::from_slice::<FollowResult>(&data).map(|result| result.outside_refusal)
+                }).map_err(S::Error::custom)?
             },
         };
         refusal.serialize_note(serializer)

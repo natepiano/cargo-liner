@@ -14,6 +14,7 @@ import pilot as p
 
 script = Path(__file__).resolve()
 root = Path(sys.argv[1])
+split = sys.argv[2:3] == ["split"]
 journal_only = sys.argv[2:] == ["journal"]
 store = root / "copy"
 binary = root / "cargo-style"
@@ -64,7 +65,7 @@ def prepare(plan, unit):
 
 def capture():
     store.mkdir()
-    shutil.copyfile(Path.home() / ".cargo/bin/cargo-style", binary)
+    shutil.copyfile(Path(sys.argv[3]) if split else Path.home() / ".cargo/bin/cargo-style", binary)
     binary.chmod(0o700)
     print("binary", hashlib.sha256(binary.read_bytes()).hexdigest())
     p.archive(root)
@@ -97,11 +98,13 @@ def capture():
     import statistics
     samples = [json.loads(line) for line in (root / "samples").read_text().splitlines()]
     assert len(samples) == 20
-    for key in ("bytes", "notes", "effects", "decisions_read", "rust", "python", "combined", "wall"):
+    print("distinct replies", len({s["digest"] for s in samples}))
+    for key in samples[0].keys() - {"digest", "number"}:
         values = sorted(sample[key] for sample in samples)
         print("median p95 max", key, statistics.median(values), values[18], values[19])
     print("reply p95", "PASS" if sorted(s["combined"] for s in samples)[18] <= .15 else "FAIL")
-    p.run(*mounts, sys.executable, "-I", "-B", "-u", script.parent / "journal.py", root, unit, timeout=600)
+    if not split:
+        p.run(*mounts, sys.executable, "-I", "-B", "-u", script.parent / "journal.py", root, unit, timeout=600)
 
 
 def reply(unit, number):
@@ -122,16 +125,26 @@ def reply(unit, number):
     end = perf_counter()
     assert reply["status"] == "selected", reply["status"]
     report, = times.glob("cargo-style-*.json")
-    rust, = [s["seconds"] for s in json.loads(report.read_text())["stages"] if s["name"] == "reply"]
+    stages = {s["name"]: s["seconds"] for s in json.loads(report.read_text())["stages"]}
+    parts = {}
+    if "encode" in stages:
+        parts = {k: stages[k] for k in ("reply", "decision_reads", "drop_projection", "spool_read",
+                 "spool_decode", "encode", "drop_reply", "drop_refill", "write_reply")}
+    rust = sum(parts.values()) if parts else stages["reply"]
+    required = stages["encode"] + stages["write_reply"] if parts else rust
     counts = {k: len(reply[k]) for k in ("notes", "effects", "decisions_read")}
     sample = dict(number=number, bytes=len(result.stdout), **counts, rust=rust, python=end-parse,
-                  combined=rust+(end-parse), wall=end-start, digest=hashlib.sha256(result.stdout).hexdigest())
+                  combined=required+(end-parse), wall=end-start, digest=hashlib.sha256(result.stdout).hexdigest())
+    if parts:
+        sample.update(parts, refill=rust-parts["write_reply"],
+                      cleanup=sum(v for k,v in parts.items() if k.startswith("drop_")),
+                      spool=parts["spool_read"]+parts["spool_decode"])
     print("reply", json.dumps(sample))
     with (root / "samples").open("a") as stream:
         print(json.dumps(sample), file=stream)
 
 
-if len(sys.argv) == 4:
+if len(sys.argv) == 4 and not split:
     prepare(Path(sys.argv[2]), sys.argv[3])
 elif len(sys.argv) == 5:
     reply(sys.argv[2], sys.argv[4])

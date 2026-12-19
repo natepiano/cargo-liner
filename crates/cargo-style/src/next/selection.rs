@@ -455,7 +455,19 @@ impl<'a> Refill<'a> {
             effects: self.effects,
             notes: self.notes,
         };
-        Ok((serde_json::to_vec(&reply)?, code))
+        let bytes = stage_times::measure(Stage::Encode, || serde_json::to_vec(&reply))?;
+        stage_times::measure(Stage::DropReply, || drop(reply));
+        stage_times::measure(Stage::DropRefill, || {
+            drop(self.main);
+            drop(self.unit);
+            drop(self.synced);
+            drop(self.style_branch);
+            drop(self.changed);
+            drop(self.tickets);
+            drop(self.dropped);
+            drop(self.inputs);
+        });
+        Ok((bytes, code))
     }
 }
 
@@ -474,7 +486,7 @@ pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
             stage_times::during!(Stage::Reply, || refill.reply(outcome))
         })
     })?;
-    stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
+    stage_times::during!(Stage::WriteReply, || queue::reply::write_line(&reply))?;
     Ok(code)
 }
 

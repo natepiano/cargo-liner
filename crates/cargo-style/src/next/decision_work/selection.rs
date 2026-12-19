@@ -181,7 +181,15 @@ pub(in crate::next) struct DecisionCandidate {
 
 impl DecisionProjection {
     pub(in crate::next) fn into_reads(self) -> Result<Vec<DecisionRead>, QueueError> {
-        self.files.into_reads()
+        use crate::stage_times::{measure, Stage};
+        let reads = measure(Stage::DecisionReads, || self.files.into_reads());
+        measure(Stage::DropProjection, || {
+            drop(self.rows);
+            drop(self.held);
+            drop(self.built);
+            drop(self.closed);
+        });
+        reads
     }
 
     pub(in crate::next) fn new(files: DecisionFiles, rows: DecisionRows) -> Self {
