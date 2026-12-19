@@ -1,7 +1,7 @@
 //! Run parity tests with private reader state.
 
 #[path = "fixed.rs"]
-pub(crate) mod fixed;
+mod fixed;
 #[path = "process.rs"]
 pub(crate) mod process;
 #[path = "../../src/state_directory.rs"]

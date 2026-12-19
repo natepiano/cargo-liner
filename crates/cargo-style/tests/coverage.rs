@@ -30,6 +30,9 @@ use cell_summary::set_commits;
 use cell_summary::set_ledger_revision;
 use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
+use rayon::ThreadPoolBuilder;
+use rayon::prelude::IntoParallelRefIterator as _;
+use rayon::prelude::ParallelIterator as _;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
@@ -37,6 +40,7 @@ use serde_json::json;
 use state_directory::STATE_DIRECTORY;
 use wal::read_wal;
 
+const CASE_WORKERS: usize = 4;
 const CARGO_STYLE_CASE_DEADLINE: Duration = Duration::from_secs(30);
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
@@ -102,10 +106,15 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
     let home = fixture.path().join("home");
     fs::create_dir(&home)?;
     let cases = oracle_cases(fixture.path(), group)?;
-    for case in cases {
-        let state = fixture_tempdir("cargo-style-coverage-state-");
-        compare_case(fixture.path(), state.path(), &case)?;
-    }
+    // Cases share read-only ledgers. Each child owns a separate state folder.
+    let workers = ThreadPoolBuilder::new().num_threads(CASE_WORKERS).build()?;
+    workers.install(|| {
+        cases.par_iter().try_for_each(|case| {
+            let state = fixture_tempdir("cargo-style-coverage-state-");
+            compare_case(fixture.path(), state.path(), case)
+                .map_err(|error| format!("{}: {error}", case.name))
+        })
+    })?;
     Ok(())
 }
 
@@ -451,6 +460,8 @@ fn run_case(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<Output
     command
         .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
+        .env_remove("CONF_DIR")
+        .env("TMPDIR", root.join("temp"))
         .env(STATE_DIRECTORY, state)
         .env_remove(PARSE_COUNT_ENV)
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))

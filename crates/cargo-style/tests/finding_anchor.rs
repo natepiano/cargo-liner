@@ -85,6 +85,8 @@ impl AnchorFixture {
         let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
         command
             .env("HOME", root.join("home"))
+            .env_remove("CONF_DIR")
+            .env("TMPDIR", root.join("temp"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg(FINDING_SUBCOMMAND)
@@ -346,13 +348,14 @@ fn only_wal_copies_require_build_settings() -> TestResult<()> {
     let _ = case.assert_answer(&fixture.run(quiet, &[])?)?;
 
     let mut command = fixture.finding_command(&fixture.ledger("orphan/wal.sqlite"), &[case.id()?]);
-    command.env("CONF_DIR", missing);
+    command.env("CONF_DIR", &missing);
     let output = output_with_input(&mut command, &[])?;
     assert!(!output.status.success());
     assert_eq!(output.stdout.as_slice(), b"");
     let diagnostic = String::from_utf8(output.stderr)?;
     assert!(
-        diagnostic.contains("cannot prepare the ledger capture in the build folder"),
+        diagnostic.contains("cannot prepare the ledger capture in the build folder")
+            && diagnostic.contains(&missing.join("build_folders.conf").display().to_string()),
         "{diagnostic}"
     );
     Ok(())

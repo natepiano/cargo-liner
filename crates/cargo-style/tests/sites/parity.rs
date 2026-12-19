@@ -41,6 +41,8 @@ impl SitesParityCase {
             FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
                 .env("PATH", search::path()?)
                 .env("HOME", root.join("home"))
+                .env_remove("CONF_DIR")
+                .env("TMPDIR", root.join("temp"))
                 .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
