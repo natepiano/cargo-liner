@@ -1,8 +1,10 @@
+mod app_pane_id;
 mod config_reload;
 mod constants;
 mod framework_keymap;
 mod lint_icon;
 
+pub(super) use app_pane_id::AppPaneId;
 pub(super) use config_reload::NonRustCacheState;
 pub(super) use config_reload::ReloadContext;
 pub(super) use config_reload::ScanState;
@@ -10,7 +12,6 @@ pub(super) use config_reload::TreeReaction;
 pub(super) use config_reload::collect_reload_actions;
 pub(super) use framework_keymap::AppGlobalAction;
 pub(super) use framework_keymap::AppNavigation;
-pub(super) use framework_keymap::AppPaneId;
 // Only keymap round-trip tests name `CiRunsPane`, `GitPane` and `PackagePane` directly;
 // production reaches those panes through registered keymap scopes.
 #[cfg(test)]

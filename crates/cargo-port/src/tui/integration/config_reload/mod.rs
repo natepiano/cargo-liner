@@ -1,4 +1,7 @@
-use super::constants::CONFIG_HANDLERS;
+mod constants;
+
+use constants::CONFIG_HANDLERS;
+
 use crate::config::CargoPortConfig;
 use crate::config::NonRustInclusion;
 
