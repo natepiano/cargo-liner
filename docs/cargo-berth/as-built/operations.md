@@ -86,6 +86,8 @@ Reconciliation judges each reservation at its recorded target. If an unreleased 
 
 A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof. No command fetches.
 
+For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
+
 `resolve <id> --integrated-as <commit>` requires the named commit to be reachable
 from the reservation's target proof commit. See [Recovery](#recovery) for the
 additional checks on an active reservation without a checkpoint.
@@ -266,26 +268,24 @@ Reinitialized cargo-berth after confirmed order review; discarded 45 journal byt
 A ledger I/O error gives the operation, path and cause. For example, an identity read can report the following message.
 
 ```text
-cargo-berth check failed. Cannot read the repository identity at /repo/.git/cargo-berth/repo-instance-id: Permission denied (os error 13)
+cargo-berth check failed. Cannot read the repository identity at /repo/.git/cargo-berth/repo-instance-id: Permission denied (os error 13). Check the repository and ledger with `cargo-berth board --json`.
 ```
 
-A malformed record looks like this and is the case for confirmed
-reinitialization:
+A malformed record can produce this message.
 
 ```text
-cargo-berth init failed. journal replay failed: journal record 1 is corrupt: missing field `event_id` at line 1 column 44
+cargo-berth init failed. journal replay failed: journal record 1 is corrupt at /ledger/journal.ndjson: missing field `event_id` at line 1 column 44. Preserve journal.ndjson. Verify the journal with a compatible cargo-berth version. Run `cargo-berth board --json`.
 [exit 4]
 ```
 
-A record with a schema version this executable does not write is different:
+An unsupported schema version can produce this message.
 
 ```text
-cargo-berth init failed. journal replay failed: journal schema version 2 is unsupported
+cargo-berth init failed. journal replay failed: journal schema version 2 is unsupported at /ledger/journal.ndjson. Preserve journal.ndjson. Verify the journal with a compatible cargo-berth version. Run `cargo-berth board --json`.
 [exit 4]
 ```
 
-Upgrade `cargo-berth` for an unsupported schema version rather than
-reinitializing that journal.
+Upgrade `cargo-berth` for an unsupported schema version. Keep the journal.
 
 An outstanding reservation needs no command once its work reaches its
 recorded target (the target's upstream, when one is configured): ordinary reconciliation (`board`, `check`, the post-Bash hook,
@@ -404,7 +404,7 @@ old and no process holds its lock. Anything
 other than agreement is a refusal that leaves the journal unchanged:
 
 ```text
-cargo-berth init failed. journal compaction refused for /ledger/journal.ndjson: the compacted journal replays differently from the original journal. The journal is unchanged.
+cargo-berth init failed. journal compaction refused for /ledger/journal.ndjson: the compacted journal replays differently from the original journal. The journal is unchanged. Check the original journal with `cargo-berth board --json` before you retry compaction.
 [exit 4]
 ```
 

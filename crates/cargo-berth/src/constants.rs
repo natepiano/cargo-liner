@@ -21,3 +21,9 @@ pub(crate) const DERIVED_ORPHAN_RETIREMENT_REASON: &str = "berth retired this or
 /// Summary shared by all renderers of deferred retention maintenance.
 pub(crate) const RETENTION_MAINTENANCE_DEFERRED_SUMMARY: &str =
     "Retention-ref maintenance deferred.";
+
+// refusal recovery
+pub(crate) const LIST_RESERVATIONS: &str = "Run `cargo-berth board --json` to list reservations.";
+pub(crate) const REVIEW_JOURNAL: &str = "Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.";
+pub(crate) const REVIEW_ORDER: &str =
+    "Run `cargo-berth board --json` to inspect the reservations and their order.";

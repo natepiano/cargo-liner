@@ -606,7 +606,9 @@ fn direct_release_waits_for_a_cover_at_a_present_integration_target() {
             );
             assert_eq!(
                 response["message"],
-                format!("Target integration is uncovered; reservation {id} remains outstanding."),
+                format!(
+                    "Target integration is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+                ),
                 "{response}"
             );
             let board = repo.board();
@@ -682,7 +684,9 @@ fn direct_release_waits_when_the_integration_checkout_switches_branch() {
     assert_eq!(response["status"], "outstanding", "{response}");
     assert_eq!(
         response["message"],
-        format!("Target integration is uncovered; reservation {id} remains outstanding."),
+        format!(
+            "Target integration is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+        ),
         "{response}"
     );
 }
@@ -751,7 +755,11 @@ fn retarget_distinguishes_a_nonbranch_target_from_an_unresolved_branch() {
         assert!(!output.status.success());
         let response = json(&output);
         assert_eq!(response["status"], "invalid_input");
-        assert_eq!(response["message"], message, "target argument: {target}");
+        assert_eq!(
+            response["message"],
+            format!("{message}. Run `git branch --list` to select another local branch."),
+            "target argument: {target}"
+        );
     }
 }
 
@@ -803,8 +811,14 @@ fn released_integration_target_witness_can_be_replaced() {
     repo.git(&integration, &["reset", "--hard", &target_before]);
     for _ in 0..2 {
         let lost = repo.run(repo.root(), &["release", &id, "--json"]);
-        assert_success(&lost);
-        assert_eq!(json(&lost)["status"], "trunk_rewritten");
+        let answer = json(&lost);
+        assert_eq!(lost.status.code(), Some(2), "{answer}");
+        assert_eq!(answer["status"], "trunk_rewritten");
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("refs/heads/integration"))
+        );
     }
 
     // Main already carries the original protected commit, which the squashed
@@ -820,7 +834,7 @@ fn released_integration_target_witness_can_be_replaced() {
     assert_eq!(
         rejection["message"],
         format!(
-            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}."
+            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}. Run `git log --oneline {target_before}`."
         )
     );
 
@@ -876,7 +890,7 @@ fn orphan_alert_and_manual_recovery_use_the_reservation_target() {
     assert_eq!(
         refusal["message"],
         format!(
-            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}."
+            "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}. Run `git log --oneline {target_before}`."
         )
     );
 }
@@ -905,7 +919,7 @@ fn integrated_as_uses_trunk_after_the_reservation_target_disappears() {
     assert_eq!(
         json(&refused)["message"],
         format!(
-            "Cargo-berth could not verify --integrated-as commit {missing_target_commit} for reservation {id}. Use a commit reachable from repository trunk {trunk_commit}."
+            "Cargo-berth could not verify --integrated-as commit {missing_target_commit} for reservation {id}. Use a commit reachable from repository trunk {trunk_commit}. Run `git log --oneline {trunk_commit}`."
         )
     );
 
@@ -1111,7 +1125,9 @@ fn assert_recreated_holder_recovery(previous_holder: PreviousHolder) {
                 json_output(&recovered)["message"]
                     .as_str()
                     .expect("refusal should have a message")
-                    .contains("is still live. Recover from its current worktree.")
+                    .contains(
+                        "is still live. Run `git worktree list` to find its current worktree."
+                    )
             );
             assert_eq!(
                 fs::read(repository.path().join(JOURNAL_PATH)).expect("journal should read"),
@@ -1374,7 +1390,7 @@ fn journal_from_another_repository_is_rejected_before_projection_repair() {
         json_output(&refused)["message"],
         format!(
             "cargo-berth check failed. journal at {} records repository instance {}, but \
-             the ledger expects {}",
+             the ledger expects {}. Restore the original identity file from backup. Run `cargo-berth board --json`.",
             destination
                 .path()
                 .canonicalize()
@@ -2202,7 +2218,9 @@ fn abandon_and_retire_dispositions_remain_distinct_after_replay() {
         assert_eq!(rejected_json["status"], "invalid_input");
         assert_eq!(
             rejected_json["message"],
-            format!("Reservation {reservation_id} is already resolved.")
+            format!(
+                "Reservation {reservation_id} is already resolved. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the disposition."
+            )
         );
     }
 }
@@ -2518,6 +2536,39 @@ fn release_ignores_a_detached_build_among_153_registrations() {
 }
 
 #[test]
+fn release_names_the_replacement_checkout_and_recorded_holder() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    let old = worktree_identity_and_marker_run(&history.holder).0;
+    let history = remove_clean_holder(root);
+    GIT.add_worktree_without_hooks(root, &history.holder, "replacement", "HEAD");
+    let admin = linked_worktree_administrative_directory(&history.holder);
+    let replacement = "00000000-0000-7000-8000-000000000123";
+    fs::write(admin.join("cargo-berth-worktree-id"), replacement).expect("write the identity");
+
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_eq!(release.status.code(), Some(5));
+    let envelope = json_output(&release);
+    assert_eq!(envelope["status"], "invalid_input");
+    let id = &history.reservation_id;
+    let expected = format!(
+        "A replacement checkout with identity {replacement} occupies {}. \
+         Reservation {id} belongs to the previous holder {old}. \
+         The reservation remains active. \
+         Run `git merge-base --is-ancestor {} main`. \
+         If Git exits with code 0, move or remove the replacement checkout from `{0}`. \
+         Once that path no longer exists, run `cargo-berth release {id}`.",
+        history.holder.display(),
+        history.work_head
+    );
+    assert_eq!(envelope["message"], expected);
+    let terminal = run_berth(root, &["release", id]);
+    assert_eq!(terminal.status.code(), Some(5));
+    assert_eq!(terminal.stdout, format!("{expected}\n").as_bytes());
+}
+
+#[test]
 fn release_blocks_a_missing_identity_at_the_holder_path() {
     let repository = CLEAN_MERGED_HOLDER.instantiate();
     let root = repository.path();
@@ -2627,7 +2678,8 @@ fn release_keeps_the_live_holder_message() {
     assert_eq!(
         envelope["message"],
         format!(
-            "reservation {id} is active in another worktree and must be checkpointed from its holder"
+            "reservation {id} is active in another worktree and must be checkpointed from its holder. In {}, run `cargo-berth release {id}`.",
+            history.holder.display()
         )
     );
 }

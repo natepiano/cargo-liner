@@ -5,10 +5,9 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 use tui_pane::PaneFocusState;
 use tui_pane::VisualRowSpan;
+use tui_pane::keep_visible_scroll_offset;
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
-
-use super::package;
 
 pub(super) fn word_wrap(text: &str, max_width: usize) -> Vec<String> {
     if max_width == 0 {
@@ -87,7 +86,7 @@ pub(super) fn hard_wrap(text: &str, max_width: usize) -> Vec<String> {
 /// partial row. A row outside the range needs only its height, so a caller
 /// builds those rows empty. `area_height` can include the header: a taller
 /// area gives a wider range.
-pub(super) fn table_draw_window(
+pub(in crate::tui) fn table_draw_window(
     len: usize,
     offset: usize,
     selected: usize,
@@ -236,7 +235,7 @@ pub(super) fn paginate_detail_sections(
         lines.push(line.clone());
     }
     let focused_y = positions.get(focused_line).copied().unwrap_or(0);
-    let offset = usize::from(package::detail_column_scroll_offset(
+    let offset = usize::from(detail_column_scroll_offset(
         focus,
         focused_y,
         u16::try_from(height).unwrap_or(u16::MAX),
@@ -323,6 +322,21 @@ pub(super) fn language_icon(language: &str) -> &'static str {
     }
 }
 
+fn detail_column_scroll_offset(
+    focus: PaneFocusState,
+    focused_output_line: usize,
+    visible_height: u16,
+    line_count: usize,
+) -> u16 {
+    if !matches!(focus, PaneFocusState::Active) {
+        return 0;
+    }
+
+    let offset =
+        keep_visible_scroll_offset(focused_output_line, usize::from(visible_height), line_count);
+    u16::try_from(offset).unwrap_or(u16::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::Terminal;
@@ -331,7 +345,10 @@ mod tests {
     use ratatui::widgets::Row;
     use ratatui::widgets::Table;
     use ratatui::widgets::TableState;
+    use tui_pane::PaneFocusState;
+    use unicode_width::UnicodeWidthStr;
 
+    use super::detail_column_scroll_offset;
     use super::table_draw_window;
 
     fn draw(
@@ -391,5 +408,46 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn hard_wrap_splits_multibyte_value_without_panicking() {
+        // `hard_wrap` must preserve the two-byte middle dot (`·`) in the Branch value.
+        // A narrow column previously split the character and caused a panic.
+        let lines = super::hard_wrap("main · default", 4);
+        assert!(lines.iter().all(|line| line.width() <= 4));
+        assert_eq!(lines.concat(), "main · default");
+    }
+
+    #[test]
+    fn detail_column_scroll_waits_until_cursor_reaches_bottom() {
+        let focus = PaneFocusState::Active;
+        let line_count = 20;
+
+        assert_eq!(detail_column_scroll_offset(focus, 0, 4, line_count), 0);
+        assert_eq!(detail_column_scroll_offset(focus, 3, 4, line_count), 0);
+        assert_eq!(detail_column_scroll_offset(focus, 4, 4, line_count), 1);
+        assert_eq!(detail_column_scroll_offset(focus, 7, 4, line_count), 4);
+    }
+
+    #[test]
+    fn detail_column_scroll_clamps_to_last_page() {
+        let focus = PaneFocusState::Active;
+
+        // `detail_column_scroll_offset(focus, 9, 4, 10)` clamps the final-line cursor to the last
+        // full page so content does not scroll off the bottom.
+        assert_eq!(detail_column_scroll_offset(focus, 9, 4, 10), 6);
+    }
+
+    #[test]
+    fn detail_column_scroll_stays_at_top_when_not_active() {
+        assert_eq!(
+            detail_column_scroll_offset(PaneFocusState::Remembered, 7, 4, 20),
+            0
+        );
+        assert_eq!(
+            detail_column_scroll_offset(PaneFocusState::Inactive, 7, 4, 20),
+            0
+        );
     }
 }

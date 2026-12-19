@@ -3835,6 +3835,26 @@ fn configured_repository_trunk(
         .map_err(|reason| ReconciliationBuildError::Config(ConfigError::InvalidTrunk(reason)))
 }
 
+/// Keep unreadable targets in their own groups. Include their candidates in the trunk
+/// batch so direct ancestry can confirm a released tip.
+fn trunk_candidates(
+    groups: &BTreeMap<IntegrationTarget, HashSet<ReservationId>>,
+    observations: &BTreeMap<IntegrationTarget, TargetObservation>,
+    trunk: &IntegrationTarget,
+) -> HashSet<ReservationId> {
+    groups
+        .iter()
+        .filter(|(target, _)| {
+            *target == trunk
+                || matches!(
+                    observations.get(*target),
+                    Some(TargetObservation::ObjectUnknown)
+                )
+        })
+        .flat_map(|(_, selected)| selected.iter().copied())
+        .collect()
+}
+
 /// Read branch reachability and reservation evidence for one repository observation.
 fn observe_repository_facts(
     reservations: &RetainedReservationSet,
@@ -3892,7 +3912,7 @@ fn observe_repository_facts(
             observations.insert(target.clone(), observation);
             reachabilities.insert(target, reachability);
         }
-        let trunk_reservations = groups.get(&repository_trunk).cloned().unwrap_or_default();
+        let trunk_reservations = trunk_candidates(&groups, &observations, &repository_trunk);
         let target_tips = observed_predecessor_target_tips(
             ordering_graph,
             repository_observation_scope,
@@ -3970,6 +3990,29 @@ struct JudgedTargetObservations<'observation> {
     evidence_read:    ReservationEvidenceRead,
 }
 
+impl JudgedTargetObservations<'_> {
+    fn confirm_released_tip(self, evidence: &mut RepositoryReservationEvidence) {
+        let RepositoryReservationEvidence::Released {
+            protected_tip,
+            disposition: ReleaseDisposition::Integrated,
+            integration_status,
+        } = evidence
+        else {
+            return;
+        };
+        if let Some(TargetObservation::Resolved(trunk)) = self.targets.get(self.repository_trunk)
+            && let Some(batch) = self.reachabilities.get(self.repository_trunk)
+            && batch.for_ancestor(protected_tip.as_ref()) == Reachability::Ancestor
+        {
+            *integration_status = IntegrationEvidenceStatus::Integrated {
+                trunk_oid: trunk.clone(),
+                proof:     IntegrationProof::ProtectedTipAncestor,
+                witness:   IntegrationWitness::EvaluatedTrunk,
+            };
+        }
+    }
+}
+
 /// Evaluate each reservation once in the context of the branch that judges it this pass.
 fn observe_target_group_evidence(
     reservations: &RetainedReservationSet,
@@ -4027,7 +4070,11 @@ fn observe_target_group_evidence(
                 .map(|(index, reservation)| {
                     let observation =
                         if evidence_read.includes(reservation, reservations, ordering_graph)? {
-                            repository_evidence(reservation, &mut context)?
+                            let mut observed = repository_evidence(reservation, &mut context)?;
+                            if matches!(judged_commit, JudgedTargetTip::ObjectUnknown) {
+                                targets.confirm_released_tip(&mut observed.evidence);
+                            }
+                            observed
                         } else {
                             retained_released_evidence(reservation, &mut context)?
                         };
@@ -4570,7 +4617,7 @@ impl Display for GateReconciliationError {
             Self::Config(error) => error.fmt(formatter),
             Self::RewriteSubjectChanged(id) => write!(
                 formatter,
-                "reservation {id} changed during rewrite acceptance; retry reconciliation"
+                "reservation {id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
             ),
             Self::Reservation(error) => error.fmt(formatter),
             Self::Edge(error) => error.fmt(formatter),
@@ -6599,7 +6646,7 @@ impl ReconcileError {
             Self::RewriteSubjectChanged(reservation_id) => OutputEnvelope::contention(
                 command_verb,
                 &format!(
-                    "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
+                    "reservation {reservation_id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
                 ),
             ),
             error @ (Self::ConcurrentObservationWorkerPanicked(_)
@@ -6633,7 +6680,7 @@ impl Display for ReconcileError {
             },
             Self::RewriteSubjectChanged(reservation_id) => write!(
                 formatter,
-                "reservation {reservation_id} changed during rewrite acceptance; retry reconciliation"
+                "reservation {reservation_id} changed during rewrite acceptance. Run `cargo-berth board --json` to retry reconciliation."
             ),
             Self::UnexpectedDriftPreflightMutation(path) => {
                 write!(
@@ -6779,7 +6826,7 @@ mod tests {
         assert_eq!(
             output["message"],
             format!(
-                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}",
+                "reservation replay failed for {0}/journal.ndjson: journal operation names unknown reservation {id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.",
                 root.display()
             )
         );

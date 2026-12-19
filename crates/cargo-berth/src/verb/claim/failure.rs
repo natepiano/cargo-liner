@@ -188,7 +188,7 @@ impl ClaimError {
         match self {
             Self::CapacityRecovery(error) => error.into_output(command_verb),
             Self::InvalidTarget(error) => {
-                OutputEnvelope::invalid_input(command_verb, &error.message())
+                OutputEnvelope::invalid_with_recovery(command_verb, &error.message())
             },
             Self::InvalidRepositoryTrunk(error) => {
                 OutputEnvelope::invalid_input(command_verb, &error)
@@ -204,12 +204,14 @@ impl ClaimError {
             Self::ReservationReplay(path, error) => {
                 OutputEnvelope::replay_failure(command_verb, &path, &error)
             },
-            Self::IneligibleExplicitReservation(reservation_id) => OutputEnvelope::invalid_input(
-                command_verb,
-                &format!(
-                    "reservation {reservation_id} is not active work held by the acting coordination run and worktree"
-                ),
-            ),
+            Self::IneligibleExplicitReservation(reservation_id) => {
+                OutputEnvelope::invalid_with_recovery(
+                    command_verb,
+                    &format!(
+                        "reservation {reservation_id} is not active work held by the acting coordination run and worktree. Run `cargo-berth board --json` to list active reservations."
+                    ),
+                )
+            },
             Self::AmbiguousActiveRunReservations {
                 candidates,
                 repository_root,

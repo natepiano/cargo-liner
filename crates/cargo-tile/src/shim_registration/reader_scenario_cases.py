@@ -365,7 +365,7 @@ SELF_CHECK_SCENARIOS = (
     '--blocked-invocation-self-check',
     '--concurrent-deadline-self-check', '--cpu-observation-self-check', '--reader-end-self-check',
     '--scenario-deadline-self-check', '--terminal-frame-self-check',
-    '--writer-kill-self-check', '--writer-kill-victim',
+    '--writer-kill-self-check', '--writer-kill-victim', '--writer-descriptors-self-check',
     '--ownership-pass-self-check', '--ownership-failure-self-check',
     '--ownership-timeout-self-check', '--ownership-sigkill-self-check', '--ownership-victim',
 )
@@ -452,7 +452,8 @@ def prepare_fixture() -> None:
         configuration += '[commands]\nexcluded = ["clippy"]\n'
     for directory in (root / 'config/cargo-tile', home / 'Library/Application Support/cargo-tile'):
         _ = (directory / 'config.toml').write_text(configuration)
-    shim_source = Path(source).read_text()
+    # The reader owns the writer shell. Reserve descriptors 3 through 9 for the native mirror.
+    shim_source = 'exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-\n' + Path(source).read_text()
     assignment = 'capture_parent=/tmp/cargo-tile'
     assert shim_source.splitlines().count(assignment) == 1
     _ = (bin_directory / 'cargo').write_text(
@@ -471,6 +472,7 @@ def prepare_fixture() -> None:
     while [ "$remaining" -gt 0 ]; do remaining=$((remaining - 1)); done
 }
 printf '%s\\0' "$LC_ALL" "$TZ" "$LANG" "$HOME" > "$OBSERVED/environment"
+printf '%s' "${CARGOTILE_CAPTURE_FALLBACK-}" > "$OBSERVED/fallback"
 printf '%s' "$$" > "$OBSERVED/cargo-pid"
 printf '%s' "${CARGOTILE_NESTED-}" > "$OBSERVED/enclosing-pid"
 printf '%s\\0' "$@" > "$OBSERVED/arguments"
@@ -758,10 +760,11 @@ def finish_writer_start(launch: LaunchedWriter) -> StartedWriter:
                    'writer produces no output')
     record_timestamp('writer first output ' + name)
     wait_for_files(lambda: (observations / 'cargo-pid').exists(), 'cargo does not start')
-    publications = capture / 'state/pids'
-    wait_for_files(lambda: any(publications.glob(str(child.pid) + '.*')),
-                   'shim does not publish')
-    registration = next(publications.glob(str(child.pid) + '.*'))
+    # The shim publishes before it starts Cargo. A fallback cannot publish later.
+    registration = next(pids.glob(f'{child.pid}.*'), None)
+    if registration is None:
+        fallback = (observations / 'fallback').read_text()
+        raise AssertionError(f'shim does not publish for {name}: {fallback or "no fallback reason"}')
     fields = registration.read_bytes().split(b'\0')
     log = capture / os.fsdecode(fields[4])
     wait_for_files(lambda: log.exists() and b'Blocking waiting' in log.read_bytes(),
@@ -2380,6 +2383,29 @@ if scenario == '--writer-kill-victim':
     print('ready', flush=True)
     signal.pause()
 
+if scenario == '--writer-descriptors-self-check':
+    prepare_fixture()
+    # The caller occupies the entire mirror range before the writer starts.
+    shim = bin_directory / 'cargo'
+    occupied = 'exec ' + ' '.join(f'{fd}</dev/null' for fd in range(3, 10))
+    _ = shim.write_text(occupied + '\n' + shim.read_text())
+    # Cargo starts after publication. Inspect the registration while the shim owns it.
+    _ = (work / 'build').write_text('''printf '%s' "${CARGOTILE_CAPTURE_FALLBACK-}" > "$OBSERVED/fallback"
+for record in "$RECORDS"/"${CARGOTILE_NESTED-}".*; do
+    if [ -f "$record" ]; then printf '%s' "$CARGOTILE_NESTED" > "$OBSERVED/publisher"; fi
+done
+''')
+    launch = launch_writer('probe-descriptors', home, additional_environment=(('RECORDS', str(pids)),))
+    try:
+        assert launch.child.wait(timeout=wait_seconds) == 0
+        publisher = launch.observations / 'publisher'
+        assert publisher.exists(), 'shim does not publish: ' + (launch.observations / 'fallback').read_text()
+        assert publisher.read_text() == str(launch.child.pid)
+    finally:
+        writer_notifications[launch.observations].close()
+    cancel_scenario_deadline()
+    sys.exit(0)
+
 if scenario == '--writer-kill-self-check':
     assert_killed_scenario_ends_writer_group()
     cancel_scenario_deadline()
@@ -2505,9 +2531,9 @@ IFS= read -r notification < "$OBSERVED/notification"
                              for launch in (first_start, unrelated_start))
                  and (root / 'cpu-server/compiler-pid').exists(),
                  'CPU baselines are not established')
-        release_cpu_reader()
         first = finish_writer_start(first_start)
         unrelated = finish_writer_start(unrelated_start)
+        release_cpu_reader()
     elif scenario == 'locale':
         first_start = launch_writer(first_name, home, first_command,
                                     arguments=first_arguments)

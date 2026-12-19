@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
@@ -211,24 +212,25 @@ fn release_reconciled_request(
         .with_alerts(reconciliation_report.alerts);
     }
     // Already settled reservations still report a changed proof without another lifecycle edit.
-    if reconciliation_report
+    if let Ok(snapshot) = reconciliation_report
         .repository_snapshot
         .reservation(release_request.reservation_id)
-        .is_ok_and(|snapshot| {
-            matches!(
-                snapshot.evidence,
-                RepositoryReservationEvidence::Released { .. }
-            )
-        })
+        && let RepositoryReservationEvidence::Released {
+            protected_tip,
+            disposition,
+            ..
+        } = &snapshot.evidence
         && let Some(evidence) = reconciliation_report
             .evidence
             .iter()
             .find(|evidence| evidence.reservation_id == release_request.reservation_id)
     {
-        return OutputEnvelope::release_evidence_revalidated(
+        return OutputEnvelope::release_reconciled_evidence(
             release_request.reservation_id,
+            disposition,
             evidence.status.clone(),
-            CoordinationRunMarkerRetirement::AlreadyAbsent,
+            target,
+            protected_tip,
         )
         .with_alerts(reconciliation_report.alerts);
     }
@@ -261,28 +263,68 @@ fn release_reconciled_request(
 
 fn release_error_output(error: ReleaseError) -> OutputEnvelope {
     match error {
-        ReleaseError::UnknownReservation(reservation_id) => OutputEnvelope::invalid_input(
+        ReleaseError::UnknownReservation(reservation_id) => OutputEnvelope::invalid_with_recovery(
             CommandVerb::Release,
-            &format!("reservation {reservation_id} does not exist"),
+            &format!(
+                "reservation {reservation_id} does not exist. Run `cargo-berth board --json` to list reservations."
+            ),
         ),
-        ReleaseError::AlreadyReleased(reservation_id) => OutputEnvelope::invalid_input(
+        ReleaseError::AlreadyReleased(reservation_id) => OutputEnvelope::invalid_with_recovery(
             CommandVerb::Release,
-            &format!("reservation {reservation_id} already has a final disposition"),
+            &format!(
+                "reservation {reservation_id} already has a final disposition. Run `cargo-berth board --reservation {reservation_id} --json` to inspect it."
+            ),
         ),
         ReleaseError::ForeignActiveReservation(message) => {
-            OutputEnvelope::invalid_input(CommandVerb::Release, &message)
+            OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message)
         },
-        error @ ReleaseError::Checkpoint { .. } => {
-            let output = OutputEnvelope::invalid_input(CommandVerb::Release, &error.to_string());
-            if let ReleaseError::Checkpoint {
-                reservation_id,
-                target,
-                refusal,
-            } = error
-            {
-                return checkpoint_ownership_output(output, reservation_id, target, refusal);
+        ReleaseError::Checkpoint {
+            reservation_id,
+            target,
+            refusal,
+        } => {
+            let mut message = std::fmt::from_fn(|formatter| {
+                fmt_checkpoint_refusal(formatter, &reservation_id, &target, &refusal)
+            })
+            .to_string();
+            let action = match &refusal {
+                CheckpointRefusal::UnavailableEvidence(evidence) => match evidence.step {
+                    Some(
+                        CheckpointEvidenceStep::MissingHolderCommit { .. }
+                        | CheckpointEvidenceStep::LaterClaimBoundary,
+                    ) => None,
+                    Some(CheckpointEvidenceStep::ClaimBoundary) => {
+                        Some("Verify the claim boundaries and separate the commits by owner.")
+                    },
+                    Some(CheckpointEvidenceStep::TargetBranch) => Some(
+                        "Restore the target branch and verify that it contains the claim branch.",
+                    ),
+                    Some(CheckpointEvidenceStep::WorktreeRegistry) => {
+                        Some("Verify the holder path and its Git registration.")
+                    },
+                    _ => Some("Restore the checkpoint evidence."),
+                },
+                CheckpointRefusal::UnsupportedGit { .. } => {
+                    Some("Install Git with merge replay support.")
+                },
+                CheckpointRefusal::Ownership { foreign_work, .. }
+                    if !foreign_work.is_empty()
+                        && foreign_work
+                            .iter()
+                            .all(|finding| finding.open_owner.is_none()) =>
+                {
+                    Some("Separate the shared commits from this checkpoint.")
+                },
+                CheckpointRefusal::Ownership { .. } => None,
+            };
+            if let Some(action) = action {
+                let _ = write!(
+                    message,
+                    " {action} Run `cargo-berth release {reservation_id}`."
+                );
             }
-            output
+            let output = OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message);
+            checkpoint_ownership_output(output, reservation_id, target, refusal)
         },
         ReleaseError::Transaction(error) => {
             OutputEnvelope::transaction_error(CommandVerb::Release, &error)
@@ -796,6 +838,42 @@ fn checkpoint_operation(
     ))
 }
 
+fn require_absent_holder(
+    repository: &RepositorySnapshot,
+    reservation: &Reservation,
+) -> Result<WorktreeRegistry, ReleaseRejection> {
+    let holder: &Path = reservation.worktree_root().as_ref();
+    let id = reservation.id();
+    let refuse = ReleaseRejection::ForeignActiveReservation;
+    let registry = WorktreeRegistry::read(repository).map_err(|error| {
+        refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}. Restore registry access. Run `cargo-berth release {id}`.", holder.display()))
+    })?;
+    match registry.release_holder_presence(reservation) {
+        HolderIdentityPresence::Live => Err(refuse(format!(
+            "reservation {id} is active in another worktree and must be checkpointed from its holder. In {}, run `cargo-berth release {id}`.",
+            holder.display()
+        ))),
+        HolderIdentityPresence::Unverifiable => {
+            let path_state = match holder.try_exists() {
+                Ok(false) => "was not found".to_owned(),
+                Ok(true) => "still exists".to_owned(),
+                Err(error) => format!("could not be checked ({error})"),
+            };
+            let blockers = registry
+                .identity_blockers(repository.context().common_git_directory(), reservation);
+            Err(refuse(format!(
+                "The recorded holder path {} for reservation {id} {path_state}. \
+                 Cannot confirm that the holder is absent. {blockers} \
+                 Remove unused registrations with `git worktree remove` or `git worktree prune`. \
+                 For each worktree in use, run `cargo-berth board` there to create a missing identity. \
+                 Run `cargo-berth release {id}` again.",
+                holder.display()
+            )))
+        },
+        HolderIdentityPresence::Absent => Ok(registry),
+    }
+}
+
 /// Checkpoint the recorded holder head only when the holder is absent and trunk contains its work.
 fn absent_holder_checkpoint(
     context: &ReleaseRepositoryContext<'_>,
@@ -806,43 +884,16 @@ fn absent_holder_checkpoint(
     let holder: &Path = reservation.worktree_root().as_ref();
     let id = reservation.id();
     let refuse = ReleaseRejection::ForeignActiveReservation;
-    let registry = WorktreeRegistry::read(repository).map_err(|error| {
-        refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}", holder.display()))
-    })?;
-    match registry.release_holder_presence(reservation) {
-        HolderIdentityPresence::Live => {
-            return Err(refuse(format!(
-                "reservation {id} is active in another worktree and must be checkpointed from its holder"
-            )));
-        },
-        HolderIdentityPresence::Unverifiable => {
-            let path_state = match holder.try_exists() {
-                Ok(false) => "was not found".to_owned(),
-                Ok(true) => "still exists".to_owned(),
-                Err(error) => format!("could not be checked ({error})"),
-            };
-            let blockers = registry
-                .identity_blockers(repository.context().common_git_directory(), reservation);
-            return Err(refuse(format!(
-                "The recorded holder path {} for reservation {id} {path_state}. \
-                 Cannot confirm that the holder is absent. {blockers} \
-                 Remove unused registrations with `git worktree remove` or `git worktree prune`. \
-                 For each worktree in use, run `cargo-berth board` there to create a missing identity. \
-                 Run `cargo-berth release {id}` again.",
-                holder.display()
-            )));
-        },
-        HolderIdentityPresence::Absent => {},
-    }
+    let registry = require_absent_holder(repository, reservation)?;
     let RecordedWorkHead::Clean(head) = reservation.recorded_work_head() else {
         return Err(refuse(format!(
-            "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {}.",
+            "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {}. Run `cargo-berth board --reservation {id} --json` to inspect the recorded work before recovery.",
             holder.display()
         )));
     };
     let ReservationJudgingBranch::RepositoryTrunk(trunk) = context.judging_branch else {
         return Err(refuse(format!(
-            "Cannot checkpoint reservation {id} without its holder at {}. The checkpoint requires the repository trunk as the judging branch.",
+            "Cannot checkpoint reservation {id} without its holder at {}. The checkpoint requires the repository trunk as the judging branch. Run `cargo-berth board --reservation {id} --json` to check the target.",
             holder.display()
         )));
     };
@@ -850,6 +901,21 @@ fn absent_holder_checkpoint(
         target: trunk.clone(),
         refusal,
     };
+    if let Some((replacement, _)) = registry
+        .replacement_at_holder_path(repository.context().common_git_directory(), reservation)
+    {
+        return Err(refuse(format!(
+            "A replacement checkout with identity {replacement} occupies {}. \
+             Reservation {id} belongs to the previous holder {}. \
+             The reservation remains active. \
+             Run `git merge-base --is-ancestor {head} {}`. \
+             If Git exits with code 0, move or remove the replacement checkout from `{0}`. \
+             Once that path no longer exists, run `cargo-berth release {id}`.",
+            holder.display(),
+            reservation.actor().worktree,
+            coordination_identity::shell_quote(trunk.short_name())
+        )));
+    }
     if !matches!(holder.try_exists(), Ok(false)) {
         return Err(reject(CheckpointEvidenceStep::WorktreeRegistry.refusal(
             holder.display(),
@@ -909,6 +975,7 @@ fn outstanding_operation(
             .short_name(),
     ) else {
         return judged_evidence_operation(
+            release_repository_context.judging_branch.target(),
             reservation,
             reservation::judge_integration(
                 &IntegrationEvidenceStatus::ObjectUnknown,
@@ -981,7 +1048,12 @@ fn outstanding_operation(
     ) {
         return append;
     }
-    judged_evidence_operation(reservation, judgment, protected_tip.clone())
+    judged_evidence_operation(
+        release_repository_context.judging_branch.target(),
+        reservation,
+        judgment,
+        protected_tip.clone(),
+    )
 }
 
 /// Settle integrated checkpoint work while retaining the commit that witnesses integration.
@@ -1198,6 +1270,7 @@ fn released_evidence_operation(
     ) else {
         return Ok(already_settled_operation(
             reservation,
+            release_repository_context.repository_trunk,
             disposition,
             IntegrationEvidenceStatus::ObjectUnknown,
             protected_tip.clone(),
@@ -1223,6 +1296,7 @@ fn released_evidence_operation(
     };
     Ok(already_settled_operation(
         reservation,
+        release_repository_context.repository_trunk,
         disposition,
         evidence,
         protected_tip.clone(),
@@ -1237,6 +1311,7 @@ fn released_evidence_operation(
 /// a release that acted from one that found the work already done.
 fn already_settled_operation(
     reservation: &Reservation,
+    repository_trunk: &IntegrationTarget,
     disposition: &ReleaseDisposition,
     evidence: IntegrationEvidenceStatus,
     protected_tip: ProtectedReservationTip,
@@ -1264,7 +1339,7 @@ fn already_settled_operation(
         (_, ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None) => {
             ReleaseRetentionPlan::RetainProtectedTip {
                 reservation_id,
-                protected_tip,
+                protected_tip: protected_tip.clone(),
             }
         },
     };
@@ -1276,6 +1351,8 @@ fn already_settled_operation(
             edit_blocking_status: reservation.edit_blocking_status(),
         },
         payload_seed: ReleasePayloadSeed::AlreadySettled {
+            target: reservation.target().or_trunk(repository_trunk).clone(),
+            protected_tip,
             reservation_id,
             disposition: disposition.clone(),
             evidence,
@@ -1315,11 +1392,17 @@ impl HolderWorktree {
 
 /// Keep known pending paths visible even when the committed-work proof is unavailable.
 fn judged_evidence_operation(
+    target: &IntegrationTarget,
     reservation: &Reservation,
     judgment: ReservationIntegrationJudgment,
     protected_tip: ProtectedReservationTip,
 ) -> ReleaseAppend {
-    let mut append = evidence_operation(reservation, judgment.evidence_status(), protected_tip);
+    let mut append = evidence_operation(
+        target,
+        reservation,
+        judgment.evidence_status(),
+        protected_tip,
+    );
     if let ReservationIntegrationJudgment::Outstanding { pending_paths, .. } = judgment {
         append.payload_seed = ReleasePayloadSeed::Outstanding {
             reservation_id: reservation.id(),
@@ -1330,6 +1413,7 @@ fn judged_evidence_operation(
 }
 
 fn evidence_operation(
+    target: &IntegrationTarget,
     reservation: &Reservation,
     evidence: IntegrationEvidenceStatus,
     protected_tip: ProtectedReservationTip,
@@ -1342,6 +1426,8 @@ fn evidence_operation(
             edit_blocking_status: reservation.edit_blocking_status(),
         },
         ReleasePayloadSeed::EvidenceRevalidated {
+            target: target.clone(),
+            protected_tip: protected_tip.clone(),
             reservation_id,
             evidence,
         },
@@ -1524,10 +1610,14 @@ enum ReleasePayloadSeed {
         trunk_oid:      GitObjectId,
     },
     EvidenceRevalidated {
+        target:         IntegrationTarget,
+        protected_tip:  ProtectedReservationTip,
         reservation_id: ReservationId,
         evidence:       IntegrationEvidenceStatus,
     },
     AlreadySettled {
+        target:         IntegrationTarget,
+        protected_tip:  ProtectedReservationTip,
         reservation_id: ReservationId,
         disposition:    ReleaseDisposition,
         evidence:       IntegrationEvidenceStatus,
@@ -1606,14 +1696,30 @@ impl ReleasePayloadSeed {
                 ),
             },
             Self::EvidenceRevalidated {
+                target,
+                protected_tip,
                 reservation_id,
                 evidence,
-            } => OutputEnvelope::release_evidence_revalidated(reservation_id, evidence, marker),
+            } => OutputEnvelope::release_evidence_revalidated(
+                reservation_id,
+                evidence,
+                marker,
+                &target,
+                &protected_tip,
+            ),
             Self::AlreadySettled {
+                target,
+                protected_tip,
                 reservation_id,
                 disposition,
                 evidence,
-            } => OutputEnvelope::release_already_settled(reservation_id, disposition, evidence),
+            } => OutputEnvelope::release_already_settled(
+                reservation_id,
+                disposition,
+                evidence,
+                &target,
+                &protected_tip,
+            ),
             Self::Released {
                 reservation_id,
                 disposition,
@@ -1897,6 +2003,34 @@ mod tests {
     use crate::reservation::RewrittenIntegrationTrunkCommit;
     use crate::scope::PathCase;
     use crate::session::SessionIdentityMappingPublication;
+
+    #[test]
+    fn refusal_recovery_checkpoint_evidence() -> Result<(), Box<dyn Error>> {
+        let id = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            reservation_id: id,
+            target:         IntegrationTarget::from_branch_argument("main")?,
+            refusal:        CheckpointEvidenceStep::HolderHead.refusal("/repo", "missing HEAD"),
+        };
+        assert_eq!(
+            super::release_error_output(failure).render_text(),
+            format!(
+                "Cannot read the holder HEAD at /repo for reservation {id}: missing HEAD. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`."
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_release_id() {
+        let id = ReservationId::new();
+        assert_eq!(
+            super::release_error_output(ReleaseError::UnknownReservation(id)).render_text(),
+            format!(
+                "reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
+            )
+        );
+    }
 
     #[test]
     fn release_errors_name_the_journal_or_reservation() {
@@ -2238,7 +2372,7 @@ mod tests {
                 assert_eq!(
                     envelope["message"],
                     format!(
-                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}."
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
                     )
                 );
             } else {
@@ -2251,7 +2385,7 @@ mod tests {
                 assert_eq!(
                     envelope["message"],
                     format!(
-                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix}"
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix} The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
                     )
                 );
             }
@@ -2297,7 +2431,7 @@ mod tests {
             assert_eq!(
                 envelope["message"],
                 format!(
-                    "Reservation {reservation_id} now retains protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}."
+                    "Reservation {reservation_id} now retains protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
                 )
             );
         }

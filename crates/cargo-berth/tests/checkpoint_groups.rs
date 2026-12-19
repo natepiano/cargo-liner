@@ -84,7 +84,7 @@ fn checkpoint_groups_keep_unrelated_units_separate() {
         assert_eq!(
             response["message"],
             format!(
-                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Cannot prove ownership of path {path:?} in commit {commit}. Reservation {owner} protects this path."
+                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Cannot prove ownership of path {path:?} in commit {commit}. Reservation {owner} protects this path. For {path:?}, review ownership before you run `cargo-berth release {owner} --keep-work --why 'Preserve the work on its branch'`."
             )
         );
     }

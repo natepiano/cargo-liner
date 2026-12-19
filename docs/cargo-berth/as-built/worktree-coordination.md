@@ -223,6 +223,11 @@ pub(crate) enum BerthExit {
 }
 ```
 
+Exit code `2` has two meanings.
+
+- An ordering rule blocks the command.
+- A repeated `release` finds that the recorded target lost evidence of integration. The message names the target and the missing commit. Restore the commit to the target. Run `cargo-berth release <id>` again.
+
 No status uses `3`.
 
 ### The harness hook surface
@@ -381,6 +386,8 @@ the absent holder's work head against its recorded observation.
 `RetainedReservationSet::apply` (`reservation/retention.rs`) folds one record into live reservation state, and the journal replay is its only production caller. Every consumer — board, gate, drift, integration — reads the set that replay folded rather than maintaining a parallel view. `RetainedReservationSet::replay`, the fold over a whole event list, is `#[cfg(test)]`: it is the reference the replay fold is tested against, and production code cannot call it.
 
 `IntegrationProofRef` (`git/refs/mod.rs`) selects the commit that proves integration. If the target branch has an upstream, only the upstream commit proves integration (`Upstream`). A local merge can therefore show `not_integrated` before a push. An unreadable upstream leaves the evidence unavailable. A branch without an upstream uses the local branch (`LocalOnly`). Neither case fetches. Checkpoints, `current_trunk`, reconciliation, scoped patch checks, merge extents, unchanged-scope releases, release and `--integrated-as` recovery use this commit. Drift records both the local target and its upstream.
+
+For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
 Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reservation-id>/<commit-id>`. A claim protects the checkout HEAD. The last successful merge extent observation supplies each later HEAD. An unavailable checkout keeps its last observation. The release check uses the same `recorded_claim_tip` function.
 
@@ -692,7 +699,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Both managed hooks honor `CARGO_BERTH_BYPASS` in their first lines and carry their marker comment; installation never silently replaces an unmanaged hook.
 - The post-commit hook always exits 0. Drift warns, it never blocks a commit.
 - Alerts are a field on every envelope, orthogonal to `OutputFacts`.
-- Exit codes are stable and each names one condition. Reusing a code for a new condition is not allowed; `TerminalViewFailed` stays distinct from `LedgerUnreadable`.
+- Exit codes stay stable. Only exit code `2` has two meanings. Keep `TerminalViewFailed` separate from `LedgerUnreadable`.
 - The six frozen envelope fields and the `kind`/`data` tagging of `OutputFacts` are wire contract.
 - `Enrollment` keeps "not configured" as a reported state, never an error.
 - Git is reached only through `git/`. This module runs Git commands with `std::process::Command`. It uses gix for reads and recorded HEAD edits.

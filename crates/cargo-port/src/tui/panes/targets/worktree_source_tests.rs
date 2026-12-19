@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 use tui_pane::ColorMode;
 
 use super::data;
+use super::data::TargetLookupContext;
 use crate::project::AbsolutePath;
 use crate::project::ManifestFingerprint;
 use crate::project::Package;
@@ -100,8 +101,11 @@ fn same_name_worktree_sources_stay_distinct_after_the_width_cut() -> anyhow::Res
                 .upsert(value);
         }
         app.ensure_detail_cached();
-        let data =
-            data::lookup_targets_data(&app, &AbsolutePath::from(roots[0].as_path()), Some(&item));
+        let data = data::lookup_targets_data(
+            &app,
+            &AbsolutePath::from(roots[0].as_path()),
+            TargetLookupContext::RootSelection(&item),
+        );
         assert_eq!(data.binaries.len(), roots.len());
         for root in &roots {
             let entry = data
@@ -186,8 +190,11 @@ fn assert_long_checkout_sources(parents: &[&str]) -> anyhow::Result<()> {
             .upsert(value);
     }
     app.ensure_detail_cached();
-    let data =
-        data::lookup_targets_data(&app, &AbsolutePath::from(roots[0].as_path()), Some(&item));
+    let data = data::lookup_targets_data(
+        &app,
+        &AbsolutePath::from(roots[0].as_path()),
+        TargetLookupContext::RootSelection(&item),
+    );
     assert_eq!(data.binaries.len(), roots.len());
     for root in &roots {
         let entry = data

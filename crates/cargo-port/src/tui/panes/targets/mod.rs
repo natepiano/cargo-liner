@@ -18,6 +18,7 @@ mod worktree_source_tests;
 pub use data::BuildMode;
 pub use data::RunTargetKind;
 pub use data::TargetEntry;
+pub use data::TargetLookupContext;
 #[cfg(test)]
 pub use data::TargetSource;
 pub use data::TargetsData;

@@ -254,7 +254,7 @@ impl TargetRefusal {
     }
 
     pub(crate) fn message(&self) -> String {
-        match self {
+        let reason = match self {
             Self::OwnBranch(requested) => {
                 format!("target `{requested}` is the claimant's own branch")
             },
@@ -262,7 +262,8 @@ impl TargetRefusal {
                 format!("target `{requested}` does not resolve to a local branch")
             },
             Self::InvalidArgument(reason) => reason.to_string(),
-        }
+        };
+        format!("{reason}. Run `git branch --list` to select another local branch.")
     }
 }
 
@@ -426,7 +427,7 @@ mod tests {
         };
         assert_eq!(
             refusal.message(),
-            "target `missing` does not resolve to a local branch"
+            "target `missing` does not resolve to a local branch. Run `git branch --list` to select another local branch."
         );
         let automatic = resolve_claim_target(
             directory.path(),
