@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 
-use super::configuration_defaults;
+use super::support;
 
 /// File watcher scheduling and worker limits. All values must be positive.
 #[derive(Clone, Debug, PartialEq, Eq, confique::Config, Serialize)]
@@ -45,5 +45,5 @@ impl WatcherConfig {
 }
 
 impl Default for WatcherConfig {
-    fn default() -> Self { configuration_defaults::load() }
+    fn default() -> Self { support::load() }
 }

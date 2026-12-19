@@ -5,10 +5,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::CacheRetentionPolicy;
-use super::configuration_defaults;
 use super::lint_command;
 use super::lint_command::LintCommandConfig;
 use super::parse_cache_size;
+use super::support;
 
 /// Whether newly discovered projects trigger an immediate lint run or wait
 /// for a real file-system change event.
@@ -122,5 +122,5 @@ impl LintConfig {
 }
 
 impl Default for LintConfig {
-    fn default() -> Self { configuration_defaults::load() }
+    fn default() -> Self { support::load() }
 }

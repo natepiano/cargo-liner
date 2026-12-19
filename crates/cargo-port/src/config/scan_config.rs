@@ -6,8 +6,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::CacheRetentionPolicy;
-use super::configuration_defaults;
 use super::parse_cache_size;
+use super::support;
 
 /// A finite storage threshold, parsed with the shared cache-size grammar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,5 +72,5 @@ impl ScanConfig {
 }
 
 impl Default for ScanConfig {
-    fn default() -> Self { configuration_defaults::load() }
+    fn default() -> Self { support::load() }
 }
