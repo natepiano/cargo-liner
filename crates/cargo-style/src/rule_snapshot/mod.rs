@@ -20,6 +20,7 @@ use crate::facts;
 use crate::outside_reads;
 use crate::sites::Catalog;
 use crate::sites::CatalogFailure;
+use crate::sites::Rule;
 use crate::sites::Tier;
 use crate::source_lines;
 
@@ -276,7 +277,7 @@ impl RuleCatalog {
     pub(crate) fn read(&self) -> Value {
         match Catalog::read_at(&self.global_root, self.repository.as_deref()) {
             Ok(catalog) => {
-                json!({"rules": catalog.rules().map(|rule| rule.catalog_entry()).collect::<Vec<_>>()})
+                json!({"rules": catalog.rules().map(Rule::catalog_entry).collect::<Vec<_>>()})
             },
             Err(CatalogFailure::InvalidRule { path, reason }) => {
                 json!({"path":path, "invalid":reason})

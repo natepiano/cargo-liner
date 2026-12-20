@@ -54,9 +54,9 @@ impl Evaluation {
     pub(crate) fn evaluate(&self) -> Value {
         match self {
             Self::Title { path, text } => json!({"title":title(path,text)}),
-            Self::Metadata { path, text } => fields(path, text)
-                .map(|fields| json!({"fields":fields}))
-                .unwrap_or_else(invalid),
+            Self::Metadata { path, text } => {
+                fields(path, text).map_or_else(invalid, |fields| json!({"fields":fields}))
+            },
             Self::Prefilter { path, text } => fields(path, text)
                 .and_then(|fields| {
                     prefilter(path, &fields).map(|value| json!({"pre_filter": value}))
@@ -88,7 +88,7 @@ impl Evaluation {
     }
 }
 
-fn invalid(reason: String) -> Value { json!({"invalid":reason}) }
+fn invalid(reason: String) -> Value { json!({"invalid":Value::String(reason)}) }
 
 fn title<'a>(path: &'a Path, text: &'a str) -> &'a str {
     source_lines::split_lines(text)
@@ -209,9 +209,11 @@ impl Corpus {
                 .get(key)
                 .or_else(|| names.get(key))
                 .or_else(|| stems.get(key))
-                .or_else(|| match key.strip_suffix(".md") {
-                    Some(stem) => stems.get(stem),
-                    None => names.get(format!("{key}.md").as_str()),
+                .or_else(|| {
+                    key.strip_suffix(".md").map_or_else(
+                        || names.get(format!("{key}.md").as_str()),
+                        |stem| stems.get(stem),
+                    )
                 })
                 .copied()
                 .or_else(|| {
