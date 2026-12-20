@@ -33,7 +33,7 @@ pub(super) fn reduce_capture(
 ///
 /// Rounded up so a partial cell at the display edge remains addressable.
 fn whole_cells(cells: f64) -> Option<u16> {
-    u16::try_from(super::cell_index(cells.ceil())?)
+    u16::try_from(super::cell_index(cells.ceil()).ok()?)
         .ok()
         .filter(|count| *count > 0)
 }
