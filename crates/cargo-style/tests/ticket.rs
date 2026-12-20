@@ -239,6 +239,13 @@ db.execute("SAVEPOINT add_ticket")
 assert write("add", draft)["status"] == "queued"
 assert write("add", draft)["status"] == "matching"
 assert db.execute("SELECT build_ticket FROM held_findings").fetchone() == ("1",)
+candidate = dict(ticket="1", unit="names", path="a.rs", line=1, idea="test", now="now")
+write("candidate", json.dumps(candidate))
+write("candidate", json.dumps(candidate))
+assert db.execute("SELECT idea FROM rule_candidates").fetchall() == [("test",)]
+listing = dict(tip="tip", pins=[["rule", "pin"]], sites=[["rule", "pin", "a.rs", 1, "text"]])
+write("listed-sites", json.dumps(listing))
+assert db.execute("SELECT text FROM listed_sites").fetchall() == [("text",)]
 other = sqlite3.connect(ledger, timeout=0)
 try:
     other.execute("BEGIN IMMEDIATE")
@@ -253,6 +260,8 @@ assert other.execute("SELECT value FROM ticket_counter").fetchone() == (1,)
 assert other.execute("SELECT revision FROM ledger_revision").fetchone() == (0,)
 assert other.execute("SELECT build_ticket FROM held_findings").fetchone() == ("",)
 for table in ("tickets", "ticket_proposals", "ticket_batch_owners", "rule_texts"):
+    assert not other.execute("SELECT * FROM " + table).fetchall(), table
+for table in ("rule_candidates", "listed_rules", "listed_sites"):
     assert not other.execute("SELECT * FROM " + table).fetchall(), table
 other.close()
 db.close()

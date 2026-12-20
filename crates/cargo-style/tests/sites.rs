@@ -250,6 +250,74 @@ fn set_memberships(database: &Path, membership: &str) -> TestResult<()> {
     Ok(())
 }
 
+fn candidate_output(root: &Path, case: &SitesCase, decision: &Value) -> TestResult<Output> {
+    let database = root.join(&case.ledger);
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command
+        .env("PATH", search::path()?)
+        .env("HOME", root.join("home"))
+        .env(STATE_DIRECTORY, root.join("state"))
+        .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
+        .env_remove(RIPGREP_CONFIG)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["ticket", "checkpoint", "--repo"])
+        .arg(root.join("repo"))
+        .arg("--ledger")
+        .arg(database);
+    let request = json!({"operation":"candidates","decision":decision});
+    Ok(process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?)
+}
+
+#[test]
+fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()> {
+    let directory = fixture_tempdir("candidate-mismatch-");
+    let root = directory.path();
+    let cases = oracle_cases(root)?;
+    let (case, tip) = cases
+        .iter()
+        .find_map(|case| {
+            if case.rule == "--all"
+                && matches!(case.settings, RegexSettings::Default)
+                && let ExpectedSites::Reply { value } = &case.expected
+                && !value["observed"]["rule_pins"].as_object()?.is_empty()
+            {
+                return Some((case, value["observed"]["tip"].as_str()?));
+            }
+            None
+        })
+        .ok_or("missing listing")?;
+    for (commit, reason) in [
+        (
+            "missing-commit",
+            "commit missing-commit is unavailable".to_owned(),
+        ),
+        (
+            &tip[..12],
+            format!(
+                "cargo style sites listed tip {tip}, but the refill reads {}",
+                &tip[..12]
+            ),
+        ),
+        (tip, "cargo style sites listed rules [".to_owned()),
+    ] {
+        let current = json!({"commit":commit,"catalog":"catalog","pins":[["wrong","pin"]],"regex_tool":"new"});
+        let decision = json!({"refresh_candidate_sites":{"checkout":root.join(&case.checkout),"current":current,"previous":null}});
+        let output = candidate_output(root, case, &decision)?;
+        assert!(!output.status.success());
+        let message = String::from_utf8(output.stderr)?;
+        assert!(message.starts_with(&reason), "{message}");
+        if commit == tip {
+            assert!(
+                message
+                    .trim()
+                    .ends_with("but the refill reads [('wrong', 'pin')]")
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
     let directory = fixture_tempdir("candidate-sites-");
@@ -281,22 +349,7 @@ fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
     let mut previous = current.clone();
     previous["regex_tool"] = json!("old");
     let run = |decision: Value| -> TestResult<Value> {
-        let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
-        command
-            .env("PATH", search::path()?)
-            .env("HOME", root.join("home"))
-            .env(STATE_DIRECTORY, root.join("state"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
-            .env_remove(RIPGREP_CONFIG)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["ticket", "checkpoint", "--repo"])
-            .arg(root.join("repo"))
-            .arg("--ledger")
-            .arg(&database);
-        let request = json!({"operation":"candidates","decision":decision});
-        let output =
-            process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
+        let output = candidate_output(root, case, &decision)?;
         assert!(
             output.status.success(),
             "{}",

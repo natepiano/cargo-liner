@@ -66,13 +66,17 @@ pub(super) fn proofs(
     commit: String,
     ids: Vec<String>,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
-    let mut reply = serde_json::to_value(FindingRequest::rename_proofs(
+    let reply = serde_json::to_value(FindingRequest::rename_proofs(
         repo,
         ledger,
         ids,
         policy.map(Path::to_owned),
         Some(commit),
     )?)?;
+    checked_findings(reply, revision)
+}
+
+fn checked_findings(mut reply: Value, revision: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
     if &reply["observed"]["ledger_revision"] != revision {
         return Err("ledger changed during build checks".into());
     }
@@ -85,5 +89,22 @@ pub(super) fn outcome(row: &Value) -> Result<&Value, Box<dyn Error>> {
         Some("blocked" | "unproved") => Ok(admission),
         Some("admitted" | "non_local_reference_companion") => Ok(&row["rename_applied"]),
         _ => Err("unknown rename admission".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::checked_findings;
+
+    #[test]
+    fn changed_revision_rejects_the_entire_batch() {
+        let reply = json!({"observed":{"ledger_revision":2},"findings":[{"id":"a"},{"id":"b"}]});
+        let result = checked_findings(reply, &json!(1));
+        assert_eq!(
+            result.err().map(|error| error.to_string()).as_deref(),
+            Some("ledger changed during build checks")
+        );
     }
 }
