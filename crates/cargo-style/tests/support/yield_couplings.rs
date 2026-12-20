@@ -100,6 +100,20 @@ fn check(
     let output = process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
     assert_eq!(successful(&output)?, json!(expected), "{files:?}");
     if expected.is_empty() {
+        let original =
+            git_command::git_input(repo, &["rev-parse", "HEAD:crates/alpha/src/b.rs"], b"")?;
+        let replacement = git_command::git_input(
+            repo,
+            &["hash-object", "-w", "--stdin"],
+            b"fn changed() { crate::a::alpha(); }",
+        )?;
+        git_command::git_input(repo, &["replace", &original, &replacement], b"")?;
+        let changed =
+            process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
+        assert_eq!(
+            successful(&changed)?,
+            json!(["crates/alpha/src/b.rs names a, a module that kept renames"])
+        );
         request["commit"] = json!("missing-revision");
         let failed =
             process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;

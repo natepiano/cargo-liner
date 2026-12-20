@@ -1,6 +1,5 @@
 //! Module declarations and their path attributes, ported from `module_declaration_text`.
 
-#[path = "module_mounts.rs"]
 mod mounts;
 
 use std::collections::BTreeMap;

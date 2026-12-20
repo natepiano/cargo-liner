@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::Path;
+use std::rc::Rc;
 
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -16,7 +17,7 @@ use crate::finding_source::CommitResolution;
 use crate::finding_source::EntryKind;
 use crate::finding_source::FindingSource;
 use crate::finding_source::TreeBlobs;
-use crate::git_objects;
+use crate::finding_source::TreeFile;
 use crate::ledger_read::FindingKind;
 use crate::module_scan::CrossingMounts;
 use crate::rename_classifiers;
@@ -78,15 +79,17 @@ pub(super) fn read(
     let TreeBlobs::Listed(entries) = source.tree(&commit)? else {
         return Err("unreadable repository tree".into());
     };
-    let blobs = entries
-        .iter()
-        .filter(|(path, entry)| entry.kind == EntryKind::Blob && tip_view::is_rust_path(path))
-        .map(|(path, entry)| (path.as_str(), entry.object.as_str()))
-        .collect::<Vec<_>>();
-    let snapshot = Snapshot {
-        tip:   &tip,
-        files: git_objects::batch(repo, &blobs)?,
-    };
+    let entries = Rc::clone(entries);
+    let mut files = BTreeMap::new();
+    for (path, entry) in entries.iter() {
+        if entry.kind == EntryKind::Blob && tip_view::is_rust_path(path) {
+            let TreeFile::Bytes(bytes) = source.raw_file(&commit, path)? else {
+                return Err(format!("cannot read {path}").into());
+            };
+            files.insert(path.as_str(), bytes.to_vec());
+        }
+    }
+    let snapshot = Snapshot { tip: &tip, files };
     Ok(snapshot.couplings(&freed, &kept))
 }
 
