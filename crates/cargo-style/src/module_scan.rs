@@ -1,5 +1,9 @@
 //! Module declarations and their path attributes, ported from `module_declaration_text`.
 
+#[cfg(test)]
+#[path = "module_mounts.rs"]
+mod mounts;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
@@ -161,6 +165,10 @@ pub(crate) fn plain_path(words: &[String], start: usize, end: usize) -> PlainPat
     if end != start + 6 && value != "\"\"" {
         return PlainPath::Other;
     }
+    path_literal(value)
+}
+
+fn path_literal(value: &str) -> PlainPath {
     match value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))
