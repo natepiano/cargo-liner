@@ -3,6 +3,7 @@
 mod assignment;
 mod build;
 mod bulk;
+mod candidates;
 mod create;
 mod edits;
 mod fold;

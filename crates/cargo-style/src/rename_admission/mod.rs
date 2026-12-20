@@ -15,6 +15,7 @@ pub(crate) use self::outcome::RefusalCause;
 pub(crate) use self::outcome::RefusalLocation;
 pub(crate) use self::outcome::RenameAdmission;
 pub(crate) use self::outcome::RenameRefusal;
+pub(crate) use self::outcome::python_repr;
 pub(crate) use self::policy::MissingPolicyFlag;
 pub(crate) use self::policy::PolicyError;
 pub(crate) use self::policy::PolicyInput;

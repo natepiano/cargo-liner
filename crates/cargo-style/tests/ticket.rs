@@ -887,3 +887,78 @@ fn merged_recheck_preserves_unchecked_claims_and_replaces_gate_rows() -> TestRes
     assert_eq!(empty["effect"]["recheck"], json!([]));
     Ok(())
 }
+
+#[test]
+fn candidate_decisions_check_the_ticket_and_exact_idea() -> TestResult<()> {
+    let root = fixture_tempdir("candidate-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch("CREATE TABLE rule_candidates(ticket,unit,path,line,idea,created_at);
+        INSERT INTO rule_candidates VALUES('1','names','a',1,'idea',''),('1','names','b',2,'idea',''),('1','names','c',1,'idea.','');")?;
+    let request = |ticket: &str, file: &str, line: i64, idea: &str| json!({"operation":"candidates","decision":{"record_candidate":{"ticket":ticket,"path":file,"line":line,"idea":idea}}});
+    let valid = request("1", "./src//./lib.rs", 3, "idea\r\n");
+    for _ in 0..2 {
+        let answer = successful(&call(&path, "checkpoint", &valid)?)?;
+        assert_eq!(
+            answer["candidate"],
+            json!({"ticket":"1","unit":"names","path":"src/lib.rs","line":3,"idea":"idea\r\n"})
+        );
+    }
+    let invalid = "candidate requires a positive line and one line of text";
+    for (input, reason) in [
+        (request("1", "x", 0, "idea"), invalid),
+        (request("1", "x", 1, " \u{1f}"), invalid),
+        (request("1", "x", 1, "one\u{2028}two"), invalid),
+        (
+            request("1", "/x", 1, "idea"),
+            "path must be relative to the repository: /x",
+        ),
+        (
+            request("1", "x/../z", 1, "idea"),
+            "path must be relative to the repository: x/../z",
+        ),
+        (request("35001", "x", 1, "idea"), "unknown ticket 35001"),
+        (
+            json!({"operation":"candidates","decision":{"drop_candidates":{"idea":"isn't"}}}),
+            "no rule candidate has the idea \"isn't\"",
+        ),
+    ] {
+        let output = call(&path, "checkpoint", &input)?;
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8(output.stderr)?.trim(), reason);
+    }
+    let drop_request =
+        json!({"operation":"candidates","decision":{"drop_candidates":{"idea":"idea"}}});
+    assert_eq!(
+        successful(&call(&path, "checkpoint", &drop_request)?)?["count"],
+        2
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM rule_candidates", [], |row| row
+            .get::<_, i64>(0))?,
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn candidate_decisions_preserve_legacy_and_matching_listings() -> TestResult<()> {
+    let root = fixture_tempdir("candidate-cache-");
+    let path = root.path().join("db");
+    let db = Connection::open(&path)?;
+    db.execute_batch(
+        "CREATE TABLE listed_rules(rule,rule_blob,tip); CREATE TABLE refill_candidates(catalog);",
+    )?;
+    let mut current = json!({"commit":"tip","catalog":"rules","pins":[],"regex_tool":"tool"});
+    let read = |observation: &Value, previous: &Value| -> TestResult<Value> {
+        let request = json!({"operation":"candidates","decision":{"refresh_candidate_sites":{"checkout":".","current":observation,"previous":previous}}});
+        successful(&call(&path, "checkpoint", &request)?)
+    };
+    assert_eq!(read(&current, &Value::Null)?["status"], "empty");
+    current["pins"] = json!([["a", "blob"]]);
+    db.execute_batch("INSERT INTO listed_rules VALUES('a','blob','tip'); INSERT INTO refill_candidates VALUES('other')")?;
+    assert_eq!(read(&current, &Value::Null)?["status"], "legacy");
+    db.execute_batch("INSERT INTO refill_candidates VALUES('rules')")?;
+    assert_eq!(read(&current, &current)?["status"], "matching");
+    Ok(())
+}
