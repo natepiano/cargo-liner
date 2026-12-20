@@ -428,7 +428,11 @@ fn trim(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
     }
     db.execute(
         "UPDATE main.tickets SET rules=?,rule_blobs=? WHERE id=?",
-        params![facts::spaced_python_json(&names)?, facts::spaced_python_json(&pins)?, id],
+        params![
+            facts::spaced_python_json(&names)?,
+            facts::spaced_python_json(&pins)?,
+            id
+        ],
     )?;
     Ok(())
 }
