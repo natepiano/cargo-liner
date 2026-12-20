@@ -1,6 +1,7 @@
 //! Check decisions without changing the ticket.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Output;
@@ -66,7 +67,9 @@ fn setup(repo: &Path) -> TestResult<Connection> {
 
 fn read(repo: &Path, request: &Value) -> TestResult<Output> {
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
-    let action = if request["operation"] == "yield_path" {
+    let action = if request["operation"] == "files_naming" {
+        "checkpoint"
+    } else if request["operation"] == "yield_path" {
         "yield-path"
     } else {
         "yield-findings"
@@ -291,5 +294,92 @@ fn a_symlink_target_does_not_couple_findings() -> TestResult<()> {
     let regular = commit(repo, "")?;
     db.execute("UPDATE sync SET tip=?", [regular])?;
     refuse(&read(repo, &request)?, DROP);
+    Ok(())
+}
+
+#[test]
+fn files_naming_groups_regular_files_in_request_order() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-search-");
+    let repo = root.path();
+    let _db = setup(repo)?;
+    let text = "old old2 _old other";
+    let executable = repo.join("src/run.rs");
+    fs::write(&executable, text)?;
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
+    fs::write(repo.join("src/note.md"), "other extra")?;
+    fs::write(repo.join("src/skip.txt"), text)?;
+    fs::write(repo.join("src/raw.rs"), b"\xffold")?;
+    symlink("old", repo.join("src/x.rs"))?;
+    let tip = commit(repo, text)?;
+    let mut request = json!({"operation":"files_naming","commit":tip,"files":"rust",
+        "word_class":"ascii","names":["other","old","absent","old","ol","extra"]});
+    let reply = successful(&read(repo, &request)?)?;
+    assert_eq!(reply["commit"], tip);
+    let old = json!(["src/c.rs", "src/raw.rs", "src/run.rs"]);
+    assert_eq!(
+        reply["paths"],
+        json!([["src/c.rs", "src/run.rs"], old, [], old, [], []])
+    );
+    request["files"] = json!("rust_and_markdown");
+    request["word_class"] = json!("posix_alnum");
+    let both = successful(&read(repo, &request)?)?;
+    assert_eq!(
+        both["paths"],
+        json!([
+            ["src/c.rs", "src/note.md", "src/run.rs"],
+            old,
+            [],
+            old,
+            [],
+            ["src/note.md"]
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn files_naming_requires_missing_blobs_only_for_negative_answers() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-search-missing-");
+    let repo = root.path();
+    let _db = setup(repo)?;
+    let blob = git_command::git_input(repo, &["rev-parse", "HEAD:src/a.rs"], b"")?;
+    let (dir, file) = blob.split_at_checked(2).ok_or("short object id")?;
+    fs::remove_file(repo.join(".git/objects").join(dir).join(file))?;
+    let mut request = json!({"operation":"files_naming","commit":"HEAD","files":"rust",
+        "word_class":"ascii","names":["beta"]});
+    assert_eq!(
+        successful(&read(repo, &request)?)?["paths"],
+        json!([["src/b.rs"]])
+    );
+    request["names"] = json!(["beta", "absent"]);
+    refuse(
+        &read(repo, &request)?,
+        &format!("cannot find source blob {blob}"),
+    );
+    request["commit"] = json!("bad-ref");
+    refuse(
+        &read(repo, &request)?,
+        r#"cannot resolve search commit "bad-ref""#,
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_markdown_does_not_block_a_rust_only_module_search() -> TestResult<()> {
+    let root = fixture_tempdir("yield-markdown-");
+    let repo = root.path();
+    let db = setup(repo)?;
+    fs::write(repo.join("src/note.md"), "note")?;
+    let tip = commit(repo, "fn f() { use Outcome::Old; }")?;
+    db.execute("UPDATE sync SET tip=?", [tip])?;
+    db.execute_batch(
+        "UPDATE held_findings SET before='Outcome::Old',after='Outcome::New' WHERE finding_id='b'",
+    )?;
+    let blob = git_command::git_input(repo, &["rev-parse", "HEAD:src/note.md"], b"")?;
+    let (dir, file) = blob.split_at_checked(2).ok_or("short object id")?;
+    fs::remove_file(repo.join(".git/objects").join(dir).join(file))?;
+    let reply = successful(&read(repo, &names(&["a"]))?)?;
+    assert_eq!(reply["kept"], json!(["b"]));
+    assert_eq!(reply["paths"]["b"], json!(["src/b.rs", "src/c.rs"]));
     Ok(())
 }

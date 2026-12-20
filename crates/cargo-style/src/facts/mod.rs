@@ -347,7 +347,7 @@ unsafe extern "C" {
     unsafe_code,
     reason = "The C iswalnum function preserves the host POSIX word class."
 )]
-fn names(text: &str) -> BTreeSet<String> {
+pub(crate) fn names(text: &str) -> BTreeSet<String> {
     text.split(|character| {
         // SAFETY: Each Rust character is a valid code point for the host wide-character classifier.
         character != '_' && unsafe { iswalnum(u32::from(character)) } == 0

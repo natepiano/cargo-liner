@@ -15,16 +15,26 @@ use super::yields;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::finding::FindingRequest;
 use crate::finding::RuleFindingReader;
+use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::finding_source::SearchFiles;
+use crate::footprint::NameSearch;
 use crate::ledger_read;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
+use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    FilesNaming {
+        commit:     String,
+        names:      Vec<String>,
+        files:      SearchFiles,
+        word_class: NameWordClass,
+    },
     RenameProofs {
         policy: Option<PathBuf>,
         commit: Option<String>,
@@ -77,6 +87,18 @@ pub(super) fn read(
         let proof = FindingRequest::rename_proofs(repo, ledger, ids, policy, commit)?;
         return Ok(serde_json::to_value(proof)?);
     }
+    if let Request::FilesNaming {
+        commit,
+        names,
+        files,
+        word_class,
+    } = request
+    {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return files_naming(repo, &commit, names, files, word_class);
+    }
     let mut db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
@@ -127,4 +149,39 @@ fn outside(
         findings.push(row);
     }
     Ok(json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":findings}))
+}
+
+fn files_naming(
+    repo: &Path,
+    revision: &str,
+    names: Vec<String>,
+    files: SearchFiles,
+    class: NameWordClass,
+) -> Result<Value, Box<dyn Error>> {
+    if matches!(class, NameWordClass::PosixAlnum) {
+        select_search_locale();
+    }
+    let mut source = FindingSource::open(repo)?;
+    let CommitResolution::Resolved(commit) = source.resolve_commit(revision)? else {
+        return Err(format!("cannot resolve search commit {revision:?}").into());
+    };
+    let commit = commit.clone();
+    let mut paths = vec![Vec::new(); names.len()];
+    let mut search = NameSearch::new(names.into_iter().map(|name| (name, files)).collect(), class)?;
+    search.scan(&mut source, &commit, |index, _, path, _| {
+        paths[index].push(path.to_owned());
+    })?;
+    Ok(json!({"commit":commit,"paths":paths}))
+}
+
+#[allow(
+    unsafe_code,
+    reason = "POSIX name searches use the host character class."
+)]
+fn select_search_locale() {
+    // SAFETY: The ticket command selects the locale before it opens the repository or starts
+    // threads.
+    unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+    }
 }

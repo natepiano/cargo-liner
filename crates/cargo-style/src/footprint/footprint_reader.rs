@@ -5,24 +5,21 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::path::Path;
-use std::rc::Rc;
 
 use fancy_regex::Error;
 use regex::Regex;
-use regex::bytes::RegexSet;
 use serde::Serialize;
 
 use super::checkout_crates::CheckoutCrates;
 use super::checkout_crates::CrateRoot;
 use super::constants::MODULE_SYNTAX_BYTES;
 use super::constants::UNREAD_PATH_STRING;
+use super::name_search::NameSearch;
 use super::paths::FootprintPaths;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::NamingSearch;
 use crate::finding_source::SearchFiles;
-use crate::finding_source::TreeBlobs;
-use crate::finding_source::TreeFile;
 use crate::ledger_read::FindingEdit;
 use crate::ledger_read::HeldRename;
 use crate::module_scan;
@@ -38,9 +35,9 @@ use crate::rename_classifiers;
 use crate::rename_classifiers::FileRename;
 use crate::rename_classifiers::FindingChange;
 use crate::rename_classifiers::RenameClassifiers;
+use crate::request::NameWordClass;
 use crate::retained_reads::RetainedReads;
 use crate::source_sites;
-use crate::tip_view;
 use crate::tokenizer;
 use crate::tokenizer::Token;
 use crate::unicode_tables::SPACE;
@@ -194,59 +191,41 @@ impl<'a> FootprintReader<'a> {
         if !self.names.is_empty() {
             self.names.entry("path".to_owned()).or_default();
         }
+        if self.names.is_empty() && self.qualified.is_empty() {
+            return Ok(());
+        }
         let names = self
             .names
             .keys()
-            .chain(self.qualified.keys())
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        if names.is_empty() {
-            return Ok(());
-        }
-        let patterns = RegexSet::new(names.iter().map(|name| {
-            format!(
-                r"(?-u:(?:^|[^a-zA-Z0-9_]){}(?:$|[^a-zA-Z0-9_]))",
-                regex::escape(name)
+            .map(|name| (name.clone(), SearchFiles::Rust))
+            .chain(
+                self.qualified
+                    .keys()
+                    .map(|name| (name.clone(), SearchFiles::RustAndMarkdown)),
             )
-        }))
-        .map_err(FootprintError::MatchModulePath)?;
+            .collect();
+        let mut search = NameSearch::new(names, NameWordClass::Ascii)?;
+        let rust_count = self.names.len();
         let mut seen = HashSet::new();
         let mut matched_paths = HashSet::new();
         for commit in self.commits.iter() {
-            let TreeBlobs::Listed(entries) = source.tree(commit)? else {
-                return Err(FindingSourceFailure::UndecodableSyncedTree(commit.clone()).into());
-            };
-            let entries = Rc::clone(entries);
-            for (path, entry) in entries.iter() {
-                let rust = tip_view::is_rust_path(path);
-                if !entry.is_regular_file()
-                    || !(rust || !self.qualified.is_empty() && tip_view::is_markdown_path(path))
+            search.scan(source, commit, |index, name, path, blob| {
+                if index < rust_count
+                    && let Some(versions) = self.names.get_mut(name)
+                    && seen.insert((index, path.to_owned(), blob.to_owned()))
                 {
-                    continue;
+                    versions.push(NamedVersion {
+                        path: path.to_owned(),
+                        blob: blob.to_owned(),
+                    });
                 }
-                if !seen.insert((path.clone(), entry.object.clone())) {
-                    continue;
+                if index >= rust_count
+                    && let Some(paths) = self.qualified.get_mut(name)
+                    && matched_paths.insert((index, path.to_owned()))
+                {
+                    paths.push(path.to_owned());
                 }
-                let TreeFile::Bytes(bytes) = source.raw_file(commit, path)? else {
-                    return Err(FindingSourceFailure::MissingBlob(entry.object.clone()).into());
-                };
-                for index in &patterns.matches(bytes) {
-                    let name = &names[index];
-                    if rust && let Some(versions) = self.names.get_mut(name) {
-                        versions.push(NamedVersion {
-                            path: path.clone(),
-                            blob: entry.object.clone(),
-                        });
-                    }
-                    if let Some(paths) = self.qualified.get_mut(name)
-                        && matched_paths.insert((index, path.clone()))
-                    {
-                        paths.push(path.clone());
-                    }
-                }
-            }
+            })?;
         }
         Ok(())
     }
