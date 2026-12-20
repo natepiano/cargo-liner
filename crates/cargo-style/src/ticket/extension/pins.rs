@@ -1,0 +1,65 @@
+//! Check ticket pins against the caller's current rule observation.
+
+use std::collections::BTreeMap;
+
+use rusqlite::Connection;
+use rusqlite::OptionalExtension;
+use serde_json::Value;
+use serde_json::json;
+
+use super::store::WriteError;
+
+pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
+    match action {
+        "decide-texts" => {
+            let (ticket, rules, pins): (String, Vec<String>, BTreeMap<String, String>) =
+                serde_json::from_str(request)?;
+            let mut statement = db.prepare("SELECT text FROM rule_texts WHERE blob=?")?;
+            let mut texts = Vec::new();
+            for rule in rules {
+                let blob = pins.get(&rule).ok_or_else(|| {
+                    WriteError::Refused(format!("{ticket}: rule {rule} is outside the ticket"))
+                })?;
+                let text = statement
+                    .query_row([blob], |row| row.get::<_, Vec<u8>>(0))
+                    .optional()?
+                    .ok_or_else(|| {
+                        WriteError::Refused(format!("{ticket}: no pinned text for {blob}"))
+                    })?;
+                texts.push((rule, blob, text));
+            }
+            Ok(json!(texts))
+        },
+        "decide-pin" => {
+            let [ticket, rule, supplied]: [String; 3] = serde_json::from_str(request)?;
+            let row = db
+                .query_row(
+                    "SELECT rule_blobs,state FROM tickets WHERE id=?",
+                    [&ticket],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let Some((encoded, state)) = row else {
+                if supplied.is_empty() {
+                    return Err(WriteError::Refused(format!(
+                        "{rule}: --rule-blob is required without a ledger ticket"
+                    )));
+                }
+                return Ok(json!([supplied, "", false]));
+            };
+            let pins: BTreeMap<String, String> = serde_json::from_str(&encoded)?;
+            if matches!(state.as_str(), "merged" | "dropped") {
+                return Err(WriteError::Refused(format!(
+                    "{ticket}: cannot judge from {state}"
+                )));
+            }
+            let pin = pins.get(&rule).ok_or_else(|| {
+                WriteError::Refused(format!("{ticket}: rule {rule} is outside the ticket"))
+            })?;
+            let blob = if supplied.is_empty() { pin } else { &supplied };
+            Ok(json!([blob, pin, blob != pin]))
+        },
+
+        _ => Err(WriteError::Refused("unknown pin operation".into())),
+    }
+}

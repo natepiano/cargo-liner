@@ -16,6 +16,7 @@ use super::frontmatter;
 use super::frontmatter::Field;
 use super::frontmatter::Fields;
 use crate::blob_reader::BlobReader;
+use crate::footprint;
 use crate::outside_reads;
 use crate::outside_reads::FolderEntry;
 use crate::outside_reads::Links;
@@ -111,7 +112,7 @@ impl Reach {
     pub(crate) fn includes(&self, path: &str) -> bool {
         match self {
             Self::Repository => true,
-            Self::Member(directory) => tip_view::under(path, directory),
+            Self::Member(directory) => footprint::under(path, directory),
         }
     }
 }

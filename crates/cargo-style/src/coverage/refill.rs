@@ -12,7 +12,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::lines;
 use super::store::WriteError;
 
 pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
@@ -38,15 +37,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 .optional()?
             ))
         },
-        "lookup-lengths" => {
-            let [texts]: [Vec<String>; 1] = serde_json::from_str(request)?;
-            Ok(json!(
-                texts
-                    .iter()
-                    .map(|text| lines::line_count(&text.chars().collect::<Vec<_>>()))
-                    .collect::<Vec<_>>()
-            ))
-        },
         "lookup-counts" => {
             let (store, blobs): (String, Vec<String>) = serde_json::from_str(request)?;
             let mut query = db.prepare(
@@ -63,6 +53,26 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 }
             }
             Ok(json!(counts))
+        },
+        "lookup-cell" => {
+            let key: [String; 1] = serde_json::from_str(request)?;
+            let row = db
+                .query_row(
+                    "SELECT input_identity,state,verdict,objects,tip_reads FROM refill_cells
+                 WHERE consumer_key=? AND dirty_version=0",
+                    key,
+                    |row| {
+                        Ok([
+                            row.get::<_, String>(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ])
+                    },
+                )
+                .optional()?;
+            Ok(json!(row))
         },
         "lookup-cells" => {
             let (catalog, view, rule, owner): (String, String, String, Option<String>) =

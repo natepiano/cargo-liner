@@ -8,6 +8,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Error as JsonError;
 
+use super::paths;
+use super::paths::OpenTicketReservations;
 use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -15,7 +17,6 @@ use crate::finding_source::NamingSearch;
 use crate::finding_source::SearchFiles;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
-use crate::tip_view;
 
 #[cfg(test)]
 #[path = "reservations_tests.rs"]
@@ -107,12 +108,6 @@ enum ReservationRole {
     CheckpointEdit,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct OpenTicketReservations {
-    paths: HashSet<String>,
-    roots: HashSet<String>,
-}
-
 impl OpenTicketReservations {
     pub(crate) fn read(connection: &Connection, unit: &str) -> Result<Self, LedgerReadFailure> {
         let mut statement = connection.prepare(
@@ -138,35 +133,6 @@ impl OpenTicketReservations {
             reservations.roots.extend(plan.roots);
         }
         Ok(reservations)
-    }
-
-    pub(crate) fn overlaps(&self, paths: &HashSet<String>, roots: &[&str]) -> HashSet<String> {
-        paths
-            .iter()
-            .filter(|path| self.contains(path.as_str()))
-            .cloned()
-            .chain(
-                self.paths
-                    .iter()
-                    .filter(|path| roots.iter().any(|root| tip_view::under(path, root)))
-                    .cloned(),
-            )
-            .chain(roots.iter().flat_map(|root| {
-                self.roots.iter().filter_map(move |saved| {
-                    if tip_view::under(saved, root) {
-                        Some(saved.clone())
-                    } else if tip_view::under(root, saved) {
-                        Some((*root).to_owned())
-                    } else {
-                        None
-                    }
-                })
-            }))
-            .collect()
-    }
-
-    pub(crate) fn contains(&self, path: &str) -> bool {
-        self.paths.contains(path) || covers_crate(path, &self.roots)
     }
 }
 
@@ -229,12 +195,12 @@ impl TicketReservation {
         own_paths
             .iter()
             .chain(&self.roots)
-            .filter(move |path| covers_crate(path, &other.roots))
+            .filter(move |path| paths::covers_crate(path, &other.roots))
             .chain(
                 other_paths
                     .iter()
                     .chain(&other.roots)
-                    .filter(move |path| covers_crate(path, &self.roots)),
+                    .filter(move |path| paths::covers_crate(path, &self.roots)),
             )
             .cloned()
     }
@@ -262,8 +228,4 @@ impl TicketReservation {
         }
         Ok(())
     }
-}
-
-fn covers_crate<'a>(path: &str, roots: impl IntoIterator<Item = &'a String>) -> bool {
-    roots.into_iter().any(|root| tip_view::under(path, root))
 }

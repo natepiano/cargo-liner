@@ -8,12 +8,12 @@ use rusqlite::Connection;
 use rusqlite::Row;
 use rusqlite::Statement;
 
+use crate::footprint;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::OriginalJudgment;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
-use crate::tip_view;
 
 #[derive(Hash)]
 pub(crate) struct SiteEvidence {
@@ -260,7 +260,7 @@ impl<'a> SiteRows<'a> {
             .rows
             .iter()
             .rev()
-            .filter(|row| tip_view::under(path, &row.path))
+            .filter(|row| footprint::under(path, &row.path))
             .max_by_key(|row| row.path.chars().count())
             .cloned()
         else {
