@@ -621,12 +621,16 @@ fn mechanical_proofs_exclude_unread_crates_and_partial_binding_edits() -> TestRe
 
 #[test]
 fn filing_uses_the_deepest_member_and_keeps_the_judged_pin() -> TestResult<()> {
+    let findings = ["held", "changed", "ready"].map(|id| {
+        let current = if id == "changed" { "new" } else { "body" };
+        json!({
+            "id": id, "rule": "names#uncovered", "path": "lib/tools/src/lib.rs", "blob": "old",
+            "judged_identity": "body", "current_identity": current
+        })
+    });
     let reply = ticket_work(&json!({
-        "operation":"filing","directories":[".","lib","lib/tools"],"waiting":["held"],
-        "findings":["held","changed","ready"].map(|id| json!({
-            "id":id,"rule":"names#uncovered","path":"lib/tools/src/lib.rs","blob":"old",
-            "judged_identity":"body","current_identity":if id=="changed" {"new"} else {"body"}
-        }))
+        "operation": "filing", "directories": [".", "lib", "lib/tools"], "waiting": ["held"],
+        "findings": findings
     }))?;
     assert_eq!(reply["held"]["status"], "open_ticket");
     assert_eq!(reply["changed"]["status"], "changed_rule");
