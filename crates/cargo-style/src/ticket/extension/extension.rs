@@ -21,6 +21,8 @@ mod publication;
 mod berth;
 mod candidates;
 mod judgment;
+#[path = "../../fact_store/refill.rs"]
+mod refill;
 mod schema;
 mod staff;
 #[path = "../store.rs"]
@@ -66,12 +68,20 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let request: String = context.get(1)?;
     // SAFETY: The callback owns the connection reference until it returns to SQLite.
     let connection = unsafe { context.get_connection()? };
+    if action.starts_with("lookup-") {
+        let result = refill::read(&connection, &action, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
+    }
     // SAFETY: The reference is live. The database name is a static C string.
     let state = unsafe { ffi::sqlite3_txn_state(connection.handle(), c"main".as_ptr()) };
     if state != ffi::SQLITE_TXN_WRITE || connection.is_autocommit() {
         return Err(Error::UserFunctionError(
             "ticket writes require a write transaction".into(),
         ));
+    }
+    if action.starts_with("save-") {
+        refill::write(&connection, &action, &request).map_err(sql_error)?;
+        return Ok(r#"{"result":null}"#.into());
     }
     if action == "drop-candidates" {
         let [idea]: [String; 1] = serde_json::from_str(&request)
@@ -89,9 +99,13 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
         "generation" | "record" | "correct" => judgment::write(&connection, &action, &request),
         _ => store::write(&connection, &action, &request),
     }
-    .map_err(|error| match error {
+    .map_err(sql_error)?;
+    serde_json::to_string(&reply).map_err(|error| Error::UserFunctionError(Box::new(error)))
+}
+
+fn sql_error(error: WriteError) -> Error {
+    match error {
         WriteError::Database(source) => source,
         other => Error::UserFunctionError(Box::new(other)),
-    })?;
-    serde_json::to_string(&reply).map_err(|error| Error::UserFunctionError(Box::new(error)))
+    }
 }
