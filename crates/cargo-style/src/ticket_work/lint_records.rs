@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use regex::Error;
 use regex::Regex;
 use serde::Deserialize;
 use serde::Serialize;
@@ -46,7 +47,7 @@ struct LintInputs {
 
 #[derive(Deserialize)]
 #[serde(tag = "scope", rename_all = "snake_case")]
-pub(crate) enum Verification {
+pub(super) enum Verification {
     Output {
         output:   String,
         checkout: String,
@@ -62,7 +63,7 @@ pub(crate) enum Verification {
 }
 
 impl Verification {
-    pub(crate) fn result(self) -> Value {
+    pub(super) fn result(self) -> Value {
         self.prepare()
             .unwrap_or_else(|error| json!({"error":error.to_string()}))
     }
@@ -113,7 +114,7 @@ struct TargetRequest {
 #[derive(Debug, thiserror::Error)]
 enum LintRecordsFailure {
     #[error("invalid lint log pattern")]
-    Pattern(#[from] regex::Error),
+    Pattern(#[from] Error),
     #[error(transparent)]
     Input(#[from] CoverageError),
     #[error("cannot resolve lint target {0}")]
@@ -161,7 +162,7 @@ impl TargetRequest {
     }
 }
 
-fn read_records(output: &str, checkout: &str) -> Result<[LintRecord; TOOLS.len()], regex::Error> {
+fn read_records(output: &str, checkout: &str) -> Result<[LintRecord; TOOLS.len()], Error> {
     let color = Regex::new(r"\x1b\[[0-9;]*m")?;
     let location = Regex::new(r"(?:-->|:::|Diff in)[\s\x1c-\x1f]+(.+?):\d+(?::\d+)?")?;
     let mut records = TOOLS.map(|tool| LintRecord {
