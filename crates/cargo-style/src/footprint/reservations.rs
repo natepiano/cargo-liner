@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Error as JsonError;
 
+use super::paths;
 use super::paths::OpenTicketReservations;
-use super::paths::covers_crate;
 use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -195,12 +195,12 @@ impl TicketReservation {
         own_paths
             .iter()
             .chain(&self.roots)
-            .filter(move |path| covers_crate(path, &other.roots))
+            .filter(move |path| paths::covers_crate(path, &other.roots))
             .chain(
                 other_paths
                     .iter()
                     .chain(&other.roots)
-                    .filter(move |path| covers_crate(path, &self.roots)),
+                    .filter(move |path| paths::covers_crate(path, &self.roots)),
             )
             .cloned()
     }

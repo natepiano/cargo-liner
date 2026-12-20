@@ -12,6 +12,7 @@ use serde::Serialize;
 use super::LedgerReadFailure;
 use super::constants::TICKET_COLUMNS;
 use super::invalid_row;
+use super::peers;
 use crate::queue::reply::ProposalDecisions;
 use crate::queue::reply::RuleCoordinate;
 use crate::queue::reply::Ticket;
@@ -103,7 +104,7 @@ impl StoredTicket {
         &self,
         connection: &Connection,
     ) -> Result<Vec<String>, LedgerReadFailure> {
-        Ok(super::peers::checkpoints(connection, &self.id)?)
+        Ok(peers::checkpoints(connection, &self.id)?)
     }
 
     fn read(connection: &Connection, row: &Row<'_>) -> Result<Self, LedgerReadFailure> {

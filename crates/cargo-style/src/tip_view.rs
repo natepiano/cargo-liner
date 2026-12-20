@@ -20,7 +20,7 @@ use crate::finding_source::SourceText;
 use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeEntries;
 use crate::finding_source::TreeEntry;
-pub(crate) use crate::footprint::under;
+use crate::footprint;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
 use crate::sites;
@@ -127,7 +127,7 @@ impl RepositoryTip {
     pub(crate) fn crate_of(&self, path: &str) -> &str {
         self.crates
             .iter()
-            .find(|directory| under(path, directory))
+            .find(|directory| footprint::under(path, directory))
             .map_or(".", String::as_str)
     }
 
@@ -212,7 +212,7 @@ impl RepositoryTip {
                                     && self.crates.iter().any(|member| member == parent(name)))
                         },
                         InputScope::Crate if crate_dir == "." => self.crate_of(name) == ".",
-                        InputScope::Crate => under(name, crate_dir),
+                        InputScope::Crate => footprint::under(name, crate_dir),
                     }
             })
             .map(|(name, entry)| (name.as_str(), entry))
@@ -376,7 +376,7 @@ impl IgnorePattern {
     }
 
     fn matches(&self, path: &str) -> bool {
-        under(path, &self.prefix)
+        footprint::under(path, &self.prefix)
             || self.matcher.matches(path)
             || matches!(&self.root, RootIgnore::AlsoMatch(pattern) if pattern.matches(path))
     }
