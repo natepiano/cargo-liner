@@ -361,32 +361,19 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 
 ### Phase 14 — A measure root is ready after its first pass  · status: done
 
-**Depends on:** Phase 11
+#### As-built
 
-#### Work Order
-
-**Goal:** Each measure root reports `ready` after it measured each tracked folder once, also while changes continue. List 1120, live start Dec 20: all five measure roots stayed `walking`.
-
-**Spec:**
-1. Cause: `measure/worker.rs:251-265` sets `MeasureProgress::Following` only when `TrackedFolders::next_wake` is `DriveWake::OnCommand`, which needs a moment with no due folder. A root with steady changes always has a due folder, so it never leaves `walking` (or the rewalk state).
-2. New rule: a walk completes when each tracked folder has a sample (or a refusal) from this walk. A folder that is due again because of a later change does not hold back the completion.
-3. Give each tracked folder a named state for "not read in this walk" (an enum variant, not a bool). `dirty_all` at the walk start sets it; a change to a folder that is already read sets the ordinary due state.
-4. Keep the first-walk completion passes and the refusal rule: a root with a refusal reports the error state.
-5. After the completion, the folders that are due follow the normal measure window. No change to `scan_due` cost.
-6. No new config key. Update the README text about the root states if it says otherwise.
+- `FolderWork` (`src/measure/tracked.rs`) has `UnreadThisWalk`, `Current`, `Due` and `Refused`. New folders and `dirty_all` set `UnreadThisWalk`; `dirty()` keeps `UnreadThisWalk` and sets `Due` otherwise. `needs_read` is true for `UnreadThisWalk` and `Due`.
+- `TrackedFolders::walk_work() -> WalkWork { UnreadThisWalk, PendingUpdates, AllCurrent }` summarizes the folders; one unread folder gives `UnreadThisWalk`.
+- The measure worker (`src/measure/worker.rs`) sets `MeasureProgress::Following` (state `ready`) when no folder is `UnreadThisWalk` and no refusal is open. A due folder from a later change does not hold back ready. It drains and applies watch changes only when the work is `AllCurrent`, so a refusal keeps unsettled changes queued with their settle time. First-walk completion passes run while passes remain and work is not `AllCurrent` after the changes are applied.
+- Live test `a_measure_root_becomes_ready_and_stays_ready_under_steady_writes` holds a file under 2 ms writes with an 8 ms `getdents64` delay; the root reaches `ready` and stays `ready` while growth publishes. Unit test `a_refusal_keeps_the_settle_time_while_a_sibling_waits` covers the refusal rule.
 
 **Files:**
-- `crates/cargo-tonnage/src/measure/` — worker.rs, tracked.rs
-- `crates/cargo-tonnage/tests/follow/measure.rs` — live test
-- `crates/cargo-tonnage/README.md` — root states, only if needed
+- `crates/cargo-tonnage/src/measure/tracked.rs` — folder work states and `WalkWork`
+- `crates/cargo-tonnage/src/measure/worker.rs` — the ready rule and the refusal test
+- `crates/cargo-tonnage/tests/follow/measure.rs` — the steady-write live test
 
-**Workers:** 1 writer + 1 tester.
-- `impl` — `src/measure/`, README; hub: none
-- `test` — `tests/follow/measure.rs`: a measure root with a tracked folder that changes every few ms reaches `ready` within the setup limit and stays `ready`; the test takes less than 1 s
-
-**Acceptance gate:** `verify.sh final cargo-tonnage` passes on natedev; the new test fails on the current tree and passes after the change.
-
-**Root set (checked Dec 20 20:53 +07, no change needed):** `RootLayout` already places `/session` inside `/home/natepiano` by file handle across the bind mount. The live `sizes.json` has no `/home/natepiano/session` folder, and `/tmp` has no `/tmp/claude` folder. `tests/follow/measure.rs` tests a bind-mounted nested root.
+**Gotchas:** `note_changes` can add a folder as `UnreadThisWalk` after `scan_due`; read `walk_work()` again after it. The root set needs no change: `RootLayout` places `/session` inside `/home/natepiano` by file handle across the bind mount.
 
 ### natedev roots
 
