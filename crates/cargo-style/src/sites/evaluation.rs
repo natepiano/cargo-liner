@@ -34,12 +34,12 @@ pub(crate) enum Evaluation {
         corpus:    Corpus,
         requested: Vec<String>,
     },
-    Pin {
+    Pins {
         path:   PathBuf,
         origin: Origin,
         root:   PathBuf,
         store:  (u64, u64),
-        blob:   String,
+        blobs:  Vec<String>,
     },
     History {
         path:     PathBuf,
@@ -59,30 +59,36 @@ impl Evaluation {
         readers: &mut HashMap<(PathBuf, (u64, u64)), BlobReader>,
     ) -> Value {
         match self {
-            Self::Pin {
+            Self::Pins {
                 path,
                 origin,
                 root,
                 store,
-                blob,
+                blobs,
             } => {
                 let key = (root.clone(), *store);
                 let reader = match readers.entry(key) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
                         let Ok(reader) = BlobReader::open(root) else {
-                            return json!({"identity":""});
+                            return json!({"identities":{}});
                         };
                         entry.insert(reader)
                     },
                 };
-                let identity = reader
-                    .raw_bytes(blob)
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| origin.validate_pin(path, &bytes))
-                    .unwrap_or_default();
-                json!({"identity":identity})
+                let identities: HashMap<_, _> = blobs
+                    .iter()
+                    .map(|blob| {
+                        let identity = reader
+                            .raw_bytes(blob)
+                            .ok()
+                            .flatten()
+                            .and_then(|bytes| origin.validate_pin(path, &bytes))
+                            .unwrap_or_default();
+                        (blob, identity)
+                    })
+                    .collect();
+                json!({"identities":identities})
             },
             Self::Metadata { path, text } => {
                 let title = title(path, text);
