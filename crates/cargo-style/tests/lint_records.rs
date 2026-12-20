@@ -11,11 +11,9 @@ use cargo_berth_test_support::fixture_git_command;
 use cargo_berth_test_support::fixture_tempdir;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::output_with_input;
-use support::parity_checkout;
+use support::restore;
 
 const LINT_OUTPUT: &[u8] = b"style-lint: clippy start\n  --> src/lib.rs:1:1\n\
     style-lint: clippy passed\nstyle-lint: rustfmt start\nstyle-lint: rustfmt passed\n";
@@ -95,36 +93,19 @@ fn prepares_records_for_the_checked_commit() -> TestResult<()> {
     for (record, hash) in records.iter().zip(hashes) {
         assert_eq!(record["inputs"]["config_hash"], hash);
     }
-    if let ParityCheckout::Enabled(python) = parity_checkout()? {
-        assert_python_records(&python, directory.path(), &reply)?;
-    }
-    Ok(())
+    assert_python_records(&tip, directory.path(), &reply)
 }
 
-fn assert_python_records(python: &ParityPython, root: &Path, reply: &Value) -> TestResult<()> {
-    let home = root.join("home");
-    fs::create_dir(&home)?;
-    let output = output_with_input(
-        python
-            .command()
-            .env("HOME", home)
-            .env("CONF_DIR", root.join("config"))
-            .env("XDG_CACHE_HOME", root.join("cache"))
-            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-c")
-            .arg(include_str!("oracle/lint_records.py"))
-            .arg(root),
-        LINT_OUTPUT,
-    )?;
+fn assert_python_records(tip: &str, root: &Path, reply: &Value) -> TestResult<()> {
+    let output = restore(root, "lint_records")?;
     assert!(
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(reply, &serde_json::from_slice::<Value>(&output.stdout)?);
+    // The commit time varies. The tree and rule pins stay fixed.
+    let recorded = String::from_utf8(output.stdout)?.replace("@TIP@", tip);
+    assert_eq!(reply, &serde_json::from_str::<Value>(&recorded)?);
     Ok(())
 }
 
