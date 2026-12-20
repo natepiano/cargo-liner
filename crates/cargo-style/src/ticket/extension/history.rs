@@ -285,7 +285,13 @@ impl History<'_> {
         let mut carried = Vec::new();
         for (commit, rows) in groups {
             // On a linear branch every change since the base belongs to the ticket.
-            if commit == base && current == base && own.len() + boundary.len() == self.parents.len() {
+            if commit == base
+                && current == base
+                && own.len() + boundary.len() == self.parents.len()
+                && rows.iter().flat_map(|row| &row.paths).all(|path| {
+                    !path.is_empty() && !path.starts_with(':') && !path.contains("..")
+                })
+            {
                 carried.extend(rows.iter().map(|row| row.id));
             } else {
                 self.select(&own, end, commit, &rows, &mut carried)?;
