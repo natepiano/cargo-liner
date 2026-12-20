@@ -735,8 +735,9 @@ impl<'a> FindingSource<'a> {
         let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
         let store_history = result.is_ok() && self.can_memo_history();
         let store_cells = store_history && !self.pending_cells.is_empty();
-        let store_memos = store_history
-            && matches!(&follow_memos, FollowMemoWrites::Collecting { rows, .. } if !rows.is_empty());
+        // Opening the writer also removes the old next_answers table.
+        let store_memos =
+            store_history && matches!(follow_memos, FollowMemoWrites::Collecting { .. });
         if store_cells || store_memos || !self.pending_code.is_empty() {
             stage_times::during!(Stage::Cache, || {
                 let mut writer = self.blob_reader.writable_fact_cache();

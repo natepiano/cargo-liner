@@ -109,8 +109,6 @@ struct PendingMemo {
 }
 
 impl PendingMemos {
-    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.removals.is_empty() }
-
     pub(crate) fn keep(&mut self, memo: MemoUpdate) -> Result<(), FollowSpoolFailure> {
         let memo = match memo {
             MemoUpdate::Store(memo) => memo,
@@ -180,7 +178,7 @@ impl FactStore {
     }
 
     fn insert_memos(&mut self, unit: &str, pending: &PendingMemos) -> Result<(), CacheFailure> {
-        if pending.is_empty() {
+        if pending.rows.is_empty() && pending.removals.is_empty() {
             return Ok(());
         }
         let transaction = self
