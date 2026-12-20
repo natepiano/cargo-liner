@@ -566,9 +566,9 @@ fn independent_edit_paths_and_blocked_needs() -> TestResult<()> {
         assert_eq!(
             ids,
             if blocked {
-                r#"["c","d"]"#
+                r#"["c", "d"]"#
             } else {
-                r#"["b","c","d"]"#
+                r#"["b", "c", "d"]"#
             }
         );
     }
