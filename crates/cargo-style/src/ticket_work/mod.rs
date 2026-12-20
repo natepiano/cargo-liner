@@ -4,6 +4,7 @@ mod checkpoint;
 mod dispatch;
 mod formatting;
 mod gate;
+mod migration;
 mod phase;
 mod proofs;
 mod proposals;
@@ -22,6 +23,8 @@ use self::dispatch::Dispatch;
 use self::dispatch::Widen;
 use self::formatting::FormatCheck;
 use self::gate::GateInput;
+use self::migration::Duplicates;
+use self::migration::Migration;
 use self::phase::Phase;
 use self::proposals::Candidates;
 use self::proposals::Completion;
@@ -53,10 +56,12 @@ enum Request {
     Decisions(Decisions),
     Dispatch(Dispatch),
     Destinations(Destinations),
+    Duplicates(Duplicates),
     Filing(Filing),
     Follow(Follow),
     Format(FormatCheck),
     GatePlan(Box<GateInput>),
+    Migration(Box<Migration>),
     Phase(Box<Phase>),
     ProposalSites(ProposalSites),
     Priority(Priority),
@@ -123,10 +128,12 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::Decisions(input) => reply(&input.approved()),
         Request::Dispatch(input) => reply(&input.paths()),
         Request::Destinations(input) => reply(&input.locate()?),
+        Request::Duplicates(input) => reply(&input.matches()),
         Request::Filing(input) => reply(&input.decisions()),
         Request::Follow(input) => reply(&input.plan()),
         Request::Format(input) => reply(&input.next()?),
         Request::GatePlan(input) => reply(&input.plan()?),
+        Request::Migration(input) => reply(&input.plan()),
         Request::Phase(input) => reply(&input.prepare()),
         Request::ProposalSites(input) => reply(&input.read()?),
         Request::Priority(input) => reply(&input.line()),

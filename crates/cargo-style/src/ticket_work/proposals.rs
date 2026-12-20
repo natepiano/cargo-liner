@@ -80,7 +80,7 @@ impl Filing {
     }
 }
 
-fn member<'a>(directories: &'a [String], path: &str) -> &'a str {
+pub(super) fn member<'a>(directories: &'a [String], path: &str) -> &'a str {
     directories
         .iter()
         .filter(|directory| tip_view::under(path, directory))
