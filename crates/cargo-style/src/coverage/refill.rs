@@ -64,6 +64,26 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             }
             Ok(json!(counts))
         },
+        "lookup-cell" => {
+            let key: [String; 1] = serde_json::from_str(request)?;
+            let row = db
+                .query_row(
+                    "SELECT input_identity,state,verdict,objects,tip_reads FROM refill_cells
+                 WHERE consumer_key=? AND dirty_version=0",
+                    key,
+                    |row| {
+                        Ok([
+                            row.get::<_, String>(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ])
+                    },
+                )
+                .optional()?;
+            Ok(json!(row))
+        },
         "lookup-cells" => {
             let (catalog, view, rule, owner): (String, String, String, Option<String>) =
                 serde_json::from_str(request)?;
