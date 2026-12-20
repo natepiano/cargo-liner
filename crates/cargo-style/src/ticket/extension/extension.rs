@@ -27,6 +27,7 @@ mod footprints;
 #[path = "../../coverage/history.rs"]
 mod history;
 mod decisions;
+mod handoff;
 mod coverage;
 mod judgment;
 #[path = "../../footprint/paths.rs"]
