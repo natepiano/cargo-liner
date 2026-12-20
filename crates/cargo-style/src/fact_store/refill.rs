@@ -8,6 +8,7 @@ use rusqlite::params;
 use serde_json::Value;
 use serde_json::json;
 
+use super::cells;
 use super::facts;
 use super::store::WriteError;
 
@@ -121,7 +122,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             })?;
             json!(rows.collect::<Result<Vec<_>, _>>()?)
         },
-        _ => return Err(WriteError::Refused("unknown refill lookup".into())),
+        _ => return cells::read(db, action, request),
     };
     Ok(answer)
 }
@@ -225,7 +226,7 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), 
                 }
             }
         },
-        _ => return Err(WriteError::Refused("unknown refill operation".into())),
+        _ => return cells::write(db, action, request),
     }
     Ok(())
 }

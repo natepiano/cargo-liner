@@ -1,5 +1,6 @@
 //! Read and render the facts of one Git blob.
 
+mod lines;
 mod python_json;
 
 use std::borrow::Cow;
@@ -14,9 +15,9 @@ use serde_json::Error;
 use sha2::Digest;
 use sha2::Sha256;
 
+use self::lines::line_count;
 pub(crate) use self::python_json::python_ascii_json;
 pub(crate) use self::python_json::spaced_python_json;
-use crate::constants::CARRIAGE_RETURN_LINE_FEED;
 use crate::constants::MODULE_SITES_FACT;
 use crate::declarations;
 use crate::declarations::DeclaredFile;
@@ -36,7 +37,6 @@ use crate::tokenizer;
 use crate::tokenizer::CommentSpan;
 use crate::tokenizer::Token;
 use crate::tokenizer::TokenKind;
-use crate::unicode_tables::LINE_BOUNDARIES;
 
 /// One output line for one requested blob fact.
 #[derive(Serialize)]
@@ -333,22 +333,6 @@ pub(crate) fn hexadecimal(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn source_digest(text: &str) -> String { hexadecimal(&Sha256::digest(text.as_bytes())) }
-
-/// Python `len(text.replace("\r\n", "\n").replace("\r", "\n").splitlines())`.
-fn line_count(text: &[char]) -> usize {
-    let boundaries = text
-        .iter()
-        .filter(|&&character| tokenizer::in_table(LINE_BOUNDARIES, character))
-        .count();
-    let carriage_return_pairs = text
-        .windows(CARRIAGE_RETURN_LINE_FEED.len())
-        .filter(|pair| *pair == CARRIAGE_RETURN_LINE_FEED)
-        .count();
-    let unended_last_line = text
-        .last()
-        .is_some_and(|&character| !tokenizer::in_table(LINE_BOUNDARIES, character));
-    boundaries - carriage_return_pairs + usize::from(unended_last_line)
-}
 
 #[allow(
     unsafe_code,

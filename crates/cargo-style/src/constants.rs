@@ -64,8 +64,6 @@ pub(crate) const NAME_MACROS: &[&str] = &["concat_idents", "include", "paste"];
 pub(crate) const LEDGER_SCHEMA_VERSIONS: [i64; 5] = [47, 51, 52, 53, 54];
 
 // lines
-/// The line end that Python reads as one boundary, though both characters are boundaries.
-pub(crate) const CARRIAGE_RETURN_LINE_FEED: [char; 2] = ['\r', '\n'];
 /// The minimum sequence length for Python `SequenceMatcher` to omit popular lines.
 pub(crate) const AUTOJUNK_MIN_LINES: usize = 200;
 /// The divisor that Python `SequenceMatcher` uses to find popular lines.

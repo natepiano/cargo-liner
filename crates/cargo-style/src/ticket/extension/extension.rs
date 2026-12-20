@@ -20,7 +20,11 @@ mod maintenance;
 mod publication;
 mod berth;
 mod candidates;
+#[path = "../../coverage/refill.rs"]
+mod cells;
 mod judgment;
+#[path = "../../facts/lines.rs"]
+mod lines;
 #[path = "../../fact_store/refill.rs"]
 mod refill;
 mod schema;
@@ -29,6 +33,8 @@ mod staff;
 mod store;
 mod status;
 mod sync;
+#[path = "../../unicode_tables.rs"]
+mod unicode_tables;
 
 use std::ffi::c_char;
 use std::ffi::c_int;
