@@ -13,7 +13,7 @@ use super::assignment;
 use super::store::Reply;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
-use crate::facts::spaced_python_json;
+use crate::facts;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -320,7 +320,7 @@ fn release_members(
     let remaining: Vec<_> = kept.iter().map(|m| &m.identity).collect();
     db.execute(
         "UPDATE main.tickets SET finding_ids=?,updated_at=? WHERE id=?",
-        params![spaced_python_json(&remaining)?, now, id],
+        params![facts::spaced_python_json(&remaining)?, now, id],
     )?;
     if action == "yield-findings" {
         trim(db, id, kept)?;
@@ -419,7 +419,7 @@ fn trim(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
     }
     db.execute(
         "UPDATE main.tickets SET rules=?,rule_blobs=? WHERE id=?",
-        params![spaced_python_json(&names)?, spaced_python_json(&pins)?, id],
+        params![facts::spaced_python_json(&names)?, facts::spaced_python_json(&pins)?, id],
     )?;
     Ok(())
 }
