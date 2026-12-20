@@ -192,3 +192,67 @@ pub(super) fn replace(db: &Connection, input: &str) -> Result<Reply, WriteError>
     }
     Ok(Reply::Applied)
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Waiver {
+    revision:    i64,
+    identities:  Vec<String>,
+    provenance:  String,
+    actor:       String,
+    recorded_at: String,
+    judgments:   Vec<(i64, String)>,
+    detail:      String,
+}
+
+pub(super) fn waive(db: &Connection, input: &str) -> Result<Reply, WriteError> {
+    let request: Waiver = serde_json::from_str(input)?;
+    publication::check_revision(db, request.revision)?;
+    let actor = &request.actor;
+    let provenance = &request.provenance;
+    if actor.trim().is_empty() || !matches!(provenance.as_str(), "unit" | "person" | "ledger") {
+        return Err(Refused("invalid waive actor".to_owned()));
+    }
+    for id in request.identities {
+        if db.execute(
+            "UPDATE main.held_findings SET state='waived',built_at='',waive_provenance=?1,
+             waived_by=?2,updated_at=?3 WHERE finding_id=?4 AND state!='withdrawn'
+             AND (?1!='unit' OR (ticket=?2 AND state!='waived'))",
+            [provenance, actor, &request.recorded_at, &id],
+        )? != 1
+        {
+            return Err(Refused(format!("{id}: cannot waive finding")));
+        }
+    }
+    for (key, time) in request.judgments {
+        if db.execute(
+            "UPDATE main.judgments SET verdict='waived',verdict_detail=?,recorded_at=?
+             WHERE id=? AND verdict='held'",
+            params![request.detail, time, key],
+        )? != 1
+        {
+            return Err(Refused(format!("{key}: expected a held judgment")));
+        }
+    }
+    Ok(Reply::Applied)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Unwaive {
+    restore:    Restoration,
+    identities: Vec<String>,
+    person:     String,
+}
+
+pub(super) fn unwaive(db: &Connection, input: &str) -> Result<Reply, WriteError> {
+    let request: Unwaive = serde_json::from_str(input)?;
+    request.restore.apply(db, &request.identities)?;
+    for id in request.identities {
+        db.execute(
+            "UPDATE main.held_findings SET unwaived_by=? WHERE finding_id=?",
+            [&request.person, &id],
+        )?;
+    }
+    Ok(Reply::Applied)
+}

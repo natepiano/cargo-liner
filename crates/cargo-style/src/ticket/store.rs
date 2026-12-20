@@ -54,6 +54,8 @@ pub(super) fn write(
         "hold" => held::hold(connection, input),
         "file-held" => held::file(connection, input),
         "replace-held" => held::replace(connection, input),
+        "waive-held" => held::waive(connection, input),
+        "unwaive-held" => held::unwaive(connection, input),
         "withdraw-superseded" | "finding-need" => maintenance::write(connection, action, input),
         "merge" | "share-checkpoint" | "release-berth" => merge::write(connection, action, input),
         "reserve-id" => reserve_id(connection),
