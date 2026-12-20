@@ -10,11 +10,14 @@ use std::process::Output;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use ledger_revision::observed_revision;
+use rusqlite::Connection;
+use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use support::TestResult;
 use support::git;
+use support::git_input;
 use support::parity::output_with_input;
 
 const BUILD_CASE: &str = "unchanged crate inputs with build history";
@@ -276,4 +279,88 @@ fn assert_request_error(root: &Path, failure: &FailedSiteRequest) -> TestResult<
         failure.name
     );
     Ok(())
+}
+
+fn commit_owner(repo: &Path, parent: &str, path: &str, source: &str) -> TestResult<String> {
+    git(repo, &["read-tree", parent])?;
+    let blob = git_input(repo, &["hash-object", "-w", "--stdin"], source.as_bytes())?;
+    git(
+        repo,
+        &["update-index", "--cacheinfo", "100644", &blob, path],
+    )?;
+    let tree = git(repo, &["write-tree"])?;
+    git(repo, &["commit-tree", &tree, "-p", parent, "-m", "Owner"])
+}
+
+fn assert_owner_move_refused(prefix: &str) -> TestResult<()> {
+    let directory = fixture_tempdir("cargo-style-owner-move-");
+    let root = directory.path();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo)?;
+    git(&repo, &["init", "-q", "--object-format=sha1"])?;
+    let oracle = original_site_answers(root)?;
+    let case = oracle
+        .cases
+        .iter()
+        .find(|case| case.name == "line moves in the same names owner")
+        .ok_or("missing owner fixture")?;
+    let id = case.answer["id"].as_str().ok_or("missing finding id")?;
+    let path = case.answer["path"].as_str().ok_or("missing finding path")?;
+    let work = "        fn work() {\n            let old = 791;\n        }\n";
+    let before = format!(
+        "fn container() {{\n    {prefix} fn first() {{\n{work}    }}\n    {prefix} fn second() {{}}\n}}\n"
+    );
+    let after = format!(
+        "fn container() {{\n    {prefix} fn first() {{}}\n    {prefix} fn second() {{\n{work}    }}\n}}\n"
+    );
+    let judged = commit_owner(&repo, &oracle.synced_tip, path, &before)?;
+    let tip = commit_owner(&repo, &judged, path, &after)?;
+    let ledger = root.join("ledger.sqlite");
+    let db = Connection::open(&ledger)?;
+    let changed = db.execute(
+        "UPDATE held_findings SET line=4, text='            let old = 791;', anchor_commit=?1
+         WHERE finding_id=?2",
+        params![judged, id],
+    )?;
+    assert_eq!(changed, 1);
+    db.execute("UPDATE sync SET tip=?1", [&tip])?;
+    let output = finding(root, "rules.json", &[id])?;
+    let reply = site_reply_at(&output, &tip, &ledger)?;
+    let row = &reply["findings"][0];
+    assert_eq!(row["status"], "anchored", "{row}");
+    assert_eq!(row["commit"], judged);
+    for field in ["original_site", "site_evidence"] {
+        assert_eq!(row[field]["status"], "needs_judgment", "{prefix} {row}");
+    }
+    Ok(())
+}
+
+#[test]
+fn generic_prefix_cannot_hide_owner_move() -> TestResult<()> {
+    assert_owner_move_refused("unknown another::<T>")
+}
+
+#[test]
+fn async_move_prefix_cannot_hide_owner_move() -> TestResult<()> {
+    assert_owner_move_refused("unknown async move")
+}
+
+#[test]
+fn parenthesized_prefix_cannot_hide_owner_move() -> TestResult<()> {
+    assert_owner_move_refused("unknown (marker)")
+}
+
+#[test]
+fn macro_call_prefix_cannot_hide_owner_move() -> TestResult<()> {
+    assert_owner_move_refused("unknown call!()")
+}
+
+#[test]
+fn turbofish_prefix_cannot_hide_owner_move() -> TestResult<()> {
+    assert_owner_move_refused("unknown::<T>")
+}
+
+#[test]
+fn bracket_prefix_cannot_hide_owner_move() -> TestResult<()> {
+    assert_owner_move_refused("unknown [fragment]")
 }

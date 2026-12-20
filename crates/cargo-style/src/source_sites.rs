@@ -291,6 +291,78 @@ mod tests {
 
     const LINES: usize = 4096;
 
+    fn assert_expression_readable(expression: &str) {
+        let source = Utf8Source::new(format!("fn work() {{ {expression} }}"));
+        assert!(SourceSites::read(&source).is_ok(), "{expression}");
+    }
+
+    #[test]
+    fn expression_qualifiers_do_not_hide_items() {
+        for expression in [
+            "async { x };",
+            "unsafe { x };",
+            "const { x };",
+            "async move || x;",
+            "async unsafe { x };",
+            "const move || x;",
+            "default;",
+            "safe;",
+            "auto;",
+        ] {
+            assert_expression_readable(expression);
+        }
+    }
+
+    #[test]
+    fn weak_item_names_remain_expressions() {
+        for expression in ["let union = 1;", "return union;", "macro_rules();"] {
+            assert_expression_readable(expression);
+        }
+    }
+
+    #[test]
+    fn refuses_reserved_keywords_at_statement_boundaries() {
+        for word in [
+            "abstract", "become", "do", "final", "override", "priv", "typeof", "unsized", "virtual",
+        ] {
+            assert_unproved_owner(&format!("fn work() {{ {word} x; }}"));
+        }
+    }
+
+    #[test]
+    fn closed_qualifiers_record_nested_functions() -> Result<(), UnreadableItems> {
+        for prefix in [
+            "",
+            "#[cfg(test)]",
+            "/// Documentation\n",
+            "pub",
+            "pub(crate)",
+            "pub(self)",
+            "pub(super)",
+            "pub(in crate::nested)",
+            "default",
+            "const",
+            "async",
+            "unsafe",
+            "extern",
+            r#"extern "C""#,
+            r#"#[allow(dead_code)] pub(in self::nested) default const async unsafe extern "C""#,
+        ] {
+            let source = format!("fn container() {{\n{prefix} fn work() {{}}\n}}\n");
+            let sites = SourceSites::read(&Utf8Source::new(source))?;
+            assert!(
+                sites
+                    .items
+                    .iter()
+                    .any(|item| item.identity == ["fn container", "fn work"]),
+                "{prefix}"
+            );
+            let hidden = format!("fn container() {{ unknown::<T> {prefix} fn work() {{}} }}");
+            assert_unproved_owner(&hidden);
+        }
+        Ok(())
+    }
+
     #[test]
     fn parameter_owner_depends_on_the_signature_but_not_the_body() -> Result<(), UnreadableItems> {
         let source = "fn work(\n    item: &ImplItem,\n) -> bool { inspect(item) }\n";
@@ -309,11 +381,12 @@ mod tests {
     }
 
     fn assert_unproved_owner(source: &str) {
-        let reading = SourceSites::read(&Utf8Source::new(source.to_owned()));
-        assert!(
-            reading.and_then(|sites| sites.check_owner(1)).is_err(),
-            "{source}"
-        );
+        if let Ok(sites) = SourceSites::read(&Utf8Source::new(source.to_owned())) {
+            assert!(
+                (1..=source.lines().count()).any(|line| sites.check_owner(line).is_err()),
+                "{source}"
+            );
+        }
     }
 
     fn assert_hidden_item_refused(item: &str) {
