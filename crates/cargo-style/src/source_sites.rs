@@ -354,6 +354,55 @@ mod tests {
     fn refuses_use_behind_qualifier() { assert_hidden_item_refused("use crate::Work;"); }
 
     #[test]
+    fn refuses_hidden_extern() { assert_hidden_item_refused(r#"extern "C" { fn work(); }"#); }
+
+    #[test]
+    fn refuses_hidden_const() { assert_hidden_item_refused("const WORK: u8 = 1;"); }
+
+    #[test]
+    fn refuses_hidden_union() { assert_hidden_item_refused("union Work { a: u8 }"); }
+
+    #[test]
+    fn refuses_hidden_macro() { assert_hidden_item_refused("macro_rules! work { () => {} }"); }
+
+    fn assert_macro_prefix_refused(prefix: &str) {
+        let source = format!(
+            "macro_rules! declarations {{ () => {{ {prefix} fn first() {{ fn work() {{}} }} }}; }}"
+        );
+        assert_unproved_owner(&source);
+    }
+
+    #[test]
+    fn refuses_dollar_visibility_prefix() { assert_macro_prefix_refused("$vis"); }
+
+    #[test]
+    fn refuses_unknown_qualifier_chain() {
+        assert_macro_prefix_refused(r#"unrecognized another pub(crate) unsafe extern "C""#);
+    }
+
+    #[test]
+    fn refuses_two_identifier_prefix() { assert_macro_prefix_refused("alpha beta"); }
+
+    #[test]
+    fn refuses_macro_fragment_prefix() { assert_macro_prefix_refused("$name:ident"); }
+
+    #[test]
+    fn refuses_path_prefix() { assert_macro_prefix_refused("unknown::modifier"); }
+
+    #[test]
+    fn refuses_unrecognized_expression_start() {
+        for expression in [
+            "@ unknown;",
+            "# unknown;",
+            "= unknown;",
+            "=> unknown;",
+            "$name:ident;",
+        ] {
+            assert_unproved_owner(&format!("fn work() {{ {expression} }}"));
+        }
+    }
+
+    #[test]
     fn blank_line_indexes_count_toward_the_site_proof_budget() -> Result<(), UnreadableItems> {
         let blank = "\n".repeat(LINES - 1);
         let old = Utf8Source::new(format!("{blank}fn old() {{}}\n"));
