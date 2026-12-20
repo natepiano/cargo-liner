@@ -1,4 +1,4 @@
-//! Decide how the keeper responds to observed events. Only the keeper sends signals.
+//! Read the lint owner, verifier group and keeper reply.
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
@@ -18,57 +18,10 @@ pub(super) enum Supervision {
     Group {
         path: PathBuf,
     },
-    Probe {
-        outcome: Probe,
-    },
     Reply {
         line:    String,
         started: bool,
     },
-    Target {
-        path:      PathBuf,
-        directory: bool,
-    },
-    Verified {
-        dirty:  bool,
-        before: (u64, u64),
-        after:  Target,
-    },
-    Descendants {
-        adopted:  bool,
-        children: Vec<i64>,
-        leader:   i64,
-    },
-    Deadline {
-        ended: bool,
-    },
-    Grace {
-        until: f64,
-        now:   f64,
-    },
-    Caller {
-        events: Vec<i32>,
-        caller: i32,
-    },
-    Start {
-        line: String,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Probe {
-    Present,
-    Missing,
-    Denied,
-    Overflow,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Target {
-    Unavailable,
-    Directory((u64, u64)),
 }
 
 impl Supervision {
@@ -76,7 +29,6 @@ impl Supervision {
         match self {
             Self::Owner { path } => owner(&path),
             Self::Group { path } => group(&path),
-            Self::Probe { outcome } => Ok(json!({"running":!matches!(outcome,Probe::Missing)})),
             Self::Reply { line, started } => {
                 if !started && line == "ready\n" {
                     return Ok(json!({"start":true}));
@@ -91,41 +43,6 @@ impl Supervision {
                     return Err(error.to_owned());
                 }
                 Ok(json!({"result":result}))
-            },
-            Self::Target { path, directory } => {
-                if !directory {
-                    return Err(format!(
-                        "{}: expected a real target directory",
-                        path.display()
-                    ));
-                }
-                Ok(json!({}))
-            },
-            Self::Verified {
-                dirty,
-                before,
-                after,
-            } => {
-                let changed =
-                    dirty || !matches!(after,Target::Directory(current) if current==before);
-                Ok(json!({"rewritten":changed}))
-            },
-            Self::Descendants {
-                adopted,
-                children,
-                leader,
-            } => {
-                let stop = !adopted || children.into_iter().any(|pid| pid != leader);
-                Ok(json!({"stop":stop}))
-            },
-            Self::Deadline { ended } => Ok(json!({"kill":!ended})),
-            Self::Grace { until, now } => Ok(json!({"seconds":(until-now).max(0.0)})),
-            Self::Caller { events, caller } => Ok(json!({"cancel":events.contains(&caller)})),
-            Self::Start { line } => {
-                if line.is_empty() {
-                    return Err("lint caller ended before verification".to_owned());
-                }
-                Ok(json!({}))
             },
         }
     }
