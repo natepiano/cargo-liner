@@ -1,5 +1,7 @@
 //! Compare the original-site reply with strict proof from the Python ledger.
 
+#[path = "support/anchored_renames.rs"]
+mod anchored_renames;
 #[path = "../src/source_sites/tests/continuations.rs"]
 mod continuations;
 #[path = "support/ledger_revision.rs"]

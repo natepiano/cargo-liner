@@ -288,6 +288,8 @@ mod tests {
     mod function_pointers;
 
     use super::SourceSites;
+    use crate::enclosing_items::OwnerBody;
+    use crate::enclosing_items::OwnerHeader;
     use crate::enclosing_items::UnreadableItems;
     use crate::finding_source::Utf8Source;
     use crate::retained_reads::RetainedReads;
@@ -295,6 +297,37 @@ mod tests {
     const LINES: usize = 4096;
 
     type TestResult<T> = Result<T, UnreadableItems>;
+
+    #[test]
+    fn rename_headers_and_bodies_have_separate_proofs() -> TestResult<()> {
+        for expression in ["async move { 1 }", "|| -> usize { 1 }"] {
+            for (name, tail) in [("g", ""), ("label", " map(|g| g + 1)")] {
+                let source = format!(
+                    "// Header remains readable.\nfn {name}() {{ let task = {expression};{tail} }}\n"
+                );
+                let sites = SourceSites::read(&Utf8Source::new(source))?;
+                let [item] = sites.items.as_slice() else {
+                    return Err(UnreadableItems::Items);
+                };
+                assert!(matches!(item.header_tokens, OwnerHeader::Proved { .. }));
+                assert!(matches!(item.body, OwnerBody::Unproved(_)));
+                assert!(sites.check_owner(2).is_err());
+            }
+        }
+        let sites =
+            SourceSites::read(&Utf8Source::new("fn label() { map(|g| g + 1) }".to_owned()))?;
+        let [item] = sites.items.as_slice() else {
+            return Err(UnreadableItems::Items);
+        };
+        assert!(matches!(&item.body, OwnerBody::Proved(tokens) if !tokens.is_empty()));
+        let header = "fn g(value: impl Trait { fn hidden() {} }) {}\n";
+        let sites = SourceSites::read(&Utf8Source::new(header.to_owned()))?;
+        let [item] = sites.items.as_slice() else {
+            return Err(UnreadableItems::Items);
+        };
+        assert!(matches!(item.header_tokens, OwnerHeader::Unproved));
+        Ok(())
+    }
 
     #[test]
     fn unreadable_siblings_leave_known_owners_intact() -> TestResult<()> {
