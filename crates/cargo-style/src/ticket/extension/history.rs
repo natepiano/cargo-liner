@@ -7,6 +7,7 @@ use std::process::Command;
 
 use Failure::Refused;
 use rusqlite::Connection;
+use rusqlite::Error;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -17,10 +18,10 @@ use super::store::WriteError;
 enum Failure {
     Refused(String),
     Git(Vec<String>, i32, String),
-    Database(rusqlite::Error),
+    Database(Error),
 }
-impl From<rusqlite::Error> for Failure {
-    fn from(error: rusqlite::Error) -> Self { Self::Database(error) }
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self { Self::Database(error) }
 }
 
 #[derive(Deserialize)]
