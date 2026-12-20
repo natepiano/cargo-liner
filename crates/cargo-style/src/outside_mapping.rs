@@ -333,12 +333,38 @@ fn longest_run(
 
 #[cfg(test)]
 mod tests {
+    use super::MappedSite;
+    use super::MappingFailure;
     use super::OutsidePatch;
     use crate::declaration_source::DeclarationFile;
     use crate::declaration_source::ReadableBody;
     use crate::declarations::DeclarationAt;
 
     const ORIGINAL: &str = "#[test]\nfn original() {\n    let rows = collect();\n    serve(move |answers| { publish(answers); });\n    rows();\n}\n";
+
+    #[test]
+    fn myers_reports_a_deleted_site_when_the_file_becomes_empty() {
+        let patch = OutsidePatch::from_myers(
+            "diff --git a/a.rs b/a.rs
+index 82dce8242..e69de29bb 100644
+--- a/a.rs
++++ b/a.rs
+@@ -1,6 +0,0 @@
+-#[test]
+-fn original() {
+-    let rows = collect();
+-    serve(move |answers| { publish(answers); });
+-    rows();
+-}
+",
+        );
+        assert!(matches!(
+            patch.map("a.rs", 3, &DeclarationFile::from("")),
+            MappedSite::UnmappedSite {
+                reason: MappingFailure::Deleted,
+            }
+        ));
+    }
 
     #[test]
     fn mapped_methods_display_the_implementing_type() {

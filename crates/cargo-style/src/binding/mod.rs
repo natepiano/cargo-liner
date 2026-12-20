@@ -24,3 +24,6 @@ pub(crate) use self::pairs::read_pair;
 pub(crate) use self::presence::PresenceRefusal;
 pub(crate) use self::scan::BindingScan;
 pub(crate) use self::scan::local_name;
+
+#[cfg(test)]
+mod scope_tests;
