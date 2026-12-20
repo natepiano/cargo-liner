@@ -4,8 +4,7 @@ mod classification;
 mod constants;
 mod file_rename;
 mod qualified_rename;
-#[cfg(test)]
-mod single_file;
+pub(crate) mod single_file;
 
 pub(crate) use self::classification::FindingChange;
 pub(crate) use self::classification::RenameClassifiers;

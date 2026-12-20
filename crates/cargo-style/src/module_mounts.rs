@@ -16,9 +16,9 @@ use crate::tokenizer::TokenKind;
 use crate::word_syntax;
 
 #[derive(Default)]
-struct CrossingMounts {
-    reasons: Vec<String>,
-    mounted: BTreeMap<String, Vec<String>>,
+pub(crate) struct CrossingMounts {
+    pub(crate) reasons: Vec<String>,
+    pub(crate) mounted: BTreeMap<String, Vec<String>>,
 }
 
 enum Mount {
@@ -35,7 +35,7 @@ fn covers(reading: &str, path: &str) -> bool {
 }
 
 impl CrossingMounts {
-    fn scan<'a>(
+    pub(crate) fn scan<'a>(
         &mut self,
         path: &str,
         content: &[u8],

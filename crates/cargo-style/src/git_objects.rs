@@ -1,13 +1,18 @@
 //! Read Git objects when a replacement ref can change their contents.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::io;
+use std::io::BufRead as _;
+use std::io::BufReader;
+use std::io::Read;
 use std::io::Seek as _;
 use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
+use std::process::Stdio;
 
 use gix::ObjectId;
 use gix::Repository;
@@ -134,4 +139,63 @@ fn contents(output: Output) -> io::Result<Vec<u8>> {
             .trim_end()
             .to_owned(),
     ))
+}
+
+/// Read one response per object in a single Git process.
+pub(crate) fn batch<'a>(
+    repo: &Path,
+    blobs: &[(&'a str, &str)],
+) -> io::Result<BTreeMap<&'a str, Vec<u8>>> {
+    let mut input = tempfile::tempfile()?;
+    for (_, id) in blobs {
+        writeln!(input, "{id}")?;
+    }
+    input.rewind()?;
+    let mut child = command(repo)
+        .args(["cat-file", "--batch"])
+        .stdin(input)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let result = read_batch(
+        child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("missing Git output"))?,
+        blobs,
+    );
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(io::Error::other(format!("git cat-file failed: {status}")));
+    }
+    result
+}
+
+fn read_batch<'a>(
+    output: impl Read,
+    blobs: &[(&'a str, &str)],
+) -> io::Result<BTreeMap<&'a str, Vec<u8>>> {
+    let mut reader = BufReader::new(output);
+    let mut files = BTreeMap::new();
+    let mut header = String::new();
+    for &(path, id) in blobs {
+        header.clear();
+        reader.read_line(&mut header)?;
+        let mut fields = header.split_ascii_whitespace();
+        if fields.next() != Some(id) || fields.next() != Some("blob") {
+            return Err(io::Error::other(format!("cannot read {path}: {header}")));
+        }
+        let size = fields
+            .next()
+            .and_then(|value| value.parse::<usize>().ok())
+            .ok_or_else(|| io::Error::other("missing blob size"))?;
+        let mut content = vec![0; size];
+        reader.read_exact(&mut content)?;
+        let mut newline = [0];
+        reader.read_exact(&mut newline)?;
+        if newline != *b"\n" || fields.next().is_some() {
+            return Err(io::Error::other("invalid Git batch record"));
+        }
+        files.insert(path, content);
+    }
+    Ok(files)
 }

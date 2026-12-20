@@ -15,9 +15,9 @@ use super::file_rename::FileRename;
 use crate::binding;
 use crate::ledger_read::FindingKind;
 
-pub(super) struct NoFileRename;
+pub(crate) struct NoFileRename;
 
-pub(super) fn file_rename(
+pub(crate) fn file_rename(
     kind: &FindingKind,
     path: &str,
     after: &str,

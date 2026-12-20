@@ -776,6 +776,35 @@ fn renamed_comment(line: &str, scan: &RenameScan<'_>) -> String {
     output
 }
 
+/// Return the possible sources of an import, or fail when an anchor leaves the crate.
+pub(crate) fn glob_sources(
+    prefix: &[String],
+    home: &FileModule,
+    inline: impl Iterator<Item = String>,
+) -> Result<Vec<Vec<String>>, UnresolvedGlob> {
+    let anchored = prefix.first().is_some_and(|name| path_anchor(name));
+    let from_library = || prefix.iter().skip(1).cloned().collect();
+    let FileModule::Crate { path } = home else {
+        return Ok(if anchored {
+            Vec::new()
+        } else {
+            vec![from_library()]
+        });
+    };
+    let mut scope = path.clone();
+    scope.extend(inline);
+    if !anchored {
+        scope.extend_from_slice(prefix);
+        return Ok(vec![from_library(), scope]);
+    }
+    match resolved_module(prefix, &FileModule::Crate { path: scope }) {
+        ModulePath::Resolved(target) => Ok(vec![target]),
+        ModulePath::Unresolved => Err(UnresolvedGlob),
+    }
+}
+
+pub(crate) struct UnresolvedGlob;
+
 #[cfg(test)]
 mod tests {
     use super::CrateLibrary;

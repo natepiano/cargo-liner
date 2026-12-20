@@ -7,6 +7,7 @@ mod maintenance;
 mod merge;
 mod publication;
 mod store;
+mod yield_couplings;
 
 use std::ffi::OsString;
 use std::io;
@@ -49,6 +50,13 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         io::read_to_string(io::stdin().lock())?
     };
+    if action == "yield-path" && yield_couplings::requested(&input)? {
+        let mut connection = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(WRITE_TIMEOUT)?;
+        let reasons = yield_couplings::read(&mut connection, &PathBuf::from(repo), &input)?;
+        println!("{}", serde_json::to_string(&reasons)?);
+        return Ok(());
+    }
     let mut connection = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     connection.busy_timeout(WRITE_TIMEOUT)?;
     connection.pragma_update(None, "foreign_keys", true)?;

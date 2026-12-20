@@ -1,6 +1,5 @@
 //! Module declarations and their path attributes, ported from `module_declaration_text`.
 
-#[cfg(test)]
 #[path = "module_mounts.rs"]
 mod mounts;
 
@@ -9,6 +8,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
+pub(crate) use self::mounts::CrossingMounts;
 use crate::module_sites;
 use crate::module_sites::FileModule;
 use crate::rename_classifiers;
