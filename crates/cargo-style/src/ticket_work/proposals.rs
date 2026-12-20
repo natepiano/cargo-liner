@@ -266,8 +266,8 @@ pub(super) struct Follow {
 
 #[derive(Deserialize)]
 struct Declaration {
-    id: String,
-    issue: String,
+    id:     String,
+    issue:  String,
     change: DeclarationChange,
 }
 
@@ -284,7 +284,7 @@ enum DeclarationChange {
 #[derive(Default, Serialize)]
 pub(super) struct FollowPlan<'a> {
     inspect: BTreeSet<&'a str>,
-    writes: Vec<&'a str>,
+    writes:  Vec<&'a str>,
     removed: BTreeMap<&'a str, &'a str>,
 }
 
@@ -295,7 +295,9 @@ impl Follow {
             match row.change {
                 DeclarationChange::NoWrite => continue,
                 DeclarationChange::Renamed => {},
-                DeclarationChange::Moved | DeclarationChange::Removed | DeclarationChange::UnchangedSite => {
+                DeclarationChange::Moved
+                | DeclarationChange::Removed
+                | DeclarationChange::UnchangedSite => {
                     if !row.issue.is_empty() {
                         plan.inspect.insert(&row.issue);
                         if matches!(row.change, DeclarationChange::Removed) {
@@ -318,8 +320,8 @@ pub(super) struct Completion {
 #[derive(Serialize)]
 pub(super) struct CompletionPlan {
     ledger_revision: LedgerRevision,
-    issues: Vec<String>,
-    merged: bool,
+    issues:          Vec<String>,
+    merged:          bool,
 }
 
 impl Completion {
@@ -329,7 +331,9 @@ impl Completion {
                 "SELECT proposal FROM held_findings WHERE proposal<>'' AND state<>'withdrawn'
                  GROUP BY proposal HAVING MIN(state IN ('built','waived')) ORDER BY proposal",
             )?;
-            let issues = statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            let issues = statement
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<_, _>>()?;
             let merged = connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM tickets WHERE kind='proposal' AND state='merged')",
                 [],
@@ -352,12 +356,12 @@ pub(super) struct Reopen {
 
 #[derive(Deserialize)]
 struct ReopenFinding {
-    id: String,
-    state: String,
-    rename: bool,
+    id:      String,
+    state:   String,
+    rename:  bool,
     settled: bool,
     verdict: PersonVerdict,
-    proof: AppliedProof,
+    proof:   AppliedProof,
 }
 
 #[derive(Deserialize)]
@@ -391,7 +395,10 @@ pub(super) enum ReopenAction {
 
 impl Reopen {
     pub(super) fn plan(&self) -> BTreeMap<&str, ReopenAction> {
-        self.findings.iter().map(|finding| (finding.id.as_str(), finding.action(self.decision))).collect()
+        self.findings
+            .iter()
+            .map(|finding| (finding.id.as_str(), finding.action(self.decision)))
+            .collect()
     }
 }
 
@@ -412,7 +419,9 @@ impl ReopenFinding {
                 match self.proof {
                     AppliedProof::Pending => ReopenAction::Check,
                     AppliedProof::NotApplied => ReopenAction::FileAgain,
-                    AppliedProof::Unchecked if built && self.rename => ReopenAction::UncheckedRename,
+                    AppliedProof::Unchecked if built && self.rename => {
+                        ReopenAction::UncheckedRename
+                    },
                     AppliedProof::Unchecked if built => ReopenAction::UnjudgedRestructure,
                     _ => ReopenAction::Keep,
                 }
@@ -429,15 +438,15 @@ pub(super) struct Candidates {
 #[derive(Serialize)]
 pub(super) struct CandidateGroups {
     ledger_revision: LedgerRevision,
-    groups: BTreeMap<String, Vec<RuleSite>>,
+    groups:          BTreeMap<String, Vec<RuleSite>>,
 }
 
 #[derive(Serialize)]
 struct RuleSite {
-    ticket: String,
-    unit: String,
-    path: String,
-    line: i64,
+    ticket:     String,
+    unit:       String,
+    path:       String,
+    line:       i64,
     created_at: String,
 }
 
@@ -452,10 +461,10 @@ impl Candidates {
             let mut groups = BTreeMap::<String, Vec<RuleSite>>::new();
             while let Some(row) = rows.next()? {
                 groups.entry(row.get("idea")?).or_default().push(RuleSite {
-                    ticket: row.get("ticket")?,
-                    unit: row.get("unit")?,
-                    path: row.get("path")?,
-                    line: row.get("line")?,
+                    ticket:     row.get("ticket")?,
+                    unit:       row.get("unit")?,
+                    path:       row.get("path")?,
+                    line:       row.get("line")?,
                     created_at: row.get("created_at")?,
                 });
             }
@@ -469,16 +478,16 @@ impl Candidates {
 
 #[derive(Deserialize)]
 pub(super) struct Decisions {
-    owned: HashSet<String>,
+    owned:  HashSet<String>,
     issues: Vec<StyleIssue>,
 }
 
 #[derive(Deserialize)]
 struct StyleIssue {
-    path: String,
-    name: String,
-    created: String,
-    rule: String,
+    path:     String,
+    name:     String,
+    created:  String,
+    rule:     String,
     approved: bool,
 }
 
@@ -489,10 +498,19 @@ pub(super) struct ApprovedDecisions<'a> {
 
 impl Decisions {
     pub(super) fn approved(&self) -> ApprovedDecisions<'_> {
-        let mut selected: Vec<_> = self.issues.iter()
-            .filter(|issue| issue.approved && self.owned.contains(rule_snapshot::base_rule(&issue.rule)))
+        let mut selected: Vec<_> = self
+            .issues
+            .iter()
+            .filter(|issue| {
+                issue.approved && self.owned.contains(rule_snapshot::base_rule(&issue.rule))
+            })
             .collect();
         selected.sort_by_key(|issue| (&issue.created, &issue.name));
-        ApprovedDecisions { paths: selected.into_iter().map(|issue| issue.path.as_str()).collect() }
+        ApprovedDecisions {
+            paths: selected
+                .into_iter()
+                .map(|issue| issue.path.as_str())
+                .collect(),
+        }
     }
 }
