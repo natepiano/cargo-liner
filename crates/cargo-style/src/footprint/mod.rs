@@ -10,5 +10,6 @@ pub(crate) use self::footprint_reader::Footprint;
 pub(crate) use self::footprint_reader::FootprintBase;
 pub(crate) use self::footprint_reader::FootprintError;
 pub(crate) use self::footprint_reader::FootprintReader;
-pub(crate) use self::reservations::OpenTicketReservations;
+pub(crate) use self::paths::OpenTicketReservations;
+pub(crate) use self::paths::under;
 pub(crate) use self::reservations::TicketReservation;

@@ -4,6 +4,7 @@ mod capture;
 mod constants;
 pub(crate) mod decisions;
 pub(crate) mod held;
+mod peers;
 mod selection;
 pub(crate) mod tickets;
 

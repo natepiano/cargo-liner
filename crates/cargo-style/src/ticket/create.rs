@@ -19,24 +19,24 @@ use super::store::WriteError;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct TicketDraft {
-    id:          String,
-    unit:        String,
-    family:      String,
-    member:      String,
-    kind:        Kind,
-    rule:        String,
-    proposal:    String,
-    decisions:   BTreeSet<String>,
-    batch:       Option<String>,
-    recorded_at: String,
-    pins:        Vec<RulePin>,
+    id:                     String,
+    unit:                   String,
+    family:                 String,
+    member:                 String,
+    kind:                   Kind,
+    rule:                   String,
+    proposal:               String,
+    decisions:              BTreeSet<String>,
+    batch:                  Option<String>,
+    recorded_at:            String,
+    pins:                   Vec<RulePin>,
     // Keep the adapter's ASCII escapes, separators and order in each stored JSON column.
-    files:       String,
-    rules:       String,
-    sites:       String,
-    cells:       String,
-    finding_ids: String,
-    rule_blobs:  String,
+    files:                  String,
+    pub(super) rules:       String,
+    sites:                  String,
+    cells:                  String,
+    pub(super) finding_ids: String,
+    rule_blobs:             String,
 }
 
 #[derive(Deserialize, PartialEq, Eq, Clone, Copy)]
@@ -92,12 +92,28 @@ impl TicketDraft {
     }
 
     pub(super) fn insert(&self, connection: &Connection) -> Result<Reply, WriteError> {
-        let files: Vec<String> = serde_json::from_str(&self.files)?;
         let rules: Vec<String> = serde_json::from_str(&self.rules)?;
         let findings: Vec<String> = serde_json::from_str(&self.finding_ids)?;
-        self.check_fields(&files, &rules)?;
-        if self.matches_existing(connection)? {
+        if self.admit(connection, &rules, &findings, false)? {
             return Ok(Reply::Matching);
+        }
+        self.check_pins(&rules)?;
+        self.write_rows(connection, &findings)?;
+        Ok(Reply::Queued)
+    }
+
+    /// Check the draft before the caller reads the pins and again under the write lock.
+    pub(super) fn admit(
+        &self,
+        connection: &Connection,
+        rules: &[String],
+        findings: &[String],
+        extra: bool,
+    ) -> Result<bool, WriteError> {
+        let files: Vec<String> = serde_json::from_str(&self.files)?;
+        self.check_fields(&files, rules)?;
+        if self.matches_existing(connection)? {
+            return Ok(true);
         }
         if self.id.is_empty()
             || self.id.starts_with('0')
@@ -107,13 +123,15 @@ impl TicketDraft {
         }
         store::check_ids(connection)?;
         if self.kind == Kind::Proposal {
-            self.check_claims(connection, &findings, &files, &rules)?;
-        } else if !self.proposal.is_empty() || !self.decisions.is_empty() || !findings.is_empty() {
+            self.check_claims(connection, findings, &files, rules)?;
+        } else if extra
+            || !self.proposal.is_empty()
+            || !self.decisions.is_empty()
+            || !findings.is_empty()
+        {
             return Err(self.refuse("proposal findings are for proposal tickets only"));
         }
-        self.check_pins(&rules)?;
-        self.write_rows(connection, &findings)?;
-        Ok(Reply::Queued)
+        Ok(false)
     }
 
     fn check_fields(&self, files: &[String], rules: &[String]) -> Result<(), WriteError> {
@@ -211,15 +229,10 @@ impl TicketDraft {
         files: &[String],
         rules: &[String],
     ) -> Result<(), WriteError> {
-        if self.proposal.is_empty() || ids.is_empty() || !self.decisions.contains(&self.proposal) {
-            return Err(self.refuse("proposal requires filed findings"));
-        }
-        let mut decisions = BTreeSet::new();
-        let mut paths = BTreeSet::new();
-        let mut covered = BTreeSet::new();
         let mut query = connection.prepare(
             "SELECT rule,path,state,proposal,build_ticket FROM main.held_findings WHERE finding_id=?1",
         )?;
+        let mut found = Vec::new();
         for id in ids {
             let finding = query
                 .query_row([id], |row| {
@@ -233,6 +246,15 @@ impl TicketDraft {
                 })
                 .optional()?
                 .ok_or_else(|| WriteError::Refused(format!("unknown held finding {id}")))?;
+            found.push((id, finding));
+        }
+        if self.proposal.is_empty() || ids.is_empty() || !self.decisions.contains(&self.proposal) {
+            return Err(self.refuse("proposal requires filed findings"));
+        }
+        let mut decisions = BTreeSet::new();
+        let mut paths = BTreeSet::new();
+        let mut covered = BTreeSet::new();
+        for (id, finding) in found {
             if finding.state != "filed" || !self.decisions.contains(&finding.proposal) {
                 return Err(self.refuse(&format!(
                     "proposal requires filed findings; {id} is not filed to {}",
