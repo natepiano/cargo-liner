@@ -86,7 +86,7 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
         } => {
             let linked = peers::checkpoints(&mut db.prepare(peers::CHECKPOINTS)?, &ticket)?;
             if !linked.is_empty() {
-                history.load(&end, &base)?;
+                let _ = history.load(&end, &base)?;
             }
             let mut excluded = BTreeSet::new();
             for peer in linked {
@@ -206,7 +206,8 @@ impl History<'_> {
         ))
     }
 
-    fn load(&mut self, end: &str, base: &str) -> Result<(), Failure> {
+    fn load(&mut self, end: &str, base: &str) -> Result<HashSet<String>, Failure> {
+        let mut boundary = HashSet::new();
         let output = self.git(&[
             "rev-list",
             "--parents",
@@ -217,13 +218,16 @@ impl History<'_> {
         for line in String::from_utf8_lossy(&output).lines() {
             let mut words = line.split_whitespace();
             if let Some(id) = words.next() {
+                if let Some(commit) = id.strip_prefix('-') {
+                    boundary.insert(commit.to_owned());
+                }
                 self.parents.insert(
                     id.trim_start_matches('-').to_owned(),
                     words.map(str::to_owned).collect(),
                 );
             }
         }
-        Ok(())
+        Ok(boundary)
     }
 
     fn contains(&self, id: &str, end: &str) -> Result<bool, Failure> {
@@ -250,10 +254,19 @@ impl History<'_> {
         if judgments.is_empty() {
             return Ok(json!([]));
         }
-        self.load(end, base)?;
-        let list = self.git(&["rev-list", "--first-parent", end, &format!("^{base}")])?;
-        let own = String::from_utf8_lossy(&list);
-        let own: HashSet<_> = own.lines().collect();
+        let boundary = self.load(end, base)?;
+        let mut own = HashSet::new();
+        let mut current = end;
+        while !boundary.contains(current) {
+            let Some(parents) = self.parents.get(current) else {
+                break;
+            };
+            own.insert(current);
+            let Some(first) = parents.first() else {
+                break;
+            };
+            current = first;
+        }
         let mut groups: HashMap<&str, Vec<&Candidate>> = HashMap::new();
         for row in &judgments {
             if !self.contains(&row.commit, end)? {
@@ -271,7 +284,18 @@ impl History<'_> {
         }
         let mut carried = Vec::new();
         for (commit, rows) in groups {
-            self.select(&own, end, commit, &rows, &mut carried)?;
+            // On a linear branch every change since the base belongs to the ticket.
+            if commit == base
+                && current == base
+                && own.len() + boundary.len() == self.parents.len()
+                && rows.iter().flat_map(|row| &row.paths).all(|path| {
+                    !path.is_empty() && !path.starts_with(':') && !path.contains("..")
+                })
+            {
+                carried.extend(rows.iter().map(|row| row.id));
+            } else {
+                self.select(&own, end, commit, &rows, &mut carried)?;
+            }
         }
         Ok(json!(carried))
     }

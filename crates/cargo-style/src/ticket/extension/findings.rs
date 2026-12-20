@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
@@ -14,6 +15,7 @@ use super::store::WriteError::Refused;
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
         "decide-finding-hold" => hold(db, input),
+        "decide-finding-decline-cells" => decline_cells(db, input),
         "decide-finding-newest" => newest(db, input),
         "decide-finding-remaining" | "decide-finding-decline" => decline(db, action, input),
         "decide-finding-replace"
@@ -245,15 +247,62 @@ fn refuse_build(db: &Connection, id: &str, ticket: &str) -> Result<(), WriteErro
     Ok(())
 }
 
-fn newest(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let [rule, path]: [String; 2] = serde_json::from_str(input)?;
-    let row=db.query_row(r#"SELECT json_array(id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files,
+const NEWEST: &str = r#"SELECT json_array(id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files,
  (SELECT id FROM active_judgments WHERE rule=?1 AND path=?2 ORDER BY recorded_at DESC,id DESC LIMIT 1))
- FROM active_judgments WHERE rule=?1 AND path=?2 AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1"#,[rule,path],|r|r.get::<_,String>(0)).optional()?;
-    match row {
-        Some(data) => Ok(serde_json::from_str(&data)?),
-        None => Ok(Value::Null),
+ FROM active_judgments WHERE rule=?1 AND path=?2 AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1"#;
+
+fn newest(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let cell: [String; 2] = serde_json::from_str(input)?;
+    let row = db.query_row(NEWEST, cell, |r| r.get::<_, String>(0)).optional()?;
+    Ok(serde_json::from_str(row.as_deref().unwrap_or("null"))?)
+}
+
+#[derive(Deserialize)]
+struct DeclineCell {
+    rule:    String,
+    path:    String,
+    scope:   String,
+    pin:     String,
+    blob:    String,
+    members: Vec<String>,
+    shared:  bool,
+}
+
+fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let (tip, cells): (String, Vec<DeclineCell>) = serde_json::from_str(input)?;
+    let mut query = db.prepare(NEWEST)?;
+    let mut answers = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let row = query
+            .query_row([&cell.rule, &cell.path], |r| r.get::<_, String>(0))
+            .optional()?;
+        let Some(data) = row else {
+            answers.push(json!([null, "missing"]));
+            continue;
+        };
+        let row: Value = serde_json::from_str(&data)?;
+        // Only exact pins and file inputs at this tip need no historical comparison.
+        let decision = if row[3] != tip
+            || cell.pin.is_empty()
+            || row[6] != cell.pin
+            || cell.members.iter().any(|pin| pin != &cell.pin)
+            || row[7] != "file"
+            || (row[9] != "file" && cell.scope != "file")
+            || row[10] != "null"
+            || cell.blob.is_empty()
+            || row[8] != cell.blob
+        {
+            "compare"
+        } else if row[0] != row[11] {
+            "changed"
+        } else if cell.shared {
+            "held"
+        } else {
+            "waived"
+        };
+        answers.push(json!([row, decision]));
     }
+    Ok(Value::Array(answers))
 }
 
 fn decline(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
