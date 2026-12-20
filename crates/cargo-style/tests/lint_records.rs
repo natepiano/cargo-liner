@@ -50,16 +50,15 @@ fn prepares_records_for_the_checked_commit() -> TestResult<()> {
     let pin = git(&repo, &["rev-parse", "HEAD:docs/style/lint.md"])?;
     fs::write(repo.join("clippy.toml"), "# Later clippy configuration\n")?;
 
+    let request = json!({"operation":"lint_records","scope":"workspace","checkout":checkout,
+        "repo":repo,"tip":"HEAD","rewritten":true,"status":0,"output":std::str::from_utf8(LINT_OUTPUT)?});
+    let setup = json!({"operation":"repository_setup"});
     let output = output_with_input(
         FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
             .env("STYLE_HISTORY_NATE_STYLE_DIR", &global)
             .env("XDG_CONFIG_HOME", &config)
-            .args(["lint-records", "--checkout"])
-            .arg(&checkout)
-            .arg("--repo")
-            .arg(&repo)
-            .args(["--tip", "HEAD", "--rewritten"]),
-        LINT_OUTPUT,
+            .arg("ticket-work"),
+        format!("{setup}\n{request}\n").as_bytes(),
     )?;
     assert!(
         output.status.success(),

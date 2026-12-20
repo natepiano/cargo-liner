@@ -1,11 +1,7 @@
 //! Read workspace lint records from verifier output.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::io;
-use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::rc::Rc;
 
 use regex::Regex;
@@ -14,7 +10,6 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
-use crate::constants::CHECKOUT_FLAG;
 use crate::coverage;
 use crate::coverage::CoverageError;
 use crate::coverage::LintTool;
@@ -25,17 +20,7 @@ use crate::finding_source::TreeBlobs;
 use crate::sites::Catalog;
 use crate::sites::Tier;
 
-pub(crate) const SUBCOMMAND: &str = "lint-records";
-const SCHEMA: u32 = 1;
 const TOOLS: [LintTool; 3] = [LintTool::Clippy, LintTool::Mend, LintTool::Rustfmt];
-
-#[derive(Serialize)]
-struct LintReply {
-    schema:  u32,
-    records: [LintRecord; TOOLS.len()],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    target:  Option<LintTarget>,
-}
 
 #[derive(Serialize)]
 struct LintTarget {
@@ -127,14 +112,6 @@ struct TargetRequest {
 
 #[derive(Debug, thiserror::Error)]
 enum LintRecordsFailure {
-    #[error(
-        "usage: cargo style lint-records --checkout <path> [--repo <path> --tip <revision> [--rewritten]]"
-    )]
-    Usage,
-    #[error("cannot read or write lint records")]
-    Io(#[from] io::Error),
-    #[error("cannot encode lint records")]
-    Json(#[from] serde_json::Error),
     #[error("invalid lint log pattern")]
     Pattern(#[from] regex::Error),
     #[error(transparent)]
@@ -143,71 +120,7 @@ enum LintRecordsFailure {
     UnresolvedTip(String),
 }
 
-pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
-    match answer(arguments) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("cargo-style: {}", crate::error_chain(&error));
-            ExitCode::FAILURE
-        },
-    }
-}
-
-fn answer(mut arguments: impl Iterator<Item = OsString>) -> Result<(), LintRecordsFailure> {
-    let (Some(flag), Some(checkout)) = (arguments.next(), arguments.next()) else {
-        return Err(LintRecordsFailure::Usage);
-    };
-    if flag != CHECKOUT_FLAG {
-        return Err(LintRecordsFailure::Usage);
-    }
-    let target = TargetRequest::parse(arguments)?;
-    let output = io::read_to_string(io::stdin().lock())?;
-    let mut records = read_records(&output, checkout.to_str().unwrap_or_default())?;
-    let target = target
-        .map(|request| request.prepare(&mut records))
-        .transpose()?;
-    let mut stdout = io::stdout().lock();
-    serde_json::to_writer(
-        &mut stdout,
-        &LintReply {
-            schema: SCHEMA,
-            records,
-            target,
-        },
-    )?;
-    writeln!(stdout)?;
-    Ok(())
-}
-
 impl TargetRequest {
-    fn parse(
-        mut arguments: impl Iterator<Item = OsString>,
-    ) -> Result<Option<Self>, LintRecordsFailure> {
-        let Some(repo_flag) = arguments.next() else {
-            return Ok(None);
-        };
-        let (Some(repo), Some(tip_flag), Some(revision)) =
-            (arguments.next(), arguments.next(), arguments.next())
-        else {
-            return Err(LintRecordsFailure::Usage);
-        };
-        if repo_flag != "--repo" || tip_flag != "--tip" {
-            return Err(LintRecordsFailure::Usage);
-        }
-        let rewritten = match (arguments.next(), arguments.next()) {
-            (None, None) => false,
-            (Some(flag), None) if flag == "--rewritten" => true,
-            _ => return Err(LintRecordsFailure::Usage),
-        };
-        Ok(Some(Self {
-            repo: repo.into(),
-            revision: revision
-                .into_string()
-                .map_err(|_| LintRecordsFailure::Usage)?,
-            rewritten,
-        }))
-    }
-
     fn prepare(self, records: &mut [LintRecord]) -> Result<LintTarget, LintRecordsFailure> {
         let repo = &self.repo;
         let mut source = FindingSource::open(repo).map_err(CoverageError::from)?;

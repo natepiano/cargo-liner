@@ -11,8 +11,8 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::RequestError;
+use super::lint_records::Verification;
 use super::lint_supervision::Supervision;
-use crate::lint_records::Verification;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::tip_view;

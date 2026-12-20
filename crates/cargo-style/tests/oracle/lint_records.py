@@ -24,7 +24,8 @@ with closing(sqlite3.connect(database)) as connection:
 
 tip, tree, scope = rows[0][:3]
 reply = {
-    "schema": 1,
+    "status": 1,
+    "notice": "style_sync: lint rewrote the checked tree; no successful coverage recorded",
     "target": {"tip": tip, "tree": tree, "scope": scope},
     "records": [
         {"tool": tool, "passed": bool(passed), "diagnostics": json.loads(diagnostics),
