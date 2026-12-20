@@ -2,6 +2,7 @@
 
 mod constants;
 
+mod archive_sizes;
 mod cache_hydration;
 mod cache_size_index;
 mod cached_status;
@@ -25,6 +26,7 @@ mod trigger;
 
 use std::path::Path;
 
+pub use archive_sizes::ArchiveSizeLookup;
 pub(crate) use cache_hydration::read_status_from_disk;
 pub use cached_status::CachedLintStatus;
 #[cfg(test)]
@@ -53,7 +55,6 @@ pub use run::LintRun;
 pub use run::LintRunDuration;
 pub use run::LintRunFinishTime;
 pub use run::LintRunStatus;
-pub use runs::ArchiveSizeLookup;
 pub use runs::CachedLintAvailability;
 pub use runs::LintRuns;
 pub use runtime::LintRunOrigin;
