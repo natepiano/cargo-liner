@@ -102,10 +102,9 @@ fn references(db: &Connection) -> Result<Value, WriteError> {
 fn plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
     let (rows, owners): (Vec<(String, String)>, HashMap<String, String>) =
         serde_json::from_str(request)?;
-    let counter: i64 =
-        db.query_row("SELECT value FROM ticket_counter WHERE id=1", [], |row| {
-            row.get(0)
-        })?;
+    let counter: i64 = db.query_row("SELECT value FROM ticket_counter WHERE id=1", [], |row| {
+        row.get(0)
+    })?;
     let mut highest = counter.max(0).to_string();
     let mut legacy = Vec::new();
     for (id, _) in &rows {

@@ -5,12 +5,22 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use serde_json::json;
 
+use super::create::TicketDraft;
 use super::pins;
 use super::staff;
 use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-add" => {
+            let (draft, extra): (TicketDraft, bool) = serde_json::from_str(request)?;
+            Ok(json!(draft.admit(
+                db,
+                &serde_json::from_str::<Vec<String>>(&draft.rules)?,
+                &serde_json::from_str::<Vec<String>>(&draft.finding_ids)?,
+                extra
+            )?))
+        },
         name if name.starts_with("decide-staff-") => staff::decide(db, name, request),
         "decide-texts" | "decide-pin" => pins::read(db, action, request),
         "decide-revision" => {
