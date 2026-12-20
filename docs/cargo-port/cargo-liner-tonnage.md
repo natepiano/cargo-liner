@@ -336,50 +336,28 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 
 ### Phase 12 — l5802-tempfile: tempfile only in the dev-dependencies  · status: done
 
-**Depends on:** Phase 11
+#### As-built
 
-#### Work Order
-
-**Goal:** The cargo-tonnage release build gives no warning. List 5802, nate (bob session, Dec 20 18:57 +07): "tell cargo-liner to fix the dependency issue - i like clean code".
-
-**Spec:**
-1. `Cargo.toml:32` lists `tempfile` in `[target.'cfg(target_os = "linux")'.dependencies]`. Only tests and `#[cfg(test)]` code use it.
-2. Move `tempfile = { workspace = true }` to `[target.'cfg(target_os = "linux")'.dev-dependencies]`.
-3. No code change, no config key, no behavior change.
+`tempfile` is in `[target.'cfg(target_os = "linux")'.dev-dependencies]` of `crates/cargo-tonnage/Cargo.toml`; only tests and `#[cfg(test)]` code use it. The release build of cargo-tonnage gives no warning. `Cargo.lock` did not change.
 
 **Files:**
-- `crates/cargo-tonnage/Cargo.toml`
-- `Cargo.lock` (only if cargo changes it)
-
-**Workers:** 1 writer.
-- `impl` — the change; hub: none
-
-**Acceptance gate:** `cargo build --release -p cargo-tonnage` gives no warning; natedev `verify.sh final cargo-tonnage` passes; CI on the tip passes.
+- `crates/cargo-tonnage/Cargo.toml` — `tempfile` as a Linux dev-dependency
 
 ### Phase 13 — Live publication test without a wall-clock window  · status: done
 
-**Depends on:** Phase 11
+#### As-built
 
-#### Work Order
-
-**Goal:** `steady_index_changes_meet_the_publication_bound_with_a_scaled_settle` passes under any machine load. cargo-liner, Dec 20 20:52 +07: "a test that fails under load is a defect; fix it."
-
-**Spec:**
-1. Cause: `tests/follow/index.rs:413` asserts that the test thread sees the measure rename in `began..=began + 50 ms`. Under load the inotify read or the service thread runs late, and the check fails (verify final, Dec 20). The deadline checks at the end of `scaled_publication` and the 1 s total have the same cause.
-2. The test keeps its two product claims: a measure publication does not hold back the index publication, and the index size arrives one settle after the batch ends.
-3. Test each timing claim without the test thread's wall clock. Use the Phase 11 method: the `PublisherClock` seam in `src/output/publisher.rs` with a fixed clock, in a unit test of the publisher schedule. Add a table row to an existing schedule test when one covers the behavior.
-4. The live test keeps only checks that load cannot break: the order of the publications (a measure publication comes before the index size) and the content (the index size equals `du`, `walked_at` stays). Keep the 5 s setup limit for the first walk.
-5. No service behavior change. No new config key.
+- `steady_index_changes_meet_the_publication_bound_with_a_scaled_settle` (`tests/follow/index.rs`) checks only order and content: it waits for the measure publication, starts steady write traffic, writes the probe after the first traffic pair, then requires an index size equal to `du` with `walked_at` unchanged. No assertion compares a test-thread `Instant` with a bound; the 5 s setup limit stays as a hang guard.
+- The helper `matching_publication(...) -> (Instant, Value)` returns the publication time with the report. `publication()` keeps its deadline assertion for the other live index tests.
+- The timing claim is a fixed-clock row in `a_due_measure_or_refresh_includes_a_queued_index_size` (`src/output/publisher.rs`): for `PublicationWake::{Index, Measure, Refresh}`, a queued index size is due at `first_write + settle` and no later than `batch_end + settle`.
 
 **Files:**
-- `crates/cargo-tonnage/tests/follow/index.rs` — live test without wall-clock windows
-- `crates/cargo-tonnage/src/output/publisher.rs` — schedule test rows with the fixed clock
-- `docs/cargo-port/cargo-liner-tonnage.md` — this plan (director only)
+- `crates/cargo-tonnage/tests/follow/index.rs` — live publication tests without wall-clock windows
+- `crates/cargo-tonnage/src/output/publisher.rs` — fixed-clock schedule rows
 
-**Workers:** 1 writer.
-- `flake` — both files; hub: none
+**Gotchas:** live write traffic must start before the probe; otherwise the test does not prove publication under steady writes.
 
-**Acceptance gate:** the changed tests pass on natedev under `verify.sh final cargo-tonnage`; each publisher test takes less than 100 ms; no assertion in the live test compares a test-thread `Instant` with a bound.
+**Ruled out:** removing the 5 s setup limit — it guards a hang, not a timing claim.
 
 ### Phase 14 — A measure root is ready after its first pass  · status: todo
 
