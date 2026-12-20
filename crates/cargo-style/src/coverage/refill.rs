@@ -310,7 +310,10 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
             let mut insert = db.prepare("INSERT OR IGNORE INTO refill_objects
                 (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)")?;
             for (blob, text) in texts {
-                let count = lines::line_count(&text.chars().collect::<Vec<_>>());
+                let count = i64::try_from(lines::line_count(&text.chars().collect::<Vec<_>>()))
+                    .map_err(|_| {
+                        WriteError::Refused("line count exceeds the SQLite limit".into())
+                    })?;
                 insert.execute(params![store, blob, count])?;
                 counts.insert(blob, count);
             }
