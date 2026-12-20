@@ -9,6 +9,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::bulk;
+use super::reads::LedgerChanged;
 use crate::finding::FindingRequest;
 use crate::ledger_read::LedgerRevision;
 
@@ -78,7 +79,7 @@ pub(super) fn proofs(
 
 fn checked_findings(mut reply: Value, revision: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
     if &reply["observed"]["ledger_revision"] != revision {
-        return Err("ledger changed during build checks".into());
+        return Err(LedgerChanged("build checks").into());
     }
     Ok(serde_json::from_value(reply["findings"].take())?)
 }
@@ -96,12 +97,14 @@ pub(super) fn outcome(row: &Value) -> Result<&Value, Box<dyn Error>> {
 mod tests {
     use serde_json::json;
 
+    use super::LedgerChanged;
     use super::checked_findings;
 
     #[test]
     fn changed_revision_rejects_the_entire_batch() {
         let reply = json!({"observed":{"ledger_revision":2},"findings":[{"id":"a"},{"id":"b"}]});
         let result = checked_findings(reply, &json!(1));
+        assert!(result.as_ref().is_err_and(|error| error.is::<LedgerChanged>()));
         assert_eq!(
             result.err().map(|error| error.to_string()).as_deref(),
             Some("ledger changed during build checks")

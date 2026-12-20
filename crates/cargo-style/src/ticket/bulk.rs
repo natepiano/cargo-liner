@@ -15,6 +15,7 @@ use serde_json::json;
 
 use super::edits::Disposition;
 use super::merge;
+use super::reads::LedgerChanged;
 use super::yields;
 use crate::binding::NameChangePolicy;
 use crate::binding::SingleNameChange;
@@ -199,7 +200,7 @@ impl Release {
                 Some("HEAD".into()),
             )?)?;
             if proof["observed"]["ledger_revision"] != json!({"revision":ticket.revision}) {
-                return Err("ledger changed during bulk release".into());
+                return Err(LedgerChanged("bulk release").into());
             }
             let mut answers = proof["findings"]
                 .as_array()

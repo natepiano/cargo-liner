@@ -110,7 +110,25 @@ pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
         .is_some())
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("ledger changed during {0}")]
+pub(super) struct LedgerChanged(pub(super) &'static str);
+
 pub(super) fn read(
+    ledger: &Path,
+    repo: &Path,
+    action: &str,
+    input: &str,
+) -> Result<Value, Box<dyn Error>> {
+    match decide(ledger, repo, action, input) {
+        Err(error) if error.is::<LedgerChanged>() => {
+            Ok(json!({"status":"changed","message":error.to_string()}))
+        },
+        result => result,
+    }
+}
+
+fn decide(
     ledger: &Path,
     repo: &Path,
     action: &str,
