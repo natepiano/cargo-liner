@@ -10,10 +10,18 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::build;
+use super::build::Decision;
+use super::bulk;
+use super::bulk::Person;
+use super::bulk::Release;
+use super::candidates::Candidates;
 use super::fold::Member;
+use super::recheck;
 use super::test_files;
 use super::yield_couplings;
 use super::yields;
+use crate::applied_tickets::AppliedTickets;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::finding;
 use crate::finding::FindingRequest;
@@ -22,6 +30,7 @@ use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SearchFiles;
 use crate::footprint::NameSearch;
+use crate::footprint::ReservationRequest;
 use crate::ledger_read;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerRevision;
@@ -33,6 +42,26 @@ use crate::rule_snapshot::RuleSnapshot;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Reservation(ReservationRequest),
+    Candidates {
+        decision: Candidates,
+    },
+    Build {
+        decision: Decision,
+    },
+    RecheckMerged {
+        policy: Option<PathBuf>,
+    },
+    ShareCheckpoint {
+        ids: Vec<String>,
+    },
+    BindingRenames {
+        id:     String,
+        paths:  Vec<String>,
+        commit: String,
+    },
+    BulkRelease(Release),
+    TicketRefuse(Person),
     Withdrawal,
     Fold {
         id: Option<String>,
@@ -88,6 +117,9 @@ pub(super) fn read(
     input: &str,
 ) -> Result<Value, Box<dyn Error>> {
     let request = serde_json::from_str(input)?;
+    if matches!(request, Request::Reservation(_)) {
+        select_search_locale();
+    }
     if let Request::Follow(follow) = request {
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
@@ -129,6 +161,20 @@ pub(super) fn read(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        ("checkpoint", Request::Reservation(plan)) => plan.read(&tx, repo)?,
+        ("checkpoint", Request::Candidates { decision }) => decision.read(&tx, repo)?,
+        ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, ledger, decision)?,
+        ("checkpoint", Request::RecheckMerged { policy }) => {
+            recheck::merged(&tx, repo, ledger, policy.as_deref())?
+        },
+        ("checkpoint", Request::ShareCheckpoint { ids }) => bulk::share(&tx, ids)?,
+        ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
+            json!({"revision":LedgerRevision::read(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
+        },
+        ("checkpoint", Request::BulkRelease(request)) => request.read(&tx, repo, ledger, false)?,
+        ("checkpoint", Request::TicketRefuse(request)) => {
+            request.release()?.read(&tx, repo, ledger, true)?
+        },
         ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
         ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,
         ("checkpoint", Request::Unfold) => test_files::unfold(&tx)?,

@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::params;
 use serde::Deserialize;
+use serde::Serialize;
 
 use super::assignment;
 use super::store::Reply;
@@ -60,7 +61,7 @@ struct Refusal {
     disposition: Option<Disposition>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Disposition {
     name:   String,

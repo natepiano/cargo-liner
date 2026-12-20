@@ -3,15 +3,12 @@
 use super::CoverageError;
 use super::comparison::InputComparison;
 use super::comparison::JudgmentComparison;
-use super::history;
-use super::history::Coverage;
-use super::history::Evidence;
-use super::history::Verdict;
 use super::ledger::CoverageLedger;
 use super::ledger::DeclaredScope;
 use super::ledger::Judgment;
 use super::ledger::PriorGeneration;
 use super::ledger::StyleBranch;
+use super::ledger::Verdict;
 use super::reply::CellState;
 use super::reply::HeldCoverage;
 use crate::finding_source::CommitResolution;
@@ -21,6 +18,12 @@ use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::InputScope;
 use crate::tip_view::RepositoryTip;
+
+enum NonCurrentCoverage {
+    Open,
+    Stale,
+    AwaitingMerge,
+}
 
 enum HistoricalCommit {
     Present(String),
@@ -84,9 +87,9 @@ impl<'a> JudgmentReader<'a> {
                 ledger.prior_generation(identity, path)?,
                 PriorGeneration::InactiveJudgment
             ) {
-            Coverage::Stale
+            NonCurrentCoverage::Stale
         } else {
-            Coverage::Open
+            NonCurrentCoverage::Open
         };
         let declared = rows
             .iter()
@@ -94,20 +97,22 @@ impl<'a> JudgmentReader<'a> {
             .map_or(DeclaredScope::Rule, |row| row.declared);
         for row in rows {
             if row.verdict == Verdict::Removed {
-                if state.needs_removal() && branch_removes(source, self.covered.branch, row, path)?
+                if !matches!(state, NonCurrentCoverage::AwaitingMerge)
+                    && branch_removes(source, self.covered.branch, row, path)?
                 {
-                    state = state.observe(row.verdict, Evidence::OnBranch);
+                    state = NonCurrentCoverage::AwaitingMerge;
                 }
                 continue;
             }
-            state = state.observe(row.verdict, Evidence::NoMatch);
+            if matches!(state, NonCurrentCoverage::Open) {
+                state = NonCurrentCoverage::Stale;
+            }
             if row.declared != declared
                 || !matches!(
                     self.pins.compares_pins(identity, "", &row.pin)?,
                     PinComparison::Matches
                 )
             {
-                state = state.observe(row.verdict, Evidence::DifferentRule);
                 continue;
             }
             let HistoricalCommit::Present(judged) = historical_commit(source, &row.commit)? else {
@@ -123,8 +128,12 @@ impl<'a> JudgmentReader<'a> {
                     family,
                 };
                 if self.comparison.matches(source, path, comparison)? {
-                    state = state.observe(row.verdict, Evidence::AtTip);
-                    break;
+                    let held = if row.verdict == Verdict::Held {
+                        HeldCoverage::Current
+                    } else {
+                        HeldCoverage::NoCurrentHold
+                    };
+                    return Ok((CellState::Current, held));
                 }
             } else if let StyleBranch::Saved(branch) = self.covered.branch {
                 let branch = branch_commit(source, branch)?;
@@ -140,18 +149,14 @@ impl<'a> JudgmentReader<'a> {
                 if source.is_ancestor(&judged, &branch)?
                     && self.comparison.matches(source, path, comparison)?
                 {
-                    state = state.observe(row.verdict, Evidence::OnBranch);
+                    state = NonCurrentCoverage::AwaitingMerge;
                 }
             }
         }
         let cell = match state {
-            Coverage::Open => CellState::Open,
-            Coverage::Stale => CellState::Stale,
-            Coverage::Pending(_) => CellState::AwaitingMerge,
-            Coverage::Current(Verdict::Held) => {
-                return Ok((CellState::Current, HeldCoverage::Current));
-            },
-            Coverage::Current(_) => CellState::Current,
+            NonCurrentCoverage::Open => CellState::Open,
+            NonCurrentCoverage::Stale => CellState::Stale,
+            NonCurrentCoverage::AwaitingMerge => CellState::AwaitingMerge,
         };
         Ok((cell, HeldCoverage::NoCurrentHold))
     }
@@ -244,17 +249,21 @@ fn surviving_rows<'a>(
         return Ok(rows.iter().collect());
     }
     let mut retained = Vec::new();
-    for row in rows {
+    'row: for row in rows {
         let HistoricalCommit::Present(commit) = historical_commit(source, &row.commit)? else {
             return Err(CoverageError::MissingHistoryAfterRemoval(
                 row.commit.clone(),
             ));
         };
-        if history::survives(row.verdict, &commit, removals, |removal| {
-            source.is_ancestor(removal, &commit)
-        })? {
-            retained.push(row);
+        if row.verdict == Verdict::Removed && removals.contains(&commit) {
+            continue;
         }
+        for removal in removals {
+            if !source.is_ancestor(removal, &commit)? {
+                continue 'row;
+            }
+        }
+        retained.push(row);
     }
     Ok(retained)
 }

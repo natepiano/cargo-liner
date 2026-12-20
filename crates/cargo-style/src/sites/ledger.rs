@@ -39,8 +39,8 @@ pub(crate) enum SitesLedgerFailure {
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq, serde::Deserialize, Serialize)]
 pub(crate) struct ListedCoordinate {
     pub(crate) path: String,
-    pub(super) line: usize,
-    pub(super) text: String,
+    pub(crate) line: usize,
+    pub(crate) text: String,
 }
 
 impl ListedCoordinate {

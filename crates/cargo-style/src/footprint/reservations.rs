@@ -18,6 +18,10 @@ use crate::finding_source::SearchFiles;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 
+#[path = "reservation_plan.rs"]
+mod reservation_plan;
+pub(crate) use self::reservation_plan::ReservationRequest;
+
 #[cfg(test)]
 #[path = "reservations_tests.rs"]
 mod tests;
@@ -66,7 +70,7 @@ impl Serialize for ReservationBase {
 }
 
 /// A path and its role in the reservation.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct ReservedPath(String, ReservationRole);
 
 /// The source and destination of a move in the reservation.
@@ -90,22 +94,23 @@ impl From<PathAttributes> for bool {
     fn from(attributes: PathAttributes) -> Self { matches!(attributes, PathAttributes::Scan) }
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+// Python sorts paths by the serialized role when two entries share a path.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 enum ReservationRole {
-    Source,
+    #[serde(rename = "checkpoint edit")]
+    CheckpointEdit,
     #[serde(rename = "existing destination")]
     ExistingDestination,
     #[serde(rename = "new destination")]
     NewDestination,
-    #[serde(rename = "reference update")]
-    ReferenceUpdate,
     #[serde(rename = "recorded need")]
     RecordedNeed,
+    #[serde(rename = "reference update")]
+    ReferenceUpdate,
+    Source,
     #[serde(rename = "widened path")]
     WidenedPath,
-    #[serde(rename = "checkpoint edit")]
-    CheckpointEdit,
 }
 
 impl OpenTicketReservations {

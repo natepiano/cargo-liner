@@ -1,8 +1,5 @@
 //! Select the next handoff action with the caller's Git evidence.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
-
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -18,14 +15,10 @@ pub(super) enum Request {
     Send(String, String),
     Reroute(String, String),
     Branch(String),
-    Evidence(String, String, bool, Option<(String, bool)>),
     Merge(String),
-    First(String, Vec<(String, bool)>),
     Sync(String),
     Pending,
     Tickets,
-    Order(Vec<String>, HashMap<String, Vec<String>>),
-    Ticket(String, String, bool, HashSet<String>, Vec<String>),
     Release,
     Proposal(String),
 }
@@ -88,19 +81,6 @@ impl Request {
                     Refused("hand-off merge requires a branch point saved by reconcile".into())
                 })
             },
-            Self::Evidence(id, branch, contained, proof) => {
-                if !contained {
-                    return Err(Refused(format!(
-                        "{id}: hand-off is not merged into {branch}"
-                    )));
-                }
-                if let Some((commit, false)) = proof {
-                    return Err(Refused(format!(
-                        "{id}: {commit} is not merge evidence on {branch}"
-                    )));
-                }
-                Ok(Value::Null)
-            },
             Self::Merge(id) => {
                 let (state, _) = row(db, &id)?;
                 match state.as_str() {
@@ -109,12 +89,6 @@ impl Request {
                     _ => Err(Refused(format!("{id}: cannot become merged from {state}"))),
                 }
             },
-            Self::First(tip, merges) => Ok(Value::String(
-                merges
-                    .into_iter()
-                    .find_map(|(id, contains)| contains.then_some(id))
-                    .unwrap_or(tip),
-            )),
             Self::Sync(branch) => Ok(json!(db.query_row(
                 "SELECT NOT EXISTS(SELECT 1 FROM sync WHERE id=1 AND style_branch=?)",
                 [branch],
@@ -135,26 +109,6 @@ impl Request {
                         .collect::<Result<Vec<_>, _>>())?
                         .collect::<Result<Vec<_>, _>>()?
                 ))
-            },
-            Self::Order(mut ids, predecessors) => {
-                ids.sort_by_key(|id| predecessors.get(id).map_or(0, Vec::len));
-                Ok(json!(ids))
-            },
-            Self::Ticket(id, state, evidence, pending, predecessors) => {
-                Ok(match (state.as_str(), evidence) {
-                    ("checkpointed", true)
-                        if predecessors.iter().any(|id| pending.contains(id)) =>
-                    {
-                        json!(["defer", ""])
-                    },
-                    ("checkpointed", true) => {
-                        json!(["merge", format!("ticket {id}: checkpointed -> merged")])
-                    },
-                    ("assigned", false) => {
-                        json!(["drop", format!("ticket {id}: assigned -> dropped")])
-                    },
-                    _ => json!(["keep", ""]),
-                })
             },
             Self::Release => {
                 let mut q=db.prepare("SELECT id FROM tickets WHERE state='dropped' AND reservation_session_dir!='' ORDER BY id")?;

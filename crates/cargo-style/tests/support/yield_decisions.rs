@@ -67,7 +67,8 @@ fn setup(repo: &Path) -> TestResult<Connection> {
 
 fn read(repo: &Path, request: &Value) -> TestResult<Output> {
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
-    let action = if request["operation"] == "files_naming" {
+    let action = if request["operation"] == "files_naming" || request["operation"] == "reservation"
+    {
         "checkpoint"
     } else if request["operation"] == "yield_path" {
         "yield-path"
@@ -381,5 +382,149 @@ fn missing_markdown_does_not_block_a_rust_only_module_search() -> TestResult<()>
     let reply = successful(&read(repo, &names(&["a"]))?)?;
     assert_eq!(reply["kept"], json!(["b"]));
     assert_eq!(reply["paths"]["b"], json!(["src/b.rs", "src/c.rs"]));
+    Ok(())
+}
+
+fn reservation_setup(repo: &Path) -> TestResult<Connection> {
+    let db = setup(repo)?;
+    db.execute_batch(
+        "ALTER TABLE tickets ADD unit DEFAULT 'names';
+        ALTER TABLE tickets ADD checkpoint DEFAULT '';
+        ALTER TABLE tickets ADD crate DEFAULT 'src';
+        ALTER TABLE tickets ADD created_at DEFAULT '';
+        CREATE TABLE ticket_reservations(ticket,plan);
+        CREATE TABLE ticket_widened_paths(ticket,path);
+        UPDATE tickets SET state='queued';",
+    )?;
+    Ok(db)
+}
+
+#[test]
+fn reservation_moves_and_needs_share_one_search() -> TestResult<()> {
+    let dir = fixture_tempdir("assign-");
+    let repo = dir.path();
+    let db = reservation_setup(repo)?;
+    fs::write(repo.join("src/readme.md"), "a")?;
+    let tip = commit(repo, "#[path = \"demo\"] mod demo;")?;
+    db.execute_batch(
+        "INSERT INTO ticket_widened_paths VALUES('1','w');
+        INSERT INTO blocked_finding_needs VALUES('a','held');
+        INSERT INTO finding_needs VALUES('b','need');",
+    )?;
+    let request = json!({"operation":"reservation","id":"1","change":"assign","branch_tip":tip,"head":"unused"});
+    let plan = &successful(&read(repo, &request)?)?["plan"];
+    assert_eq!(plan["base"], tip);
+    assert_eq!(plan["names"], json!(["a", "b"]));
+    assert_eq!(
+        plan["moves"],
+        json!([["src/a.rs", "src/first.rs"], ["src/b.rs", "src/second.rs"]])
+    );
+    assert_eq!(
+        plan["paths"],
+        json!([
+            ["held", "recorded need"],
+            ["need", "recorded need"],
+            ["src/a.rs", "source"],
+            ["src/b.rs", "source"],
+            ["src/c.rs", "reference update"],
+            ["src/first.rs", "new destination"],
+            ["src/readme.md", "reference update"],
+            ["src/second.rs", "new destination"],
+            ["w", "widened path"]
+        ])
+    );
+    db.execute_batch(
+        r#"INSERT INTO tickets(id,state) VALUES('2','assigned');
+        INSERT INTO ticket_reservations VALUES('2','{"paths":[["held","source"]],"roots":[]}');"#,
+    )?;
+    refuse(&read(repo, &request)?, "overlap: held held by ticket 2");
+    db.execute_batch("UPDATE tickets SET state='assigned' WHERE id='1'")?;
+    assert!(read(repo, &request)?.status.success());
+    Ok(())
+}
+
+#[test]
+fn reservation_refuses_invalid_plans() -> TestResult<()> {
+    let dir = fixture_tempdir("invalid-");
+    let repo = dir.path();
+    let db = reservation_setup(repo)?;
+    let request = json!({"operation":"reservation","id":"1","change":"assign","head":"HEAD"});
+    for (sql, reason) in [
+        (
+            "UPDATE held_findings SET after='Rename src/b.rs to src/first.rs' WHERE finding_id='b'",
+            "paths used in more than one file rename: src/first.rs",
+        ),
+        (
+            "UPDATE held_findings SET after='Rename a.rs to bad.rs and rename' WHERE finding_id='a'",
+            "a: cannot parse all file renames in src/a.rs",
+        ),
+        ("DELETE FROM held_findings", "1: findings cannot be read"),
+        (
+            "UPDATE tickets SET kind='read',files='[]'",
+            "1: empty pipeline footprint",
+        ),
+        ("DELETE FROM tickets", "unknown ticket 1"),
+    ] {
+        db.execute_batch(sql)?;
+        refuse(&read(repo, &request)?, reason);
+    }
+    Ok(())
+}
+
+#[test]
+fn reservation_update_checks_only_added_paths() -> TestResult<()> {
+    let dir = fixture_tempdir("update-");
+    let repo = dir.path();
+    let db = reservation_setup(repo)?;
+    db.execute_batch(
+        r#"UPDATE tickets SET kind='read',files='["a","b"]';
+        INSERT INTO ticket_yields VALUES('1','b');
+        INSERT INTO tickets(id,state,unit) VALUES('2','checkpointed','other');
+        INSERT INTO ticket_reservations VALUES('2','{"paths":[["a","source"]],"roots":[]}');"#,
+    )?;
+    let previous = json!({"base":"prior","paths":[["a","source"],["c","checkpoint edit"],["r","reference update"],["x","source"]],"roots":[]});
+    let mut request = json!({"operation":"reservation","id":"1","actual":["z"],"change":{"update":{"previous":previous,"release":false}}});
+    let plan = &successful(&read(repo, &request)?)?["plan"];
+    assert_eq!(plan["base"], "prior");
+    assert_eq!(
+        plan["paths"],
+        json!([
+            ["a", "source"],
+            ["c", "checkpoint edit"],
+            ["r", "reference update"],
+            ["z", "checkpoint edit"]
+        ])
+    );
+    request["change"]["update"]["release"] = json!(true);
+    assert_eq!(
+        successful(&read(repo, &request)?)?["plan"]["paths"],
+        json!([["a", "source"], ["z", "checkpoint edit"]])
+    );
+    request["change"]["update"]["previous"]["paths"] = json!([]);
+    refuse(&read(repo, &request)?, "overlap: a held by ticket 2");
+    db.execute_batch("DELETE FROM ticket_reservations")?;
+    refuse(&read(repo, &request)?, "2: missing saved reservation");
+    Ok(())
+}
+
+#[test]
+fn reservation_split_and_structure_check_other_units() -> TestResult<()> {
+    let dir = fixture_tempdir("split-");
+    let repo = dir.path();
+    let db = reservation_setup(repo)?;
+    db.execute_batch(r#"UPDATE tickets SET finding_ids='["a"]',base=(SELECT tip FROM sync);
+        UPDATE held_findings SET kind='restructure',after='Move the fixtures into b.rs.' WHERE finding_id='a';
+        INSERT INTO tickets(id,state,unit) VALUES('2','assigned','other');
+        INSERT INTO ticket_reservations VALUES('2','{"paths":[["src/b.rs","source"]],"roots":[]}');"#)?;
+    let mut request = json!({"operation":"reservation","id":"1","change":"plan","head":"unused"});
+    let plan = &successful(&read(repo, &request)?)?["plan"];
+    assert_eq!(
+        plan["paths"][1],
+        json!(["src/b.rs", "existing destination"])
+    );
+    request["change"] = json!("assign");
+    refuse(&read(repo, &request)?, "overlap: src/b.rs held by ticket 2");
+    db.execute_batch("UPDATE tickets SET kind='structure',files='[]' WHERE id='1'")?;
+    refuse(&read(repo, &request)?, "overlap: src/b.rs held by ticket 2");
     Ok(())
 }

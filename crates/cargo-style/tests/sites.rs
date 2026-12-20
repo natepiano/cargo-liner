@@ -13,8 +13,10 @@ use cache_constants::PARSE_COUNT_ENV;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
+use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
+use serde_json::json;
 
 mod support;
 
@@ -245,5 +247,159 @@ fn set_memberships(database: &Path, membership: &str) -> TestResult<()> {
         "UPDATE membership_summaries SET membership = ?1",
         [membership],
     )?;
+    Ok(())
+}
+
+fn candidate_output(root: &Path, case: &SitesCase, decision: &Value) -> TestResult<Output> {
+    let database = root.join(&case.ledger);
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command
+        .env("PATH", search::path()?)
+        .env("HOME", root.join("home"))
+        .env(STATE_DIRECTORY, root.join("state"))
+        .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
+        .env_remove(RIPGREP_CONFIG)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["ticket", "checkpoint", "--repo"])
+        .arg(root.join("repo"))
+        .arg("--ledger")
+        .arg(database);
+    let request = json!({"operation":"candidates","decision":decision});
+    Ok(process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?)
+}
+
+#[test]
+fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()> {
+    let directory = fixture_tempdir("candidate-mismatch-");
+    let root = directory.path();
+    let cases = oracle_cases(root)?;
+    let (case, tip) = cases
+        .iter()
+        .find_map(|case| {
+            if case.rule == "--all"
+                && matches!(case.settings, RegexSettings::Default)
+                && let ExpectedSites::Reply { value } = &case.expected
+                && !value["observed"]["rule_pins"].as_object()?.is_empty()
+            {
+                return Some((case, value["observed"]["tip"].as_str()?));
+            }
+            None
+        })
+        .ok_or("missing listing")?;
+    for (commit, reason) in [
+        (
+            "missing-commit",
+            "commit missing-commit is unavailable".to_owned(),
+        ),
+        (
+            &tip[..12],
+            format!(
+                "cargo style sites listed tip {tip}, but the refill reads {}",
+                &tip[..12]
+            ),
+        ),
+        (tip, "cargo style sites listed rules [".to_owned()),
+    ] {
+        let current = json!({"commit":commit,"catalog":"catalog","pins":[["wrong","pin"]],"regex_tool":"new"});
+        let decision = json!({"refresh_candidate_sites":{"checkout":root.join(&case.checkout),"current":current,"previous":null}});
+        let output = candidate_output(root, case, &decision)?;
+        assert!(!output.status.success());
+        let message = String::from_utf8(output.stderr)?;
+        assert!(message.starts_with(&reason), "{message}");
+        if commit == tip {
+            assert!(
+                message
+                    .trim()
+                    .ends_with("but the refill reads [('wrong', 'pin')]")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
+    let directory = fixture_tempdir("candidate-sites-");
+    let root = directory.path();
+    let cases = oracle_cases(root)?;
+    let (case, value) = cases
+        .iter()
+        .find_map(|case| {
+            if case.rule == "--all"
+                && matches!(case.settings, RegexSettings::Default)
+                && let ExpectedSites::Reply { value } = &case.expected
+                && value["rules"]
+                    .as_object()?
+                    .values()
+                    .any(|sites| sites.as_array().is_some_and(|rows| !rows.is_empty()))
+            {
+                return Some((case, value));
+            }
+            None
+        })
+        .ok_or("missing full listing")?;
+    let database = root.join(&case.ledger);
+    let db = Connection::open(&database)?;
+    let tip = &value["observed"]["tip"];
+    let pins = value["observed"]["rule_pins"]
+        .as_object()
+        .ok_or("missing rule pins")?;
+    let current = json!({"commit":tip,"catalog":"catalog","pins":pins.iter().collect::<Vec<_>>(),"regex_tool":"new"});
+    let mut previous = current.clone();
+    previous["regex_tool"] = json!("old");
+    let run = |decision: Value| -> TestResult<Value> {
+        let output = candidate_output(root, case, &decision)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let reply = run(
+        json!({"refresh_candidate_sites":{"checkout":root.join(&case.checkout),"current":current,"previous":previous}}),
+    )?;
+    let mut expected = Vec::new();
+    for (rule, pin) in pins {
+        for row in value["rules"][rule]
+            .as_array()
+            .ok_or("missing coordinates")?
+        {
+            expected.push(json!([rule, pin, row["file"], row["line"], row["text"]]));
+        }
+    }
+    assert_eq!(reply["listing"]["sites"], json!(expected));
+    let commit = tip.as_str().ok_or("missing tip")?;
+    db.execute("DELETE FROM listed_rules WHERE tip=?", [commit])?;
+    for (rule, pin) in pins {
+        db.execute(
+            "INSERT INTO listed_rules(rule,rule_blob,tip) VALUES(?,?,?)",
+            params![rule, pin.as_str(), commit],
+        )?;
+    }
+    for row in &expected {
+        db.execute(
+            "INSERT INTO listed_sites(rule,rule_blob,tip,path,line,text) VALUES(?,?,?,?,?,?)",
+            params![
+                row[0].as_str(),
+                row[1].as_str(),
+                commit,
+                row[2].as_str(),
+                row[3].as_i64(),
+                row[4].as_str()
+            ],
+        )?;
+    }
+    let stored = run(json!({"listed_sites":{"tip":tip,"rules":pins.keys().collect::<Vec<_>>()}}))?;
+    let rows = stored["sites"].as_array().ok_or("missing stored sites")?;
+    assert_eq!(rows.len(), expected.len());
+    for (row, site) in rows.iter().zip(expected) {
+        assert_eq!(row[0], site[0]);
+        assert_eq!(row[1], site[2]);
+        assert!(row[2].is_string());
+        assert_eq!(row[3], site[3]);
+        assert_eq!(row[4], site[4]);
+    }
     Ok(())
 }

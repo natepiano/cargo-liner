@@ -20,16 +20,16 @@ use crate::ledger_read;
 use crate::ledger_read::FindingEdit;
 use crate::tip_view;
 
-struct Ticket {
-    state:    String,
-    kind:     String,
-    base:     String,
-    files:    String,
-    ids:      Vec<String>,
-    revision: i64,
+pub(super) struct Ticket {
+    pub(super) state:    String,
+    pub(super) kind:     String,
+    base:                String,
+    files:               String,
+    pub(super) ids:      Vec<String>,
+    pub(super) revision: i64,
 }
 
-fn ticket(db: &Connection, id: &str) -> Result<Ticket, Box<dyn Error>> {
+pub(super) fn ticket(db: &Connection, id: &str) -> Result<Ticket, Box<dyn Error>> {
     let mut query = db.prepare(
         "SELECT state,kind,base,files,finding_ids,(SELECT revision FROM ledger_revision),
         EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",

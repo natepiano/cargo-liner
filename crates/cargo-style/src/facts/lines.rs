@@ -1,4 +1,4 @@
-//! Count Python line boundaries for the blob reader and the ledger extension.
+//! Count Python line boundaries for the blob reader and ticket coverage.
 
 use crate::unicode_tables::LINE_BOUNDARIES;
 
@@ -13,7 +13,7 @@ fn boundary(character: char) -> bool {
 }
 
 /// Python `len(text.replace("\r\n", "\n").replace("\r", "\n").splitlines())`.
-pub(super) fn line_count(text: &[char]) -> usize {
+pub(crate) fn line_count(text: &[char]) -> usize {
     let boundaries = text
         .iter()
         .filter(|&&character| boundary(character))

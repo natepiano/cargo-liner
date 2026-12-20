@@ -45,8 +45,10 @@ use self::proposals::Priority;
 use self::proposals::ProposalSites;
 use self::proposals::Ranking;
 use self::proposals::Reopen;
+use self::setup::LineCounts;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
+use crate::coverage::TicketCoverage;
 use crate::error_chain;
 use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::LedgerReadFailure;
@@ -82,6 +84,8 @@ enum Request {
     Reopen(Reopen),
     RepositorySetup,
     RuleChange(Box<RuleChange>),
+    TicketCoverage(Box<TicketCoverage>),
+    LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
     VerifyPlan(VerifyInput),
@@ -170,6 +174,8 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::RepositorySetup => setup::serve(input),
         Request::RuleEvaluation(input) => reply(&input.evaluate()),
         Request::RuleChange(input) => reply(&input.plan()),
+        Request::TicketCoverage(input) => reply(&input.read()),
+        Request::LineCounts(input) => reply(&input.read()),
         Request::RuleCatalog(input) => reply(&input.read()),
         Request::Reopen(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),

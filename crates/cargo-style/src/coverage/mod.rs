@@ -3,7 +3,6 @@
 mod catalog;
 mod comparison;
 mod constants;
-pub(crate) mod history;
 mod judgment;
 mod ledger;
 mod lint;
@@ -11,6 +10,7 @@ mod membership;
 mod reply;
 mod summary;
 mod superseding;
+mod ticket;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -18,6 +18,7 @@ use std::collections::btree_map::Entry;
 use std::ffi::OsString;
 use std::io;
 use std::io::Write as _;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -56,6 +57,7 @@ use serde::de::IgnoredAny;
 use summary::CellSummary;
 use summary::SummaryInputs;
 use summary::SummaryRequest;
+pub(crate) use ticket::TicketCoverage;
 
 pub(crate) use self::lint::LintTool;
 pub(crate) use self::lint::config_digest;
@@ -262,7 +264,8 @@ impl CoverageRequest {
         let json = source.read_ledger(&self.ledger, |source, connection| {
             let synced_tip = ledger_read::read_synced_tip(connection)?;
             let ledger = CoverageLedger::read(connection, &synced_tip)?;
-            self.reply(ledger, &rules, &native, source)
+            self.filter
+                .reply(&self.repo, ledger, &rules, &native, source)
         })?;
         let mut stdout = io::stdout().lock();
         stdout
@@ -270,10 +273,13 @@ impl CoverageRequest {
             .and_then(|()| stdout.write_all(b"\n"))
             .map_err(CoverageError::Output)
     }
+}
 
+impl CoverageFilter {
     /// Serve a stored summary while its inputs hold. A fresh calculation replaces it.
     fn reply(
         &self,
+        repo: &Path,
         ledger: CoverageLedger<'_>,
         rules: &RuleInputs,
         native: &Catalog,
@@ -283,7 +289,7 @@ impl CoverageRequest {
         let membership = native.membership_key(source, &synced_tip)?;
         let summary = CellSummary::new(
             ledger.connection,
-            &SummaryRequest::coverage(&self.filter),
+            &SummaryRequest::coverage(self),
             &SummaryInputs {
                 membership: &membership,
                 rules:      &rules.digest,
@@ -293,16 +299,17 @@ impl CoverageRequest {
         if let Some(stored) = summary.cached(source)?
             && serde_json::from_slice::<IgnoredAny>(&stored).is_ok()
         {
-            native.confirm_stored_tree(&self.repo, source, &synced_tip)?;
+            native.confirm_stored_tree(repo, source, &synced_tip)?;
             return Ok(stored);
         }
-        let reply = self.fresh_reply(ledger, rules, native, source)?;
+        let reply = self.fresh_reply(repo, ledger, rules, native, source)?;
         summary.store(source, reply.clone());
         Ok(reply)
     }
 
     fn fresh_reply(
         &self,
+        repo: &Path,
         ledger: CoverageLedger<'_>,
         rules: &RuleInputs,
         native: &Catalog,
@@ -311,7 +318,7 @@ impl CoverageRequest {
         let synced_tip = ledger.sync.commit.clone();
         let tip = source.tip(&synced_tip)?;
         let sites = native.membership(
-            &self.repo,
+            repo,
             ledger.connection,
             &synced_tip,
             source,
@@ -324,7 +331,7 @@ impl CoverageRequest {
             pins: &rules.pins,
             sites: &sites,
         };
-        let coverage = CoverageAnswer::Available(self.filter.report(ledger, source, inputs)?);
+        let coverage = CoverageAnswer::Available(self.report(ledger, source, inputs)?);
         Ok(serde_json::to_vec(&CoverageReply {
             schema: COVERAGE_REPLY_SCHEMA,
             observed: Observation {
@@ -334,9 +341,6 @@ impl CoverageRequest {
             coverage,
         })?)
     }
-}
-
-impl CoverageFilter {
     fn selected_rules<'a>(
         &self,
         catalog: &'a CoverageCatalog,
@@ -480,12 +484,7 @@ pub(crate) fn project_cells(
     pins: &RuleSnapshot,
     sites: &SiteMembership,
 ) -> Result<Vec<Cell>, CoverageError> {
-    let catalog = CoverageCatalog {
-        rules: native
-            .classified_rules()
-            .map(|rule| (rule.id.clone(), CoverageRule::from_native(rule)))
-            .collect(),
-    };
+    let catalog = CoverageCatalog::from_native(native);
     let filter = CoverageFilter {
         rule_filter:  RuleFilter::All,
         crate_filter: CrateFilter::WholeRepository,

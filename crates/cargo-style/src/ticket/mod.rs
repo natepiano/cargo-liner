@@ -1,6 +1,9 @@
 //! Read and write tickets in an existing style ledger.
 
 mod assignment;
+mod build;
+mod bulk;
+mod candidates;
 mod create;
 mod edits;
 mod fold;
@@ -9,6 +12,7 @@ mod maintenance;
 mod merge;
 mod publication;
 mod reads;
+mod recheck;
 mod store;
 mod test_files;
 mod yield_couplings;
