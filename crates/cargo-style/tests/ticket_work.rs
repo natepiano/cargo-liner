@@ -636,3 +636,17 @@ fn filing_uses_the_deepest_member_and_keeps_the_judged_pin() -> TestResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn proposal_effort_changes_only_at_batch_boundaries() -> TestResult<()> {
+    for (count, effort) in [(3, "*"), (4, "**"), (15, "**"), (16, "***")] {
+        let result = ticket_work(&json!({
+            "operation": "priority", "star":"*", "goal":"one","rename":true,"count":count
+        }))?;
+        assert_eq!(
+            result["ranking"],
+            format!("goal one · alignment ** · impact * · urgency * · effort {effort}")
+        );
+    }
+    Ok(())
+}

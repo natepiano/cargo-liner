@@ -25,11 +25,15 @@ use self::gate::GateInput;
 use self::phase::Phase;
 use self::proposals::Destinations;
 use self::proposals::Filing;
+use self::proposals::Priority;
+use self::proposals::ProposalSites;
+use self::proposals::Ranking;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
 use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::LedgerReadFailure;
+use crate::queue::request::QueueError;
 use crate::rename_admission::AdmissionError;
 use crate::rename_applied::AppliedError;
 
@@ -45,6 +49,9 @@ enum Request {
     Format(FormatCheck),
     GatePlan(Box<GateInput>),
     Phase(Box<Phase>),
+    ProposalSites(ProposalSites),
+    Priority(Priority),
+    Ranking(Box<Ranking>),
     Recover(Recovery),
     VerifyPlan(VerifyInput),
     Widen(Widen),
@@ -54,6 +61,8 @@ enum Request {
 enum RequestError {
     #[error("ticket-work takes one JSON request on stdin")]
     Arguments,
+    #[error(transparent)]
+    Ranking(Box<QueueError>),
     #[error(transparent)]
     Ledger(#[from] LedgerReadFailure),
     #[error(transparent)]
@@ -105,6 +114,13 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::Format(input) => reply(&input.next()?),
         Request::GatePlan(input) => reply(&input.plan()?),
         Request::Phase(input) => reply(&input.prepare()),
+        Request::ProposalSites(input) => reply(&input.read()?),
+        Request::Priority(input) => reply(&input.line()),
+        Request::Ranking(input) => reply(
+            &input
+                .read()
+                .map_err(|error| RequestError::Ranking(Box::new(error)))?,
+        ),
         Request::Recover(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),
         Request::Widen(input) => reply(&input.plan()),

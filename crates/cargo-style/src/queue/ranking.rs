@@ -2,6 +2,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::path::Path;
 
 use rusqlite::Connection;
 
@@ -14,8 +15,11 @@ use crate::coverage::CellState;
 use crate::finding;
 use crate::finding::FilingSites;
 use crate::finding_source::FindingSource;
+use crate::ledger_read::LedgerRevision;
+use crate::ledger_read::LedgerSnapshot;
 use crate::ledger_read::OpenFinding;
 use crate::ledger_read::OpenFindingState;
+use crate::ledger_read::SelectionRows;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -49,16 +53,35 @@ impl RankedWork {
         input: RankInputs<'_>,
     ) -> Result<Self, QueueError> {
         let mut work = Self(HashMap::new());
+        Self::visit(
+            connection,
+            source,
+            cells,
+            findings,
+            input,
+            |path, family| work.record(path, family),
+        )?;
+        Ok(work)
+    }
+
+    fn visit(
+        connection: &Connection,
+        source: &mut FindingSource<'_>,
+        cells: &[Cell],
+        findings: &[OpenFinding],
+        input: RankInputs<'_>,
+        mut record: impl FnMut(&str, Family),
+    ) -> Result<(), QueueError> {
         for cell in cells {
             if let RuleFamily::Known(family) = cell.family
                 && (cell.state.is_pending() || cell.state == CellState::AwaitingMerge)
                 && in_scope(input.scopes, family, &cell.member)
             {
-                work.record(&cell.path, family);
+                record(&cell.path, family);
             }
         }
         if findings.is_empty() {
-            return Ok(work);
+            return Ok(());
         }
         let tip = source.tip(input.synced_tip)?;
         let eligible: Vec<_> = findings
@@ -88,10 +111,10 @@ impl RankedWork {
         )?;
         for (finding, family) in eligible {
             if matches!(finding.state, OpenFindingState::Filed(_)) || filing.contains(&finding.id) {
-                work.record(&finding.path, family);
+                record(&finding.path, family);
             }
         }
-        Ok(work)
+        Ok(())
     }
 
     pub(crate) fn admits(&self, family: Family, path: &str) -> RankAdmission {
@@ -109,6 +132,72 @@ impl RankedWork {
         if family_rank(family) < family_rank(*current) {
             *current = family;
         }
+    }
+}
+
+/// The proposal reader needs all open families and each family's highest blocker.
+#[derive(serde::Serialize)]
+pub(crate) struct ProposalRanks {
+    ledger_revision: LedgerRevision,
+    families:        HashMap<String, Vec<Family>>,
+    waits:           HashMap<Family, HashMap<String, Family>>,
+}
+
+impl ProposalRanks {
+    pub(crate) fn read(
+        repo: &Path,
+        ledger: &Path,
+        cells: &[Cell],
+        scopes: &HashMap<Family, PilotScope>,
+        ranked: &[Family],
+    ) -> Result<Self, QueueError> {
+        let native = Catalog::read(repo)?;
+        let mut source = FindingSource::open(repo)?;
+        LedgerSnapshot::read(ledger, |connection, synced_tip| {
+            let rows = SelectionRows::read(connection)?;
+            let pins = RuleSnapshot::from_catalog(&native, &rows.historical_pins);
+            let input = RankInputs {
+                synced_tip,
+                scopes,
+                native: &native,
+                pins: &pins,
+                filing: FilingSites::Ledger,
+            };
+            let mut families = HashMap::<String, Vec<Family>>::new();
+            let mut work = RankedWork::default();
+            RankedWork::visit(
+                connection,
+                &mut source,
+                cells,
+                &rows.findings,
+                input,
+                |path, family| {
+                    let open = families.entry(path.to_owned()).or_default();
+                    if !open.contains(&family) {
+                        open.push(family);
+                        work.record(path, family);
+                    }
+                },
+            )?;
+            let waits = ranked
+                .iter()
+                .map(|&family| {
+                    let blocked = families
+                        .keys()
+                        .filter_map(|path| match work.admits(family, path) {
+                            RankAdmission::Ready => None,
+                            RankAdmission::WaitFor(higher) => Some((path.clone(), higher)),
+                        })
+                        .collect();
+                    (family, blocked)
+                })
+                .collect();
+            Ok(Self {
+                ledger_revision: LedgerRevision::read(connection)?,
+                families,
+                waits,
+            })
+        })
     }
 }
 

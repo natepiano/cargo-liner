@@ -1,6 +1,7 @@
 //! Plan proposal batches and locate moved sites in committed files.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -8,13 +9,20 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::RequestError;
+use crate::coverage::Cell;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
+use crate::ledger_read;
 use crate::ledger_read::FindingLookup;
+use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
 use crate::ledger_read::RenameProofTarget;
+use crate::queue::ranking::ProposalRanks;
+use crate::queue::request::QueueError;
+use crate::queue::state::PilotScope;
 use crate::rule_snapshot;
+use crate::rule_snapshot::Family;
 use crate::source_lines;
 use crate::tip_view;
 
@@ -153,4 +161,96 @@ fn gained_line(
         Ok(source_lines::split_lines(source.text(&blob)?).any(|line| line.trim() == text))
     };
     Ok(contains(tip)? && !contains(base)?)
+}
+
+#[derive(Deserialize)]
+pub(super) struct Ranking {
+    repo:   PathBuf,
+    ledger: PathBuf,
+    cells:  Vec<Cell>,
+    scopes: HashMap<Family, PilotScope>,
+    ranked: Vec<Family>,
+}
+
+impl Ranking {
+    pub(super) fn read(&self) -> Result<ProposalRanks, QueueError> {
+        ProposalRanks::read(
+            &self.repo,
+            &self.ledger,
+            &self.cells,
+            &self.scopes,
+            &self.ranked,
+        )
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Priority {
+    rename: bool,
+    count:  usize,
+    goal:   String,
+    star:   String,
+}
+
+#[derive(Serialize)]
+pub(super) struct RankingLine {
+    ranking: String,
+}
+
+impl Priority {
+    pub(super) fn line(&self) -> RankingLine {
+        let effort = match self.count {
+            0..=3 => 1,
+            4..=15 => 2,
+            _ => 3,
+        };
+        let impact = if self.rename { 1 } else { 2 };
+        RankingLine {
+            ranking: format!(
+                "goal {} · alignment {} · impact {} · urgency {} · effort {}",
+                self.goal,
+                self.star.repeat(2),
+                self.star.repeat(impact),
+                self.star,
+                self.star.repeat(effort)
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct ProposalSites {
+    ledger: PathBuf,
+    issue:  String,
+}
+
+#[derive(Serialize)]
+pub(super) struct SiteReport {
+    ledger_revision: LedgerRevision,
+    sites:           Vec<String>,
+}
+
+impl ProposalSites {
+    pub(super) fn read(&self) -> Result<SiteReport, LedgerReadFailure> {
+        LedgerSnapshot::read_projection(&self.ledger, |connection| {
+            let mut statement = connection.prepare("SELECT finding_id,state,path,line,before,after FROM held_findings WHERE proposal=? ORDER BY created_at,finding_id")?;
+            let mut rows = statement.query([&self.issue])?;
+            let mut sites = Vec::new();
+            while let Some(row) = rows.next()? {
+                let id: String = row.get("finding_id")?;
+                let state: String = row.get("state")?;
+                let path: String = row.get("path")?;
+                let line = ledger_read::read_finding_line(row, &id)?;
+                let before: String = row.get("before")?;
+                let after: String = row.get("after")?;
+                sites.push(format!(
+                    "{id} {state} {path}:{line}\nBefore: {before}\nAfter: {after}"
+                ));
+            }
+            Ok(SiteReport {
+                ledger_revision: LedgerRevision::read(connection)?,
+                sites,
+            })
+        })
+    }
 }
