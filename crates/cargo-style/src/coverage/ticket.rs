@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
+use serde_json::value::RawValue;
 
 use super::BaseJudgments;
 use super::Cell;
@@ -78,21 +79,48 @@ enum Outcome {
     Waived,
 }
 
+// Keep the encoded report intact when the ticket reader adds its catalog.
+#[derive(Deserialize)]
+struct StoredReport {
+    coverage: Box<RawValue>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum TicketResult {
+    Coverage(Box<RawValue>),
+    Decline { decisions: Vec<Outcome> },
+    Repeated { repeated: Vec<usize> },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum TicketReply {
+    Read {
+        ledger_revision: LedgerRevision,
+        result:          TicketResult,
+        rules:           Vec<Value>,
+    },
+    Failure(Value),
+}
+
 impl TicketCoverage {
-    pub(crate) fn read(&self) -> Value {
-        self.evaluate().unwrap_or_else(|error| match &error {
-            CoverageError::Source(FindingSourceFailure::GitExit {
-                command,
-                status,
-                detail,
-            }) if matches!(self.selection, Selection::Decline { .. }) => {
-                json!({"git_failure":[command,status.code().unwrap_or(-1),detail]})
-            },
-            _ => json!({"error":error.to_string()}),
+    pub(crate) fn read(&self) -> impl Serialize {
+        self.evaluate().unwrap_or_else(|error| {
+            TicketReply::Failure(match &error {
+                CoverageError::Source(FindingSourceFailure::GitExit {
+                    command,
+                    status,
+                    detail,
+                }) if matches!(self.selection, Selection::Decline { .. }) => {
+                    json!({"git_failure":[command,status.code().unwrap_or(-1),detail]})
+                },
+                _ => json!({"error":error.to_string()}),
+            })
         })
     }
 
-    fn evaluate(&self) -> Result<Value, CoverageError> {
+    fn evaluate(&self) -> Result<TicketReply, CoverageError> {
         let native = stage_times::during!(Stage::Selection, || Catalog::read_at(
             &self.global_root,
             Some(&self.checkout)
@@ -125,7 +153,7 @@ impl TicketCoverage {
                                 &mut comparison,
                             )?);
                         }
-                        json!({"decisions":decisions})
+                        TicketResult::Decline { decisions }
                     },
                     Selection::Coverage {
                         rule,
@@ -155,10 +183,9 @@ impl TicketCoverage {
                             &native,
                             source,
                         )?;
-                        stage_times::during!(Stage::Reply, || serde_json::from_slice::<Value>(
-                            &reply
-                        ))?["coverage"]
-                            .take()
+                        let report: StoredReport =
+                            stage_times::during!(Stage::Reply, || serde_json::from_slice(&reply))?;
+                        TicketResult::Coverage(report.coverage)
                     },
                     Selection::Repeated { base, cells } => {
                         let judgments = BaseJudgments {
@@ -181,11 +208,14 @@ impl TicketCoverage {
                             })
                             .map(|(i, _)| i)
                             .collect();
-                        json!({"repeated":indices})
+                        TicketResult::Repeated { repeated: indices }
                     },
                 };
-                Ok(json!({"ledger_revision":revision,"result":result,
-                "rules":native.rules().map(Rule::catalog_entry).collect::<Vec<_>>()}))
+                Ok(TicketReply::Read {
+                    ledger_revision: revision,
+                    result,
+                    rules: native.rules().map(Rule::catalog_entry).collect(),
+                })
             })
         })
     }
