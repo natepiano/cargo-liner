@@ -84,8 +84,10 @@ use crate::sites::SiteMembership;
 use crate::sites::SiteProjection;
 use crate::sites::SitesFailure;
 use crate::sites::Tier;
+use crate::stage_times;
 use crate::stage_times::Miss;
 use crate::stage_times::Reuse;
+use crate::stage_times::Stage;
 
 enum RuleFilter {
     All,
@@ -332,14 +334,16 @@ impl CoverageFilter {
             sites: &sites,
         };
         let coverage = CoverageAnswer::Available(self.report(ledger, source, inputs)?);
-        Ok(serde_json::to_vec(&CoverageReply {
-            schema: COVERAGE_REPLY_SCHEMA,
-            observed: Observation {
-                synced_tip:      &synced_tip,
-                ledger_revision: LedgerRevision::Absent,
-            },
-            coverage,
-        })?)
+        Ok(stage_times::during!(Stage::Reply, || serde_json::to_vec(
+            &CoverageReply {
+                schema: COVERAGE_REPLY_SCHEMA,
+                observed: Observation {
+                    synced_tip:      &synced_tip,
+                    ledger_revision: LedgerRevision::Absent,
+                },
+                coverage,
+            }
+        ))?)
     }
     fn selected_rules<'a>(
         &self,

@@ -55,6 +55,8 @@ use crate::rename_admission::AdmissionError;
 use crate::rename_applied::AppliedError;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 pub(crate) const SUBCOMMAND: &str = "ticket-work";
 
@@ -124,7 +126,7 @@ enum RequestError {
 }
 
 pub(crate) fn run(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
-    match answer(arguments.next().as_ref()) {
+    match stage_times::record(|| answer(arguments.next().as_ref())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("cargo-style: {}", error_chain(&error));
@@ -180,5 +182,9 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
 }
 
 fn reply(value: &impl Serialize) -> Result<(), RequestError> {
-    serde_json::to_writer(io::stdout().lock(), value).map_err(RequestError::Encode)
+    stage_times::during!(Stage::Reply, || serde_json::to_writer(
+        io::stdout().lock(),
+        value
+    )
+    .map_err(RequestError::Encode))
 }

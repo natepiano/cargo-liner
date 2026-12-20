@@ -31,6 +31,8 @@ use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::InputScope;
 use crate::sites::Catalog;
 use crate::sites::Rule;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 #[derive(Deserialize)]
 pub(crate) struct TicketCoverage {
@@ -91,92 +93,100 @@ impl TicketCoverage {
     }
 
     fn evaluate(&self) -> Result<Value, CoverageError> {
-        let native = Catalog::read_at(&self.global_root, Some(&self.checkout))?;
-        let mut source = FindingSource::open(&self.repo)?;
+        let native = stage_times::during!(Stage::Selection, || Catalog::read_at(
+            &self.global_root,
+            Some(&self.checkout)
+        ))?;
+        let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
         source.read_ledger(&self.ledger, |source, connection| {
-            let synced = ledger_read::read_synced_tip(connection)?;
-            let mut history = ledger_read::historical_pins(connection)?;
-            if let Selection::Decline { cells } = &self.selection {
-                for cell in cells {
-                    history
-                        .entry(rule_snapshot::base_rule(&cell.rule).to_owned())
-                        .or_default()
-                        .extend(cell.members.iter().cloned());
-                }
-            }
-            let pins = RuleSnapshot::from_catalog(&native, &history);
-            let revision = LedgerRevision::read(connection)?;
-            let result = match &self.selection {
-                Selection::Decline { cells } => {
-                    let mut ledger = CoverageLedger::read(connection, &synced)?;
-                    let mut comparison = InputComparison::default();
-                    let mut decisions = Vec::new();
+            stage_times::during!(Stage::Selection, || {
+                let synced = ledger_read::read_synced_tip(connection)?;
+                let mut history = ledger_read::historical_pins(connection)?;
+                if let Selection::Decline { cells } = &self.selection {
                     for cell in cells {
-                        decisions.push(cell.outcome(
-                            &mut ledger,
-                            source,
-                            &pins,
-                            &mut comparison,
-                        )?);
+                        history
+                            .entry(rule_snapshot::base_rule(&cell.rule).to_owned())
+                            .or_default()
+                            .extend(cell.members.iter().cloned());
                     }
-                    json!({"decisions":decisions})
-                },
-                Selection::Coverage {
-                    rule,
-                    member,
-                    cells,
-                } => {
-                    let filter = CoverageFilter {
-                        rule_filter:  rule.clone().map_or(RuleFilter::All, RuleFilter::Named),
-                        crate_filter: member
-                            .clone()
-                            .map_or(CrateFilter::WholeRepository, CrateFilter::Member),
-                        detail:       if *cells {
-                            ReplyDetail::WithCells
-                        } else {
-                            ReplyDetail::CountsOnly
-                        },
-                    };
-                    let rules = RuleInputs {
-                        catalog: CoverageCatalog::from_native(&native),
-                        digest: pins.digest()?,
-                        pins,
-                    };
-                    let reply = filter.reply(
-                        &self.repo,
-                        CoverageLedger::read(connection, &synced)?,
-                        &rules,
-                        &native,
-                        source,
-                    )?;
-                    serde_json::from_slice::<Value>(&reply)?["coverage"].take()
-                },
-                Selection::Repeated { base, cells } => {
-                    let judgments = BaseJudgments {
-                        synced: &synced,
-                        base,
-                        catalog: &native,
-                        pins: &pins,
-                    };
-                    let repeated = judgments.repeated(
-                        connection,
-                        source,
-                        cells.iter().filter(|cell| cell.state == CellState::Stale),
-                    )?;
-                    let indices: Vec<_> = cells
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, cell)| {
-                            cell.state == CellState::Stale
-                                && repeated.contains(&(cell.rule.as_str(), cell.path.as_str()))
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    json!({"repeated":indices})
-                },
-            };
-            Ok(json!({"ledger_revision":revision,"result":result,
+                }
+                let pins = RuleSnapshot::from_catalog(&native, &history);
+                let revision = LedgerRevision::read(connection)?;
+                let result = match &self.selection {
+                    Selection::Decline { cells } => {
+                        let mut ledger = CoverageLedger::read(connection, &synced)?;
+                        let mut comparison = InputComparison::default();
+                        let mut decisions = Vec::new();
+                        for cell in cells {
+                            decisions.push(cell.outcome(
+                                &mut ledger,
+                                source,
+                                &pins,
+                                &mut comparison,
+                            )?);
+                        }
+                        json!({"decisions":decisions})
+                    },
+                    Selection::Coverage {
+                        rule,
+                        member,
+                        cells,
+                    } => {
+                        let filter = CoverageFilter {
+                            rule_filter:  rule.clone().map_or(RuleFilter::All, RuleFilter::Named),
+                            crate_filter: member
+                                .clone()
+                                .map_or(CrateFilter::WholeRepository, CrateFilter::Member),
+                            detail:       if *cells {
+                                ReplyDetail::WithCells
+                            } else {
+                                ReplyDetail::CountsOnly
+                            },
+                        };
+                        let rules = RuleInputs {
+                            catalog: CoverageCatalog::from_native(&native),
+                            digest: pins.digest()?,
+                            pins,
+                        };
+                        let reply = filter.reply(
+                            &self.repo,
+                            CoverageLedger::read(connection, &synced)?,
+                            &rules,
+                            &native,
+                            source,
+                        )?;
+                        stage_times::during!(Stage::Reply, || serde_json::from_slice::<Value>(
+                            &reply
+                        ))?["coverage"]
+                            .take()
+                    },
+                    Selection::Repeated { base, cells } => {
+                        let judgments = BaseJudgments {
+                            synced: &synced,
+                            base,
+                            catalog: &native,
+                            pins: &pins,
+                        };
+                        let repeated = judgments.repeated(
+                            connection,
+                            source,
+                            cells.iter().filter(|cell| cell.state == CellState::Stale),
+                        )?;
+                        let indices: Vec<_> = cells
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, cell)| {
+                                cell.state == CellState::Stale
+                                    && repeated.contains(&(cell.rule.as_str(), cell.path.as_str()))
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        json!({"repeated":indices})
+                    },
+                };
+                Ok(json!({"ledger_revision":revision,"result":result,
                 "rules":native.rules().map(Rule::catalog_entry).collect::<Vec<_>>()}))
+            })
         })
     }
 }
