@@ -57,7 +57,9 @@ pub(super) fn write(
         "waive-held" => held::waive(connection, input),
         "unwaive-held" => held::unwaive(connection, input),
         "withdraw-superseded" | "finding-need" => maintenance::write(connection, action, input),
-        "merge" | "share-checkpoint" | "release-berth" => merge::write(connection, action, input),
+        "build-change" | "merge" | "share-checkpoint" | "release-berth" => {
+            merge::write(connection, action, input)
+        },
         "reserve-id" => reserve_id(connection),
         "prepare-publication" | "finish-publication" | "checkpoint" | "restore-checkpoint" => {
             publication::write(connection, action, input)
