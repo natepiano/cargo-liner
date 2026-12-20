@@ -183,9 +183,12 @@ mod tests {
     use serde_json::json;
 
     use super::AppliedReader;
+    use super::applied_at;
     use crate::applied_tickets::TicketComparison;
     use crate::applied_tickets::TicketRename;
     use crate::finding_source::FindingSource;
+    use crate::ledger_read::FindingEdit;
+    use crate::ledger_read::FindingKind;
     use crate::rename_admission::BindingRename;
     use crate::rename_admission::OwnedRename;
     use crate::rename_admission::PolicyInput;
@@ -199,6 +202,39 @@ mod tests {
         old:  "crates_io_tests",
         new:  "tests",
     };
+
+    #[test]
+    fn unqualified_edits_have_no_qualified_check() -> Result<(), Box<dyn Error>> {
+        let fixture = fixture_tempdir("cargo-style-unqualified-");
+        let repo = fixture.path();
+        let _ = git(repo, &["init", "-q"])?;
+        fs::create_dir(repo.join("src"))?;
+        for (kind, before, after, body) in [
+            (FindingKind::Type, "u32", "u64", "fn work() -> u64 { 1 }\n"),
+            (
+                FindingKind::Rename,
+                "old_name",
+                "new_name",
+                "fn new_name() {}\n",
+            ),
+        ] {
+            fs::write(repo.join("src/lib.rs"), body)?;
+            let _ = git(repo, &["add", "src/lib.rs"])?;
+            let target = commit(repo, MODULE)?;
+            let mut source = FindingSource::open(repo)?;
+            let edit = FindingEdit {
+                kind,
+                before: before.to_owned(),
+                after: after.to_owned(),
+            };
+            let outcome = applied_at(&edit, "src/lib.rs", &target, &mut source)?;
+            assert_eq!(
+                serde_json::to_value(outcome)?,
+                json!({"status":"no_applied_check","kind":edit.kind.as_str()})
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn applied_reader_returns_inline_module_rename_detail() -> Result<(), Box<dyn Error>> {

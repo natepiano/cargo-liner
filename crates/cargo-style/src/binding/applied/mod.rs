@@ -147,8 +147,13 @@ impl BindingProof {
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
+
+    use cargo_berth_test_support::fixture_tempdir;
+
     use super::BindingOutcome;
     use super::BindingProof;
+    use super::BindingScan;
     use super::ComparisonSource;
     use crate::rename_admission::BindingRename;
     use crate::rename_admission::MissingPolicyFlag;
@@ -172,6 +177,40 @@ mod tests {
             &PolicyInput::ErrorOnMissingFlag,
         )?;
         Ok(proof.check(&OwnedRename::from(&RENAME)))
+    }
+
+    #[test]
+    fn resolution_does_not_relax_the_file_name_check() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("strict-rename-");
+        let path = directory.path().join("policy.toml");
+        std::fs::write(&path, "inert_attributes = []\nstd_macros = []\n")?;
+        let policy = PolicyInput::from(path);
+        for header in ["type old = usize;", "fn g() { let fresh = 2; }"] {
+            let source = format!("{header}\nfn f() {{\n let old = 1;\n let _ = old + 1;\n}}\n");
+            let rename = BindingRename {
+                line: 3,
+                text: " let old = 1;",
+                old:  "old",
+                new:  "fresh",
+            };
+            let key = OwnedRename::from(&rename);
+            let scan = BindingScan::read(source.clone())?;
+            assert!(scan.locate(&rename).is_ok());
+            assert!(scan.check_file_names(&rename).is_err());
+            assert!(!scan.proves_local_binding(&rename));
+            let edited = source.replace("let old", "let fresh");
+            let proof = BindingProof::read(
+                ComparisonSource::Text(source),
+                ComparisonSource::Text(edited),
+                &[rename],
+                &policy,
+            )?;
+            assert!(
+                matches!(proof.check(&key), BindingOutcome::Unchecked),
+                "{header}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

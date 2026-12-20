@@ -119,3 +119,66 @@ impl RenamePairs<'_> {
             .map(PairIndex)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Pair;
+    use super::read_pair;
+    use crate::ledger_read::FindingEdit;
+    use crate::ledger_read::FindingKind;
+    use crate::rename_classifiers::RenameIntent;
+
+    #[test]
+    fn binding_pairs_preserve_coordinates_and_require_one_change() {
+        for (before, after, line, text, old, new) in [
+            ("old", "fresh", 7, "line", "old", "fresh"),
+            (
+                "    old: &Thing,",
+                "    fresh: &Thing,",
+                7,
+                "line",
+                "old",
+                "fresh",
+            ),
+            ("(old, old)", "(fresh, fresh)", 7, "line", "old", "fresh"),
+            (
+                "let old = total / count;",
+                "let new = total / count;",
+                0,
+                "",
+                "old",
+                "new",
+            ),
+        ] {
+            let edit = FindingEdit {
+                kind:   FindingKind::Rename,
+                before: before.to_owned(),
+                after:  after.to_owned(),
+            };
+            assert!(
+                matches!(
+                    RenameIntent::read("src/lib.rs", &edit),
+                    RenameIntent::Binding
+                ),
+                "{before}"
+            );
+            assert!(
+                matches!(read_pair("rename",before,after,line,text),Pair::Local(pair) if (pair.line,pair.text,pair.old,pair.new)==(line,text,old,new)),
+                "{before}"
+            );
+        }
+        for (kind, before, after) in [
+            ("type", "old", "fresh"),
+            ("rename", "Parent::old", "Parent::fresh"),
+            ("rename", "r#old", "fresh"),
+            ("rename", "old", "let"),
+            ("rename", "(old, a)", "(fresh, b)"),
+            ("rename", "old", "old + fresh"),
+        ] {
+            assert!(
+                matches!(read_pair(kind, before, after, 7, "line"), Pair::NonLocal),
+                "{before} {after}"
+            );
+        }
+    }
+}
