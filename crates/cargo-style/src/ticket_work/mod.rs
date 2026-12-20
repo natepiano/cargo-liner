@@ -9,6 +9,7 @@ mod migration;
 mod phase;
 mod proofs;
 mod proposals;
+mod setup;
 mod verify;
 
 use std::ffi::OsString;
@@ -72,6 +73,7 @@ enum Request {
     Ranking(Box<Ranking>),
     Recover(Recovery),
     Reopen(Reopen),
+    RepositorySetup,
     RuleChange(Box<RuleChange>),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
@@ -127,7 +129,14 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
     if argument.is_some() {
         return Err(RequestError::Arguments);
     }
-    let request = serde_json::from_reader(io::stdin().lock()).map_err(RequestError::Decode)?;
+    let mut input = io::stdin().lock();
+    let request = Request::deserialize(&mut serde_json::Deserializer::from_reader(&mut input))
+        .map_err(RequestError::Decode)?;
+    if !matches!(request, Request::RepositorySetup) {
+        serde_json::Deserializer::from_reader(&mut input)
+            .end()
+            .map_err(RequestError::Decode)?;
+    }
     match request {
         Request::Candidates(input) => reply(&input.read()?),
         Request::Checkpoint(input) => reply(&input.next()?),
@@ -150,6 +159,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
                 .map_err(|error| RequestError::Ranking(Box::new(error)))?,
         ),
         Request::Recover(input) => reply(&input.plan()),
+        Request::RepositorySetup => setup::serve(),
         Request::RuleEvaluation(input) => reply(&input.evaluate()),
         Request::RuleChange(input) => reply(&input.plan()),
         Request::RuleCatalog(input) => reply(&input.read()),

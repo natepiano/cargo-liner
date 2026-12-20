@@ -7,6 +7,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::outside_reads;
+use crate::outside_reads::Links;
+use crate::outside_reads::PathKind;
+
+fn exists(path: &Path) -> bool { outside_reads::path_kind(path, Links::Follow) != PathKind::Absent }
+
 #[derive(Deserialize)]
 pub(super) struct RuleChange {
     directory: String,
@@ -63,7 +69,7 @@ impl RuleChange {
     }
     pub(super) fn plan(&self) -> Value {
         let directory = Path::new(&self.directory);
-        let old = if directory.join(&self.name).exists() {
+        let old = if exists(&directory.join(&self.name)) {
             self.name.clone()
         } else {
             suffix(&self.name)
@@ -77,10 +83,10 @@ impl RuleChange {
             Change::Rename(name) => {
                 let new = suffix(name);
                 let target = directory.join(&new);
-                if source.exists() && target.exists() {
+                if exists(&source) && exists(&target) {
                     return json!({"refusal":format!("Target style file already exists: {new}")});
                 }
-                if !source.exists() && !target.is_file() {
+                if !exists(&source) && !outside_reads::is_file(&target) {
                     return json!({"refusal":format!("Source style file not found: {old}")});
                 }
                 let from = stem(&old);
@@ -98,7 +104,7 @@ impl RuleChange {
                         links.insert(output, updated);
                     }
                 }
-                json!({"new":new,"move":source.exists(),"replacement":format!("rust/{new}")})
+                json!({"new":new,"move":exists(&source),"replacement":format!("rust/{new}")})
             },
             Change::Delete => {
                 let name = stem(&old);
