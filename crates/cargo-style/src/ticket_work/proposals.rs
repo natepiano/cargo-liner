@@ -383,6 +383,7 @@ enum AppliedProof {
 
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(super) enum ReopenAction {
     Check,
     Refuse,
@@ -512,6 +513,124 @@ impl Decisions {
                 .into_iter()
                 .map(|issue| issue.path.as_str())
                 .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppliedProof;
+    use super::PersonVerdict;
+    use super::ReopenAction;
+    use super::ReopenFinding;
+
+    #[test]
+    fn reopen_actions_respect_person_verdicts_and_decision_ownership() {
+        for (state, decision, settled, rename, verdict, proof, expected) in [
+            (
+                "built",
+                true,
+                false,
+                true,
+                PersonVerdict::CheckOnly,
+                AppliedProof::Pending,
+                ReopenAction::Check,
+            ),
+            (
+                "built",
+                true,
+                false,
+                true,
+                PersonVerdict::Applied,
+                AppliedProof::NotApplied,
+                ReopenAction::Refuse,
+            ),
+            (
+                "built",
+                true,
+                false,
+                true,
+                PersonVerdict::NotApplied,
+                AppliedProof::Pending,
+                ReopenAction::FileAgain,
+            ),
+            (
+                "built",
+                true,
+                false,
+                true,
+                PersonVerdict::Applied,
+                AppliedProof::Other,
+                ReopenAction::RecordApplied,
+            ),
+            (
+                "built",
+                true,
+                false,
+                true,
+                PersonVerdict::CheckOnly,
+                AppliedProof::Unchecked,
+                ReopenAction::UncheckedRename,
+            ),
+            (
+                "built",
+                true,
+                false,
+                false,
+                PersonVerdict::CheckOnly,
+                AppliedProof::Unchecked,
+                ReopenAction::UnjudgedRestructure,
+            ),
+            (
+                "built",
+                true,
+                true,
+                true,
+                PersonVerdict::CheckOnly,
+                AppliedProof::Pending,
+                ReopenAction::Keep,
+            ),
+            (
+                "filed",
+                true,
+                false,
+                true,
+                PersonVerdict::CheckOnly,
+                AppliedProof::Pending,
+                ReopenAction::Keep,
+            ),
+            (
+                "filed",
+                false,
+                false,
+                true,
+                PersonVerdict::CheckOnly,
+                AppliedProof::Pending,
+                ReopenAction::Check,
+            ),
+            (
+                "filed",
+                false,
+                false,
+                true,
+                PersonVerdict::CheckOnly,
+                AppliedProof::NotApplied,
+                ReopenAction::FileAgain,
+            ),
+        ] {
+            let finding = ReopenFinding {
+                id: String::from("site"),
+                state: state.into(),
+                rename,
+                settled,
+                verdict,
+                proof,
+            };
+            assert_eq!(
+                finding.action(decision),
+                expected,
+                "{state} decision={decision} settled={settled}"
+            );
         }
     }
 }
