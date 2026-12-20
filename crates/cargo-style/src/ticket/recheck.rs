@@ -9,17 +9,17 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::bulk;
+use super::reads;
 use super::reads::LedgerChanged;
 use crate::finding::FindingRequest;
 use crate::finding_source::FindingSource;
-use crate::ledger_read::LedgerRevision;
 
 pub(super) fn merged(
     db: &Connection,
     repo: &Path,
     policy: Option<&Path>,
 ) -> Result<Value, Box<dyn Error>> {
-    let revision = json!(LedgerRevision::read(db)?);
+    let revision = reads::revision(db)?;
     let mut statement = db.prepare(
         "SELECT h.finding_id,t.checkpoint FROM held_findings h
         JOIN tickets t ON t.id=h.build_ticket
@@ -34,7 +34,7 @@ pub(super) fn merged(
     if !batches.is_empty() {
         let mut source = FindingSource::open(repo)?;
         for (commit, ids) in batches {
-            for row in proofs(&mut source, db, policy, &revision, commit, ids)? {
+            for row in proofs(&mut source, db, policy, revision, commit, ids)? {
                 let id = row["id"]
                     .as_str()
                     .ok_or("missing finding identity")?
@@ -66,7 +66,7 @@ pub(super) fn proofs(
     source: &mut FindingSource<'_>,
     db: &Connection,
     policy: Option<&Path>,
-    revision: &Value,
+    revision: u64,
     commit: String,
     ids: Vec<String>,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
@@ -77,7 +77,7 @@ pub(super) fn proofs(
         policy.map(Path::to_owned),
         Some(commit),
     )?)?;
-    checked_findings(reply, revision)
+    checked_findings(reply, &json!({"revision":revision}))
 }
 
 fn checked_findings(mut reply: Value, revision: &Value) -> Result<Vec<Value>, Box<dyn Error>> {

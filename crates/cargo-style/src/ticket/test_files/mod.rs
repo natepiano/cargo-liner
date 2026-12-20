@@ -17,10 +17,10 @@ use sha2::Sha256;
 use self::destinations::Destination;
 use super::fold;
 use super::fold::Member;
+use super::reads;
 use crate::facts;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
-use crate::ledger_read::LedgerRevision;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -59,7 +59,7 @@ pub(super) fn fold(
 ) -> Result<Value, Box<dyn Error>> {
     let members = fold::members(db, id)?;
     let mut reply = from_members(repo, members, |identity| fold::available(db, identity))?;
-    reply["revision"] = json!(LedgerRevision::read(db)?);
+    reply["revision"] = json!(reads::revision(db)?);
     Ok(reply)
 }
 
@@ -240,6 +240,6 @@ pub(super) fn unfold(db: &Connection) -> Result<Value, Box<dyn Error>> {
         })
         .collect::<Vec<_>>();
     Ok(
-        json!({"revision":LedgerRevision::read(db)?,"rules":rules,"restored":restored,"withdrawn":withdrawn}),
+        json!({"revision":reads::revision(db)?,"rules":rules,"restored":restored,"withdrawn":withdrawn}),
     )
 }

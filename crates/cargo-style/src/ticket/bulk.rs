@@ -15,13 +15,13 @@ use serde_json::json;
 
 use super::edits::Disposition;
 use super::merge;
+use super::reads;
 use super::reads::LedgerChanged;
 use super::yields;
 use crate::binding::NameChangePolicy;
 use crate::binding::SingleNameChange;
 use crate::finding::FindingRequest;
 use crate::finding_source::FindingSource;
-use crate::ledger_read::LedgerRevision;
 use crate::outside_reads;
 use crate::queue::proposal_header::ProposalHeader;
 use crate::rule_snapshot;
@@ -45,7 +45,7 @@ pub(super) fn share(db: &Connection, mut ids: Vec<String>) -> Result<Value, Box<
         )?,
     };
     Ok(
-        json!({"revision":LedgerRevision::read(db)?,"members":ids,"status":if matching{"matching"}else{"ready"}}),
+        json!({"revision":reads::revision(db)?,"members":ids,"status":if matching{"matching"}else{"ready"}}),
     )
 }
 
@@ -199,7 +199,7 @@ impl Release {
                 self.policy,
                 Some("HEAD".into()),
             )?)?;
-            if proof["observed"]["ledger_revision"] != json!(ticket.revision) {
+            if proof["observed"]["ledger_revision"] != json!({"revision":ticket.revision}) {
                 return Err(LedgerChanged("bulk release").into());
             }
             let mut answers = proof["findings"]

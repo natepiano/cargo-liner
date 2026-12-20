@@ -14,10 +14,10 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::bulk;
+use super::reads;
 use super::recheck;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
-use crate::ledger_read::LedgerRevision;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -45,7 +45,7 @@ pub(super) fn read(
     repo: &Path,
     decision: Decision,
 ) -> Result<Value, Box<dyn Error>> {
-    let revision = json!(LedgerRevision::read(db)?);
+    let revision = reads::revision(db)?;
     let mut effects = Vec::new();
     match decision {
         Decision::MarkBuilt { id, policy } => {
@@ -55,11 +55,11 @@ pub(super) fn read(
                     &mut FindingSource::open(repo)?,
                     db,
                     policy.as_deref(),
-                    &revision,
+                    revision,
                     checkpoint,
                     vec![id],
                 )?;
-                return results(&revision, &rows, &format!("{ticket} checkpoint"), Some(""));
+                return results(revision, &rows, &format!("{ticket} checkpoint"), Some(""));
             }
         },
         Decision::MarkUnbuilt { names, by } => {
@@ -88,12 +88,12 @@ pub(super) fn read(
                     &mut source,
                     db,
                     policy.as_deref(),
-                    &revision,
+                    revision,
                     commit.clone(),
                     ids,
                 )?
             };
-            let mut reply = results(&revision, &rows, &merge, by.as_deref())?;
+            let mut reply = results(revision, &rows, &merge, by.as_deref())?;
             if let Some(reason) = refusal
                 && reply.get("refusal").is_none()
             {
@@ -120,7 +120,7 @@ pub(super) fn read(
 }
 
 fn results(
-    revision: &Value,
+    revision: u64,
     rows: &[Value],
     target: &str,
     by: Option<&str>,

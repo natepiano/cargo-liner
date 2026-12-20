@@ -105,6 +105,13 @@ enum Request {
     },
 }
 
+pub(super) fn revision(db: &Connection) -> Result<u64, Box<dyn Error>> {
+    match LedgerRevision::read(db)? {
+        LedgerRevision::Revision(number) => Ok(number),
+        LedgerRevision::Absent => Err("the ledger has no revision".into()),
+    }
+}
+
 pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
     Ok(serde_json::from_str::<Value>(input)?
         .get("operation")
@@ -192,7 +199,7 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
         },
         ("checkpoint", Request::ShareCheckpoint { ids }) => bulk::share(&tx, ids)?,
         ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
-            json!({"revision":LedgerRevision::read(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
+            json!({"revision":revision(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
         },
         ("checkpoint", Request::BulkRelease(request)) => request.read(&tx, repo, false)?,
         ("checkpoint", Request::TicketRefuse(request)) => {
