@@ -104,7 +104,8 @@ impl StoredTicket {
         &self,
         connection: &Connection,
     ) -> Result<Vec<String>, LedgerReadFailure> {
-        Ok(peers::checkpoints(connection, &self.id)?)
+        let mut statement = connection.prepare_cached(peers::CHECKPOINTS)?;
+        Ok(peers::checkpoints(&mut statement, &self.id)?)
     }
 
     fn read(connection: &Connection, row: &Row<'_>) -> Result<Self, LedgerReadFailure> {

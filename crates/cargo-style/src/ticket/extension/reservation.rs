@@ -9,6 +9,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::paths::OpenTicketReservations;
+use super::peers;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
 
@@ -156,7 +157,8 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         "decide-reservation-peers" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
-            Ok(json!(super::peers::checkpoints(db, &id)?))
+            let mut statement = db.prepare(peers::CHECKPOINTS)?;
+            Ok(json!(peers::checkpoints(&mut statement, &id)?))
         },
         "decide-reservation-commits" => {
             let [base, checkpoint]: [String; 2] = serde_json::from_str(request)?;
