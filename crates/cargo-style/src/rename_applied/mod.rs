@@ -76,3 +76,6 @@ fn read_source<'a>(
             source,
         })
 }
+
+#[cfg(test)]
+mod qualified_tests;

@@ -6,12 +6,16 @@ use cargo_berth_test_support::fixture_tempdir;
 use serde_json::Value;
 
 use super::AppliedCompanions;
+use super::BindingOutcome;
+use super::BindingProof;
 use super::BindingScan;
+use super::ComparisonSource;
 use super::CurrentAdmission;
 use super::Declaration;
 use super::PresenceRefusal;
 use super::alignment;
 use crate::rename_admission::BindingRename;
+use crate::rename_admission::OwnedRename;
 use crate::rename_admission::PolicyInput;
 use crate::rename_admission::RenameAdmission;
 use crate::rename_admission::RenameRefusal;
@@ -380,5 +384,50 @@ fn unresolved_outer_names_report_their_origin() -> TestResult<()> {
         assert_eq!(result["status"], "unproved", "{source}: {result}");
         assert_eq!(result["reason"], reason);
     }
+    Ok(())
+}
+
+#[test]
+fn shared_proof_reports_the_visible_outer_binding() -> TestResult<()> {
+    let source = "fn label(checkout_info: usize) -> usize {\n    map(|g| g + 1)\n}\n";
+    let directory = fixture_tempdir("shared-proof-");
+    let path = directory.path().join("policy.toml");
+    std::fs::write(&path, "inert_attributes = []\nstd_macros = []\n")?;
+    let policy = PolicyInput::from(path);
+    for new in ["checkout_info", "entry"] {
+        let rename = BindingRename {
+            line: 2,
+            text: "    map(|g| g + 1)",
+            old: "g",
+            new,
+        };
+        let key = OwnedRename::from(&rename);
+        let edited = if new == "entry" {
+            source.replace("|g| g", "|entry| entry")
+        } else {
+            source.to_owned()
+        };
+        let proof = BindingProof::read(
+            ComparisonSource::Text(source.to_owned()),
+            ComparisonSource::Text(edited),
+            &[rename],
+            &policy,
+        )?;
+        let outcome = proof.check(&key);
+        if new == "entry" {
+            assert!(matches!(outcome, BindingOutcome::Applied));
+        } else {
+            let BindingOutcome::Blocked(binding) = outcome else {
+                return Err("missing outer binding".into());
+            };
+            let result = serde_json::to_value(RenameAdmission::Blocked(binding))?;
+            assert_eq!(result["name"], "checkout_info");
+            assert_eq!(result["line"], 1);
+            assert_eq!(result["text"], "fn label(checkout_info: usize) -> usize {");
+            assert_eq!(result, local(source, 2)?);
+        }
+    }
+    let nested = "fn outer(checkout_info: usize) {\n    fn inner(g: usize) -> usize { g }\n}\n";
+    assert_eq!(local(nested, 2)?["status"], "admitted");
     Ok(())
 }
