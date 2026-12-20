@@ -169,3 +169,130 @@ fn trait_methods_belong_to_the_trait() {
         check("Shape", "size", "area", "src/shape.rs", source, expected);
     }
 }
+
+#[test]
+fn impl_paths_must_agree_with_the_parent() {
+    let paths = "impl a::Kind { fn new_fn() {} }\nimpl b::Kind { fn other() {} }\n";
+    for (source, expected) in [
+        (paths, Status::Uncertain),
+        (&paths.replace("b::Kind", "a::Kind"), Status::Applied),
+    ] {
+        check(
+            "a::Kind",
+            "old_fn",
+            "new_fn",
+            "src/lib.rs",
+            source,
+            expected,
+        );
+    }
+    for (source, expected) in [
+        (
+            "mod a { pub enum Kind { Gone } }\nimpl crate::b::Kind { pub const New: u8 = 0; }\n",
+            Status::Uncertain,
+        ),
+        (
+            "mod a { pub enum Kind { Gone } impl Kind { pub const Old: u8 = 0; } }\n",
+            Status::Unchanged,
+        ),
+    ] {
+        check("a::Kind", "Old", "New", "src/lib.rs", source, expected);
+    }
+    let modules = "mod a;\nmod b { pub enum Kind { New } }\n";
+    for (owner, expected) in [("a::Kind", Status::Uncertain), ("b::Kind", Status::Applied)] {
+        check(owner, "Old", "New", "src/lib.rs", modules, expected);
+    }
+}
+
+#[test]
+fn accessors_and_higher_ranked_bounds_keep_the_old_name() {
+    check(
+        "Config",
+        "name",
+        "label",
+        "src/config.rs",
+        "struct Config { name: String }\nimpl Config { fn name(&self) -> &str { &self.name } }\n",
+        Status::Unchanged,
+    );
+    for source in [
+        "impl<F> Parser<F> where F: for<'a> Fn(&'a u8) { fn old(&self) {} }\n",
+        "impl Parser<Box<dyn for<'a> Fn(&'a u8)>> { fn old() {} }\n",
+    ] {
+        check(
+            "Parser",
+            "old",
+            "new",
+            "src/parser.rs",
+            source,
+            Status::Unchanged,
+        );
+    }
+}
+
+#[test]
+fn generated_names_require_known_derives() {
+    for (source, expected) in [
+        (
+            "pub struct Config { width: u32 }\nimpl Config { paste::paste! { pub fn [<get_ width>](&self) -> u32 { self.width } } }\n",
+            Status::Uncertain,
+        ),
+        (
+            "#[derive(Getters)]\n#[getset(get = \"pub with_prefix\")]\npub struct Config { width: u32 }\n",
+            Status::Uncertain,
+        ),
+        (
+            "pub struct Config { width: u32 }\nimpl Config { include!(\"legacy.rs\"); }\n",
+            Status::Uncertain,
+        ),
+        (
+            "#[derive(Clone, Debug)]\npub struct Config { width: u32 }\n",
+            Status::Applied,
+        ),
+    ] {
+        check(
+            "Config",
+            "get_width",
+            "width",
+            "src/config.rs",
+            source,
+            expected,
+        );
+    }
+}
+
+#[test]
+fn old_names_outside_known_declarations_prevent_proof() {
+    for form in [
+        "pub use self::new_fn as old_fn;",
+        "pub use crate::legacy::old_fn;",
+        "extern crate old_fn;",
+        "macro_rules! old_fn { () => {} }",
+    ] {
+        let source = format!("pub fn new_fn() {{}}\n{form}\n");
+        check(
+            "paths",
+            "old_fn",
+            "new_fn",
+            "src/paths.rs",
+            &source,
+            Status::Uncertain,
+        );
+    }
+    for (owner, source) in [
+        ("Config", "pub struct Config { new: u8, r#old: u8 }\n"),
+        (
+            "Parser",
+            "pub struct Parser;\ntype P = Parser;\nimpl Parser { fn new() {} }\nimpl P { fn old() {} }\n",
+        ),
+        (
+            "Shape",
+            "pub trait Shape { fn new(&self); }\nimpl dyn Shape { pub fn old(&self) {} }\n",
+        ),
+        (
+            "Config",
+            "macro_rules! cfg { ($f:ident) => { pub struct Config { new: u8, $f: u8 } } }\ncfg!(old);\n",
+        ),
+    ] {
+        check(owner, "old", "new", "src/lib.rs", source, Status::Uncertain);
+    }
+}
