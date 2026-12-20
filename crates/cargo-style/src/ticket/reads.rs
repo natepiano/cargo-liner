@@ -23,12 +23,14 @@ use crate::ledger_read;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
+use crate::next::TicketFollow;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Follow(TicketFollow),
     FilesNaming {
         commit:     String,
         names:      Vec<String>,
@@ -75,6 +77,12 @@ pub(super) fn read(
     input: &str,
 ) -> Result<Value, Box<dyn Error>> {
     let request = serde_json::from_str(input)?;
+    if let Request::Follow(follow) = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return follow.read(repo, ledger);
+    }
     if let Request::RenameProofs {
         ids,
         policy,
