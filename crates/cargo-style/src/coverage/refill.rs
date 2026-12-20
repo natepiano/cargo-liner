@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::lines;
 use super::store::WriteError;
 
 pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
@@ -35,6 +36,15 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                     |row| row.get::<_, String>(0)
                 )
                 .optional()?
+            ))
+        },
+        "lookup-lengths" => {
+            let [texts]: [Vec<String>; 1] = serde_json::from_str(request)?;
+            Ok(json!(
+                texts
+                    .iter()
+                    .map(|text| lines::line_count(&text.chars().collect::<Vec<_>>()))
+                    .collect::<Vec<_>>()
             ))
         },
         "lookup-counts" => {

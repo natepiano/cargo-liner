@@ -25,6 +25,8 @@ mod coverage;
 mod findings;
 mod record;
 mod judgment;
+#[path = "../../facts/lines.rs"]
+mod lines;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../merge.rs"]
@@ -46,6 +48,8 @@ mod status;
 #[path = "../store.rs"]
 mod store;
 mod sync;
+#[path = "../../line_boundaries.rs"]
+mod unicode_tables;
 
 use std::ffi::c_char;
 use std::ffi::c_int;
