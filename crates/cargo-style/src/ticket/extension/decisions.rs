@@ -17,6 +17,7 @@ use super::store::WriteError;
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Decision {
+    Coverage(super::coverage::Request),
     History(String, String),
     Surviving {
         rows:        Vec<(Verdict, String)>,
@@ -36,6 +37,7 @@ enum Decision {
 
 pub(super) fn read(db: &Connection, request: &str) -> Result<Value, WriteError> {
     match serde_json::from_str(request)? {
+        Decision::Coverage(request) => request.read(db),
         Decision::History(rule, path) => {
             let mut query = db.prepare_cached(r#"SELECT rule_blob,input_fingerprint,"commit",verdict,input_scope,declared_scope,read_files,ticket
                 FROM active_judgments WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC"#)?;

@@ -48,8 +48,8 @@ struct Lint {
     tool:        String,
     config:      String,
     passed:      bool,
-    diagnostics: String,
-    pins:        String,
+    diagnostics: std::collections::BTreeMap<String, i64>,
+    pins:        std::collections::BTreeMap<String, String>,
 }
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
@@ -70,7 +70,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
                  ON CONFLICT(tree,tool,scope,config_hash) DO UPDATE SET tip=excluded.tip,
                  passed=excluded.passed,diagnostics_json=excluded.diagnostics_json,
                  rule_blobs_json=excluded.rule_blobs_json",
-                params![row.tip, row.tree, row.tool, row.config, row.passed, row.diagnostics, row.pins],
+                params![row.tip, row.tree, row.tool, row.config, row.passed, super::facts::spaced_python_json(&row.diagnostics)?, super::facts::spaced_python_json(&row.pins)?],
             )?;
         },
         _ => return Err(WriteError::Refused("unknown candidate operation".into())),
