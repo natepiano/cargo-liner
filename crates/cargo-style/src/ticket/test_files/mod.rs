@@ -9,13 +9,14 @@ use std::path::Path;
 
 use regex::Regex;
 use rusqlite::Connection;
-use rusqlite::OptionalExtension as _;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest as _;
 use sha2::Sha256;
 
 use self::destinations::Destination;
+use super::fold;
+use super::fold::Member;
 use crate::facts;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -24,14 +25,6 @@ use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::sites::Catalog;
-
-struct Member {
-    id:          String,
-    description: String,
-    filed:       bool,
-    pin:         String,
-    anchor:      String,
-}
 
 fn lead(members: &[Member]) -> Option<&Member> {
     members
@@ -64,34 +57,34 @@ pub(super) fn fold(
     repo: &Path,
     id: Option<&str>,
 ) -> Result<Value, Box<dyn Error>> {
+    let members = fold::members(db, id)?;
+    let mut reply = from_members(repo, members, |identity| fold::available(db, identity))?;
+    reply["revision"] = json!(LedgerRevision::read(db)?);
+    Ok(reply)
+}
+
+pub(super) fn from_members(
+    repo: &Path,
+    rows: Vec<Member>,
+    available: impl Fn(&str) -> rusqlite::Result<bool>,
+) -> Result<Value, Box<dyn Error>> {
     let catalog = Catalog::read(repo)?;
-    let mut statement=db.prepare("SELECT rule,path,finding_id,text||char(10)||after,state,rule_blob,anchor_commit
-        FROM held_findings WHERE state IN ('unfiled','filed') AND build_ticket='' AND path LIKE '%_tests.rs'
-        AND (?1 IS NULL OR (rule,path) IN (SELECT rule,path FROM held_findings WHERE finding_id=?1 AND build_ticket='' AND substr(path,-9)='_tests.rs'))
-        ORDER BY created_at,finding_id")?;
-    let mut rows = statement.query([id])?;
     let mut order = Vec::new();
     let mut groups = HashMap::<_, Vec<Member>>::new();
-    while let Some(row) = rows.next()? {
-        let rule: String = row.get(0)?;
+    for member in rows {
+        let rule = &member.rule;
         if !catalog
-            .rule(rule_snapshot::base_rule(&rule))
+            .rule(rule_snapshot::base_rule(rule))
             .is_ok_and(|entry| entry.policy.family == RuleFamily::Known(Family::Modules))
         {
             continue;
         }
-        let key = (rule, row.get::<_, String>(1)?);
+        let key = (rule.clone(), member.path.clone());
         let group = groups.entry(key.clone()).or_insert_with(|| {
             order.push(key);
             Vec::new()
         });
-        group.push(Member {
-            id:          row.get(2)?,
-            description: row.get(3)?,
-            filed:       row.get::<_, String>(4)? == "filed",
-            pin:         row.get(5)?,
-            anchor:      row.get(6)?,
-        });
+        group.push(member);
     }
     let files = file_names()?;
     let mut source = FindingSource::open(repo)?;
@@ -120,12 +113,20 @@ pub(super) fn fold(
             } else {
                 first.anchor.clone()
             };
-            if let Some(plan) = plan(db, &rule, &path, destination, &anchor, first, &members)? {
+            if let Some(plan) = plan(
+                &available,
+                &rule,
+                &path,
+                destination,
+                &anchor,
+                first,
+                &members,
+            )? {
                 folds.push(plan);
             }
         }
     }
-    Ok(json!({"revision":LedgerRevision::read(db)?,"folds":folds}))
+    Ok(json!({"folds":folds}))
 }
 
 fn resolve(source: &mut FindingSource<'_>, anchor: &str) -> Result<String, Box<dyn Error>> {
@@ -137,7 +138,7 @@ fn resolve(source: &mut FindingSource<'_>, anchor: &str) -> Result<String, Box<d
 }
 
 fn plan(
-    db: &Connection,
+    available: impl Fn(&str) -> rusqlite::Result<bool>,
     rule: &str,
     path: &str,
     destination: &Destination,
@@ -160,16 +161,7 @@ fn plan(
     ])?;
     let digest = Sha256::digest(facts::python_ascii_json(&fields)?);
     let identity = facts::hexadecimal(&digest[..8]);
-    let state: Option<String> = db
-        .query_row(
-            "SELECT state FROM held_findings WHERE finding_id=?",
-            [&identity],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if state.is_some_and(|value| !matches!(value.as_str(), "unfiled" | "filed"))
-        || members.len() == 1 && first.id == identity
-    {
+    if !available(&identity)? || members.len() == 1 && first.id == identity {
         return Ok(None);
     }
     let text = format!("Move the whole file {path} into the inline {module} module in {owner}.");

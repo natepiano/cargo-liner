@@ -10,6 +10,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use rusqlite::Connection;
+use rusqlite::OptionalExtension as _;
 
 use crate::finding_source::CommitResolution;
 use crate::finding_source::EntryKind;
@@ -27,11 +28,11 @@ use crate::tokenizer;
 use crate::tokenizer::TokenKind;
 use crate::word_syntax;
 
-struct Finding {
-    id:    String,
-    path:  String,
-    kind:  FindingKind,
-    after: String,
+pub(super) struct Finding {
+    pub(super) id:   String,
+    pub(super) path: String,
+    kind:            FindingKind,
+    after:           String,
 }
 
 struct Snapshot<'a> {
@@ -48,6 +49,15 @@ pub(super) fn read(
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let freed = findings(db, freed)?;
     let kept = findings(db, kept)?;
+    reasons(repo, commit, &freed, &kept)
+}
+
+pub(super) fn reasons(
+    repo: &Path,
+    commit: &str,
+    freed: &[Finding],
+    kept: &[Finding],
+) -> Result<Vec<String>, Box<dyn Error>> {
     let mut source = FindingSource::open(repo)?;
     let CommitResolution::Resolved(commit) = source.resolve_commit(commit)?.clone() else {
         return Err(format!("cannot resolve commit {commit}").into());
@@ -67,22 +77,25 @@ pub(super) fn read(
         }
     }
     let snapshot = Snapshot { tip: &tip, files };
-    Ok(snapshot.couplings(&freed, &kept))
+    Ok(snapshot.couplings(freed, kept))
 }
 
-fn findings(db: &Connection, ids: &[String]) -> rusqlite::Result<Vec<Finding>> {
+pub(super) fn findings(db: &Connection, ids: &[String]) -> Result<Vec<Finding>, Box<dyn Error>> {
     let mut query =
         db.prepare("SELECT path,kind,after FROM main.held_findings WHERE finding_id=?")?;
     ids.iter()
         .map(|id| {
-            query.query_row([id], |row| {
-                Ok(Finding {
-                    id:    id.clone(),
-                    path:  row.get(0)?,
-                    kind:  row.get::<_, String>(1)?.into(),
-                    after: row.get(2)?,
+            query
+                .query_row([id], |row| {
+                    Ok(Finding {
+                        id:    id.clone(),
+                        path:  row.get(0)?,
+                        kind:  row.get::<_, String>(1)?.into(),
+                        after: row.get(2)?,
+                    })
                 })
-            })
+                .optional()?
+                .ok_or_else(|| format!("unknown held finding {id}").into())
         })
         .collect()
 }

@@ -415,7 +415,7 @@ impl PipelineFootprint {
     }
 }
 
-fn overlap(
+pub(crate) fn overlap(
     waiting: &HashSet<String>,
     selected: &HashSet<String>,
     crates: &[String],
