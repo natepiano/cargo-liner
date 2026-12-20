@@ -8,6 +8,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::RequestError;
+use super::proofs::Extraction;
+use super::proofs::MechanicalEvidence;
+use super::proofs::RenameRequest;
+use super::proofs::RenameResults;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::source_lines::LineMapping;
@@ -29,17 +33,23 @@ pub(super) enum GateInput {
         #[serde(default)]
         documentation: Vec<ApprovedAnchor>,
     },
+    Renames(RenameRequest),
     Proposal {
-        repo:       PathBuf,
-        allowed:    BTreeSet<String>,
-        widened:    BTreeSet<String>,
-        mechanical: BTreeSet<String>,
-        references: BTreeSet<String>,
-        moves:      Vec<(String, String)>,
+        repo:        PathBuf,
+        allowed:     BTreeSet<String>,
+        widened:     BTreeSet<String>,
+        #[serde(default)]
+        mechanical:  BTreeSet<String>,
+        #[serde(default)]
+        evidence:    MechanicalEvidence,
+        #[serde(default)]
+        extractions: Vec<Extraction>,
+        references:  BTreeSet<String>,
+        moves:       Vec<(String, String)>,
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 #[serde(tag = "next", rename_all = "snake_case")]
 pub(super) enum GatePlan {
     Review {
@@ -49,14 +59,18 @@ pub(super) enum GatePlan {
         base:  String,
         sites: Vec<DocumentationSite>,
     },
+    RenameProofs(RenameResults),
     CheckRenames {
-        changed: BTreeSet<String>,
+        extracted:  BTreeSet<String>,
+        mechanical: BTreeSet<String>,
+        changed:    BTreeSet<String>,
     },
 }
 
 impl GateInput {
     pub(super) fn plan(&self) -> Result<GatePlan, RequestError> {
         match self {
+            Self::Renames(request) => Ok(GatePlan::RenameProofs(request.prove()?)),
             Self::Coverage {
                 repo,
                 recorded_base,
@@ -85,10 +99,14 @@ impl GateInput {
                 allowed,
                 widened,
                 mechanical,
+                evidence,
+                extractions,
                 references,
                 moves,
             } => {
                 let paths = ChangedPaths::read(repo)?;
+                let mut mechanical = mechanical.clone();
+                mechanical.extend(evidence.explained().into_iter().map(str::to_owned));
                 let refused: Vec<_> = paths
                     .changed
                     .iter()
@@ -101,7 +119,19 @@ impl GateInput {
                     .map(|path| outside_refusal(path, moves))
                     .collect();
                 if refused.is_empty() {
+                    let edits = paths
+                        .changed
+                        .iter()
+                        .filter(|path| allowed.contains(*path) || widened.contains(*path))
+                        .cloned()
+                        .collect();
+                    let extracted = extractions
+                        .iter()
+                        .filter_map(|candidate| candidate.proved(repo, moves, &edits))
+                        .collect();
                     return Ok(GatePlan::CheckRenames {
+                        extracted,
+                        mechanical,
                         changed: paths.changed,
                     });
                 }

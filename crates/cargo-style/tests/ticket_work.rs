@@ -566,3 +566,55 @@ fn coverage_maps_only_unchanged_documentation_lines() -> TestResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn proposal_requires_new_copies_of_every_extracted_item_and_eligible_mechanical_edits()
+-> TestResult<()> {
+    let directory = fixture_tempdir("cargo-style-proposal-");
+    let repo = directory.path();
+    git(repo, &["init", "-q"])?;
+    fs::write(repo.join("target.rs"), "fn item() {}")?;
+    fs::write(repo.join("moved.rs"), "mod child;")?;
+    let item = json!(["fn", "item", "(", ")", "{", "}"]);
+    let mut request = json!({
+        "operation":"gate_plan","origin":"proposal","repo":repo,
+        "allowed":["target.rs"],"widened":[],"references":[],"moves":[["old.rs","new.rs"]],
+        "extractions":[{"old":"old.rs","imports":[["library","item"]],"original":[item],
+            "targets":[{"path":"target.rs","library":"library","name":"item","before":[],"after":[item]}]}],
+        "evidence":{"rules":["module"],"classes":[{"proof":"item_move","rules":["module"]}],
+                    "changes":[{"kind":"item_move","path":"moved.rs","before_spans":0,"after_spans":1}]}
+    });
+    let plan = ticket_work(&request)?;
+    assert_eq!(plan["mechanical"], json!(["moved.rs"]));
+    assert_eq!(plan["extracted"], json!(["old.rs"]));
+    request["extractions"][0]["targets"][0]["before"] = json!([item]);
+    assert_eq!(ticket_work(&request)?["extracted"], json!([]));
+    request["evidence"]["rules"] = json!(["unrelated"]);
+    assert_eq!(ticket_work(&request)?["next"], "review");
+    Ok(())
+}
+
+#[test]
+fn mechanical_proofs_exclude_unread_crates_and_partial_binding_edits() -> TestResult<()> {
+    let directory = fixture_tempdir("cargo-style-mechanical-");
+    let repo = directory.path();
+    git(repo, &["init", "-q"])?;
+    let request = json!({
+        "operation":"gate_plan","origin":"proposal","repo":repo,
+        "allowed":[],"widened":[],"references":[],"moves":[],
+        "evidence":{"rules":["names","tests"],"classes":[
+            {"proof":"binding_rename","rules":["names"]},{"proof":"lint_removal","rules":["tests"]}],
+            "changes":[
+                {"kind":"binding_rename","path":"ok.rs","explained":true,"applied":1},
+                {"kind":"binding_rename","path":"extra.rs","explained":false,"applied":1},
+                {"kind":"binding_rename","path":"none.rs","explained":true,"applied":0},
+                {"kind":"lint_removal","path":"tests.rs","unread_crate":false,"stale_only":true},
+                {"kind":"lint_removal","path":"macro.rs","unread_crate":true,"stale_only":true}
+            ]}
+    });
+    assert_eq!(
+        ticket_work(&request)?["mechanical"],
+        json!(["ok.rs", "tests.rs"])
+    );
+    Ok(())
+}

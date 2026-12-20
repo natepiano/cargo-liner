@@ -5,6 +5,7 @@ mod dispatch;
 mod formatting;
 mod gate;
 mod phase;
+mod proofs;
 mod verify;
 
 use std::ffi::OsString;
@@ -34,7 +35,7 @@ enum Request {
     Checkpoint(Checkpoint),
     Dispatch(Dispatch),
     Format(FormatCheck),
-    GatePlan(GateInput),
+    GatePlan(Box<GateInput>),
     Phase(Box<Phase>),
     Recover(Recovery),
     VerifyPlan(VerifyInput),
@@ -45,6 +46,14 @@ enum Request {
 enum RequestError {
     #[error("ticket-work takes one JSON request on stdin")]
     Arguments,
+    #[error(transparent)]
+    Ledger(#[from] crate::ledger_read::LedgerReadFailure),
+    #[error(transparent)]
+    Applied(#[from] crate::rename_applied::AppliedError),
+    #[error(transparent)]
+    Admission(#[from] crate::rename_admission::AdmissionError),
+    #[error("unknown finding {0}")]
+    MissingFinding(String),
     #[error("git status returned an incomplete path record")]
     Status,
     #[error("{0}")]
