@@ -14,6 +14,8 @@ use super::RequestError;
 use super::lint_cleanup::Cleanup;
 use super::lint_records::Verification;
 use super::lint_supervision::Supervision;
+use super::renames::ApprovedEdits;
+use super::renames::BindingEdits;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::tip_view;
@@ -21,6 +23,8 @@ use crate::tip_view;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Setup {
+    ApprovedEdits(ApprovedEdits),
+    BindingEdits(BindingEdits),
     LintCleanup(Cleanup),
     LintSupervision(Supervision),
     LintRecords(Verification),
@@ -188,6 +192,8 @@ pub(super) fn serve(input: impl Read) -> Result<(), RequestError> {
 impl Setup {
     fn decide(self) -> Result<Value, String> {
         match self {
+            Self::ApprovedEdits(edits) => Ok(edits.plan()),
+            Self::BindingEdits(edits) => edits.check(),
             Self::LintCleanup(input) => input.decide(),
             Self::LintSupervision(input) => input.decide(),
             Self::LintRecords(input) => Ok(input.result()),

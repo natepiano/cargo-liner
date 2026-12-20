@@ -12,6 +12,7 @@ mod migration;
 mod phase;
 mod proofs;
 mod proposals;
+mod renames;
 mod setup;
 mod verify;
 
