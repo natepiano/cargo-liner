@@ -10,6 +10,7 @@ mod merge;
 mod publication;
 mod reads;
 mod store;
+mod test_files;
 mod yield_couplings;
 mod yields;
 

@@ -1,12 +1,18 @@
 //! Prove which open findings a rule change or newer judgment supersedes.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+use std::error::Error;
 use std::path::Path;
 
 use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 
 use super::request::FindingFailure;
 use super::request::ObservedLedger;
+use crate::constants::UNCOVERED;
 use crate::coverage::NewerJudgment;
 use crate::coverage::SupersedingJudgment;
 use crate::coverage::SupersedingJudgments;
@@ -73,7 +79,9 @@ impl WithdrawalReply {
         let catalog = Catalog::read(repo)?;
         let mut source = FindingSource::open(repo)?;
         LedgerSnapshot::read_projection(ledger, |connection| {
-            Self::prove(connection, &mut source, &catalog)
+            let pins =
+                RuleSnapshot::from_catalog(&catalog, &ledger_read::historical_pins(connection)?);
+            Self::prove(connection, &mut source, &catalog, &pins)
         })
     }
 
@@ -81,13 +89,13 @@ impl WithdrawalReply {
         connection: &Connection,
         source: &mut FindingSource<'_>,
         catalog: &Catalog,
+        pins: &RuleSnapshot,
     ) -> Result<Self, FindingFailure> {
         let synced_tip = match StoredSync::read(connection)? {
             StoredSync::Present { tip, .. } => FindingSync::Recorded(tip),
             StoredSync::Absent => FindingSync::NoSync,
         };
-        let pins = RuleSnapshot::from_catalog(catalog, &ledger_read::historical_pins(connection)?);
-        let candidates = candidate_pins(connection, catalog, &pins, &synced_tip)?;
+        let candidates = candidate_pins(connection, catalog, pins, &synced_tip)?;
         let findings = DecisionRows::read_for_withdrawal(connection, &candidates)?.findings;
         let mut judgments = match &synced_tip {
             FindingSync::Recorded(tip) => Some(SupersedingJudgments::read(connection, tip)?),
@@ -109,7 +117,7 @@ impl WithdrawalReply {
                     continue;
                 };
                 let NewerJudgment::Settled(judgment) =
-                    reader.judge(source, &pins, &finding, rule)?
+                    reader.judge(source, pins, &finding, rule)?
                 else {
                     continue;
                 };
@@ -191,4 +199,87 @@ fn candidate_pins(
         candidates.push((name, blob, pin));
     }
     Ok(serde_json::to_string(&candidates)?)
+}
+
+pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box<dyn Error>> {
+    let catalog = Catalog::read(repo)?;
+    let mut history = ledger_read::historical_pins(db)?;
+    let mut tickets = Vec::new();
+    let mut statement = db.prepare(
+        "SELECT id,rule_blobs FROM tickets WHERE state IN ('queued','assigned') ORDER BY id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let rules: HashMap<String, String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        for (rule, pin) in &rules {
+            history
+                .entry(rule_snapshot::base_rule(rule).to_owned())
+                .or_default()
+                .push(pin.clone());
+        }
+        tickets.push((row.get::<_, String>(0)?, rules));
+    }
+    let mut generations = Vec::new();
+    let mut statement =
+        db.prepare("SELECT rule,rule_blob,generation FROM rule_generations ORDER BY rule")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let rule: String = row.get(0)?;
+        let pin: String = row.get(1)?;
+        if !pin.is_empty() {
+            history.entry(rule.clone()).or_default().push(pin.clone());
+        }
+        generations.push((rule, pin, row.get::<_, i64>(2)?));
+    }
+    for pins in history.values_mut() {
+        pins.sort_unstable();
+        pins.dedup();
+    }
+    let pins = RuleSnapshot::from_catalog(&catalog, &history);
+    let proof = WithdrawalReply::prove(db, &mut FindingSource::open(repo)?, &catalog, &pins)?;
+    let mut obsolete = HashSet::new();
+    let mut owner = db.prepare("SELECT build_ticket FROM held_findings WHERE finding_id=?")?;
+    for item in &proof.withdrawn {
+        if matches!(item.reason, WithdrawalReason::RuleBodyChanged { .. }) {
+            obsolete.insert(owner.query_row([&item.finding_id], |row| row.get::<_, String>(0))?);
+        }
+    }
+    let mut cancelled = Vec::new();
+    for (id, rules) in tickets {
+        for (rule, pin) in rules {
+            if catalog.rule(rule_snapshot::base_rule(&rule)).is_ok()
+                && !pins.current_text_matches(&rule, &pin)?
+            {
+                obsolete.insert(id.clone());
+                break;
+            }
+        }
+        if obsolete.contains(&id) {
+            cancelled.push(id);
+        }
+    }
+    let mut changes = Vec::new();
+    let mut judgments = db.prepare("SELECT id,rule_blob FROM active_judgments WHERE rule IN (?,?) AND verdict!='removed' ORDER BY id")?;
+    for (rule, pin, generation) in generations {
+        let definition = catalog.rule(&rule).ok();
+        if definition.is_none() && pin.is_empty()
+            || !pin.is_empty() && pins.current_text_matches(&rule, &pin)?
+        {
+            continue;
+        }
+        let mut fresh = Vec::new();
+        if definition.is_some() {
+            let mut candidates = judgments.query([&rule, &format!("{rule}{UNCOVERED}")])?;
+            while let Some(row) = candidates.next()? {
+                if pins.current_text_matches(&rule, &row.get::<_, String>(1)?)? {
+                    fresh.push(row.get::<_, i64>(0)?);
+                }
+            }
+        }
+        changes.push(json!({"rule":rule,"generation":generation,"current_blob":definition.map_or("",|entry|entry.pin.as_str()),"fresh_judgments":fresh}));
+    }
+    let mut reply = serde_json::to_value(proof)?;
+    reply["cancelled"] = json!(cancelled);
+    reply["generations"] = Value::Array(changes);
+    Ok(reply)
 }

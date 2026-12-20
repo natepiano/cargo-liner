@@ -4,6 +4,8 @@
 mod git_command;
 #[path = "support/process.rs"]
 mod process;
+#[path = "support/test_files.rs"]
+mod test_files;
 #[path = "support/yield_couplings.rs"]
 mod yield_couplings;
 #[path = "support/yield_decisions.rs"]

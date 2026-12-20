@@ -10,9 +10,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::test_files;
 use super::yield_couplings;
 use super::yields;
 use crate::declaration_reading::ApprovalSnapshot;
+use crate::finding;
 use crate::finding::FindingRequest;
 use crate::finding::RuleFindingReader;
 use crate::finding_source::CommitResolution;
@@ -30,6 +32,11 @@ use crate::rule_snapshot::RuleSnapshot;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Withdrawal,
+    Fold {
+        id: Option<String>,
+    },
+    Unfold,
     Follow(TicketFollow),
     FilesNaming {
         commit:     String,
@@ -111,6 +118,9 @@ pub(super) fn read(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
+        ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,
+        ("checkpoint", Request::Unfold) => test_files::unfold(&tx)?,
         (
             "yield-path",
             Request::Couplings {
