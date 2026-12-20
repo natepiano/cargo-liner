@@ -25,6 +25,13 @@ use crate::census::codex_names::SessionName;
 use crate::census::scan::ScanStage;
 use crate::config::Config;
 
+const SOCKET_DIRECTORY_BASE: &str = "/tmp";
+
+// A long TMPDIR can exceed the Unix socket path limit.
+fn socket_directory() -> TempDir {
+    tempfile::tempdir_in(SOCKET_DIRECTORY_BASE).expect("socket directory")
+}
+
 fn process(pid: u32, parent: u32, started: u64, name: &str) -> ProcessEntry {
     ProcessEntry {
         pid,
@@ -179,7 +186,7 @@ fn pane_revisions_control_process_info_reads() {
 
 #[test]
 fn the_socket_api_reads_the_real_response_envelope() {
-    let directory = tempfile::tempdir().expect("socket directory");
+    let directory = socket_directory();
     let path = directory.path().join("herdr.sock");
     let listener = UnixListener::bind(&path).expect("listener");
     let server = thread::spawn(move || {
@@ -400,7 +407,7 @@ enum ServiceThread {
 
 impl ReturningHerdrService {
     fn new() -> Self {
-        let directory = tempfile::tempdir().expect("socket directory");
+        let directory = socket_directory();
         let path = directory.path().join("herdr.sock");
         let mut reader = HerdrReader::default();
         reader
