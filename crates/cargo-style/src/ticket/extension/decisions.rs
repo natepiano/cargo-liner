@@ -5,10 +5,14 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use serde_json::json;
 
+use super::pins;
 use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-rule" | "decide-texts" | "decide-pin" | "decide-body" => {
+            pins::read(db, action, request)
+        },
         "decide-revision" => {
             let [selection]: [bool; 1] = serde_json::from_str(request)?;
             if selection && !db.query_row(

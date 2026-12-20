@@ -28,6 +28,7 @@ mod footprints;
 mod judgment;
 #[path = "../../footprint/paths.rs"]
 mod paths;
+mod pins;
 #[path = "../../facts/lines.rs"]
 mod lines;
 #[path = "../../fact_store/refill.rs"]
