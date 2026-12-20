@@ -41,7 +41,7 @@ pub(super) fn read(db: &Connection, request: &str) -> Result<Value, WriteError> 
         Decision::Coverage(request) => request.read(db),
         Decision::Handoff(request) => request.read(db),
         Decision::History(rule, path) => {
-            let mut query = db.prepare_cached(r#"SELECT rule_blob,input_fingerprint,"commit",verdict,input_scope,declared_scope,read_files,ticket
+            let mut query = db.prepare(r#"SELECT rule_blob,input_fingerprint,"commit",verdict,input_scope,declared_scope,read_files,ticket
                 FROM active_judgments WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC"#)?;
             let rows = query.query_map([rule, path], |row| {
                 (0..8)
