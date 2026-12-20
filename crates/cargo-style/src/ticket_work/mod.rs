@@ -1,5 +1,6 @@
 //! Prepare operations on a ticket from inputs supplied by the ticket owner.
 
+mod admin;
 mod checkpoint;
 mod dispatch;
 mod formatting;
@@ -17,6 +18,7 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde::Serialize;
 
+use self::admin::RuleChange;
 use self::checkpoint::Checkpoint;
 use self::checkpoint::Recovery;
 use self::dispatch::Dispatch;
@@ -70,6 +72,7 @@ enum Request {
     Ranking(Box<Ranking>),
     Recover(Recovery),
     Reopen(Reopen),
+    RuleChange(Box<RuleChange>),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
     VerifyPlan(VerifyInput),
@@ -148,6 +151,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         ),
         Request::Recover(input) => reply(&input.plan()),
         Request::RuleEvaluation(input) => reply(&input.evaluate()),
+        Request::RuleChange(input) => reply(&input.plan()),
         Request::RuleCatalog(input) => reply(&input.read()),
         Request::Reopen(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),
