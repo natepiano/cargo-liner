@@ -97,45 +97,53 @@ impl AppliedReader {
                 entry.insert(proof)
             },
         };
-        let outcome = match proof.check(rename) {
-            BindingOutcome::Applied => RenameApplied::AppliedInCode,
-            BindingOutcome::InlineModule { parent_modules } => {
-                let (qualifier, parent) =
-                    if let Some((parent, ancestors)) = parent_modules.split_last() {
-                        (ancestors.to_vec(), parent.clone())
-                    } else {
-                        let parent = match rename_classifiers::filename(path) {
-                            "lib.rs" | "main.rs" => "crate",
-                            _ => rename_classifiers::module_name(path),
-                        };
-                        (Vec::new(), parent.to_owned())
-                    };
-                let (old, new) = rename.names();
-                RenameApplied::AppliedInlineModule {
-                    inline_module: InlineModuleRename {
-                        pair: InlineModulePair {
-                            qualifier,
-                            parent,
-                            old: old.to_owned(),
-                            new: new.to_owned(),
-                        },
-                        parent_modules,
-                    },
-                }
-            },
-            BindingOutcome::Unchanged => RenameApplied::NotApplied {
-                path: path.to_owned(),
-            },
-            BindingOutcome::Unchecked => RenameApplied::NoAppliedCheck {
-                kind: "rename".to_owned(),
-            },
-            BindingOutcome::Blocked(binding) => RenameApplied::Blocked(binding),
-            BindingOutcome::Unproved(refusal) => RenameApplied::Unproved(refusal),
-        };
+        let outcome = binding_result(proof, path, rename);
         Ok(AppliedReading {
             outcome,
             companions: AppliedCompanions::TicketProof(proof),
         })
+    }
+}
+
+pub(crate) fn binding_result(
+    proof: &BindingProof,
+    path: &str,
+    rename: &OwnedRename,
+) -> RenameApplied {
+    match proof.check(rename) {
+        BindingOutcome::Applied => RenameApplied::AppliedInCode,
+        BindingOutcome::InlineModule { parent_modules } => {
+            let (qualifier, parent) = if let Some((parent, ancestors)) = parent_modules.split_last()
+            {
+                (ancestors.to_vec(), parent.clone())
+            } else {
+                let parent = match rename_classifiers::filename(path) {
+                    "lib.rs" | "main.rs" => "crate",
+                    _ => rename_classifiers::module_name(path),
+                };
+                (Vec::new(), parent.to_owned())
+            };
+            let (old, new) = rename.names();
+            RenameApplied::AppliedInlineModule {
+                inline_module: InlineModuleRename {
+                    pair: InlineModulePair {
+                        qualifier,
+                        parent,
+                        old: old.to_owned(),
+                        new: new.to_owned(),
+                    },
+                    parent_modules,
+                },
+            }
+        },
+        BindingOutcome::Unchanged => RenameApplied::NotApplied {
+            path: path.to_owned(),
+        },
+        BindingOutcome::Unchecked => RenameApplied::NoAppliedCheck {
+            kind: "rename".to_owned(),
+        },
+        BindingOutcome::Blocked(binding) => RenameApplied::Blocked(binding),
+        BindingOutcome::Unproved(refusal) => RenameApplied::Unproved(refusal),
     }
 }
 

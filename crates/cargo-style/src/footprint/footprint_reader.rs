@@ -16,6 +16,7 @@ use super::checkout_crates::CheckoutCrates;
 use super::checkout_crates::CrateRoot;
 use super::constants::MODULE_SYNTAX_BYTES;
 use super::constants::UNREAD_PATH_STRING;
+use super::paths::FootprintPaths;
 use crate::finding_source::EntryKind;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -100,20 +101,6 @@ struct ModuleSyntax {
     text:         Vec<char>,
     tokens:       Vec<Token>,
     declarations: OnceCell<ModuleScanReading>,
-}
-
-#[derive(Default)]
-struct FootprintPaths {
-    paths: Vec<String>,
-    seen:  HashSet<String>,
-}
-
-impl FootprintPaths {
-    fn add(&mut self, path: &str) {
-        if self.seen.insert(path.to_owned()) {
-            self.paths.push(path.to_owned());
-        }
-    }
 }
 
 /// The commits a footprint reads: the synced tip, then a base that differs from it.

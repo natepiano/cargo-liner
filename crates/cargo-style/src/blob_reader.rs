@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 
 use gix::Blob;
 use gix::ObjectId;
@@ -34,14 +35,14 @@ use crate::stage_times::during;
 use crate::tree_inventory::TreeInventory;
 
 /// One repository, shared by the reader threads.
-pub(crate) struct BlobReader<'a> {
-    path:         &'a Path,
+pub(crate) struct BlobReader {
+    path:         PathBuf,
     repository:   ThreadSafeRepository,
     replacements: ReplacementRefs,
 }
 
-impl<'a> BlobReader<'a> {
-    pub(crate) fn open(path: &'a Path) -> Result<Self, ReaderError> {
+impl BlobReader {
+    pub(crate) fn open(path: &Path) -> Result<Self, ReaderError> {
         let (repository, replacements) = during!(Stage::Git, || {
             let repository = gix::open(path).map_err(|source| ReaderError::Open {
                 path: path.to_owned(),
@@ -51,7 +52,7 @@ impl<'a> BlobReader<'a> {
             Ok::<_, ReaderError>((repository.into_sync(), replacements))
         })?;
         Ok(Self {
-            path,
+            path: path.to_owned(),
             repository,
             replacements,
         })
@@ -71,7 +72,7 @@ impl<'a> BlobReader<'a> {
     pub(crate) fn inventory(&self, commit: &str) -> Result<TreeInventory, ReaderError> {
         during!(Stage::Git, || {
             if self.replacements.can_change_tree() {
-                TreeInventory::read_git(self.path, commit)
+                TreeInventory::read_git(&self.path, commit)
             } else {
                 TreeInventory::read(&self.repository.to_thread_local(), commit)
             }
@@ -105,7 +106,7 @@ impl<'a> BlobReader<'a> {
         during!(Stage::Git, || {
             let (repository, id) = self.blob_lookup(blob)?;
             if self.replacements.can_change_blob(id) {
-                return Ok(git_blob(self.path, id)?
+                return Ok(git_blob(&self.path, id)?
                     .as_deref()
                     .map_or(BlobSource::Missing, unparsed_source));
             }
@@ -118,7 +119,7 @@ impl<'a> BlobReader<'a> {
         during!(Stage::Git, || {
             let (repository, id) = self.blob_lookup(blob)?;
             if self.replacements.can_change_blob(id) {
-                return git_blob(self.path, id);
+                return git_blob(&self.path, id);
             }
             Ok(read_blob_object(&repository, id)?.map(|blob| blob.detach().data))
         })

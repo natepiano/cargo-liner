@@ -6,14 +6,44 @@ mod assignment;
 mod create;
 #[path = "../edits.rs"]
 mod edits;
+#[path = "../../facts/python_json.rs"]
+mod facts;
+#[path = "../fold.rs"]
+mod fold;
+#[path = "../held.rs"]
+mod held;
 #[path = "../merge.rs"]
 mod merge;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../publication.rs"]
 mod publication;
+mod berth;
+mod candidates;
+#[path = "../../coverage/refill.rs"]
+mod cells;
+#[path = "../../footprint/refill.rs"]
+mod footprints;
+#[path = "../../coverage/history.rs"]
+mod history;
+mod decisions;
+mod handoff;
+mod coverage;
+mod judgment;
+#[path = "../../footprint/paths.rs"]
+mod paths;
+#[path = "../../facts/lines.rs"]
+mod lines;
+#[path = "../../fact_store/refill.rs"]
+mod refill;
+mod schema;
+mod staff;
 #[path = "../store.rs"]
 mod store;
+mod status;
+mod sync;
+#[path = "../../unicode_tables.rs"]
+mod unicode_tables;
 
 use std::ffi::c_char;
 use std::ffi::c_int;
@@ -24,6 +54,7 @@ use rusqlite::Error;
 use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
+use store::WriteError;
 
 /// SQLite calls this entry point when the adapter loads the extension.
 ///
@@ -52,6 +83,14 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let request: String = context.get(1)?;
     // SAFETY: The callback owns the connection reference until it returns to SQLite.
     let connection = unsafe { context.get_connection()? };
+    if action == "decision" {
+        let result = decisions::read(&connection, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
+    }
+    if action.starts_with("lookup-") {
+        let result = refill::read(&connection, &action, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
+    }
     // SAFETY: The reference is live. The database name is a static C string.
     let state = unsafe { ffi::sqlite3_txn_state(connection.handle(), c"main".as_ptr()) };
     if state != ffi::SQLITE_TXN_WRITE || connection.is_autocommit() {
@@ -59,7 +98,33 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
             "ticket writes require a write transaction".into(),
         ));
     }
-    let reply = store::write(&connection, &action, &request)
-        .map_err(|error| Error::UserFunctionError(Box::new(error)))?;
+    if action.starts_with("save-") {
+        refill::write(&connection, &action, &request).map_err(sql_error)?;
+        return Ok(r#"{"result":null}"#.into());
+    }
+    if action == "drop-candidates" {
+        let [idea]: [String; 1] = serde_json::from_str(&request)
+            .map_err(|error| Error::UserFunctionError(Box::new(error)))?;
+        let count = connection.execute("DELETE FROM rule_candidates WHERE idea=?", [idea])?;
+        return Ok(serde_json::json!({"status":"removed","count":count}).to_string());
+    }
+    let reply = match action.as_str() {
+        name if name.starts_with("berth-") => berth::write(&connection, name, &request),
+        "schema" => schema::open(&connection),
+        "tip-done" | "split" => status::write(&connection, &action, &request),
+        "set-tip" | "wait-sync" | "clear-sync" | "ack-sync" => sync::write(&connection, &action, &request),
+        "migrate-staff" => staff::migrate(&connection, &request),
+        "candidate" | "listed-sites" | "lint" => candidates::write(&connection, &action, &request),
+        "generation" | "record" | "correct" => judgment::write(&connection, &action, &request),
+        _ => store::write(&connection, &action, &request),
+    }
+    .map_err(sql_error)?;
     serde_json::to_string(&reply).map_err(|error| Error::UserFunctionError(Box::new(error)))
+}
+
+fn sql_error(error: WriteError) -> Error {
+    match error {
+        WriteError::Database(source) => source,
+        other => Error::UserFunctionError(Box::new(other)),
+    }
 }

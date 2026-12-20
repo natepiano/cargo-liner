@@ -533,3 +533,124 @@ fn verification_excludes_imported_work_and_keeps_reverted_paths() -> TestResult<
     assert_eq!(without_peer["steps"][4]["stage"], "lint");
     Ok(())
 }
+
+#[test]
+fn coverage_maps_only_unchanged_documentation_lines() -> TestResult<()> {
+    let repository = fixture_tempdir("cargo-style-gate-doc-");
+    let repo = repository.path();
+    git(repo, &["init", "--quiet"])?;
+    git(repo, &["config", "user.name", "Fixture"])?;
+    git(repo, &["config", "user.email", "fixture@example.invalid"])?;
+    let original = "//! crate\n/** text\n  interior\n*/\nconst S: &str = \"/// value\";\n/// old\n";
+    fs::write(repo.join("lib.rs"), original)?;
+    git(repo, &["add", "."])?;
+    git(repo, &["commit", "-qm", "Record documentation"])?;
+    let anchor = git(repo, &["rev-parse", "HEAD"])?;
+    fs::write(
+        repo.join("lib.rs"),
+        format!("// header\n{}", original.replace("old", "new")),
+    )?;
+    git(repo, &["commit", "-qam", "Edit documentation"])?;
+    let base = git(repo, &["rev-parse", "HEAD"])?;
+    let documentation: Vec<_> = [1, 3, 5, 6]
+        .map(|line| json!({"commit":anchor,"path":"lib.rs","line":line}))
+        .into();
+    let plan = ticket_work(
+        &json!({"operation":"gate_plan","origin":"coverage","repo":repo,
+        "recorded_base":base,"style_branch":"","source_base":"","unjudged":[],"documentation":documentation}),
+    )?;
+    assert_eq!(
+        plan["sites"],
+        json!([{"path":"lib.rs","line":2,"text":"//! crate"},
+        {"path":"lib.rs","line":4,"text":"  interior"}])
+    );
+    Ok(())
+}
+
+#[test]
+fn proposal_requires_new_copies_of_every_extracted_item_and_eligible_mechanical_edits()
+-> TestResult<()> {
+    let directory = fixture_tempdir("cargo-style-proposal-");
+    let repo = directory.path();
+    git(repo, &["init", "-q"])?;
+    fs::write(repo.join("target.rs"), "fn item() {}")?;
+    fs::write(repo.join("moved.rs"), "mod child;")?;
+    let item = json!(["fn", "item", "(", ")", "{", "}"]);
+    let mut request = json!({
+        "operation":"gate_plan","origin":"proposal","repo":repo,
+        "allowed":["target.rs"],"widened":[],"references":[],"moves":[["old.rs","new.rs"]],
+        "extractions":[{"old":"old.rs","imports":[["library","item"]],"original":[item],
+            "targets":[{"path":"target.rs","library":"library","name":"item","before":[],"after":[item]}]}],
+        "evidence":{"rules":["module"],"classes":[{"proof":"item_move","rules":["module"]}],
+                    "changes":[{"kind":"item_move","path":"moved.rs","before_spans":0,"after_spans":1}]}
+    });
+    let plan = ticket_work(&request)?;
+    assert_eq!(plan["mechanical"], json!(["moved.rs"]));
+    assert_eq!(plan["extracted"], json!(["old.rs"]));
+    request["extractions"][0]["targets"][0]["before"] = json!([item]);
+    assert_eq!(ticket_work(&request)?["extracted"], json!([]));
+    request["evidence"]["rules"] = json!(["unrelated"]);
+    assert_eq!(ticket_work(&request)?["next"], "review");
+    Ok(())
+}
+
+#[test]
+fn mechanical_proofs_exclude_unread_crates_and_partial_binding_edits() -> TestResult<()> {
+    let directory = fixture_tempdir("cargo-style-mechanical-");
+    let repo = directory.path();
+    git(repo, &["init", "-q"])?;
+    let request = json!({
+        "operation":"gate_plan","origin":"proposal","repo":repo,
+        "allowed":[],"widened":[],"references":[],"moves":[],
+        "evidence":{"rules":["names","tests"],"classes":[
+            {"proof":"binding_rename","rules":["names"]},{"proof":"lint_removal","rules":["tests"]}],
+            "changes":[
+                {"kind":"binding_rename","path":"ok.rs","explained":true,"applied":1},
+                {"kind":"binding_rename","path":"extra.rs","explained":false,"applied":1},
+                {"kind":"binding_rename","path":"none.rs","explained":true,"applied":0},
+                {"kind":"lint_removal","path":"tests.rs","unread_crate":false,"stale_only":true},
+                {"kind":"lint_removal","path":"macro.rs","unread_crate":true,"stale_only":true}
+            ]}
+    });
+    assert_eq!(
+        ticket_work(&request)?["mechanical"],
+        json!(["ok.rs", "tests.rs"])
+    );
+    Ok(())
+}
+
+#[test]
+fn filing_uses_the_deepest_member_and_keeps_the_judged_pin() -> TestResult<()> {
+    let findings = ["held", "changed", "ready"].map(|id| {
+        let current = if id == "changed" { "new" } else { "body" };
+        json!({
+            "id": id, "rule": "names#uncovered", "path": "lib/tools/src/lib.rs", "blob": "old",
+            "judged_identity": "body", "current_identity": current
+        })
+    });
+    let reply = ticket_work(&json!({
+        "operation": "filing", "directories": [".", "lib", "lib/tools"], "waiting": ["held"],
+        "findings": findings
+    }))?;
+    assert_eq!(reply["held"]["status"], "open_ticket");
+    assert_eq!(reply["changed"]["status"], "changed_rule");
+    assert_eq!(
+        reply["ready"],
+        json!({"status":"batch","rule":"names","member":"lib/tools","blob":"old"})
+    );
+    Ok(())
+}
+
+#[test]
+fn proposal_effort_changes_only_at_batch_boundaries() -> TestResult<()> {
+    for (count, effort) in [(3, "*"), (4, "**"), (15, "**"), (16, "***")] {
+        let result = ticket_work(&json!({
+            "operation": "priority", "star":"*", "goal":"one","rename":true,"count":count
+        }))?;
+        assert_eq!(
+            result["ranking"],
+            format!("goal one · alignment ** · impact * · urgency * · effort {effort}")
+        );
+    }
+    Ok(())
+}

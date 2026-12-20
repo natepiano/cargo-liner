@@ -3,6 +3,7 @@
 mod checkout_crates;
 mod constants;
 mod footprint_reader;
+mod paths;
 mod reservations;
 
 pub(crate) use self::footprint_reader::Footprint;

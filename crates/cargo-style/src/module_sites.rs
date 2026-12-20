@@ -235,7 +235,7 @@ pub(crate) fn read_tokens(
                     let comment_changed = comments
                         .iter()
                         .flatten()
-                        .any(|line| renamed_comment(line, &scan) != *line);
+                        .any(|line| renamed_comment(line, std::slice::from_ref(&scan)) != *line);
                     ModuleSiteReading::Sites {
                         module_sites: ModuleSites::from(code_changed || comment_changed),
                     }
@@ -244,6 +244,57 @@ pub(crate) fn read_tokens(
             }
         })
         .collect()
+}
+
+pub(crate) struct ModuleEdits {
+    pub(crate) words:    Vec<String>,
+    pub(crate) comments: Vec<Vec<String>>,
+    pub(crate) changed:  bool,
+}
+
+/// Apply each move to the original sites. A new spelling cannot become a later input.
+pub(crate) fn edits(
+    text: &[char],
+    tokens: &[Token],
+    path: &str,
+    moves: &[ModuleMove],
+) -> Result<ModuleEdits, ModuleSiteRefusal> {
+    if tokens.iter().any(|token| token.kind == TokenKind::Unknown) {
+        return Err(ModuleSiteRefusal::NoRenamedText);
+    }
+    let plain = word_syntax::plain_words(tokens);
+    let mut words: Vec<_> = tokens.iter().map(|token| token.value.clone()).collect();
+    let mut scans = Vec::new();
+    for moved in moves {
+        let scan = RenameScan {
+            words: &plain,
+            moved,
+            source: path,
+        };
+        for (index, new) in scan.renames()? {
+            let prefix = tokens[index]
+                .value
+                .strip_suffix(&plain[index])
+                .unwrap_or_default();
+            words[index] = format!("{prefix}{new}");
+        }
+        scans.push(scan);
+    }
+    let mut changed = words
+        .iter()
+        .zip(tokens)
+        .any(|(word, token)| word != &token.value);
+    let mut comments = comment_gaps(text, tokens);
+    for line in comments.iter_mut().flatten() {
+        let new = renamed_comment(line, &scans);
+        changed |= new != *line;
+        *line = new;
+    }
+    Ok(ModuleEdits {
+        words,
+        comments,
+        changed,
+    })
 }
 
 impl RenameScan<'_> {
@@ -721,7 +772,7 @@ fn push_comment(line: &[char], lines: &mut Vec<String>) {
 }
 
 /// Rename only the crate paths matched by the Python comment regular expression.
-fn renamed_comment(line: &str, scan: &RenameScan<'_>) -> String {
+fn renamed_comment(line: &str, scans: &[RenameScan<'_>]) -> String {
     let text: Vec<char> = line.chars().collect();
     let mut output = String::new();
     let mut cursor = 0;
@@ -761,13 +812,16 @@ fn renamed_comment(line: &str, scan: &RenameScan<'_>) -> String {
             .iter()
             .enumerate()
             .map(|(index, segment)| {
-                if segment == file_stem(&scan.moved.old)
-                    && scan.names_parent(&segments[..index], &scan.moved.file_module)
-                {
-                    file_stem(&scan.moved.new).to_owned()
-                } else {
-                    segment.clone()
-                }
+                scans
+                    .iter()
+                    .find(|scan| {
+                        segment == file_stem(&scan.moved.old)
+                            && scan.names_parent(&segments[..index], &scan.moved.file_module)
+                    })
+                    .map_or_else(
+                        || segment.clone(),
+                        |scan| file_stem(&scan.moved.new).to_owned(),
+                    )
             })
             .collect();
         output.push_str(&renamed.join("::"));

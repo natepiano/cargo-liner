@@ -51,6 +51,21 @@ enum ParentKind {
     Other,
 }
 
+pub(crate) fn declaration_sites(
+    words: &[String],
+    path: &str,
+    qualifier: &[String],
+    parent: &str,
+) -> Vec<usize> {
+    let owner = QualifiedParent {
+        qualifier: qualifier.iter().map(String::as_str).collect(),
+        parent,
+    };
+    owner
+        .declarations(words, path)
+        .map_or_else(|_| Vec::new(), |sites| sites.sites)
+}
+
 impl QualifiedParent<'_> {
     fn declarations(
         &self,

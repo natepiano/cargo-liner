@@ -433,7 +433,7 @@ fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
         (
             "other.md".into(),
             r#"["other"]"#.into(),
-            r#"{"other":"two"}"#.into(),
+            r#"{"other": "two"}"#.into(),
             r#"["d"]"#.into()
         )
     );
@@ -479,6 +479,8 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     db.execute_batch("INSERT INTO judgments VALUES('1','b.rs');")?;
     let request = edit(&json!({"action":"yield-path","path":"b.rs"}));
     successful(&call(&path, "yield-path", &request)?)?;
+    let remaining: String = db.query_row("SELECT finding_ids FROM tickets", [], |r| r.get(0))?;
+    assert_eq!(remaining, r#"["finding", "c", "d"]"#);
     let mut release = edit(
         &json!({"action":"refuse","entries":[{"identity":"c","reason":"first"},{"identity":"finding","reason":"second"}],
         "decision_rules":{"proposal.md":"rule","other.md":"other"}}),

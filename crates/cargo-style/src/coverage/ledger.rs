@@ -3,8 +3,8 @@
 use rusqlite::Connection;
 use rusqlite::Row;
 use rusqlite::Statement;
-use serde::Serialize;
 
+use super::history::Verdict;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 use crate::site_ledger::InputScope;
@@ -25,17 +25,6 @@ impl DeclaredScope {
             Self::File => InputScope::File,
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Verdict {
-    Clean,
-    Exception,
-    Fixed,
-    Held,
-    Removed,
-    Waived,
 }
 
 pub(super) struct Judgment {
