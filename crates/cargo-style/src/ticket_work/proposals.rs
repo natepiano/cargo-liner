@@ -420,3 +420,79 @@ impl ReopenFinding {
         }
     }
 }
+
+#[derive(Deserialize)]
+pub(super) struct Candidates {
+    ledger: PathBuf,
+}
+
+#[derive(Serialize)]
+pub(super) struct CandidateGroups {
+    ledger_revision: LedgerRevision,
+    groups: BTreeMap<String, Vec<RuleSite>>,
+}
+
+#[derive(Serialize)]
+struct RuleSite {
+    ticket: String,
+    unit: String,
+    path: String,
+    line: i64,
+    created_at: String,
+}
+
+impl Candidates {
+    pub(super) fn read(&self) -> Result<CandidateGroups, LedgerReadFailure> {
+        LedgerSnapshot::read_projection(&self.ledger, |connection| {
+            let mut statement = connection.prepare(
+                "SELECT ticket,unit,path,line,idea,created_at FROM rule_candidates
+                 ORDER BY created_at,ticket,path,line,idea",
+            )?;
+            let mut rows = statement.query([])?;
+            let mut groups = BTreeMap::<String, Vec<RuleSite>>::new();
+            while let Some(row) = rows.next()? {
+                groups.entry(row.get("idea")?).or_default().push(RuleSite {
+                    ticket: row.get("ticket")?,
+                    unit: row.get("unit")?,
+                    path: row.get("path")?,
+                    line: row.get("line")?,
+                    created_at: row.get("created_at")?,
+                });
+            }
+            Ok(CandidateGroups {
+                ledger_revision: LedgerRevision::read(connection)?,
+                groups,
+            })
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Decisions {
+    owned: HashSet<String>,
+    issues: Vec<StyleIssue>,
+}
+
+#[derive(Deserialize)]
+struct StyleIssue {
+    path: String,
+    name: String,
+    created: String,
+    rule: String,
+    approved: bool,
+}
+
+#[derive(Serialize)]
+pub(super) struct ApprovedDecisions<'a> {
+    paths: Vec<&'a str>,
+}
+
+impl Decisions {
+    pub(super) fn approved(&self) -> ApprovedDecisions<'_> {
+        let mut selected: Vec<_> = self.issues.iter()
+            .filter(|issue| issue.approved && self.owned.contains(rule_snapshot::base_rule(&issue.rule)))
+            .collect();
+        selected.sort_by_key(|issue| (&issue.created, &issue.name));
+        ApprovedDecisions { paths: selected.into_iter().map(|issue| issue.path.as_str()).collect() }
+    }
+}

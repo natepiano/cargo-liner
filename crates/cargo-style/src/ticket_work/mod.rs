@@ -23,7 +23,9 @@ use self::dispatch::Widen;
 use self::formatting::FormatCheck;
 use self::gate::GateInput;
 use self::phase::Phase;
+use self::proposals::Candidates;
 use self::proposals::Completion;
+use self::proposals::Decisions;
 use self::proposals::Destinations;
 use self::proposals::Filing;
 use self::proposals::Follow;
@@ -45,8 +47,10 @@ pub(crate) const SUBCOMMAND: &str = "ticket-work";
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Request {
+    Candidates(Candidates),
     Checkpoint(Checkpoint),
     Completion(Completion),
+    Decisions(Decisions),
     Dispatch(Dispatch),
     Destinations(Destinations),
     Filing(Filing),
@@ -113,8 +117,10 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
     }
     let request = serde_json::from_reader(io::stdin().lock()).map_err(RequestError::Decode)?;
     match request {
+        Request::Candidates(input) => reply(&input.read()?),
         Request::Checkpoint(input) => reply(&input.next()?),
         Request::Completion(input) => reply(&input.read()?),
+        Request::Decisions(input) => reply(&input.approved()),
         Request::Dispatch(input) => reply(&input.paths()),
         Request::Destinations(input) => reply(&input.locate()?),
         Request::Filing(input) => reply(&input.decisions()),
