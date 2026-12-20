@@ -101,7 +101,7 @@ impl RuleChange {
                         .replace(&format!("[[{from}]]"), &format!("[[{to}]]"))
                         .replace(&format!("[[{from}|"), &format!("[[{to}|"));
                     if updated != *text {
-                        links.insert(output, updated);
+                        links.insert(output.to_owned(), updated);
                     }
                 }
                 json!({"new":new,"move":exists(&source),"replacement":format!("rust/{new}")})
@@ -129,7 +129,7 @@ impl RuleChange {
                             .replace_all(&clean, "$1")
                             .replace(&format!("[[{name}]]"), name);
                         if updated != clean {
-                            links.insert(path, updated);
+                            links.insert(path.to_owned(), updated);
                         }
                     }
                 }

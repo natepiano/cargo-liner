@@ -159,7 +159,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
                 .map_err(|error| RequestError::Ranking(Box::new(error)))?,
         ),
         Request::Recover(input) => reply(&input.plan()),
-        Request::RepositorySetup => setup::serve(),
+        Request::RepositorySetup => setup::serve(input),
         Request::RuleEvaluation(input) => reply(&input.evaluate()),
         Request::RuleChange(input) => reply(&input.plan()),
         Request::RuleCatalog(input) => reply(&input.read()),
