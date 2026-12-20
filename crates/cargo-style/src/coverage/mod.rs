@@ -3,7 +3,6 @@
 mod catalog;
 mod comparison;
 mod constants;
-pub(crate) mod history;
 mod judgment;
 mod ledger;
 mod lint;

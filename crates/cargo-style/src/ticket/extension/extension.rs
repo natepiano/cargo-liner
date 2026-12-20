@@ -25,9 +25,6 @@ mod cells;
 mod decisions;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
-#[path = "../../coverage/history.rs"]
-mod history;
-mod history_lookup;
 mod handoff;
 mod coverage;
 mod judgment;
@@ -44,7 +41,7 @@ mod staff;
 mod store;
 mod status;
 mod sync;
-#[path = "../../unicode_tables.rs"]
+#[path = "../../line_boundaries.rs"]
 mod unicode_tables;
 
 use std::ffi::c_char;
@@ -85,10 +82,6 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let request: String = context.get(1)?;
     // SAFETY: The callback owns the connection reference until it returns to SQLite.
     let connection = unsafe { context.get_connection()? };
-    if action == "decision" {
-        let result = history_lookup::read(&connection, &request).map_err(sql_error)?;
-        return Ok(serde_json::json!({"result": result}).to_string());
-    }
     if action.starts_with("decide-") {
         let answer = match decisions::decide(&connection, &action, &request) {
             Ok(result) => serde_json::json!({"result": result}),

@@ -11,6 +11,14 @@ use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-handoff" => {
+            let [request]: [super::handoff::Request; 1] = serde_json::from_str(request)?;
+            request.read(db)
+        },
+        "decide-coverage" => {
+            let [request]: [super::coverage::Request; 1] = serde_json::from_str(request)?;
+            request.read(db)
+        },
         name if name.starts_with("decide-staff-") => staff::decide(db, name, request),
         "decide-texts" | "decide-pin" => pins::read(db, action, request),
         "decide-revision" => {
