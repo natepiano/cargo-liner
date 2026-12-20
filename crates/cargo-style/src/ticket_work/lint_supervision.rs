@@ -12,16 +12,9 @@ use crate::outside_reads;
 #[derive(Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub(super) enum Supervision {
-    Owner {
-        path: PathBuf,
-    },
-    Group {
-        path: PathBuf,
-    },
-    Reply {
-        line:    String,
-        started: bool,
-    },
+    Owner { path: PathBuf },
+    Group { path: PathBuf },
+    Reply { line: String, started: bool },
 }
 
 impl Supervision {
