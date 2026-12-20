@@ -199,7 +199,7 @@ impl Release {
                 self.policy,
                 Some("HEAD".into()),
             )?)?;
-            if proof["observed"]["ledger_revision"] != json!({"revision":ticket.revision}) {
+            if proof["observed"]["ledger_revision"] != json!(ticket.revision) {
                 return Err(LedgerChanged("bulk release").into());
             }
             let mut answers = proof["findings"]
