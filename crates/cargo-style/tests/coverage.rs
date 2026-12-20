@@ -107,14 +107,18 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
     fs::create_dir(&home)?;
     let cases = oracle_cases(fixture.path(), group)?;
     // Cases share read-only ledgers. Each child owns a separate state folder.
-    let workers = ThreadPoolBuilder::new().num_threads(CASE_WORKERS).build()?;
-    workers.install(|| {
-        cases.par_iter().try_for_each(|case| {
-            let state = fixture_tempdir("cargo-style-coverage-state-");
-            compare_case(fixture.path(), state.path(), case)
-                .map_err(|error| format!("{}: {error}", case.name))
-        })
-    })?;
+    ThreadPoolBuilder::new().num_threads(CASE_WORKERS).build_scoped(
+        |worker| worker.run(),
+        |workers| {
+            workers.install(|| {
+                cases.par_iter().try_for_each(|case| {
+                    let state = fixture_tempdir("cargo-style-coverage-state-");
+                    compare_case(fixture.path(), state.path(), case)
+                        .map_err(|error| format!("{}: {error}", case.name))
+                })
+            })
+        },
+    )??;
     Ok(())
 }
 
