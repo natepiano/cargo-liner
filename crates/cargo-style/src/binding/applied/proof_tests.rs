@@ -7,6 +7,13 @@ use super::ComparisonSource;
 use super::edits;
 use super::edits::EditProof;
 use super::local_tests;
+use crate::binding::Declaration;
+use crate::binding::NameChangePolicy;
+use crate::binding::SingleNameChange;
+use crate::binding::alignment;
+use crate::binding::alignment::AlignmentProof;
+use crate::binding::comment_plan;
+use crate::binding::comment_plan::CommentPlan;
 use crate::binding::pairs::RenamePairs;
 use crate::binding::patterns::PatternKind;
 use crate::binding::scan::BindingScan;
@@ -16,11 +23,21 @@ use crate::rename_admission::OwnedRename;
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
 fn compare(source: &str, edited: &str, line: usize, expected: &str) -> TestResult<()> {
+    compare_name(source, edited, line, "old", expected)
+}
+
+fn compare_name(
+    source: &str,
+    edited: &str,
+    line: usize,
+    old: &str,
+    expected: &str,
+) -> TestResult<()> {
     let text = source.lines().nth(line - 1).ok_or("missing source line")?;
     let rename = BindingRename {
         line,
         text,
-        old: "old",
+        old,
         new: "fresh",
     };
     let renames = std::slice::from_ref(&rename);
@@ -471,5 +488,166 @@ fn nested_items_and_macro_bindings_limit_outer_edits() -> TestResult<()> {
             format!("fn f() {{\n    let old = input;\n    {expression};\n    consume(old);\n}}\n");
         compare(&source, &source.replace("old", "fresh"), 2, "refused")?;
     }
+    Ok(())
+}
+
+#[test]
+fn code_mentions_and_links_follow_the_binding() -> TestResult<()> {
+    let source = "fn f() {\n let old = 1;\n // `old` and [old] and [value](old).\n /* `old` /* nested `old` */ */\n /// `old`\n consume(old);\n}\n";
+    local_tests::check(
+        source,
+        &source.replace("old", "fresh"),
+        PatternKind::Let,
+        true,
+    )?;
+    for prefix in [
+        "",
+        "pub ",
+        "pub(crate) ",
+        "#[inline]\npub ",
+        "pub unsafe extern \"C\" ",
+    ] {
+        let source =
+            format!("/// Use `old` and [old].\n{prefix}fn f(old: T) {{ consume(old); }}\n");
+        let line = prefix.lines().filter(|line| line.starts_with('#')).count() + 2;
+        compare(&source, &source.replace("old", "fresh"), line, "applied")?;
+        compare(
+            &source,
+            &source
+                .replace("f(old", "f(fresh")
+                .replace("consume(old)", "consume(fresh)"),
+            line,
+            "refused",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_mentions_and_prose_prevent_a_proof() -> TestResult<()> {
+    for comment in [
+        "// `old`",
+        "/// [old]",
+        "/** [value](old) */",
+        "/* `old` */",
+    ] {
+        let source = format!("fn f() {{\n let old = 1; {comment}\n consume(old);\n}}\n");
+        let edited = source
+            .replace("let old", "let fresh")
+            .replace("consume(old)", "consume(fresh)");
+        compare(&source, &edited, 2, "refused")?;
+    }
+    for comment in ["// Use old here.", "/// old is the input.", "/* old. */"] {
+        let source = format!("fn f() {{\n let old = 1;\n {comment}\n consume(old);\n}}\n");
+        compare(&source, &source.replace("old", "fresh"), 2, "refused")?;
+    }
+    Ok(())
+}
+
+fn check_comments(source: &str, edited: &str, line: usize, expected: bool) -> TestResult<()> {
+    let rename = BindingRename {
+        line,
+        text: source.lines().nth(line - 1).ok_or("missing binding")?,
+        old: "old",
+        new: "fresh",
+    };
+    let before = BindingScan::read(source.to_owned())?;
+    let after = BindingScan::read(edited.to_owned())?;
+    let scope = before.locate(&rename).map_err(|_| "missing scope")?;
+    let plan = CommentPlan::read(&before, &scope, &rename).map_err(|_| "unexpected prose")?;
+    let pairs = RenamePairs::from(std::slice::from_ref(&rename));
+    let AlignmentProof::Proved(map) = alignment::binding_alignment(&before, &after, &pairs) else {
+        return Err("missing alignment".into());
+    };
+    let bad = comment_plan::mismatches(&before, &after, &map.locations, std::iter::once(&plan));
+    assert_eq!(bad.is_empty(), expected, "{edited}");
+    Ok(())
+}
+
+#[test]
+fn comment_edits_must_match_even_outside_the_scope() -> TestResult<()> {
+    let source =
+        "// unrelated\nfn f() {\n let old = 1;\n // `old` stays useful.\n consume(old);\n}\n";
+    let edited = source.replace("old", "fresh");
+    check_comments(source, &edited, 3, true)?;
+    for wrong in [
+        edited.replace("unrelated", "changed"),
+        edited.replace("stays useful", "is better"),
+        edited.replace("// unrelated\n", ""),
+        format!("{edited}// added\n"),
+        edited.replace(" // `fresh` stays useful.\n", "").replace(
+            " consume(fresh);",
+            " consume(fresh); // `fresh` stays useful.",
+        ),
+    ] {
+        check_comments(source, &wrong, 3, false)?;
+    }
+    let next =
+        "fn f(old: T) { consume(old); }\n/// `old` belongs to the next function.\nfn other() {}\n";
+    let changed = next
+        .replace("f(old", "f(fresh")
+        .replace("consume(old)", "consume(fresh)");
+    compare(next, &changed, 1, "applied")?;
+    check_comments(next, &changed, 1, true)?;
+    check_comments(next, &changed.replace("`old`", "`fresh`"), 1, false)
+}
+
+#[test]
+fn only_exact_mentions_change_in_comments_and_captures() -> TestResult<()> {
+    let source = concat!(
+        "struct AlertKind; fn alert_kind() {}\nfn f() {\n let alert = 1;\n",
+        " // `alert` and `alert_count`; alerts, scopes, Alert, ALERT, alert-count, alert.rs, path/alert, ./alert, ../alert, alert::item.\n",
+        " println!(\"{alert} {",
+        "alert:?} {",
+        "alert:>8} {alert_count} {alertx} {{alert}}\");\n consume(alert);\n}\n"
+    );
+    let edited = source
+        .replace("let alert", "let fresh")
+        .replace("`alert`", "`fresh`")
+        .replace("consume(alert)", "consume(fresh)")
+        .replace("\"{alert}", "\"{fresh}")
+        .replace("{alert:", "{fresh:");
+    compare_name(source, &edited, 3, "alert", "applied")?;
+    for (old, new) in [
+        ("alert_count", "fresh_count"),
+        ("alerts", "freshs"),
+        ("AlertKind", "FreshKind"),
+        ("Alert", "Fresh"),
+        ("ALERT", "FRESH"),
+        ("alert_kind", "fresh_kind"),
+        ("alert-count", "fresh-count"),
+        ("alert.rs", "fresh.rs"),
+        ("alertx", "freshx"),
+    ] {
+        compare_name(source, &edited.replace(old, new), 3, "alert", "refused")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn only_refactors_accept_a_qualified_field() -> TestResult<()> {
+    let before = "Record::old";
+    let after = "Record::number";
+    assert!(matches!(
+        SingleNameChange::read(before, after, NameChangePolicy::Binding),
+        SingleNameChange::Unproved
+    ));
+    let SingleNameChange::Changed { old, new } =
+        SingleNameChange::read(before, after, NameChangePolicy::Refactor)
+    else {
+        return Err("missing refactor".into());
+    };
+    assert_eq!((old, new), ("old", "number"));
+    let text = "struct Record { old: usize }";
+    let scan = BindingScan::read(text.to_owned())?;
+    assert!(matches!(
+        scan.declare(&BindingRename {
+            line: 1,
+            text,
+            old,
+            new
+        }),
+        Ok(Declaration::NonLocal)
+    ));
     Ok(())
 }
