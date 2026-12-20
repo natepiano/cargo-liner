@@ -6,10 +6,12 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::pins;
+use super::staff;
 use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        name if name.starts_with("decide-staff-") => staff::decide(db, name, request),
         "decide-rule" | "decide-texts" | "decide-pin" | "decide-body" => {
             pins::read(db, action, request)
         },
