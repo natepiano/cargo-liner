@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 
 use super::frontmatter;
 use super::frontmatter::Field;
@@ -51,6 +53,8 @@ pub(crate) struct Rule {
     pub(crate) mechanism: String,
     pub(crate) identity:  String,
     pub(crate) mode:      ProposalMode,
+    fields: Fields,
+    body_identity: String,
     path:                 PathBuf,
     origin:               Origin,
 }
@@ -94,7 +98,7 @@ impl From<RuleInputScope> for InputScope {
     }
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Reach {
     Repository,
@@ -192,19 +196,25 @@ pub(crate) enum CatalogFailure {
 impl Catalog {
     pub(crate) fn read(checkout: &Path) -> Result<Self, CatalogFailure> {
         let checkout = canonical(checkout)?;
-        let global = global_root()?;
-        let docs = checkout.join("docs");
+        Self::read_at(&global_root()?, Some(&checkout))
+    }
+
+    pub(crate) fn read_at(global: &Path, repository: Option<&Path>) -> Result<Self, CatalogFailure> {
         let mut rules = Vec::new();
         load_directory(
             &global.join("rust"),
-            &global,
+            global,
             Origin::Global,
             &Reach::Repository,
             &mut rules,
         )?;
+        let Some(checkout) = repository else {
+            return Ok(Self { checkout: String::new(), global: global.display().to_string(), rules });
+        };
+        let docs = checkout.join("docs");
         load_directory(
             &docs.join("style"),
-            &checkout,
+            checkout,
             Origin::Local,
             &Reach::Repository,
             &mut rules,
@@ -216,7 +226,7 @@ impl Catalog {
             .filter(|path| outside_reads::is_dir(path))
             .collect::<Vec<_>>();
         if !directories.is_empty() {
-            let members = checkout_members(&checkout)?;
+            let members = checkout_members(checkout)?;
             for directory in directories {
                 let paths = markdown(&directory)?;
                 if paths.is_empty() {
@@ -242,7 +252,7 @@ impl Catalog {
                     })?;
                 add_rules(
                     paths,
-                    &checkout,
+                    checkout,
                     Origin::Local,
                     &Reach::Member(reach.directory.clone()),
                     &mut rules,
@@ -325,9 +335,12 @@ impl Rule {
             source,
         })?;
         let text = std::str::from_utf8(&bytes).map_err(|error| fail(error.to_string()))?;
-        let fields = frontmatter::parse(text).map_err(fail)?;
+        let fields = frontmatter::parse(text).map_err(|reason| {
+            let separator = if reason.starts_with(|c: char| c.is_ascii_digit()) { ":" } else { ": " };
+            fail(format!("{}{separator}{reason}", path.display()))
+        })?;
         let (policy, listing) = classify(&fields, origin, &path).map_err(fail)?;
-        let mechanism = scalar(&fields, "mechanism", "").map_err(fail)?.to_owned();
+        let mechanism = scalar(&fields, "mechanism", "").unwrap_or_default().to_owned();
         let mode = if scalar(&fields, "mode", "").map_err(fail)? == "propose" {
             ProposalMode::Restructure
         } else {
@@ -344,6 +357,8 @@ impl Rule {
             id: format!("{prefix}:{}", relative.display()),
             pin,
             reach: reach.clone(),
+            fields,
+            body_identity: rule_snapshot::body_identity(text),
             policy,
             listing,
             mechanism,
@@ -352,6 +367,25 @@ impl Rule {
                 .map_err(|error| fail(error.to_string()))?,
             path,
             origin,
+        })
+    }
+
+    pub(crate) fn catalog_entry(&self) -> Value {
+        let path = &self.path;
+        let member = match self.reach {
+            Reach::Repository => None,
+            Reach::Member(_) => path.parent().and_then(Path::parent).and_then(Path::file_name).and_then(|name| name.to_str()),
+        };
+        json!({
+            "path": path, "rule_id": self.id, "blob": self.pin, "tier": self.policy.tier,
+            "family": self.policy.family, "input_scope": self.policy.input_scope,
+            "surface": self.policy.surface, "member": member, "directory": self.reach,
+            "mode_propose": self.mode == ProposalMode::Restructure,
+            "approval": matches!(self.fields.get("approval"), Some(Field::Scalar(_))),
+            "pre_filter": self.fields.get("pre_filter"), "candidates": self.fields.get("candidates"),
+            "body_identity": self.body_identity, "judgment_identity": self.identity,
+            "origin": match self.origin { Origin::Global => "global", Origin::Local => "local" },
+            "name": path.file_stem().and_then(|name| name.to_str()),
         })
     }
 

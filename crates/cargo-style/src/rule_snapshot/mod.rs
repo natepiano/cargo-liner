@@ -5,6 +5,7 @@ mod identity;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -17,6 +18,10 @@ use crate::facts;
 use crate::outside_reads;
 use crate::sites::Catalog;
 use crate::sites::Tier;
+use crate::sites::CatalogFailure;
+use crate::source_lines;
+use serde_json::Value;
+use serde_json::json;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct RuleDefinition {
@@ -260,3 +265,34 @@ impl RuleDefinition {
 /// The catalog rule of a ledger or ticket rule. An `#uncovered` rule is the part of a partial
 /// tier B rule that its generator misses, and it reads the catalog entry of that rule.
 pub(crate) fn base_rule(rule: &str) -> &str { rule.strip_suffix(UNCOVERED).unwrap_or(rule) }
+
+#[derive(Deserialize)]
+pub(crate) struct RuleCatalog {
+    global_root: PathBuf,
+    repository: Option<PathBuf>,
+}
+
+impl RuleCatalog {
+    pub(crate) fn read(&self) -> Value {
+        match Catalog::read_at(&self.global_root, self.repository.as_deref()) {
+            Ok(catalog) => json!({"rules": catalog.rules().map(|rule| rule.catalog_entry()).collect::<Vec<_>>()}),
+            Err(CatalogFailure::InvalidRule { path, reason }) => json!({"path":path, "invalid":reason}),
+            Err(error) => json!({"error":error.to_string()}),
+        }
+    }
+}
+
+pub(crate) fn body_identity(text: &str) -> String {
+    let mut lines = source_lines::split_lines(text);
+    let mut start = 0;
+    if let Some(first) = lines.next().filter(|line| line.trim_ascii() == "---") {
+        start = first.len();
+        for line in lines {
+            start += line.len();
+            if line.trim_ascii() == "---" {
+                break;
+            }
+        }
+    }
+    facts::source_digest(&text[start..])
+}

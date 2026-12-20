@@ -39,6 +39,7 @@ use self::proposals::Reopen;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
+use crate::rule_snapshot::RuleCatalog;
 use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::LedgerReadFailure;
 use crate::queue::request::QueueError;
@@ -68,6 +69,7 @@ enum Request {
     Ranking(Box<Ranking>),
     Recover(Recovery),
     Reopen(Reopen),
+    RuleCatalog(RuleCatalog),
     VerifyPlan(VerifyInput),
     Widen(Widen),
 }
@@ -143,6 +145,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
                 .map_err(|error| RequestError::Ranking(Box::new(error)))?,
         ),
         Request::Recover(input) => reply(&input.plan()),
+        Request::RuleCatalog(input) => reply(&input.read()),
         Request::Reopen(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),
         Request::Widen(input) => reply(&input.plan()),
