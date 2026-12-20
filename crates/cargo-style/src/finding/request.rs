@@ -534,6 +534,21 @@ impl RuleFindingReader {
         }
     }
 
+    pub(crate) fn outside_proof(
+        &mut self,
+        held: &HeldSite,
+        tip: &str,
+        source: &mut FindingSource<'_>,
+    ) -> Result<impl Serialize + use<>, FindingFailure> {
+        let (anchor, proof) = self.prove(held, tip, source)?;
+        Ok(OutsideProof {
+            anchor,
+            original_site: proof.original_site,
+            same_declaration: proof.same_declaration,
+            outside_rename: proof.outside_rename,
+        })
+    }
+
     pub(crate) fn declaration(
         &mut self,
         held: &HeldSite,
@@ -802,6 +817,15 @@ enum FindingAnswer {
         id:     String,
         status: UnknownStatus,
     },
+}
+
+#[derive(Serialize)]
+struct OutsideProof {
+    #[serde(flatten)]
+    anchor:           FindingAnchor,
+    original_site:    OriginalSite,
+    same_declaration: Box<SameDeclaration>,
+    outside_rename:   OutsideRename,
 }
 
 #[derive(Serialize)]

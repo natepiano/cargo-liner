@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::path::Path;
+use std::path::PathBuf;
 
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -10,10 +11,22 @@ use serde_json::json;
 
 use super::yield_couplings;
 use super::yields;
+use crate::declaration_reading::ApprovalSnapshot;
+use crate::finding::RuleFindingReader;
+use crate::finding_source::FindingSource;
+use crate::ledger_read;
+use crate::ledger_read::FindingLookup;
+use crate::ledger_read::LedgerRevision;
+use crate::ledger_read::LedgerSnapshot;
+use crate::rule_snapshot::RuleSnapshot;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    OutsideRename {
+        rules: PathBuf,
+        ids:   Vec<String>,
+    },
     #[serde(rename = "yield_couplings")]
     Couplings {
         commit: String,
@@ -21,9 +34,15 @@ enum Request {
         kept:   Vec<String>,
     },
     #[serde(rename = "yield_path")]
-    Path { id: String, path: String },
+    Path {
+        id:   String,
+        path: String,
+    },
     #[serde(rename = "yield_findings")]
-    Findings { id: String, named: Vec<String> },
+    Findings {
+        id:    String,
+        named: Vec<String>,
+    },
 }
 
 pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
@@ -52,8 +71,38 @@ pub(super) fn read(
         ("yield-findings", Request::Findings { id, named }) => {
             yields::findings(&tx, repo, &id, &named)?
         },
+        ("checkpoint", Request::OutsideRename { rules, ids }) => outside(&tx, repo, &rules, &ids)?,
         _ => return Err("ticket action does not match read operation".into()),
     };
     tx.commit()?;
     Ok(reply)
+}
+
+fn outside(
+    db: &Connection,
+    repo: &Path,
+    rules: &Path,
+    ids: &[String],
+) -> Result<Value, Box<dyn Error>> {
+    let tip = ledger_read::read_synced_tip(db)?;
+    let revision = LedgerRevision::read(db)?;
+    let (sites, built) = LedgerSnapshot::read_sites_in(db, &tip, ids)?;
+    let mut reader = RuleFindingReader::new(
+        RuleSnapshot::read(rules)?,
+        ApprovalSnapshot::default(),
+        built,
+    );
+    let mut source = FindingSource::open(repo)?;
+    let mut findings = Vec::with_capacity(ids.len());
+    for (id, site) in ids.iter().zip(sites) {
+        let mut row = match site {
+            FindingLookup::Unknown => json!({"status":"unknown_finding"}),
+            FindingLookup::Held(held) => {
+                serde_json::to_value(reader.outside_proof(&held, &tip, &mut source)?)?
+            },
+        };
+        row["id"] = json!(id);
+        findings.push(row);
+    }
+    Ok(json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":findings}))
 }
