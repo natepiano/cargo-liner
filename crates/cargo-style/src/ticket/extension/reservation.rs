@@ -63,8 +63,80 @@ pub(super) fn conflict(
     Ok(Value::Null)
 }
 
+fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError> {
+    let (ticket, state, unit, pending, acquired): (
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+        bool,
+    ) = db
+        .query_row(
+            "SELECT f.build_ticket,t.state,t.unit,
+         EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=t.id),
+         EXISTS(SELECT 1 FROM finding_needs WHERE finding_id=?1 AND path=?2)
+         FROM held_findings f LEFT JOIN tickets t ON t.id=f.build_ticket WHERE f.finding_id=?1",
+            [identity, path],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Refused(format!("unknown held finding {identity}")))?;
+    if !ticket.is_empty() && state.is_none() {
+        return Err(Refused(format!("unknown ticket {ticket}")));
+    }
+    if pending {
+        return Err(Refused(format!("{ticket}: publication is pending")));
+    }
+    let blocked = !conflict(
+        db,
+        &ticket,
+        "",
+        true,
+        &HashSet::from([path.to_owned()]),
+        &[],
+    )?
+    .is_null();
+    if !blocked && acquired {
+        return Ok(Value::Null);
+    }
+    let plan = if !blocked && matches!(state.as_deref(), Some("assigned" | "checkpointed")) {
+        Some(saved(db, &ticket)?)
+    } else {
+        None
+    };
+    Ok(json!([blocked, unit, plan]))
+}
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-reservation-need" => {
+            let [identity, path]: [String; 2] = serde_json::from_str(request)?;
+            need(db, &identity, &path)
+        },
+        "decide-reservation-blocked" => {
+            let (id, ids): (String, Vec<String>) = serde_json::from_str(request)?;
+            let mut query = db.prepare(
+                "SELECT DISTINCT path FROM blocked_finding_needs
+                WHERE finding_id IN (SELECT value FROM json_each(?)) ORDER BY path",
+            )?;
+            let paths = query
+                .query_map([serde_json::to_string(&ids)?], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            if !paths.is_empty() {
+                return Err(Refused(format!("{id}: blocked need: {}", paths.join(", "))));
+            }
+            Ok(Value::Null)
+        },
         "decide-reservation-overlap" => {
             let (id, unit, same, paths, roots): (
                 String,
