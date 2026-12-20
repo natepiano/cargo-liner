@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 use rusqlite::params;
 use serde::Deserialize;
+use serde_json::Value;
 
 use super::store::Reply;
 use super::store::WriteError;
@@ -12,7 +13,7 @@ use super::store::WriteError;
 // Include the crate in equality even though the comparison log omits it.
 type Site = (String, String, String, i64, String);
 
-pub(super) fn compare(request: &str) -> Result<serde_json::Value, WriteError> {
+pub(super) fn compare(request: &str) -> Result<Value, WriteError> {
     let [python, rust]: [HashSet<Site>; 2] = serde_json::from_str(request)?;
     Ok(serde_json::json!([
         python.difference(&rust).collect::<Vec<_>>(),
