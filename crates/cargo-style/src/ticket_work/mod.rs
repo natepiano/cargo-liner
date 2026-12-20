@@ -5,6 +5,7 @@ mod dispatch;
 mod formatting;
 mod gate;
 mod phase;
+mod pipeline;
 mod verify;
 
 use std::ffi::OsString;
@@ -21,6 +22,7 @@ use self::dispatch::Widen;
 use self::formatting::FormatCheck;
 use self::gate::GateInput;
 use self::phase::Phase;
+use self::pipeline::Pipeline;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
@@ -36,6 +38,7 @@ enum Request {
     Format(FormatCheck),
     GatePlan(GateInput),
     Phase(Box<Phase>),
+    Pipeline(Pipeline),
     Recover(Recovery),
     VerifyPlan(VerifyInput),
     Widen(Widen),
@@ -86,6 +89,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::Format(input) => reply(&input.next()?),
         Request::GatePlan(input) => reply(&input.plan()?),
         Request::Phase(input) => reply(&input.prepare()),
+        Request::Pipeline(input) => reply(&input.check()?),
         Request::Recover(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),
         Request::Widen(input) => reply(&input.plan()),

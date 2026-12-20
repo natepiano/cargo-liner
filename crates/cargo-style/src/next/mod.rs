@@ -1,6 +1,6 @@
 //! Select one unit's next ticket without writing the ledger.
 
-mod checkpoint;
+pub(crate) mod checkpoint;
 mod constants;
 mod decision_staff;
 mod decision_work;
