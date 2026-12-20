@@ -30,11 +30,8 @@ enum Change {
 }
 
 fn suffix(name: &str) -> String {
-    if name.ends_with(".md") {
-        name.to_owned()
-    } else {
-        format!("{name}.md")
-    }
+    let base = name.strip_suffix(".md").unwrap_or(name);
+    format!("{base}.md")
 }
 
 fn stem(name: &str) -> &str {
