@@ -5,6 +5,7 @@ use super::FileRenamePlan;
 use crate::ledger_read::FindingEdit;
 use crate::ledger_read::FindingKind;
 use crate::rename_classifiers::RenameIntent;
+use crate::rename_classifiers::single_file;
 
 const PATH: &str = "crates/cargo-port/src/http/client/github_jobs_and_meta/repo_metadata.rs";
 const RENAMED: &str =
@@ -165,6 +166,11 @@ fn file_moves_resolve_the_source_folder() {
             MUTATION,
         ),
     ] {
+        let moved = single_file::file_rename(&FindingKind::Rename, LOCK, after);
+        assert!(
+            matches!(moved, Ok(file) if file.old == LOCK && file.new == expected),
+            "{after}"
+        );
         assert_eq!(
             single_move(LOCK, &instruction("lock.rs", after)).as_deref(),
             Some(expected),
@@ -233,6 +239,10 @@ fn invalid_paths_and_extra_moves_refuse_a_single_move() {
         if kind == "type" {
             edit.kind = FindingKind::Type;
         }
+        assert!(
+            single_file::file_rename(&edit.kind, path, after).is_err(),
+            "{path} {after}"
+        );
         assert_eq!(single_move(path, &edit), None, "{path} {after}");
     }
 }
@@ -269,6 +279,10 @@ fn additional_changes_prevent_a_single_file_move() {
             "lock.rs",
             &format!("Rename ledger/lock.rs to ledger/mutation_lock.rs; {clause}"),
         );
+        assert!(
+            single_file::file_rename(&edit.kind, LOCK, &edit.after).is_err(),
+            "{clause}"
+        );
         assert_eq!(single_move(LOCK, &edit), None, "{clause}");
     }
 }
@@ -290,6 +304,11 @@ fn the_classifier_refuses_negated_clauses_after_a_file_move() {
         let edit = instruction(
             "lock.rs",
             &format!("Rename ledger/lock.rs to ledger/mutation_lock.rs; {clause}"),
+        );
+        let moved = single_file::file_rename(&edit.kind, LOCK, &edit.after);
+        assert!(
+            matches!(moved,Ok(file) if file.old==LOCK && file.new==MUTATION),
+            "{clause}"
         );
         assert!(
             matches!(FileRenamePlan::read(LOCK, &edit), FileMoveParse::Invalid),
