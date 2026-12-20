@@ -37,14 +37,14 @@ mod tests {
     use crate::lint::run::LintRunStatus;
     use crate::lint::runtime;
 
-    fn run(status: LintRunStatus) -> LintRun {
+    fn run(lint_run_status: LintRunStatus) -> LintRun {
         LintRun {
-            run_id: "run-1".to_string(),
-            started_at: "2026-03-30T14:22:01-05:00".to_string(),
-            finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
-            duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
-            status,
-            commands: Vec::new(),
+            run_id:        "run-1".to_string(),
+            started_at:    "2026-03-30T14:22:01-05:00".to_string(),
+            finished_at:   LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
+            duration_ms:   LintRunDuration::MeasuredMilliseconds(17_000),
+            status:        lint_run_status,
+            commands:      Vec::new(),
             archive_bytes: 0,
         }
     }
