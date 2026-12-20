@@ -273,11 +273,37 @@ fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
 
 fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let [ids]: [Vec<String>; 1] = serde_json::from_str(input)?;
-    let resolved=db.query_row("SELECT finding_id,state FROM json_each(?) i JOIN held_findings h ON h.finding_id=i.value WHERE state IN ('built','withdrawn') ORDER BY i.key LIMIT 1",[serde_json::to_string(&ids)?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-    if let Some((id, state)) = resolved {
-        return Err(Refused(format!("{id}: finding already {state}")));
+    let mut query = db.prepare(
+        "WITH chosen AS (SELECT value AS id,key AS position FROM json_each(?1))
+         SELECT finding_id,rule,path,rule_blob,state,position FROM held_findings
+         LEFT JOIN chosen ON finding_id=chosen.id
+         WHERE position IS NOT NULL OR (state NOT IN ('waived','built','withdrawn') AND rule IN
+         (SELECT rule FROM held_findings JOIN chosen ON finding_id=chosen.id))
+         ORDER BY position IS NULL,position",
+    )?;
+    let mut rows = query.query([serde_json::to_string(&ids)?])?;
+    let mut newest = db.prepare(NEWEST)?;
+    let mut findings = Vec::new();
+    let mut judgments = Vec::new();
+    let mut remaining = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rule: String = row.get(1)?;
+        let path: String = row.get(2)?;
+        if row.get::<_, Option<i64>>(5)?.is_none() {
+            remaining.push([rule, path]);
+            continue;
+        }
+        let id: String = row.get(0)?;
+        let state: String = row.get(4)?;
+        if matches!(state.as_str(), "built" | "withdrawn") {
+            return Err(Refused(format!("{id}: finding already {state}")));
+        }
+        let pin: String = row.get(3)?;
+        let data = newest.query_row([&rule, &path], |r| r.get::<_, String>(0)).optional()?;
+        judgments.push(serde_json::from_str::<Value>(data.as_deref().unwrap_or("null"))?);
+        findings.push([id, rule, path, pin]);
     }
-    Ok(Value::Null)
+    Ok(json!({"findings": findings, "judgments": judgments, "remaining": remaining}))
 }
 
 fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {

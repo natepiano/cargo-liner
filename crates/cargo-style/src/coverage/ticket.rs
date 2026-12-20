@@ -1,6 +1,7 @@
 //! Evaluate one ticket command against one snapshot.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
@@ -62,7 +63,8 @@ enum Selection {
         judgments: Vec<CheckpointInput>,
     },
     Decline {
-        ids: Vec<String>,
+        commit:  String,
+        current: CurrentFindings,
     },
     Coverage {
         rule:   Option<String>,
@@ -82,6 +84,13 @@ struct CheckpointInput {
     path:  String,
     file:  bool,
     reads: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct CurrentFindings {
+    findings:  Vec<[String; 4]>,
+    judgments: Vec<Value>,
+    remaining: Vec<[String; 2]>,
 }
 
 struct DeclineCell {
@@ -174,17 +183,39 @@ impl TicketCoverage {
                 })
             });
         }
+        if let Selection::Decline {
+            commit, current, ..
+        } = &self.selection
+        {
+            let tip = stage_times::during!(Stage::Git, || source.tip(commit))?;
+            if let Some(result) =
+                stage_times::during!(Stage::Selection, || current.decide(&native, commit, &tip))
+            {
+                return Ok(TicketReply::Inputs {
+                    result,
+                    rules: native.rules().map(Rule::catalog_entry).collect(),
+                });
+            }
+        }
+        self.read_snapshot(&mut source, &native)
+    }
+
+    fn read_snapshot(
+        &self,
+        source: &mut FindingSource<'_>,
+        native: &Catalog,
+    ) -> Result<TicketReply, CoverageError> {
         source.read_ledger(&self.ledger, |source, connection| {
             stage_times::during!(Stage::Selection, || {
                 let revision = LedgerRevision::read(connection)?;
                 let result = match &self.selection {
                     Selection::Checkpoint { .. } => unreachable!(),
-                    Selection::Decline { ids } => decline(
+                    Selection::Decline { current, .. } => decline(
                         connection,
                         source,
-                        &native,
+                        native,
                         &ledger_read::read_synced_tip(connection)?,
-                        ids,
+                        current,
                     )?,
                     Selection::Coverage {
                         rule,
@@ -193,7 +224,7 @@ impl TicketCoverage {
                     } => {
                         let synced = ledger_read::read_synced_tip(connection)?;
                         let pins = RuleSnapshot::from_catalog(
-                            &native,
+                            native,
                             &ledger_read::historical_pins(connection)?,
                         );
                         let filter = CoverageFilter {
@@ -208,7 +239,7 @@ impl TicketCoverage {
                             },
                         };
                         let rules = RuleInputs {
-                            catalog: CoverageCatalog::from_native(&native),
+                            catalog: CoverageCatalog::from_native(native),
                             digest: pins.digest()?,
                             pins,
                         };
@@ -216,7 +247,7 @@ impl TicketCoverage {
                             &self.repo,
                             CoverageLedger::read(connection, &synced)?,
                             &rules,
-                            &native,
+                            native,
                             source,
                         )?;
                         let report: StoredReport =
@@ -226,13 +257,13 @@ impl TicketCoverage {
                     Selection::Repeated { base, cells } => {
                         let synced = ledger_read::read_synced_tip(connection)?;
                         let pins = RuleSnapshot::from_catalog(
-                            &native,
+                            native,
                             &ledger_read::historical_pins(connection)?,
                         );
                         let judgments = BaseJudgments {
                             synced: &synced,
                             base,
-                            catalog: &native,
+                            catalog: native,
                             pins: &pins,
                         };
                         let repeated = judgments.repeated(
@@ -258,6 +289,57 @@ impl TicketCoverage {
                     rules: native.rules().map(Rule::catalog_entry).collect(),
                 })
             })
+        })
+    }
+}
+
+impl CurrentFindings {
+    // The writer supplies the newest held judgment for each file. Other inputs need history.
+    fn decide(&self, catalog: &Catalog, commit: &str, tip: &RepositoryTip) -> Option<TicketResult> {
+        let mut decisions = Vec::new();
+        let mut positions = HashMap::new();
+        let mut groups = Vec::<(&String, &String, Vec<&String>, Outcome)>::new();
+        let remaining: HashSet<_> = self
+            .remaining
+            .iter()
+            .map(|[rule, path]| (rule, path))
+            .collect();
+        for ([id, name, path, pin], row) in self.findings.iter().zip(&self.judgments) {
+            let rule = component(catalog, name)?;
+            let definition = catalog.discoveries(rule_snapshot::base_rule(name)).next()?;
+            if cell_scope(&rule, path, tip) != InputScope::File
+                || definition.identity.is_empty()
+                || definition.pin != *pin
+                || (!row.is_null()
+                    && (row[3] != commit
+                        || row[6] != *pin
+                        || row[7] != "file"
+                        || row[10] != "null"
+                        || row[8] != tip.blob(path)?))
+            {
+                return None;
+            }
+            let answer = if row.is_null() {
+                Outcome::Missing
+            } else if row[0] != row[11] {
+                Outcome::Changed
+            } else if remaining.contains(&(name, path)) {
+                Outcome::Held
+            } else {
+                Outcome::Waived
+            };
+            let index = *positions.entry((name, path)).or_insert_with(|| {
+                groups.push((name, path, Vec::new(), answer));
+                groups.len() - 1
+            });
+            groups[index].2.push(id);
+        }
+        for group in groups {
+            decisions.push(json!(group));
+        }
+        Some(TicketResult::Decline {
+            decisions,
+            unknown: Vec::new(),
         })
     }
 }
@@ -345,47 +427,44 @@ fn decline(
     source: &mut FindingSource<'_>,
     catalog: &Catalog,
     commit: &str,
-    ids: &[String],
+    current: &CurrentFindings,
 ) -> Result<TicketResult, CoverageError> {
     let tip = source.tip(commit)?;
     let mut cells = Vec::<DeclineCell>::new();
     let mut index = HashMap::new();
     let mut unknown = Vec::new();
     let mut history = ledger_read::historical_pins(db)?;
-    let mut query=db.prepare("WITH chosen AS (SELECT value AS id,key AS position FROM json_each(?1))
- SELECT finding_id,rule,path,rule_blob,position FROM held_findings LEFT JOIN chosen ON finding_id=chosen.id
- WHERE position IS NOT NULL OR (state NOT IN ('waived','built','withdrawn') AND rule IN
- (SELECT rule FROM held_findings JOIN chosen ON finding_id=chosen.id))
- ORDER BY position IS NULL,position")?;
-    let mut rows = query.query([serde_json::to_string(ids)?])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let name: String = row.get(1)?;
-        let path: String = row.get(2)?;
-        let chosen = row.get::<_, Option<i64>>(4)?.is_some();
-        let Some(rule) = component(catalog, &name) else {
-            if chosen {
-                unknown.push(id);
+    let chosen = current
+        .findings
+        .iter()
+        .map(|[id, rule, path, pin]| (rule, path, Some((id, pin))));
+    let others = current
+        .remaining
+        .iter()
+        .map(|[rule, path]| (rule, path, None));
+    for (name, path, selected) in chosen.chain(others) {
+        let Some(rule) = component(catalog, name) else {
+            if let Some((id, _)) = selected {
+                unknown.push(id.clone());
             }
             continue;
         };
         let path =
             if rule.policy.tier == Tier::D && rule.policy.input_scope == RuleInputScope::Manifest {
-                tip.crate_of(&path).to_owned()
+                tip.crate_of(path).to_owned()
             } else {
-                path
+                path.clone()
             };
         let key = (name.clone(), path.clone());
-        if chosen {
-            let pin: String = row.get(3)?;
+        if let Some((id, pin)) = selected {
             history
-                .entry(rule_snapshot::base_rule(&name).to_owned())
+                .entry(rule_snapshot::base_rule(name).to_owned())
                 .or_default()
                 .push(pin.clone());
             let i = *index.entry(key).or_insert_with(|| {
                 let scope = cell_scope(&rule, &path, &tip);
                 cells.push(DeclineCell {
-                    rule: name,
+                    rule: name.clone(),
                     path,
                     scope,
                     ids: Vec::new(),
@@ -394,8 +473,8 @@ fn decline(
                 });
                 cells.len() - 1
             });
-            cells[i].ids.push(id);
-            cells[i].members.push(pin);
+            cells[i].ids.push(id.clone());
+            cells[i].members.push(pin.clone());
         } else if let Some(&i) = index.get(&key) {
             cells[i].shared = true;
         }
