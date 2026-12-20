@@ -127,6 +127,10 @@ enum TicketResult {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketReply {
+    Inputs {
+        result: TicketResult,
+        rules:  Vec<Value>,
+    },
     Read {
         ledger_revision: LedgerRevision,
         result:          TicketResult,
@@ -157,15 +161,24 @@ impl TicketCoverage {
             Some(&self.checkout)
         ))?;
         let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
+        if let Selection::Checkpoint {
+            commit,
+            family,
+            judgments,
+        } = &self.selection
+        {
+            return stage_times::during!(Stage::Selection, || {
+                Ok(TicketReply::Inputs {
+                    result: checkpoint(&mut source, &native, commit, family, judgments)?,
+                    rules:  native.rules().map(Rule::catalog_entry).collect(),
+                })
+            });
+        }
         source.read_ledger(&self.ledger, |source, connection| {
             stage_times::during!(Stage::Selection, || {
                 let revision = LedgerRevision::read(connection)?;
                 let result = match &self.selection {
-                    Selection::Checkpoint {
-                        commit,
-                        family,
-                        judgments,
-                    } => checkpoint(source, &native, commit, family, judgments)?,
+                    Selection::Checkpoint { .. } => unreachable!(),
                     Selection::Decline { ids } => decline(
                         connection,
                         source,
