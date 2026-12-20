@@ -24,14 +24,6 @@ pub(crate) enum Evaluation {
         path: PathBuf,
         text: String,
     },
-    Title {
-        path: PathBuf,
-        text: String,
-    },
-    Prefilter {
-        path: PathBuf,
-        text: String,
-    },
     Units {
         corpus: Corpus,
         files:  Vec<PathBuf>,
@@ -53,15 +45,13 @@ pub(crate) enum Evaluation {
 impl Evaluation {
     pub(crate) fn evaluate(&self) -> Value {
         match self {
-            Self::Title { path, text } => json!({"title":title(path,text)}),
             Self::Metadata { path, text } => {
-                fields(path, text).map_or_else(invalid, |fields| json!({"fields":fields}))
+                let title = title(path, text);
+                fields(path, text).map_or_else(
+                    |reason| json!({"title": title, "invalid": reason}),
+                    |fields| metadata(path, title, &fields),
+                )
             },
-            Self::Prefilter { path, text } => fields(path, text)
-                .and_then(|fields| {
-                    prefilter(path, &fields).map(|value| json!({"pre_filter": value}))
-                })
-                .unwrap_or_else(invalid),
             Self::Units { corpus, files } => corpus.units(files).unwrap_or_else(invalid),
             Self::Focus { corpus, requested } => corpus.focus(requested).unwrap_or_else(invalid),
             Self::History {
@@ -90,7 +80,14 @@ impl Evaluation {
 
 fn invalid(reason: String) -> Value { json!({"invalid":Value::String(reason)}) }
 
-fn title<'a>(path: &'a Path, text: &'a str) -> &'a str {
+pub(super) fn metadata(path: &Path, title: &str, fields: &Fields) -> Value {
+    match prefilter(path, fields) {
+        Ok(value) => json!({"title": title, "fields": fields, "pre_filter": value}),
+        Err(reason) => json!({"title": title, "fields": fields, "invalid_filter": reason}),
+    }
+}
+
+pub(super) fn title<'a>(path: &'a Path, text: &'a str) -> &'a str {
     source_lines::split_lines(text)
         .find(|line| line.starts_with('#'))
         .map_or_else(

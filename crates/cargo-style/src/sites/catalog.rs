@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::evaluation;
 use super::frontmatter;
 use super::frontmatter::Field;
 use super::frontmatter::Fields;
@@ -54,6 +55,7 @@ pub(crate) struct Rule {
     pub(crate) identity:  String,
     pub(crate) mode:      ProposalMode,
     fields:               Fields,
+    title:                String,
     body_identity:        String,
     path:                 PathBuf,
     origin:               Origin,
@@ -366,6 +368,7 @@ impl Rule {
             pin,
             reach: reach.clone(),
             fields,
+            title: evaluation::title(&path, text).to_owned(),
             body_identity: rule_snapshot::body_identity(text),
             policy,
             listing,
@@ -394,7 +397,7 @@ impl Rule {
             "surface": self.policy.surface, "member": member, "directory": self.reach,
             "mode_propose": self.mode == ProposalMode::Restructure,
             "approval": matches!(self.fields.get("approval"), Some(Field::Scalar(_))),
-            "pre_filter": self.fields.get("pre_filter"), "candidates": self.fields.get("candidates"),
+            "metadata": evaluation::metadata(path, &self.title, &self.fields),
             "body_identity": self.body_identity, "judgment_identity": self.identity,
             "origin": match self.origin { Origin::Global => "global", Origin::Local => "local" },
             "name": path.file_stem().and_then(|name| name.to_str()),
