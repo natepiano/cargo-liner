@@ -5,6 +5,7 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use serde_json::json;
 
+use super::berth;
 use super::create::TicketDraft;
 use super::pins;
 use super::pipeline;
@@ -14,6 +15,7 @@ use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        name if name.starts_with("decide-claim-") => berth::decide(db, name, request),
         name if name.starts_with("decide-pipeline-") => pipeline::read(db, name, request),
         name if name.starts_with("decide-reservation-") => reservation::read(db, name, request),
         "decide-add" => {
