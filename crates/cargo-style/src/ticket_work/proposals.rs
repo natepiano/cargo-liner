@@ -13,6 +13,7 @@ use super::RequestError;
 use crate::coverage::Cell;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
+use crate::footprint;
 use crate::ledger_read;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerReadFailure;
@@ -25,7 +26,6 @@ use crate::queue::state::PilotScope;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::source_lines;
-use crate::tip_view;
 
 #[derive(Deserialize)]
 pub(super) struct Filing {
@@ -83,7 +83,7 @@ impl Filing {
 pub(super) fn member<'a>(directories: &'a [String], path: &str) -> &'a str {
     directories
         .iter()
-        .filter(|directory| tip_view::under(path, directory))
+        .filter(|directory| footprint::under(path, directory))
         .max_by_key(|directory| directory.len())
         .map_or(".", String::as_str)
 }
