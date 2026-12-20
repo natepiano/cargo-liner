@@ -2,6 +2,8 @@
 
 mod admission;
 mod edits;
+#[cfg(test)]
+mod local_tests;
 mod location;
 mod visibility;
 
