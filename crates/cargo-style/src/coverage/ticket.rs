@@ -209,7 +209,7 @@ impl TicketCoverage {
             stage_times::during!(Stage::Selection, || {
                 let revision = LedgerRevision::read(connection)?;
                 let result = match &self.selection {
-                    Selection::Checkpoint { .. } => unreachable!(),
+                    Selection::Checkpoint { .. } => return Err(CoverageError::Usage),
                     Selection::Decline { current, .. } => decline(
                         connection,
                         source,
