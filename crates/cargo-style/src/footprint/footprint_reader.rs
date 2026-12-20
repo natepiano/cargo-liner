@@ -17,7 +17,6 @@ use super::checkout_crates::CrateRoot;
 use super::constants::MODULE_SYNTAX_BYTES;
 use super::constants::UNREAD_PATH_STRING;
 use super::paths::FootprintPaths;
-use crate::finding_source::EntryKind;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::NamingSearch;
@@ -222,7 +221,7 @@ impl<'a> FootprintReader<'a> {
             let entries = Rc::clone(entries);
             for (path, entry) in entries.iter() {
                 let rust = tip_view::is_rust_path(path);
-                if entry.kind != EntryKind::Blob
+                if !entry.is_regular_file()
                     || !(rust || !self.qualified.is_empty() && tip_view::is_markdown_path(path))
                 {
                     continue;

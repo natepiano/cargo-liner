@@ -270,6 +270,12 @@ pub(crate) struct TreeEntry {
     pub(crate) kind:   EntryKind,
 }
 
+impl TreeEntry {
+    pub(crate) fn is_regular_file(&self) -> bool {
+        matches!(self.mode.as_str(), "100644" | "100755")
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) enum EntryKind {
     Blob,

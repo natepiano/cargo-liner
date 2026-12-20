@@ -1,6 +1,7 @@
 //! Check decisions without changing the ticket.
 
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Output;
 
@@ -263,6 +264,32 @@ fn new_reference_after_base_couples_the_findings() -> TestResult<()> {
     assert_eq!(successful(&read(repo, &request)?)?["kept"], json!(["a"]));
     let tip = commit(repo, "fn added() { use crate::Outcome::Old; }")?;
     db.execute("UPDATE sync SET tip=?", [tip])?;
+    refuse(&read(repo, &request)?, DROP);
+    Ok(())
+}
+
+#[test]
+fn a_symlink_target_does_not_couple_findings() -> TestResult<()> {
+    let root = fixture_tempdir("yield-link-");
+    let repo = root.path();
+    let db = setup(repo)?;
+    db.execute_batch(
+        r#"UPDATE tickets SET finding_ids='["a","c"]';
+        INSERT INTO finding_needs VALUES('c','src/x.rs');"#,
+    )?;
+    let link = repo.join("src/x.rs");
+    symlink("a.rs", &link)?;
+    let tip = commit(repo, "")?;
+    db.execute("UPDATE sync SET tip=?", [tip])?;
+    let request = names(&["c"]);
+    let reply = successful(&read(repo, &request)?)?;
+    assert_eq!(reply["kept"], json!(["a"]));
+    assert_eq!(reply["paths"]["a"], json!(["src/a.rs", "src/first.rs"]));
+
+    fs::remove_file(&link)?;
+    fs::write(&link, "mod a;")?;
+    let regular = commit(repo, "")?;
+    db.execute("UPDATE sync SET tip=?", [regular])?;
     refuse(&read(repo, &request)?, DROP);
     Ok(())
 }
