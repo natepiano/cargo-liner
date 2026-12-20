@@ -17,6 +17,7 @@ use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::rule_snapshot::Surface;
+use crate::sites::Catalog;
 use crate::sites::Reach;
 use crate::sites::Rule;
 use crate::sites::RulePolicy;
@@ -92,6 +93,15 @@ pub(super) struct RuleInputs {
 }
 
 impl CoverageCatalog {
+    pub(super) fn from_native(native: &Catalog) -> Self {
+        Self {
+            rules: native
+                .classified_rules()
+                .map(|rule| (rule.id.clone(), CoverageRule::from_native(rule)))
+                .collect(),
+        }
+    }
+
     pub(super) fn read(path: &Path) -> Result<RuleInputs, CoverageError> {
         let bytes = outside_reads::read(path).map_err(CoverageError::OpenRules)?;
         let snapshot: Value = serde_json::from_slice(&bytes).map_err(CoverageError::DecodeRules)?;

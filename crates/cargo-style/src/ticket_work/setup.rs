@@ -16,6 +16,7 @@ use super::lint_records::Verification;
 use super::lint_supervision::Supervision;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
+use crate::coverage::TicketCoverage;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::tip_view;
@@ -28,6 +29,7 @@ enum Setup {
     LintCleanup(Cleanup),
     LintSupervision(Supervision),
     LintRecords(Verification),
+    TicketCoverage(Box<TicketCoverage>),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
     Validate {
@@ -197,6 +199,7 @@ impl Setup {
             Self::LintCleanup(input) => input.decide(),
             Self::LintSupervision(input) => input.decide(),
             Self::LintRecords(input) => Ok(input.result()),
+            Self::TicketCoverage(input) => Ok(input.read()),
             Self::RuleCatalog(input) => Ok(input.read()),
             Self::RuleEvaluation(input) => Ok(input.evaluate()),
             Self::Validate { check } => check.validate(),
