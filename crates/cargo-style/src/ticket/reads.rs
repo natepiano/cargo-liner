@@ -30,6 +30,7 @@ use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SearchFiles;
 use crate::footprint::NameSearch;
+use crate::footprint::ReservationRequest;
 use crate::ledger_read;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerRevision;
@@ -41,6 +42,7 @@ use crate::rule_snapshot::RuleSnapshot;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Reservation(ReservationRequest),
     Candidates {
         decision: Candidates,
     },
@@ -115,6 +117,9 @@ pub(super) fn read(
     input: &str,
 ) -> Result<Value, Box<dyn Error>> {
     let request = serde_json::from_str(input)?;
+    if matches!(request, Request::Reservation(_)) {
+        select_search_locale();
+    }
     if let Request::Follow(follow) = request {
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
@@ -156,6 +161,7 @@ pub(super) fn read(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        ("checkpoint", Request::Reservation(plan)) => plan.read(&tx, repo)?,
         ("checkpoint", Request::Candidates { decision }) => decision.read(&tx, repo)?,
         ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, ledger, decision)?,
         ("checkpoint", Request::RecheckMerged { policy }) => {
