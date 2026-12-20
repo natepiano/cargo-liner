@@ -18,6 +18,7 @@ mod merge;
 mod maintenance;
 #[path = "../publication.rs"]
 mod publication;
+mod schema;
 #[path = "../store.rs"]
 mod store;
 
@@ -65,7 +66,11 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
             "ticket writes require a write transaction".into(),
         ));
     }
-    let reply = store::write(&connection, &action, &request)
-        .map_err(|error| Error::UserFunctionError(Box::new(error)))?;
+    let reply = if action == "schema" {
+        schema::open(&connection)
+    } else {
+        store::write(&connection, &action, &request)
+    }
+    .map_err(|error| Error::UserFunctionError(Box::new(error)))?;
     serde_json::to_string(&reply).map_err(|error| Error::UserFunctionError(Box::new(error)))
 }
