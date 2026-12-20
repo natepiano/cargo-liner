@@ -11,6 +11,7 @@ use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        name if name.starts_with("decide-finding-") => super::findings::decide(db, name, request),
         name if name.starts_with("decide-record-") => super::record::decide(db, name, request),
         "decide-handoff" => {
             let [request]: [super::handoff::Request; 1] = serde_json::from_str(request)?;
