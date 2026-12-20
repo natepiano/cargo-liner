@@ -292,6 +292,68 @@ mod tests {
     const LINES: usize = 4096;
 
     #[test]
+    fn parameter_owner_depends_on_the_signature_but_not_the_body() -> Result<(), UnreadableItems> {
+        let source = "fn work(\n    item: &ImplItem,\n) -> bool { inspect(item) }\n";
+        let original = SourceSites::read(&Utf8Source::new(source.to_owned()))?;
+        for changed in [
+            source.replace("-> bool", "-> SurfaceReferenceMatch"),
+            source.replace("&ImplItem", "&mut ImplItem"),
+        ] {
+            let sites = SourceSites::read(&Utf8Source::new(changed))?;
+            assert!(!original.same_owner(2, &sites, 2)?);
+        }
+        let body = source.replace("inspect(item)", "consume(item)");
+        let sites = SourceSites::read(&Utf8Source::new(body))?;
+        assert!(original.same_owner(2, &sites, 2)?);
+        Ok(())
+    }
+
+    fn assert_unproved_owner(source: &str) {
+        let reading = SourceSites::read(&Utf8Source::new(source.to_owned()));
+        assert!(
+            reading.and_then(|sites| sites.check_owner(1)).is_err(),
+            "{source}"
+        );
+    }
+
+    fn assert_hidden_item_refused(item: &str) {
+        for prefix in [
+            "unrecognized",
+            r#"unrecognized pub(crate) const unsafe extern "C""#,
+            "async unrecognized",
+        ] {
+            assert_unproved_owner(&format!("fn container() {{ {prefix} {item} }}"));
+        }
+    }
+
+    #[test]
+    fn refuses_fn_behind_qualifier() { assert_hidden_item_refused("fn work() {}"); }
+
+    #[test]
+    fn refuses_struct_behind_qualifier() { assert_hidden_item_refused("struct Work { a: u8 }"); }
+
+    #[test]
+    fn refuses_enum_behind_qualifier() { assert_hidden_item_refused("enum Work { A }"); }
+
+    #[test]
+    fn refuses_trait_behind_qualifier() { assert_hidden_item_refused("trait Work {}"); }
+
+    #[test]
+    fn refuses_impl_behind_qualifier() { assert_hidden_item_refused("impl Work {}"); }
+
+    #[test]
+    fn refuses_mod_behind_qualifier() { assert_hidden_item_refused("mod work {}"); }
+
+    #[test]
+    fn refuses_static_behind_qualifier() { assert_hidden_item_refused("static WORK: u8 = 1;"); }
+
+    #[test]
+    fn refuses_type_behind_qualifier() { assert_hidden_item_refused("type Work = u8;"); }
+
+    #[test]
+    fn refuses_use_behind_qualifier() { assert_hidden_item_refused("use crate::Work;"); }
+
+    #[test]
     fn blank_line_indexes_count_toward_the_site_proof_budget() -> Result<(), UnreadableItems> {
         let blank = "\n".repeat(LINES - 1);
         let old = Utf8Source::new(format!("{blank}fn old() {{}}\n"));
