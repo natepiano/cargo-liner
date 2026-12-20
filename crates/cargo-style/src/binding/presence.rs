@@ -233,10 +233,21 @@ impl BindingScan {
 
 fn macro_refusal(words: &[&str], name: &str, uncertain: bool) -> bool {
     for (index, &word) in words.iter().enumerate() {
-        if matches!(word, "include" | "macro" | "macro_rules") {
+        let following = words.get(index + 1).copied().unwrap_or("");
+        // A number token can absorb both dots and the upper bound in 0..include.
+        if word.ends_with("..include") {
             return true;
         }
-        let following = words.get(index + 1).copied().unwrap_or("");
+        if word == "include" {
+            let member = index >= 2 && words[index - 1] == "." && !words[index - 2].ends_with('.');
+            if !member || following == "!" {
+                return true;
+            }
+            continue;
+        }
+        if matches!(word, "macro" | "macro_rules") {
+            return true;
+        }
         if word != name || following == "::" {
             continue;
         }
@@ -294,4 +305,61 @@ pub(super) fn unique_owners(owners: &[&EnclosingItem], items: &[EnclosingItem]) 
             .count()
             == 1
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+
+    use super::BindingScan;
+    use super::PolicyInput;
+    use super::Presence;
+
+    fn assertion_presence(argument: &str) -> Result<Presence, Box<dyn Error>> {
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(
+            file.path(),
+            "inert_attributes = []\nstd_macros = [\"assert_eq\", \"vec\"]\n",
+        )?;
+        let policy = PolicyInput::from(file.path().to_owned());
+        let scan = BindingScan::read(format!(
+            "fn sample() {{ let old = 1; assert_eq!(config.lint.include, {argument}); }}"
+        ))?;
+        let declaration = scan
+            .words
+            .iter()
+            .position(|word| word == "old")
+            .ok_or("missing old")?;
+        let scope = scan.scope_at(declaration)?;
+        Ok(scan.presence(&scope, "wanted", &policy))
+    }
+
+    #[test]
+    fn assert_eq_accepts_the_include_field() -> Result<(), Box<dyn Error>> {
+        assert!(matches!(assertion_presence("vec![1]")?, Presence::Clear));
+        Ok(())
+    }
+
+    #[test]
+    fn assert_eq_still_refuses_unsafe_arguments() -> Result<(), Box<dyn Error>> {
+        for argument in [
+            "custom!()",
+            "other::vec![1]",
+            r#"include!("items.rs")"#,
+            "{ use std::include; 1 }",
+            "other::include",
+            "start..include",
+            "0..include",
+            "0. .include",
+            "{ macro_rules! local { () => {} } 1 }",
+            "{ let wanted = 1; wanted }",
+        ] {
+            assert!(
+                matches!(assertion_presence(argument)?, Presence::Refused(_)),
+                "Accepted {argument}"
+            );
+        }
+        Ok(())
+    }
 }

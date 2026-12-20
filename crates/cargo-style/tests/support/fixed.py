@@ -9,12 +9,13 @@ from pathlib import Path
 import pwd
 import socket
 import sqlite3
-import subprocess
 import sys
 
 
 def relocate_manifest(root):
     """Git hashes the absolute workspace member. Rebuild the commit under this test directory."""
+    import subprocess
+
     repo = root / "repo"
     env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
@@ -70,10 +71,11 @@ def restore(root, name):
         raise ValueError(f"No reply in {name}")
     if name.startswith("next/"):
         relocate_staff(root, name, data)
+    resolved_root = root.resolve()
     links = []
     for relative, (kind, value) in data["files"].items():
         path = root / relative
-        if not path.resolve().is_relative_to(root.resolve()) or ".." in Path(relative).parts:
+        if not path.resolve().is_relative_to(resolved_root) or ".." in Path(relative).parts:
             raise ValueError(relative)
         match kind:
             case "directory":

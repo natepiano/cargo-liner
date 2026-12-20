@@ -20,7 +20,6 @@ use std::path::PathBuf;
 use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use ledger_revision::observed_revision;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -34,6 +33,7 @@ use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
 use support::process::start;
+use tempfile::TempDir;
 
 const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
 
@@ -283,12 +283,37 @@ enum Entry {
     Symlink(PathBuf),
 }
 
+// SQLite synchronizes each new cache and ledger. Keep those writes on tmpfs when
+// the fixture can also execute its Git and SSH scripts there.
+fn next_directory(prefix: &str) -> TempDir {
+    #[cfg(target_os = "linux")]
+    if env::var_os("CARGO_BERTH_TEST_SCRATCH_ROOT").is_none()
+        && fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
+            mounts.lines().any(|line| {
+                let mut fields = line.split_whitespace().skip(1);
+                fields.next() == Some("/dev/shm")
+                    && fields.next() == Some("tmpfs")
+                    && fields
+                        .next()
+                        .is_some_and(|flags| !flags.split(',').any(|flag| flag == "noexec"))
+            })
+        })
+        && let Ok(directory) = tempfile::Builder::new()
+            .prefix(prefix)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/dev/shm")
+    {
+        return directory;
+    }
+    cargo_berth_test_support::fixture_tempdir(prefix)
+}
+
 #[test]
 fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
 
 #[test]
 fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-next-timing-");
+    let fixture = next_directory("cargo-style-next-timing-");
     let root = fixture.path();
     let reports = root.join("reports");
     fs::create_dir(&reports)?;
@@ -786,7 +811,7 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-decision-stores-");
+    let fixture = next_directory("cargo-style-decision-stores-");
     let root = fixture.path();
     for case in oracle_cases(root, "decision-stores")? {
         if case.name == "decision-in-former-store" {
@@ -825,12 +850,12 @@ fn check_document_history_without_temp(
     )?;
     fs::remove_dir_all(directory.join("showrunners/review-folders"))?;
 
-    let fallback = output_with_input(
+    let fallback = start(
         next_command(root, directory, unit, StaffSource::Local)?
             .env("TMPDIR", root.join("missing-temp"))
             .env(STATE_DIRECTORY, root.join("fallback-state")),
-        &[],
-    )?;
+    )?
+    .output_with_input(&[])?;
     assert_eq!(fallback.stderr, registered.stderr);
     assert_eq!(fallback.status, registered.status);
     assert_eq!(fallback.stdout, registered.stdout);
@@ -869,7 +894,7 @@ fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> 
 
 #[test]
 fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-decision-work-tree-");
+    let fixture = next_directory("cargo-style-decision-work-tree-");
     let root = fixture.path();
     for case in oracle_cases(root, "relative-decision-store")? {
         let work_tree = root.join(&case.name).join("repo");
@@ -881,6 +906,42 @@ fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()>
 #[test]
 fn next_keeps_legacy_decisions_when_staff_has_a_visitor() -> TestResult<()> {
     compare_group("visitor-staff")
+}
+
+// Keep the connection open until next finishes so SQLite retains the WAL files.
+fn open_wal(directory: &Path) -> TestResult<Connection> {
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE wal_probe (id INTEGER);")?;
+    assert!(directory.join("ledger.sqlite-wal").is_file());
+    Ok(ledger)
+}
+
+#[test]
+fn next_reads_wal_with_remote_staff() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-remote-wal-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "remote-staff")?
+        .into_iter()
+        .find(|case| case.name == "staff-authority-unreachable")
+        .ok_or("missing remote staff case")?;
+    let _ledger = open_wal(&root.join(&case.name))?;
+    compare_case(root, case)
+}
+
+#[test]
+fn next_reads_wal_with_an_alternate_home() -> TestResult<()> {
+    with_next_fixture("relative-decision-store", |answers| {
+        let home = answers.root.join("another-home");
+        fs::create_dir(&home)?;
+        let _ledger = open_wal(answers.directory)?;
+        let output = answers.next_under(&home, &answers.root.join("fresh-state"))?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -918,7 +979,7 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 
 #[test]
 fn next_preserves_the_reply_when_it_removes_the_old_table() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-next-");
+    let fixture = next_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, "selected")?
         .into_iter()
@@ -1309,9 +1370,7 @@ fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
 
 #[test]
 fn document_history_rechecks_its_inputs() -> TestResult<()> {
-    with_follow_memo(|answers| {
-        let doc = answers.root.join("production.md");
-        let current = fs::read_to_string(&doc)?;
+    with_document_history(|answers| {
         let home = answers.root.join("home");
         let alternate = answers.root.join("another-home");
         let first_target = answers.root.join("first-store");
@@ -1321,43 +1380,9 @@ fn document_history_rechecks_its_inputs() -> TestResult<()> {
         }
         symlink(&first_target, home.join("historic"))?;
         symlink(&second_target, alternate.join("historic"))?;
-        fs::write(
-            &doc,
-            format!(
-                "{current}
-- **Proposals:** `~/historic`
-"
-            ),
-        )?;
-        let _ = git(answers.root, &["add", "--", "production.md"])?;
-        let _ = git(
-            answers.root,
-            &["commit", "-qm", "Record the former proposal store"],
-        )?;
-        fs::write(&doc, &current)?;
-        let _ = git(
-            answers.root,
-            &["commit", "-qam", "Remove the former store setting"],
-        )?;
-
-        let initial = answers.next(answers.unit)?;
-        assert!(
-            initial.status.success(),
-            "{}",
-            String::from_utf8_lossy(&initial.stderr)
-        );
-        let history: String = answers.database()?.query_row(
-            "SELECT folders FROM document_histories WHERE document = ?1",
-            [&doc.to_string_lossy()],
-            |row| row.get(0),
-        )?;
-        assert_eq!(
-            serde_json::from_str::<Value>(&history)?,
-            json!(["~/historic"])
-        );
-
+        answers.record_former_store()?;
         let warm = answers.next_under(&alternate, answers.store)?;
-        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
+        let fresh_store = tempfile::tempdir_in(answers.root)?;
         let fresh = answers.next_under(&alternate, fresh_store.path())?;
         assert_eq!(warm.status, fresh.status);
         assert_eq!(warm.stdout, fresh.stdout);
@@ -1366,21 +1391,23 @@ fn document_history_rechecks_its_inputs() -> TestResult<()> {
         fs::remove_file(alternate.join("historic"))?;
         symlink(&first_target, alternate.join("historic"))?;
         let warm = answers.next_under(&alternate, answers.store)?;
-        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
+        let fresh_store = tempfile::tempdir_in(answers.root)?;
         let fresh = answers.next_under(&alternate, fresh_store.path())?;
         assert_eq!(warm.status, fresh.status);
         assert_eq!(warm.stdout, fresh.stdout);
         assert_eq!(warm.stderr, fresh.stderr);
 
+        Ok(())
+    })
+}
+
+#[test]
+fn document_history_rechecks_shallow_and_ref_inputs() -> TestResult<()> {
+    with_document_history(|answers| {
+        answers.record_former_store()?;
         let current_tip = git(answers.root, &["rev-parse", "HEAD"])?;
         let shallow = answers.root.join(".git/shallow");
-        fs::write(
-            &shallow,
-            format!(
-                "{current_tip}
-"
-            ),
-        )?;
+        fs::write(&shallow, format!("{current_tip}\n"))?;
         let warm = answers.next(answers.unit)?;
         let fresh = answers.next_without_store()?;
         assert_eq!(warm.status, fresh.status);
@@ -1393,6 +1420,46 @@ fn document_history_rechecks_its_inputs() -> TestResult<()> {
 }
 
 impl NextFixture<'_> {
+    fn record_former_store(&self) -> TestResult<()> {
+        let doc = self.root.join("production.md");
+        let current = fs::read_to_string(&doc)?;
+        fs::write(
+            &doc,
+            format!(
+                "{current}
+- **Proposals:** `~/historic`
+"
+            ),
+        )?;
+        let _ = git(self.root, &["add", "--", "production.md"])?;
+        let _ = git(
+            self.root,
+            &["commit", "-qm", "Record the former proposal store"],
+        )?;
+        fs::write(&doc, &current)?;
+        let _ = git(
+            self.root,
+            &["commit", "-qam", "Remove the former store setting"],
+        )?;
+
+        let initial = self.next(self.unit)?;
+        assert!(
+            initial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initial.stderr)
+        );
+        let history: String = self.database()?.query_row(
+            "SELECT folders FROM document_histories WHERE document = ?1",
+            [&doc.to_string_lossy()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&history)?,
+            json!(["~/historic"])
+        );
+        Ok(())
+    }
+
     fn check_document_history_ref_change(&self, current_tip: &str) -> TestResult<()> {
         let next_tip = git(
             self.root,
@@ -1463,12 +1530,16 @@ exec git "$@"
 
 #[test]
 fn document_history_reads_the_pinned_commits_during_a_ref_race() -> TestResult<()> {
-    with_follow_memo(|answers| {
+    with_document_history(|answers| {
         let head = answers.commit_document_baseline()?;
         let other = answers.commit_document_path("intervening-store")?;
         let _ = git(answers.root, &["reset", "--hard", "-q", &head])?;
-        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
-        let expected = answers.next_under(&answers.root.join("home"), fresh_store.path())?;
+        let expected = answers.next(answers.unit)?;
+        assert!(
+            expected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
         let raced = answers.read_during_history_ref_change(&other, &head)?;
         assert_eq!(
             fs::read_to_string(answers.root.join("log-race"))?.trim(),
@@ -1485,12 +1556,21 @@ fn document_history_reads_the_pinned_commits_during_a_ref_race() -> TestResult<(
 
 #[test]
 fn document_history_rechecks_patch_inputs() -> TestResult<()> {
-    with_follow_memo(|answers| {
+    check_patch_inputs(".git/info/attributes")
+}
+
+#[test]
+fn document_history_rechecks_global_patch_inputs() -> TestResult<()> {
+    check_patch_inputs("global-attributes")
+}
+
+fn check_patch_inputs(path: &str) -> TestResult<()> {
+    with_document_history(|answers| {
         let head = answers.commit_document_baseline()?;
         let former = answers.commit_document_path("historic-store")?;
         let _ = git(answers.root, &["update-ref", "refs/heads/former", &former])?;
         let _ = git(answers.root, &["reset", "--hard", "-q", &head])?;
-        let info = answers.root.join(".git/info/attributes");
+        let attributes = answers.root.join(path);
         let global = answers.root.join("global-attributes");
         let _ = git(
             answers.root,
@@ -1501,24 +1581,21 @@ fn document_history_rechecks_patch_inputs() -> TestResult<()> {
             ],
         )?;
         let expected = BTreeSet::from(["~/historic-store".to_owned()]);
-        for attributes in [info, global] {
-            fs::create_dir_all(attributes.parent().ok_or("no attributes folder")?)?;
-            let output = answers.next(answers.unit)?;
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(answers.document_history_paths()?, expected);
-            fs::write(&attributes, "production.md -diff\n")?;
-            let warm = answers.next(answers.unit)?;
-            let fresh = answers.next_without_store()?;
-            assert_eq!(warm.status, fresh.status);
-            assert_eq!(warm.stdout, fresh.stdout);
-            assert_eq!(warm.stderr, fresh.stderr);
-            assert_eq!(answers.document_history_paths()?, BTreeSet::new());
-            fs::remove_file(attributes)?;
-        }
+        fs::create_dir_all(attributes.parent().ok_or("no attributes folder")?)?;
+        let output = answers.next(answers.unit)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(answers.document_history_paths()?, expected);
+        fs::write(&attributes, "production.md -diff\n")?;
+        let warm = answers.next(answers.unit)?;
+        let fresh = answers.next_without_store()?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+        assert_eq!(answers.document_history_paths()?, BTreeSet::new());
         Ok(())
     })
 }
@@ -1615,12 +1692,33 @@ fn with_follow_memo_case(
     group: &str,
     check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-follow-memo-");
+    with_next_fixture(group, |answers| {
+        let output = answers.next(answers.unit)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        answers.mark_follow_memo()?;
+        check(answers)
+    })
+}
+
+fn with_document_history(check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>) -> TestResult<()> {
+    // Exercise production.md through a decision scan without a declaration rename.
+    with_next_fixture("linked-decision-archive", check)
+}
+
+fn with_next_fixture(
+    group: &str,
+    check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
+) -> TestResult<()> {
+    let fixture = next_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, group)?
         .into_iter()
         .next()
-        .ok_or("no follow fixture")?;
+        .ok_or("no next fixture")?;
     let answers = NextFixture {
         root,
         directory: &root.join(&case.name),
@@ -1631,13 +1729,6 @@ fn with_follow_memo_case(
         "CREATE TABLE IF NOT EXISTS ledger_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
          INSERT OR IGNORE INTO ledger_revision VALUES (1, 1);",
     )?;
-    let output = answers.next(answers.unit)?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    answers.mark_follow_memo()?;
     check(&answers)
 }
 
@@ -1840,7 +1931,7 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-next-");
+    let fixture = next_directory("cargo-style-next-");
     let root = fixture.path();
     for case in oracle_cases(root, group)? {
         compare_case(root, case)?;
@@ -1858,6 +1949,18 @@ fn oracle_cases(root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
         String::from_utf8_lossy(&output.stderr)
     );
     let cases: Vec<NextCase> = serde_json::from_slice(&output.stdout)?;
+    // Prepare remote settings before the read-only check records the case files.
+    for case in &cases {
+        if matches!(
+            case.staff_source,
+            StaffSource::Remote | StaffSource::RemoteNamedHome(_) | StaffSource::RemoteEmptyHome(_)
+        ) {
+            fs::copy(
+                root.join("home/.claude/config/build_folders.conf"),
+                root.join(&case.name).join("config/build_folders.conf"),
+            )?;
+        }
+    }
     assert!(
         !cases.is_empty(),
         "Python returned no next cases for {group}"
@@ -2024,7 +2127,7 @@ fn run_read_only_next(
     if let Some(work_tree) = git_work_tree {
         command.env("GIT_WORK_TREE", work_tree);
     }
-    let output = output_with_input(&mut command, &[])?;
+    let output = next_with_fresh_state(root, &mut command)?;
     let mut after = BTreeMap::new();
     read_entries(directory, &mut after)?;
     assert!(after == before, "{name}: next changed its input files");
@@ -2037,7 +2140,15 @@ fn run_next(
     unit: &str,
     staff_source: StaffSource,
 ) -> TestResult<Output> {
-    output_with_input(&mut next_command(root, directory, unit, staff_source)?, &[])
+    next_with_fresh_state(
+        root,
+        &mut next_command(root, directory, unit, staff_source)?,
+    )
+}
+
+fn next_with_fresh_state(root: &Path, command: &mut FixtureCommand) -> TestResult<Output> {
+    let state = tempfile::tempdir_in(root)?;
+    Ok(start(command.env(STATE_DIRECTORY, state.path()))?.output_with_input(&[])?)
 }
 
 fn next_command(
@@ -2067,6 +2178,8 @@ fn next_command_with_state(
         .current_dir(directory)
         .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
+        .env("CONF_DIR", root.join("home/.claude/config"))
+        .env("TMPDIR", root.join("temp"))
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("SHOWRUNNER_STATE_DIR", directory.join("showrunners"))
         .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
