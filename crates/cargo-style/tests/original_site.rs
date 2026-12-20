@@ -288,7 +288,14 @@ fn commit_owner(repo: &Path, parent: &str, path: &str, source: &str) -> TestResu
     let blob = git_input(repo, &["hash-object", "-w", "--stdin"], source.as_bytes())?;
     git(
         repo,
-        &["update-index", "--cacheinfo", "100644", &blob, path],
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "100644",
+            &blob,
+            path,
+        ],
     )?;
     let tree = git(repo, &["write-tree"])?;
     git(repo, &["commit-tree", &tree, "-p", parent, "-m", "Owner"])
@@ -312,6 +319,16 @@ fn check_sites(
     name: &str,
     before: &str,
     line: usize,
+    revisions: &[(&str, Option<usize>)],
+) -> TestResult<()> {
+    check_revisions(name, before, line, None, revisions)
+}
+
+fn check_revisions(
+    name: &str,
+    before: &str,
+    line: usize,
+    edited_path: Option<&str>,
     revisions: &[(&str, Option<usize>)],
 ) -> TestResult<()> {
     let directory = fixture_tempdir("cargo-style-owner-move-");
@@ -347,7 +364,7 @@ fn check_sites(
     }
     let mut tip = judged.clone();
     for &(after, expected) in revisions {
-        tip = commit_owner(&repo, &tip, path, after)?;
+        tip = commit_owner(&repo, &tip, edited_path.unwrap_or(path), after)?;
         db.execute("UPDATE sync SET tip=?1", [&tip])?;
         let output = finding(root, "rules.json", &[id])?;
         let reply = site_reply_at(&output, &tip, &ledger)?;
@@ -424,4 +441,29 @@ fn turbofish_prefix_cannot_hide_owner_move() -> TestResult<()> {
 #[test]
 fn bracket_prefix_cannot_hide_owner_move() -> TestResult<()> {
     assert_owner_move_refused("unknown [fragment]")
+}
+
+#[test]
+fn unreadable_owners_affect_only_their_sites_in_an_unchanged_file() -> TestResult<()> {
+    for (source, line, expected) in [
+        (
+            "fn bad() {\n    let old = 791;\n    unknown::<T> fn hidden() {}\n}\n",
+            2,
+            None,
+        ),
+        (
+            "fn bad() { unknown::<T> fn hidden() {} }\nfn work() {\n    let old = 791;\n}\n",
+            3,
+            Some(3),
+        ),
+    ] {
+        check_revisions(
+            NAMES_CASE,
+            source,
+            line,
+            Some("crates/alpha/src/other.rs"),
+            &[("fn unrelated() {}\n", expected)],
+        )?;
+    }
+    Ok(())
 }

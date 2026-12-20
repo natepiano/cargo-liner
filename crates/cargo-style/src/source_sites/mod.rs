@@ -296,6 +296,32 @@ mod tests {
 
     type TestResult<T> = Result<T, UnreadableItems>;
 
+    #[test]
+    fn unreadable_siblings_leave_known_owners_intact() -> TestResult<()> {
+        for (source, line) in [
+            (
+                "fn unreadable() {\n    unknown::<T> fn hidden() {}\n}\nfn work() {\n    let old = 791;\n}\n",
+                5,
+            ),
+            (
+                "mod container {\n    fn unreadable() { unknown::<T> fn hidden() {} }\n    fn work() {\n        let old = 791;\n    }\n}\n",
+                4,
+            ),
+        ] {
+            let old = SourceSites::read(&Utf8Source::new(source.to_owned()))?;
+            let new = SourceSites::read(&Utf8Source::new(format!("// heading\n{source}")))?;
+            assert!(old.same_owner(line, &new, line + 1)?, "{source}");
+            assert!(old.check_owner(2).is_err(), "{source}");
+            if line == 5 {
+                let mut owners = old.enclosing(line);
+                let owner = owners.next().ok_or(UnreadableItems::Items)?;
+                assert_eq!(owner.identity, ["fn work"]);
+                assert!(owners.next().is_none());
+            }
+        }
+        Ok(())
+    }
+
     fn assert_continuation(expression: &str) -> TestResult<()> {
         let source = format!("fn container() {{ {expression} fn nested() {{}} }}");
         let sites = SourceSites::read(&Utf8Source::new(source))?;
