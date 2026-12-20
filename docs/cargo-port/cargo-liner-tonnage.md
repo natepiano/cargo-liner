@@ -334,6 +334,28 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 - `crates/cargo-tonnage/src/output/publisher.rs` — clock seam and tests
 - `crates/cargo-tonnage/tests/follow/index.rs` — setup limit for the first walk
 
+### Phase 12 — l5802-tempfile: tempfile only in the dev-dependencies  · status: done
+
+**Depends on:** Phase 11
+
+#### Work Order
+
+**Goal:** The cargo-tonnage release build gives no warning. List 5802, nate (bob session, Dec 20 18:57 +07): "tell cargo-liner to fix the dependency issue - i like clean code".
+
+**Spec:**
+1. `Cargo.toml:32` lists `tempfile` in `[target.'cfg(target_os = "linux")'.dependencies]`. Only tests and `#[cfg(test)]` code use it.
+2. Move `tempfile = { workspace = true }` to `[target.'cfg(target_os = "linux")'.dev-dependencies]`.
+3. No code change, no config key, no behavior change.
+
+**Files:**
+- `crates/cargo-tonnage/Cargo.toml`
+- `Cargo.lock` (only if cargo changes it)
+
+**Workers:** 1 writer.
+- `impl` — the change; hub: none
+
+**Acceptance gate:** `cargo build --release -p cargo-tonnage` gives no warning; natedev `verify.sh final cargo-tonnage` passes; CI on the tip passes.
+
 ### natedev roots
 
 | Root | Depth | Follow | Tracked folders now |
