@@ -136,6 +136,7 @@ fn assert_relocation_reply(root: &Path, oracle: &OracleReplies) -> TestResult<()
     let mut reply: Value = serde_json::from_slice(&output.stdout)?;
     let batch = ticket_proofs::read(
         root,
+        &root.join("ledger.sqlite"),
         &json!({"operation":"outside_rename","rules":root.join("rules.json"),"ids":ids}),
     )?;
     assert!(

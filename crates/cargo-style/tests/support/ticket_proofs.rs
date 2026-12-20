@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::support::TestResult;
 use super::support::parity;
 
-pub(super) fn read(root: &Path, request: &Value) -> TestResult<Output> {
+pub(super) fn read(root: &Path, ledger: &Path, request: &Value) -> TestResult<Output> {
     parity::output_with_input(
         FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
             .env("HOME", root.join("home"))
@@ -18,7 +18,7 @@ pub(super) fn read(root: &Path, request: &Value) -> TestResult<Output> {
             .args(["ticket", "checkpoint", "--repo"])
             .arg(root.join("repo"))
             .arg("--ledger")
-            .arg(root.join("ledger.sqlite")),
+            .arg(ledger),
         &serde_json::to_vec(request)?,
     )
 }

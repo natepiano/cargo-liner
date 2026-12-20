@@ -5,6 +5,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
+use rusqlite::OpenFlags;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -12,6 +13,7 @@ use serde_json::json;
 use super::yield_couplings;
 use super::yields;
 use crate::declaration_reading::ApprovalSnapshot;
+use crate::finding::FindingRequest;
 use crate::finding::RuleFindingReader;
 use crate::finding_source::FindingSource;
 use crate::ledger_read;
@@ -23,6 +25,11 @@ use crate::rule_snapshot::RuleSnapshot;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    RenameProofs {
+        policy: Option<PathBuf>,
+        commit: Option<String>,
+        ids:    Vec<String>,
+    },
     OutsideRename {
         rules: PathBuf,
         ids:   Vec<String>,
@@ -52,13 +59,28 @@ pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
 }
 
 pub(super) fn read(
-    db: &mut Connection,
+    ledger: &Path,
     repo: &Path,
     action: &str,
     input: &str,
 ) -> Result<Value, Box<dyn Error>> {
+    let request = serde_json::from_str(input)?;
+    if let Request::RenameProofs {
+        ids,
+        policy,
+        commit,
+    } = request
+    {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        let proof = FindingRequest::rename_proofs(repo, ledger, ids, policy, commit)?;
+        return Ok(serde_json::to_value(proof)?);
+    }
+    let mut db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
-    let reply = match (action, serde_json::from_str(input)?) {
+    let reply = match (action, request) {
         (
             "yield-path",
             Request::Couplings {

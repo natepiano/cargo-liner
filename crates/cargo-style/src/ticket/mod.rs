@@ -54,9 +54,7 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     };
     if matches!(action, "yield-path" | "yield-findings" | "checkpoint") && reads::requested(&input)?
     {
-        let mut connection = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        connection.busy_timeout(WRITE_TIMEOUT)?;
-        let reply = reads::read(&mut connection, &PathBuf::from(repo), action, &input)
+        let reply = reads::read(&PathBuf::from(ledger), &PathBuf::from(repo), action, &input)
             .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "))?;
         println!("{}", serde_json::to_string(&reply)?);
         return Ok(());

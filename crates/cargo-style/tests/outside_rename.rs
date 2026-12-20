@@ -128,6 +128,7 @@ fn assert_outside_reply<'a>(root: &Path, oracle: &'a OracleReplies) -> TestResul
     let mut reply: Value = serde_json::from_slice(&output.stdout)?;
     let batch = ticket_proofs::read(
         root,
+        &root.join("ledger.sqlite"),
         &json!({"operation":"outside_rename","rules":root.join("rules.json"),"ids":ids}),
     )?;
     assert!(
@@ -193,6 +194,7 @@ fn assert_missing_candidate_source(
     std::fs::remove_file(root.join("repo/.git/objects").join(directory).join(file))?;
     let failed = ticket_proofs::read(
         root,
+        &root.join("ledger.sqlite"),
         &json!({"operation":"outside_rename","rules":root.join("rules.json"),"ids":[first_id,missing.id]}),
     )?;
     assert!(!failed.status.success());
