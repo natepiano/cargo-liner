@@ -161,3 +161,94 @@ fn bulk_refusals_preserve_each_rule_and_skip_repeats() -> TestResult<()> {
     );
     Ok(())
 }
+
+#[test]
+fn build_checks_claims_prefixes_and_person_readings() -> TestResult<()> {
+    let root = fixture_tempdir("build-claims-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let request = |decision: Value| json!({"operation":"build","decision":decision});
+    let built = request(json!({"mark_built":{"id":"b"}}));
+    let unbuilt = request(json!({"mark_unbuilt":{"names":["c","b","b"],"by":"ana"}}));
+    for (decision, message) in [
+        (
+            json!({"mark_built":{"id":"missing"}}),
+            "unknown held finding missing",
+        ),
+        (
+            json!({"mark_unbuilt":{"names":["q"],"by":"ana"}}),
+            "no finding q",
+        ),
+        (
+            json!({"mark_unbuilt":{"names":[""],"by":"ana"}}),
+            " matches 4 findings",
+        ),
+        (
+            json!({"record_person_applied":{"b":"ana"}}),
+            "b: finding is not built",
+        ),
+        (
+            json!({"return_to_filed":{"b":null}}),
+            "b: finding is not built",
+        ),
+    ] {
+        let output = call(&path, "checkpoint", &request(decision))?;
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8(output.stderr)?.trim_end(), message);
+    }
+    for input in [&built, &unbuilt] {
+        refused(&path, input, "b: build ticket 1 still holds the finding")?;
+    }
+    for (ticket, message) in [
+        ("missing", "unknown ticket missing"),
+        ("", "b: no merged build ticket"),
+    ] {
+        db.execute(
+            "UPDATE held_findings SET build_ticket=? WHERE finding_id='b'",
+            [ticket],
+        )?;
+        refused(&path, &built, message)?;
+        refused(&path, &unbuilt, message)?;
+    }
+    db.execute_batch(
+        "UPDATE held_findings SET build_ticket='1'; UPDATE tickets SET state='dropped'",
+    )?;
+    refused(&path, &built, "b: no merged build ticket")?;
+    db.execute_batch("UPDATE tickets SET state='merged',kind='read'")?;
+    refused(&path, &unbuilt, "b: no merged build ticket")?;
+    db.execute_batch("UPDATE tickets SET kind='proposal'")?;
+    let reply = successful(&call(&path, "checkpoint", &unbuilt)?)?;
+    assert_eq!(
+        reply["effects"],
+        json!([{"unbuilt":{"identities":["b","c"],"person":"ana"}}])
+    );
+    db.execute(
+        "UPDATE held_findings SET state='waived' WHERE finding_id='c'",
+        [],
+    )?;
+    refused(&path, &unbuilt, "c: cannot mark a waived finding unbuilt")?;
+    db.execute_batch("UPDATE held_findings SET state='waived'")?;
+    refused(&path, &built, "b: cannot mark a waived finding built")?;
+    refused(&path, &unbuilt, "b: cannot mark a waived finding unbuilt")?;
+    db.execute_batch("UPDATE held_findings SET state='built'")?;
+    assert_eq!(
+        successful(&call(&path, "checkpoint", &built)?)?["effects"],
+        json!([])
+    );
+    for (decision, effects) in [
+        (
+            json!({"return_to_filed":{"c":"ana","b":null}}),
+            json!([{"refile":{"identity":"b","person":"preserve"}},{"refile":{"identity":"c","person":{"by":"ana"}}}]),
+        ),
+        (
+            json!({"record_person_applied":{"b":"ana"}}),
+            json!([{"confirm":{"identity":"b","person":"ana"}}]),
+        ),
+    ] {
+        assert_eq!(
+            successful(&call(&path, "checkpoint", &request(decision))?)?["effects"],
+            effects
+        );
+    }
+    Ok(())
+}

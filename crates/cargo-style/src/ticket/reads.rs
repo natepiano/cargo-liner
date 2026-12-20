@@ -10,6 +10,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::build;
+use super::build::Decision;
 use super::bulk;
 use super::bulk::Person;
 use super::bulk::Release;
@@ -37,6 +39,9 @@ use crate::rule_snapshot::RuleSnapshot;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Build {
+        decision: Decision,
+    },
     RecheckMerged {
         policy: Option<PathBuf>,
     },
@@ -136,6 +141,7 @@ pub(super) fn read(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, ledger, decision)?,
         ("checkpoint", Request::RecheckMerged { policy }) => {
             recheck::merged(&tx, repo, ledger, policy.as_deref())?
         },

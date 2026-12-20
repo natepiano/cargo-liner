@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
@@ -432,5 +433,168 @@ fn merged_recheck_requires_current_admission() -> TestResult<()> {
         reply["effect"]["recheck"][0]["outcome"]["blocked"]["kind"],
         "blocked"
     );
+    Ok(())
+}
+
+impl RenameFixture<'_> {
+    fn build_decision(&self, decision: &Value) -> TestResult<Output> {
+        parity::output_with_input(
+            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+                .args(["ticket", "checkpoint", "--repo"])
+                .arg(self.root.join("repo"))
+                .arg("--ledger")
+                .arg(self.root.join("ledger.sqlite")),
+            &serde_json::to_vec(&json!({"operation":"build","decision":decision}))?,
+        )
+    }
+
+    fn at_merge(&self, merge: &str, by: Option<&str>) -> Value {
+        json!({"mark_built_at_merge":{"merge":merge,"names":[self.id,self.id],"by":by,"policy":self.root.join("policy.toml")}})
+    }
+
+    fn build_refused(&self, decision: &Value, message: &str) -> TestResult<()> {
+        let output = self.build_decision(decision)?;
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8(output.stderr)?.trim(), message);
+        Ok(())
+    }
+
+    fn build_reply(&self, decision: &Value) -> TestResult<Value> {
+        let output = self.build_decision(decision)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    }
+}
+
+#[test]
+fn build_checks_linked_and_judging_tickets() -> TestResult<()> {
+    let directory = fixture_tempdir("linked-build-");
+    let root = directory.path();
+    let fixture = RenameFixture::prepare(root)?;
+    fixture.check(LOCAL, PARAMETER, 2)?;
+    let db = Connection::open(root.join("ledger.sqlite"))?;
+    let id = &fixture.id;
+    let base: String = db.query_row(
+        "SELECT anchor_commit FROM held_findings WHERE finding_id=?",
+        [id],
+        |row| row.get(0),
+    )?;
+    let tip: String = db.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+    db.execute("UPDATE held_findings SET state='filed',kind='type',ticket='',build_ticket='' WHERE finding_id=?",[id])?;
+    fixture.build_refused(&fixture.at_merge("absent", None), "absent: no such commit")?;
+    db.execute("UPDATE sync SET tip=?", [&base])?;
+    fixture.build_refused(
+        &fixture.at_merge(&tip, None),
+        &format!("{tip} is not on the synced branch at {base:.7}"),
+    )?;
+    db.execute("UPDATE sync SET tip=?", [&tip])?;
+    db.execute("INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,state,branch,checkpoint,base,created_at,updated_at,finding_ids)
+        VALUES ('linked','unit','proposal','names','','.','[]','[]','[]','{}','merged','main',?,'','','','[]')",[&tip])?;
+    let decision = fixture.at_merge(&base, Some("ana"));
+    let message = format!("{id}: {base} does not contain linked's checkpoint {tip:.7}");
+    db.execute(
+        "UPDATE held_findings SET build_ticket='linked' WHERE finding_id=?",
+        [id],
+    )?;
+    fixture.build_refused(&decision, &message)?;
+    db.execute(
+        "UPDATE held_findings SET build_ticket='' WHERE finding_id=?",
+        [id],
+    )?;
+    db.execute(
+        "UPDATE tickets SET finding_ids=? WHERE id='linked'",
+        [json!([id]).to_string()],
+    )?;
+    fixture.build_refused(&decision, &message)?;
+    db.execute(
+        "UPDATE held_findings SET ticket='linked' WHERE finding_id=?",
+        [id],
+    )?;
+    fixture.build_refused(
+        &decision,
+        &format!("{id}: {base} is older than {tip:.7}, where the finding was judged"),
+    )?;
+    db.execute(
+        "UPDATE held_findings SET ticket='' WHERE finding_id=?",
+        [id],
+    )?;
+    db.execute("UPDATE tickets SET state='dropped' WHERE id='linked'", [])?;
+    fixture.build_refused(
+        &fixture.at_merge(&base, None),
+        &format!("{id}: type has no applied check at {base}; pass --by after reading the code"),
+    )?;
+    assert_eq!(
+        fixture.build_reply(&decision)?["effects"],
+        json!([{"built":{"identity":id,"person":"ana"}}])
+    );
+    Ok(())
+}
+
+#[test]
+fn build_checks_admission_at_the_requested_commit() -> TestResult<()> {
+    let directory = fixture_tempdir("admission-build-");
+    let root = directory.path();
+    let fixture = RenameFixture::prepare(root)?;
+    let expected = fixture.check(LOCAL, PARAMETER, 2)?;
+    let db = Connection::open(root.join("ledger.sqlite"))?;
+    let id = &fixture.id;
+    db.execute(
+        "UPDATE held_findings SET state='filed',ticket='',build_ticket='' WHERE finding_id=?",
+        [id],
+    )?;
+    let tip: String = db.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+    let reply = fixture.build_reply(&fixture.at_merge(&tip, Some("ana")))?;
+    assert_eq!(
+        reply["effects"][0]["block"]["disposition"]["reason"],
+        expected["reason"]
+    );
+    assert_eq!(
+        reply["refusal"],
+        format!("{id}: {}", expected["reason"].as_str().ok_or("no reason")?)
+    );
+    let base: String = db.query_row(
+        "SELECT anchor_commit FROM held_findings WHERE finding_id=?",
+        [id],
+        |row| row.get(0),
+    )?;
+    db.execute("INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,state,branch,checkpoint,base,created_at,updated_at,finding_ids)
+        VALUES ('build','unit','proposal','names','','.','[]','[]','[]','{}','merged','main',?1,?1,'','',?2)",params![base,json!([id]).to_string()])?;
+    db.execute(
+        "UPDATE held_findings SET build_ticket='build' WHERE finding_id=?",
+        [id],
+    )?;
+    let decision = json!({"mark_built":{"id":id,"policy":root.join("policy.toml")}});
+    fixture.build_refused(
+        &decision,
+        &format!(
+            "{id}: rename not applied in {} at build checkpoint",
+            fixture.path
+        ),
+    )?;
+    fixture.build_refused(
+        &fixture.at_merge(&base, Some("ana")),
+        &format!("{id}: rename not applied in {} at {base}", fixture.path),
+    )?;
+    let edited = commit_owner(
+        &root.join("repo"),
+        &base,
+        &fixture.path,
+        &apply_first(LOCAL),
+    )?;
+    db.execute("UPDATE sync SET tip=?", [&edited])?;
+    db.execute(
+        "UPDATE tickets SET checkpoint=? WHERE id='build'",
+        [&edited],
+    )?;
+    for request in [decision, fixture.at_merge(&edited, Some("ana"))] {
+        assert_eq!(
+            fixture.build_reply(&request)?["effects"],
+            json!([{"built":{"identity":id,"person":""}}])
+        );
+    }
     Ok(())
 }
