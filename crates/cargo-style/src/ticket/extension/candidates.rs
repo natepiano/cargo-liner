@@ -1,0 +1,80 @@
+//! Save proposed rules, listed sites and workspace lint results.
+
+use rusqlite::Connection;
+use rusqlite::params;
+use serde::Deserialize;
+
+use super::store::Reply;
+use super::store::WriteError;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Candidate {
+    ticket: String,
+    unit:   String,
+    path:   String,
+    line:   i64,
+    idea:   String,
+    now:    String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Listing {
+    tip:   String,
+    pins:  Vec<(String, String)>,
+    sites: Vec<(String, String, String, i64, String)>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lint {
+    tip:         String,
+    tree:        String,
+    tool:        String,
+    config:      String,
+    passed:      bool,
+    diagnostics: String,
+    pins:        String,
+}
+
+pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
+    match action {
+        "candidate" => {
+            let row: Candidate = serde_json::from_str(input)?;
+            db.execute(
+                "INSERT INTO rule_candidates VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+                params![row.ticket, row.unit, row.path, row.line, row.idea, row.now],
+            )?;
+        },
+        "listed-sites" => replace_sites(db, serde_json::from_str(input)?)?,
+        "lint" => {
+            let row: Lint = serde_json::from_str(input)?;
+            db.execute(
+                "INSERT INTO lint_runs(tip,tree,tool,scope,config_hash,passed,diagnostics_json,rule_blobs_json)
+                 VALUES (?,?,?,'workspace',?,?,?,?)
+                 ON CONFLICT(tree,tool,scope,config_hash) DO UPDATE SET tip=excluded.tip,
+                 passed=excluded.passed,diagnostics_json=excluded.diagnostics_json,
+                 rule_blobs_json=excluded.rule_blobs_json",
+                params![row.tip, row.tree, row.tool, row.config, row.passed, row.diagnostics, row.pins],
+            )?;
+        },
+        _ => return Err(WriteError::Refused("unknown candidate operation".into())),
+    }
+    Ok(Reply::Applied)
+}
+
+fn replace_sites(db: &Connection, listing: Listing) -> Result<(), WriteError> {
+    db.execute("DELETE FROM listed_rules WHERE tip=?", [&listing.tip])?;
+    let mut marker = db.prepare("INSERT INTO listed_rules(rule,rule_blob,tip) VALUES (?,?,?)")?;
+    for (rule, blob) in listing.pins {
+        marker.execute(params![rule, blob, listing.tip])?;
+    }
+    let mut site = db.prepare(
+        "INSERT INTO listed_sites(rule,rule_blob,tip,path,line,text) VALUES (?,?,?,?,?,?)",
+    )?;
+    for (rule, blob, path, line, text) in listing.sites {
+        site.execute(params![rule, blob, listing.tip, path, line, text])?;
+    }
+    Ok(())
+}
