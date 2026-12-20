@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::io;
+use std::io::BufWriter;
 use std::io::Seek as _;
 use std::io::Write as _;
 use std::path::Path;
@@ -102,8 +103,12 @@ pub(crate) fn blob(repo: &Path, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
 
 pub(crate) fn blob_batch(repo: &Path, ids: &[String]) -> io::Result<Output> {
     let mut input = tempfile::tempfile()?;
-    for id in ids {
-        writeln!(input, "{id}")?;
+    {
+        let mut batch = BufWriter::new(&mut input);
+        for id in ids {
+            writeln!(batch, "{id}")?;
+        }
+        batch.flush()?;
     }
     input.rewind()?;
     output(command(repo).args(["cat-file", "--batch"]).stdin(input))

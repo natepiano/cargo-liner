@@ -21,6 +21,7 @@ mod footprints;
 #[path = "../held.rs"]
 mod held;
 mod handoff;
+mod history;
 mod coverage;
 mod findings;
 mod record;

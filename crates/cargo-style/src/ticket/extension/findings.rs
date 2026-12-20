@@ -1,5 +1,7 @@
 //! Choose a finding from the rows visible to the ticket writer.
 
+use std::collections::HashMap;
+
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
@@ -18,6 +20,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         | "decide-finding-waive"
         | "decide-finding-unwaive"
         | "decide-finding-release" => waiver(db, action, input),
+        "decide-finding-inputs" => holding_inputs(db, input),
         "decide-finding-cell" => cell(db, input),
         "decide-finding-paths" | "decide-finding-builds" | "decide-finding-proposal" => {
             proposals(db, action, input)
@@ -112,7 +115,10 @@ pub(super) enum HeldSelection {
 // Keep the projection in HeldFindingRow order.
 pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Value, WriteError> {
     let (filter, key) = match selection {
-        HeldSelection::Proposal(path) => ("WHERE h.proposal=? ORDER BY h.created_at,h.finding_id", path),
+        HeldSelection::Proposal(path) => (
+            "WHERE h.proposal=? ORDER BY h.created_at,h.finding_id",
+            path,
+        ),
         HeldSelection::Reservation(ids) => (
             "JOIN json_each(?) j ON h.finding_id=j.value ORDER BY j.key",
             serde_json::to_string(&ids)?,
@@ -344,4 +350,47 @@ fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteErro
         },
         _ => Err(Refused("invalid waiver request".into())),
     }
+}
+
+// Select the most specific holding judgment. Keep the newest row for equal paths.
+fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let (rule, ids, identities, compared): (String, Vec<String>, HashMap<String, String>, String) =
+        serde_json::from_str(input)?;
+    let same = |left: &str, right: &str| {
+        identities
+            .get(left)
+            .is_some_and(|text| !text.is_empty() && Some(text) == identities.get(right))
+    };
+    let mut findings=db.prepare("SELECT h.finding_id,h.rule_blob,h.ticket,CASE WHEN h.followed_at='' THEN h.path ELSE h.followed_from END
+        FROM json_each(?) i JOIN held_findings h ON h.finding_id=i.value WHERE h.rule=? AND h.state IN ('unfiled','filed') ORDER BY i.key")?;
+    let mut rows = findings.query([&serde_json::to_string(&ids)?, &rule])?;
+    let mut judgments=db.prepare(r#"SELECT path,rule_blob,input_fingerprint,"commit",input_scope,declared_scope,read_files
+        FROM active_judgments WHERE rule=? AND ticket=? ORDER BY length(path) DESC,recorded_at DESC,id DESC"#)?;
+    let mut selected = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let pin: String = row.get(1)?;
+        if !same(&pin, &compared) {
+            continue;
+        }
+        let site: String = row.get(3)?;
+        let mut evidence = judgments.query([&rule, &row.get::<_, String>(2)?])?;
+        let mut held = Value::Null;
+        while let Some(entry) = evidence.next()? {
+            if super::paths::under(&site, &entry.get::<_, String>(0)?)
+                && same(&entry.get::<_, String>(1)?, &pin)
+            {
+                held = json!([
+                    entry.get::<_, String>(2)?,
+                    entry.get::<_, String>(3)?,
+                    entry.get::<_, String>(4)?,
+                    entry.get::<_, String>(5)?,
+                    entry.get::<_, String>(6)?
+                ]);
+                break;
+            }
+        }
+        selected.push(json!([id, held]));
+    }
+    Ok(Value::Array(selected))
 }

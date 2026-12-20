@@ -243,7 +243,9 @@ impl Setup {
             Self::LintCleanup(input) => input.decide(),
             Self::LintSupervision(input) => input.decide(),
             Self::LintRecords(input) => Ok(input.result()),
-            Self::TicketCoverage(input) => Ok(input.read()),
+            Self::TicketCoverage(input) => {
+                serde_json::to_value(input.read()).map_err(|error| error.to_string())
+            },
             Self::LineCounts(input) => Ok(input.read()),
             Self::RuleCatalog(input) => Ok(input.read()),
             Self::RuleEvaluation(input) => Ok(input.evaluate()),

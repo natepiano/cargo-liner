@@ -17,6 +17,7 @@ use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-history" => super::history::decide(db, request),
         "decide-checkpoint" => {
             let [request]: [super::checkpoint::Request; 1] = serde_json::from_str(request)?;
             request.read(db)

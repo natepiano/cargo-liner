@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
+use serde_json::value::RawValue;
 
 use super::BaseJudgments;
 use super::Cell;
@@ -17,12 +19,21 @@ use super::CrateFilter;
 use super::ReplyDetail;
 use super::RuleFilter;
 use super::RuleInputs;
+use super::comparison::InputComparison;
+use super::comparison::JudgmentComparison;
+use super::ledger::Verdict;
+use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read;
 use crate::ledger_read::LedgerRevision;
+use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
+use crate::site_ledger::InputScope;
 use crate::sites::Catalog;
 use crate::sites::Rule;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 #[derive(Deserialize)]
 pub(crate) struct TicketCoverage {
@@ -36,6 +47,9 @@ pub(crate) struct TicketCoverage {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    Decline {
+        cells: Vec<DeclineCell>,
+    },
     Coverage {
         rule:   Option<String>,
         member: Option<String>,
@@ -47,77 +61,217 @@ enum Selection {
     },
 }
 
+#[derive(Deserialize)]
+struct DeclineCell {
+    rule:    String,
+    path:    String,
+    scope:   InputScope,
+    members: Vec<String>,
+    shared:  bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Missing,
+    Changed,
+    Held,
+    Waived,
+}
+
+// Keep the encoded report intact when the ticket reader adds its catalog.
+#[derive(Deserialize)]
+struct StoredReport {
+    coverage: Box<RawValue>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum TicketResult {
+    Coverage(Box<RawValue>),
+    Decline { decisions: Vec<Outcome> },
+    Repeated { repeated: Vec<usize> },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum TicketReply {
+    Read {
+        ledger_revision: LedgerRevision,
+        result:          TicketResult,
+        rules:           Vec<Value>,
+    },
+    Failure(Value),
+}
+
 impl TicketCoverage {
-    pub(crate) fn read(&self) -> Value {
-        self.evaluate()
-            .unwrap_or_else(|error| json!({"error":error.to_string()}))
+    pub(crate) fn read(&self) -> impl Serialize {
+        self.evaluate().unwrap_or_else(|error| {
+            TicketReply::Failure(match &error {
+                CoverageError::Source(FindingSourceFailure::GitExit {
+                    command,
+                    status,
+                    detail,
+                }) if matches!(self.selection, Selection::Decline { .. }) => {
+                    json!({"git_failure":[command,status.code().unwrap_or(-1),detail]})
+                },
+                _ => json!({"error":error.to_string()}),
+            })
+        })
     }
 
-    fn evaluate(&self) -> Result<Value, CoverageError> {
-        let native = Catalog::read_at(&self.global_root, Some(&self.checkout))?;
-        let mut source = FindingSource::open(&self.repo)?;
+    fn evaluate(&self) -> Result<TicketReply, CoverageError> {
+        let native = stage_times::during!(Stage::Selection, || Catalog::read_at(
+            &self.global_root,
+            Some(&self.checkout)
+        ))?;
+        let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
         source.read_ledger(&self.ledger, |source, connection| {
-            let synced = ledger_read::read_synced_tip(connection)?;
-            let pins =
-                RuleSnapshot::from_catalog(&native, &ledger_read::historical_pins(connection)?);
-            let revision = LedgerRevision::read(connection)?;
-            let result = match &self.selection {
-                Selection::Coverage {
-                    rule,
-                    member,
-                    cells,
-                } => {
-                    let filter = CoverageFilter {
-                        rule_filter:  rule.clone().map_or(RuleFilter::All, RuleFilter::Named),
-                        crate_filter: member
-                            .clone()
-                            .map_or(CrateFilter::WholeRepository, CrateFilter::Member),
-                        detail:       if *cells {
-                            ReplyDetail::WithCells
-                        } else {
-                            ReplyDetail::CountsOnly
-                        },
-                    };
-                    let rules = RuleInputs {
-                        catalog: CoverageCatalog::from_native(&native),
-                        digest: pins.digest()?,
-                        pins,
-                    };
-                    let reply = filter.reply(
-                        &self.repo,
-                        CoverageLedger::read(connection, &synced)?,
-                        &rules,
-                        &native,
-                        source,
-                    )?;
-                    serde_json::from_slice::<Value>(&reply)?["coverage"].take()
-                },
-                Selection::Repeated { base, cells } => {
-                    let judgments = BaseJudgments {
-                        synced: &synced,
-                        base,
-                        catalog: &native,
-                        pins: &pins,
-                    };
-                    let repeated = judgments.repeated(
-                        connection,
-                        source,
-                        cells.iter().filter(|cell| cell.state == CellState::Stale),
-                    )?;
-                    let indices: Vec<_> = cells
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, cell)| {
-                            cell.state == CellState::Stale
-                                && repeated.contains(&(cell.rule.as_str(), cell.path.as_str()))
-                        })
-                        .map(|(i, _)| i)
-                        .collect();
-                    json!({"repeated":indices})
-                },
-            };
-            Ok(json!({"ledger_revision":revision,"result":result,
-                "rules":native.rules().map(Rule::catalog_entry).collect::<Vec<_>>()}))
+            stage_times::during!(Stage::Selection, || {
+                let synced = ledger_read::read_synced_tip(connection)?;
+                let mut history = ledger_read::historical_pins(connection)?;
+                if let Selection::Decline { cells } = &self.selection {
+                    for cell in cells {
+                        history
+                            .entry(rule_snapshot::base_rule(&cell.rule).to_owned())
+                            .or_default()
+                            .extend(cell.members.iter().cloned());
+                    }
+                }
+                let pins = RuleSnapshot::from_catalog(&native, &history);
+                let revision = LedgerRevision::read(connection)?;
+                let result = match &self.selection {
+                    Selection::Decline { cells } => {
+                        let mut ledger = CoverageLedger::read(connection, &synced)?;
+                        let mut comparison = InputComparison::default();
+                        let mut decisions = Vec::new();
+                        for cell in cells {
+                            decisions.push(cell.outcome(
+                                &mut ledger,
+                                source,
+                                &pins,
+                                &mut comparison,
+                            )?);
+                        }
+                        TicketResult::Decline { decisions }
+                    },
+                    Selection::Coverage {
+                        rule,
+                        member,
+                        cells,
+                    } => {
+                        let filter = CoverageFilter {
+                            rule_filter:  rule.clone().map_or(RuleFilter::All, RuleFilter::Named),
+                            crate_filter: member
+                                .clone()
+                                .map_or(CrateFilter::WholeRepository, CrateFilter::Member),
+                            detail:       if *cells {
+                                ReplyDetail::WithCells
+                            } else {
+                                ReplyDetail::CountsOnly
+                            },
+                        };
+                        let rules = RuleInputs {
+                            catalog: CoverageCatalog::from_native(&native),
+                            digest: pins.digest()?,
+                            pins,
+                        };
+                        let reply = filter.reply(
+                            &self.repo,
+                            CoverageLedger::read(connection, &synced)?,
+                            &rules,
+                            &native,
+                            source,
+                        )?;
+                        let report: StoredReport =
+                            stage_times::during!(Stage::Reply, || serde_json::from_slice(&reply))?;
+                        TicketResult::Coverage(report.coverage)
+                    },
+                    Selection::Repeated { base, cells } => {
+                        let judgments = BaseJudgments {
+                            synced: &synced,
+                            base,
+                            catalog: &native,
+                            pins: &pins,
+                        };
+                        let repeated = judgments.repeated(
+                            connection,
+                            source,
+                            cells.iter().filter(|cell| cell.state == CellState::Stale),
+                        )?;
+                        let indices: Vec<_> = cells
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, cell)| {
+                                cell.state == CellState::Stale
+                                    && repeated.contains(&(cell.rule.as_str(), cell.path.as_str()))
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+                        TicketResult::Repeated { repeated: indices }
+                    },
+                };
+                Ok(TicketReply::Read {
+                    ledger_revision: revision,
+                    result,
+                    rules: native.rules().map(Rule::catalog_entry).collect(),
+                })
+            })
+        })
+    }
+}
+
+impl DeclineCell {
+    fn outcome(
+        &self,
+        ledger: &mut CoverageLedger<'_>,
+        source: &mut FindingSource<'_>,
+        pins: &RuleSnapshot,
+        comparison: &mut InputComparison,
+    ) -> Result<Outcome, CoverageError> {
+        let rows = ledger.judgments(&self.rule, &self.path)?;
+        let Some(judgment) = rows.iter().find(|row| row.verdict == Verdict::Held) else {
+            return Ok(Outcome::Missing);
+        };
+        let commit = &ledger.sync.commit;
+        let tip = source.tip(commit)?;
+        let family = pins.current_family(&self.rule, &judgment.pin)?;
+        let input = JudgmentComparison {
+            judgment,
+            historical_commit: &judgment.commit,
+            covered_commit: commit,
+            tip: &tip,
+            scope: self.scope,
+            family,
+        };
+        match comparison.matches(source, &self.path, input) {
+            Ok(true) => {},
+            Err(CoverageError::Source(error)) => {
+                if matches!(
+                    source.resolve_commit(&judgment.commit)?,
+                    CommitResolution::Unresolved
+                ) {
+                    return Ok(Outcome::Changed);
+                }
+                return Err(error.into());
+            },
+            Ok(false) | Err(_) => return Ok(Outcome::Changed),
+        }
+        if !source.is_ancestor(&judgment.commit, commit)?
+            || rows[0].id != judgment.id
+            || !pins.current_text_matches(&self.rule, &judgment.pin)?
+        {
+            return Ok(Outcome::Changed);
+        }
+        for pin in &self.members {
+            if !pins.current_text_matches(&self.rule, pin)? {
+                return Ok(Outcome::Changed);
+            }
+        }
+        Ok(if self.shared {
+            Outcome::Held
+        } else {
+            Outcome::Waived
         })
     }
 }
