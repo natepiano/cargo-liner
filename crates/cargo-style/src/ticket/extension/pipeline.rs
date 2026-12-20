@@ -1,6 +1,7 @@
 //! Select the active peers on the caller connection.
 
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use serde_json::Value;
 use serde_json::json;
 
@@ -10,6 +11,88 @@ use super::store::WriteError::Refused;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-pipeline-state" => {
+            let (id, target, commit, branch, (run, phase)): (
+                String,
+                String,
+                String,
+                String,
+                (String, String),
+            ) = serde_json::from_str(request)?;
+            let (state,assigned,checkpoint,session,held):(String,String,String,String,String)=db.query_row(
+                "SELECT state,branch,checkpoint,reservation_session_dir,reservation_phase FROM tickets WHERE id=?",
+                [&id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?;
+            if state == target {
+                if target == "assigned" && assigned != branch {
+                    return Err(Refused(format!("{id}: assigned to branch {assigned}")));
+                }
+                if target == "checkpointed" {
+                    let same = run.is_empty() || (session == run && held == phase);
+                    if !same && !session.is_empty() {
+                        return Err(Refused(format!(
+                            "{id}: checkpointed holding the reservation of phase {held} in {session}"
+                        )));
+                    }
+                    return Ok(json!(same && checkpoint == commit));
+                }
+                return Ok(json!(true));
+            }
+            if !matches!(
+                (state.as_str(), target.as_str()),
+                ("queued", "assigned") | ("assigned", "checkpointed") | ("checkpointed", "merged")
+            ) && (target != "dropped" || state == "merged")
+            {
+                return Err(Refused(format!(
+                    "{id}: cannot become {target} from {state}"
+                )));
+            }
+            Ok(json!(false))
+        },
+        "decide-pipeline-base" => {
+            let (id, locked): (String, bool) = serde_json::from_str(request)?;
+            let (base,state,pending):(String,String,bool)=db.query_row(
+                "SELECT base,state,EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",
+                [&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            if base.is_empty() {
+                if state != "assigned" {
+                    return Err(Refused(format!(
+                        "{id}: cannot record start commit in state {state}"
+                    )));
+                }
+                if locked && pending {
+                    return Err(Refused(format!("{id}: publication is pending")));
+                }
+            }
+            Ok(json!(base))
+        },
+        "decide-pipeline-batch" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            let ticket=db.query_row("SELECT t.state,b.batch FROM tickets t LEFT JOIN ticket_batch_owners b ON b.ticket=t.id WHERE t.id=?",
+                [&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
+            Ok(json!(ticket))
+        },
+        "decide-pipeline-capacity" => {
+            let (id, unit, ids, limit): (String, String, Vec<String>, usize) =
+                serde_json::from_str(request)?;
+            let mut query=db.prepare("SELECT t.id,t.state FROM json_each(?) j JOIN tickets t ON t.id=j.value ORDER BY j.key")?;
+            let rows = query
+                .query_map([serde_json::to_string(&ids)?], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            let assigned = rows
+                .iter()
+                .filter(|(_, state)| state == "assigned")
+                .collect::<Vec<_>>();
+            if rows.len() - assigned.len() >= 2 || (!assigned.is_empty() && assigned.len() >= limit)
+            {
+                let (peer, state) = assigned.first().copied().unwrap_or(&rows[0]);
+                return Err(Refused(format!(
+                    "{id}: unit {unit} already has {peer} in state {state}"
+                )));
+            }
+            Ok(Value::Null)
+        },
         "decide-pipeline-pairs" => {
             let [unit]: [String; 1] = serde_json::from_str(request)?;
             let mut query=db.prepare("SELECT p.predecessor,p.ticket FROM ticket_predecessors p
