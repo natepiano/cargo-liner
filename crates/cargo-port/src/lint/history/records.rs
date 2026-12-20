@@ -99,9 +99,9 @@ pub(in crate::lint) fn read_history_under(cache_root: &Path, project_root: &Path
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
     use super::*;
-    use crate::lint::history::archive;
     use crate::lint::run::LintRunDuration;
     use crate::lint::run::LintRunFinishTime;
+    use crate::lint::run::run_with_commands;
     use crate::lint::runtime;
 
     #[test]
@@ -183,7 +183,7 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
 
-        let completed = archive::run_with_commands("run-unlimited", "2026-04-01T18:00:00-04:00");
+        let completed = run_with_commands("run-unlimited", "2026-04-01T18:00:00-04:00");
 
         let stats = append_history_under(
             cache_dir.path(),
