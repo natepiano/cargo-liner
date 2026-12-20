@@ -192,17 +192,7 @@ impl TicketReservation {
         own_paths: &'a HashSet<String>,
         other_paths: &'a HashSet<String>,
     ) -> impl Iterator<Item = String> + 'a {
-        own_paths
-            .iter()
-            .chain(&self.roots)
-            .filter(move |path| paths::covers_crate(path, &other.roots))
-            .chain(
-                other_paths
-                    .iter()
-                    .chain(&other.roots)
-                    .filter(move |path| paths::covers_crate(path, &self.roots)),
-            )
-            .cloned()
+        crate_overlaps(own_paths, &self.roots, other_paths, &other.roots)
     }
 
     pub(crate) fn add_references<'a>(
@@ -228,4 +218,22 @@ impl TicketReservation {
         }
         Ok(())
     }
+}
+
+pub(crate) fn crate_overlaps<'a>(
+    own: &'a HashSet<String>,
+    roots: &'a [String],
+    other: &'a HashSet<String>,
+    other_roots: &'a [String],
+) -> impl Iterator<Item = String> + 'a {
+    own.iter()
+        .chain(roots)
+        .filter(move |path| paths::covers_crate(path, other_roots))
+        .chain(
+            other
+                .iter()
+                .chain(other_roots)
+                .filter(move |path| paths::covers_crate(path, roots)),
+        )
+        .cloned()
 }

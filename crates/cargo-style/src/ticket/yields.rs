@@ -90,20 +90,9 @@ pub(super) fn path(
             json!({"status":"ready","revision":ticket.revision,"path":path,"freed":[],"kept":ticket.ids}),
         );
     }
-    let mut query = db.prepare("SELECT path FROM held_findings WHERE finding_id=?")?;
-    let mut freed = Vec::new();
-    let mut kept = Vec::new();
-    for identity in ticket.ids {
-        let file: String = query
-            .query_row([&identity], |row| row.get(0))
-            .optional()?
-            .ok_or_else(|| format!("unknown held finding {identity}"))?;
-        if file == path {
-            freed.push(identity);
-        } else {
-            kept.push(identity);
-        }
-    }
+    let (freed, kept): (Vec<_>, Vec<_>) = yield_couplings::findings(db, &ticket.ids)?
+        .into_iter()
+        .partition(|finding| finding.path == path);
     if freed.is_empty() {
         return Err(format!("{id}: no finding of the ticket is at {path}").into());
     }
@@ -115,10 +104,18 @@ pub(super) fn path(
     } else {
         ticket.base
     };
-    let reasons = yield_couplings::read(db, repo, &commit, &freed, &kept)?;
+    let reasons = yield_couplings::reasons(repo, &commit, &freed, &kept)?;
     if !reasons.is_empty() {
         return Err(format!("{id}: a kept finding can need a finding at {path}, so the ticket cannot yield it; drop the ticket instead: {}",reasons.join(" | ")).into());
     }
+    let freed = freed
+        .into_iter()
+        .map(|finding| finding.id)
+        .collect::<Vec<_>>();
+    let kept = kept
+        .into_iter()
+        .map(|finding| finding.id)
+        .collect::<Vec<_>>();
     Ok(
         json!({"status":"ready","revision":ticket.revision,"path":path,"freed":freed,"kept":kept,"commit":commit}),
     )

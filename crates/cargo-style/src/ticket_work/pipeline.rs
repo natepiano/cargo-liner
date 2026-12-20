@@ -33,7 +33,7 @@ struct Pair {
 #[derive(Deserialize)]
 struct Work {
     paths: HashSet<String>,
-    roots: HashSet<String>,
+    roots: Vec<String>,
     base:  String,
     end:   String,
     peers: Vec<String>,
@@ -58,14 +58,6 @@ impl Work {
             .extend(source.ticket_changed_paths(&self.base, &self.end, &excluded)?);
         Ok(())
     }
-
-    fn covered_by<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = String> + 'a {
-        self.paths
-            .iter()
-            .chain(&self.roots)
-            .filter(|path| other.roots.iter().any(|root| footprint::under(path, root)))
-            .cloned()
-    }
 }
 
 impl Pipeline {
@@ -88,8 +80,12 @@ impl Pipeline {
                 Ok(paths) => paths,
                 Err(error) => return Ok(json!([index, error.to_string()])),
             };
-            paths.extend(prior.covered_by(current));
-            paths.extend(current.covered_by(prior));
+            paths.extend(footprint::crate_overlaps(
+                &prior.paths,
+                &prior.roots,
+                &current.paths,
+                &current.roots,
+            ));
             if !paths.is_empty() {
                 return Ok(json!([
                     index,
