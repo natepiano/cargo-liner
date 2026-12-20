@@ -102,26 +102,32 @@ fn references(db: &Connection) -> Result<Value, WriteError> {
 fn plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
     let (rows, owners): (Vec<(String, String)>, HashMap<String, String>) =
         serde_json::from_str(request)?;
-    let mut highest: i64 =
+    let counter: i64 =
         db.query_row("SELECT value FROM ticket_counter WHERE id=1", [], |row| {
             row.get(0)
         })?;
+    let mut highest = counter.max(0).to_string();
     let mut legacy = Vec::new();
     for (id, _) in &rows {
         if !id.is_empty() && !id.starts_with('0') && id.bytes().all(|b| b.is_ascii_digit()) {
-            highest = highest.max(id.parse().map_err(|_| {
-                WriteError::Refused("ticket number exceeds the counter range".into())
-            })?);
+            if (id.len(), id) > (highest.len(), &highest) {
+                highest.clone_from(id);
+            }
         } else {
             legacy.push(id);
         }
     }
     let mut identities = Vec::new();
     for id in legacy {
-        highest = highest
-            .checked_add(1)
-            .ok_or_else(|| WriteError::Refused("ticket counter overflow".into()))?;
-        identities.push((id, highest.to_string()));
+        // A reference can contain more digits than the SQLite counter accepts.
+        let prefix = highest.trim_end_matches('9');
+        let zeros = highest.len() - prefix.len();
+        highest = match prefix.as_bytes().split_last() {
+            Some((&digit, rest)) => format!("{}{}", &prefix[..rest.len()], char::from(digit + 1)),
+            None => "1".to_owned(),
+        };
+        highest.push_str(&"0".repeat(zeros));
+        identities.push((id, highest.clone()));
     }
     let replacements: HashMap<_, _> = identities
         .iter()
