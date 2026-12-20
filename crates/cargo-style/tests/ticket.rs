@@ -6,6 +6,8 @@ mod git_command;
 mod process;
 #[path = "support/yield_couplings.rs"]
 mod yield_couplings;
+#[path = "support/yield_decisions.rs"]
+mod yield_decisions;
 
 use std::path::Path;
 use std::process::Output;

@@ -10,8 +10,6 @@ use std::path::Path;
 use std::rc::Rc;
 
 use rusqlite::Connection;
-use serde::Deserialize;
-use serde_json::Value;
 
 use crate::finding_source::CommitResolution;
 use crate::finding_source::EntryKind;
@@ -29,16 +27,6 @@ use crate::tokenizer;
 use crate::tokenizer::TokenKind;
 use crate::word_syntax;
 
-#[derive(Deserialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-enum Request {
-    YieldCouplings {
-        commit: String,
-        freed:  Vec<String>,
-        kept:   Vec<String>,
-    },
-}
-
 struct Finding {
     id:    String,
     path:  String,
@@ -51,28 +39,17 @@ struct Snapshot<'a> {
     files: BTreeMap<&'a str, Vec<u8>>,
 }
 
-pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
-    Ok(serde_json::from_str::<Value>(input)?
-        .get("operation")
-        .is_some())
-}
-
 pub(super) fn read(
-    db: &mut Connection,
+    db: &Connection,
     repo: &Path,
-    input: &str,
+    commit: &str,
+    freed: &[String],
+    kept: &[String],
 ) -> Result<Vec<String>, Box<dyn Error>> {
-    let Request::YieldCouplings {
-        commit,
-        freed,
-        kept,
-    } = serde_json::from_str(input)?;
-    let tx = db.transaction()?;
-    let freed = findings(&tx, &freed)?;
-    let kept = findings(&tx, &kept)?;
-    tx.commit()?;
+    let freed = findings(db, freed)?;
+    let kept = findings(db, kept)?;
     let mut source = FindingSource::open(repo)?;
-    let CommitResolution::Resolved(commit) = source.resolve_commit(&commit)?.clone() else {
+    let CommitResolution::Resolved(commit) = source.resolve_commit(commit)?.clone() else {
         return Err(format!("cannot resolve commit {commit}").into());
     };
     let tip = source.tip(&commit)?;
