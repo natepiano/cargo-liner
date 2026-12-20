@@ -5,11 +5,12 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::rc::Rc;
 
+use crate::enclosing_items;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SourceText;
 use crate::finding_source::TreeBlobs;
+use crate::source_lines::SourceLines;
 use crate::tokenizer;
-use crate::tokenizer::TokenKind;
 use crate::word_syntax;
 
 pub(super) struct Destination {
@@ -57,7 +58,7 @@ pub(super) fn read(
         let Ok(SourceText::Utf8(file)) = source.source(&entries[&path].object) else {
             continue;
         };
-        let Some(modules) = scan(file.lines.text(), root) else {
+        let Some(modules) = scan_source(&file.lines, root) else {
             continue;
         };
         let Some((folder, name)) = path.rsplit_once('/') else {
@@ -108,67 +109,53 @@ pub(super) fn read(
         .collect())
 }
 
+#[cfg(test)]
 fn scan(text: &str, root: bool) -> Option<Modules> {
-    let reading = tokenizer::read_with_comments(&text.chars().collect::<Vec<_>>());
-    if reading
-        .tokens
-        .iter()
-        .any(|token| token.kind == TokenKind::Unknown)
+    scan_source(&SourceLines::from(text.to_owned()), root)
+}
+
+fn scan_source(source: &SourceLines, root: bool) -> Option<Modules> {
+    let reading = tokenizer::read_with_comments(&source.text().chars().collect::<Vec<_>>());
+    let items = enclosing_items::read(source, &reading.tokens).ok()?;
+    let words = word_syntax::plain_words(&reading.tokens);
+    if !root
+        && word_syntax::attribute_spans(&words)
+            .into_iter()
+            .any(|(begin, end)| {
+                words[begin + 1] == "!"
+                    && (end < begin + 4 || !attribute(&words[begin + 3..end - 1], true))
+            })
     {
         return None;
     }
-    let words = word_syntax::plain_words(&reading.tokens);
-    let ends = word_syntax::delimiter_ends(&words);
     let mut modules = Modules::default();
-    let mut cursor = 0;
-    let mut start = 0;
-    let mut safe = true;
-    while cursor < words.len() {
-        match words[cursor].as_str() {
-            "#" => {
-                let inner = word_syntax::word(&words, cursor + 1) == "!";
-                let bracket = cursor + 1 + usize::from(inner);
-                let end = *ends.get(&bracket)?;
-                let inert = attribute(&words[bracket + 1..end], inner);
-                if inner {
-                    if !root && !inert {
-                        return None;
-                    }
-                    start = end + 1;
-                } else {
-                    safe &= inert
-                        && !reading.comments.iter().any(|comment| {
-                            cursor < comment.token_position && comment.token_position <= end
-                        });
-                }
-                cursor = end;
-            },
-            "mod" if word_syntax::word(&words, cursor + 2) == ";" => {
-                let name = &words[cursor + 1];
-                if !word_syntax::identifier(name) {
-                    return None;
-                }
-                modules
-                    .children
-                    .entry(name.clone())
-                    .and_modify(|allowed| *allowed &= safe)
-                    .or_insert(safe);
-                if let Some(literal) = test_path(&words[start..cursor]) {
-                    modules.tests.push((name.clone(), literal));
-                }
-            },
-            "(" | "[" => cursor = *ends.get(&cursor)?,
-            "{" | ";" => {
-                if words[cursor] == "{" {
-                    cursor = *ends.get(&cursor)?;
-                }
-                start = cursor + 1;
-                safe = true;
-            },
-            "}" | "]" | ")" => return None,
-            _ => {},
+    for item in items {
+        if item.identity.len() != 1 || item.kind != "mod" || words[item.tokens.end - 1] != ";" {
+            continue;
         }
-        cursor += 1;
+        let keyword = item.tokens.end.checked_sub(3)?;
+        if keyword < item.tokens.start || words[keyword] != "mod" {
+            continue;
+        }
+        let name = &words[keyword + 1];
+        let prefix = &words[item.tokens.start..keyword];
+        let safe = word_syntax::attribute_spans(prefix)
+            .into_iter()
+            .all(|(begin, end)| {
+                attribute(&prefix[begin + 2..end - 1], false)
+                    && !reading.comments.iter().any(|comment| {
+                        item.tokens.start + begin < comment.token_position
+                            && comment.token_position < item.tokens.start + end
+                    })
+            });
+        modules
+            .children
+            .entry(name.clone())
+            .and_modify(|allowed| *allowed &= safe)
+            .or_insert(safe);
+        if let Some(literal) = test_path(prefix) {
+            modules.tests.push((name.clone(), literal));
+        }
     }
     Some(modules)
 }

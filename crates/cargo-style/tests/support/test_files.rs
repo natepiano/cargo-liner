@@ -249,3 +249,40 @@ fn test_files_resolve_supported_declarations_in_one_request() -> TestResult<()> 
     }
     Ok(())
 }
+
+fn refused_chain(root_text: &str, chain: &str, owner: &str) -> TestResult<()> {
+    let directory = fixture_tempdir("fold-unreadable-");
+    let root = directory.path();
+    let db = setup(root)?;
+    fs::create_dir_all(root.join("src/chain/owner"))?;
+    fs::write(root.join("src/lib.rs"), format!("{root_text} mod chain;"))?;
+    fs::write(root.join("src/chain/mod.rs"), format!("{chain} mod owner;"))?;
+    fs::write(
+        root.join("src/chain/owner.rs"),
+        format!("{owner} #[cfg(test)] mod widget_tests;"),
+    )?;
+    fs::write(root.join("src/chain/owner/widget_tests.rs"), "")?;
+    commit(root)?;
+    db.execute_batch("INSERT INTO held_findings(finding_id,path,after) VALUES ('a','src/chain/owner/widget_tests.rs','Move into owner.rs.');")?;
+    assert_eq!(
+        read(root, &json!({"operation":"fold"}))?["folds"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn test_files_require_readable_root_items() -> TestResult<()> { refused_chain("unknown;", "", "") }
+
+#[test]
+fn test_files_require_readable_chain_items() -> TestResult<()> { refused_chain("", "unknown;", "") }
+
+#[test]
+fn test_files_require_readable_declaring_items() -> TestResult<()> {
+    refused_chain("", "", "unknown;")
+}
+
+#[test]
+fn test_files_check_inner_attributes_in_inline_modules() -> TestResult<()> {
+    refused_chain("", "mod nested { #![custom_macro] }", "")
+}
