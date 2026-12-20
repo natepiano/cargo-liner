@@ -6,6 +6,7 @@ mod formatting;
 mod gate;
 mod phase;
 mod proofs;
+mod proposals;
 mod verify;
 
 use std::ffi::OsString;
@@ -22,6 +23,8 @@ use self::dispatch::Widen;
 use self::formatting::FormatCheck;
 use self::gate::GateInput;
 use self::phase::Phase;
+use self::proposals::Destinations;
+use self::proposals::Filing;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
@@ -37,6 +40,8 @@ pub(crate) const SUBCOMMAND: &str = "ticket-work";
 enum Request {
     Checkpoint(Checkpoint),
     Dispatch(Dispatch),
+    Destinations(Destinations),
+    Filing(Filing),
     Format(FormatCheck),
     GatePlan(Box<GateInput>),
     Phase(Box<Phase>),
@@ -95,6 +100,8 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
     match request {
         Request::Checkpoint(input) => reply(&input.next()?),
         Request::Dispatch(input) => reply(&input.paths()),
+        Request::Destinations(input) => reply(&input.locate()?),
+        Request::Filing(input) => reply(&input.decisions()),
         Request::Format(input) => reply(&input.next()?),
         Request::GatePlan(input) => reply(&input.plan()?),
         Request::Phase(input) => reply(&input.prepare()),

@@ -618,3 +618,21 @@ fn mechanical_proofs_exclude_unread_crates_and_partial_binding_edits() -> TestRe
     );
     Ok(())
 }
+
+#[test]
+fn filing_uses_the_deepest_member_and_keeps_the_judged_pin() -> TestResult<()> {
+    let reply = ticket_work(&json!({
+        "operation":"filing","directories":[".","lib","lib/tools"],"waiting":["held"],
+        "findings":["held","changed","ready"].map(|id| json!({
+            "id":id,"rule":"names#uncovered","path":"lib/tools/src/lib.rs","blob":"old",
+            "judged_identity":"body","current_identity":if id=="changed" {"new"} else {"body"}
+        }))
+    }))?;
+    assert_eq!(reply["held"]["status"], "open_ticket");
+    assert_eq!(reply["changed"]["status"], "changed_rule");
+    assert_eq!(
+        reply["ready"],
+        json!({"status":"batch","rule":"names","member":"lib/tools","blob":"old"})
+    );
+    Ok(())
+}
