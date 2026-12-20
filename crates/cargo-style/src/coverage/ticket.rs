@@ -24,6 +24,7 @@ use super::ReplyDetail;
 use super::RuleFilter;
 use super::RuleInputs;
 use super::comparison::InputComparison;
+use super::comparison::InputFingerprint;
 use super::comparison::JudgmentComparison;
 use super::ledger::Verdict;
 use crate::finding_source::CommitResolution;
@@ -34,6 +35,7 @@ use crate::ledger_read::LedgerRevision;
 use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::InputScope;
+use crate::site_ledger::ReadScope;
 use crate::sites::Catalog;
 use crate::sites::Rule;
 use crate::sites::RuleInputScope;
@@ -54,6 +56,11 @@ pub(crate) struct TicketCoverage {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    Checkpoint {
+        commit:    String,
+        family:    String,
+        judgments: Vec<CheckpointInput>,
+    },
     Decline {
         ids: Vec<String>,
     },
@@ -66,6 +73,15 @@ enum Selection {
         base:  String,
         cells: Vec<Cell>,
     },
+}
+
+#[derive(Deserialize)]
+struct CheckpointInput {
+    id:    i64,
+    rule:  String,
+    path:  String,
+    file:  bool,
+    reads: Option<Vec<String>>,
 }
 
 struct DeclineCell {
@@ -95,6 +111,9 @@ struct StoredReport {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketResult {
+    Checkpoint {
+        carried: Vec<(i64, InputScope, String)>,
+    },
     Coverage(Box<RawValue>),
     Decline {
         decisions: Vec<Value>,
@@ -124,7 +143,7 @@ impl TicketCoverage {
                     command,
                     status,
                     detail,
-                }) if matches!(self.selection, Selection::Decline { .. }) => {
+                }) => {
                     json!({"git_failure":[command,status.code().unwrap_or(-1),detail]})
                 },
                 _ => json!({"error":error.to_string()}),
@@ -140,25 +159,30 @@ impl TicketCoverage {
         let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
         source.read_ledger(&self.ledger, |source, connection| {
             stage_times::during!(Stage::Selection, || {
-                let synced = ledger_read::read_synced_tip(connection)?;
                 let revision = LedgerRevision::read(connection)?;
-                if let Selection::Decline { ids } = &self.selection {
-                    let result = decline(connection, source, &native, &synced, ids)?;
-                    return Ok(TicketReply::Read {
-                        ledger_revision: revision,
-                        result,
-                        rules: native.rules().map(Rule::catalog_entry).collect(),
-                    });
-                }
-                let pins =
-                    RuleSnapshot::from_catalog(&native, &ledger_read::historical_pins(connection)?);
                 let result = match &self.selection {
-                    Selection::Decline { .. } => unreachable!(),
+                    Selection::Checkpoint {
+                        commit,
+                        family,
+                        judgments,
+                    } => checkpoint(source, &native, commit, family, judgments)?,
+                    Selection::Decline { ids } => decline(
+                        connection,
+                        source,
+                        &native,
+                        &ledger_read::read_synced_tip(connection)?,
+                        ids,
+                    )?,
                     Selection::Coverage {
                         rule,
                         member,
                         cells,
                     } => {
+                        let synced = ledger_read::read_synced_tip(connection)?;
+                        let pins = RuleSnapshot::from_catalog(
+                            &native,
+                            &ledger_read::historical_pins(connection)?,
+                        );
                         let filter = CoverageFilter {
                             rule_filter:  rule.clone().map_or(RuleFilter::All, RuleFilter::Named),
                             crate_filter: member
@@ -187,6 +211,11 @@ impl TicketCoverage {
                         TicketResult::Coverage(report.coverage)
                     },
                     Selection::Repeated { base, cells } => {
+                        let synced = ledger_read::read_synced_tip(connection)?;
+                        let pins = RuleSnapshot::from_catalog(
+                            &native,
+                            &ledger_read::historical_pins(connection)?,
+                        );
                         let judgments = BaseJudgments {
                             synced: &synced,
                             base,
@@ -367,4 +396,39 @@ fn decline(
         decisions.push(json!([cell.rule, cell.path, cell.ids, outcome]));
     }
     Ok(TicketResult::Decline { decisions, unknown })
+}
+
+fn checkpoint(
+    source: &mut FindingSource<'_>,
+    catalog: &Catalog,
+    commit: &str,
+    family: &str,
+    judgments: &[CheckpointInput],
+) -> Result<TicketResult, CoverageError> {
+    let tip = source.tip(commit)?;
+    let mut comparison = InputComparison::default();
+    let mut carried = Vec::new();
+    for row in judgments {
+        let Some(rule) = component(catalog, &row.rule) else {
+            continue;
+        };
+        if rule.family_name() != Some(family) {
+            continue;
+        }
+        let scope = if row.file {
+            InputScope::File
+        } else {
+            cell_scope(&rule, &row.path, &tip)
+        };
+        let reads = row
+            .reads
+            .clone()
+            .map_or(ReadScope::Inferred, ReadScope::Explicit);
+        if let InputFingerprint::Read(value) =
+            comparison.checkpoint(commit, &tip, &row.path, scope, &reads)?
+        {
+            carried.push((row.id, scope, value));
+        }
+    }
+    Ok(TicketResult::Checkpoint { carried })
 }

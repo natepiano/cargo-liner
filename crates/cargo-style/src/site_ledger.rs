@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use rusqlite::Row;
 use rusqlite::Statement;
 use serde::Deserialize;
+use serde::Serialize;
 
 use crate::footprint;
 use crate::ledger_read;
@@ -95,7 +96,7 @@ impl JudgmentVerdict {
     pub(crate) const fn is_removed(&self) -> bool { matches!(self, Self::Removed) }
 }
 
-#[derive(Hash, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Hash, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum InputScope {
     File,
