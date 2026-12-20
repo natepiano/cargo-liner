@@ -94,13 +94,7 @@ fn cell(db: &Connection, input: &str) -> Result<Value, WriteError> {
         let owner = crates.as_ref().map_or(site.as_str(), |dirs| {
             dirs.iter()
                 .map(String::as_str)
-                .find(|&dir| {
-                    dir == "."
-                        || site == dir
-                        || site
-                            .strip_prefix(dir.trim_end_matches('/'))
-                            .is_some_and(|s| s.starts_with('/'))
-                })
+                .find(|dir| super::paths::under(&site, dir))
                 .unwrap_or(".")
         });
         if owner == path {
@@ -110,20 +104,37 @@ fn cell(db: &Connection, input: &str) -> Result<Value, WriteError> {
     Ok(json!(selected))
 }
 
-fn proposals(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
-    if action == "decide-finding-proposal" {
-        let [path]: [String; 1] = serde_json::from_str(input)?;
-        let mut q=db.prepare("SELECT json_array(h.finding_id,h.rule,h.path,h.line,h.text,h.kind,h.before,h.after,h.rule_blob,h.ticket,h.state,h.proposal,
+pub(super) enum HeldSelection {
+    Proposal(String),
+    Reservation(Vec<String>),
+}
+
+// Keep the projection in HeldFindingRow order.
+pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Value, WriteError> {
+    let (filter, key) = match selection {
+        HeldSelection::Proposal(path) => ("WHERE h.proposal=? ORDER BY h.created_at,h.finding_id", path),
+        HeldSelection::Reservation(ids) => (
+            "JOIN json_each(?) j ON h.finding_id=j.value ORDER BY j.key",
+            serde_json::to_string(&ids)?,
+        ),
+    };
+    let mut query = db.prepare(&format!("SELECT json_array(h.finding_id,h.rule,h.path,h.line,h.text,h.kind,h.before,h.after,h.rule_blob,h.ticket,h.state,h.proposal,
  h.build_ticket,h.withdrawn_by,h.person_read_by,h.duplicate_of,h.unwaived_by,h.followed_from,h.followed_from_line,h.followed_at,h.declaration_gone_at,h.waive_provenance,h.waived_by,
  coalesce(w.rule_blob,''),coalesce(r.name,''),coalesce(r.line,0),coalesce(r.text,''),coalesce(r.kind,''),coalesce(r.reason,''),coalesce(t.state,''),w.finding_id IS NOT NULL,coalesce(u.unfolded_at,''))
  FROM held_findings h LEFT JOIN rule_body_withdrawals w ON w.finding_id=h.finding_id LEFT JOIN fold_withdrawals u ON u.finding_id=h.finding_id
- LEFT JOIN rename_dispositions r ON r.finding_id=h.finding_id LEFT JOIN tickets t ON t.id=h.ticket WHERE h.proposal=? ORDER BY h.created_at,h.finding_id")?;
-        let mut rows = q.query([path])?;
-        let mut findings = Vec::new();
-        while let Some(row) = rows.next()? {
-            findings.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
-        }
-        return Ok(Value::Array(findings));
+ LEFT JOIN rename_dispositions r ON r.finding_id=h.finding_id LEFT JOIN tickets t ON t.id=h.ticket {filter}"))?;
+    let mut rows = query.query([key])?;
+    let mut findings = Vec::new();
+    while let Some(row) = rows.next()? {
+        findings.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(Value::Array(findings))
+}
+
+fn proposals(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
+    if action == "decide-finding-proposal" {
+        let [path]: [String; 1] = serde_json::from_str(input)?;
+        return held_rows(db, HeldSelection::Proposal(path));
     }
     let sql = if action == "decide-finding-paths" {
         "SELECT DISTINCT proposal FROM held_findings WHERE proposal<>'' ORDER BY proposal"

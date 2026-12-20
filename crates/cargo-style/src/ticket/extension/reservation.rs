@@ -181,19 +181,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         "decide-reservation-findings" => {
             let [ids]: [Vec<String>; 1] = serde_json::from_str(request)?;
-            let mut query=db.prepare("SELECT json_array(h.finding_id,h.rule,h.path,h.line,h.text,h.kind,h.before,h.after,h.rule_blob,h.ticket,h.state,h.proposal,
-            h.build_ticket,h.withdrawn_by,h.person_read_by,h.duplicate_of,h.unwaived_by,h.followed_from,h.followed_from_line,h.followed_at,h.declaration_gone_at,h.waive_provenance,h.waived_by,
-            coalesce(w.rule_blob,''),coalesce(r.name,''),coalesce(r.line,0),coalesce(r.text,''),coalesce(r.kind,''),coalesce(r.reason,''),coalesce(t.state,''),w.finding_id IS NOT NULL,coalesce(u.unfolded_at,''))
-            FROM json_each(?) j JOIN held_findings h ON h.finding_id=j.value LEFT JOIN rule_body_withdrawals w ON w.finding_id=h.finding_id
-            LEFT JOIN fold_withdrawals u ON u.finding_id=h.finding_id LEFT JOIN rename_dispositions r ON r.finding_id=h.finding_id
-            LEFT JOIN tickets t ON t.id=h.ticket ORDER BY j.key")?;
-            let mut found = Vec::new();
-            for row in query.query_map([serde_json::to_string(&ids)?], |row| {
-                row.get::<_, String>(0)
-            })? {
-                found.push(serde_json::from_str(&row?)?);
-            }
-            Ok(Value::Array(found))
+            super::findings::held_rows(db, super::findings::HeldSelection::Reservation(ids))
         },
         "decide-reservation-needs" => {
             let (ids, queued): (Vec<String>, bool) = serde_json::from_str(request)?;
