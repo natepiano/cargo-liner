@@ -1,5 +1,7 @@
 //! Check independent ticket writes and writes in the caller's transaction.
 
+#[path = "support/bulk.rs"]
+mod bulk;
 #[path = "support/git_command.rs"]
 mod git_command;
 #[path = "support/process.rs"]

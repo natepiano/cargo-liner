@@ -156,36 +156,55 @@ fn share(db: &Connection, mut ids: Vec<String>) -> Result<Reply, WriteError> {
         return Ok(Reply::Matching);
     };
     let members = serde_json::to_string(&ids)?;
-    let count:i64=db.query_row("SELECT count(*) FROM main.tickets t JOIN main.tickets first ON first.id=?1
-        WHERE t.id IN (SELECT value FROM json_each(?2)) AND t.kind='proposal' AND t.crate='.'
-        AND t.family IN ('names','values') AND t.family=first.family AND t.state IN ('checkpointed','merged')
-        AND t.base!='' AND t.branch!='' AND t.checkpoint!='' AND t.base=first.base AND t.branch=first.branch
-        AND t.checkpoint=first.checkpoint AND json_array_length(t.rules)=1 AND json_extract(t.rules,'$[0]')=json_extract(first.rules,'$[0]')",
-        [batch,&members], |r| r.get(0))?;
-    if usize::try_from(count) != Ok(ids.len()) {
-        return Err(Refused("workspace proof requires matching tickets".into()));
-    }
-    let (existing, matching): (i64, i64) = db.query_row(
-        "WITH members AS (SELECT value FROM json_each(?2))
-        SELECT count(*),count(*) FILTER (WHERE batch=?1 AND ticket IN members)
-        FROM main.bulk_workspace_tickets WHERE batch=?1 OR batch IN
-        (SELECT batch FROM main.bulk_workspace_tickets WHERE ticket IN members)",
-        [batch, &members],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if existing != 0 {
-        if existing == count && matching == count {
-            return Ok(Reply::Matching);
-        }
-        return Err(Refused(
-            "workspace ticket already belongs to another proof group".into(),
-        ));
+    if shared(
+        db,
+        batch,
+        &members,
+        ids.len(),
+        "workspace proof requires matching tickets",
+    )? {
+        return Ok(Reply::Matching);
     }
     db.execute(
         "INSERT INTO main.bulk_workspace_tickets(ticket,batch) SELECT value,? FROM json_each(?)",
         [batch, &members],
     )?;
     Ok(Reply::Applied)
+}
+
+pub(super) fn shared(
+    db: &Connection,
+    batch: &str,
+    members: &str,
+    size: usize,
+    invalid: &str,
+) -> Result<bool, WriteError> {
+    let count:i64=db.query_row("SELECT count(*) FROM main.tickets t JOIN main.tickets first ON first.id=?1
+        WHERE t.id IN (SELECT value FROM json_each(?2)) AND t.kind='proposal' AND t.crate='.'
+        AND t.family IN ('names','values') AND t.family=first.family AND t.state IN ('checkpointed','merged')
+        AND t.base!='' AND t.branch!='' AND t.checkpoint!='' AND t.base=first.base AND t.branch=first.branch
+        AND t.checkpoint=first.checkpoint AND json_array_length(t.rules)=1 AND json_extract(t.rules,'$[0]')=json_extract(first.rules,'$[0]')",
+        [batch,members], |r| r.get(0))?;
+    if usize::try_from(count) != Ok(size) {
+        return Err(Refused(invalid.into()));
+    }
+    let (existing, matching): (i64, i64) = db.query_row(
+        "WITH members AS (SELECT value FROM json_each(?2))
+        SELECT count(*),count(*) FILTER (WHERE batch=?1 AND ticket IN members)
+        FROM main.bulk_workspace_tickets WHERE batch=?1 OR batch IN
+        (SELECT batch FROM main.bulk_workspace_tickets WHERE ticket IN members)",
+        [batch, members],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if existing != 0 {
+        if existing == count && matching == count {
+            return Ok(true);
+        }
+        return Err(Refused(
+            "workspace ticket already belongs to another proof group".into(),
+        ));
+    }
+    Ok(false)
 }
 
 fn release(db: &Connection, request: Release) -> Result<Reply, WriteError> {

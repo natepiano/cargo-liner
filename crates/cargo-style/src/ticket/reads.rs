@@ -10,9 +10,13 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::bulk;
+use super::bulk::Person;
+use super::bulk::Release;
 use super::test_files;
 use super::yield_couplings;
 use super::yields;
+use crate::applied_tickets::AppliedTickets;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::finding;
 use crate::finding::FindingRequest;
@@ -32,6 +36,16 @@ use crate::rule_snapshot::RuleSnapshot;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ShareCheckpoint {
+        ids: Vec<String>,
+    },
+    BindingRenames {
+        id:     String,
+        paths:  Vec<String>,
+        commit: String,
+    },
+    BulkRelease(Release),
+    TicketRefuse(Person),
     Withdrawal,
     Fold {
         id: Option<String>,
@@ -118,6 +132,14 @@ pub(super) fn read(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        ("checkpoint", Request::ShareCheckpoint { ids }) => bulk::share(&tx, ids)?,
+        ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
+            json!({"revision":LedgerRevision::read(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
+        },
+        ("checkpoint", Request::BulkRelease(request)) => request.read(&tx, repo, ledger, false)?,
+        ("checkpoint", Request::TicketRefuse(request)) => {
+            request.release()?.read(&tx, repo, ledger, true)?
+        },
         ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
         ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,
         ("checkpoint", Request::Unfold) => test_files::unfold(&tx)?,

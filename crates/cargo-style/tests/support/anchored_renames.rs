@@ -3,6 +3,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use rusqlite::params;
@@ -344,6 +345,51 @@ fn stale_sites_preserve_blockers_and_companions() -> TestResult<()> {
     ] {
         let result = fixture.recorded(source, source, line, text, old, new)?;
         assert_eq!(result["status"], status, "{source}: {result}");
+    }
+    Ok(())
+}
+
+#[test]
+fn bulk_release_reads_current_blockers_without_a_build_base() -> TestResult<()> {
+    let directory = fixture_tempdir("bulk-rename-");
+    let root = directory.path();
+    let fixture = RenameFixture::prepare(root)?;
+    let database = root.join("ledger.sqlite");
+    let db = Connection::open(&database)?;
+    db.execute("INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,state,branch,checkpoint,base,created_at,updated_at,finding_ids)
+        VALUES ('bulk','unit','proposal','names','','.','[]','[]','[]','{}','assigned','main','','','','',?)",[json!([fixture.id]).to_string()])?;
+    db.execute("UPDATE held_findings SET build_ticket='bulk',state='filed',proposal='decision.md' WHERE finding_id=?",[&fixture.id])?;
+    for (source, current) in [
+        (LOCAL, PARAMETER),
+        (PARAMETER, LOCAL),
+        (LOCAL, "#[inject] fn label() {\n    map(|g| g + 1)\n}\n"),
+    ] {
+        let expected = fixture.check(source, current, 2)?;
+        let tip: String = db.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+        support::git(&root.join("repo"), &["update-ref", "HEAD", &tip])?;
+        let request = json!({"operation":"bulk_release","id":"bulk","policy":root.join("policy.toml"),
+            "entries":[{"identity":fixture.id,"reason":"execution failed"}]});
+        let output = parity::output_with_input(
+            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+                .args(["ticket", "checkpoint", "--repo"])
+                .arg(root.join("repo"))
+                .arg("--ledger")
+                .arg(&database),
+            &serde_json::to_vec(&request)?,
+        )?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let reply: Value = serde_json::from_slice(&output.stdout)?;
+        let disposition = &reply["edit"]["entries"][0]["disposition"];
+        if expected["status"] == "admitted" {
+            assert_eq!(disposition, &Value::Null);
+        } else {
+            assert_eq!(disposition["kind"], expected["status"]);
+            assert_eq!(disposition["reason"], expected["reason"]);
+        }
     }
     Ok(())
 }

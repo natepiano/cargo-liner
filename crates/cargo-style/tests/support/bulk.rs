@@ -1,0 +1,163 @@
+//! Read workspace and refusal decisions without changing ticket membership.
+
+use std::fs;
+use std::path::Path;
+
+use cargo_berth_test_support::fixture_tempdir;
+use rusqlite::Connection;
+use serde_json::Value;
+use serde_json::json;
+
+use super::call;
+use super::edit_fixture;
+use super::process::TestResult;
+use super::successful;
+
+fn setup(path: &Path) -> TestResult<Connection> {
+    let db = edit_fixture(path)?;
+    db.execute_batch(
+        "ALTER TABLE held_findings ADD COLUMN kind TEXT DEFAULT 'restructure';
+        ALTER TABLE held_findings ADD COLUMN before TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN after TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN line INTEGER DEFAULT 1;
+        ALTER TABLE held_findings ADD COLUMN text TEXT DEFAULT '';
+        CREATE TABLE bulk_workspace_tickets(ticket TEXT PRIMARY KEY,batch TEXT);",
+    )?;
+    Ok(db)
+}
+
+fn refused(path: &Path, request: &Value, message: &str) -> TestResult<()> {
+    let output = call(path, "checkpoint", request)?;
+    assert!(!output.status.success());
+    assert_eq!(String::from_utf8(output.stderr)?.trim(), message);
+    Ok(())
+}
+
+#[test]
+fn bulk_share_checks_the_entire_group_and_limits_companions() -> TestResult<()> {
+    let root = fixture_tempdir("bulk-share-");
+    let path = root.path().join("db");
+    let db = setup(&path)?;
+    let request = json!({"operation":"share_checkpoint","ids":["2","1","1"]});
+    refused(&path, &request, "unknown ticket 2")?;
+    db.execute_batch(r#"UPDATE tickets SET state='checkpointed',branch='main',base='base',checkpoint='tip',rules='["rule"]',finding_ids='["finding"]';
+        INSERT INTO tickets(id,kind,family,crate,state,branch,base,checkpoint,rules,finding_ids)
+        VALUES ('2','proposal','names','.','merged','main','base','other','["rule"]','["b"]');
+        UPDATE held_findings SET path='a.rs',kind='rename',before='old',after=finding_id;"#)?;
+    refused(
+        &path,
+        &request,
+        "workspace proof requires one rule, base, branch and checkpoint on same-family names or values proposal tickets",
+    )?;
+    db.execute_batch("UPDATE tickets SET checkpoint='tip'")?;
+    let answer = successful(&call(&path, "checkpoint", &request)?)?;
+    assert_eq!(answer["status"], "ready");
+    assert_eq!(answer["members"], json!(["1", "2"]));
+    successful(&call(&path, "share-checkpoint", &answer["members"])?)?;
+    assert_eq!(
+        successful(&call(&path, "checkpoint", &request)?)?["status"],
+        "matching"
+    );
+    refused(
+        &path,
+        &json!({"operation":"share_checkpoint","ids":["2"]}),
+        "workspace ticket already belongs to another proof group",
+    )?;
+    for (commit, count) in [("tip", 2), ("other", 1)] {
+        let read = json!({"operation":"binding_renames","id":"1","paths":["a.rs","empty.rs"],"commit":commit});
+        let result = successful(&call(&path, "checkpoint", &read)?)?;
+        let pairs = result["renames"]["a.rs"]
+            .as_array()
+            .ok_or("missing pairs")?;
+        assert_eq!(pairs.len(), count);
+        assert_eq!(pairs[0]["new"], "finding");
+        assert_eq!(result["renames"]["empty.rs"], json!([]));
+    }
+    Ok(())
+}
+
+#[test]
+fn bulk_refusals_check_person_membership_and_publication() -> TestResult<()> {
+    let root = fixture_tempdir("bulk-checks-");
+    let path = root.path().join("db");
+    let db = setup(&path)?;
+    let mut request =
+        json!({"operation":"ticket_refuse","id":"1","findings":[],"by":" ","reason":"skip"});
+    refused(
+        &path,
+        &request,
+        "ticket refuse requires a non-empty --by and --reason",
+    )?;
+    request["by"] = json!("person");
+    refused(
+        &path,
+        &request,
+        "ticket refuse requires at least one finding",
+    )?;
+    request["findings"] = json!(["b", "missing"]);
+    refused(&path, &request, "unknown held finding missing")?;
+    request["findings"] = json!(["b"]);
+    db.execute_batch("UPDATE held_findings SET build_ticket='' WHERE finding_id='b'")?;
+    refused(&path, &request, "b: finding does not belong to ticket 1")?;
+    db.execute_batch("INSERT INTO ticket_publications VALUES('1')")?;
+    refused(&path, &request, "1: publication is pending")?;
+    db.execute_batch("DELETE FROM ticket_publications; UPDATE tickets SET state='merged'")?;
+    refused(
+        &path,
+        &request,
+        "1: refusal requires an assigned or checkpointed proposal ticket",
+    )?;
+    refused(
+        &path,
+        &json!({"operation":"bulk_release","id":"1","entries":[{"identity":"b","reason":" "}]}),
+        "bulk refusal requires a reason",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn bulk_refusals_preserve_each_rule_and_skip_repeats() -> TestResult<()> {
+    let root = fixture_tempdir("bulk-decisions-");
+    let path = root.path().join("db");
+    let db = setup(&path)?;
+    for (name, rule) in [("proposal.md", "rule"), ("other.md", "other")] {
+        let issue = root.path().join(name);
+        fs::write(&issue, format!("---\nstyle_rule: {rule}\n---\n"))?;
+        let file = issue.to_str().ok_or("invalid path")?;
+        db.execute(
+            "UPDATE ticket_proposals SET proposal=? WHERE proposal=?",
+            [file, name],
+        )?;
+        db.execute(
+            "UPDATE held_findings SET proposal=? WHERE proposal=?",
+            [file, name],
+        )?;
+    }
+    let mut request = json!({"operation":"ticket_refuse","id":"1","findings":["d"],"by":"person","reason":"skip"});
+    let other = root.path().join("other.md");
+    refused(
+        &path,
+        &request,
+        &format!(
+            "1: refusal leaves issue {} without a finding of its rule other",
+            other.display()
+        ),
+    )?;
+    db.execute_batch("UPDATE held_findings SET state='waived' WHERE finding_id='b'")?;
+    request["findings"] = json!(["c", "b", "c"]);
+    for state in ["assigned", "checkpointed"] {
+        db.execute("UPDATE tickets SET state=?", [state])?;
+        let result = successful(&call(&path, "checkpoint", &request)?)?;
+        assert_eq!(result["kept"], json!(["finding", "d"]));
+        assert_eq!(result["edit"]["entries"][0]["identity"], "c");
+        assert_eq!(result["edit"]["entries"][1]["identity"], "b");
+    }
+    db.execute_batch(
+        "INSERT INTO bulk_refusals VALUES ('b','1','skip','now'),('c','1','skip','now')",
+    )?;
+    assert_eq!(
+        successful(&call(&path, "checkpoint", &request)?)?["status"],
+        "matching"
+    );
+    Ok(())
+}
