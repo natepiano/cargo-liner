@@ -412,10 +412,11 @@ impl ReopenFinding {
                 _ => ReopenAction::RecordApplied,
             },
             PersonVerdict::CheckOnly => {
-                let built = self.state == "built";
-                if !(built && !self.settled || !decision && self.state == "filed") {
-                    return ReopenAction::Keep;
-                }
+                let built = match self.state.as_str() {
+                    "built" if !self.settled => true,
+                    "filed" if !decision => false,
+                    _ => return ReopenAction::Keep,
+                };
                 match self.proof {
                     AppliedProof::Pending => ReopenAction::Check,
                     AppliedProof::NotApplied => ReopenAction::FileAgain,
