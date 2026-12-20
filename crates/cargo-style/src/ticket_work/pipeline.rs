@@ -72,9 +72,7 @@ impl Pipeline {
         for (index, pair) in self.pairs.iter_mut().enumerate() {
             let [prior, current] = &mut pair.tickets;
             for work in [&mut *prior, &mut *current] {
-                if let Err(error) = work.changes(&mut source, &pair.style) {
-                    return Ok(json!([index, error.to_string()]));
-                }
+                work.changes(&mut source, &pair.style)?;
             }
             let mut paths = match checkpoint::overlap(&prior.paths, &current.paths, &pair.crates) {
                 Ok(paths) => paths,
