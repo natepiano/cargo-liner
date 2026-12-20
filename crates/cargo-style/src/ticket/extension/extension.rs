@@ -24,6 +24,7 @@ mod schema;
 mod staff;
 #[path = "../store.rs"]
 mod store;
+mod status;
 mod sync;
 
 use std::ffi::c_char;
@@ -79,6 +80,7 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     }
     let reply = match action.as_str() {
         "schema" => schema::open(&connection),
+        "tip-done" | "split" => status::write(&connection, &action, &request),
         "set-tip" | "wait-sync" | "clear-sync" | "ack-sync" => sync::write(&connection, &action, &request),
         "migrate-staff" => staff::migrate(&connection, &request),
         "candidate" | "listed-sites" | "lint" => candidates::write(&connection, &action, &request),
