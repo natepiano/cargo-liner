@@ -32,6 +32,55 @@ pub(super) fn saved(db: &Connection, id: &str) -> Result<String, WriteError> {
         .ok_or_else(|| missing(id))?)
 }
 
+fn overlap(
+    encoded: &str,
+    paths: &HashSet<String>,
+    roots: &[&str],
+) -> Result<HashSet<String>, WriteError> {
+    let plan: SavedPlan = serde_json::from_str(encoded)?;
+    let held = OpenTicketReservations {
+        paths: plan.paths.into_iter().map(|(path, _)| path).collect(),
+        roots: plan.roots,
+    };
+    Ok(held.overlaps(paths, roots))
+}
+
+fn widen(db: &Connection, id: &str, paths: Vec<String>, reason: &str) -> Result<Value, WriteError> {
+    let (kind,state,pending):(String,String,bool)=db.query_row(
+        "SELECT kind,state,EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",
+        [id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+    if pending {
+        return Err(Refused(format!("{id}: publication is pending")));
+    }
+    if kind != "proposal" {
+        return Err(Refused(format!(
+            "{id}: only a proposal ticket widens; this is a {kind} ticket"
+        )));
+    }
+    if matches!(state.as_str(), "merged" | "dropped") {
+        return Err(Refused(format!("{id}: cannot widen a {state} ticket")));
+    }
+    let mut query = db.prepare(
+        "SELECT j.value,w.reason FROM json_each(?1) j LEFT JOIN ticket_widened_paths w
+        ON w.ticket=?2 AND w.path=j.value ORDER BY j.key",
+    )?;
+    let mut rows = query.query(rusqlite::params![serde_json::to_string(&paths)?, id])?;
+    let mut added = Vec::new();
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        match row.get::<_, Option<String>>(1)? {
+            Some(old) if old != reason => {
+                return Err(Refused(format!(
+                    "{id}: {path} is already widened for another reason: {old}"
+                )));
+            },
+            Some(_) => {},
+            None => added.push(path),
+        }
+    }
+    Ok(json!(added))
+}
+
 pub(super) fn conflict(
     db: &Connection,
     id: &str,
@@ -51,12 +100,7 @@ pub(super) fn conflict(
         let encoded = row
             .get::<_, Option<String>>(1)?
             .ok_or_else(|| missing(&holder))?;
-        let plan: SavedPlan = serde_json::from_str(&encoded)?;
-        let held = OpenTicketReservations {
-            paths: plan.paths.into_iter().map(|(path, _)| path).collect(),
-            roots: plan.roots,
-        };
-        let overlap = held.overlaps(paths, roots);
+        let overlap = overlap(&encoded, paths, roots)?;
         if !overlap.is_empty() {
             return Ok(json!([holder, overlap]));
         }
@@ -118,6 +162,34 @@ fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-reservation-widen" => {
+            let (id, paths, reason): (String, Vec<String>, String) = serde_json::from_str(request)?;
+            widen(db, &id, paths, &reason)
+        },
+        "decide-reservation-holders" => {
+            let (id, paths): (String, HashSet<String>) = serde_json::from_str(request)?;
+            let mut query=db.prepare("SELECT t.id,t.state,r.plan FROM tickets t LEFT JOIN ticket_reservations r ON r.ticket=t.id
+                WHERE t.id<>? AND t.state IN ('assigned','checkpointed','queued') ORDER BY t.created_at,t.id")?;
+            let mut rows = query.query([id])?;
+            let mut checks = Vec::new();
+            while let Some(row) = rows.next()? {
+                let holder: String = row.get(0)?;
+                if row.get::<_, String>(1)? == "queued" {
+                    checks.push(json!([holder, null]));
+                    continue;
+                }
+                let Some(plan) = row.get::<_, Option<String>>(2)? else {
+                    checks.push(json!([holder, []]));
+                    break;
+                };
+                let common = overlap(&plan, &paths, &[])?;
+                if !common.is_empty() {
+                    checks.push(json!([holder, common]));
+                    break;
+                }
+            }
+            Ok(json!(checks))
+        },
         "decide-reservation-need" => {
             let [identity, path]: [String; 2] = serde_json::from_str(request)?;
             need(db, &identity, &path)
