@@ -18,6 +18,7 @@ mod merge;
 mod maintenance;
 #[path = "../publication.rs"]
 mod publication;
+mod judgment;
 mod schema;
 mod staff;
 #[path = "../store.rs"]
@@ -70,6 +71,7 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let reply = match action.as_str() {
         "schema" => schema::open(&connection),
         "migrate-staff" => staff::migrate(&connection, &request),
+        "generation" | "record" | "correct" => judgment::write(&connection, &action, &request),
         _ => store::write(&connection, &action, &request),
     }
     .map_err(|error| Error::UserFunctionError(Box::new(error)))?;
