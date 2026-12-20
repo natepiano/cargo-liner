@@ -48,6 +48,7 @@ use super::latest_lint_record;
 use super::paths;
 use super::project_still_runnable;
 use super::run_origin::LintRunOrigin;
+#[cfg(all(test, not(windows)))]
 use super::status;
 use super::thread;
 #[cfg(all(test, not(windows)))]
@@ -62,6 +63,7 @@ use crate::lint::LintRunFinishTime;
 use crate::lint::constants::ENV_PROBE_COMMAND;
 #[cfg(not(windows))]
 use crate::lint::constants::ENV_PROBE_NAME;
+use crate::lint::latest_status;
 
 pub(super) struct RunCommandsConfig<'a> {
     pub(super) cache_root:      &'a Path,
@@ -425,7 +427,7 @@ pub(super) fn run_commands_for_project(
         origin = ?origin,
         "lint_run_started"
     );
-    finalize.publish(status::read_status_under(cache_root, project_root));
+    finalize.publish(latest_status::read_status_under(cache_root, project_root));
 
     let result = execute_commands(
         &CommandContext {
@@ -493,7 +495,7 @@ pub(super) fn run_commands_for_project(
         cache_retention,
         background_tx,
     )?;
-    finalize.publish(status::read_status_under(cache_root, project_root));
+    finalize.publish(latest_status::read_status_under(cache_root, project_root));
     Ok(RunAttempt::Ended)
 }
 

@@ -77,6 +77,7 @@ use crate::lint::constants::RUNTIME_TEST_DELETE_DEBOUNCE;
 use crate::lint::constants::RUNTIME_TEST_IDLE;
 #[cfg(test)]
 use crate::lint::constants::RUNTIME_TEST_STOP_POLL;
+use crate::lint::latest_status;
 use crate::lint::run_lock;
 use crate::lint::run_lock::LintRunExclusion;
 use crate::lint::run_lock::RunLockAttempt;
@@ -413,7 +414,7 @@ impl WorkerContext {
     /// waiting for it. Nothing is published unless `latest.json` reads as
     /// `Running`.
     fn publish_foreign_run(&self, origin: LintRunOrigin) {
-        let status = status::read_status_under(&self.cache_root, &self.project_root);
+        let status = latest_status::read_status_under(&self.cache_root, &self.project_root);
         if matches!(status, LintStatus::Running(..)) {
             publish_status(
                 &self.status_cache,
