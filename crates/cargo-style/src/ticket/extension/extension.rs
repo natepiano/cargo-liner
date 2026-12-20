@@ -19,6 +19,7 @@ mod fold;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
 mod handoff;
+mod history;
 mod coverage;
 mod findings;
 mod record;
