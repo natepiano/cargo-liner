@@ -337,3 +337,139 @@ fn a_shadowing_initializer_uses_the_outer_name() -> TestResult<()> {
     );
     compare(source, &inner, 4, "applied")
 }
+
+#[test]
+fn partial_edits_differ_from_an_unchanged_binding() -> TestResult<()> {
+    let source = "fn f() {\n    let old = input;\n    consume(old);\n}\n";
+    compare(source, source, 2, "unchanged")?;
+    for edited in [
+        source.replace("consume(old)", "consume(fresh)"),
+        source.replace("old", "fresh").replace("input", "other"),
+    ] {
+        compare(source, &edited, 2, "refused")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn each_match_arm_requires_its_own_rename() {
+    let source =
+        "fn f() { match input {\n    A(old) => consume(old),\n    B(old) => consume(old),\n} }\n";
+    let edited = source
+        .replace("A(old) => consume(old)", "A(alpha) => consume(alpha)")
+        .replace("B(old) => consume(old)", "B(beta) => consume(beta)");
+    let before = ComparedSource::from(ComparisonSource::Text(source.to_owned()));
+    let after = ComparedSource::from(ComparisonSource::Text(edited));
+    let renames = [
+        BindingRename {
+            line: 2,
+            text: "    A(old) => consume(old),",
+            old:  "old",
+            new:  "alpha",
+        },
+        BindingRename {
+            line: 3,
+            text: "    B(old) => consume(old),",
+            old:  "old",
+            new:  "beta",
+        },
+    ];
+    let results = edits::compare(
+        &before,
+        &after,
+        &renames,
+        &RenamePairs::from(renames.as_slice()),
+    );
+    assert_eq!(results.len(), 2);
+    for rename in &renames {
+        assert!(matches!(
+            results.get(&OwnedRename::from(rename)),
+            Some(Ok(EditProof::Applied(_)))
+        ));
+    }
+    let first = &renames[..1];
+    let partial = edits::compare(&before, &after, first, &RenamePairs::from(first));
+    assert!(matches!(
+        partial.get(&OwnedRename::from(&first[0])),
+        Some(Err(_))
+    ));
+}
+
+#[test]
+fn sibling_parameters_block_duplicate_names() -> TestResult<()> {
+    for declaration in [
+        "fn f(old: T, fresh: T) { consume(old); }",
+        "let f = |old, fresh| consume(old);",
+    ] {
+        let source = format!("impl X {{\n    {declaration}\n}}\n");
+        compare(&source, &source.replace("old", "fresh"), 2, "refused")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn generic_bounds_and_ambiguous_bodies_have_no_binding_scope() -> TestResult<()> {
+    for source in [
+        "impl X {\n    fn f<F: Fn(old)>(value: F) { consume(old); }\n}\n",
+        "fn f() {\n    if let Some(old) = if ready { input } else { input } { consume(old); }\n}\n",
+    ] {
+        let rename = BindingRename {
+            line: 2,
+            text: source.lines().nth(1).ok_or("missing declaration")?,
+            old:  "old",
+            new:  "fresh",
+        };
+        assert!(
+            BindingScan::read(source.to_owned())?
+                .locate(&rename)
+                .is_err(),
+            "{source}"
+        );
+    }
+    let source = "impl X {\n    fn f<F: Fn(T)>(old: F) { consume(old); }\n}\n";
+    local_tests::check(
+        source,
+        &source.replace("old", "fresh"),
+        PatternKind::FunctionParameter,
+        true,
+    )
+}
+
+#[test]
+fn raw_names_and_encoded_braces_keep_the_old_use() -> TestResult<()> {
+    for call in ["consume(r#old)", r#"println!("\x7bold\x7d")"#] {
+        let source = format!("fn f() {{\n    let old = input;\n    {call};\n}}\n");
+        compare(
+            &source,
+            &source.replace("let old", "let fresh"),
+            2,
+            "refused",
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_items_and_macro_bindings_limit_outer_edits() -> TestResult<()> {
+    let source =
+        "fn f() {\n    let old = input;\n    fn inner() { consume(old); }\n    consume(old);\n}\n";
+    let edited = source
+        .replace("let old", "let fresh")
+        .replace("\n    consume(old)", "\n    consume(fresh)");
+    local_tests::check(source, &edited, PatternKind::Let, true)?;
+    local_tests::check(
+        source,
+        &source.replace("old", "fresh"),
+        PatternKind::Let,
+        false,
+    )?;
+    for expression in [
+        "vec![{ let old = 1; old }]",
+        "matches!(input, Some(old) if old.ready())",
+    ] {
+        let source =
+            format!("fn f() {{\n    let old = input;\n    {expression};\n    consume(old);\n}}\n");
+        compare(&source, &source.replace("old", "fresh"), 2, "refused")?;
+    }
+    Ok(())
+}
