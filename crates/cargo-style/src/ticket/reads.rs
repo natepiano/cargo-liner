@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::fold::Member;
 use super::test_files;
 use super::yield_couplings;
 use super::yields;
@@ -35,6 +36,9 @@ enum Request {
     Withdrawal,
     Fold {
         id: Option<String>,
+    },
+    FoldMembers {
+        members: Vec<Member>,
     },
     Unfold,
     Follow(TicketFollow),
@@ -113,6 +117,13 @@ pub(super) fn read(
             return Err("ticket action does not match read operation".into());
         }
         return files_naming(repo, &commit, names, files, word_class);
+    }
+    if let Request::FoldMembers { members } = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        // The writer checks the proposed identity against its own uncommitted rows.
+        return test_files::from_members(repo, members, |_| Ok(true));
     }
     let mut db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(super::WRITE_TIMEOUT)?;

@@ -3,6 +3,7 @@
 use rusqlite::Connection;
 use rusqlite::params;
 use serde::Deserialize;
+use serde::Serialize;
 
 use super::publication;
 use super::store::Reply;
@@ -108,4 +109,42 @@ fn unfold(db: &Connection, plan: Unfold) -> Result<(), WriteError> {
         )?;
     }
     Ok(())
+}
+
+/// Read the whole group on the writer connection so it includes a new hold.
+#[derive(Deserialize, Serialize)]
+pub(super) struct Member {
+    pub(super) rule:        String,
+    pub(super) path:        String,
+    pub(super) id:          String,
+    pub(super) description: String,
+    pub(super) filed:       bool,
+    pub(super) pin:         String,
+    pub(super) anchor:      String,
+}
+
+pub(super) fn members(db: &Connection, id: Option<&str>) -> rusqlite::Result<Vec<Member>> {
+    let mut statement = db.prepare(
+        "SELECT rule,path,finding_id,text||char(10)||after,state,rule_blob,anchor_commit
+        FROM held_findings WHERE state IN ('unfiled','filed') AND build_ticket='' AND path LIKE '%_tests.rs'
+        AND (?1 IS NULL OR (rule,path) IN (SELECT rule,path FROM held_findings WHERE finding_id=?1 AND build_ticket='' AND substr(path,-9)='_tests.rs'))
+        ORDER BY created_at,finding_id")?;
+    statement
+        .query_map([id], |row| {
+            Ok(Member {
+                rule:        row.get(0)?,
+                path:        row.get(1)?,
+                id:          row.get(2)?,
+                description: row.get(3)?,
+                filed:       row.get::<_, String>(4)? == "filed",
+                pin:         row.get(5)?,
+                anchor:      row.get(6)?,
+            })
+        })?
+        .collect()
+}
+
+pub(super) fn available(db: &Connection, identity: &str) -> rusqlite::Result<bool> {
+    db.query_row("SELECT NOT EXISTS(SELECT 1 FROM held_findings WHERE finding_id=? AND state NOT IN ('unfiled','filed'))",
+                 [identity], |row| row.get(0))
 }

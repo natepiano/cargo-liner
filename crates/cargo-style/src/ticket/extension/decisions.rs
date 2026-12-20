@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::berth;
 use super::create::TicketDraft;
+use super::fold;
 use super::history;
 use super::history::Coverage;
 use super::history::Evidence;
@@ -26,6 +27,14 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         name if name.starts_with("decide-claim-") => berth::decide(db, name, request),
         name if name.starts_with("decide-pipeline-") => pipeline::read(db, name, request),
         name if name.starts_with("decide-reservation-") => reservation::read(db, name, request),
+        "decide-fold-members" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            Ok(json!(fold::members(db, Some(&id))?))
+        },
+        "decide-fold-available" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            Ok(json!(fold::available(db, &id)?))
+        },
         "decide-add" => {
             let (draft, extra): (TicketDraft, bool) = serde_json::from_str(request)?;
             Ok(json!(draft.admit(
