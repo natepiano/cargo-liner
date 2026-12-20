@@ -6,6 +6,7 @@ use serde::Serialize;
 use super::assignment;
 use super::create::TicketDraft;
 use super::edits;
+use super::held;
 use super::maintenance;
 use super::merge;
 use super::publication;
@@ -50,6 +51,7 @@ pub(super) fn write(
         )));
     }
     match action {
+        "hold" => held::hold(connection, input),
         "withdraw-superseded" | "finding-need" => maintenance::write(connection, action, input),
         "merge" | "share-checkpoint" | "release-berth" => merge::write(connection, action, input),
         "reserve-id" => reserve_id(connection),
