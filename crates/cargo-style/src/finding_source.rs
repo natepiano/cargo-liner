@@ -79,7 +79,7 @@ struct ReadTree {
 /// Git reads shared by the finding proofs in one request.
 pub(crate) struct FindingSource<'a> {
     repo:          &'a Path,
-    blob_reader:   BlobReader<'a>,
+    blob_reader:   BlobReader,
     fact_cache:    FactCache,
     commits:       HashMap<String, CommitResolution>,
     trees:         RetainedReads<String, ReadTree>,
@@ -268,6 +268,12 @@ pub(crate) struct TreeEntry {
     pub(crate) mode:   String,
     pub(crate) object: String,
     pub(crate) kind:   EntryKind,
+}
+
+impl TreeEntry {
+    pub(crate) fn is_regular_file(&self) -> bool {
+        matches!(self.mode.as_str(), "100644" | "100755")
+    }
 }
 
 #[derive(PartialEq, Eq)]

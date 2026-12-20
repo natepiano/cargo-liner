@@ -492,3 +492,363 @@ const fn paired(open: &str, close: &str) -> bool {
         (b"(", b")") | (b"[", b"]") | (b"{", b"}") | (b"<", b">")
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::BindingAt;
+    use super::BindingClosure;
+    use super::ClosureOrigin;
+    use super::LocalBindings;
+    use super::SiteKind;
+    use super::site_kind;
+    use crate::declaration_source::DeclarationFile;
+
+    #[test]
+    fn declaration_site_kinds_distinguish_headers_children_and_statements() {
+        let file = DeclarationFile::from(HEADER_SOURCE);
+        for (item, line, kind) in [
+            (0, 1, SiteKind::Header),
+            (0, 2, SiteKind::Header),
+            (0, 3, SiteKind::NamedChild),
+            (0, 5, SiteKind::Statement),
+            (1, 8, SiteKind::NamedChild),
+            (2, 11, SiteKind::NamedChild),
+            (0, 8, SiteKind::Unreadable),
+        ] {
+            assert!(
+                site_kind(&file, &file.items()[item], line) == kind,
+                "{line}"
+            );
+        }
+    }
+
+    fn compare_scopes(
+        source: &str,
+        line: usize,
+        target: &str,
+        mapped: usize,
+        same: bool,
+    ) -> Result<(), Box<dyn Error>> {
+        let old = DeclarationFile::from(source);
+        let new = DeclarationFile::from(target);
+        let before = LocalBindings::read(&old, &old.items()[0]);
+        let after = LocalBindings::read(&new, &new.items()[0]);
+        let parameter = before
+            .bindings
+            .iter()
+            .find(|binding| binding.line == line && binding.name == "answers")
+            .ok_or("missing source parameter")?;
+        let retained = after
+            .bindings
+            .iter()
+            .find(|binding| binding.line == mapped && binding.name == "answers")
+            .ok_or("missing destination parameter")?;
+        assert!(matches!(
+            parameter.closure,
+            BindingClosure::Parameter { .. }
+        ));
+        assert!(matches!(retained.closure, BindingClosure::Parameter { .. }));
+        let equal = parameter.closure == retained.closure
+            && before.scope(parameter).eq(after.scope(retained));
+        assert_eq!(equal, same, "{target}");
+        Ok(())
+    }
+
+    #[test]
+    fn closure_scope_tracks_the_parameter_owner() -> Result<(), Box<dyn Error>> {
+        let source = TWO_CLOSURES;
+        let renamed = source.replace("original", "renamed");
+        let moved = renamed
+            .replace("answers", "removed")
+            .replace("other", "answers");
+        let changed = source.replace("consume(move |answers|", "consume(|answers|");
+        let inserted = source.replace(
+            "    consume(move |answers|",
+            "    consume(|| 0);\n    consume(move |answers|",
+        );
+        for (target, line, same) in [
+            (renamed, 4, true),
+            (moved, 7, false),
+            (changed, 4, false),
+            (inserted, 5, false),
+        ] {
+            compare_scopes(source, 4, &target, line, same)?;
+        }
+        Ok(())
+    }
+
+    fn assert_unreadable(source: &str, line: usize) {
+        let file = DeclarationFile::from(source);
+        let bindings = LocalBindings::read(&file, &file.items()[0]);
+        assert!(matches!(bindings.at(&file, line), BindingAt::Unreadable));
+    }
+
+    #[test]
+    fn typed_initializers_keep_the_closure_context() -> Result<(), Box<dyn Error>> {
+        for annotation in [
+            "handler: fn(u32)",
+            "mut handler: fn(u32)",
+            "handler: Box<dyn Fn([u32; 2]) -> Option<Vec<u32>>>",
+            "handler: Handler<{ 1 }, [u32; 2]>",
+        ] {
+            let source = TYPED.replace("ANNOTATION", annotation);
+            let target = source.replace("fn original", "fn renamed");
+            for text in [&source, &target] {
+                let file = DeclarationFile::from(text.as_str());
+                let bindings = LocalBindings::read(&file, &file.items()[0]);
+                let BindingAt::Binding(binding) = bindings.at(&file, 5) else {
+                    return Err(format!("missing parameter for {annotation}").into());
+                };
+                assert!(matches!(
+                    binding.closure,
+                    BindingClosure::Parameter {
+                        origin: ClosureOrigin::Initializer("handler"),
+                        ..
+                    }
+                ));
+            }
+            compare_scopes(&source, 5, &target, 5, true)?;
+        }
+        for annotation in [
+            "handler:",
+            "handler: Handler<u32",
+            "handler: Handler<[u32; 2)>",
+        ] {
+            let source = format!(
+                "fn owner() {{\n    let {annotation} =\n        move |answers| {{}};\n}}\n"
+            );
+            assert_unreadable(&source, 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deleted_closure_parameters_do_not_transfer_to_other_calls() -> Result<(), Box<dyn Error>> {
+        let shifted = TWO_CALLS.replace("first(move", "first(input, move");
+        for target in [SURVIVOR, &shifted] {
+            compare_scopes(TWO_CALLS, 4, target, 4, false)?;
+        }
+        let ambiguous = SURVIVOR.replace("    common_three();", "    second(move |other| {});");
+        assert_unreadable(&ambiguous, 4);
+        let bound = "fn owner() {\n    let handler = move |answers| {};\n}\n";
+        compare_scopes(bound, 2, &bound.replace("handler", "different"), 2, false)
+    }
+
+    #[test]
+    fn retained_closure_scope_excludes_changed_call_arguments() -> Result<(), Box<dyn Error>> {
+        compare_scopes(ORIGINAL_CALL, 27, RETAINED_CALL, 32, true)
+    }
+
+    #[test]
+    fn local_children_keep_their_coordinates() {
+        let file = DeclarationFile::from(LOCAL_SOURCE);
+        let bindings = LocalBindings::read(&file, &file.items()[0]);
+        assert_eq!(
+            bindings
+                .bindings
+                .iter()
+                .map(|binding| (binding.name, binding.line))
+                .collect::<Vec<_>>(),
+            [("rows", 3), ("answers", 4)]
+        );
+        assert!(matches!(bindings.at(&file, 5), BindingAt::NoBinding));
+    }
+
+    const HEADER_SOURCE: &str = r"#[test]
+fn original(
+    input: u32,
+) -> u32 {
+    input + 1
+}
+struct Original {
+    selected: u32,
+}
+enum Choice {
+    Selected,
+}
+";
+
+    const TWO_CLOSURES: &str = r"fn original() {
+    common_one();
+    common_two();
+    consume(move |answers| {
+        first(answers);
+    });
+    consume(move |other| {
+        second(other);
+    });
+    common_three();
+    common_four();
+}
+";
+
+    const TYPED: &str = r"fn original() {
+    common_one();
+    common_two();
+    let ANNOTATION =
+        move |answers| {
+            consume(answers);
+        };
+    common_three();
+    common_four();
+}
+";
+
+    const TWO_CALLS: &str = r"fn original() {
+    common_one();
+    common_two();
+    first(move |answers| {
+        consume(answers);
+    });
+    second(move |other| {
+        consume(other);
+    });
+    common_three();
+    common_four();
+}
+";
+
+    const SURVIVOR: &str = r"fn renamed() {
+    common_one();
+    common_two();
+    second(move |answers| {
+        consume(answers);
+    });
+    common_three();
+    common_four();
+}
+";
+
+    const ORIGINAL_CALL: &str = r#"    fn uncached_completed_rows_arrive_before_hierarchy_discovery_is_released() {
+        struct GatedHierarchy {
+            entered: Sender<()>,
+            release: Mutex<Receiver<()>>,
+        }
+        impl HierarchyRunner for GatedHierarchy {
+            fn run(&self, _: &str, _: Duration) -> Result<HierarchyEdges, HierarchyError> {
+                self.entered.send(()).expect("signal discovery");
+                self.release
+                    .lock()
+                    .expect("release lock")
+                    .recv()
+                    .expect("release discovery");
+                Err(HierarchyError::TimedOut)
+            }
+        }
+        let (entered, waiting) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let expected = vec![session_row("worker", 2)];
+        let rows = expected.clone();
+        let updates = spawn_with_test_source(
+            HierarchyCommand::new(HierarchySource::Command("fixture".to_string())),
+            Arc::new(GatedHierarchy {
+                entered,
+                release: Mutex::new(released),
+            }),
+            move |answers| {
+                answers
+                    .publish(ScanStage::Completed, rows.clone())
+                    .expect("publish completion");
+            },
+        );
+        waiting
+            .recv_timeout(Duration::from_millis(200))
+            .expect("discovery starts");
+        let early = updates.try_recv();
+        release
+            .send(())
+            .expect("release discovery before assertions");
+        assert_eq!(
+            early.expect("uncached completed rows precede discovery"),
+            CensusUpdate::Local {
+                rows:      expected.clone(),
+                hierarchy: HierarchyEdges::default().into(),
+                stage:     ScanStage::Classified,
+            }
+        );
+        assert_eq!(
+            updates
+                .recv_timeout(Duration::from_millis(200))
+                .expect("failed discovery answers"),
+            noted(expected, HierarchyNotice::Failed(HierarchyError::TimedOut))
+        );
+    }
+"#;
+
+    const RETAINED_CALL: &str = r#"    fn uncached_first_publication_respects_its_budget_and_holds_claude_rows() {
+        struct GatedHierarchy {
+            entered: Sender<()>,
+            release: Mutex<Receiver<()>>,
+        }
+        impl HierarchyRunner for GatedHierarchy {
+            fn run(&self, _: &str, _: Duration) -> Result<HierarchyEdges, HierarchyError> {
+                self.entered.send(()).expect("signal discovery");
+                self.release
+                    .lock()
+                    .expect("release lock")
+                    .recv()
+                    .expect("release discovery");
+                Err(HierarchyError::TimedOut)
+            }
+        }
+        let (entered, waiting) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let expected = vec![session_row("worker", 2)];
+        let rows = expected.clone();
+        let budget = HIERARCHY_FIRST_PUBLISH_BUDGET / 100;
+        let deadline = budget + HIERARCHY_FIRST_PUBLISH_BUDGET / 5;
+        let (finish, details) = mpsc::channel();
+        let started = Instant::now();
+        let updates = spawn_with_test_source_and_budget(
+            HierarchyCommand::new(HierarchySource::Command("fixture".to_string())),
+            Arc::new(GatedHierarchy {
+                entered,
+                release: Mutex::new(released),
+            }),
+            budget,
+            move |answers| {
+                answers
+                    .publish(ScanStage::Completed, rows.clone())
+                    .expect("publish completion");
+                details
+                    .recv()
+                    .expect("keep the scan open for the late answer");
+            },
+        );
+        waiting
+            .recv_timeout(Duration::from_millis(200))
+            .expect("discovery starts");
+        let early = updates.recv_timeout(deadline);
+        let elapsed = started.elapsed();
+        eprintln!("bounded first publication: {} ms", elapsed.as_millis());
+        release
+            .send(())
+            .expect("release discovery before assertions");
+        assert!(elapsed < deadline, "first publication took {elapsed:?}");
+        assert_eq!(
+            early.expect("safe rows publish inside the startup budget"),
+            CensusUpdate::Local {
+                rows:      Vec::new(),
+                hierarchy: HierarchySnapshot::default(),
+                stage:     ScanStage::Completed,
+            }
+        );
+        let late = updates.recv_timeout(deadline);
+        finish.send(()).expect("release details before assertions");
+        assert_eq!(
+            late.expect("failed discovery answers during detail reads"),
+            noted(expected, HierarchyNotice::Failed(HierarchyError::TimedOut))
+        );
+    }
+"#;
+
+    const LOCAL_SOURCE: &str = r"#[test]
+fn original() {
+    let rows = collect();
+    serve(move |answers| { publish(answers); });
+    rows();
+}
+";
+}

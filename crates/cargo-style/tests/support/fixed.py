@@ -9,12 +9,13 @@ from pathlib import Path
 import pwd
 import socket
 import sqlite3
-import subprocess
 import sys
 
 
 def relocate_manifest(root):
     """Git hashes the absolute workspace member. Rebuild the commit under this test directory."""
+    import subprocess
+
     repo = root / "repo"
     env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",

@@ -1,10 +1,13 @@
 //! Module declarations and their path attributes, ported from `module_declaration_text`.
 
+mod mounts;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use serde::Serialize;
 
+pub(crate) use self::mounts::CrossingMounts;
 use crate::module_sites;
 use crate::module_sites::FileModule;
 use crate::rename_classifiers;
@@ -161,6 +164,10 @@ pub(crate) fn plain_path(words: &[String], start: usize, end: usize) -> PlainPat
     if end != start + 6 && value != "\"\"" {
         return PlainPath::Other;
     }
+    path_literal(value)
+}
+
+fn path_literal(value: &str) -> PlainPath {
     match value
         .strip_prefix('"')
         .and_then(|value| value.strip_suffix('"'))

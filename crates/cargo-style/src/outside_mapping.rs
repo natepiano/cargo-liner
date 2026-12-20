@@ -330,3 +330,126 @@ fn longest_run(
     }
     best
 }
+
+#[cfg(test)]
+mod tests {
+    use super::MappedSite;
+    use super::MappingFailure;
+    use super::OutsidePatch;
+    use crate::declaration_source::DeclarationFile;
+    use crate::declaration_source::ReadableBody;
+    use crate::declarations::DeclarationAt;
+
+    const ORIGINAL: &str = "#[test]\nfn original() {\n    let rows = collect();\n    serve(move |answers| { publish(answers); });\n    rows();\n}\n";
+
+    #[test]
+    fn myers_reports_a_deleted_site_when_the_file_becomes_empty() {
+        let patch = OutsidePatch::from_myers(
+            "diff --git a/a.rs b/a.rs
+index 82dce8242..e69de29bb 100644
+--- a/a.rs
++++ b/a.rs
+@@ -1,6 +0,0 @@
+-#[test]
+-fn original() {
+-    let rows = collect();
+-    serve(move |answers| { publish(answers); });
+-    rows();
+-}
+",
+        );
+        assert!(matches!(
+            patch.map("a.rs", 3, &DeclarationFile::from("")),
+            MappedSite::UnmappedSite {
+                reason: MappingFailure::Deleted,
+            }
+        ));
+    }
+
+    #[test]
+    fn mapped_methods_display_the_implementing_type() {
+        for header in [
+            "impl Trait for Type",
+            "impl<T> crate::traits::Trait<T> for Type<T>",
+            "impl<T> Trait for Type<T> where T: for<'a> Fn(&'a str)",
+            "impl<T: for<'a> Fn(&'a str)> Trait for Type<T>",
+        ] {
+            let source = format!("{header} {{\n    fn method(&self) {{}}\n}}\n");
+            let file = DeclarationFile::from(source.as_str());
+            let patch = OutsidePatch::from_normalized_lines(&file, &file);
+            assert_eq!(
+                patch.map("a.rs", 2, &file).description(),
+                "mapped site a.rs:2 declares fn Type::method"
+            );
+        }
+    }
+
+    #[test]
+    fn outside_rename_maps_headers_and_body_coordinates() {
+        let source = ORIGINAL;
+        let target = format!("// inserted\n{}", source.replace("original", "renamed"));
+        let file = DeclarationFile::from(source);
+        for (after, line, expected) in [
+            (target.as_str(), 3, "mapped site a.rs:4 declares fn renamed"),
+            (target.as_str(), 2, "mapped site a.rs:3 declares fn renamed"),
+            (
+                "fn a() {} fn b() {}\n",
+                2,
+                "mapped site unresolved: several declarations own mapped site",
+            ),
+            (
+                "use crate::x;\n",
+                2,
+                "mapped site a.rs:1 declares no declaration",
+            ),
+        ] {
+            let destination = DeclarationFile::from(after);
+            let patch = OutsidePatch::from_normalized_lines(&file, &destination);
+            assert_eq!(
+                patch.map("a.rs", line, &destination).description(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn declaration_bodies_and_parents_exclude_unrelated_lines() -> Result<(), &'static str> {
+        let source = ORIGINAL;
+        let file = DeclarationFile::from(source);
+        let DeclarationAt::Named(item) = file.at(3) else {
+            return Err("missing owner");
+        };
+        assert_eq!(item.name, "original");
+        assert_eq!(item.keyword(), "fn");
+        assert!(item.is_module_item());
+        let ReadableBody::Lines(body) = file.readable_body(item) else {
+            return Err("missing body");
+        };
+        assert_eq!(
+            body.lines,
+            [
+                "    let rows = collect();",
+                "    serve(move |answers| { publish(answers); });",
+                "    rows();"
+            ]
+        );
+        let file = DeclarationFile::from(
+            "struct Type {\n    value: u32,\n}\ntrait Trait {\n    fn child() { first(); }\n}\n",
+        );
+        let DeclarationAt::Named(child) = file.at(5) else {
+            return Err("missing child");
+        };
+        let DeclarationAt::Named(parent) = file.lexical_parent(child) else {
+            return Err("missing parent");
+        };
+        assert_eq!(parent.name, "Trait");
+        assert_eq!(parent.keyword(), "trait");
+        assert!(parent.is_module_item());
+        let aliases = DeclarationFile::from("type Alias = u32;\nfn nearby() { first(); }\n");
+        assert!(matches!(
+            aliases.readable_body(&aliases.items()[0]),
+            ReadableBody::Unreadable
+        ));
+        Ok(())
+    }
+}

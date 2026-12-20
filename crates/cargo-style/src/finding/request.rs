@@ -308,6 +308,30 @@ impl FindingRequest {
         }
     }
 
+    pub(crate) fn rename_proofs(
+        repo: &Path,
+        ledger: &Path,
+        ids: Vec<String>,
+        policy: Option<PathBuf>,
+        commit: Option<String>,
+    ) -> Result<impl Serialize + use<>, FindingFailure> {
+        let policy = policy.map_or(PolicyInput::ErrorOnMissingFlag, PolicyInput::from);
+        let target = match commit {
+            Some(revision) => {
+                RequestedRenameTarget::Revision(revision_argument(Some(revision.into()))?)
+            },
+            None => RequestedRenameTarget::SyncedTip,
+        };
+        FindingProof::RenameOnly.read(
+            repo,
+            ledger,
+            ids,
+            &policy,
+            RequestedBase::SyncedOnly,
+            target,
+        )
+    }
+
     pub(crate) fn answer(self) -> Result<(), FindingFailure> {
         let proof = match self.scope {
             FindingScope::Withdraw => {
@@ -532,6 +556,21 @@ impl RuleFindingReader {
             outside:      OutsideReader::default(),
             declarations: DeclarationReader::new(approvals, built),
         }
+    }
+
+    pub(crate) fn outside_proof(
+        &mut self,
+        held: &HeldSite,
+        tip: &str,
+        source: &mut FindingSource<'_>,
+    ) -> Result<impl Serialize + use<>, FindingFailure> {
+        let (anchor, proof) = self.prove(held, tip, source)?;
+        Ok(OutsideProof {
+            anchor,
+            original_site: proof.original_site,
+            same_declaration: proof.same_declaration,
+            outside_rename: proof.outside_rename,
+        })
     }
 
     pub(crate) fn declaration(
@@ -802,6 +841,15 @@ enum FindingAnswer {
         id:     String,
         status: UnknownStatus,
     },
+}
+
+#[derive(Serialize)]
+struct OutsideProof {
+    #[serde(flatten)]
+    anchor:           FindingAnchor,
+    original_site:    OriginalSite,
+    same_declaration: Box<SameDeclaration>,
+    outside_rename:   OutsideRename,
 }
 
 #[derive(Serialize)]

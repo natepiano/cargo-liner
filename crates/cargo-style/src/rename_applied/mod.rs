@@ -10,6 +10,8 @@ use serde::Serialize;
 pub(crate) use self::applied_reader::AppliedReader;
 pub(crate) use self::applied_reader::AppliedReading;
 pub(crate) use self::applied_reader::applied_at;
+pub(crate) use self::applied_reader::binding_result;
+pub(crate) use self::qualified::declaration_sites;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::TreeFile;
@@ -76,3 +78,6 @@ fn read_source<'a>(
             source,
         })
 }
+
+#[cfg(test)]
+mod qualified_tests;

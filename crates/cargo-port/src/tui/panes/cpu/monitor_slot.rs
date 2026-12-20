@@ -27,21 +27,21 @@ impl CpuMonitorSlot {
 
     pub(super) fn latest(&self) -> Option<CpuUsage> {
         match self {
-            Self::Active(monitor) => monitor.latest(),
+            Self::Active(cpu_monitor) => cpu_monitor.latest(),
             Self::Inert(samples) => samples.try_iter().last(),
         }
     }
 
     pub(super) const fn receiver(&self) -> &Receiver<CpuUsage> {
         match self {
-            Self::Active(monitor) => monitor.receiver(),
+            Self::Active(cpu_monitor) => cpu_monitor.receiver(),
             Self::Inert(samples) => samples,
         }
     }
 
     pub(super) const fn is_sampling(&self) -> bool {
         match self {
-            Self::Active(monitor) => monitor.is_sampling(),
+            Self::Active(cpu_monitor) => cpu_monitor.is_sampling(),
             Self::Inert(_) => false,
         }
     }

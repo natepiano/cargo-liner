@@ -19,6 +19,10 @@ mod fold;
 mod footprints;
 #[path = "../held.rs"]
 mod held;
+#[path = "../../coverage/history.rs"]
+mod history;
+mod handoff;
+mod coverage;
 mod judgment;
 #[path = "../../facts/lines.rs"]
 mod lines;
@@ -91,6 +95,10 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
             Err(error) => return Err(sql_error(error)),
         };
         return Ok(answer.to_string());
+    }
+    if action == "decision" {
+        let result = decisions::read(&connection, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
     }
     if action.starts_with("lookup-") {
         let result = refill::read(&connection, &action, &request).map_err(sql_error)?;

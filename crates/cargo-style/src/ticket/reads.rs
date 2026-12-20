@@ -1,0 +1,205 @@
+//! Read a ticket decision in one ledger snapshot.
+
+use std::error::Error;
+use std::path::Path;
+use std::path::PathBuf;
+
+use rusqlite::Connection;
+use rusqlite::OpenFlags;
+use serde::Deserialize;
+use serde_json::Value;
+use serde_json::json;
+
+use super::test_files;
+use super::yield_couplings;
+use super::yields;
+use crate::declaration_reading::ApprovalSnapshot;
+use crate::finding;
+use crate::finding::FindingRequest;
+use crate::finding::RuleFindingReader;
+use crate::finding_source::CommitResolution;
+use crate::finding_source::FindingSource;
+use crate::finding_source::SearchFiles;
+use crate::footprint::NameSearch;
+use crate::ledger_read;
+use crate::ledger_read::FindingLookup;
+use crate::ledger_read::LedgerRevision;
+use crate::ledger_read::LedgerSnapshot;
+use crate::next::TicketFollow;
+use crate::request::NameWordClass;
+use crate::rule_snapshot::RuleSnapshot;
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Withdrawal,
+    Fold {
+        id: Option<String>,
+    },
+    Unfold,
+    Follow(TicketFollow),
+    FilesNaming {
+        commit:     String,
+        names:      Vec<String>,
+        files:      SearchFiles,
+        word_class: NameWordClass,
+    },
+    RenameProofs {
+        policy: Option<PathBuf>,
+        commit: Option<String>,
+        ids:    Vec<String>,
+    },
+    OutsideRename {
+        rules: PathBuf,
+        ids:   Vec<String>,
+    },
+    #[serde(rename = "yield_couplings")]
+    Couplings {
+        commit: String,
+        freed:  Vec<String>,
+        kept:   Vec<String>,
+    },
+    #[serde(rename = "yield_path")]
+    Path {
+        id:   String,
+        path: String,
+    },
+    #[serde(rename = "yield_findings")]
+    Findings {
+        id:    String,
+        named: Vec<String>,
+    },
+}
+
+pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
+    Ok(serde_json::from_str::<Value>(input)?
+        .get("operation")
+        .is_some())
+}
+
+pub(super) fn read(
+    ledger: &Path,
+    repo: &Path,
+    action: &str,
+    input: &str,
+) -> Result<Value, Box<dyn Error>> {
+    let request = serde_json::from_str(input)?;
+    if let Request::Follow(follow) = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return follow.read(repo, ledger);
+    }
+    if let Request::RenameProofs {
+        ids,
+        policy,
+        commit,
+    } = request
+    {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        let proof = FindingRequest::rename_proofs(repo, ledger, ids, policy, commit)?;
+        return Ok(serde_json::to_value(proof)?);
+    }
+    if let Request::FilesNaming {
+        commit,
+        names,
+        files,
+        word_class,
+    } = request
+    {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return files_naming(repo, &commit, names, files, word_class);
+    }
+    let mut db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(super::WRITE_TIMEOUT)?;
+    let tx = db.transaction()?;
+    let reply = match (action, request) {
+        ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
+        ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,
+        ("checkpoint", Request::Unfold) => test_files::unfold(&tx)?,
+        (
+            "yield-path",
+            Request::Couplings {
+                commit,
+                freed,
+                kept,
+            },
+        ) => json!(yield_couplings::read(&tx, repo, &commit, &freed, &kept)?),
+        ("yield-path", Request::Path { id, path }) => yields::path(&tx, repo, &id, &path)?,
+        ("yield-findings", Request::Findings { id, named }) => {
+            yields::findings(&tx, repo, &id, &named)?
+        },
+        ("checkpoint", Request::OutsideRename { rules, ids }) => outside(&tx, repo, &rules, &ids)?,
+        _ => return Err("ticket action does not match read operation".into()),
+    };
+    tx.commit()?;
+    Ok(reply)
+}
+
+fn outside(
+    db: &Connection,
+    repo: &Path,
+    rules: &Path,
+    ids: &[String],
+) -> Result<Value, Box<dyn Error>> {
+    let tip = ledger_read::read_synced_tip(db)?;
+    let revision = LedgerRevision::read(db)?;
+    let (sites, built) = LedgerSnapshot::read_sites_in(db, &tip, ids)?;
+    let mut reader = RuleFindingReader::new(
+        RuleSnapshot::read(rules)?,
+        ApprovalSnapshot::default(),
+        built,
+    );
+    let mut source = FindingSource::open(repo)?;
+    let mut findings = Vec::with_capacity(ids.len());
+    for (id, site) in ids.iter().zip(sites) {
+        let mut row = match site {
+            FindingLookup::Unknown => json!({"status":"unknown_finding"}),
+            FindingLookup::Held(held) => {
+                serde_json::to_value(reader.outside_proof(&held, &tip, &mut source)?)?
+            },
+        };
+        row["id"] = json!(id);
+        findings.push(row);
+    }
+    Ok(json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":findings}))
+}
+
+fn files_naming(
+    repo: &Path,
+    revision: &str,
+    names: Vec<String>,
+    files: SearchFiles,
+    class: NameWordClass,
+) -> Result<Value, Box<dyn Error>> {
+    if matches!(class, NameWordClass::PosixAlnum) {
+        select_search_locale();
+    }
+    let mut source = FindingSource::open(repo)?;
+    let CommitResolution::Resolved(commit) = source.resolve_commit(revision)? else {
+        return Err(format!("cannot resolve search commit {revision:?}").into());
+    };
+    let commit = commit.clone();
+    let mut paths = vec![Vec::new(); names.len()];
+    let mut search = NameSearch::new(names.into_iter().map(|name| (name, files)).collect(), class)?;
+    search.scan(&mut source, &commit, |index, _, path, _| {
+        paths[index].push(path.to_owned());
+    })?;
+    Ok(json!({"commit":commit,"paths":paths}))
+}
+
+#[allow(
+    unsafe_code,
+    reason = "POSIX name searches use the host character class."
+)]
+fn select_search_locale() {
+    // SAFETY: The ticket command selects the locale before it opens the repository or starts
+    // threads.
+    unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+    }
+}

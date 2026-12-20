@@ -2,9 +2,14 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/rename_proofs.rs"]
+mod rename_proofs;
 mod support;
+#[path = "support/ticket_proofs.rs"]
+mod ticket_proofs;
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
@@ -39,9 +44,9 @@ enum RenamePolicyFixture {
 }
 
 impl RenamePolicyFixture {
-    fn apply(&self, command: &mut FixtureCommand, root: &Path) {
+    fn path(&self, root: &Path) -> Option<PathBuf> {
         let directory = match self {
-            Self::Omitted => return,
+            Self::Omitted => return None,
             Self::Valid => "valid",
             Self::Malformed => "malformed",
             Self::Absent => "absent",
@@ -50,9 +55,7 @@ impl RenamePolicyFixture {
             Self::DuplicateTable => "duplicate_table",
             Self::AbsentZeroWidthSpace => "absent-\u{200b}",
         };
-        command
-            .arg(POLICY_FLAG)
-            .arg(root.join(directory).join("rename_policy.toml"));
+        Some(root.join(directory).join("rename_policy.toml"))
     }
 }
 
@@ -116,8 +119,13 @@ fn finding(root: &Path, policy: &RenamePolicyFixture, ids: &[&str]) -> TestResul
         .arg(root.join("repo"))
         .arg("--ledger")
         .arg(&ledger);
-    policy.apply(&mut command, root);
+    let path = policy.path(root);
+    if let Some(file) = &path {
+        command.arg(POLICY_FLAG).arg(file);
+    }
     let output = output_with_input(command.args(ids), &[])?;
+    let request = json!({"operation":"rename_proofs","policy":path,"ids":ids});
+    rename_proofs::compare(root, &ledger, &request, &output)?;
     assert_eq!(std::fs::read(ledger)?, before, "the ledger bytes changed");
     Ok(output)
 }

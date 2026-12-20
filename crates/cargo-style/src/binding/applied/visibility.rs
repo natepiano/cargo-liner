@@ -197,3 +197,56 @@ pub(super) fn has_capture(literal: &str, name: &str) -> bool {
         .into_iter()
         .any(|range| &literal[range] == name)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::BindingRename;
+    use super::BindingScan;
+    use crate::binding::Declaration;
+
+    #[test]
+    fn parameter_lists_and_file_names_have_separate_checks() -> Result<(), Box<dyn Error>> {
+        for (source, collision) in [
+            ("fn f(old: usize, number: usize) {}", true),
+            (
+                "fn f() { let closure = |old: usize, number: usize| {}; }",
+                true,
+            ),
+            ("fn f(old: usize) {}\nfn g(number: usize) {}", false),
+        ] {
+            let scan = BindingScan::read(source.to_owned())?;
+            let rename = BindingRename {
+                line: 1,
+                text: source.lines().next().ok_or("missing declaration")?,
+                old:  "old",
+                new:  "number",
+            };
+            let Ok(Declaration::Local(scope)) = scan.declare(&rename) else {
+                return Err(format!("no local in {source}").into());
+            };
+            assert_eq!(
+                scan.parameter_collision(&scope, rename.new),
+                collision,
+                "{source}"
+            );
+            assert!(scan.check_file_names(&rename).is_err());
+        }
+        for text in [
+            "fn f(old: usize, r#number: usize) {}",
+            "fn f() { let (old, number) = (1, 2); }",
+        ] {
+            let scan = BindingScan::read(text.to_owned())?;
+            let rename = BindingRename {
+                line: 1,
+                text,
+                old: "old",
+                new: "number",
+            };
+            assert!(matches!(scan.declare(&rename), Ok(Declaration::Local(_))));
+            assert!(scan.check_file_names(&rename).is_err());
+        }
+        Ok(())
+    }
+}
