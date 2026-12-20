@@ -8,6 +8,7 @@ use rusqlite::params;
 use serde_json::Value;
 use serde_json::json;
 
+use super::candidates;
 use super::cells;
 use super::facts;
 use super::footprints;
@@ -15,6 +16,7 @@ use super::store::WriteError;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     let answer = match action {
+        "lookup-membership" => return candidates::compare(request),
         "lookup-fact" => {
             let (store, object, version, kind, key): (String, String, i64, String, String) =
                 serde_json::from_str(request)?;
