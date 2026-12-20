@@ -128,12 +128,7 @@ pub(super) fn read(
     }
 }
 
-fn decide(
-    ledger: &Path,
-    repo: &Path,
-    action: &str,
-    input: &str,
-) -> Result<Value, Box<dyn Error>> {
+fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
     let request = serde_json::from_str(input)?;
     if matches!(request, Request::Reservation(_)) {
         select_search_locale();

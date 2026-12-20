@@ -104,7 +104,11 @@ mod tests {
     fn changed_revision_rejects_the_entire_batch() {
         let reply = json!({"observed":{"ledger_revision":2},"findings":[{"id":"a"},{"id":"b"}]});
         let result = checked_findings(reply, &json!(1));
-        assert!(result.as_ref().is_err_and(|error| error.is::<LedgerChanged>()));
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.is::<LedgerChanged>())
+        );
         assert_eq!(
             result.err().map(|error| error.to_string()).as_deref(),
             Some("ledger changed during build checks")
