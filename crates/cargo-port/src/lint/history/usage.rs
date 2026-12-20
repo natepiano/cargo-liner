@@ -53,14 +53,14 @@ mod tests {
     fn retained_cache_usage_counts_latest_and_history_bytes() {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
-        let completed = run(LintRunStatus::Passed);
+        let completed_lint_run = run(LintRunStatus::Passed);
 
-        runtime::write_latest_under(cache_dir.path(), project_dir.path(), &completed)
+        runtime::write_latest_under(cache_dir.path(), project_dir.path(), &completed_lint_run)
             .expect("write latest");
         records::append_history_under(
             cache_dir.path(),
             project_dir.path(),
-            &completed,
+            &completed_lint_run,
             CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
