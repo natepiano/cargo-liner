@@ -272,3 +272,28 @@ fn additional_changes_prevent_a_single_file_move() {
         assert_eq!(single_move(LOCK, &edit), None, "{clause}");
     }
 }
+
+#[test]
+fn the_classifier_refuses_negated_clauses_after_a_file_move() {
+    for clause in [
+        "keep the dispatch and inline tests together; no existing definition moves from those callers.",
+        "update the imports; no types or behavior move into skipped files.",
+        "No existing definition moves into or out of a skipped file; callers update their paths.",
+        "the dispatch doesn't move.",
+        "this file cannot move.",
+        "keep the API, and no facade or additional split is introduced.",
+        "keep load_report and the finding-merging helpers together.",
+        "the dispatch does not move.",
+        "keep the tests here without moving them.",
+        "create no extra facade and move no skipped definitions.",
+    ] {
+        let edit = instruction(
+            "lock.rs",
+            &format!("Rename ledger/lock.rs to ledger/mutation_lock.rs; {clause}"),
+        );
+        assert!(
+            matches!(FileRenamePlan::read(LOCK, &edit), FileMoveParse::Invalid),
+            "{clause}"
+        );
+    }
+}

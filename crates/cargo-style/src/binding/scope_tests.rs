@@ -274,6 +274,8 @@ fn enclosing_scope_distinguishes_operators_and_bindings() -> TestResult<()> {
 #[test]
 fn standard_macros_require_known_arguments() -> TestResult<()> {
     for (field, value, allowed) in [
+        ("include", r#"vec!["~/rust/cargo-port_report"]"#, true),
+        ("include", "expected", true),
         ("exclude", r#"vec!["~/rust/cargo-port_report"]"#, true),
         ("exclude", "custom!()", false),
         ("exclude", "other::vec![1]", false),
