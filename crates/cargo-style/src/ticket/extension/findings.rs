@@ -12,6 +12,12 @@ use super::store::WriteError::Refused;
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
         "decide-finding-hold" => hold(db, input),
+        "decide-finding-newest" => newest(db, input),
+        "decide-finding-remaining" | "decide-finding-decline" => decline(db, action, input),
+        "decide-finding-replace"
+        | "decide-finding-waive"
+        | "decide-finding-unwaive"
+        | "decide-finding-release" => waiver(db, action, input),
         "decide-finding-cell" => cell(db, input),
         "decide-finding-paths" | "decide-finding-builds" | "decide-finding-proposal" => {
             proposals(db, action, input)
@@ -220,4 +226,111 @@ fn refuse_build(db: &Connection, id: &str, ticket: &str) -> Result<(), WriteErro
         )));
     }
     Ok(())
+}
+
+fn newest(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let [rule, path]: [String; 2] = serde_json::from_str(input)?;
+    let row=db.query_row(r#"SELECT json_array(id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files,
+ (SELECT id FROM active_judgments WHERE rule=?1 AND path=?2 ORDER BY recorded_at DESC,id DESC LIMIT 1))
+ FROM active_judgments WHERE rule=?1 AND path=?2 AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1"#,[rule,path],|r|r.get::<_,String>(0)).optional()?;
+    match row {
+        Some(data) => Ok(serde_json::from_str(&data)?),
+        None => Ok(Value::Null),
+    }
+}
+
+fn decline(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
+    let [ids]: [Vec<String>; 1] = serde_json::from_str(input)?;
+    if action == "decide-finding-remaining" {
+        let mut query=db.prepare("SELECT rule,path FROM held_findings WHERE state NOT IN ('waived','built','withdrawn') AND finding_id NOT IN (SELECT value FROM json_each(?))")?;
+        return Ok(json!(
+            query
+                .query_map([serde_json::to_string(&ids)?], |r| Ok([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?
+                ]))?
+                .collect::<Result<Vec<_>, _>>()?
+        ));
+    }
+    let resolved=db.query_row("SELECT finding_id,state FROM json_each(?) i JOIN held_findings h ON h.finding_id=i.value WHERE state IN ('built','withdrawn') ORDER BY i.key LIMIT 1",[serde_json::to_string(&ids)?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
+    if let Some((id, state)) = resolved {
+        return Err(Refused(format!("{id}: finding already {state}")));
+    }
+    Ok(Value::Null)
+}
+
+fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
+    let args: Vec<String> = serde_json::from_str(input)?;
+    let Some(id) = args.first() else {
+        return Err(Refused("missing finding".into()));
+    };
+    let (state,ticket,build,provenance)=db.query_row("SELECT state,ticket,build_ticket,waive_provenance FROM held_findings WHERE finding_id=?",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?.ok_or_else(||Refused(format!("unknown held finding {id}")))?;
+    match (action, args.as_slice()) {
+        ("decide-finding-waive", [_, actor, by]) => {
+            if actor == "unit" && by != &ticket {
+                return Err(Refused(format!(
+                    "{id}: ticket {by} did not judge this finding; expected {ticket}"
+                )));
+            }
+            Ok(Value::Bool(
+                state != "withdrawn" && !(state == "waived" && actor == "unit"),
+            ))
+        },
+        ("decide-finding-replace", [_, person @ ..]) => {
+            if state != "waived" {
+                return Err(Refused(format!("{id}: cannot replace a {state} finding")));
+            }
+            match provenance.as_str() {
+                "ledger" => return Err(Refused(format!("{id}: cannot replace a ledger waive"))),
+                "person" => {
+                    return Err(Refused(format!(
+                        "{id}: cannot replace a person's waived finding; use the person-attributed unwaive path"
+                    )));
+                },
+                "unrecorded" if person.is_empty() => {
+                    return Err(Refused(format!(
+                        "{id}: unrecorded waive requires held replace --person <name>"
+                    )));
+                },
+                _ => {},
+            }
+            let mut detail = format!("replaced waived finding {id}");
+            if let [by] = person {
+                if by
+                    .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+                    .is_empty()
+                {
+                    return Err(Refused(format!(
+                        "{id}: held replace --person requires a name"
+                    )));
+                }
+                detail.push_str("; unwaived by ");
+                detail.push_str(by);
+            }
+            Ok(Value::String(detail))
+        },
+        ("decide-finding-unwaive", [_]) => {
+            if state != "waived" {
+                return Err(Refused(format!("{id}: cannot unwaive a {state} finding")));
+            }
+            Ok(Value::Null)
+        },
+        ("decide-finding-release", [_]) => {
+            refuse_build(db, id, &build)?;
+            let judging = db
+                .query_row(
+                    "SELECT state FROM tickets WHERE id=? AND state IN ('assigned','checkpointed')",
+                    [&ticket],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(status) = judging {
+                return Err(Refused(format!(
+                    "{id}: {status} ticket {ticket} still holds the finding"
+                )));
+            }
+            Ok(Value::Null)
+        },
+        _ => Err(Refused("invalid waiver request".into())),
+    }
 }
