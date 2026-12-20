@@ -59,7 +59,9 @@ pub(super) fn write(
         "replace-held" => held::replace(connection, input),
         "waive-held" => held::waive(connection, input),
         "unwaive-held" => held::unwaive(connection, input),
-        "withdraw-superseded" | "finding-need" => maintenance::write(connection, action, input),
+        "withdraw-superseded" | "finding-need" | "handoff" => {
+            maintenance::write(connection, action, input)
+        },
         "build-change" | "merge" | "share-checkpoint" | "release-berth" => {
             merge::write(connection, action, input)
         },
