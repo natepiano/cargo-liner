@@ -52,6 +52,8 @@ pub(super) fn write(
     }
     match action {
         "hold" => held::hold(connection, input),
+        "file-held" => held::file(connection, input),
+        "replace-held" => held::replace(connection, input),
         "withdraw-superseded" | "finding-need" => maintenance::write(connection, action, input),
         "merge" | "share-checkpoint" | "release-berth" => merge::write(connection, action, input),
         "reserve-id" => reserve_id(connection),

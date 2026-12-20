@@ -7,6 +7,7 @@ use serde::Deserialize;
 use super::publication;
 use super::store::Reply;
 use super::store::WriteError;
+use super::store::WriteError::Refused;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -94,6 +95,100 @@ pub(super) fn hold(db: &Connection, input: &str) -> Result<Reply, WriteError> {
                 ],
             )?;
         },
+    }
+    Ok(Reply::Applied)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Filing {
+    revision:    i64,
+    identity:    String,
+    proposal:    String,
+    recorded_at: String,
+}
+
+pub(super) fn file(db: &Connection, input: &str) -> Result<Reply, WriteError> {
+    let request: Filing = serde_json::from_str(input)?;
+    publication::check_revision(db, request.revision)?;
+    let id = &request.identity;
+    if db.execute(
+        "UPDATE main.held_findings SET state='filed',proposal=?,updated_at=?
+         WHERE finding_id=? AND state='unfiled'",
+        [&request.proposal, &request.recorded_at, id],
+    )? != 1
+    {
+        return Err(Refused(format!("{id}: expected an unfiled finding")));
+    }
+    Ok(Reply::Applied)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Restoration {
+    revision:    i64,
+    recorded_at: String,
+    cells:       Vec<(String, String)>,
+    detail:      String,
+}
+
+impl Restoration {
+    fn apply(&self, db: &Connection, ids: &[String]) -> Result<(), WriteError> {
+        publication::check_revision(db, self.revision)?;
+        for id in ids {
+            if db.execute(
+                "UPDATE main.held_findings SET state='unfiled',proposal='',build_ticket='',
+                 moved_from='',built_at='',updated_at=? WHERE finding_id=? AND state='waived'",
+                [&self.recorded_at, id],
+            )? != 1
+            {
+                return Err(Refused(format!("{id}: expected a waived finding")));
+            }
+        }
+        for (rule, path) in &self.cells {
+            db.execute(
+                "UPDATE main.judgments SET verdict='held',verdict_detail=?,recorded_at=?
+                 WHERE verdict='waived' AND id=(SELECT id FROM main.active_judgments
+                 WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC LIMIT 1)",
+                [&self.detail, &self.recorded_at, rule, path],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Replacement {
+    restore:  Restoration,
+    identity: String,
+    after:    String,
+    person:   String,
+}
+
+pub(super) fn replace(db: &Connection, input: &str) -> Result<Reply, WriteError> {
+    let request: Replacement = serde_json::from_str(input)?;
+    let id = &request.identity;
+    let provenance: String = db.query_row(
+        "SELECT waive_provenance FROM main.held_findings WHERE finding_id=?",
+        [id],
+        |row| row.get(0),
+    )?;
+    if matches!(provenance.as_str(), "ledger" | "person")
+        || (provenance != "unit" && request.person.trim().is_empty())
+    {
+        return Err(Refused(format!("{id}: cannot replace this waive")));
+    }
+    request.restore.apply(db, std::slice::from_ref(id))?;
+    db.execute(
+        "UPDATE main.held_findings SET after=?,person_read_by='' WHERE finding_id=?",
+        [&request.after, id],
+    )?;
+    if !request.person.is_empty() {
+        db.execute(
+            "UPDATE main.held_findings SET unwaived_by=? WHERE finding_id=?",
+            [&request.person, id],
+        )?;
     }
     Ok(Reply::Applied)
 }
