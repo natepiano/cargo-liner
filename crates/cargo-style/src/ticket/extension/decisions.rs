@@ -7,11 +7,13 @@ use serde_json::json;
 
 use super::create::TicketDraft;
 use super::pins;
+use super::reservation;
 use super::staff;
 use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        name if name.starts_with("decide-reservation-") => reservation::read(db, name, request),
         "decide-add" => {
             let (draft, extra): (TicketDraft, bool) = serde_json::from_str(request)?;
             Ok(json!(draft.admit(

@@ -2,42 +2,43 @@
 
 #[path = "../assignment.rs"]
 mod assignment;
+mod berth;
+mod candidates;
+#[path = "../../coverage/refill.rs"]
+mod cells;
 #[path = "../create.rs"]
 mod create;
+mod decisions;
 #[path = "../edits.rs"]
 mod edits;
 #[path = "../../facts/python_json.rs"]
 mod facts;
 #[path = "../fold.rs"]
 mod fold;
-#[path = "../held.rs"]
-mod held;
-#[path = "../merge.rs"]
-mod merge;
-#[path = "../maintenance.rs"]
-mod maintenance;
-#[path = "../publication.rs"]
-mod publication;
-mod berth;
-mod candidates;
-#[path = "../../coverage/refill.rs"]
-mod cells;
-mod decisions;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
+#[path = "../held.rs"]
+mod held;
 mod judgment;
+#[path = "../../facts/lines.rs"]
+mod lines;
+#[path = "../maintenance.rs"]
+mod maintenance;
+#[path = "../merge.rs"]
+mod merge;
 #[path = "../../footprint/paths.rs"]
 mod paths;
 mod pins;
-#[path = "../../facts/lines.rs"]
-mod lines;
+#[path = "../publication.rs"]
+mod publication;
 #[path = "../../fact_store/refill.rs"]
 mod refill;
+mod reservation;
 mod schema;
 mod staff;
+mod status;
 #[path = "../store.rs"]
 mod store;
-mod status;
 mod sync;
 #[path = "../../unicode_tables.rs"]
 mod unicode_tables;
@@ -113,7 +114,9 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
         name if name.starts_with("berth-") => berth::write(&connection, name, &request),
         "schema" => schema::open(&connection),
         "tip-done" | "split" => status::write(&connection, &action, &request),
-        "set-tip" | "wait-sync" | "clear-sync" | "ack-sync" => sync::write(&connection, &action, &request),
+        "set-tip" | "wait-sync" | "clear-sync" | "ack-sync" => {
+            sync::write(&connection, &action, &request)
+        },
         "migrate-staff" => staff::migrate(&connection, &request),
         "candidate" | "listed-sites" | "lint" => candidates::write(&connection, &action, &request),
         "generation" | "record" | "correct" => judgment::write(&connection, &action, &request),

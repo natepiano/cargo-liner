@@ -20,6 +20,7 @@ use crate::finding_source::SourceText;
 use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeEntries;
 use crate::finding_source::TreeEntry;
+pub(crate) use crate::footprint::under;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
 use crate::sites;
@@ -254,14 +255,6 @@ pub(crate) enum FingerprintSource<'a> {
 pub(crate) fn is_rust_path(path: &str) -> bool { path.as_bytes().ends_with(b".rs") }
 
 pub(crate) fn is_markdown_path(path: &str) -> bool { path.as_bytes().ends_with(b".md") }
-
-pub(crate) fn under(path: &str, directory: &str) -> bool {
-    directory == "."
-        || path == directory
-        || path
-            .strip_prefix(directory.trim_end_matches('/'))
-            .is_some_and(|part| part.starts_with('/'))
-}
 
 /// Join a repository directory and a name, as Python `PurePosixPath(directory) / name` does.
 pub(crate) fn join_repo(directory: &str, name: &str) -> String {
