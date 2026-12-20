@@ -18,6 +18,7 @@ mod merge;
 mod maintenance;
 #[path = "../publication.rs"]
 mod publication;
+mod berth;
 mod candidates;
 mod judgment;
 mod schema;
@@ -79,6 +80,7 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
         return Ok(serde_json::json!({"status":"removed","count":count}).to_string());
     }
     let reply = match action.as_str() {
+        name if name.starts_with("berth-") => berth::write(&connection, name, &request),
         "schema" => schema::open(&connection),
         "tip-done" | "split" => status::write(&connection, &action, &request),
         "set-tip" | "wait-sync" | "clear-sync" | "ack-sync" => sync::write(&connection, &action, &request),
