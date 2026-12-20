@@ -256,3 +256,58 @@ pub(super) fn unwaive(db: &Connection, input: &str) -> Result<Reply, WriteError>
     }
     Ok(Reply::Applied)
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Follow {
+    revision:    i64,
+    recorded_at: String,
+    tip:         String,
+    moves:       Vec<Relocation>,
+    renames:     Vec<Relocation>,
+    removals:    Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Relocation {
+    identity:    String,
+    path:        String,
+    line:        i64,
+    from_path:   String,
+    from_line:   i64,
+    from_commit: String,
+}
+
+pub(super) fn follow(db: &Connection, input: &str) -> Result<Reply, WriteError> {
+    let plan: Follow = serde_json::from_str(input)?;
+    publication::check_revision(db, plan.revision)?;
+    let now = &plan.recorded_at;
+    let tip = &plan.tip;
+    for item in plan.moves {
+        db.execute(
+            "UPDATE main.held_findings SET path=?,line=?,followed_from=?,followed_from_line=?,
+            followed_from_commit=?,followed_at=?,updated_at=? WHERE finding_id=?",
+            params![
+                item.path,
+                item.line,
+                item.from_path,
+                item.from_line,
+                item.from_commit,
+                tip,
+                now,
+                item.identity
+            ],
+        )?;
+    }
+    for item in plan.renames {
+        db.execute("UPDATE main.held_findings SET state='built',person_read_by='',path=?,line=?,
+            followed_from=?,followed_from_line=?,followed_from_commit=?,followed_at=?,
+            built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
+            params![item.path,item.line,item.from_path,item.from_line,item.from_commit,tip,now,now,item.identity])?;
+    }
+    for id in plan.removals {
+        db.execute("UPDATE main.held_findings SET state='withdrawn',declaration_gone_at=?,updated_at=? WHERE finding_id=?", [tip,now,&id])?;
+    }
+    Ok(Reply::Applied)
+}

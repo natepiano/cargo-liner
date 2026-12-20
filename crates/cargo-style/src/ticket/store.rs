@@ -54,6 +54,7 @@ pub(super) fn write(
     match action {
         "fold" | "unfold" | "move-issue" | "duplicate" => fold::write(connection, action, input),
         "hold" => held::hold(connection, input),
+        "follow" => held::follow(connection, input),
         "file-held" => held::file(connection, input),
         "replace-held" => held::replace(connection, input),
         "waive-held" => held::waive(connection, input),
