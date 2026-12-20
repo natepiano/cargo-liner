@@ -309,3 +309,114 @@ impl Follow {
         plan
     }
 }
+
+#[derive(Deserialize)]
+pub(super) struct Completion {
+    ledger: PathBuf,
+}
+
+#[derive(Serialize)]
+pub(super) struct CompletionPlan {
+    ledger_revision: LedgerRevision,
+    issues: Vec<String>,
+    merged: bool,
+}
+
+impl Completion {
+    pub(super) fn read(&self) -> Result<CompletionPlan, LedgerReadFailure> {
+        LedgerSnapshot::read_projection(&self.ledger, |connection| {
+            let mut statement = connection.prepare(
+                "SELECT proposal FROM held_findings WHERE proposal<>'' AND state<>'withdrawn'
+                 GROUP BY proposal HAVING MIN(state IN ('built','waived')) ORDER BY proposal",
+            )?;
+            let issues = statement.query_map([], |row| row.get(0))?.collect::<Result<_, _>>()?;
+            let merged = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tickets WHERE kind='proposal' AND state='merged')",
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(CompletionPlan {
+                ledger_revision: LedgerRevision::read(connection)?,
+                issues,
+                merged,
+            })
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Reopen {
+    decision: bool,
+    findings: Vec<ReopenFinding>,
+}
+
+#[derive(Deserialize)]
+struct ReopenFinding {
+    id: String,
+    state: String,
+    rename: bool,
+    settled: bool,
+    verdict: PersonVerdict,
+    proof: AppliedProof,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PersonVerdict {
+    Applied,
+    NotApplied,
+    CheckOnly,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AppliedProof {
+    Pending,
+    NotApplied,
+    Unchecked,
+    Other,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReopenAction {
+    Check,
+    Refuse,
+    FileAgain,
+    RecordApplied,
+    UncheckedRename,
+    UnjudgedRestructure,
+    Keep,
+}
+
+impl Reopen {
+    pub(super) fn plan(&self) -> BTreeMap<&str, ReopenAction> {
+        self.findings.iter().map(|finding| (finding.id.as_str(), finding.action(self.decision))).collect()
+    }
+}
+
+impl ReopenFinding {
+    fn action(&self, decision: bool) -> ReopenAction {
+        match self.verdict {
+            PersonVerdict::NotApplied => ReopenAction::FileAgain,
+            PersonVerdict::Applied => match self.proof {
+                AppliedProof::Pending => ReopenAction::Check,
+                AppliedProof::NotApplied => ReopenAction::Refuse,
+                _ => ReopenAction::RecordApplied,
+            },
+            PersonVerdict::CheckOnly => {
+                let built = self.state == "built";
+                if !(built && !self.settled || !decision && self.state == "filed") {
+                    return ReopenAction::Keep;
+                }
+                match self.proof {
+                    AppliedProof::Pending => ReopenAction::Check,
+                    AppliedProof::NotApplied => ReopenAction::FileAgain,
+                    AppliedProof::Unchecked if built && self.rename => ReopenAction::UncheckedRename,
+                    AppliedProof::Unchecked if built => ReopenAction::UnjudgedRestructure,
+                    _ => ReopenAction::Keep,
+                }
+            },
+        }
+    }
+}

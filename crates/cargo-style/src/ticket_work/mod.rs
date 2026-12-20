@@ -23,12 +23,14 @@ use self::dispatch::Widen;
 use self::formatting::FormatCheck;
 use self::gate::GateInput;
 use self::phase::Phase;
+use self::proposals::Completion;
 use self::proposals::Destinations;
 use self::proposals::Filing;
 use self::proposals::Follow;
 use self::proposals::Priority;
 use self::proposals::ProposalSites;
 use self::proposals::Ranking;
+use self::proposals::Reopen;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
@@ -44,6 +46,7 @@ pub(crate) const SUBCOMMAND: &str = "ticket-work";
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Request {
     Checkpoint(Checkpoint),
+    Completion(Completion),
     Dispatch(Dispatch),
     Destinations(Destinations),
     Filing(Filing),
@@ -55,6 +58,7 @@ enum Request {
     Priority(Priority),
     Ranking(Box<Ranking>),
     Recover(Recovery),
+    Reopen(Reopen),
     VerifyPlan(VerifyInput),
     Widen(Widen),
 }
@@ -110,6 +114,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
     let request = serde_json::from_reader(io::stdin().lock()).map_err(RequestError::Decode)?;
     match request {
         Request::Checkpoint(input) => reply(&input.next()?),
+        Request::Completion(input) => reply(&input.read()?),
         Request::Dispatch(input) => reply(&input.paths()),
         Request::Destinations(input) => reply(&input.locate()?),
         Request::Filing(input) => reply(&input.decisions()),
@@ -125,6 +130,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
                 .map_err(|error| RequestError::Ranking(Box::new(error)))?,
         ),
         Request::Recover(input) => reply(&input.plan()),
+        Request::Reopen(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),
         Request::Widen(input) => reply(&input.plan()),
     }
