@@ -103,15 +103,7 @@ impl StoredTicket {
         &self,
         connection: &Connection,
     ) -> Result<Vec<String>, LedgerReadFailure> {
-        let mut statement = connection.prepare_cached(
-            "SELECT peer.checkpoint FROM ticket_predecessors p JOIN tickets peer
-             ON peer.id=CASE WHEN p.ticket=?1 THEN p.predecessor ELSE p.ticket END
-             WHERE (p.ticket=?1 OR p.predecessor=?1) AND peer.checkpoint<>''",
-        )?;
-        let commits = statement
-            .query_map([&self.id], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        Ok(commits)
+        Ok(super::peers::checkpoints(connection, &self.id)?)
     }
 
     fn read(connection: &Connection, row: &Row<'_>) -> Result<Self, LedgerReadFailure> {

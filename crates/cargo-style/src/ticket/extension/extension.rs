@@ -28,6 +28,8 @@ mod maintenance;
 mod merge;
 #[path = "../../footprint/paths.rs"]
 mod paths;
+#[path = "../../ledger_read/peers.rs"]
+mod peers;
 mod pins;
 #[path = "../publication.rs"]
 mod publication;

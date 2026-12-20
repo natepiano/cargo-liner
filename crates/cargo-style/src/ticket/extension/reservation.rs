@@ -82,6 +82,10 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 &roots.iter().map(String::as_str).collect::<Vec<_>>(),
             )
         },
+        "decide-reservation-peers" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            Ok(json!(super::peers::checkpoints(db, &id)?))
+        },
         "decide-reservation-commits" => {
             let [base, checkpoint]: [String; 2] = serde_json::from_str(request)?;
             let tip = db
