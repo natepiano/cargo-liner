@@ -284,12 +284,83 @@ fn unique_line<'a>(lines: impl Iterator<Item = &'a str>, text: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod continuations;
+
     use super::SourceSites;
     use crate::enclosing_items::UnreadableItems;
     use crate::finding_source::Utf8Source;
     use crate::retained_reads::RetainedReads;
 
     const LINES: usize = 4096;
+
+    type TestResult<T> = Result<T, UnreadableItems>;
+
+    fn assert_continuation(expression: &str) -> TestResult<()> {
+        let source = format!("fn container() {{ {expression} fn nested() {{}} }}");
+        let sites = SourceSites::read(&Utf8Source::new(source))?;
+        assert!(
+            sites
+                .items
+                .iter()
+                .any(|item| item.identity == ["fn container", "fn nested"]),
+            "{expression}"
+        );
+        assert_unproved_owner(&format!(
+            "fn container() {{ {expression} unknown::<T> fn hidden() {{}} }}"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_wrong_qualifier_order_or_visibility() {
+        for prefix in [
+            "unsafe async",
+            "async const",
+            r#"extern "C" unsafe"#,
+            "pub(unknown)",
+            "safe",
+            "auto",
+        ] {
+            assert_unproved_owner(&format!("fn container() {{ {prefix} fn work() {{}} }}"));
+        }
+    }
+
+    #[test]
+    fn every_item_keyword_requires_closed_qualifiers() -> TestResult<()> {
+        for item in [
+            "fn work() {}",
+            "struct Work {}",
+            "enum Work {}",
+            "union Work { a: u8 }",
+            "trait Work {}",
+            "impl Work {}",
+            "mod work {}",
+            "type Work = u8;",
+            "const WORK: u8 = 1;",
+            "static WORK: u8 = 1;",
+            "macro_rules! work { () => {} }",
+            "use crate::Work;",
+            "extern crate work;",
+        ] {
+            let source = format!("fn container() {{ {item} }}");
+            let sites = SourceSites::read(&Utf8Source::new(source))?;
+            assert!(sites.items.len() > 1, "{item}");
+            assert_unproved_owner(&format!("fn container() {{ unknown::<T> {item} }}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn macro_bodies_refuse_owner_comparison() -> TestResult<()> {
+        let source = "macro_rules! identity {\n    ($x:expr) => { $x };\n}\nfn work() {\n    let old = 791;\n}\n";
+        let old = SourceSites::read(&Utf8Source::new(source.to_owned()))?;
+        let new = SourceSites::read(&Utf8Source::new(format!("// heading\n{source}")))?;
+        assert!(old.same_owner(2, &new, 3).is_err());
+        let plain = "macro_rules! item { () => { fn work() {} } }";
+        let sites = SourceSites::read(&Utf8Source::new(plain.to_owned()))?;
+        assert!(sites.check_owner(1).is_err());
+        Ok(())
+    }
 
     fn assert_expression_readable(expression: &str) {
         let source = Utf8Source::new(format!("fn work() {{ {expression} }}"));

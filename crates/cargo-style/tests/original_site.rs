@@ -1,5 +1,7 @@
 //! Compare the original-site reply with strict proof from the Python ledger.
 
+#[path = "../src/source_sites/tests/continuations.rs"]
+mod continuations;
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
 mod support;
@@ -293,6 +295,25 @@ fn commit_owner(repo: &Path, parent: &str, path: &str, source: &str) -> TestResu
 }
 
 fn assert_owner_move_refused(prefix: &str) -> TestResult<()> {
+    let work = "        fn work() {\n            let old = 791;\n        }\n";
+    let before = format!(
+        "fn container() {{\n    {prefix} fn first() {{\n{work}    }}\n    {prefix} fn second() {{}}\n}}\n"
+    );
+    let after = format!(
+        "fn container() {{\n    {prefix} fn first() {{}}\n    {prefix} fn second() {{\n{work}    }}\n}}\n"
+    );
+    check_sites(NAMES_CASE, &before, 4, &[(&after, None)])
+}
+
+const NAMES_CASE: &str = "line moves in the same names owner";
+const TYPES_CASE: &str = "types keep an identical item";
+
+fn check_sites(
+    name: &str,
+    before: &str,
+    line: usize,
+    revisions: &[(&str, Option<usize>)],
+) -> TestResult<()> {
     let directory = fixture_tempdir("cargo-style-owner-move-");
     let root = directory.path();
     let repo = root.join("repo");
@@ -302,37 +323,77 @@ fn assert_owner_move_refused(prefix: &str) -> TestResult<()> {
     let case = oracle
         .cases
         .iter()
-        .find(|case| case.name == "line moves in the same names owner")
+        .find(|case| case.name == name)
         .ok_or("missing owner fixture")?;
     let id = case.answer["id"].as_str().ok_or("missing finding id")?;
     let path = case.answer["path"].as_str().ok_or("missing finding path")?;
-    let work = "        fn work() {\n            let old = 791;\n        }\n";
-    let before = format!(
-        "fn container() {{\n    {prefix} fn first() {{\n{work}    }}\n    {prefix} fn second() {{}}\n}}\n"
-    );
-    let after = format!(
-        "fn container() {{\n    {prefix} fn first() {{}}\n    {prefix} fn second() {{\n{work}    }}\n}}\n"
-    );
-    let judged = commit_owner(&repo, &oracle.synced_tip, path, &before)?;
-    let tip = commit_owner(&repo, &judged, path, &after)?;
+    let judged = commit_owner(&repo, &oracle.synced_tip, path, before)?;
     let ledger = root.join("ledger.sqlite");
     let db = Connection::open(&ledger)?;
-    let changed = db.execute(
-        "UPDATE held_findings SET line=4, text='            let old = 791;', anchor_commit=?1
-         WHERE finding_id=?2",
-        params![judged, id],
+    let text = before.lines().nth(line - 1).ok_or("missing finding line")?;
+    let finding_count = db.execute(
+        "UPDATE held_findings SET line=?1, text=?2, anchor_commit=?3 WHERE finding_id=?4",
+        params![i64::try_from(line)?, text, judged, id],
     )?;
-    assert_eq!(changed, 1);
-    db.execute("UPDATE sync SET tip=?1", [&tip])?;
-    let output = finding(root, "rules.json", &[id])?;
-    let reply = site_reply_at(&output, &tip, &ledger)?;
-    let row = &reply["findings"][0];
-    assert_eq!(row["status"], "anchored", "{row}");
-    assert_eq!(row["commit"], judged);
-    for field in ["original_site", "site_evidence"] {
-        assert_eq!(row[field]["status"], "needs_judgment", "{prefix} {row}");
+    assert_eq!(finding_count, 1);
+    if name == TYPES_CASE {
+        let blob = git(&repo, &["rev-parse", &format!("{judged}:{path}")])?;
+        let updated = db.execute(
+            r#"UPDATE judgments SET "commit"=?1, input_fingerprint=?2
+               WHERE ticket=(SELECT ticket FROM held_findings WHERE finding_id=?3)"#,
+            params![judged, blob, id],
+        )?;
+        assert_eq!(updated, 1);
+    }
+    let mut tip = judged.clone();
+    for &(after, expected) in revisions {
+        tip = commit_owner(&repo, &tip, path, after)?;
+        db.execute("UPDATE sync SET tip=?1", [&tip])?;
+        let output = finding(root, "rules.json", &[id])?;
+        let reply = site_reply_at(&output, &tip, &ledger)?;
+        let row = &reply["findings"][0];
+        assert_eq!(row["status"], "anchored", "{row}");
+        assert_eq!(row["commit"], judged);
+        for field in ["original_site", "site_evidence"] {
+            if let Some(mapped) = expected {
+                let site = json!({
+                    "status": "unchanged",
+                    "site": {"path": path, "line": mapped},
+                    "anchor": {"commit": judged, "path": path, "line": line}
+                });
+                assert_eq!(row[field], site, "{after} {row}");
+            } else {
+                assert_eq!(row[field]["status"], "needs_judgment", "{after} {row}");
+            }
+        }
     }
     Ok(())
+}
+
+fn assert_continuation(expression: &str) -> TestResult<()> {
+    let source = format!("fn work() {{\n    {expression}\n    let old = 791;\n}}\n");
+    let shifted = format!("fn sibling() {{}}\n{source}");
+    let changed = source.replace(expression, &format!("{expression} changed();"));
+    check_sites(
+        TYPES_CASE,
+        &source,
+        3,
+        &[(&shifted, Some(4)), (&changed, None)],
+    )
+}
+
+#[test]
+fn macro_opacity_stops_at_the_end_of_the_body() -> TestResult<()> {
+    let source = "macro_rules! identity {\n    ($x:expr) => { $x };\n}\nfn work() {\n    let old = 791;\n}\n";
+    let shifted = format!("// heading\n{source}");
+    check_sites(NAMES_CASE, source, 5, &[(&shifted, Some(6))])
+}
+
+#[test]
+fn macro_site_refuses_even_without_metavariables() -> TestResult<()> {
+    let source = "macro_rules! declarations { () => {\n    fn work() {\n        let old = 791;\n    }\n}; }\n";
+    let shifted = format!("// heading\n{source}");
+    check_sites(NAMES_CASE, source, 3, &[(&shifted, None)])
 }
 
 #[test]
