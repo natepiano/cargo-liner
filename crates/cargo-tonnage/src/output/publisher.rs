@@ -421,30 +421,39 @@ mod tests {
         Ok(())
     }
 
+    enum PublicationWake {
+        Index,
+        Measure,
+        Refresh,
+    }
+
+    fn measure_report(folders: usize) -> DriveReport {
+        let mut report = reports(folders).remove(0);
+        report.follow = FollowMode::Measure;
+        report
+    }
+
     #[test]
     fn a_due_measure_or_refresh_includes_a_queued_index_size() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(SIZES_FILE_NAME);
         let settle = Duration::from_secs(3);
         let allowance = Duration::from_secs(1);
-        for reason in [ReportChange::Changed, ReportChange::Same] {
-            let refresh = if reason == ReportChange::Changed {
-                REFRESH
-            } else {
-                settle + allowance
-            };
-            let at = UnixSeconds::from(UNIX_EPOCH);
-            let measure = |folders| {
-                let mut report = reports_at(folders, at).remove(0);
-                report.follow = FollowMode::Measure;
-                report
+        for reason in [
+            PublicationWake::Index,
+            PublicationWake::Measure,
+            PublicationWake::Refresh,
+        ] {
+            let refresh = match reason {
+                PublicationWake::Refresh => settle + allowance,
+                PublicationWake::Index | PublicationWake::Measure => REFRESH,
             };
             let mut publisher = Publisher {
                 writer: SizesWriter {
                     directory: directory.path().to_path_buf(),
                     host:      "natedev".to_owned(),
                 },
-                drives: vec![measure(1), reports_at(1, at).remove(0)],
+                drives: vec![measure_report(1), reports(1).remove(0)],
                 published: Vec::new(),
                 layout: Arc::new(RwLock::new(RootLayout::default())),
                 excluded: vec![Vec::new(); 2],
@@ -464,7 +473,7 @@ mod tests {
             let start = settle;
             let batch_end = start + settle;
             let first_update = FixedTime(start + Duration::from_millis(250));
-            queue(0, measure(2));
+            queue(0, measure_report(2));
             assert_eq!(
                 publisher.receive_and_publish(&mut schedule, &updates, &first_update),
                 ReceiveOutcome::Continue
@@ -482,16 +491,35 @@ mod tests {
                     .contains(&batch_end.saturating_sub(first_write))
             );
             let deadline = batch_end + settle + allowance;
-            let wake = first_write + settle + allowance;
-            assert!(wake <= deadline && wake + settle > deadline);
-            let measure_folders = if reason == ReportChange::Changed {
-                3
-            } else {
-                2
+            let wake = match reason {
+                PublicationWake::Index => {
+                    // At `batch_end`, `WriteSchedule` still limits writes after the measure report.
+                    queue(1, reports(2).remove(0));
+                    let end = FixedTime(batch_end);
+                    assert_eq!(
+                        publisher.receive_and_publish(&mut schedule, &updates, &end),
+                        ReceiveOutcome::Continue
+                    );
+                    assert_eq!(schedule.last_write, first_write);
+                    let due = batch_end + schedule.remaining(batch_end);
+                    assert_eq!(due, first_write + settle);
+                    assert!(due <= batch_end + settle);
+                    due
+                },
+                PublicationWake::Measure | PublicationWake::Refresh => {
+                    // Queue both reports before `FixedTime` advances to the next wake.
+                    let later = first_write + settle + allowance;
+                    assert!(later <= deadline && later + settle > deadline);
+                    let folders = if matches!(reason, PublicationWake::Measure) {
+                        3
+                    } else {
+                        2
+                    };
+                    queue(0, measure_report(folders));
+                    queue(1, reports(2).remove(0));
+                    later
+                },
             };
-            queue(0, measure(measure_folders));
-            queue(1, reports_at(2, at).remove(0));
-            // Let both reports reach the queue before the publisher wakes.
             assert_eq!(
                 publisher.receive_and_publish(&mut schedule, &updates, &FixedTime(wake)),
                 ReceiveOutcome::Continue

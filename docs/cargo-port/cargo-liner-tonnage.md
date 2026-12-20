@@ -356,6 +356,60 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 
 **Acceptance gate:** `cargo build --release -p cargo-tonnage` gives no warning; natedev `verify.sh final cargo-tonnage` passes; CI on the tip passes.
 
+### Phase 13 — Live publication test without a wall-clock window  · status: done
+
+**Depends on:** Phase 11
+
+#### Work Order
+
+**Goal:** `steady_index_changes_meet_the_publication_bound_with_a_scaled_settle` passes under any machine load. cargo-liner, Dec 20 20:52 +07: "a test that fails under load is a defect; fix it."
+
+**Spec:**
+1. Cause: `tests/follow/index.rs:413` asserts that the test thread sees the measure rename in `began..=began + 50 ms`. Under load the inotify read or the service thread runs late, and the check fails (verify final, Dec 20). The deadline checks at the end of `scaled_publication` and the 1 s total have the same cause.
+2. The test keeps its two product claims: a measure publication does not hold back the index publication, and the index size arrives one settle after the batch ends.
+3. Test each timing claim without the test thread's wall clock. Use the Phase 11 method: the `PublisherClock` seam in `src/output/publisher.rs` with a fixed clock, in a unit test of the publisher schedule. Add a table row to an existing schedule test when one covers the behavior.
+4. The live test keeps only checks that load cannot break: the order of the publications (a measure publication comes before the index size) and the content (the index size equals `du`, `walked_at` stays). Keep the 5 s setup limit for the first walk.
+5. No service behavior change. No new config key.
+
+**Files:**
+- `crates/cargo-tonnage/tests/follow/index.rs` — live test without wall-clock windows
+- `crates/cargo-tonnage/src/output/publisher.rs` — schedule test rows with the fixed clock
+- `docs/cargo-port/cargo-liner-tonnage.md` — this plan (director only)
+
+**Workers:** 1 writer.
+- `flake` — both files; hub: none
+
+**Acceptance gate:** the changed tests pass on natedev under `verify.sh final cargo-tonnage`; each publisher test takes less than 100 ms; no assertion in the live test compares a test-thread `Instant` with a bound.
+
+### Phase 14 — A measure root is ready after its first pass  · status: todo
+
+**Depends on:** Phase 11
+
+#### Work Order
+
+**Goal:** Each measure root reports `ready` after it measured each tracked folder once, also while changes continue. List 1120, live start Dec 20: all five measure roots stayed `walking`.
+
+**Spec:**
+1. Cause: `measure/worker.rs:251-265` sets `MeasureProgress::Following` only when `TrackedFolders::next_wake` is `DriveWake::OnCommand`, which needs a moment with no due folder. A root with steady changes always has a due folder, so it never leaves `walking` (or the rewalk state).
+2. New rule: a walk completes when each tracked folder has a sample (or a refusal) from this walk. A folder that is due again because of a later change does not hold back the completion.
+3. Give each tracked folder a named state for "not read in this walk" (an enum variant, not a bool). `dirty_all` at the walk start sets it; a change to a folder that is already read sets the ordinary due state.
+4. Keep the first-walk completion passes and the refusal rule: a root with a refusal reports the error state.
+5. After the completion, the folders that are due follow the normal measure window. No change to `scan_due` cost.
+6. No new config key. Update the README text about the root states if it says otherwise.
+
+**Files:**
+- `crates/cargo-tonnage/src/measure/` — worker.rs, tracked.rs
+- `crates/cargo-tonnage/tests/follow/measure.rs` — live test
+- `crates/cargo-tonnage/README.md` — root states, only if needed
+
+**Workers:** 1 writer + 1 tester.
+- `impl` — `src/measure/`, README; hub: none
+- `test` — `tests/follow/measure.rs`: a measure root with a tracked folder that changes every few ms reaches `ready` within the setup limit and stays `ready`; the test takes less than 1 s
+
+**Acceptance gate:** `verify.sh final cargo-tonnage` passes on natedev; the new test fails on the current tree and passes after the change.
+
+**Root set (checked Dec 20 20:53 +07, no change needed):** `RootLayout` already places `/session` inside `/home/natepiano` by file handle across the bind mount. The live `sizes.json` has no `/home/natepiano/session` folder, and `/tmp` has no `/tmp/claude` folder. `tests/follow/measure.rs` tests a bind-mounted nested root.
+
 ### natedev roots
 
 | Root | Depth | Follow | Tracked folders now |
