@@ -13,6 +13,7 @@ use super::assignment;
 use super::store::Reply;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
+use crate::facts::spaced_python_json;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -319,7 +320,7 @@ fn release_members(
     let remaining: Vec<_> = kept.iter().map(|m| &m.identity).collect();
     db.execute(
         "UPDATE main.tickets SET finding_ids=?,updated_at=? WHERE id=?",
-        params![serde_json::to_string(&remaining)?, now, id],
+        params![spaced_python_json(&remaining)?, now, id],
     )?;
     if action == "yield-findings" {
         trim(db, id, kept)?;
@@ -407,21 +408,18 @@ fn trim(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
     names.retain(|rule| rules.contains(rule));
     pins.retain(|rule, _| rules.contains(rule));
     db.execute("DELETE FROM main.ticket_proposals WHERE ticket=? AND proposal NOT IN (SELECT value FROM json_each(?))",params![id,serde_json::to_string(&issues)?])?;
-    let issue = if issues.contains(&primary) {
-        &primary
-    } else {
-        *issues
+    if !issues.contains(&primary) {
+        let issue = issues
             .first()
-            .ok_or_else(|| Refused(format!("{id}: missing decision")))?
-    };
+            .ok_or_else(|| Refused(format!("{id}: missing decision")))?;
+        db.execute(
+            "UPDATE main.tickets SET proposal=? WHERE id=?",
+            [issue.as_str(), id],
+        )?;
+    }
     db.execute(
-        "UPDATE main.tickets SET rules=?,rule_blobs=?,proposal=? WHERE id=?",
-        params![
-            serde_json::to_string(&names)?,
-            serde_json::to_string(&pins)?,
-            issue,
-            id
-        ],
+        "UPDATE main.tickets SET rules=?,rule_blobs=? WHERE id=?",
+        params![spaced_python_json(&names)?, spaced_python_json(&pins)?, id],
     )?;
     Ok(())
 }

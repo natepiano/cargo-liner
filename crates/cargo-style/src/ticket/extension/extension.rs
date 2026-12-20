@@ -6,6 +6,8 @@ mod assignment;
 mod create;
 #[path = "../edits.rs"]
 mod edits;
+#[path = "../../facts/python_json.rs"]
+mod facts;
 #[path = "../merge.rs"]
 mod merge;
 #[path = "../maintenance.rs"]
