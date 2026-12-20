@@ -79,7 +79,7 @@ struct ReadTree {
 /// Git reads shared by the finding proofs in one request.
 pub(crate) struct FindingSource<'a> {
     repo:          &'a Path,
-    blob_reader:   BlobReader<'a>,
+    blob_reader:   BlobReader,
     fact_cache:    FactCache,
     commits:       HashMap<String, CommitResolution>,
     trees:         RetainedReads<String, ReadTree>,

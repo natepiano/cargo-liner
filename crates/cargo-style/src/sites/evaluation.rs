@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::hash_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -14,6 +15,7 @@ use super::catalog::Origin;
 use super::frontmatter;
 use super::frontmatter::Field;
 use super::frontmatter::Fields;
+use crate::blob_reader::BlobReader;
 use crate::outside_reads;
 use crate::source_lines;
 
@@ -32,6 +34,13 @@ pub(crate) enum Evaluation {
         corpus:    Corpus,
         requested: Vec<String>,
     },
+    Pin {
+        path:   PathBuf,
+        origin: Origin,
+        root:   PathBuf,
+        store:  (u64, u64),
+        blob:   String,
+    },
     History {
         path:     PathBuf,
         origin:   Origin,
@@ -43,8 +52,38 @@ pub(crate) enum Evaluation {
 }
 
 impl Evaluation {
-    pub(crate) fn evaluate(&self) -> Value {
+    pub(crate) fn evaluate(&self) -> Value { self.with_readers(&mut HashMap::new()) }
+
+    pub(crate) fn with_readers(
+        &self,
+        readers: &mut HashMap<(PathBuf, (u64, u64)), BlobReader>,
+    ) -> Value {
         match self {
+            Self::Pin {
+                path,
+                origin,
+                root,
+                store,
+                blob,
+            } => {
+                let key = (root.clone(), *store);
+                let reader = match readers.entry(key) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let Ok(reader) = BlobReader::open(root) else {
+                            return json!({"identity":""});
+                        };
+                        entry.insert(reader)
+                    },
+                };
+                let identity = reader
+                    .raw_bytes(blob)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| origin.validate_pin(path, &bytes))
+                    .unwrap_or_default();
+                json!({"identity":identity})
+            },
             Self::Metadata { path, text } => {
                 let title = title(path, text);
                 fields(path, text).map_or_else(

@@ -432,7 +432,11 @@ impl Origin {
             outside_reads::path_kind(&path.join(".git"), Links::Follow) != PathKind::Absent
         })?;
         let bytes = BlobReader::open(root).ok()?.raw_bytes(pin).ok()??;
-        let text = std::str::from_utf8(&bytes).ok()?;
+        self.validate_pin(path, &bytes)
+    }
+
+    pub(super) fn validate_pin(self, path: &Path, bytes: &[u8]) -> Option<String> {
+        let text = std::str::from_utf8(bytes).ok()?;
         let fields = frontmatter::parse(text).ok()?;
         let _ = classify(&fields, self, path).ok()?;
         rule_snapshot::judgment_identity(text).ok()

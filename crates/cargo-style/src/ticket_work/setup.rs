@@ -1,5 +1,6 @@
 //! Keep setup decisions and both catalog reads in one process across checkout creation.
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::io;
 use std::io::Read;
 use std::io::Write as _;
@@ -163,11 +164,14 @@ enum Checkout {
 
 pub(super) fn serve(input: impl Read) -> Result<(), RequestError> {
     let mut output = io::stdout().lock();
+    let mut readers = HashMap::new();
     for request in serde_json::Deserializer::from_reader(input).into_iter::<Setup>() {
-        let answer = request
-            .map_err(RequestError::Decode)?
-            .decide()
-            .unwrap_or_else(|reason| json!({"refusal":reason}));
+        let answer = match request.map_err(RequestError::Decode)? {
+            Setup::RuleEvaluation(input) => input.with_readers(&mut readers),
+            other => other
+                .decide()
+                .unwrap_or_else(|reason| json!({"refusal":reason})),
+        };
         serde_json::to_writer(&mut output, &answer).map_err(RequestError::Encode)?;
         writeln!(output)?;
         output.flush()?;
