@@ -232,7 +232,12 @@ impl<'replay> ReplayedLedgerState<'replay> {
     /// Reuse the ordering graph for validation and admission against this exact replay.
     pub(crate) fn ordering_graph(&self) -> Result<&OrderingGraph, EdgeReplayError> {
         self.ordering_graph
-            .get_or_init(|| OrderingGraph::replay(self.coordination_events))
+            .get_or_init(|| {
+                let reservations = self
+                    .reservations()
+                    .map_err(|error| EdgeReplayError::Reservation(Box::new(error)))?;
+                OrderingGraph::replay(self.coordination_events, reservations.checkpoint())
+            })
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -3692,6 +3697,15 @@ mod tests {
         );
     }
 
+    fn replayed_edge_count(ledger: &Ledger) -> Result<usize, Box<dyn std::error::Error>> {
+        let journal = ledger.read_validated_journal()?;
+        let graph = crate::edge::OrderingGraph::replay(
+            &journal.coordination_events,
+            journal.reservations?.checkpoint(),
+        )?;
+        Ok(graph.edge_count())
+    }
+
     #[test]
     fn ordering_admission_reuses_the_transaction_graph_without_rechecking_at_append()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -3760,8 +3774,7 @@ mod tests {
         let after = crate::edge::ordering_work();
         assert_eq!(after.graph_replays - before.graph_replays, 1);
         assert_eq!(after.cycle_checks - before.cycle_checks, 1);
-        let events = ledger.read_validated_journal()?.into_coordination_events();
-        assert_eq!(crate::edge::OrderingGraph::replay(&events)?.edge_count(), 2);
+        assert_eq!(replayed_edge_count(&ledger)?, 2);
         Ok(())
     }
 
@@ -3876,8 +3889,7 @@ mod tests {
             },
             |(), _, _| Ok::<_, std::io::Error>(()),
         )?;
-        let events = ledger.read_validated_journal()?.into_coordination_events();
-        assert_eq!(crate::edge::OrderingGraph::replay(&events)?.edge_count(), 2);
+        assert_eq!(replayed_edge_count(&ledger)?, 2);
         let JournalOperation::Sequence { edge_id, .. } = &operations[0] else {
             return Err("expected a sequence".into());
         };

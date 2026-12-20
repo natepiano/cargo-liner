@@ -469,7 +469,7 @@ fn execute_reservation_resolution(
                         return CommittedActionValidation::Reject(RecoveryRejection::Replay(error));
                     },
                 };
-                let ordering_graph = match OrderingGraph::replay(state.coordination_events()) {
+                let ordering_graph = match state.ordering_graph() {
                     Ok(ordering_graph) => ordering_graph,
                     Err(error) => {
                         return CommittedActionValidation::Reject(RecoveryRejection::EdgeReplay(
@@ -510,7 +510,7 @@ fn execute_reservation_resolution(
                     Ok((operation, resolve_payload_seed, committed_action)) => {
                         let retention_deletions = match recovery_retention_deletions(
                             &operation,
-                            &ordering_graph,
+                            ordering_graph,
                             resolve_request.reservation_id,
                             reservations,
                         ) {
