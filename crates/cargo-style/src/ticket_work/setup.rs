@@ -11,6 +11,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::RequestError;
+use super::lint_cleanup::Cleanup;
 use super::lint_records::Verification;
 use super::lint_supervision::Supervision;
 use crate::rule_snapshot::RuleCatalog;
@@ -20,6 +21,7 @@ use crate::tip_view;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Setup {
+    LintCleanup(Cleanup),
     LintSupervision(Supervision),
     LintRecords(Verification),
     RuleCatalog(RuleCatalog),
@@ -186,6 +188,7 @@ pub(super) fn serve(input: impl Read) -> Result<(), RequestError> {
 impl Setup {
     fn decide(self) -> Result<Value, String> {
         match self {
+            Self::LintCleanup(input) => input.decide(),
             Self::LintSupervision(input) => input.decide(),
             Self::LintRecords(input) => Ok(input.result()),
             Self::RuleCatalog(input) => Ok(input.read()),

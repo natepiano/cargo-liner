@@ -5,6 +5,7 @@ mod checkpoint;
 mod dispatch;
 mod formatting;
 mod gate;
+mod lint_cleanup;
 mod lint_records;
 mod lint_supervision;
 mod migration;
