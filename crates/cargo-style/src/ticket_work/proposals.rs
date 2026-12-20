@@ -1,6 +1,7 @@
 //! Plan proposal batches and locate moved sites in committed files.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -255,5 +256,56 @@ impl ProposalSites {
                 sites,
             })
         })
+    }
+}
+
+#[derive(Deserialize)]
+pub(super) struct Follow {
+    outcomes: Vec<Declaration>,
+}
+
+#[derive(Deserialize)]
+struct Declaration {
+    id: String,
+    issue: String,
+    change: DeclarationChange,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DeclarationChange {
+    Moved,
+    Renamed,
+    Removed,
+    UnchangedSite,
+    NoWrite,
+}
+
+#[derive(Default, Serialize)]
+pub(super) struct FollowPlan<'a> {
+    inspect: BTreeSet<&'a str>,
+    writes: Vec<&'a str>,
+    removed: BTreeMap<&'a str, &'a str>,
+}
+
+impl Follow {
+    pub(super) fn plan(&self) -> FollowPlan<'_> {
+        let mut plan = FollowPlan::default();
+        for row in &self.outcomes {
+            match row.change {
+                DeclarationChange::NoWrite => continue,
+                DeclarationChange::Renamed => {},
+                DeclarationChange::Moved | DeclarationChange::Removed | DeclarationChange::UnchangedSite => {
+                    if !row.issue.is_empty() {
+                        plan.inspect.insert(&row.issue);
+                        if matches!(row.change, DeclarationChange::Removed) {
+                            plan.removed.insert(&row.id, &row.issue);
+                        }
+                    }
+                },
+            }
+            plan.writes.push(&row.id);
+        }
+        plan
     }
 }

@@ -25,6 +25,7 @@ use self::gate::GateInput;
 use self::phase::Phase;
 use self::proposals::Destinations;
 use self::proposals::Filing;
+use self::proposals::Follow;
 use self::proposals::Priority;
 use self::proposals::ProposalSites;
 use self::proposals::Ranking;
@@ -46,6 +47,7 @@ enum Request {
     Dispatch(Dispatch),
     Destinations(Destinations),
     Filing(Filing),
+    Follow(Follow),
     Format(FormatCheck),
     GatePlan(Box<GateInput>),
     Phase(Box<Phase>),
@@ -111,6 +113,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::Dispatch(input) => reply(&input.paths()),
         Request::Destinations(input) => reply(&input.locate()?),
         Request::Filing(input) => reply(&input.decisions()),
+        Request::Follow(input) => reply(&input.plan()),
         Request::Format(input) => reply(&input.next()?),
         Request::GatePlan(input) => reply(&input.plan()?),
         Request::Phase(input) => reply(&input.prepare()),
