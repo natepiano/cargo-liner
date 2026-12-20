@@ -38,10 +38,8 @@ enum InputFingerprint {
 
 #[derive(Default)]
 pub(super) struct InputComparison {
-    fingerprints:            HashMap<String, HashMap<InputMember, String>>,
-    code:                    HashMap<String, BlobCodeIdentity>,
-    pub(super) read_history: bool,
-    pub(super) read_blobs:   Vec<String>,
+    fingerprints: HashMap<String, HashMap<InputMember, String>>,
+    code:         HashMap<String, BlobCodeIdentity>,
 }
 
 impl InputComparison {
@@ -51,8 +49,6 @@ impl InputComparison {
         path: &str,
         comparison: JudgmentComparison<'_>,
     ) -> Result<bool, CoverageError> {
-        self.read_history = false;
-        self.read_blobs.clear();
         let JudgmentComparison {
             judgment,
             historical_commit,
@@ -82,7 +78,6 @@ impl InputComparison {
         {
             covered == judgment.fingerprint
         } else {
-            self.read_history = true;
             let before = source.tip(historical_commit)?;
             let (member, fingerprint_source) =
                 input_key(&before, effective_scope, path, &judgment.reads);
@@ -102,7 +97,6 @@ impl InputComparison {
         if matches || !matches!(family, RuleFamily::Known(Family::Modules)) {
             return Ok(matches);
         }
-        self.read_history = true;
         let before = source.tip(historical_commit)?;
         let (Ok(before), Ok(after)) = (
             before.inputs(effective_scope, path, &judgment.reads),
@@ -174,7 +168,6 @@ impl InputComparison {
         source: &mut FindingSource<'_>,
         blob: &str,
     ) -> Result<&BlobCodeIdentity, CoverageError> {
-        self.read_blobs.push(blob.to_owned());
         source.record_comparison_blob(blob);
         Ok(match self.code.entry(blob.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),

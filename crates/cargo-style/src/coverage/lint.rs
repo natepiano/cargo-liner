@@ -51,22 +51,13 @@ impl LintTool {
 pub(super) enum LintCoverage {
     NeverRun,
     Stale,
-    Failed(i64),
     Passed {
-        run:         i64,
         diagnostics: BTreeMap<String, usize>,
         pins:        BTreeMap<String, String>,
     },
 }
 
 impl LintCoverage {
-    pub(super) const fn run(&self) -> Option<i64> {
-        match self {
-            Self::NeverRun | Self::Stale => None,
-            Self::Failed(run) | Self::Passed { run, .. } => Some(*run),
-        }
-    }
-
     pub(super) fn read(
         connection: &Connection,
         tool: LintTool,
@@ -74,12 +65,12 @@ impl LintCoverage {
         config: &str,
     ) -> Result<Self, CoverageError> {
         let matching = connection.query_row(
-            "SELECT passed,diagnostics_json,rule_blobs_json,id FROM lint_runs
+            "SELECT passed,diagnostics_json,rule_blobs_json FROM lint_runs
              WHERE tool=?1 AND scope='workspace' AND tree=?2 AND config_hash=?3 ORDER BY id DESC LIMIT 1",
             [tool.name(), tree, config],
-            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,row.get::<_,i64>(3)?)),
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
         ).optional()?;
-        if let Some((passed, diagnostics, pins, run)) = matching {
+        if let Some((passed, diagnostics, pins)) = matching {
             let diagnostics =
                 serde_json::from_str(&diagnostics).map_err(|source| CoverageError::LintJson {
                     column: "diagnostics_json",
@@ -90,13 +81,9 @@ impl LintCoverage {
                 source,
             })?;
             return Ok(if passed {
-                Self::Passed {
-                    diagnostics,
-                    pins,
-                    run,
-                }
+                Self::Passed { diagnostics, pins }
             } else {
-                Self::Failed(run)
+                Self::Stale
             });
         }
         let has_runs: bool = connection.query_row(

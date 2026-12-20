@@ -18,6 +18,7 @@ use std::collections::btree_map::Entry;
 use std::ffi::OsString;
 use std::io;
 use std::io::Write as _;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -56,7 +57,6 @@ use serde::de::IgnoredAny;
 use summary::CellSummary;
 use summary::SummaryInputs;
 use summary::SummaryRequest;
-use ticket::Publication;
 pub(crate) use ticket::TicketCoverage;
 
 pub(crate) use self::lint::LintTool;
@@ -264,7 +264,8 @@ impl CoverageRequest {
         let json = source.read_ledger(&self.ledger, |source, connection| {
             let synced_tip = ledger_read::read_synced_tip(connection)?;
             let ledger = CoverageLedger::read(connection, &synced_tip)?;
-            self.reply(ledger, &rules, &native, source)
+            self.filter
+                .reply(&self.repo, ledger, &rules, &native, source)
         })?;
         let mut stdout = io::stdout().lock();
         stdout
@@ -272,10 +273,13 @@ impl CoverageRequest {
             .and_then(|()| stdout.write_all(b"\n"))
             .map_err(CoverageError::Output)
     }
+}
 
+impl CoverageFilter {
     /// Serve a stored summary while its inputs hold. A fresh calculation replaces it.
     fn reply(
         &self,
+        repo: &Path,
         ledger: CoverageLedger<'_>,
         rules: &RuleInputs,
         native: &Catalog,
@@ -285,7 +289,7 @@ impl CoverageRequest {
         let membership = native.membership_key(source, &synced_tip)?;
         let summary = CellSummary::new(
             ledger.connection,
-            &SummaryRequest::coverage(&self.filter),
+            &SummaryRequest::coverage(self),
             &SummaryInputs {
                 membership: &membership,
                 rules:      &rules.digest,
@@ -295,16 +299,17 @@ impl CoverageRequest {
         if let Some(stored) = summary.cached(source)?
             && serde_json::from_slice::<IgnoredAny>(&stored).is_ok()
         {
-            native.confirm_stored_tree(&self.repo, source, &synced_tip)?;
+            native.confirm_stored_tree(repo, source, &synced_tip)?;
             return Ok(stored);
         }
-        let reply = self.fresh_reply(ledger, rules, native, source)?;
+        let reply = self.fresh_reply(repo, ledger, rules, native, source)?;
         summary.store(source, reply.clone());
         Ok(reply)
     }
 
     fn fresh_reply(
         &self,
+        repo: &Path,
         ledger: CoverageLedger<'_>,
         rules: &RuleInputs,
         native: &Catalog,
@@ -313,7 +318,7 @@ impl CoverageRequest {
         let synced_tip = ledger.sync.commit.clone();
         let tip = source.tip(&synced_tip)?;
         let sites = native.membership(
-            &self.repo,
+            repo,
             ledger.connection,
             &synced_tip,
             source,
@@ -326,12 +331,7 @@ impl CoverageRequest {
             pins: &rules.pins,
             sites: &sites,
         };
-        let coverage = CoverageAnswer::Available(self.filter.report(
-            ledger,
-            source,
-            inputs,
-            &mut Publication::None,
-        )?);
+        let coverage = CoverageAnswer::Available(self.report(ledger, source, inputs)?);
         Ok(serde_json::to_vec(&CoverageReply {
             schema: COVERAGE_REPLY_SCHEMA,
             observed: Observation {
@@ -341,9 +341,6 @@ impl CoverageRequest {
             coverage,
         })?)
     }
-}
-
-impl CoverageFilter {
     fn selected_rules<'a>(
         &self,
         catalog: &'a CoverageCatalog,
@@ -391,7 +388,6 @@ impl CoverageFilter {
         mut ledger: CoverageLedger<'_>,
         source: &mut FindingSource<'_>,
         inputs: CoverageInputs<'a>,
-        publication: &mut Publication,
     ) -> Result<CoverageReport<'a>, CoverageError> {
         let CoverageInputs {
             catalog,
@@ -416,7 +412,6 @@ impl CoverageFilter {
                 branch: &branch,
             },
             pins,
-            publication,
         );
         let mut totals = CoverageTotals::new(match self.detail {
             ReplyDetail::CountsOnly => CellProjection::CountsOnly,
@@ -438,9 +433,6 @@ impl CoverageFilter {
                 &tree,
                 (identity, rule),
             )?;
-            if let CellEvidence::Lint(lint) = cell_evidence {
-                judgments.lint(identity, lint.run());
-            }
             let discoveries: Vec<_> = native.discoveries(identity).collect();
             let base = CoverageComponent::base(identity, rule);
             let uncovered = rule
@@ -521,7 +513,7 @@ pub(crate) fn project_cells(
         Reuse::Cells.miss(Miss::InvalidData);
     }
     let ledger = CoverageLedger::read(connection, synced_tip)?;
-    let report = filter.report(ledger, source, inputs, &mut Publication::None)?;
+    let report = filter.report(ledger, source, inputs)?;
     let cells = match report.cells {
         CellProjection::IncludeCells(cells) => cells,
         CellProjection::CountsOnly => Vec::new(),
@@ -544,13 +536,7 @@ impl BaseJudgments<'_> {
         source: &mut FindingSource<'_>,
         stale_cells: impl Iterator<Item = &'a Cell>,
     ) -> Result<HashSet<(&'a str, &'a str)>, CoverageError> {
-        self.compare(
-            connection,
-            source,
-            stale_cells,
-            RepetitionTarget::Base,
-            &mut Publication::None,
-        )
+        self.compare(connection, source, stale_cells, RepetitionTarget::Base)
     }
 
     pub(crate) fn changed_at_tip(
@@ -569,7 +555,6 @@ impl BaseJudgments<'_> {
                 commit: pushed,
                 tip:    &tip,
             },
-            &mut Publication::None,
         )
         .map(|changed| changed.len())
     }
@@ -580,7 +565,6 @@ impl BaseJudgments<'_> {
         source: &mut FindingSource<'_>,
         stale_cells: impl Iterator<Item = &'a Cell>,
         target: RepetitionTarget<'_>,
-        publication: &mut Publication,
     ) -> Result<HashSet<(&'a str, &'a str)>, CoverageError> {
         let mut ledger = CoverageLedger::read(connection, self.synced)?;
         let branch = ledger.sync.style_branch.clone();
@@ -594,7 +578,7 @@ impl BaseJudgments<'_> {
             tip:    &tip,
             branch: &branch,
         };
-        let mut reader = JudgmentReader::new(covered, self.pins, publication);
+        let mut reader = JudgmentReader::new(covered, self.pins);
         let mut repeated = HashSet::new();
         for cell in stale_cells {
             let rule = self.catalog.rule(rule_snapshot::base_rule(&cell.rule))?;
@@ -654,9 +638,9 @@ fn lint_cell(
 ) -> Result<CellState, CoverageError> {
     Ok(match coverage {
         LintCoverage::NeverRun => CellState::Open,
-        LintCoverage::Passed {
-            diagnostics, pins, ..
-        } if diagnostics.get(path).copied().unwrap_or_default() == 0 => {
+        LintCoverage::Passed { diagnostics, pins }
+            if diagnostics.get(path).copied().unwrap_or_default() == 0 =>
+        {
             if let Some(pin) = pins.get(identity).filter(|pin| !pin.is_empty())
                 && matches!(
                     rules.compares_pins(identity, "", pin)?,
@@ -668,9 +652,7 @@ fn lint_cell(
                 CellState::Stale
             }
         },
-        LintCoverage::Passed { .. } | LintCoverage::Failed(_) | LintCoverage::Stale => {
-            CellState::Stale
-        },
+        LintCoverage::Passed { .. } | LintCoverage::Stale => CellState::Stale,
     })
 }
 

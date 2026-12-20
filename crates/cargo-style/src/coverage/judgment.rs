@@ -11,8 +11,6 @@ use super::ledger::StyleBranch;
 use super::ledger::Verdict;
 use super::reply::CellState;
 use super::reply::HeldCoverage;
-use super::ticket::Evidence;
-use super::ticket::Publication;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::rule_snapshot::PinComparison;
@@ -24,7 +22,7 @@ use crate::tip_view::RepositoryTip;
 enum NonCurrentCoverage {
     Open,
     Stale,
-    AwaitingMerge(Verdict),
+    AwaitingMerge,
 }
 
 enum HistoricalCommit {
@@ -39,10 +37,9 @@ pub(super) struct CoveredTip<'a> {
 }
 
 pub(super) struct JudgmentReader<'a> {
-    covered:     CoveredTip<'a>,
-    pins:        &'a RuleSnapshot,
-    publication: &'a mut Publication,
-    comparison:  InputComparison,
+    covered:    CoveredTip<'a>,
+    pins:       &'a RuleSnapshot,
+    comparison: InputComparison,
 }
 
 #[derive(Clone, Copy)]
@@ -62,22 +59,12 @@ pub(super) struct CellJudgmentPolicy<'a> {
 }
 
 impl<'a> JudgmentReader<'a> {
-    pub(super) fn new(
-        covered: CoveredTip<'a>,
-        pins: &'a RuleSnapshot,
-        publication: &'a mut Publication,
-    ) -> Self {
+    pub(super) fn new(covered: CoveredTip<'a>, pins: &'a RuleSnapshot) -> Self {
         Self {
             covered,
             pins,
-            publication,
             comparison: InputComparison::default(),
         }
-    }
-
-    pub(super) fn lint(&mut self, rule: &str, run: Option<i64>) {
-        self.publication.begin(rule, "");
-        self.publication.record(|| Evidence::Lint(run));
     }
 
     pub(super) fn cell(
@@ -87,11 +74,14 @@ impl<'a> JudgmentReader<'a> {
         policy: CellJudgmentPolicy<'_>,
         path: &str,
     ) -> Result<(CellState, HeldCoverage), CoverageError> {
-        let identity = policy.identity;
-        self.publication.begin(identity, path);
+        let CellJudgmentPolicy {
+            identity,
+            scope,
+            family,
+        } = policy;
         let rows = ledger.judgments(identity, path)?;
         let removals = self.removals(source, &rows)?;
-        let rows = surviving_rows(source, &rows, &removals, self.publication)?;
+        let rows = surviving_rows(source, &rows, &removals)?;
         let mut state = if rows.is_empty()
             && matches!(
                 ledger.prior_generation(identity, path)?,
@@ -107,21 +97,15 @@ impl<'a> JudgmentReader<'a> {
             .map_or(DeclaredScope::Rule, |row| row.declared);
         for row in rows {
             if row.verdict == Verdict::Removed {
-                if !matches!(state, NonCurrentCoverage::AwaitingMerge(_)) {
-                    self.publication.record(|| Evidence::Branch);
-                }
-                if !matches!(state, NonCurrentCoverage::AwaitingMerge(_))
-                    && branch_removes(source, self.covered.branch, row, path, self.publication)?
+                if !matches!(state, NonCurrentCoverage::AwaitingMerge)
+                    && branch_removes(source, self.covered.branch, row, path)?
                 {
-                    state = NonCurrentCoverage::AwaitingMerge(row.verdict);
+                    state = NonCurrentCoverage::AwaitingMerge;
                 }
                 continue;
             }
             if matches!(state, NonCurrentCoverage::Open) {
                 state = NonCurrentCoverage::Stale;
-            }
-            if row.declared == declared {
-                self.publication.record(|| Evidence::Pin(row.pin.clone()));
             }
             if row.declared != declared
                 || !matches!(
@@ -134,70 +118,47 @@ impl<'a> JudgmentReader<'a> {
             let HistoricalCommit::Present(judged) = historical_commit(source, &row.commit)? else {
                 continue;
             };
-            if self.judged_state(source, row, &judged, path, policy, &mut state)? {
-                self.publication.record(|| Evidence::Verdict(row.verdict));
-                let held = if row.verdict == Verdict::Held {
-                    HeldCoverage::Current
-                } else {
-                    HeldCoverage::NoCurrentHold
+            if source.is_ancestor(&judged, self.covered.commit)? {
+                let comparison = JudgmentComparison {
+                    judgment: row,
+                    historical_commit: &judged,
+                    covered_commit: self.covered.commit,
+                    tip: self.covered.tip,
+                    scope,
+                    family,
                 };
-                return Ok((CellState::Current, held));
+                if self.comparison.matches(source, path, comparison)? {
+                    let held = if row.verdict == Verdict::Held {
+                        HeldCoverage::Current
+                    } else {
+                        HeldCoverage::NoCurrentHold
+                    };
+                    return Ok((CellState::Current, held));
+                }
+            } else if let StyleBranch::Saved(branch) = self.covered.branch {
+                let branch = branch_commit(source, branch)?;
+                let tip = source.tip(&branch)?;
+                let comparison = JudgmentComparison {
+                    judgment: row,
+                    historical_commit: &judged,
+                    covered_commit: &branch,
+                    tip: &tip,
+                    scope,
+                    family,
+                };
+                if source.is_ancestor(&judged, &branch)?
+                    && self.comparison.matches(source, path, comparison)?
+                {
+                    state = NonCurrentCoverage::AwaitingMerge;
+                }
             }
         }
         let cell = match state {
             NonCurrentCoverage::Open => CellState::Open,
             NonCurrentCoverage::Stale => CellState::Stale,
-            NonCurrentCoverage::AwaitingMerge(verdict) => {
-                self.publication.record(|| Evidence::Verdict(verdict));
-                CellState::AwaitingMerge
-            },
+            NonCurrentCoverage::AwaitingMerge => CellState::AwaitingMerge,
         };
         Ok((cell, HeldCoverage::NoCurrentHold))
-    }
-
-    fn judged_state(
-        &mut self,
-        source: &mut FindingSource<'_>,
-        row: &Judgment,
-        judged: &str,
-        path: &str,
-        policy: CellJudgmentPolicy<'_>,
-        state: &mut NonCurrentCoverage,
-    ) -> Result<bool, CoverageError> {
-        let ancestor = source.is_ancestor(judged, self.covered.commit)?;
-        self.publication
-            .record(|| Evidence::Synced(judged.to_owned(), ancestor));
-        let comparison = JudgmentComparison {
-            judgment:          row,
-            historical_commit: judged,
-            covered_commit:    self.covered.commit,
-            tip:               self.covered.tip,
-            scope:             policy.scope,
-            family:            policy.family,
-        };
-        if ancestor {
-            return self.matches(source, path, comparison);
-        }
-        self.publication.record(|| Evidence::Branch);
-        if let StyleBranch::Saved(branch) = self.covered.branch {
-            let branch = branch_commit(source, branch)?;
-            let tip = source.tip(&branch)?;
-            if self.ancestor(source, judged, &branch)?
-                && self.matches(
-                    source,
-                    path,
-                    JudgmentComparison {
-                        covered_commit: &branch,
-                        tip: &tip,
-                        ..comparison
-                    },
-                )?
-                && !matches!(state, NonCurrentCoverage::AwaitingMerge(_))
-            {
-                *state = NonCurrentCoverage::AwaitingMerge(row.verdict);
-            }
-        }
-        Ok(false)
     }
 
     pub(super) fn repeats_at_base(
@@ -209,10 +170,9 @@ impl<'a> JudgmentReader<'a> {
         merged: &str,
         target: RepetitionTarget<'_>,
     ) -> Result<bool, CoverageError> {
-        self.publication.begin(policy.identity, path);
         let rows = ledger.judgments(policy.identity, path)?;
         let removals = self.removals(source, &rows)?;
-        let rows = surviving_rows(source, &rows, &removals, self.publication)?;
+        let rows = surviving_rows(source, &rows, &removals)?;
         let Some(first) = rows.first() else {
             return Ok(false);
         };
@@ -228,8 +188,8 @@ impl<'a> JudgmentReader<'a> {
             let HistoricalCommit::Present(judged) = historical_commit(source, &row.commit)? else {
                 return Ok(false);
             };
-            if !self.ancestor(source, &judged, self.covered.commit)?
-                || !self.ancestor(source, &judged, merged)?
+            if !source.is_ancestor(&judged, self.covered.commit)?
+                || !source.is_ancestor(&judged, merged)?
             {
                 return Ok(false);
             }
@@ -241,7 +201,7 @@ impl<'a> JudgmentReader<'a> {
                 scope:             policy.scope,
                 family:            policy.family,
             };
-            if !self.matches(source, path, comparison)? {
+            if !self.comparison.matches(source, path, comparison)? {
                 return Ok(false);
             }
             return match target {
@@ -262,39 +222,8 @@ impl<'a> JudgmentReader<'a> {
         Ok(false)
     }
 
-    fn matches(
-        &mut self,
-        source: &mut FindingSource<'_>,
-        path: &str,
-        comparison: JudgmentComparison<'_>,
-    ) -> Result<bool, CoverageError> {
-        let matched = self.comparison.matches(source, path, comparison)?;
-        self.publication.record(|| {
-            Evidence::Compare(
-                comparison.judgment.id,
-                comparison.covered_commit.to_owned(),
-                matched,
-                self.comparison.read_history,
-                self.comparison.read_blobs.clone(),
-            )
-        });
-        Ok(matched)
-    }
-
-    fn ancestor(
-        &mut self,
-        source: &mut FindingSource<'_>,
-        commit: &str,
-        tip: &str,
-    ) -> Result<bool, CoverageError> {
-        let answer = source.is_ancestor(commit, tip)?;
-        self.publication
-            .record(|| Evidence::Ancestor(commit.to_owned(), tip.to_owned(), answer));
-        Ok(answer)
-    }
-
     fn removals(
-        &mut self,
+        &self,
         source: &mut FindingSource<'_>,
         rows: &[Judgment],
     ) -> Result<Vec<String>, CoverageError> {
@@ -303,10 +232,7 @@ impl<'a> JudgmentReader<'a> {
             let HistoricalCommit::Present(commit) = historical_commit(source, &row.commit)? else {
                 return Err(CoverageError::MissingRemovalCommit(row.commit.clone()));
             };
-            let ancestor = source.is_ancestor(&commit, self.covered.commit)?;
-            self.publication
-                .record(|| Evidence::Synced(commit.clone(), ancestor));
-            if ancestor && !commits.contains(&commit) {
+            if source.is_ancestor(&commit, self.covered.commit)? && !commits.contains(&commit) {
                 commits.push(commit);
             }
         }
@@ -318,7 +244,6 @@ fn surviving_rows<'a>(
     source: &mut FindingSource<'_>,
     rows: &'a [Judgment],
     removals: &[String],
-    publication: &mut Publication,
 ) -> Result<Vec<&'a Judgment>, CoverageError> {
     if removals.is_empty() {
         return Ok(rows.iter().collect());
@@ -334,9 +259,7 @@ fn surviving_rows<'a>(
             continue;
         }
         for removal in removals {
-            let ancestor = source.is_ancestor(removal, &commit)?;
-            publication.record(|| Evidence::Ancestor(removal.clone(), commit.clone(), ancestor));
-            if !ancestor {
+            if !source.is_ancestor(removal, &commit)? {
                 continue 'row;
             }
         }
@@ -350,7 +273,6 @@ fn branch_removes(
     branch: &StyleBranch,
     row: &Judgment,
     path: &str,
-    publication: &mut Publication,
 ) -> Result<bool, CoverageError> {
     let StyleBranch::Saved(branch) = branch else {
         return Ok(false);
@@ -359,9 +281,7 @@ fn branch_removes(
         return Ok(false);
     };
     let branch = branch_commit(source, branch)?;
-    let ancestor = source.is_ancestor(&judged, &branch)?;
-    publication.record(|| Evidence::Ancestor(judged.clone(), branch.clone(), ancestor));
-    if !ancestor {
+    if !source.is_ancestor(&judged, &branch)? {
         return Ok(false);
     }
     Ok(source.tip(&branch)?.entry(path).is_none())
