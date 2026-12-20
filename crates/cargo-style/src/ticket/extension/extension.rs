@@ -22,16 +22,18 @@ mod berth;
 mod candidates;
 #[path = "../../coverage/refill.rs"]
 mod cells;
+mod decisions;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
 #[path = "../../coverage/history.rs"]
 mod history;
-mod decisions;
+mod history_lookup;
 mod handoff;
 mod coverage;
 mod judgment;
 #[path = "../../footprint/paths.rs"]
 mod paths;
+mod pins;
 #[path = "../../facts/lines.rs"]
 mod lines;
 #[path = "../../fact_store/refill.rs"]
@@ -84,8 +86,16 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     // SAFETY: The callback owns the connection reference until it returns to SQLite.
     let connection = unsafe { context.get_connection()? };
     if action == "decision" {
-        let result = decisions::read(&connection, &request).map_err(sql_error)?;
+        let result = history_lookup::read(&connection, &request).map_err(sql_error)?;
         return Ok(serde_json::json!({"result": result}).to_string());
+    }
+    if action.starts_with("decide-") {
+        let answer = match decisions::decide(&connection, &action, &request) {
+            Ok(result) => serde_json::json!({"result": result}),
+            Err(WriteError::Refused(reason)) => serde_json::json!({"refused": reason}),
+            Err(error) => return Err(sql_error(error)),
+        };
+        return Ok(answer.to_string());
     }
     if action.starts_with("lookup-") {
         let result = refill::read(&connection, &action, &request).map_err(sql_error)?;
