@@ -236,7 +236,7 @@ impl MechanicalEvidence {
                             explained: true,
                             applied: 1..,
                         },
-                    ) if path.ends_with(".rs") => path,
+                    ) if Path::new(path).extension().is_some_and(|ext| ext == "rs") => path,
                     _ => continue,
                 };
                 let _ = result.insert(path.as_str());

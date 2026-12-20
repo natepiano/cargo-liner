@@ -14,10 +14,10 @@ use super::proofs::RenameRequest;
 use super::proofs::RenameResults;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
+use crate::source_lines;
 use crate::source_lines::LineMapping;
 use crate::source_lines::PatchLineMap;
 use crate::source_lines::SiteLine;
-use crate::source_lines::split_lines;
 use crate::tokenizer;
 
 /// Item 1691 supplies the current assignment, judgments and approved ticket paths.
@@ -334,7 +334,8 @@ fn documentation_line(text: &str, line: usize) -> bool {
         if matches!(
             comment,
             ['/', '/', '/' | '!', ..] | ['/', '*', '*' | '!', ..]
-        ) && line - start < split_lines(&comment.iter().collect::<String>()).count()
+        ) && line - start
+            < source_lines::split_lines(&comment.iter().collect::<String>()).count()
         {
             return true;
         }

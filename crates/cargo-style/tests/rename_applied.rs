@@ -417,7 +417,7 @@ fn gate_uses_the_ledger_rename_proofs_at_the_selected_snapshot() -> TestResult<(
     )?;
     let oracle = read_oracle(root)?;
     let ids: Vec<_> = oracle.companion_admissions.keys().collect();
-    assert!(!ids.is_empty());
+    assert_eq!(ids.len(), 2);
     let request = json!({"operation":"gate_plan","origin":"renames","repo":repo,
         "ledger":root.join("ledger.sqlite"),"policy":root.join("rename_policy.toml"),
         "snapshot":oracle.synced_tip,"ids":ids,"moves":{}});

@@ -26,6 +26,9 @@ use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
 use crate::finding_source::FindingSourceFailure;
+use crate::ledger_read::LedgerReadFailure;
+use crate::rename_admission::AdmissionError;
+use crate::rename_applied::AppliedError;
 
 pub(crate) const SUBCOMMAND: &str = "ticket-work";
 
@@ -47,11 +50,11 @@ enum RequestError {
     #[error("ticket-work takes one JSON request on stdin")]
     Arguments,
     #[error(transparent)]
-    Ledger(#[from] crate::ledger_read::LedgerReadFailure),
+    Ledger(#[from] LedgerReadFailure),
     #[error(transparent)]
-    Applied(#[from] crate::rename_applied::AppliedError),
+    Applied(#[from] AppliedError),
     #[error(transparent)]
-    Admission(#[from] crate::rename_admission::AdmissionError),
+    Admission(#[from] AdmissionError),
     #[error("unknown finding {0}")]
     MissingFinding(String),
     #[error("git status returned an incomplete path record")]
