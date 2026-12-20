@@ -1615,7 +1615,7 @@ mod tests {
                  INSERT INTO schema_version VALUES (52);",
             )?;
 
-            let mut source = FindingSource::open(&repo)?;
+            let source = FindingSource::open(&repo)?;
             let identity = source.read_code_identity(&blob)?;
             assert!(matches!(identity, BlobCodeIdentity::Digest(_)));
             let result = source.read_ledger(&ledger, |source, connection| {

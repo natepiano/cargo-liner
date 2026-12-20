@@ -46,7 +46,7 @@ pub(super) fn ticket(db: &Connection, id: &str) -> Result<Ticket, Box<dyn Error>
         base:     row.get(2)?,
         files:    row.get(3)?,
         ids:      serde_json::from_str(&row.get::<_, String>(4)?)?,
-        revision: LedgerRevision::Revision(row.get(5)?),
+        revision: LedgerRevision::Revision(row.get::<_, i64>(5)?.try_into()?),
     })
 }
 
