@@ -16,6 +16,7 @@ use sha2::Sha256;
 
 pub(crate) use self::identity::judgment_identity;
 use crate::constants::UNCOVERED;
+use crate::coverage::history::same_identity;
 use crate::facts;
 use crate::outside_reads;
 use crate::sites::Catalog;
@@ -250,7 +251,7 @@ impl RuleDefinition {
         let current = self.identity(rule, new)?;
         Ok(matches!((previous, current),
             (JudgmentIdentity::Valid(previous), JudgmentIdentity::Valid(current))
-            if !previous.is_empty() && previous == current))
+            if same_identity(previous, current)))
     }
 
     fn identity(&self, rule: &str, blob: &str) -> Result<&JudgmentIdentity, RuleSnapshotFailure> {

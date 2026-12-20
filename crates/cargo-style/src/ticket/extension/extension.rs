@@ -24,6 +24,9 @@ mod candidates;
 mod cells;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
+#[path = "../../coverage/history.rs"]
+mod history;
+mod decisions;
 mod judgment;
 #[path = "../../footprint/paths.rs"]
 mod paths;
@@ -78,6 +81,10 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let request: String = context.get(1)?;
     // SAFETY: The callback owns the connection reference until it returns to SQLite.
     let connection = unsafe { context.get_connection()? };
+    if action == "decision" {
+        let result = decisions::read(&connection, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
+    }
     if action.starts_with("lookup-") {
         let result = refill::read(&connection, &action, &request).map_err(sql_error)?;
         return Ok(serde_json::json!({"result": result}).to_string());
