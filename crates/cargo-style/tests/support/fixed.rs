@@ -10,7 +10,7 @@ pub(crate) fn command(root: &Path, group: &str) -> io::Result<FixtureCommand> {
     build_config(root)?;
     let mut command = FixtureCommand::new("python3");
     command
-        .args(["-I", "-B"])
+        .args(["-I", "-B", "-S"])
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/fixed.py"))
         .arg(root)
         .arg(group);
