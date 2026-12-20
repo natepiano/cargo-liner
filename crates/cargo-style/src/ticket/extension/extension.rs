@@ -28,6 +28,7 @@ mod footprints;
 mod handoff;
 mod coverage;
 mod judgment;
+mod record;
 #[path = "../../footprint/paths.rs"]
 mod paths;
 mod pins;
