@@ -187,8 +187,8 @@ mod tests {
     /// Lint command arrays parse from TOML and preserve ordering.
     #[test]
     fn lint_commands_parse() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("config.toml");
         std::fs::write(
             &path,
             "[lint]\n\
