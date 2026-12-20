@@ -135,6 +135,8 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
         ) if proposal && (assigned || state == "checkpointed") => {
             for entry in entries {
                 if record_refusal(db, id, now, &entry)? {
+                    // Row versions follow the request order for refusals.
+                    release_finding(db, id, now, &entry.identity)?;
                     released.insert(entry.identity);
                 }
             }
@@ -294,6 +296,18 @@ fn yield_findings(
     Ok(released)
 }
 
+fn release_finding(db: &Connection, id: &str, now: &str, identity: &str) -> Result<(), WriteError> {
+    if db.execute(
+        "UPDATE main.held_findings SET build_ticket='',updated_at=?
+         WHERE finding_id=? AND build_ticket=? AND state IN ('filed','waived')",
+        [now, identity, id],
+    )? != 1
+    {
+        return Err(Refused(format!("{identity}: owner changed")));
+    }
+    Ok(())
+}
+
 fn release_members(
     db: &Connection,
     id: &str,
@@ -302,14 +316,9 @@ fn release_members(
     kept: &mut Vec<Member>,
     released: &BTreeSet<String>,
 ) -> Result<(), WriteError> {
-    for identity in released {
-        if db.execute(
-            "UPDATE main.held_findings SET build_ticket='',updated_at=?
-             WHERE finding_id=? AND build_ticket=? AND state IN ('filed','waived')",
-            [now, identity, id],
-        )? != 1
-        {
-            return Err(Refused(format!("{identity}: owner changed")));
+    if action != "refuse" {
+        for identity in released {
+            release_finding(db, id, now, identity)?;
         }
     }
     let count = kept.len();
