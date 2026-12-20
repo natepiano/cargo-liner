@@ -359,7 +359,7 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 
 **Ruled out:** removing the 5 s setup limit — it guards a hang, not a timing claim.
 
-### Phase 14 — A measure root is ready after its first pass  · status: todo
+### Phase 14 — A measure root is ready after its first pass  · status: done
 
 **Depends on:** Phase 11
 

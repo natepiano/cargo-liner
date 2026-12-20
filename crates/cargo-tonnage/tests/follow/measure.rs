@@ -60,6 +60,91 @@ fn a_rewalk_completes_while_writes_continue_during_the_first_walk() {
 }
 
 #[test]
+fn a_measure_root_becomes_ready_and_stays_ready_under_steady_writes() {
+    support::in_namespace(
+        "measure::a_measure_root_becomes_ready_and_stays_ready_under_steady_writes",
+        ready_under_steady_writes,
+    );
+}
+
+fn ready_under_steady_writes() {
+    let paths = ServicePaths::new();
+    let _mounted = namespace_filesystem(&paths);
+    let tracked = paths.drive.join("busy");
+    fs::create_dir(&tracked).expect("create the tracked folder");
+    let file = File::create(tracked.join("changing")).expect("create the busy file");
+    file.write_all_at(&[1], 0)
+        .expect("allocate the first block");
+    let initial = du(&tracked);
+    settings(
+        &paths,
+        paths.settings(1)[0].1.replace(r#""index""#, r#""measure""#),
+    );
+
+    thread::scope(|scope| {
+        let (stop, done) = mpsc::channel::<()>();
+        let (started, first_write) = mpsc::channel();
+        let busy_file = &file;
+        scope.spawn(move || {
+            let mut byte = 0_u8;
+            busy_file
+                .write_all_at(&[byte], 0)
+                .expect("start steady writes");
+            started.send(()).expect("signal the first write");
+            while done.recv_timeout(Duration::from_millis(2))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                byte ^= 1;
+                busy_file
+                    .write_all_at(&[byte], 0)
+                    .expect("keep the folder busy");
+            }
+        });
+        first_write
+            .recv_timeout(support::RESPONSE_LIMIT)
+            .expect("start steady writes");
+
+        // The 8 ms delay at each getdents64 exit lets the writer thread run during
+        // each completion read.
+        let trace = paths.directory.path().join("busy.trace");
+        let mut service = TonnageProcess::start(&mut support::traced(
+            &paths.command(&["serve"]),
+            &trace,
+            &[
+                "-e",
+                "trace=getdents64",
+                "-e",
+                "inject=getdents64:delay_exit=8ms",
+            ],
+        ));
+        let first = support::within_response_limit("reach ready under steady writes", || {
+            assert!(service.exited().is_none(), "{}", service.stderr());
+            let report = paths.read_sizes()?;
+            let root = drive(&report, 0);
+            assert_ne!(root["state"], "error", "{report}");
+            (root["state"] == "ready").then_some(report)
+        });
+        let ready = drive(&first, 0);
+        assert_eq!(bytes(ready, &tracked), initial);
+        assert!(ready["walked_at"].is_u64(), "{first}");
+
+        file.write_all_at(&[1], initial)
+            .expect("allocate another block");
+        let grown = du(&tracked);
+        assert!(grown > initial);
+        support::within_response_limit("publish the growth while still ready", || {
+            assert!(service.exited().is_none(), "{}", service.stderr());
+            let report = paths.read_sizes()?;
+            let root = drive(&report, 0);
+            assert_eq!(root["state"], "ready", "{report}");
+            assert_eq!(root["walked_at"], ready["walked_at"]);
+            (bytes(root, &tracked) == grown).then_some(())
+        });
+        drop(stop);
+    });
+}
+
+#[test]
 fn a_failed_containment_probe_reports_an_error() {
     support::in_namespace(
         "measure::a_failed_containment_probe_reports_an_error",
