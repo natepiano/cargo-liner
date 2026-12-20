@@ -161,8 +161,8 @@ mod tests {
     /// Saving and reloading preserves an explicit wait.
     #[test]
     fn lint_idle_before_lint_secs_defaults_when_missing_and_round_trips() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("config.toml");
         std::fs::write(&path, "[lint]\nenabled = true\ncache_size = \"1 GiB\"\n").expect("write");
 
         let mut cargo_port_config = CargoPortConfig::builder()
@@ -177,11 +177,11 @@ mod tests {
         cargo_port_config.lint.idle_before_lint_secs = 45;
         let contents = toml::to_string_pretty(&cargo_port_config).expect("serialize");
         std::fs::write(&path, &contents).expect("write");
-        let reloaded = CargoPortConfig::builder()
+        let reloaded_cargo_port_config = CargoPortConfig::builder()
             .file(&path)
             .load()
             .expect("reloaded config");
-        assert_eq!(reloaded.lint.idle_before_lint_secs, 45);
+        assert_eq!(reloaded_cargo_port_config.lint.idle_before_lint_secs, 45);
     }
 
     /// Lint command arrays parse from TOML and preserve ordering.
@@ -227,10 +227,10 @@ mod tests {
     #[test]
     fn resolved_lint_commands_default_to_builtins() {
         let cargo_port_config = CargoPortConfig::default();
-        let commands = cargo_port_config.lint.resolved_commands();
-        assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].name, "clippy");
-        assert!(commands[0].command.contains("cargo clippy"));
+        let lint_command_configs = cargo_port_config.lint.resolved_commands();
+        assert_eq!(lint_command_configs.len(), 1);
+        assert_eq!(lint_command_configs[0].name, "clippy");
+        assert!(lint_command_configs[0].command.contains("cargo clippy"));
     }
 
     #[test]
