@@ -18,7 +18,7 @@ pub(super) enum Checkout {
 }
 
 impl Checkout {
-    fn identity(&self) -> Option<Identity> {
+    const fn identity(&self) -> Option<Identity> {
         match self {
             Self::Missing => None,
             Self::Link(id) | Self::Directory(id) | Self::Other(id) => Some(*id),

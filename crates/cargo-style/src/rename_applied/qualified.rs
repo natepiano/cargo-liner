@@ -63,8 +63,7 @@ pub(crate) fn declaration_sites(
     };
     owner
         .declarations(words, path)
-        .map(|sites| sites.sites)
-        .unwrap_or_default()
+        .map_or_else(|_| Vec::new(), |sites| sites.sites)
 }
 
 impl QualifiedParent<'_> {
