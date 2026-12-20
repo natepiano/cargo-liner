@@ -31,10 +31,10 @@ pub(super) fn rewrite_history_file(path: &Path, kept_indices: &[usize]) -> io::R
     let all_lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
 
     let tmp_path = path.with_extension("jsonl.tmp");
-    let mut out = File::create(&tmp_path)?;
+    let mut output_file = File::create(&tmp_path)?;
     for &index in kept_indices {
         if let Some(line) = all_lines.get(index) {
-            writeln!(out, "{line}")?;
+            writeln!(output_file, "{line}")?;
         }
     }
     std::fs::rename(tmp_path, path)
