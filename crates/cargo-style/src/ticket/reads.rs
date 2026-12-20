@@ -149,8 +149,17 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
         }
-        let proof = FindingRequest::rename_proofs(repo, ledger, ids, policy, commit)?;
-        return Ok(serde_json::to_value(proof)?);
+        let mut source = FindingSource::open(repo)?;
+        return LedgerSnapshot::read_projection(ledger, |db| {
+            let proof = FindingRequest::rename_proofs(
+                &mut source,
+                db,
+                ids.clone(),
+                policy.clone(),
+                commit.clone(),
+            )?;
+            Ok(serde_json::to_value(proof)?)
+        });
     }
     if let Request::FilesNaming {
         commit,
@@ -177,17 +186,17 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
     let reply = match (action, request) {
         ("checkpoint", Request::Reservation(plan)) => plan.read(&tx, repo)?,
         ("checkpoint", Request::Candidates { decision }) => decision.read(&tx, repo)?,
-        ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, ledger, decision)?,
+        ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, decision)?,
         ("checkpoint", Request::RecheckMerged { policy }) => {
-            recheck::merged(&tx, repo, ledger, policy.as_deref())?
+            recheck::merged(&tx, repo, policy.as_deref())?
         },
         ("checkpoint", Request::ShareCheckpoint { ids }) => bulk::share(&tx, ids)?,
         ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
             json!({"revision":LedgerRevision::read(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
         },
-        ("checkpoint", Request::BulkRelease(request)) => request.read(&tx, repo, ledger, false)?,
+        ("checkpoint", Request::BulkRelease(request)) => request.read(&tx, repo, false)?,
         ("checkpoint", Request::TicketRefuse(request)) => {
-            request.release()?.read(&tx, repo, ledger, true)?
+            request.release()?.read(&tx, repo, true)?
         },
         ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
         ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,

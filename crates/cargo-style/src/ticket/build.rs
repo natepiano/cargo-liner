@@ -43,7 +43,6 @@ pub(super) enum Decision {
 pub(super) fn read(
     db: &Connection,
     repo: &Path,
-    ledger: &Path,
     decision: Decision,
 ) -> Result<Value, Box<dyn Error>> {
     let revision = json!(LedgerRevision::read(db)?);
@@ -53,8 +52,8 @@ pub(super) fn read(
             if state(db, &id)? != "built" {
                 let (ticket, checkpoint) = merged(db, &id, false)?;
                 let rows = recheck::proofs(
-                    repo,
-                    ledger,
+                    &mut FindingSource::open(repo)?,
+                    db,
                     policy.as_deref(),
                     &revision,
                     checkpoint,
@@ -76,17 +75,18 @@ pub(super) fn read(
             by,
             policy,
         } => {
+            let mut source = FindingSource::open(repo)?;
             let MergePlan {
                 commit,
                 ids,
                 refusal,
-            } = at_merge(db, repo, &merge, &names)?;
+            } = at_merge(db, &mut source, &merge, &names)?;
             let rows = if ids.is_empty() {
                 Vec::new()
             } else {
                 recheck::proofs(
-                    repo,
-                    ledger,
+                    &mut source,
+                    db,
                     policy.as_deref(),
                     &revision,
                     commit.clone(),
@@ -238,11 +238,10 @@ struct MergePlan {
 
 fn at_merge(
     db: &Connection,
-    repo: &Path,
+    source: &mut FindingSource<'_>,
     merge: &str,
     names: &[String],
 ) -> Result<MergePlan, Box<dyn Error>> {
-    let mut source = FindingSource::open(repo)?;
     let CommitResolution::Resolved(commit) = source.resolve_commit(merge)? else {
         return Err(format!("{merge}: no such commit").into());
     };

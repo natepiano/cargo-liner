@@ -20,6 +20,7 @@ use super::yields;
 use crate::binding::NameChangePolicy;
 use crate::binding::SingleNameChange;
 use crate::finding::FindingRequest;
+use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
 use crate::outside_reads;
 use crate::queue::proposal_header::ProposalHeader;
@@ -122,7 +123,6 @@ impl Release {
         mut self,
         db: &Connection,
         repo: &Path,
-        ledger: &Path,
         keep: bool,
     ) -> Result<Value, Box<dyn Error>> {
         if self
@@ -193,8 +193,8 @@ impl Release {
         };
         if !renames.is_empty() {
             let proof = serde_json::to_value(FindingRequest::rename_proofs(
-                repo,
-                ledger,
+                &mut FindingSource::open(repo)?,
+                db,
                 renames,
                 self.policy,
                 Some("HEAD".into()),

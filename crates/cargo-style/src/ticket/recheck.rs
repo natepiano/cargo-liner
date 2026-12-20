@@ -11,12 +11,12 @@ use serde_json::json;
 use super::bulk;
 use super::reads::LedgerChanged;
 use crate::finding::FindingRequest;
+use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
 
 pub(super) fn merged(
     db: &Connection,
     repo: &Path,
-    ledger: &Path,
     policy: Option<&Path>,
 ) -> Result<Value, Box<dyn Error>> {
     let revision = json!(LedgerRevision::read(db)?);
@@ -31,13 +31,16 @@ pub(super) fn merged(
         batches.entry(row.get(1)?).or_default().push(row.get(0)?);
     }
     let mut evidence = BTreeMap::new();
-    for (commit, ids) in batches {
-        for row in proofs(repo, ledger, policy, &revision, commit, ids)? {
-            let id = row["id"]
-                .as_str()
-                .ok_or("missing finding identity")?
-                .to_owned();
-            evidence.insert(id, row);
+    if !batches.is_empty() {
+        let mut source = FindingSource::open(repo)?;
+        for (commit, ids) in batches {
+            for row in proofs(&mut source, db, policy, &revision, commit, ids)? {
+                let id = row["id"]
+                    .as_str()
+                    .ok_or("missing finding identity")?
+                    .to_owned();
+                evidence.insert(id, row);
+            }
         }
     }
     let mut checks = Vec::new();
@@ -60,16 +63,16 @@ pub(super) fn merged(
 }
 
 pub(super) fn proofs(
-    repo: &Path,
-    ledger: &Path,
+    source: &mut FindingSource<'_>,
+    db: &Connection,
     policy: Option<&Path>,
     revision: &Value,
     commit: String,
     ids: Vec<String>,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
     let reply = serde_json::to_value(FindingRequest::rename_proofs(
-        repo,
-        ledger,
+        source,
+        db,
         ids,
         policy.map(Path::to_owned),
         Some(commit),

@@ -316,22 +316,30 @@ impl LedgerSnapshot<HeldRename, (), FindingSync> {
         target: &RenameProofTarget,
     ) -> Result<Self, LedgerReadFailure> {
         LedgerSnapshot::read_projection(path, |connection| {
-            let synced_tip = match StoredSync::read(connection)? {
-                StoredSync::Present { tip, .. } => FindingSync::Recorded(tip),
-                StoredSync::Absent => FindingSync::NoSync,
-            };
-            let mut tickets =
-                AppliedTickets::new(connection, target.commit(synced_tip.context(target)?));
-            let ledger_revision = LedgerRevision::read(connection)?;
-            let findings = read_findings(connection, ids, |row, id| {
-                read_rename(connection, row, id, &mut tickets)
-            })?;
-            Ok(Self {
-                synced_tip,
-                ledger_revision,
-                findings,
-                beside: (),
-            })
+            Self::read_renames_in(connection, ids, target)
+        })
+    }
+
+    pub(crate) fn read_renames_in(
+        connection: &Connection,
+        ids: &[String],
+        target: &RenameProofTarget,
+    ) -> Result<Self, LedgerReadFailure> {
+        let synced_tip = match StoredSync::read(connection)? {
+            StoredSync::Present { tip, .. } => FindingSync::Recorded(tip),
+            StoredSync::Absent => FindingSync::NoSync,
+        };
+        let mut tickets =
+            AppliedTickets::new(connection, target.commit(synced_tip.context(target)?));
+        let ledger_revision = LedgerRevision::read(connection)?;
+        let findings = read_findings(connection, ids, |row, id| {
+            read_rename(connection, row, id, &mut tickets)
+        })?;
+        Ok(Self {
+            synced_tip,
+            ledger_revision,
+            findings,
+            beside: (),
         })
     }
 }
@@ -550,7 +558,7 @@ fn one_integer(
     table: &'static str,
     column: &'static str,
 ) -> Result<i64, LedgerReadFailure> {
-    let mut statement = connection.prepare(&format!("SELECT {column} FROM {table}"))?;
+    let mut statement = connection.prepare_cached(&format!("SELECT {column} FROM {table}"))?;
     let mut rows = statement.query([])?;
     let Some(row) = rows.next()? else {
         return Err(invalid_row(table, "1", column, &"missing row"));
@@ -579,7 +587,8 @@ pub(crate) fn read_synced_tip(connection: &Connection) -> Result<String, LedgerR
 
 impl StoredSync {
     pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
-        let mut statement = connection.prepare("SELECT tip,style_branch FROM sync WHERE id = 1")?;
+        let mut statement =
+            connection.prepare_cached("SELECT tip,style_branch FROM sync WHERE id = 1")?;
         let mut rows = statement.query([])?;
         let Some(row) = rows.next()? else {
             return Ok(Self::Absent);
@@ -603,7 +612,7 @@ fn read_findings<T>(
     ids: &[String],
     mut read: impl FnMut(&Row<'_>, &str) -> Result<T, LedgerReadFailure>,
 ) -> Result<Vec<FindingLookup<T>>, LedgerReadFailure> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT h.path, h.line, h.text, h.followed_at, h.anchor_commit, h.ticket, \
                 h.rule, h.rule_blob, h.kind, h.before, h.after, h.followed_from, \
                 h.followed_from_line, h.followed_from_commit, h.build_ticket, h.state, h.proposal, \
