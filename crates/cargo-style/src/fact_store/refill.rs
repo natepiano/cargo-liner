@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::cells;
 use super::facts;
+use super::footprints;
 use super::store::WriteError;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
@@ -122,6 +123,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             })?;
             json!(rows.collect::<Result<Vec<_>, _>>()?)
         },
+        name if name.starts_with("lookup-footprint") => return footprints::read(db, name, request),
         _ => return cells::read(db, action, request),
     };
     Ok(answer)
@@ -226,6 +228,7 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), 
                 }
             }
         },
+        "save-footprint" => return footprints::save(db, request),
         _ => return cells::write(db, action, request),
     }
     Ok(())

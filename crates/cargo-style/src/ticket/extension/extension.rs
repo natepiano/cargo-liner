@@ -22,7 +22,11 @@ mod berth;
 mod candidates;
 #[path = "../../coverage/refill.rs"]
 mod cells;
+#[path = "../../footprint/refill.rs"]
+mod footprints;
 mod judgment;
+#[path = "../../footprint/paths.rs"]
+mod paths;
 #[path = "../../facts/lines.rs"]
 mod lines;
 #[path = "../../fact_store/refill.rs"]

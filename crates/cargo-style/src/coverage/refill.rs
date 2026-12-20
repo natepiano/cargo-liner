@@ -15,7 +15,7 @@ use serde_json::json;
 use super::lines;
 use super::store::WriteError;
 
-fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
+pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
     let mut query =
         db.prepare("SELECT source_table,version FROM refill_tables ORDER BY source_table")?;
     Ok(query
@@ -88,34 +88,61 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
 }
 
 #[derive(Deserialize)]
-struct Publication {
-    versions: Vec<(String, i64)>,
-    values:   BTreeMap<String, Value>,
-    edges:    Vec<[String; 3]>,
+pub(super) struct Publication {
+    pub(super) versions: Vec<(String, i64)>,
+    pub(super) values:   BTreeMap<String, Value>,
+    pub(super) edges:    Vec<[String; 3]>,
 }
 
 fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> {
     if versions(db)? != publication.versions {
         return Ok(());
     }
-    let columns = [
-        "consumer_key",
-        "catalog",
-        "rule",
-        "path",
-        "view",
-        "input_identity",
-        "state",
-        "verdict",
-        "dirty_version",
-        "objects",
-        "crate",
-        "family",
-        "tier",
-        "tip_reads",
-    ];
+    replace(db, "refill_cells", publication)
+}
+
+pub(super) fn replace(
+    db: &Connection,
+    table: &str,
+    publication: Publication,
+) -> Result<(), WriteError> {
+    let columns = match table {
+        "refill_cells" => &[
+            "consumer_key",
+            "catalog",
+            "rule",
+            "path",
+            "view",
+            "input_identity",
+            "state",
+            "verdict",
+            "dirty_version",
+            "objects",
+            "crate",
+            "family",
+            "tier",
+            "tip_reads",
+        ][..],
+        "refill_findings" => &[
+            "consumer_key",
+            "catalog",
+            "finding_id",
+            "view",
+            "input_identity",
+            "dirty_version",
+            "result",
+            "objects",
+            "approvals",
+            "crate",
+            "old_name",
+            "new_name",
+            "owner",
+            "footprint",
+        ][..],
+        _ => return Err(WriteError::Refused("unknown refill table".into())),
+    };
     let mut values = Vec::new();
-    for column in columns {
+    for &column in columns {
         values.push(match publication.values.get(column) {
             Some(Value::String(text)) => SqlValue::Text(text.clone()),
             Some(Value::Null) if column == "family" => SqlValue::Null,
@@ -133,7 +160,7 @@ fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> 
     let names = columns.join(",");
     let old = db
         .query_row(
-            &format!("SELECT {names} FROM refill_cells WHERE consumer_key=?"),
+            &format!("SELECT {names} FROM {table} WHERE consumer_key=?"),
             [key],
             |row| {
                 (0..columns.len())
@@ -155,7 +182,7 @@ fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> 
             arguments.push(key);
             db.execute(
                 &format!(
-                    "UPDATE refill_cells SET {} WHERE consumer_key=?",
+                    "UPDATE {table} SET {} WHERE consumer_key=?",
                     changes.join(",")
                 ),
                 params_from_iter(arguments),
@@ -163,16 +190,16 @@ fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> 
         }
     } else {
         db.execute(
-            &format!("INSERT INTO refill_cells ({names}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+            &format!("INSERT INTO {table} ({names}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
             params_from_iter(&values),
         )?;
     }
     let mut query = db.prepare(
         "SELECT source_kind,source_key,source_identity FROM refill_dependencies
-        WHERE consumer_table='refill_cells' AND consumer_key=?",
+        WHERE consumer_table=? AND consumer_key=?",
     )?;
     let stored = query
-        .query_map([key], |row| {
+        .query_map(params![table, key], |row| {
             Ok((
                 (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
                 row.get::<_, String>(2)?,
@@ -188,11 +215,14 @@ fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> 
         .map(|[kind, source, identity]| ((kind.clone(), source.clone()), identity.clone()))
         .collect::<BTreeMap<_, _>>();
     if wanted != stored {
-        db.execute("DELETE FROM refill_dependencies WHERE consumer_table='refill_cells' AND consumer_key=?", [key])?;
+        db.execute(
+            "DELETE FROM refill_dependencies WHERE consumer_table=? AND consumer_key=?",
+            params![table, key],
+        )?;
         for [kind, source, identity] in edges {
             db.execute(
-                "INSERT OR REPLACE INTO refill_dependencies VALUES ('refill_cells',?,?,?,?)",
-                params![key, kind, source, identity],
+                "INSERT OR REPLACE INTO refill_dependencies VALUES (?,?,?,?,?)",
+                params![table, key, kind, source, identity],
             )?;
         }
     }
