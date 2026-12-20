@@ -39,6 +39,28 @@ fn stem(name: &str) -> &str {
 }
 
 impl RuleChange {
+    fn history_edits(&self, old: &str) -> BTreeMap<&str, Value> {
+        let mut history = BTreeMap::new();
+        let id = format!("rust/{old}");
+        for (path, runs) in &self.history {
+            let mut dropped = Vec::new();
+            let mut hits = Vec::new();
+            for (run, units) in runs.iter().enumerate() {
+                if matches!(self.change, Change::Delete) && units.iter().all(|key| key == &id) {
+                    dropped.push(run);
+                }
+                for (unit, key) in units.iter().enumerate() {
+                    if *key == id {
+                        hits.push((run, unit));
+                    }
+                }
+            }
+            if !hits.is_empty() {
+                history.insert(path.as_str(), json!({"units":hits,"runs":dropped}));
+            }
+        }
+        history
+    }
     pub(super) fn plan(&self) -> Value {
         let directory = Path::new(&self.directory);
         let old = if directory.join(&self.name).exists() {
@@ -50,21 +72,7 @@ impl RuleChange {
         let mut links = BTreeMap::new();
         let mut front = BTreeMap::new();
         let mut references = 0;
-        let mut history = BTreeMap::new();
-        let id = format!("rust/{old}");
-        for (path, runs) in &self.history {
-            let mut hits = Vec::new();
-            for (run, units) in runs.iter().enumerate() {
-                for (unit, key) in units.iter().enumerate() {
-                    if *key == id {
-                        hits.push((run, unit));
-                    }
-                }
-            }
-            if !hits.is_empty() {
-                history.insert(path, hits);
-            }
-        }
+        let history = self.history_edits(&old);
         let action = match &self.change {
             Change::Rename(name) => {
                 let new = suffix(name);
