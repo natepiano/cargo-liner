@@ -4,9 +4,10 @@
 mod assignment;
 mod berth;
 mod candidates;
-mod checkpoint;
 #[path = "../../coverage/refill.rs"]
 mod cells;
+mod checkpoint;
+mod coverage;
 #[path = "../create.rs"]
 mod create;
 mod decisions;
@@ -14,16 +15,14 @@ mod decisions;
 mod edits;
 #[path = "../../facts/python_json.rs"]
 mod facts;
+mod findings;
 #[path = "../fold.rs"]
 mod fold;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
+mod handoff;
 #[path = "../held.rs"]
 mod held;
-mod handoff;
-mod coverage;
-mod findings;
-mod record;
 mod judgment;
 #[path = "../../facts/lines.rs"]
 mod lines;
@@ -39,6 +38,7 @@ mod pins;
 mod pipeline;
 #[path = "../publication.rs"]
 mod publication;
+mod record;
 #[path = "../../fact_store/refill.rs"]
 mod refill;
 mod reservation;
@@ -109,8 +109,8 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
         ));
     }
     if action.starts_with("save-") {
-        refill::write(&connection, &action, &request).map_err(sql_error)?;
-        return Ok(r#"{"result":null}"#.into());
+        let result = refill::write(&connection, &action, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
     }
     if action == "drop-candidates" {
         let [idea]: [String; 1] = serde_json::from_str(&request)

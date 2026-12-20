@@ -38,15 +38,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 .optional()?
             ))
         },
-        "lookup-lengths" => {
-            let [texts]: [Vec<String>; 1] = serde_json::from_str(request)?;
-            Ok(json!(
-                texts
-                    .iter()
-                    .map(|text| lines::line_count(&text.chars().collect::<Vec<_>>()))
-                    .collect::<Vec<_>>()
-            ))
-        },
         "lookup-counts" => {
             let (store, blobs): (String, Vec<String>) = serde_json::from_str(request)?;
             let mut query = db.prepare(
@@ -287,7 +278,7 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
     Ok(())
 }
 
-pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), WriteError> {
+pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "save-cell" => {
             let [publication]: [Publication; 1] = serde_json::from_str(request)?;
@@ -314,12 +305,16 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), 
             db.execute(sql, values)?;
         },
         "save-counts" => {
-            let (store, counts): (String, Vec<(String, i64)>) = serde_json::from_str(request)?;
+            let (store, texts): (String, BTreeMap<String, String>) = serde_json::from_str(request)?;
+            let mut counts = BTreeMap::new();
             let mut insert = db.prepare("INSERT OR IGNORE INTO refill_objects
                 (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)")?;
-            for (blob, count) in counts {
+            for (blob, text) in texts {
+                let count = lines::line_count(&text.chars().collect::<Vec<_>>());
                 insert.execute(params![store, blob, count])?;
+                counts.insert(blob, count);
             }
+            return Ok(json!(counts));
         },
         "save-result" => {
             let values: [String; 3] = serde_json::from_str(request)?;
@@ -331,5 +326,5 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), 
         },
         _ => return Err(WriteError::Refused("unknown refill operation".into())),
     }
-    Ok(())
+    Ok(Value::Null)
 }
