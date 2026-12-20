@@ -12,9 +12,7 @@ use super::store::WriteError;
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         name if name.starts_with("decide-staff-") => staff::decide(db, name, request),
-        "decide-rule" | "decide-texts" | "decide-pin" | "decide-body" => {
-            pins::read(db, action, request)
-        },
+        "decide-texts" | "decide-pin" => pins::read(db, action, request),
         "decide-revision" => {
             let [selection]: [bool; 1] = serde_json::from_str(request)?;
             if selection && !db.query_row(
@@ -38,42 +36,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 .map(Value::from)
                 .ok_or_else(|| WriteError::Refused(missing.into()))
         },
-        "decide-version" => {
-            let [derived]: [i64; 1] = serde_json::from_str(request)?;
-            let version: i64 = db.query_row("PRAGMA data_version", [], |row| row.get(0))?;
-            let changes: i64 = db.query_row("SELECT total_changes()", [], |row| row.get(0))?;
-            Ok(json!([version, changes - derived, !db.is_autocommit()]))
-        },
-        "decide-transaction" => {
-            let [publishing, immediate, effect]: [bool; 3] = serde_json::from_str(request)?;
-            Ok(json!(if publishing {
-                "savepoint"
-            } else if effect {
-                "outside"
-            } else if immediate {
-                "immediate"
-            } else {
-                "deferred"
-            }))
-        },
-        "decide-git-error" => {
-            let (depth, context, mut operations, detail): (usize, String, Vec<String>, String) =
-                serde_json::from_str(request)?;
-            if depth > 1 {
-                operations.insert(0, context);
-                return Ok(json!(operations));
-            }
-            let names: Vec<_> = operations
-                .iter()
-                .map(|name| name.rsplit(' ').next().unwrap_or_default())
-                .collect();
-            let nested = if names.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", names.join(", "))
-            };
-            Err(WriteError::Refused(format!("{context}{nested}: {detail}")))
-        },
+
         "decide-sync" => {
             let (tip, branch, ensure): (String, Option<String>, bool) =
                 serde_json::from_str(request)?;
@@ -95,18 +58,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             }
             Ok(json!(normalized))
         },
-        "decide-split" => {
-            let (remaining, limit, minutes): (f64, f64, String) = serde_json::from_str(request)?;
-            if remaining <= 0.0 {
-                return Err(WriteError::Refused(format!(
-                    "time limit of {minutes} min reached"
-                )));
-            }
-            Ok(json!([
-                (1000.0 * remaining.min(limit)).trunc(),
-                remaining <= limit
-            ]))
-        },
+
         _ => Err(WriteError::Refused("unknown ledger decision".into())),
     }
 }

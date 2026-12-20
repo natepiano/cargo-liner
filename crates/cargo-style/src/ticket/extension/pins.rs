@@ -11,25 +11,6 @@ use super::store::WriteError;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
-        "decide-rule" => {
-            let (rule, tier, partial, component): (String, String, bool, bool) =
-                serde_json::from_str(request)?;
-            let base = if component {
-                rule.strip_suffix("#uncovered").unwrap_or(&rule)
-            } else {
-                &rule
-            };
-            if tier.is_empty() {
-                return Err(WriteError::Refused(format!("unknown rule {base}")));
-            }
-            if tier == "unclassified" {
-                return Err(WriteError::Refused(format!("unclassified rule {base}")));
-            }
-            if base != rule && (tier != "B" || !partial) {
-                return Err(WriteError::Refused(format!("unknown rule {rule}")));
-            }
-            Ok(json!(base != rule))
-        },
         "decide-texts" => {
             let (ticket, rules, pins): (String, Vec<String>, BTreeMap<String, String>) =
                 serde_json::from_str(request)?;
@@ -78,21 +59,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let blob = if supplied.is_empty() { pin } else { &supplied };
             Ok(json!([blob, pin, blob != pin]))
         },
-        "decide-body" => {
-            let (ticket, rule, pin, same, current): (String, String, String, bool, bool) =
-                serde_json::from_str(request)?;
-            if !same {
-                return Err(WriteError::Refused(format!(
-                    "{ticket}: rule blob for {rule} differs from ticket pin {pin}"
-                )));
-            }
-            if !current {
-                return Err(WriteError::Refused(format!(
-                    "{ticket}: rule body changed for {rule}; ordinary refill must judge it again"
-                )));
-            }
-            Ok(Value::Null)
-        },
+
         _ => Err(WriteError::Refused("unknown pin operation".into())),
     }
 }

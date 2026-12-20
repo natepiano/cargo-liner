@@ -1,6 +1,7 @@
 //! Replace ledger keys after the caller publishes the corresponding file references.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::params;
@@ -85,7 +86,7 @@ fn references(db: &Connection) -> Result<Value, WriteError> {
     let mut seen = rows
         .iter()
         .map(|(name, _)| name.clone())
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
     for table in ["sync_waits", "rule_candidates"] {
         let mut query = db.prepare(&format!("SELECT DISTINCT unit FROM {table}"))?;
         for name in query.query_map([], |row| row.get::<_, String>(0))? {
@@ -175,15 +176,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 format!("{reference}: staff ticket ownership is unavailable")
             ]))
         },
-        "decide-staff-check" => {
-            let [before, after]: [Value; 2] = serde_json::from_str(input)?;
-            if before != after {
-                return Err(WriteError::Refused(
-                    "staff ownership changed; rerun the migration".into(),
-                ));
-            }
-            Ok(Value::Null)
-        },
+
         "decide-staff-current" => {
             let [before]: [Vec<(String, String)>; 1] = serde_json::from_str(input)?;
             if before != tickets(db)? {
@@ -193,37 +186,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             }
             Ok(Value::Null)
         },
-        "decide-staff-location" => {
-            let (name, machine, local, error): (
-                String,
-                Option<String>,
-                Option<String>,
-                Option<String>,
-            ) = serde_json::from_str(input)?;
-            if let Some(host) = machine
-                && Some(&host) != local.as_ref()
-            {
-                return Err(WriteError::Refused(format!(
-                    "{name}: migrate references on {host}"
-                )));
-            }
-            if let Some(detail) = error {
-                return Err(WriteError::Refused(format!(
-                    "{name}: migration references unavailable: {detail}"
-                )));
-            }
-            Ok(Value::Null)
-        },
-        "decide-staff-target" => {
-            let (target, renamed, exists, same): (String, bool, bool, bool) =
-                serde_json::from_str(input)?;
-            if renamed && exists && !same {
-                return Err(WriteError::Refused(format!(
-                    "{target}: migration target has different content"
-                )));
-            }
-            Ok(json!(!same))
-        },
+
         _ => Err(WriteError::Refused("unknown staff decision".into())),
     }
 }
