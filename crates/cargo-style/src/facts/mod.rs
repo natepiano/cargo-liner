@@ -15,7 +15,7 @@ use serde_json::Error;
 use sha2::Digest;
 use sha2::Sha256;
 
-use self::lines::line_count;
+pub(crate) use self::lines::line_count;
 pub(crate) use self::python_json::python_ascii_json;
 pub(crate) use self::python_json::spaced_python_json;
 use crate::constants::MODULE_SITES_FACT;

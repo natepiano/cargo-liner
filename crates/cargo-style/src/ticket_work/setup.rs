@@ -5,6 +5,7 @@ use std::io;
 use std::io::Read;
 use std::io::Write as _;
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -17,6 +18,8 @@ use super::lint_supervision::Supervision;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
 use crate::coverage::TicketCoverage;
+use crate::facts::line_count;
+use crate::git_objects;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::tip_view;
@@ -30,6 +33,7 @@ enum Setup {
     LintSupervision(Supervision),
     LintRecords(Verification),
     TicketCoverage(Box<TicketCoverage>),
+    LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
     Validate {
@@ -191,6 +195,46 @@ pub(super) fn serve(input: impl Read) -> Result<(), RequestError> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+pub(super) struct LineCounts {
+    repo:   PathBuf,
+    blobs:  Vec<String>,
+    cached: Vec<String>,
+}
+
+impl LineCounts {
+    /// Confirm each object in one Git batch. Decode only the blobs without a stored count.
+    pub(super) fn read(&self) -> Value {
+        let Self {
+            repo,
+            blobs,
+            cached,
+        } = self;
+        let output = match git_objects::blob_batch(repo, blobs) {
+            Ok(output) => output,
+            Err(error) => return json!({"status":-1,"stderr":error.to_string()}),
+        };
+        if !output.status.success() {
+            return json!({"status":output.status.code().unwrap_or(-1),"stderr":String::from_utf8_lossy(&output.stderr)});
+        }
+        let mut remaining = output.stdout.as_slice();
+        let mut counts = BTreeMap::new();
+        for id in blobs {
+            let Ok(Some(bytes)) = git_objects::next_blob(&mut remaining, id) else {
+                return json!({"status":0,"stderr":format!("{id}: invalid Git blob response")});
+            };
+            if cached.binary_search(id).is_ok() {
+                continue;
+            }
+            let Ok(text) = str::from_utf8(bytes) else {
+                return json!({"invalid_utf8":bytes});
+            };
+            counts.insert(id, line_count(&text.chars().collect::<Vec<_>>()));
+        }
+        json!({"counts":counts})
+    }
+}
+
 impl Setup {
     fn decide(self) -> Result<Value, String> {
         match self {
@@ -200,6 +244,7 @@ impl Setup {
             Self::LintSupervision(input) => input.decide(),
             Self::LintRecords(input) => Ok(input.result()),
             Self::TicketCoverage(input) => Ok(input.read()),
+            Self::LineCounts(input) => Ok(input.read()),
             Self::RuleCatalog(input) => Ok(input.read()),
             Self::RuleEvaluation(input) => Ok(input.evaluate()),
             Self::Validate { check } => check.validate(),

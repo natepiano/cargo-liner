@@ -90,28 +90,44 @@ pub(crate) fn recorded_status(command: &mut Command) -> io::Result<ExitStatus> {
 }
 
 pub(crate) fn blob(repo: &Path, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
+    let name = id.to_string();
+    let reply = contents(blob_batch(repo, std::slice::from_ref(&name))?)?;
+    let mut remaining = reply.as_slice();
+    let result = next_blob(&mut remaining, &name)?;
+    if !remaining.is_empty() {
+        return Err(io::Error::other("unexpected trailing git cat-file data"));
+    }
+    Ok(result.map(<[u8]>::to_vec))
+}
+
+pub(crate) fn blob_batch(repo: &Path, ids: &[String]) -> io::Result<Output> {
     let mut input = tempfile::tempfile()?;
-    writeln!(input, "{id}")?;
+    for id in ids {
+        writeln!(input, "{id}")?;
+    }
     input.rewind()?;
-    let reply = contents(output(
-        command(repo).args(["cat-file", "--batch"]).stdin(input),
-    )?)?;
+    output(command(repo).args(["cat-file", "--batch"]).stdin(input))
+}
+
+pub(crate) fn next_blob<'a>(reply: &mut &'a [u8], id: &str) -> io::Result<Option<&'a [u8]>> {
     let mut lines = reply.splitn(2, |&byte| byte == b'\n');
     let header = std::str::from_utf8(lines.next().unwrap_or_default()).map_err(io::Error::other)?;
     let mut fields = header.split(' ');
     let reported = fields.next();
     let kind = fields.next();
     let size = fields.next();
-    if reported == Some(id.to_string().as_str()) && fields.next().is_none() {
+    if reported == Some(id) && fields.next().is_none() {
         if kind == Some("missing") && size.is_none() {
+            *reply = lines.next().unwrap_or_default();
             return Ok(None);
         }
         if kind == Some("blob")
             && let Some(size) = size.and_then(|size| size.parse::<usize>().ok())
-            && let Some(bytes) = lines.next().and_then(|line| line.strip_suffix(b"\n"))
-            && bytes.len() == size
+            && let Some((bytes, rest)) = lines.next().and_then(|line| line.split_at_checked(size))
+            && let Some(tail) = rest.strip_prefix(b"\n")
         {
-            return Ok(Some(bytes.to_vec()));
+            *reply = tail;
+            return Ok(Some(bytes));
         }
     }
     Err(io::Error::other(format!(
