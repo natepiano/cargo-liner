@@ -533,3 +533,36 @@ fn verification_excludes_imported_work_and_keeps_reverted_paths() -> TestResult<
     assert_eq!(without_peer["steps"][4]["stage"], "lint");
     Ok(())
 }
+
+#[test]
+fn coverage_maps_only_unchanged_documentation_lines() -> TestResult<()> {
+    let repository = fixture_tempdir("cargo-style-gate-doc-");
+    let repo = repository.path();
+    git(repo, &["init", "--quiet"])?;
+    git(repo, &["config", "user.name", "Fixture"])?;
+    git(repo, &["config", "user.email", "fixture@example.invalid"])?;
+    let original = "//! crate\n/** text\n  interior\n*/\nconst S: &str = \"/// value\";\n/// old\n";
+    fs::write(repo.join("lib.rs"), original)?;
+    git(repo, &["add", "."])?;
+    git(repo, &["commit", "-qm", "Record documentation"])?;
+    let anchor = git(repo, &["rev-parse", "HEAD"])?;
+    fs::write(
+        repo.join("lib.rs"),
+        format!("// header\n{}", original.replace("old", "new")),
+    )?;
+    git(repo, &["commit", "-qam", "Edit documentation"])?;
+    let base = git(repo, &["rev-parse", "HEAD"])?;
+    let documentation: Vec<_> = [1, 3, 5, 6]
+        .map(|line| json!({"commit":anchor,"path":"lib.rs","line":line}))
+        .into();
+    let plan = ticket_work(
+        &json!({"operation":"gate_plan","origin":"coverage","repo":repo,
+        "recorded_base":base,"style_branch":"","source_base":"","unjudged":[],"documentation":documentation}),
+    )?;
+    assert_eq!(
+        plan["sites"],
+        json!([{"path":"lib.rs","line":2,"text":"//! crate"},
+        {"path":"lib.rs","line":4,"text":"  interior"}])
+    );
+    Ok(())
+}

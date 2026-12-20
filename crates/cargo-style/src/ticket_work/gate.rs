@@ -9,6 +9,12 @@ use serde::Serialize;
 
 use super::RequestError;
 use crate::finding_source;
+use crate::finding_source::FindingSource;
+use crate::source_lines::LineMapping;
+use crate::source_lines::PatchLineMap;
+use crate::source_lines::SiteLine;
+use crate::source_lines::split_lines;
+use crate::tokenizer;
 
 /// Item 1691 supplies the current assignment, judgments and approved ticket paths.
 #[derive(Deserialize)]
@@ -20,6 +26,8 @@ pub(super) enum GateInput {
         style_branch:  String,
         source_base:   String,
         unjudged:      Vec<(String, String)>,
+        #[serde(default)]
+        documentation: Vec<ApprovedAnchor>,
     },
     Proposal {
         repo:       PathBuf,
@@ -34,9 +42,16 @@ pub(super) enum GateInput {
 #[derive(Debug, Serialize)]
 #[serde(tag = "next", rename_all = "snake_case")]
 pub(super) enum GatePlan {
-    Review { messages: Vec<String> },
-    CheckFootprint { base: String },
-    CheckRenames { changed: BTreeSet<String> },
+    Review {
+        messages: Vec<String>,
+    },
+    CheckFootprint {
+        base:  String,
+        sites: Vec<DocumentationSite>,
+    },
+    CheckRenames {
+        changed: BTreeSet<String>,
+    },
 }
 
 impl GateInput {
@@ -48,6 +63,7 @@ impl GateInput {
                 style_branch,
                 source_base,
                 unjudged,
+                documentation,
             } => {
                 if !unjudged.is_empty() {
                     let messages = unjudged
@@ -61,7 +77,8 @@ impl GateInput {
                 } else {
                     source_base.clone()
                 };
-                Ok(GatePlan::CheckFootprint { base })
+                let sites = documentation_sites(repo, &base, documentation)?;
+                Ok(GatePlan::CheckFootprint { base, sites })
             },
             Self::Proposal {
                 repo,
@@ -195,6 +212,104 @@ fn coverage_base(repo: &Path, recorded: &str, branch: &str) -> Result<String, Re
     }
     let _ = finding_source::successful("merge-base", ancestry)?;
     Ok(base.to_owned())
+}
+
+/// The ticket owner checks the filed decision, ticket cells and build ownership.
+#[derive(Deserialize)]
+pub(super) struct ApprovedAnchor {
+    commit: String,
+    path:   String,
+    line:   usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct DocumentationSite {
+    path: String,
+    line: usize,
+    text: String,
+}
+
+fn documentation_sites(
+    repo: &Path,
+    base: &str,
+    anchors: &[ApprovedAnchor],
+) -> Result<Vec<DocumentationSite>, RequestError> {
+    if anchors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut source = FindingSource::open(repo)?;
+    let mut sites = Vec::new();
+    for ApprovedAnchor { commit, path, line } in anchors {
+        let Some(old) = source.blob(commit, path)?.map(str::to_owned) else {
+            continue;
+        };
+        let Some(current) = source.blob(base, path)?.map(str::to_owned) else {
+            continue;
+        };
+        let diff = finding_source::git(
+            repo,
+            "diff",
+            &[
+                "--no-ext-diff",
+                "--no-textconv",
+                "--unified=0",
+                commit,
+                base,
+                "--",
+                path,
+            ],
+        )?;
+        let patch = finding_source::successful("diff", diff)?;
+        let LineMapping::Mapped(mapped) =
+            PatchLineMap::from(finding_source::git_text("diff", &patch)?).at(*line)
+        else {
+            continue;
+        };
+        let SiteLine::Text(original) = source.line(&old, *line)? else {
+            continue;
+        };
+        let original = original.to_owned();
+        let SiteLine::Text(text) = source.line(&current, mapped)? else {
+            continue;
+        };
+        if original != text {
+            continue;
+        }
+        let text = text.trim_end_matches(['\r', '\n']).to_owned();
+        if documentation_line(source.text(&current)?, mapped) {
+            sites.push(DocumentationSite {
+                path: path.clone(),
+                line: mapped,
+                text,
+            });
+        }
+    }
+    Ok(sites)
+}
+
+fn documentation_line(text: &str, line: usize) -> bool {
+    let chars: Vec<_> = text.chars().collect();
+    let mut start = 1;
+    let mut offset = 0;
+    for span in tokenizer::read_with_comments(&chars).comments {
+        start += chars[offset..span.start]
+            .iter()
+            .filter(|&&c| c == '\n')
+            .count();
+        offset = span.start;
+        if start > line {
+            break;
+        }
+        let comment = &chars[span.start..span.end];
+        if matches!(
+            comment,
+            ['/', '/', '/' | '!', ..] | ['/', '*', '*' | '!', ..]
+        ) && line - start < split_lines(&comment.iter().collect::<String>()).count()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
