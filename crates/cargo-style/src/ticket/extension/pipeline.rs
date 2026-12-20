@@ -5,7 +5,7 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use serde_json::json;
 
-use super::checkpoint;
+use super::checkpoint::Request;
 use super::peers;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
@@ -21,7 +21,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 (String, String),
             ) = serde_json::from_str(request)?;
             if target == "checkpointed" {
-                return checkpoint::Request::Arrived(id, commit, [run, phase]).read(db);
+                return Request::Arrived(id, commit, [run, phase]).read(db);
             }
             let (state, assigned): (String, String) = db.query_row(
                 "SELECT state,branch FROM tickets WHERE id=?",
