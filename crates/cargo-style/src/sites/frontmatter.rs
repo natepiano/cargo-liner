@@ -167,6 +167,33 @@ fn scalar(raw: &str) -> Result<String, String> {
     Ok(plain.to_owned())
 }
 
+// The JSON decoder reports bytes. Rule diagnostics count characters from the opening quote.
+fn quote_error(raw: &str, error: &serde_json::Error) -> String {
+    let mut chars = raw.chars().enumerate();
+    while let Some((index, ch)) = chars.next() {
+        let (reason, position) = match ch {
+            '\\' => match chars.next() {
+                Some((offset, 'u')) => {
+                    if chars
+                        .by_ref()
+                        .take(4)
+                        .all(|(_, digit)| digit.is_ascii_hexdigit())
+                    {
+                        continue;
+                    }
+                    (r"Invalid \uXXXX escape", offset)
+                },
+                Some((_, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't')) => continue,
+                _ => (r"Invalid \escape", index),
+            },
+            '\0'..='\x1f' => ("Invalid control character at", index),
+            _ => continue,
+        };
+        return format!("{reason}: line 1 column {} (char {position})", position + 1);
+    }
+    error.to_string()
+}
+
 fn quoted(raw: &str, quote: char) -> Result<(String, &str), String> {
     let mut characters = raw.char_indices().skip(1).peekable();
     while let Some((index, character)) = characters.next() {
@@ -179,7 +206,8 @@ fn quoted(raw: &str, quote: char) -> Result<(String, &str), String> {
             }
             let end = index + 1;
             let value = if quote == '"' {
-                serde_json::from_str(&raw[..end]).map_err(|error| error.to_string())?
+                serde_json::from_str(&raw[..end])
+                    .map_err(|error| quote_error(&raw[..end], &error))?
             } else {
                 raw[1..index].replace("''", "'")
             };
