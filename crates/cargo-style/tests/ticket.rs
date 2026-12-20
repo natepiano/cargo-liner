@@ -158,7 +158,18 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
 fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
     let root = fixture_tempdir("ticket-host-");
     let database = root.path().join("ledger.sqlite");
-    Connection::open(&database)?.execute_batch(SCHEMA)?;
+    {
+        let ledger = Connection::open(&database)?;
+        ledger.execute_batch(SCHEMA)?;
+        ledger.execute_batch(
+            "CREATE TABLE rule_candidates(ticket,unit,path,line,idea,created_at,
+                PRIMARY KEY(ticket,path,line,idea));
+             CREATE TABLE listed_rules(rule,rule_blob,tip,PRIMARY KEY(rule,rule_blob,tip));
+             CREATE TABLE listed_sites(rule,rule_blob,tip,path,line,text,
+                PRIMARY KEY(rule,rule_blob,tip,path,line,text),
+                FOREIGN KEY(rule,rule_blob,tip) REFERENCES listed_rules ON DELETE CASCADE);",
+        )?;
+    }
     let mut build = FixtureCommand::new(env!("CARGO"));
     build
         .current_dir(env!("CARGO_MANIFEST_DIR"))
