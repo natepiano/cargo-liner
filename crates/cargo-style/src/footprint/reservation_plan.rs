@@ -17,6 +17,7 @@ use super::ReservedMove;
 use super::ReservedPath;
 use super::TicketReservation;
 use super::paths;
+use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SearchFiles;
 use crate::finding_source::TreeBlobs;
@@ -336,7 +337,19 @@ impl TicketReservation {
             self.paths
                 .push(ReservedPath(path?, ReservationRole::RecordedNeed));
         }
-        let base = if base.is_empty() { "HEAD" } else { base };
+        if destinations.is_empty() {
+            return Ok(());
+        }
+        let head;
+        let base = if base.is_empty() {
+            let CommitResolution::Resolved(commit) = source.resolve_commit("HEAD")? else {
+                return Err("cannot resolve HEAD for reservation destinations".into());
+            };
+            head = commit.clone();
+            head.as_str()
+        } else {
+            base
+        };
         for path in destinations {
             let prefix = format!("{}/", path.trim_end_matches('/'));
             let exists = source.blob(base, &path)?.is_some()

@@ -444,6 +444,21 @@ fn reservation_moves_and_needs_share_one_search() -> TestResult<()> {
 }
 
 #[test]
+fn reservation_uses_head_before_the_ticket_has_a_base() -> TestResult<()> {
+    let dir = fixture_tempdir("unrecorded-");
+    let repo = dir.path();
+    let _db = reservation_setup(repo)?;
+    fs::write(repo.join("src/first.rs"), "fn first() {}")?;
+    let tip = commit(repo, "mod first;")?;
+    let request =
+        |base: &str| json!({"operation":"reservation","id":"1","change":"plan","trees":[base,[]]});
+    let current = successful(&read(repo, &request(""))?)?;
+    let recorded = successful(&read(repo, &request(&tip))?)?;
+    assert_eq!(current["plan"]["paths"], recorded["plan"]["paths"]);
+    Ok(())
+}
+
+#[test]
 fn reservation_refuses_invalid_plans() -> TestResult<()> {
     let dir = fixture_tempdir("invalid-");
     let repo = dir.path();
