@@ -258,3 +258,8 @@ impl From<DeclarationText> for DeclarationFile {
         }
     }
 }
+
+#[cfg(test)]
+impl From<&str> for DeclarationFile {
+    fn from(source: &str) -> Self { Self::read(source) }
+}
