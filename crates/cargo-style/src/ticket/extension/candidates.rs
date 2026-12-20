@@ -1,5 +1,6 @@
 //! Save proposed rules, listed sites and workspace lint results.
 
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use rusqlite::Connection;
@@ -48,8 +49,8 @@ struct Lint {
     tool:        String,
     config:      String,
     passed:      bool,
-    diagnostics: std::collections::BTreeMap<String, i64>,
-    pins:        std::collections::BTreeMap<String, String>,
+    diagnostics: BTreeMap<String, i64>,
+    pins:        BTreeMap<String, String>,
 }
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
