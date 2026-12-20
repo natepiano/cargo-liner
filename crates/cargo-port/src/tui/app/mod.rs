@@ -9616,12 +9616,10 @@ mod tests {
 
         #[test]
         fn clean_confirm_popup_shows_resolved_out_of_tree_target_dir() {
-            let tmp = tempfile::tempdir().expect("create test tempdir");
-            let project_dir = tmp.path().join("demo");
-            std::fs::create_dir_all(&project_dir).expect("create test directory");
+            let project_dir = PathBuf::from("/projects/demo");
             let mut app = make_app(&[test_support::make_package("demo", &project_dir)]);
 
-            let custom_target = tmp.path().join("out-of-tree-target");
+            let custom_target = PathBuf::from("/projects/out-of-tree-target");
             app.scan
                 .metadata_store_handle()
                 .lock()
@@ -9916,15 +9914,9 @@ mod tests {
 
         #[test]
         fn clean_confirm_popup_lists_affected_siblings_on_shared_target() {
-            let tmp = tempfile::tempdir().expect("create test tempdir");
-            let primary_dir = tmp.path().join("main");
-            let sibling_dir = tmp.path().join("feat");
-            let target_dir = tmp.path().join("shared-target");
-            for dir in [&primary_dir, &sibling_dir] {
-                std::fs::create_dir_all(dir).expect("create test directory");
-            }
-            std::fs::create_dir_all(&target_dir).expect("create test directory");
-
+            let primary_dir = PathBuf::from("/projects/main");
+            let sibling_dir = PathBuf::from("/projects/feat");
+            let target_dir = PathBuf::from("/projects/shared-target");
             let mut app = make_app(&[
                 test_support::make_package("main", &primary_dir),
                 test_support::make_package("feat", &sibling_dir),
@@ -9954,9 +9946,7 @@ mod tests {
 
         #[test]
         fn clean_confirm_popup_falls_back_to_in_tree_target_without_metadata() {
-            let tmp = tempfile::tempdir().expect("create test tempdir");
-            let project_dir = tmp.path().join("demo");
-            std::fs::create_dir_all(&project_dir).expect("create test directory");
+            let project_dir = PathBuf::from("/projects/demo");
             let mut app = make_app(&[test_support::make_package("demo", &project_dir)]);
 
             app.open_ready_confirmation_for_test(ConfirmAction::Clean(AbsolutePath::from(
@@ -9978,14 +9968,9 @@ mod tests {
             // confirm popup with every checkout listed — the UX regression
             // was that the WorktreeGroup arm was stubbed out so the popup
             // never appeared at all.
-            let tmp = tempfile::tempdir().expect("create test tempdir");
-            let primary = tmp.path().join("main");
-            let linked_a = tmp.path().join("feat-a");
-            let linked_b = tmp.path().join("feat-b");
-            for dir in [&primary, &linked_a, &linked_b] {
-                std::fs::create_dir_all(dir).expect("create test directory");
-            }
-
+            let primary = PathBuf::from("/projects/main");
+            let linked_a = PathBuf::from("/projects/feat-a");
+            let linked_b = PathBuf::from("/projects/feat-b");
             let mut app = make_app(&[]);
             app.open_ready_confirmation_for_test(ConfirmAction::CleanGroup {
                 primary: AbsolutePath::from(primary.clone()),

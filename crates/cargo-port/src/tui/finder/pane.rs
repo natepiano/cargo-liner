@@ -555,9 +555,7 @@ mod tests {
 
     #[test]
     fn finder_matches_meet_contrast_in_each_registered_theme() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("match-project");
-        let mut app = finder_app(AbsolutePath::from(path));
+        let mut app = finder_app(AbsolutePath::from("/projects/match-project"));
         let mut failures = Vec::new();
         for variant in crate::themes::builtins() {
             let _theme = test_support::ThemeOverride::install(variant.theme);
