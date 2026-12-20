@@ -38,6 +38,7 @@ use crate::ledger_read::LedgerSnapshot;
 use crate::next::TicketFollow;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
+use crate::stage_times;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -137,7 +138,7 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
         }
-        return follow.read(repo, ledger);
+        return stage_times::record(|| follow.read(repo, ledger));
     }
     if let Request::RenameProofs {
         ids,

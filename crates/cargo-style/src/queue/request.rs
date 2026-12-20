@@ -170,7 +170,7 @@ impl UnitRequest {
             },
         };
         let catalog = Catalog::read(&self.repo)?;
-        let mut source = FindingSource::open(&self.repo)?;
+        let source = FindingSource::open(&self.repo)?;
         let result = source.read_ledger(&self.ledger, |source, connection| {
             let tip = ledger_read::read_synced_tip(connection)?;
             self.observe(connection, source, &state, board, &catalog, &tip)

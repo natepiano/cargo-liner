@@ -719,7 +719,7 @@ impl<'a> FindingSource<'a> {
     /// Store cell summaries after a consistent ledger read. Code identities survive a failed
     /// read because they depend only on the blobs.
     pub(crate) fn read_ledger<R, E: From<LedgerReadFailure>>(
-        &mut self,
+        mut self,
         ledger: &Path,
         mut read: impl FnMut(&mut Self, &Connection) -> Result<R, E>,
     ) -> Result<R, E> {
@@ -729,14 +729,14 @@ impl<'a> FindingSource<'a> {
                 if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
                     *rows = PendingMemos::default();
                 }
-                read(self, connection)
+                read(&mut self, connection)
             })
         });
         let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
         let store_history = result.is_ok() && self.can_memo_history();
         let store_cells = store_history && !self.pending_cells.is_empty();
-        let store_memos =
-            store_history && matches!(follow_memos, FollowMemoWrites::Collecting { .. });
+        let store_memos = store_history
+            && matches!(&follow_memos, FollowMemoWrites::Collecting { rows, .. } if !rows.is_empty());
         if store_cells || store_memos || !self.pending_code.is_empty() {
             stage_times::during!(Stage::Cache, || {
                 let mut writer = self.blob_reader.writable_fact_cache();
@@ -755,10 +755,8 @@ impl<'a> FindingSource<'a> {
                 }
                 writer.store_code_identities(&std::mem::take(&mut self.pending_code));
                 writer.finish();
-                self.fact_cache = self.blob_reader.existing_fact_cache();
             });
         }
-        self.pending_cells.clear();
         result
     }
 

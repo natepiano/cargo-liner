@@ -55,7 +55,7 @@ impl TicketCoverage {
 
     fn evaluate(&self) -> Result<Value, CoverageError> {
         let native = Catalog::read_at(&self.global_root, Some(&self.checkout))?;
-        let mut source = FindingSource::open(&self.repo)?;
+        let source = FindingSource::open(&self.repo)?;
         source.read_ledger(&self.ledger, |source, connection| {
             let synced = ledger_read::read_synced_tip(connection)?;
             let pins =
