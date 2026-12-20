@@ -5,6 +5,8 @@ mod edits;
 #[cfg(test)]
 mod local_tests;
 mod location;
+#[cfg(test)]
+mod proof_tests;
 mod visibility;
 
 use std::collections::BTreeMap;

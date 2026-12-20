@@ -1,0 +1,339 @@
+//! Compare local edits with the recorded declaration.
+
+use std::error::Error;
+
+use super::ComparedSource;
+use super::ComparisonSource;
+use super::edits;
+use super::edits::EditProof;
+use super::local_tests;
+use crate::binding::pairs::RenamePairs;
+use crate::binding::patterns::PatternKind;
+use crate::binding::scan::BindingScan;
+use crate::rename_admission::BindingRename;
+use crate::rename_admission::OwnedRename;
+
+type TestResult<T> = Result<T, Box<dyn Error>>;
+
+fn compare(source: &str, edited: &str, line: usize, expected: &str) -> TestResult<()> {
+    let text = source.lines().nth(line - 1).ok_or("missing source line")?;
+    let rename = BindingRename {
+        line,
+        text,
+        old: "old",
+        new: "fresh",
+    };
+    let renames = std::slice::from_ref(&rename);
+    let results = edits::compare(
+        &ComparedSource::from(ComparisonSource::Text(source.to_owned())),
+        &ComparedSource::from(ComparisonSource::Text(edited.to_owned())),
+        renames,
+        &RenamePairs::from(renames),
+    );
+    let actual = match results
+        .get(&OwnedRename::from(&rename))
+        .ok_or("missing proof")?
+    {
+        Ok(EditProof::Applied(_)) => "applied",
+        Ok(EditProof::Unchanged) => "unchanged",
+        Ok(EditProof::InlineModule { .. }) => "module",
+        Err(_) => "refused",
+    };
+    assert_eq!(actual, expected, "{source} => {edited}");
+    Ok(())
+}
+
+#[test]
+fn ambiguous_locations_have_no_scope() -> TestResult<()> {
+    for (source, line, text) in [
+        (
+            "fn f() {\n    let old = input;\n} fn g() {\n    let old = input;\n}\n",
+            3,
+            "let old = input;",
+        ),
+        (
+            "fn f() {\n    let (old, old) = input;\n}\n",
+            2,
+            "    let (old, old) = input;",
+        ),
+    ] {
+        let rename = BindingRename {
+            line,
+            text,
+            old: "old",
+            new: "fresh",
+        };
+        let scan = BindingScan::read(source.to_owned())?;
+        assert!(scan.locate(&rename).is_err());
+        let renames = std::slice::from_ref(&rename);
+        let results = edits::compare(
+            &ComparedSource::Present(Ok(Box::new(scan))),
+            &ComparedSource::from(ComparisonSource::Text(source.replace("old", "fresh"))),
+            renames,
+            &RenamePairs::from(renames),
+        );
+        assert!(matches!(
+            results.get(&OwnedRename::from(&rename)),
+            Some(Err(_))
+        ));
+    }
+    Ok(())
+}
+#[test]
+fn items_and_types_prevent_a_local_proof() -> TestResult<()> {
+    for (header, body) in [
+        (
+            "type old = u8; type wide = u16;",
+            "let value: old = 0; consume(old);",
+        ),
+        ("struct old;", "consume(old);"),
+        ("fn old() {}", "consume(old);"),
+        ("use provider::old;", "consume(old);"),
+        ("use provider::{old as another};", "consume(old);"),
+        ("enum Kind { Item(old) }", "consume(old);"),
+        ("#[derive(old)] struct Kind;", "consume(old);"),
+        ("fn outer<old>() {}", "consume(old);"),
+        ("", "let value: external::old = input; consume(old);"),
+        ("", "let value = input as old; consume(old);"),
+    ] {
+        let source = format!("{header} fn f() {{\n let old = 1;\n {body}\n}}\n");
+        let edited = source
+            .replace("let old = 1", "let fresh = 1")
+            .replace(body, &body.replace("old", "fresh"));
+        compare(&source, &edited, 2, "refused")?;
+    }
+    Ok(())
+}
+#[test]
+fn iterator_blocks_hide_the_loop_body() -> TestResult<()> {
+    for iterator in [
+        "if true { [1] } else { [2] }",
+        "match x { _ => [1] }",
+        "{ [1] }",
+        "Items { value: 1 }",
+    ] {
+        let source =
+            format!("fn f() {{ let old = 99;\n for old in {iterator} {{ consume(old); }}\n}}\n");
+        compare(
+            &source,
+            &source.replace("for old", "for fresh"),
+            2,
+            "refused",
+        )?;
+    }
+    Ok(())
+}
+#[test]
+fn format_macros_require_known_origins() -> TestResult<()> {
+    for (header, call) in [
+        (
+            "macro_rules! println { ($text:literal) => { $text }; }",
+            "println",
+        ),
+        ("fn r#macro_rules() {}", "println"),
+        ("use provider::println;", "println"),
+        ("use provider::{println};", "println"),
+        ("", "provider::println"),
+    ] {
+        let source =
+            format!("{header} fn f() {{\n let old = 1;\n let text = {call}!(\"{{old}}\");\n}}\n");
+        compare(&source, &source.replace("old", "fresh"), 2, "refused")?;
+    }
+    Ok(())
+}
+#[test]
+fn standard_names_do_not_prove_macro_origins() -> TestResult<()> {
+    for header in [
+        "macro_rules! vec { ($x:ident) => { stringify!($x) }; }",
+        "#[r#macro_use] mod provider;",
+        "macro vec($x:ident) { stringify!($x) }",
+        "use provider::vec;",
+        "use provider::{custom as vec};",
+        "#[macro_use] extern crate provider;",
+        "use provider::*;",
+    ] {
+        let source = format!("{header}\nfn f() {{\n let old = 1;\n (vec!(old), old)\n}}\n");
+        compare(&source, &source.replace("old", "fresh"), 3, "refused")?;
+    }
+    Ok(())
+}
+#[test]
+fn format_arguments_keep_escaped_braces() -> TestResult<()> {
+    for expression in [
+        concat!("println!(\"{{old}} {", "old:?}\")"),
+        "format!(r#\"{old}\"#)",
+        "write!(out, \"{old}\")",
+        "writeln!(out, \"{old}\")",
+        "assert!(ok, \"{old}\")",
+        "debug_assert!(ok, \"{old}\")",
+        "assert_eq!(a, b, \"{old}\")",
+        "debug_assert_ne!(a, b, \"{old}\")",
+    ] {
+        let source = format!("fn f() {{\n    let old = input;\n    {expression};\n}}\n");
+        let edited = source
+            .replace("let old", "let fresh")
+            .replace("{old:", "{fresh:")
+            .replace("\"{old}", "\"{fresh}");
+        compare(&source, &edited, 2, "applied")?;
+    }
+    Ok(())
+}
+#[test]
+fn ordinary_strings_cannot_explain_an_edit() -> TestResult<()> {
+    for expression in [
+        "consume(\"{old}\")",
+        "vec![\"{old}\"]",
+        "write!(\"{old}\", \"text\")",
+        "assert!(\"{old}\")",
+        "assert_eq!(\"{old}\", b)",
+        "format!(\"{}\", \"{old}\")",
+    ] {
+        let source = format!("fn f() {{\n    let old = input;\n    {expression};\n}}\n");
+        compare(&source, &source.replace("old", "fresh"), 2, "refused")?;
+    }
+    Ok(())
+}
+#[test]
+fn nested_bindings_keep_the_old_name() -> TestResult<()> {
+    for inner in [
+        "let callback = |old| consume(old);",
+        "for old in input { consume(old); }",
+        "match input { Some(old) => consume(old), _ => (), };",
+        "fn inner(old: T) { consume(old); }",
+    ] {
+        let source =
+            format!("fn f() {{\n    let old = input;\n    {inner}\n    consume(old);\n}}\n");
+        let edited = source
+            .replace("let old = input", "let fresh = input")
+            .replace("\n    consume(old)", "\n    consume(fresh)");
+        compare(&source, &edited, 2, "applied")?;
+    }
+    Ok(())
+}
+#[test]
+fn unexplained_edits_prevent_a_binding_proof() -> TestResult<()> {
+    for (tail, changed) in [
+        (
+            "Foo { old: value }; consume(old);",
+            "Foo { fresh: value }; consume(fresh);",
+        ),
+        ("old.old();", "fresh.fresh();"),
+        ("old + Module::old;", "fresh + Module::fresh;"),
+        ("custom!(old);", "custom!(fresh);"),
+        ("stringify!(old);", "stringify!(fresh);"),
+        ("concat!(old);", "concat!(fresh);"),
+        (
+            "macro_rules! local { () => { old } }",
+            "macro_rules! local { () => { fresh } }",
+        ),
+        (
+            "let fresh = input; consume(old);",
+            "let fresh = input; consume(fresh);",
+        ),
+        (
+            "consume(old); consume(old);",
+            "consume(fresh); consume(old);",
+        ),
+        ("Foo { old };", "Foo { fresh };"),
+        (
+            "println!(\"{fresh}\"); consume(old);",
+            "println!(\"{fresh}\"); consume(fresh);",
+        ),
+    ] {
+        let source = format!("fn f() {{\n    let old = input;\n    {tail}\n}}\n");
+        let edited = source
+            .replace("let old", "let fresh")
+            .replace(tail, changed);
+        compare(&source, &edited, 2, "refused")?;
+    }
+    Ok(())
+}
+#[test]
+fn macro_visibility_depends_on_the_call() -> TestResult<()> {
+    for (source, expected) in [
+        (
+            "use provider::vec; fn elsewhere() { vec![1]; }\nfn f() {\n let old = 1;\n (vec![1], old)\n}\n",
+            "refused",
+        ),
+        (
+            "use provider::Vec;\nfn f() {\n let old = 1;\n (vec![old], old)\n}\n",
+            "applied",
+        ),
+        (
+            "macro_rules! vec { ($x:ident) => { stringify!($x) }; }\nfn f() {\n let old = 1;\n old\n}\n",
+            "applied",
+        ),
+    ] {
+        compare(source, &source.replace("old", "fresh"), 3, expected)?;
+    }
+    let width = concat!(
+        "fn f() {\n    let old = input;\n    println!(\"{",
+        "old:old$}\");\n}\n"
+    );
+    compare(
+        width,
+        &width
+            .replace("let old", "let fresh")
+            .replace("{old:", "{fresh:"),
+        2,
+        "refused",
+    )
+}
+
+#[test]
+fn condition_patterns_require_an_unambiguous_body() -> TestResult<()> {
+    for keyword in ["if", "while"] {
+        for value in ["make::<{1+1}>()", "(make::<{1+1}>())", "({ make() })"] {
+            let source = format!(
+                "fn f() {{ let old = 99;\n {keyword} let Some(old) = {value} {{ return old; }}\n}}\n"
+            );
+            let rename = BindingRename {
+                line: 2,
+                text: source.lines().nth(1).ok_or("missing pattern")?,
+                old:  "old",
+                new:  "fresh",
+            };
+            assert!(BindingScan::read(source.clone())?.locate(&rename).is_err());
+            let edited = source.replace("Some(old)", "Some(fresh)");
+            compare(&source, &edited, 2, "refused")?;
+            compare(
+                &source,
+                &edited.replace("return old", "return fresh"),
+                2,
+                "refused",
+            )?;
+        }
+    }
+    let source = "fn f() { let old = 99;\n let Some(old) = make::<{1+1}>() else { return; };\n consume(old);\n}\n";
+    compare(
+        source,
+        &source
+            .replace("Some(old)", "Some(fresh)")
+            .replace("consume(old)", "consume(fresh)"),
+        2,
+        "refused",
+    )?;
+    let plain = "fn f() {\n let Some(old) = input else { return; };\n consume(old);\n}\n";
+    compare(plain, &plain.replace("old", "fresh"), 2, "applied")
+}
+
+#[test]
+fn a_shadowing_initializer_uses_the_outer_name() -> TestResult<()> {
+    let source = "fn f() {\n    let old = input;\n    consume(old);\n    let old = wrap(old);\n    consume(old);\n}\n";
+    let outer = source
+        .replace("let old = input", "let fresh = input")
+        .replacen("consume(old)", "consume(fresh)", 1)
+        .replace("wrap(old)", "wrap(fresh)");
+    compare(source, &outer, 2, "applied")?;
+    local_tests::check(
+        source,
+        &outer.replace("let old = wrap", "let fresh = wrap"),
+        PatternKind::Let,
+        false,
+    )?;
+    let inner = source.replace(
+        "let old = wrap(old);\n    consume(old)",
+        "let fresh = wrap(old);\n    consume(fresh)",
+    );
+    compare(source, &inner, 4, "applied")
+}

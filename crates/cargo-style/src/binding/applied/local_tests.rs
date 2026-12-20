@@ -27,7 +27,12 @@ fn local(source: &str) -> TestResult<BindingRename<'_>> {
     })
 }
 
-fn check(source: &str, edited: &str, kind: PatternKind, explained: bool) -> TestResult<()> {
+pub(super) fn check(
+    source: &str,
+    edited: &str,
+    kind: PatternKind,
+    explained: bool,
+) -> TestResult<()> {
     let rename = local(source)?;
     let renames = std::slice::from_ref(&rename);
     let pairs = RenamePairs::from(renames);
