@@ -5,6 +5,7 @@ use std::collections::btree_map::Entry;
 use std::path::Path;
 
 use serde::Serialize;
+use serde_json::Error;
 
 use crate::source_lines;
 
@@ -168,7 +169,7 @@ fn scalar(raw: &str) -> Result<String, String> {
 }
 
 // The JSON decoder reports bytes. Rule diagnostics count characters from the opening quote.
-fn quote_error(raw: &str, error: &serde_json::Error) -> String {
+fn quote_error(raw: &str, error: &Error) -> String {
     let mut chars = raw.chars().enumerate();
     while let Some((index, ch)) = chars.next() {
         let (reason, position) = match ch {
