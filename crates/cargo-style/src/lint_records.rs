@@ -9,7 +9,10 @@ use std::process::ExitCode;
 use std::rc::Rc;
 
 use regex::Regex;
+use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 
 use crate::constants::CHECKOUT_FLAG;
 use crate::coverage;
@@ -54,6 +57,66 @@ struct LintRecord {
 struct LintInputs {
     config_hash: String,
     rule_blobs:  BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub(crate) enum Verification {
+    Output {
+        output:   String,
+        checkout: String,
+    },
+    Workspace {
+        output:    String,
+        checkout:  String,
+        repo:      PathBuf,
+        tip:       String,
+        rewritten: bool,
+        status:    i32,
+    },
+}
+
+impl Verification {
+    pub(crate) fn result(self) -> Value {
+        self.prepare()
+            .unwrap_or_else(|error| json!({"error":error.to_string()}))
+    }
+
+    fn prepare(self) -> Result<Value, LintRecordsFailure> {
+        match self {
+            Self::Output { output, checkout } => {
+                Ok(json!({"records":read_records(&output,&checkout)?}))
+            },
+            Self::Workspace {
+                output,
+                checkout,
+                repo,
+                tip,
+                rewritten,
+                status,
+            } => {
+                let mut records = read_records(&output, &checkout)?;
+                let target = TargetRequest {
+                    repo,
+                    revision: tip,
+                    rewritten,
+                }
+                .prepare(&mut records)?;
+                let failed = status != 0
+                    || records
+                        .iter()
+                        .any(|record| !record.passed || !record.diagnostics.is_empty());
+                let notice = if rewritten {
+                    "style_sync: lint rewrote the checked tree; no successful coverage recorded"
+                } else {
+                    ""
+                };
+                Ok(
+                    json!({"target":target,"records":records,"status":u8::from(failed),"notice":notice}),
+                )
+            },
+        }
+    }
 }
 
 struct TargetRequest {
