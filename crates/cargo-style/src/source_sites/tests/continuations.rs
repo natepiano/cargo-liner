@@ -84,3 +84,27 @@ fn binding_at_struct_pattern_continues() -> TestResult<()> {
         "match resolution { resolved @ ImportResolution::Resolved { .. } => consume(resolved), _ => () };",
     )
 }
+
+#[test]
+fn struct_fields_have_field_boundaries() -> TestResult<()> {
+    assert_continuation("struct CachedRepoData { pub repo: Repo, pub(crate) data: Data, }")
+}
+
+#[test]
+fn shorthand_fields_have_field_boundaries() -> TestResult<()> {
+    assert_continuation("let data = CachedRepoData { repo: owner_repo.clone(), data, ..previous };")
+}
+
+#[test]
+fn variant_fields_and_shorthand_patterns_have_field_boundaries() -> TestResult<()> {
+    assert_continuation(
+        "match value { Event::Ready { repo, data } => { consume(data); }, Event::Waiting => wait(), };",
+    )
+}
+
+#[test]
+fn generic_and_closure_commas_do_not_start_statements() -> TestResult<()> {
+    assert_continuation(
+        "let f = |a: A, mut b: B| { consume(a, &mut b); }; let x = Map::<A, dyn Trait>::new();",
+    )
+}

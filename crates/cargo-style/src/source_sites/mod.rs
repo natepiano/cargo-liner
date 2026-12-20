@@ -285,6 +285,7 @@ fn unique_line<'a>(lines: impl Iterator<Item = &'a str>, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     mod continuations;
+    mod function_pointers;
 
     use super::SourceSites;
     use crate::enclosing_items::UnreadableItems;
