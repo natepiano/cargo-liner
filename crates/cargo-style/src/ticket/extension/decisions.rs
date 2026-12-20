@@ -18,6 +18,7 @@ use super::history::Evidence;
 use super::history::Verdict;
 use super::pins;
 use super::pipeline;
+use super::publication;
 use super::reservation;
 use super::staff;
 use super::store::WriteError;
@@ -27,6 +28,38 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         name if name.starts_with("decide-claim-") => berth::decide(db, name, request),
         name if name.starts_with("decide-pipeline-") => pipeline::read(db, name, request),
         name if name.starts_with("decide-reservation-") => reservation::read(db, name, request),
+        "decide-restore" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            publication::restorable(db, &id)?;
+            Ok(Value::Null)
+        },
+        "decide-style-branch" => {
+            let branch: Option<String> = db
+                .query_row("SELECT style_branch FROM main.sync WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(json!(branch.unwrap_or_default()))
+        },
+        "decide-merge-pending" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            let mut query = db.prepare("SELECT finding_id,kind FROM main.held_findings WHERE build_ticket=? AND state='filed' ORDER BY finding_id")?;
+            let pending = query
+                .query_map([id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!(pending))
+        },
+        "decide-summary" => {
+            let summary: (i64, i64, Option<String>, String, String) = db.query_row(
+                "SELECT (SELECT COUNT(DISTINCT proposal) FROM main.held_findings WHERE state='filed'),
+                 pending.total, pending.oldest, sync.synced_at, sync.tip
+                 FROM main.sync CROSS JOIN (SELECT COUNT(*) AS total, MIN(created_at) AS oldest
+                     FROM main.handoffs WHERE state!='merged') AS pending WHERE sync.id=1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
+                .optional()?.ok_or_else(|| WriteError::Refused("no synced tip; run set-tip first".to_owned()))?;
+            Ok(json!(summary))
+        },
         "decide-fold-members" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
             Ok(json!(fold::members(db, Some(&id))?))
