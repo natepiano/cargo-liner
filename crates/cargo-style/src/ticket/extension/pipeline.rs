@@ -5,6 +5,7 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use serde_json::json;
 
+use super::checkpoint;
 use super::peers;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
@@ -19,27 +20,23 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 String,
                 (String, String),
             ) = serde_json::from_str(request)?;
-            let (state,assigned,checkpoint,session,held):(String,String,String,String,String)=db.query_row(
-                "SELECT state,branch,checkpoint,reservation_session_dir,reservation_phase FROM tickets WHERE id=?",
-                [&id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))?;
+            if target == "checkpointed" {
+                return checkpoint::Request::Arrived(id, commit, [run, phase]).read(db);
+            }
+            let (state, assigned): (String, String) = db.query_row(
+                "SELECT state,branch FROM tickets WHERE id=?",
+                [&id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
             if state == target {
                 if target == "assigned" && assigned != branch {
                     return Err(Refused(format!("{id}: assigned to branch {assigned}")));
-                }
-                if target == "checkpointed" {
-                    let same = run.is_empty() || (session == run && held == phase);
-                    if !same && !session.is_empty() {
-                        return Err(Refused(format!(
-                            "{id}: checkpointed holding the reservation of phase {held} in {session}"
-                        )));
-                    }
-                    return Ok(json!(same && checkpoint == commit));
                 }
                 return Ok(json!(true));
             }
             if !matches!(
                 (state.as_str(), target.as_str()),
-                ("queued", "assigned") | ("assigned", "checkpointed") | ("checkpointed", "merged")
+                ("queued", "assigned") | ("checkpointed", "merged")
             ) && (target != "dropped" || state == "merged")
             {
                 return Err(Refused(format!(
