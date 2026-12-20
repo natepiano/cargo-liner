@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use rusqlite::Connection;
+use serde::Serialize;
 
 use super::reply::Ticket;
 use super::reply::TicketKind;
@@ -136,7 +137,7 @@ impl RankedWork {
 }
 
 /// The proposal reader needs all open families and each family's highest blocker.
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 pub(crate) struct ProposalRanks {
     ledger_revision: LedgerRevision,
     families:        HashMap<String, Vec<Family>>,

@@ -233,7 +233,10 @@ pub(super) struct SiteReport {
 impl ProposalSites {
     pub(super) fn read(&self) -> Result<SiteReport, LedgerReadFailure> {
         LedgerSnapshot::read_projection(&self.ledger, |connection| {
-            let mut statement = connection.prepare("SELECT finding_id,state,path,line,before,after FROM held_findings WHERE proposal=? ORDER BY created_at,finding_id")?;
+            let mut statement = connection.prepare(
+                "SELECT finding_id,state,path,line,before,after FROM held_findings
+                 WHERE proposal=? ORDER BY created_at,finding_id",
+            )?;
             let mut rows = statement.query([&self.issue])?;
             let mut sites = Vec::new();
             while let Some(row) = rows.next()? {

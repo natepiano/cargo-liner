@@ -38,6 +38,7 @@ mod outside_bindings;
 mod outside_mapping;
 mod outside_reads;
 mod outside_rename;
+mod proposal_withdrawal;
 mod queue;
 mod relocation_ledger;
 mod rename_admission;
@@ -88,6 +89,7 @@ enum ReaderCommand {
     Facts,
     Finding(IntoIter<OsString>),
     Next(IntoIter<OsString>),
+    ProposalWithdrawal(IntoIter<OsString>),
     Queue(IntoIter<OsString>),
     Sites(IntoIter<OsString>),
     Ticket(IntoIter<OsString>),
@@ -113,6 +115,9 @@ impl From<Vec<OsString>> for ReaderCommand {
                 Self::Finding(arguments)
             },
             Some(argument) if argument == OsStr::new(next::SUBCOMMAND) => Self::Next(arguments),
+            Some(argument) if argument == OsStr::new(proposal_withdrawal::SUBCOMMAND) => {
+                Self::ProposalWithdrawal(arguments)
+            },
             Some(argument) if argument == OsStr::new(queue::SUBCOMMAND) => Self::Queue(arguments),
             Some(argument) if argument == OsStr::new(SITES_SUBCOMMAND) => Self::Sites(arguments),
             Some(argument) if argument == OsStr::new(ticket::SUBCOMMAND) => Self::Ticket(arguments),
@@ -132,6 +137,7 @@ fn main() -> ExitCode {
     match ReaderCommand::from(std::env::args_os().skip(1).collect::<Vec<_>>()) {
         ReaderCommand::Coverage(arguments) => return coverage::run(arguments),
         ReaderCommand::Next(arguments) => return stage_times::record(|| next::run(arguments)),
+        ReaderCommand::ProposalWithdrawal(arguments) => return proposal_withdrawal::run(arguments),
         ReaderCommand::Queue(arguments) => return queue::run(arguments),
         ReaderCommand::Ticket(arguments) => return ticket::run(arguments),
         ReaderCommand::TicketWork(arguments) => return ticket_work::run(arguments),
