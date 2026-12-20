@@ -34,6 +34,7 @@ use rusqlite::Error;
 use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
+use store::WriteError;
 
 /// SQLite calls this entry point when the adapter loads the extension.
 ///
@@ -83,7 +84,7 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
         _ => store::write(&connection, &action, &request),
     }
     .map_err(|error| match error {
-        store::WriteError::Database(source) => source,
+        WriteError::Database(source) => source,
         other => Error::UserFunctionError(Box::new(other)),
     })?;
     serde_json::to_string(&reply).map_err(|error| Error::UserFunctionError(Box::new(error)))
