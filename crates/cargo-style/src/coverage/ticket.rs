@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
@@ -17,10 +18,17 @@ use super::CrateFilter;
 use super::ReplyDetail;
 use super::RuleFilter;
 use super::RuleInputs;
+use super::comparison::InputComparison;
+use super::comparison::JudgmentComparison;
+use super::ledger::Verdict;
+use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read;
 use crate::ledger_read::LedgerRevision;
+use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
+use crate::site_ledger::InputScope;
 use crate::sites::Catalog;
 use crate::sites::Rule;
 
@@ -36,6 +44,9 @@ pub(crate) struct TicketCoverage {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    Decline {
+        cells: Vec<DeclineCell>,
+    },
     Coverage {
         rule:   Option<String>,
         member: Option<String>,
@@ -47,10 +58,36 @@ enum Selection {
     },
 }
 
+#[derive(Deserialize)]
+struct DeclineCell {
+    rule:    String,
+    path:    String,
+    scope:   InputScope,
+    members: Vec<String>,
+    shared:  bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Outcome {
+    Missing,
+    Changed,
+    Held,
+    Waived,
+}
+
 impl TicketCoverage {
     pub(crate) fn read(&self) -> Value {
-        self.evaluate()
-            .unwrap_or_else(|error| json!({"error":error.to_string()}))
+        self.evaluate().unwrap_or_else(|error| match &error {
+            CoverageError::Source(FindingSourceFailure::GitExit {
+                command,
+                status,
+                detail,
+            }) if matches!(self.selection, Selection::Decline { .. }) => {
+                json!({"git_failure":[command,status.code().unwrap_or(-1),detail]})
+            },
+            _ => json!({"error":error.to_string()}),
+        })
     }
 
     fn evaluate(&self) -> Result<Value, CoverageError> {
@@ -58,10 +95,32 @@ impl TicketCoverage {
         let mut source = FindingSource::open(&self.repo)?;
         source.read_ledger(&self.ledger, |source, connection| {
             let synced = ledger_read::read_synced_tip(connection)?;
-            let pins =
-                RuleSnapshot::from_catalog(&native, &ledger_read::historical_pins(connection)?);
+            let mut history = ledger_read::historical_pins(connection)?;
+            if let Selection::Decline { cells } = &self.selection {
+                for cell in cells {
+                    history
+                        .entry(rule_snapshot::base_rule(&cell.rule).to_owned())
+                        .or_default()
+                        .extend(cell.members.iter().cloned());
+                }
+            }
+            let pins = RuleSnapshot::from_catalog(&native, &history);
             let revision = LedgerRevision::read(connection)?;
             let result = match &self.selection {
+                Selection::Decline { cells } => {
+                    let mut ledger = CoverageLedger::read(connection, &synced)?;
+                    let mut comparison = InputComparison::default();
+                    let mut decisions = Vec::new();
+                    for cell in cells {
+                        decisions.push(cell.outcome(
+                            &mut ledger,
+                            source,
+                            &pins,
+                            &mut comparison,
+                        )?);
+                    }
+                    json!({"decisions":decisions})
+                },
                 Selection::Coverage {
                     rule,
                     member,
@@ -118,6 +177,61 @@ impl TicketCoverage {
             };
             Ok(json!({"ledger_revision":revision,"result":result,
                 "rules":native.rules().map(Rule::catalog_entry).collect::<Vec<_>>()}))
+        })
+    }
+}
+
+impl DeclineCell {
+    fn outcome(
+        &self,
+        ledger: &mut CoverageLedger<'_>,
+        source: &mut FindingSource<'_>,
+        pins: &RuleSnapshot,
+        comparison: &mut InputComparison,
+    ) -> Result<Outcome, CoverageError> {
+        let rows = ledger.judgments(&self.rule, &self.path)?;
+        let Some(judgment) = rows.iter().find(|row| row.verdict == Verdict::Held) else {
+            return Ok(Outcome::Missing);
+        };
+        let commit = &ledger.sync.commit;
+        let tip = source.tip(commit)?;
+        let family = pins.current_family(&self.rule, &judgment.pin)?;
+        let input = JudgmentComparison {
+            judgment,
+            historical_commit: &judgment.commit,
+            covered_commit: commit,
+            tip: &tip,
+            scope: self.scope,
+            family,
+        };
+        match comparison.matches(source, &self.path, input) {
+            Ok(true) => {},
+            Err(CoverageError::Source(error)) => {
+                if matches!(
+                    source.resolve_commit(&judgment.commit)?,
+                    CommitResolution::Unresolved
+                ) {
+                    return Ok(Outcome::Changed);
+                }
+                return Err(error.into());
+            },
+            Ok(false) | Err(_) => return Ok(Outcome::Changed),
+        }
+        if !source.is_ancestor(&judgment.commit, commit)?
+            || rows[0].id != judgment.id
+            || !pins.current_text_matches(&self.rule, &judgment.pin)?
+        {
+            return Ok(Outcome::Changed);
+        }
+        for pin in &self.members {
+            if !pins.current_text_matches(&self.rule, pin)? {
+                return Ok(Outcome::Changed);
+            }
+        }
+        Ok(if self.shared {
+            Outcome::Held
+        } else {
+            Outcome::Waived
         })
     }
 }
