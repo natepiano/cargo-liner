@@ -4,6 +4,7 @@
 mod assignment;
 mod berth;
 mod candidates;
+mod checkpoint;
 #[path = "../../coverage/refill.rs"]
 mod cells;
 #[path = "../create.rs"]

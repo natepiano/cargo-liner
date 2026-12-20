@@ -1,0 +1,102 @@
+//! Select checkpoint evidence on the connection that holds the ticket lock.
+
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::Value;
+use serde_json::json;
+
+use super::store::WriteError;
+use super::store::WriteError::Refused;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Request {
+    Arrived(String, String, [String; 2]),
+    Missing(String),
+    Latest(String),
+    Removals(Vec<[String; 2]>),
+    Bindings(Vec<String>),
+}
+
+impl Request {
+    pub(super) fn read(self, db: &Connection) -> Result<Value, WriteError> {
+        match self {
+            Self::Arrived(id, commit, reservation) => {
+                let (state, checkpoint, held) = db.query_row(
+                    "SELECT state,checkpoint,reservation_session_dir,reservation_phase FROM tickets WHERE id=?",
+                    [&id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,[row.get::<_,String>(2)?,row.get::<_,String>(3)?])))?;
+                match state.as_str() {
+                    "assigned" => Ok(json!(false)),
+                    "checkpointed" if reservation[0].is_empty() => Ok(json!(checkpoint == commit)),
+                    "checkpointed" if !held[0].is_empty() && held != reservation => {
+                        Err(Refused(format!(
+                            "{id}: checkpointed holding the reservation of phase {} in {}",
+                            held[1], held[0]
+                        )))
+                    },
+                    "checkpointed" => Ok(json!(checkpoint == commit && held == reservation)),
+                    _ => Err(Refused(format!(
+                        "{id}: cannot become checkpointed from {state}"
+                    ))),
+                }
+            },
+            Self::Missing(id) => rows(
+                db,
+                r#"
+                WITH ticket AS (SELECT * FROM tickets WHERE id=?1 AND kind!='proposal'),
+                owned(rule,path) AS (
+                    SELECT c.value->>0,c.value->>1 FROM ticket t,json_each(t.cells) c
+                    UNION
+                    SELECT r.value,p.value FROM ticket t,
+                    json_each(CASE WHEN kind='listed' THEN json_array(t.rule) ELSE t.rules END) r,
+                    json_each(CASE WHEN kind='structure' THEN json_array(t.crate) ELSE t.files END) p
+                    WHERE json_array_length(t.cells)=0
+                )
+                SELECT json_array(o.rule,o.path,count(j.id) FILTER(WHERE j.ticket=?1),
+                                  count(j.id) FILTER(WHERE j.verdict='removed'))
+                FROM owned o LEFT JOIN active_judgments j ON j.rule=o.rule AND j.path=o.path
+                WHERE NOT EXISTS(SELECT 1 FROM ticket_yields y WHERE y.ticket=?1 AND y.path=o.path)
+                GROUP BY o.rule,o.path HAVING count(j.id) FILTER(WHERE j.ticket=?1)=0
+                    OR count(j.id) FILTER(WHERE j.verdict='removed')>0
+                ORDER BY o.rule,o.path"#,
+                &id,
+            ),
+            Self::Latest(id) => rows(
+                db,
+                r#"
+                SELECT json_array(j.id,j.rule,j.path,j."commit",j.verdict,j.declared_scope,j.read_files)
+                FROM active_judgments j WHERE j.ticket=? AND j.id=(
+                    SELECT id FROM active_judgments WHERE ticket=j.ticket AND rule=j.rule AND path=j.path
+                    ORDER BY recorded_at DESC,id DESC LIMIT 1) ORDER BY j.id"#,
+                &id,
+            ),
+            Self::Removals(cells) => rows(
+                db,
+                r#"
+                SELECT json_array(id,ticket,rule,path,"commit") FROM active_judgments
+                WHERE verdict='removed' AND (rule,path) IN
+                    (SELECT value->>0,value->>1 FROM json_each(?))"#,
+                &serde_json::to_string(&cells)?,
+            ),
+            Self::Bindings(paths) => rows(
+                db,
+                r#"
+                SELECT json_array(j.path,j.id,j.rule,j.rule_blob,j.input_fingerprint,j."commit",j.verdict,
+                                  j.input_scope,j.declared_scope,j.read_files,j.ticket)
+                FROM active_judgments j WHERE j.path IN (SELECT value FROM json_each(?)) AND j.id=(
+                    SELECT id FROM active_judgments WHERE rule=j.rule AND path=j.path
+                    ORDER BY recorded_at DESC,id DESC LIMIT 1) ORDER BY j.id"#,
+                &serde_json::to_string(&paths)?,
+            ),
+        }
+    }
+}
+
+fn rows(db: &Connection, sql: &str, key: &str) -> Result<Value, WriteError> {
+    let mut statement = db.prepare(sql)?;
+    let mut values = Vec::new();
+    for row in statement.query_map([key], |row| row.get::<_, String>(0))? {
+        values.push(serde_json::from_str(&row?)?);
+    }
+    Ok(Value::Array(values))
+}
