@@ -9,6 +9,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 use sha2::Digest as _;
 use sha2::Sha256;
 
@@ -17,11 +19,9 @@ use crate::constants::UNCOVERED;
 use crate::facts;
 use crate::outside_reads;
 use crate::sites::Catalog;
-use crate::sites::Tier;
 use crate::sites::CatalogFailure;
+use crate::sites::Tier;
 use crate::source_lines;
-use serde_json::Value;
-use serde_json::json;
 
 #[derive(Clone, Deserialize, Serialize)]
 struct RuleDefinition {
@@ -269,14 +269,18 @@ pub(crate) fn base_rule(rule: &str) -> &str { rule.strip_suffix(UNCOVERED).unwra
 #[derive(Deserialize)]
 pub(crate) struct RuleCatalog {
     global_root: PathBuf,
-    repository: Option<PathBuf>,
+    repository:  Option<PathBuf>,
 }
 
 impl RuleCatalog {
     pub(crate) fn read(&self) -> Value {
         match Catalog::read_at(&self.global_root, self.repository.as_deref()) {
-            Ok(catalog) => json!({"rules": catalog.rules().map(|rule| rule.catalog_entry()).collect::<Vec<_>>()}),
-            Err(CatalogFailure::InvalidRule { path, reason }) => json!({"path":path, "invalid":reason}),
+            Ok(catalog) => {
+                json!({"rules": catalog.rules().map(|rule| rule.catalog_entry()).collect::<Vec<_>>()})
+            },
+            Err(CatalogFailure::InvalidRule { path, reason }) => {
+                json!({"path":path, "invalid":reason})
+            },
             Err(error) => json!({"error":error.to_string()}),
         }
     }

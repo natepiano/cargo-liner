@@ -39,12 +39,13 @@ use self::proposals::Reopen;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
 use crate::error_chain;
-use crate::rule_snapshot::RuleCatalog;
 use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::LedgerReadFailure;
 use crate::queue::request::QueueError;
 use crate::rename_admission::AdmissionError;
 use crate::rename_applied::AppliedError;
+use crate::rule_snapshot::RuleCatalog;
+use crate::sites::Evaluation;
 
 pub(crate) const SUBCOMMAND: &str = "ticket-work";
 
@@ -70,6 +71,7 @@ enum Request {
     Recover(Recovery),
     Reopen(Reopen),
     RuleCatalog(RuleCatalog),
+    RuleEvaluation(Box<Evaluation>),
     VerifyPlan(VerifyInput),
     Widen(Widen),
 }
@@ -145,6 +147,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
                 .map_err(|error| RequestError::Ranking(Box::new(error)))?,
         ),
         Request::Recover(input) => reply(&input.plan()),
+        Request::RuleEvaluation(input) => reply(&input.evaluate()),
         Request::RuleCatalog(input) => reply(&input.read()),
         Request::Reopen(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),

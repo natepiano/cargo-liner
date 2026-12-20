@@ -53,8 +53,8 @@ pub(crate) struct Rule {
     pub(crate) mechanism: String,
     pub(crate) identity:  String,
     pub(crate) mode:      ProposalMode,
-    fields: Fields,
-    body_identity: String,
+    fields:               Fields,
+    body_identity:        String,
     path:                 PathBuf,
     origin:               Origin,
 }
@@ -168,8 +168,9 @@ pub(super) enum Exclusion {
     Pattern(String),
 }
 
-#[derive(Clone, Copy)]
-enum Origin {
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Origin {
     Global,
     Local,
 }
@@ -199,7 +200,10 @@ impl Catalog {
         Self::read_at(&global_root()?, Some(&checkout))
     }
 
-    pub(crate) fn read_at(global: &Path, repository: Option<&Path>) -> Result<Self, CatalogFailure> {
+    pub(crate) fn read_at(
+        global: &Path,
+        repository: Option<&Path>,
+    ) -> Result<Self, CatalogFailure> {
         let mut rules = Vec::new();
         load_directory(
             &global.join("rust"),
@@ -209,7 +213,11 @@ impl Catalog {
             &mut rules,
         )?;
         let Some(checkout) = repository else {
-            return Ok(Self { checkout: String::new(), global: global.display().to_string(), rules });
+            return Ok(Self {
+                checkout: String::new(),
+                global: global.display().to_string(),
+                rules,
+            });
         };
         let docs = checkout.join("docs");
         load_directory(
@@ -335,12 +343,12 @@ impl Rule {
             source,
         })?;
         let text = std::str::from_utf8(&bytes).map_err(|error| fail(error.to_string()))?;
-        let fields = frontmatter::parse(text).map_err(|reason| {
-            let separator = if reason.starts_with(|c: char| c.is_ascii_digit()) { ":" } else { ": " };
-            fail(format!("{}{separator}{reason}", path.display()))
-        })?;
+        let fields = frontmatter::parse(text)
+            .map_err(|reason| fail(frontmatter::diagnostic(&path, &reason)))?;
         let (policy, listing) = classify(&fields, origin, &path).map_err(fail)?;
-        let mechanism = scalar(&fields, "mechanism", "").unwrap_or_default().to_owned();
+        let mechanism = scalar(&fields, "mechanism", "")
+            .unwrap_or_default()
+            .to_owned();
         let mode = if scalar(&fields, "mode", "").map_err(fail)? == "propose" {
             ProposalMode::Restructure
         } else {
@@ -374,7 +382,11 @@ impl Rule {
         let path = &self.path;
         let member = match self.reach {
             Reach::Repository => None,
-            Reach::Member(_) => path.parent().and_then(Path::parent).and_then(Path::file_name).and_then(|name| name.to_str()),
+            Reach::Member(_) => path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str()),
         };
         json!({
             "path": path, "rule_id": self.id, "blob": self.pin, "tier": self.policy.tier,
@@ -398,10 +410,14 @@ impl Rule {
     }
 
     pub(crate) fn historical_identity(&self, pin: &str) -> String {
-        self.read_historical_identity(pin).unwrap_or_default()
+        self.origin
+            .historical_identity(&self.path, pin)
+            .unwrap_or_default()
     }
+}
 
-    fn read_historical_identity(&self, pin: &str) -> Option<String> {
+impl Origin {
+    pub(super) fn historical_identity(self, path: &Path, pin: &str) -> Option<String> {
         if pin.len() != 40
             || !pin
                 .bytes()
@@ -409,13 +425,13 @@ impl Rule {
         {
             return None;
         }
-        let root = self.path.ancestors().skip(1).find(|path| {
+        let root = path.ancestors().skip(1).find(|path| {
             outside_reads::path_kind(&path.join(".git"), Links::Follow) != PathKind::Absent
         })?;
         let bytes = BlobReader::open(root).ok()?.raw_bytes(pin).ok()??;
         let text = std::str::from_utf8(&bytes).ok()?;
         let fields = frontmatter::parse(text).ok()?;
-        let _ = classify(&fields, self.origin, &self.path).ok()?;
+        let _ = classify(&fields, self, path).ok()?;
         rule_snapshot::judgment_identity(text).ok()
     }
 }
@@ -519,7 +535,7 @@ fn scalar<'a>(fields: &'a Fields, key: &str, default: &'a str) -> Result<&'a str
     }
 }
 
-fn values(fields: &Fields, key: &str) -> Result<Vec<String>, String> {
+pub(super) fn values(fields: &Fields, key: &str) -> Result<Vec<String>, String> {
     match fields.get(key) {
         None => Ok(Vec::new()),
         Some(Field::Scalar(value)) => Ok(vec![value.clone()]),

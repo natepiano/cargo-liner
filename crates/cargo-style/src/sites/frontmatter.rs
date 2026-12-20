@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -228,4 +229,13 @@ fn value(raw: &str) -> Result<Field, String> {
         return Err("unexpected text after frontmatter inline list".to_owned());
     }
     Ok(Field::List(items))
+}
+
+pub(super) fn diagnostic(path: &Path, reason: &str) -> String {
+    let separator = if reason.starts_with(|c: char| c.is_ascii_digit()) {
+        ":"
+    } else {
+        ": "
+    };
+    format!("{}{separator}{reason}", path.display())
 }
