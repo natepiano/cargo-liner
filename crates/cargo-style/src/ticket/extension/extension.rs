@@ -8,6 +8,8 @@ mod create;
 mod edits;
 #[path = "../../facts/python_json.rs"]
 mod facts;
+#[path = "../fold.rs"]
+mod fold;
 #[path = "../held.rs"]
 mod held;
 #[path = "../merge.rs"]

@@ -6,6 +6,7 @@ use serde::Serialize;
 use super::assignment;
 use super::create::TicketDraft;
 use super::edits;
+use super::fold;
 use super::held;
 use super::maintenance;
 use super::merge;
@@ -51,6 +52,7 @@ pub(super) fn write(
         )));
     }
     match action {
+        "fold" | "unfold" | "move-issue" | "duplicate" => fold::write(connection, action, input),
         "hold" => held::hold(connection, input),
         "file-held" => held::file(connection, input),
         "replace-held" => held::replace(connection, input),
