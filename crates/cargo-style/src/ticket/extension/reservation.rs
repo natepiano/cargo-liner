@@ -13,10 +13,20 @@ use super::peers;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct SavedPlan {
-    paths: Vec<(String, String)>,
+    paths: HashSet<(String, String)>,
     roots: HashSet<String>,
+}
+
+#[derive(Deserialize, PartialEq)]
+struct PublicationPlan {
+    #[serde(flatten)]
+    reservation: SavedPlan,
+    base: String,
+    moves: Vec<(String, String)>,
+    names: HashSet<String>,
+    attributes: bool,
 }
 
 fn missing(id: &str) -> WriteError { Refused(format!("{id}: missing saved reservation")) }
@@ -174,6 +184,24 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                     .filter(|id| !id.is_empty())
                     .collect::<HashSet<_>>()
             ))
+        },
+        "decide-reservation-publication" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            match super::assignment::check_publication(db, &id) {
+                Ok(()) => Ok(Value::Null),
+                Err(Refused(_)) => Err(Refused(format!("{id}: publication is pending"))),
+                Err(error) => Err(error),
+            }
+        },
+        "decide-reservation-prepare" => {
+            let [id, branch, plan]: [String; 3] = serde_json::from_str(request)?;
+            let assigned = db.query_row(
+                "SELECT state='assigned' AND branch=? FROM tickets WHERE id=?",
+                [&branch, &id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            Ok(json!(assigned && serde_json::from_str::<PublicationPlan>(&saved(db, &id)?)?
+                == serde_json::from_str::<PublicationPlan>(&plan)?))
         },
         "decide-reservation-saved" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
