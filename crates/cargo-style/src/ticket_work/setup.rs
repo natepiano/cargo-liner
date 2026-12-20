@@ -18,7 +18,7 @@ use super::lint_supervision::Supervision;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
 use crate::coverage::TicketCoverage;
-use crate::facts::line_count;
+use crate::facts;
 use crate::git_objects;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
@@ -229,7 +229,7 @@ impl LineCounts {
             let Ok(text) = str::from_utf8(bytes) else {
                 return json!({"invalid_utf8":bytes});
             };
-            counts.insert(id, line_count(&text.chars().collect::<Vec<_>>()));
+            counts.insert(id, facts::line_count(&text.chars().collect::<Vec<_>>()));
         }
         json!({"counts":counts})
     }
