@@ -13,6 +13,7 @@ use serde_json::json;
 use super::bulk;
 use super::bulk::Person;
 use super::bulk::Release;
+use super::recheck;
 use super::test_files;
 use super::yield_couplings;
 use super::yields;
@@ -36,6 +37,9 @@ use crate::rule_snapshot::RuleSnapshot;
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    RecheckMerged {
+        policy: Option<PathBuf>,
+    },
     ShareCheckpoint {
         ids: Vec<String>,
     },
@@ -132,6 +136,9 @@ pub(super) fn read(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        ("checkpoint", Request::RecheckMerged { policy }) => {
+            recheck::merged(&tx, repo, ledger, policy.as_deref())?
+        },
         ("checkpoint", Request::ShareCheckpoint { ids }) => bulk::share(&tx, ids)?,
         ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
             json!({"revision":LedgerRevision::read(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})

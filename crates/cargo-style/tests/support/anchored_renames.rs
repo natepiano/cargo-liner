@@ -393,3 +393,44 @@ fn bulk_release_reads_current_blockers_without_a_build_base() -> TestResult<()> 
     }
     Ok(())
 }
+
+#[test]
+fn merged_recheck_requires_current_admission() -> TestResult<()> {
+    let directory = fixture_tempdir("merged-rename-");
+    let root = directory.path();
+    let fixture = RenameFixture::prepare(root)?;
+    let database = root.join("ledger.sqlite");
+    let db = Connection::open(&database)?;
+    let expected = fixture.check(LOCAL, PARAMETER, 2)?;
+    assert_eq!(expected["status"], "blocked");
+    db.execute("INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,state,branch,checkpoint,base,created_at,updated_at,finding_ids)
+        VALUES ('checked','unit','proposal','names','','.','[]','[]','[]','{}','merged','main',(SELECT tip FROM sync),'','','',?)",[json!([fixture.id]).to_string()])?;
+    db.execute(
+        "UPDATE held_findings SET build_ticket='checked',state='filed' WHERE finding_id=?",
+        [&fixture.id],
+    )?;
+    let request = json!({"operation":"recheck_merged","policy":root.join("policy.toml")});
+    let output = parity::output_with_input(
+        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+            .args(["ticket", "checkpoint", "--repo"])
+            .arg(root.join("repo"))
+            .arg("--ledger")
+            .arg(&database),
+        &serde_json::to_vec(&request)?,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(
+        reply["failures"],
+        json!([{"identity":fixture.id,"cause":expected}])
+    );
+    assert_eq!(
+        reply["effect"]["recheck"][0]["outcome"]["blocked"]["kind"],
+        "blocked"
+    );
+    Ok(())
+}

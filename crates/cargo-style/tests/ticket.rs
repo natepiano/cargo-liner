@@ -824,3 +824,66 @@ fn ticket_maintenance_acquires_a_blocked_need_with_its_reservation() -> TestResu
     );
     Ok(())
 }
+
+#[test]
+fn merged_recheck_preserves_unchecked_claims_and_replaces_gate_rows() -> TestResult<()> {
+    let root = fixture_tempdir("recheck-");
+    let path = root.path().join("db");
+    let db = Connection::open(&path)?;
+    db.execute_batch(SCHEMA)?;
+    db.execute_batch("CREATE TABLE rename_gate_refusals(ticket,finding_id,reason,PRIMARY KEY(ticket,finding_id));
+        CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
+        ALTER TABLE held_findings ADD COLUMN person_read_by TEXT DEFAULT 'reader';
+        ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
+        UPDATE held_findings SET build_ticket='1';
+        INSERT INTO held_findings(finding_id,state,build_ticket) VALUES('other','filed','1');")?;
+    let block =
+        json!({"kind":"blocked","name":"new","line":2,"text":"let new = 1;","reason":"conflict"});
+    let write = |effect: Value| -> TestResult<()> {
+        successful(&call(
+            &path,
+            "build-change",
+            &json!({"revision":0,"recorded_at":"now","effect":effect}),
+        )?)?;
+        Ok(())
+    };
+    write(json!({"block":{"identity":"finding","disposition":block}}))?;
+    for refusals in [
+        json!([["finding", "first"], ["other", "second"]]),
+        json!([["other", "changed"]]),
+    ] {
+        write(json!({"gate":{"ticket":"1","refusals":refusals}}))?;
+    }
+    let rows: String = db.query_row(
+        "SELECT group_concat(ticket||finding_id||reason) FROM rename_gate_refusals",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, "1otherchanged");
+    for (outcome, count) in [
+        (json!("unchecked"), 2),
+        (json!({"blocked":block}), 0),
+        (json!("not_applied"), 0),
+        (json!("applied"), 2),
+    ] {
+        db.execute("UPDATE held_findings SET build_ticket='1'", [])?;
+        write(
+            json!({"recheck":[{"identity":"finding","outcome":outcome},{"identity":"other","outcome":outcome}]}),
+        )?;
+        let claims: i64 = db.query_row(
+            "SELECT count(*) FROM held_findings WHERE build_ticket='1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(claims, count);
+    }
+    let built:i64=db.query_row("SELECT count(*) FROM held_findings WHERE state='built' AND person_read_by='' AND built_at='now' AND NOT EXISTS(SELECT 1 FROM rename_dispositions)",[],|row|row.get(0))?;
+    assert_eq!(built, 2);
+    let empty = successful(&call(
+        &path,
+        "checkpoint",
+        &json!({"operation":"recheck_merged"}),
+    )?)?;
+    assert_eq!(empty["effect"]["recheck"], json!([]));
+    Ok(())
+}
