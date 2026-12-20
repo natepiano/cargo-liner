@@ -24,6 +24,8 @@ pub(crate) use graph::OrderingReplayRecord;
 pub(crate) use graph::PreparedOrderingEdge;
 #[cfg(test)]
 pub(crate) use graph::ordering_work;
+#[cfg(test)]
+pub(crate) use graph::released_cycle_events;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;

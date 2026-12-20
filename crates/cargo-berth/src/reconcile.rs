@@ -2688,7 +2688,8 @@ fn prepare_reconciliation_transaction(
         .reservations()
         .map_err(ReconciliationPlanningError::Reservation)?;
     let reservations = rewrite_preflight.project(reservations)?;
-    let ordering_graph = OrderingGraph::replay(state.coordination_events())
+    let ordering_graph = state
+        .ordering_graph()
         .map_err(ReconciliationPlanningError::Edge)?;
     let mut scoped_patch_evaluation_budget = rewrite_preflight.budget;
     let mut successor_scoped_patch_evaluation_budget =
@@ -2704,7 +2705,7 @@ fn prepare_reconciliation_transaction(
     };
     let mut reconciliation_plan = build_plan(
         &reservations,
-        &ordering_graph,
+        ordering_graph,
         request.repository_observation_scope,
         ledger_repository,
         repository.context(),
@@ -4191,7 +4192,8 @@ pub(crate) fn prepare_gate_reconciliation(
         .reservations()
         .map_err(GateReconciliationError::Reservation)?;
     let reservations = rewrite_preflight.project(reservations)?;
-    let ordering_graph = OrderingGraph::replay(state.coordination_events())
+    let ordering_graph = state
+        .ordering_graph()
         .map_err(GateReconciliationError::Edge)?;
     let mut scoped_patch_evaluation_budget = rewrite_preflight.budget;
     let mut successor_scoped_patch_evaluation_budget =
@@ -4208,7 +4210,7 @@ pub(crate) fn prepare_gate_reconciliation(
     };
     let mut reconciliation = build_plan(
         &reservations,
-        &ordering_graph,
+        ordering_graph,
         RepositoryObservationScope::CurrentOrderingGraph,
         ledger_repository,
         worktree_context,
@@ -4236,7 +4238,7 @@ pub(crate) fn prepare_gate_reconciliation(
     };
     let proposed_observation = observe_proposed_target(
         &reservations,
-        &ordering_graph,
+        ordering_graph,
         RepositoryObservationScope::CurrentOrderingGraph,
         &reconciliation.action.repository_snapshot,
         worktree_context,
@@ -6487,7 +6489,8 @@ impl ReconciliationAction {
         let reservations = state
             .reservations()
             .map_err(|error| ReconcileError::Replay(self.journal.clone(), error))?;
-        let ordering_graph = OrderingGraph::replay(state.coordination_events())
+        let ordering_graph = state
+            .ordering_graph()
             .map_err(|error| LedgerError::OrderingReplay(self.journal.clone(), error))?;
         let constraints = ordering_graph
             .integration_constraints(reservations, &self.repository_snapshot, state.generation())
@@ -7104,7 +7107,7 @@ mod tests {
             "disposition":{"kind":"integrated"}}),
         )?;
         let reservations = RetainedReservationSet::replay(&[claim, checkpoint, evidence, release])?;
-        let ordering = crate::edge::OrderingGraph::replay(&[])?;
+        let ordering = crate::edge::OrderingGraph::replay(&[], reservations.checkpoint())?;
         let selected = reservations.iter().map(Reservation::id).collect();
         let candidates = super::TargetIntegrationReachability::candidate_ancestors(
             &reservations,

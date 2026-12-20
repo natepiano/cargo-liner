@@ -9,7 +9,7 @@ use crate::ledger::AnswerSubject;
 use crate::ledger::JournalOperation;
 use crate::ledger::ReplayedLedgerState;
 
-/// A journal operation whose entire edge set preserves an acyclic ordering graph.
+/// A journal operation whose entire edge set preserves acyclic ordering among live reservations.
 pub(crate) struct CycleFreeOrderingOperation(JournalOperation);
 
 impl CycleFreeOrderingOperation {
@@ -29,10 +29,13 @@ impl CycleFreeOrderingOperation {
         if !operations.iter().any(introduces_ordering) {
             return Ok(operations.into_iter().map(Self).collect());
         }
-        let mut graph = state
+        let original = state
             .ordering_graph()
-            .map_err(OrderingDeclarationError::Replay)?
-            .clone();
+            .map_err(OrderingDeclarationError::Replay)?;
+        let reservations = state.reservations().map_err(|error| {
+            OrderingDeclarationError::Replay(EdgeReplayError::Reservation(Box::new(error)))
+        })?;
+        let mut graph = original.clone();
         let mut admitted = Vec::with_capacity(operations.len());
         for operation in operations {
             let declaration = EventId::new();
@@ -40,7 +43,7 @@ impl CycleFreeOrderingOperation {
                 .apply_operation(&operation, declaration)
                 .map_err(OrderingDeclarationError::Replay)?;
             if introduces_ordering(&operation) {
-                graph.check_acyclic(declaration)?;
+                graph.check_acyclic(declaration, original, reservations.checkpoint())?;
             }
             admitted.push(Self(operation));
         }
