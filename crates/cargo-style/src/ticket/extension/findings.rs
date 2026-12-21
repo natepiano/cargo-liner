@@ -410,7 +410,7 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
                     "reads":serde_json::from_str::<Value>(&field(9)?)?,"verdict":field(10)?}));
             }
         }
-        selected.push(json!({"id":text(0)?,"path":site,"line":row.get::<_,usize>(2)?,"text":text(3)?,
+        selected.push(json!({"id":text(0)?,"path":site,"line":row.get::<_,i64>(2)?,"text":text(3)?,
           "pin":text(4)?,"followed":followed,"anchor":text(8)?,"checkpoint":text(9)?,"base":text(10)?,"rows":evidence}));
     }
     Ok(Value::Array(selected))
