@@ -12,7 +12,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::lines;
 use super::store::WriteError;
 
 pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
@@ -305,19 +304,12 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
             db.execute(sql, values)?;
         },
         "save-counts" => {
-            let (store, texts): (String, BTreeMap<String, String>) = serde_json::from_str(request)?;
-            let mut counts = BTreeMap::new();
+            let (store, counts): (String, Vec<(String, i64)>) = serde_json::from_str(request)?;
             let mut insert = db.prepare("INSERT OR IGNORE INTO refill_objects
                 (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)")?;
-            for (blob, text) in texts {
-                let count = i64::try_from(lines::line_count(&text.chars().collect::<Vec<_>>()))
-                    .map_err(|_| {
-                        WriteError::Refused("line count exceeds the SQLite limit".into())
-                    })?;
+            for (blob, count) in counts {
                 insert.execute(params![store, blob, count])?;
-                counts.insert(blob, count);
             }
-            return Ok(json!(counts));
         },
         "save-result" => {
             let values: [String; 3] = serde_json::from_str(request)?;

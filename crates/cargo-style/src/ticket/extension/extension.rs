@@ -25,8 +25,6 @@ mod handoff;
 mod held;
 mod history;
 mod judgment;
-#[path = "../../facts/lines.rs"]
-mod lines;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../merge.rs"]
