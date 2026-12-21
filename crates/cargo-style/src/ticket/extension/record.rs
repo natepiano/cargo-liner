@@ -15,6 +15,22 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         let [request]: [RecordInputs; 1] = serde_json::from_str(input)?;
         return request.select(db);
     }
+    if action == "decide-record-lock" {
+        let (ticket, path, revision): (String, String, i64) = serde_json::from_str(input)?;
+        let (saved, released): (i64, bool) = db.query_row(
+            "SELECT revision, EXISTS(SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?)
+             FROM ledger_revision WHERE id=1",
+            [&ticket, &path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if saved != revision {
+            return Ok(Value::Bool(false));
+        }
+        if released {
+            return Err(Refused(format!("{ticket}: {path} was yielded")));
+        }
+        return Ok(Value::Bool(true));
+    }
     if action == "decide-record-generation" {
         let [rule]: [String; 1] = serde_json::from_str(input)?;
         return Ok(json!(db.query_row(
@@ -26,14 +42,8 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
     let [ticket, rule, path]: [String; 3] = serde_json::from_str(input)?;
     match action {
         "decide-record-correction" => correction(db, &ticket, &rule, &path),
-        "decide-record-lock" => {
-            if yielded(db, &ticket, &path)? {
-                return Err(Refused(format!("{ticket}: {path} was yielded")));
-            }
-            Ok(Value::Null)
-        },
-        "decide-record-cell" | "decide-record-removed" => {
-            let removed = action == "decide-record-removed";
+        "decide-record-cell" => cell_revision(db, &ticket, &rule, &path),
+        "decide-record-removed" => {
             let row = db
                 .query_row(
                     "SELECT cells,base,kind,crate,files,rule,rules FROM tickets WHERE id=?",
@@ -52,33 +62,28 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 )
                 .optional()?;
             let Some((cells, base, kind, member, files, listed, rules)) = row else {
-                return if removed {
-                    Err(Refused(format!("unknown ticket {ticket}")))
-                } else {
-                    Ok(Value::Null)
-                };
+                return Err(Refused(format!("unknown ticket {ticket}")));
             };
             let explicit: Vec<[String; 2]> = serde_json::from_str(&cells)?;
             let owned = if explicit.is_empty() {
-                !removed
-                    || (if kind == "structure" {
-                        member == path
-                    } else {
-                        serde_json::from_str::<Vec<String>>(&files)?.contains(&path)
-                    }) && (if kind == "listed" {
-                        listed == rule
-                    } else {
-                        serde_json::from_str::<Vec<String>>(&rules)?.contains(&rule)
-                    })
+                (if kind == "structure" {
+                    member == path
+                } else {
+                    serde_json::from_str::<Vec<String>>(&files)?.contains(&path)
+                }) && (if kind == "listed" {
+                    listed == rule
+                } else {
+                    serde_json::from_str::<Vec<String>>(&rules)?.contains(&rule)
+                })
             } else {
                 explicit.iter().any(|[r, p]| r == &rule && p == &path)
             };
-            if !owned || (removed && yielded(db, &ticket, &path)?) {
+            if !owned || yielded(db, &ticket, &path)? {
                 return Err(Refused(format!(
                     "{ticket}: {rule} {path} is outside ticket cells"
                 )));
             }
-            if removed && base.is_empty() {
+            if base.is_empty() {
                 return Err(Refused(format!(
                     "{ticket}: no start commit, so its own commits are not known"
                 )));
@@ -268,4 +273,26 @@ impl RecordInputs {
         }
         Ok(json!([scope, declared]))
     }
+}
+
+fn cell_revision(
+    db: &Connection,
+    ticket: &str,
+    rule: &str,
+    path: &str,
+) -> Result<Value, WriteError> {
+    let (revision, cells) = db.query_row(
+                "SELECT r.revision,t.cells FROM ledger_revision r LEFT JOIN tickets t ON t.id=? AND t.id<>'' WHERE r.id=1",
+                [ticket],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+            ).optional()?.ok_or_else(|| Refused("ledger_revision: missing row 1".into()))?;
+    if let Some(encoded) = cells {
+        let explicit: Vec<[String; 2]> = serde_json::from_str(&encoded)?;
+        if !explicit.is_empty() && !explicit.iter().any(|[r, p]| r == rule && p == path) {
+            return Err(Refused(format!(
+                "{ticket}: {rule} {path} is outside ticket cells"
+            )));
+        }
+    }
+    Ok(Value::from(revision))
 }

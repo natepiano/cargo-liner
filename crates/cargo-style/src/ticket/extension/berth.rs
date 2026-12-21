@@ -90,6 +90,29 @@ fn rows(db: &Connection, sql: &str, id: &str) -> Result<Value, WriteError> {
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-claim-reference" => {
+            let [id]: [String; 1] = serde_json::from_str(input)?;
+            let reference = db.query_row(
+                "SELECT reservation_session_dir,reservation_phase FROM tickets WHERE id=?",
+                [id],
+                |row| Ok([row.get::<_, String>(0)?, row.get(1)?]),
+            )?;
+            Ok(json!(reference))
+        },
+        "decide-claim-holder" => {
+            let [ticket]: [String; 1] = serde_json::from_str(input)?;
+            if !has(db, "ticket_berth_worktrees")? {
+                return Ok(Value::Null);
+            }
+            let path = db
+                .query_row(
+                    "SELECT worktree FROM ticket_berth_worktrees WHERE ticket=?",
+                    [ticket],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            Ok(json!(path))
+        },
         "decide-claim-save" => {
             let [id, reservation, root, expected]: [String; 4] = serde_json::from_str(input)?;
             let previous = db
@@ -185,6 +208,9 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!(phases))
         },
         "decide-claim-exact" => {
+            if !has(db, "ticket_berth_claims")? {
+                return Ok(json!([]));
+            }
             let mut query=db.prepare("SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket
                 WHERE c.released=0 OR t.state IS NULL OR t.state NOT IN ('merged','dropped')")?;
             let claims = query
@@ -199,6 +225,9 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!(claims))
         },
         "decide-claim-merged" | "decide-claim-dropped" => {
+            if !has(db, "ticket_berth_claims")? {
+                return Ok(json!([]));
+            }
             let [id]: [String; 1] = serde_json::from_str(input)?;
             let (work, join) = if has(db, "ticket_berth_claim_work")? {
                 (
@@ -224,6 +253,9 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                  AND (?1='' OR id=?1) ORDER BY id",&id)
         },
         "decide-claim-holders" => {
+            if !has(db, "ticket_berth_releases")? {
+                return Ok(json!([]));
+            }
             let [id]: [String; 1] = serde_json::from_str(input)?;
             rows(db,"SELECT json_array(r.ticket,r.reservation,r.worktree,t.unit) FROM ticket_berth_releases r
              JOIN tickets t ON t.id=r.ticket WHERE t.state='merged' AND (?1='' OR r.ticket=?1)
@@ -234,7 +266,15 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             let current=db.query_row("SELECT r.worktree,t.unit FROM ticket_berth_releases r JOIN tickets t ON t.id=r.ticket
                 WHERE r.reservation=? AND r.ticket=? AND t.state='merged'",[reservation,id],
                 |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-            Ok(json!(current))
+            let Some((worktree, unit)) = current else {
+                return Ok(Value::Null);
+            };
+            let mut query =
+                db.prepare("SELECT reservation FROM ticket_berth_releases WHERE worktree=?")?;
+            let claims = query
+                .query_map([&worktree], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(json!([worktree, unit, claims]))
         },
         _ => Err(Refused("unknown claim decision".into())),
     }

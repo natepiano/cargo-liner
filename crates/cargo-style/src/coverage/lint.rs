@@ -58,6 +58,27 @@ pub(super) enum LintCoverage {
 }
 
 impl LintCoverage {
+    pub(super) fn matched(
+        passed: bool,
+        diagnostics: &str,
+        pins: &str,
+    ) -> Result<Self, CoverageError> {
+        let diagnostics =
+            serde_json::from_str(diagnostics).map_err(|source| CoverageError::LintJson {
+                column: "diagnostics_json",
+                source,
+            })?;
+        let pins = serde_json::from_str(pins).map_err(|source| CoverageError::LintJson {
+            column: "rule_blobs_json",
+            source,
+        })?;
+        Ok(if passed {
+            Self::Passed { diagnostics, pins }
+        } else {
+            Self::Stale
+        })
+    }
+
     pub(super) fn read(
         connection: &Connection,
         tool: LintTool,
@@ -71,20 +92,7 @@ impl LintCoverage {
             |row| Ok((row.get::<_, bool>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
         ).optional()?;
         if let Some((passed, diagnostics, pins)) = matching {
-            let diagnostics =
-                serde_json::from_str(&diagnostics).map_err(|source| CoverageError::LintJson {
-                    column: "diagnostics_json",
-                    source,
-                })?;
-            let pins = serde_json::from_str(&pins).map_err(|source| CoverageError::LintJson {
-                column: "rule_blobs_json",
-                source,
-            })?;
-            return Ok(if passed {
-                Self::Passed { diagnostics, pins }
-            } else {
-                Self::Stale
-            });
+            return Self::matched(passed, &diagnostics, &pins);
         }
         let has_runs: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM lint_runs WHERE tool=?1 AND scope='workspace')",

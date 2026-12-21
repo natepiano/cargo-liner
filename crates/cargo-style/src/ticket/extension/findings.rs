@@ -449,8 +449,7 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
         coalesce(t.checkpoint,''),coalesce(t.base,'') FROM held_findings h LEFT JOIN tickets t ON t.id=h.ticket
         WHERE h.rule=? AND h.state IN ('unfiled','filed') ORDER BY h.created_at,h.finding_id")?;
     let mut rows = findings.query([&rule])?;
-    let mut judgments=db.prepare(r#"SELECT path,id,ticket,recorded_at,rule_blob,"commit",input_fingerprint,input_scope,declared_scope,read_files,verdict
-        FROM active_judgments WHERE rule=? AND ticket=? ORDER BY length(path) DESC,recorded_at DESC,id DESC"#)?;
+    let mut judgments = None;
     let mut selected = Vec::new();
     while let Some(row) = rows.next()? {
         let text = |i: usize| row.get::<_, String>(i);
@@ -464,7 +463,12 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
         } else {
             text(7)?
         };
-        let mut entries = judgments.query([&rule, &text(5)?])?;
+        let query = match &mut judgments {
+            Some(statement) => statement,
+            None => judgments.insert(db.prepare(r#"SELECT path,id,ticket,recorded_at,rule_blob,"commit",input_fingerprint,input_scope,declared_scope,read_files,verdict
+        FROM active_judgments WHERE rule=? AND ticket=? ORDER BY length(path) DESC,recorded_at DESC,id DESC"#)?),
+        };
+        let mut entries = query.query([&rule, &text(5)?])?;
         let mut evidence = Vec::new();
         while let Some(entry) = entries.next()? {
             let field = |i: usize| entry.get::<_, String>(i);

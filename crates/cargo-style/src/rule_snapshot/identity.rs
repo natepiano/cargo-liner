@@ -53,7 +53,16 @@ pub(crate) fn judgment_identity(text: &str) -> Result<String, &'static Error> {
     } else {
         text
     };
-    let header = retained_header(&fields, ADMIN_FIELDS.as_ref()?);
+    let header = if fields.iter().any(|line| {
+        line.starts_with("tags:")
+            || line.starts_with("date_created:")
+            || line.starts_with("date_modified:")
+            || line.starts_with("approval:")
+    }) {
+        retained_header(&fields, ADMIN_FIELDS.as_ref()?)
+    } else {
+        fields.concat()
+    };
     let mut digest = Sha256::new();
     digest.update((header.len() as u64).to_be_bytes());
     digest.update(header);

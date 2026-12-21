@@ -42,6 +42,7 @@ mod pins;
 mod pipeline;
 #[path = "../publication.rs"]
 mod publication;
+mod publication_check;
 mod record;
 #[path = "../../fact_store/refill.rs"]
 mod refill;
@@ -85,6 +86,9 @@ fn register(connection: Connection) -> rusqlite::Result<bool> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
     connection
         .create_scalar_function("style_ticket_protocol", 0, flags, |_| Ok(store::PROTOCOL))?;
+    connection.create_scalar_function("style_ticket_protocol", 1, flags, |_| {
+        Ok(env!("CARGO_STYLE_PROGRAM_VERSION"))
+    })?;
     connection.create_scalar_function("style_ticket_write", 2, flags, write)?;
     Ok(false)
 }

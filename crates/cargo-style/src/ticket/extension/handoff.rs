@@ -1,5 +1,8 @@
 //! Select the next handoff action with the caller's Git evidence.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -18,7 +21,14 @@ pub(super) enum Request {
     Merge(String),
     Sync(String),
     Pending,
-    Tickets,
+    Tickets(HashMap<String, Vec<String>>),
+    FirstMerge {
+        tip:         String,
+        checkpoint:  String,
+        merges:      Vec<String>,
+        descendants: HashSet<String>,
+    },
+    Unsynced(Vec<(String, String, bool)>),
     Release,
     Proposal(String),
 }
@@ -101,14 +111,48 @@ impl Request {
                         .collect::<Result<Vec<_>, _>>()?
                 ))
             },
-            Self::Tickets => {
+            Self::FirstMerge {
+                tip,
+                checkpoint,
+                merges,
+                descendants,
+            } => Ok(Value::String(
+                merges
+                    .into_iter()
+                    .find(|commit| *commit == checkpoint || descendants.contains(commit))
+                    .unwrap_or(tip),
+            )),
+            Self::Tickets(predecessors) => {
                 let mut q=db.prepare("SELECT id,branch,state,checkpoint FROM tickets WHERE state IN ('assigned','checkpointed') ORDER BY state,unit,length(id),id")?;
-                Ok(json!(
-                    q.query_map([], |r| (0..4)
-                        .map(|i| r.get::<_, String>(i))
-                        .collect::<Result<Vec<_>, _>>())?
-                        .collect::<Result<Vec<_>, _>>()?
-                ))
+                let mut tickets = q
+                    .query_map([], |r| {
+                        (0..4)
+                            .map(|i| r.get::<_, String>(i))
+                            .collect::<Result<Vec<_>, _>>()
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                if !predecessors.is_empty() {
+                    if tickets.len() != predecessors.len()
+                        || tickets
+                            .iter()
+                            .any(|row| !predecessors.contains_key(&row[0]))
+                    {
+                        return Err(Refused("tickets changed during reconciliation".into()));
+                    }
+                    tickets.sort_by_key(|row| predecessors[&row[0]].len());
+                }
+                Ok(json!(tickets))
+            },
+            Self::Unsynced(evidence) => {
+                let mut query = db.prepare("SELECT t.id FROM tickets t JOIN json_each(?) e
+                    ON t.id=(e.value->>0) AND t.checkpoint=(e.value->>1) WHERE t.kind='proposal' AND t.state='merged'
+                    AND NOT (e.value->>2) ORDER BY t.created_at,t.id")?;
+                let ids = query
+                    .query_map([serde_json::to_string(&evidence)?], |r| {
+                        r.get::<_, String>(0)
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(json!(ids))
             },
             Self::Release => {
                 let mut q=db.prepare("SELECT id FROM tickets WHERE state='dropped' AND reservation_session_dir!='' ORDER BY id")?;
@@ -117,24 +161,30 @@ impl Request {
                         .collect::<Result<Vec<_>, _>>()?
                 ))
             },
-            Self::Proposal(path) => {
-                let mut q=db.prepare("SELECT t.id,t.checkpoint,coalesce(p.proposal,t.proposal) FROM tickets t LEFT JOIN ticket_proposals p ON p.ticket=t.id
-                    WHERE t.kind='proposal' AND t.state='merged' ORDER BY t.created_at,t.id")?;
-                let mut rows = q.query([])?;
-                let mut tickets = Vec::new();
-                while let Some(row) = rows.next()? {
-                    let proposal: String = row.get(2)?;
-                    if !proposal.is_empty()
-                        && std::path::Path::new(&proposal) == std::path::Path::new(&path)
-                    {
-                        let ticket = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
-                        if tickets.last() != Some(&ticket) {
-                            tickets.push(ticket);
-                        }
-                    }
-                }
-                Ok(json!(tickets))
-            },
+            Self::Proposal(path) => proposal(db, &path),
         }
     }
+}
+
+fn proposal(db: &Connection, path: &str) -> Result<Value, WriteError> {
+    let tip = db
+        .query_row("SELECT tip FROM sync WHERE id=1", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .ok_or_else(|| Refused("no synced tip; run set-tip first".into()))?;
+    let mut q=db.prepare("SELECT t.id,t.checkpoint,coalesce(p.proposal,t.proposal) FROM tickets t LEFT JOIN ticket_proposals p ON p.ticket=t.id
+                    WHERE t.kind='proposal' AND t.state='merged' ORDER BY t.created_at,t.id")?;
+    let mut rows = q.query([])?;
+    let mut tickets = Vec::new();
+    while let Some(row) = rows.next()? {
+        let proposal: String = row.get(2)?;
+        if !proposal.is_empty() && std::path::Path::new(&proposal) == std::path::Path::new(path) {
+            let ticket = (row.get::<_, String>(0)?, row.get::<_, String>(1)?);
+            if tickets.last() != Some(&ticket) {
+                tickets.push(ticket);
+            }
+        }
+    }
+    Ok(json!([tip, tickets]))
 }

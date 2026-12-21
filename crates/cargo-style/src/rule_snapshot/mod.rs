@@ -271,11 +271,13 @@ pub(crate) fn base_rule(rule: &str) -> &str { rule.strip_suffix(UNCOVERED).unwra
 pub(crate) struct RuleCatalog {
     global_root: PathBuf,
     repository:  Option<PathBuf>,
+    #[serde(default)]
+    names:       Vec<String>,
 }
 
 impl RuleCatalog {
     pub(crate) fn read(&self) -> Value {
-        match Catalog::read_at(&self.global_root, self.repository.as_deref()) {
+        match Catalog::read_matching(&self.global_root, self.repository.as_deref(), &self.names) {
             Ok(catalog) => {
                 json!({"rules": catalog.rules().map(Rule::catalog_entry).collect::<Vec<_>>()})
             },

@@ -82,6 +82,7 @@ pub(crate) struct TicketCoverage {
     checkout:    PathBuf,
     global_root: PathBuf,
     selection:   Selection,
+    workspace:   Option<WorkspaceLint>,
 }
 
 #[derive(Deserialize)]
@@ -239,6 +240,9 @@ enum TicketResult {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketReply {
+    LintInputs {
+        result: TicketResult,
+    },
     Inputs {
         result: TicketResult,
         rules:  Vec<Value>,
@@ -268,6 +272,13 @@ impl TicketCoverage {
     }
 
     fn evaluate(&self) -> Result<TicketReply, CoverageError> {
+        if let Selection::Lint { diagnostics, .. } = &self.selection
+            && diagnostics.values().any(|count| *count < 0)
+        {
+            return Ok(TicketReply::Failure(
+                json!({"error":"diagnostic counts must be nonnegative"}),
+            ));
+        }
         let native = stage_times::during!(Stage::Selection, || Catalog::read_at(
             &self.global_root,
             Some(&self.checkout)
@@ -282,16 +293,7 @@ impl TicketCoverage {
             },
             Selection::Ledger(selection) => selection,
             Selection::LintStates(states) => return states.evaluate(&native),
-            Selection::Lint {
-                commit,
-                tool,
-                diagnostics,
-            } => {
-                if diagnostics.values().any(|count| *count < 0) {
-                    return Ok(TicketReply::Failure(
-                        json!({"error":"diagnostic counts must be nonnegative"}),
-                    ));
-                }
+            Selection::Lint { commit, tool, .. } => {
                 let TreeBlobs::Listed(entries) = source.tree(commit)? else {
                     return Err(FindingSourceFailure::UnreadableTip(commit.clone()).into());
                 };
@@ -302,12 +304,11 @@ impl TicketCoverage {
                     .filter(|rule| rule.policy.tier == Tier::A && rule.mechanism == tool.name())
                     .map(|rule| (rule.id.clone(), rule.pin.clone()))
                     .collect();
-                return Ok(TicketReply::Inputs {
+                return Ok(TicketReply::LintInputs {
                     result: TicketResult::Lint {
                         config_hash,
                         rule_blobs,
                     },
-                    rules:  native.rules().map(Rule::catalog_entry).collect(),
                 });
             },
             Selection::History { history, query } => {
@@ -342,7 +343,49 @@ impl TicketCoverage {
                 });
             }
         }
+        if let Some(reply) = self.workspace_report(selection, &native, &mut source)? {
+            return Ok(reply);
+        }
         self.read_snapshot(source, &native, selection)
+    }
+
+    fn workspace_report(
+        &self,
+        selection: &LedgerSelection,
+        native: &Catalog,
+        source: &mut FindingSource<'_>,
+    ) -> Result<Option<TicketReply>, CoverageError> {
+        if let (
+            LedgerSelection::Coverage {
+                rule,
+                member,
+                cells,
+            },
+            Some(workspace),
+        ) = (selection, &self.workspace)
+        {
+            let filter = CoverageFilter::ticket(rule.clone(), member.clone(), *cells);
+            let catalog = CoverageCatalog::from_native(native);
+            let selected = filter.selected_rules(&catalog, native)?;
+            if selected.iter().all(|(_, rule)| rule.policy.tier == Tier::A)
+                && source.tree_id(&workspace.commit)? == workspace.tree
+            {
+                let mut report = filter.lint_report(
+                    LintEvidence::Workspace(workspace),
+                    source,
+                    &workspace.commit,
+                    native,
+                    selected,
+                )?;
+                report.order_for_ticket(native);
+                return Ok(Some(TicketReply::Read {
+                    ledger_revision: LedgerRevision::Revision(workspace.revision),
+                    result:          TicketResult::Coverage(value::to_raw_value(&report)?),
+                    rules:           native.rules().map(Rule::catalog_entry).collect(),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn read_snapshot(
@@ -368,17 +411,7 @@ impl TicketCoverage {
                         cells,
                     } => {
                         let synced = ledger_read::read_synced_tip(connection)?;
-                        let filter = CoverageFilter {
-                            rule_filter:  rule.clone().map_or(RuleFilter::All, RuleFilter::Named),
-                            crate_filter: member
-                                .clone()
-                                .map_or(CrateFilter::WholeRepository, CrateFilter::Member),
-                            detail:       if *cells {
-                                ReplyDetail::WithCells
-                            } else {
-                                ReplyDetail::CountsOnly
-                            },
-                        };
+                        let filter = CoverageFilter::ticket(rule.clone(), member.clone(), *cells);
                         filter.ticket_report(&self.repo, connection, source, &synced, native)?
                     },
                     LedgerSelection::Repeated { base, cells } => {
@@ -927,6 +960,18 @@ impl Holdings {
 }
 
 impl CoverageFilter {
+    fn ticket(rule: Option<String>, member: Option<String>, cells: bool) -> Self {
+        Self {
+            rule_filter:  rule.map_or(RuleFilter::All, RuleFilter::Named),
+            crate_filter: member.map_or(CrateFilter::WholeRepository, CrateFilter::Member),
+            detail:       if cells {
+                ReplyDetail::WithCells
+            } else {
+                ReplyDetail::CountsOnly
+            },
+        }
+    }
+
     fn ticket_report(
         &self,
         repo: &Path,
@@ -941,7 +986,13 @@ impl CoverageFilter {
         let pins;
         let sites;
         let mut report = if selected.iter().all(|(_, rule)| rule.policy.tier == Tier::A) {
-            self.lint_report(connection, source, synced, native, selected)?
+            self.lint_report(
+                LintEvidence::Ledger(connection),
+                source,
+                synced,
+                native,
+                selected,
+            )?
         } else {
             pins = RuleSnapshot::from_catalog(native, &ledger_read::historical_pins(connection)?);
             let tip = source.tip(synced)?;
@@ -973,7 +1024,7 @@ impl CoverageFilter {
 
     fn lint_report<'a>(
         &self,
-        db: &Connection,
+        evidence: LintEvidence<'_>,
         source: &mut FindingSource<'_>,
         commit: &str,
         catalog: &Catalog,
@@ -994,7 +1045,7 @@ impl CoverageFilter {
             };
             if let Entry::Vacant(entry) = lints.entry(tool) {
                 let digest = super::config_digest(source, &entries, tool)?;
-                let lint = LintCoverage::read(db, tool, &tree, &digest)?;
+                let lint = evidence.read(tool, &tree, &digest)?;
                 if let LintCoverage::Passed { pins, .. } = &lint {
                     for (name, pin) in pins {
                         history.entry(name.clone()).or_default().push(pin.clone());
@@ -1039,5 +1090,50 @@ impl CoverageFilter {
             totals.finish_rule(tally, discoveries);
         }
         Ok(totals.finish())
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceLint {
+    revision: u64,
+    commit:   String,
+    tree:     String,
+    seen:     Vec<String>,
+    runs:     Vec<WorkspaceRun>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceRun {
+    tool:        String,
+    config:      String,
+    passed:      bool,
+    diagnostics: String,
+    pins:        String,
+}
+
+#[derive(Clone, Copy)]
+enum LintEvidence<'a> {
+    Workspace(&'a WorkspaceLint),
+    Ledger(&'a Connection),
+}
+impl LintEvidence<'_> {
+    fn read(self, tool: LintTool, tree: &str, digest: &str) -> Result<LintCoverage, CoverageError> {
+        match self {
+            Self::Ledger(db) => LintCoverage::read(db, tool, tree, digest),
+            Self::Workspace(workspace) => workspace
+                .runs
+                .iter()
+                .find(|run| run.tool == tool.name() && run.config == digest)
+                .map_or_else(
+                    || {
+                        if workspace.seen.iter().any(|name| name == tool.name()) {
+                            Ok(LintCoverage::Stale)
+                        } else {
+                            Ok(LintCoverage::NeverRun)
+                        }
+                    },
+                    |run| LintCoverage::matched(run.passed, &run.diagnostics, &run.pins),
+                ),
+        }
     }
 }
