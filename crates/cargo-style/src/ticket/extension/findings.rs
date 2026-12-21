@@ -3,6 +3,7 @@
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
@@ -378,9 +379,32 @@ fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteErro
     }
 }
 
+#[derive(Deserialize)]
+struct HoldingCell {
+    rule:    String,
+    path:    String,
+    crates:  Option<Vec<String>>,
+    pin:     String,
+    current: String,
+    valid:   bool,
+    scope:   String,
+    tier:    String,
+    blob:    Option<String>,
+}
+
 // Read all candidate judgments in order of specificity on the caller connection.
 fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (rule, path, crates): (String, String, Option<Vec<String>>) = serde_json::from_str(input)?;
+    let HoldingCell {
+        rule,
+        path,
+        crates,
+        pin,
+        current,
+        valid,
+        scope,
+        tier,
+        blob,
+    } = serde_json::from_str(input)?;
     let mut findings=db.prepare("SELECT h.finding_id,h.path,h.line,h.text,h.rule_blob,h.ticket,h.followed_at,h.followed_from,h.anchor_commit,
         coalesce(t.checkpoint,''),coalesce(t.base,'') FROM held_findings h LEFT JOIN tickets t ON t.id=h.ticket
         WHERE h.rule=? AND h.state IN ('unfiled','filed') ORDER BY h.created_at,h.finding_id")?;
@@ -391,7 +415,7 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
     while let Some(row) = rows.next()? {
         let text = |i: usize| row.get::<_, String>(i);
         let site = text(1)?;
-        if owner(&site, crates.as_deref()) != path {
+        if path != owner(&site, crates.as_deref()) {
             continue;
         }
         let followed = text(6)?;
@@ -412,6 +436,31 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
         }
         selected.push(json!({"id":text(0)?,"path":site,"line":row.get::<_,i64>(2)?,"text":text(3)?,
           "pin":text(4)?,"followed":followed,"anchor":text(8)?,"checkpoint":text(9)?,"base":text(10)?,"rows":evidence}));
+    }
+    if selected.is_empty() {
+        return Ok(json!({"conflicts":[]}));
+    }
+    if pin == current
+        && valid
+        && scope == "file"
+        && tier != "D"
+        && let Some(blob) = blob
+    {
+        let mut conflicts = Vec::new();
+        for finding in &selected {
+            let row = &finding["rows"][0];
+            if finding["pin"] != pin
+                || row["pin"] != pin
+                || row["scope"] != "file"
+                || !row["reads"].is_null()
+            {
+                return Ok(Value::Array(selected));
+            }
+            if row["fingerprint"] == blob {
+                conflicts.push(finding["id"].clone());
+            }
+        }
+        return Ok(json!({"conflicts":conflicts}));
     }
     Ok(Value::Array(selected))
 }
