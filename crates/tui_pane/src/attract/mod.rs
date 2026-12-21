@@ -80,7 +80,6 @@ pub use controller::AttractConfiguration;
 pub use controller::AttractConfigurationRestoreOutcome;
 pub use controller::AttractGrid;
 pub use controller::AttractGridPresentation;
-pub use controller::AttractKeyboardOwnership;
 pub use controller::AttractMode;
 pub use controller::AttractVisibilityInstruction;
 pub use controller::AttractWork;

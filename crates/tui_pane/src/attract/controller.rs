@@ -339,7 +339,7 @@ impl AttractMode {
 
 /// The pane that receives keyboard input first.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AttractKeyboardOwnership {
+pub(super) enum AttractKeyboardOwnership {
     /// The grid handles keyboard input.
     Grid,
     /// The active animation handles its bound keys first.
@@ -600,7 +600,7 @@ impl<P: FrameProbe> Attract<P> {
     /// The animation handles only its bound keys. The user can still open settings
     /// with `s` or restore the grid with `a` after a pause in typing.
     #[must_use]
-    pub const fn keyed_mode(&self) -> AttractKeyboardOwnership {
+    pub(super) const fn keyed_mode(&self) -> AttractKeyboardOwnership {
         if matches!(
             self.visibility_instruction,
             AttractVisibilityInstruction::Show
