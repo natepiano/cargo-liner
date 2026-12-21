@@ -63,6 +63,7 @@ use crate::stage_times::Miss;
 use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
 use crate::tip_reads;
+use crate::tip_view;
 use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
 use crate::tip_view::WorkspaceReadFailure;
@@ -492,7 +493,7 @@ impl<'a> FindingSource<'a> {
         let mut remaining = 256 * 1024_usize;
         for (path, _) in entries
             .iter()
-            .filter(|(path, entry)| entry.is_regular_file() && path.ends_with(".rs"))
+            .filter(|(path, entry)| entry.is_regular_file() && tip_view::is_rust_path(path))
         {
             if path.contains('\r') {
                 return None;
