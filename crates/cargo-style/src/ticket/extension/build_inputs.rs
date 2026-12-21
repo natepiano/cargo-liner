@@ -37,8 +37,9 @@ impl Build {
     fn read(self, db: &Connection) -> Result<Value, Box<dyn Error>> {
         let revision =
             db.query_row("SELECT revision FROM ledger_revision WHERE id=1", [], |r| {
-                r.get::<_, u64>(0)
+                r.get::<_, i64>(0)
             })?;
+        let revision = u64::try_from(revision)?;
         let (ids, ticket, target, tip, by) = match self {
             Self::MarkBuilt { id } => {
                 if build_marks::state(db, &id)? == "built" {
