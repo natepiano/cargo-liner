@@ -36,11 +36,17 @@ pub(crate) struct TicketFollow {
     approvals:     Option<PathBuf>,
     #[serde(default)]
     outcomes_only: bool,
+    #[serde(default)]
+    revalidate:    bool,
 }
 
 impl TicketFollow {
     pub(crate) fn read(&self, repo: &Path, ledger: &Path) -> Result<Value, Box<dyn Error>> {
         let mut source = FindingSource::open(repo)?;
+        if self.revalidate {
+            // The write changes the memo key. Read the proof without collecting derived writes.
+            return LedgerSnapshot::read_projection(ledger, |db| self.plan(&mut source, db));
+        }
         source.start_follow_memos("ticket-follow");
         source.read_ledger(ledger, |source, db| self.plan(source, db))
     }
@@ -84,7 +90,11 @@ impl TicketFollow {
             let mut changes = Vec::new();
             for (index, held) in grouped {
                 let id = &self.ids[index];
-                let (item, ()) = reader.prove(source, id, &held, &tip, |_| Ok(()))?;
+                let item = if self.revalidate {
+                    reader.revalidate(source, &held, &tip)?
+                } else {
+                    reader.prove(source, id, &held, &tip, |_| Ok(()))?.0
+                };
                 let mut row = serde_json::to_value(Reading {
                     id,
                     anchor: &item.anchor,

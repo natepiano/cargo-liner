@@ -167,6 +167,20 @@ impl FollowReader {
         }
     }
 
+    pub(super) fn revalidate(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        site: &HeldSite,
+        tip: &str,
+    ) -> Result<FollowResult, QueueError> {
+        let (anchor, answer, outside) = self.reader.declaration(site, tip, source)?;
+        Ok(FollowResult {
+            anchor,
+            answer,
+            outside_refusal: outside.into(),
+        })
+    }
+
     pub(super) fn prove<T>(
         &mut self,
         source: &mut FindingSource<'_>,
@@ -185,14 +199,9 @@ impl FollowReader {
             Err(reason) => {
                 Reuse::FollowMemos.miss(reason);
                 tip_reads::start(tip);
-                let read = self.reader.declaration(site, tip, source);
+                let read = self.revalidate(source, site, tip);
                 let reads = tip_reads::finish();
-                let (anchor, answer, outside) = read?;
-                let item = FollowResult {
-                    anchor,
-                    answer,
-                    outside_refusal: outside.into(),
-                };
+                let item = read?;
                 let bytes = serde_json::to_vec(&item)?;
                 let span = save(&bytes)?;
                 FollowMemos::keep(source, id, key, tip, reads, bytes);
