@@ -203,14 +203,13 @@ mod tests {
 
     const CHECKED_CONTRACT: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../docs/cargo-berth/generated/output-contract.json"
+        "/generated/output-contract.json"
     );
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     const RESERVATION_ACQUISITION_SCHEMA: &str = "FirstTouchReservationAcquisition";
-    const GENERATED_OUTPUT_CONTRACT: &str =
-        include_str!("../../../docs/cargo-berth/generated/output-contract.json");
+    const GENERATED_OUTPUT_CONTRACT: &str = include_str!("../generated/output-contract.json");
     const OUTPUT_ENVELOPE_SCHEMA: &str = "output_envelope";
     const RESERVATION_SCOPE_SCHEMA: &str = "ReservationScope";
     const SELECTOR_MEMBER: &str = "kind";

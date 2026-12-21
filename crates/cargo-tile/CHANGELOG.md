@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Shim version 4 uses native capture setup to reduce the cost of each cargo call.
 
+### Removed
+
+- Removed the sccache statistics from the top border of the summary cell.
+
 ### Fixed
 
 - The native capture shim checks output streams directly. The fallback cause names the failed check.

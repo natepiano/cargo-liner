@@ -180,6 +180,11 @@ fn parse_handles(
     } else {
         TargetKind::Directory
     };
+    let moves = (MaskFlags::FAN_MOVED_FROM | MaskFlags::FAN_MOVED_TO).bits();
+    if kind == TargetKind::Directory && mask & (FAN_RENAME | moves) != 0 && file.is_none() {
+        change(Change::Lost(LostChanges::MissingMoveTarget));
+        return Ok(());
+    }
     if mask & FAN_RENAME != 0 {
         if old_name.is_none() && new_name.is_none() {
             return Err("rename has no usable location".into());
@@ -208,12 +213,9 @@ fn parse_handles(
     if mask & FAN_ONDIR != 0 {
         // A directory can have only its own FID, for example the root of a filesystem.
         if let Some(handle) = folder.or(file) {
-            let changes_path = (MaskFlags::FAN_CREATE
-                | MaskFlags::FAN_DELETE
-                | MaskFlags::FAN_MOVED_FROM
-                | MaskFlags::FAN_MOVED_TO)
-                .bits();
-            if mask & changes_path != 0 {
+            if mask & moves != 0 {
+                change(Change::Lost(LostChanges::MissingMoveTarget));
+            } else if mask & (MaskFlags::FAN_CREATE | MaskFlags::FAN_DELETE).bits() != 0 {
                 change(Change::DirectoryEntry(handle));
             } else {
                 change(Change::Folder(handle));
@@ -269,8 +271,6 @@ fn rename_changes(
                         kind,
                     },
                 ));
-            } else if kind == TargetKind::Directory {
-                change(Change::DirectoryEntry(parent));
             } else {
                 change(Change::Folder(parent));
             }
@@ -358,6 +358,10 @@ mod tests {
     use std::fs;
     use std::fs::File;
     use std::os::fd::AsFd;
+    use std::os::fd::AsRawFd;
+
+    use nix::sys::fanotify::MarkFlags;
+    use nix::sys::fanotify::MaskFlags;
 
     use super::WATCH_MASK;
     #[cfg(target_endian = "little")]
@@ -492,6 +496,19 @@ mod tests {
         let mut one_sided = Vec::new();
         parse(&rename, &mut |change| one_sided.push(change)).expect("parse a one-sided rename");
         assert_eq!(one_sided, [Change::Folder(first)]);
+        for mask in [
+            super::FAN_RENAME,
+            MaskFlags::FAN_MOVED_FROM.bits(),
+            MaskFlags::FAN_MOVED_TO.bits(),
+        ] {
+            if mask != super::FAN_RENAME {
+                rename[24] = super::FAN_EVENT_INFO_TYPE_DFID_NAME;
+            }
+            rename[8..16].copy_from_slice(&(mask | super::FAN_ONDIR).to_ne_bytes());
+            let mut changes = Vec::new();
+            parse(&rename, &mut |change| changes.push(change)).expect("parse a directory move");
+            assert_eq!(changes, [Change::Lost(LostChanges::MissingMoveTarget)]);
+        }
     }
 
     #[cfg(target_endian = "little")]
@@ -549,8 +566,46 @@ mod tests {
     }
 
     #[test]
+    fn a_hard_link_reports_a_create_and_a_change_without_a_parent() -> anyhow::Result<()> {
+        let path = crate::fixture::tempdir()?;
+        let folder = File::open(path.path())?;
+        let group = super::inode_mark(super::group()?, folder.as_fd(), WATCH_MASK)?;
+        let source = path.path().join("source");
+        fs::write(&source, [1; 8192])?;
+        let target = FileHandle::of(folder.as_fd(), c"source")?;
+        let parent = FileHandle::of_open(folder.as_fd())?;
+        let created = read_test_changes(&group)?;
+        let change = Change::LinkedFile(target, Operation::Change);
+        assert!(!created.contains(&change), "{created:?}");
+
+        // The file mark captures the change to the link count without a filesystem mark.
+        group.mark(
+            MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_INODE,
+            MaskFlags::FAN_ATTRIB,
+            Some(folder.as_raw_fd()),
+            Some(c"source"),
+        )?;
+        fs::hard_link(source, path.path().join("second"))?;
+        let linked = read_test_changes(&group)?;
+        assert!(linked.contains(&change), "{linked:?}");
+        for (events, name) in [(&created, c"source"), (&linked, c"second")] {
+            let create = Change::Target(
+                target,
+                TargetChange {
+                    operation: Operation::Create,
+                    parent,
+                    name: EventName::Named(name.to_owned()),
+                    kind: TargetKind::File,
+                },
+            );
+            assert!(events.contains(&create), "{events:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_child_event_gives_the_handle_of_the_marked_folder() {
-        let path = tempfile::tempdir().expect("make a folder");
+        let path = crate::fixture::tempdir().expect("make a folder");
         let folder = File::open(path.path()).expect("open the marked folder");
         let group = test_inode_watch(folder.as_fd()).expect("mark the folder");
 

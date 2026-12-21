@@ -216,6 +216,11 @@ wrapper allows the edit, leaves a pending marker whose `action` is `editing`,
 and the next journal write imports it. The engine honors the variable the same
 way when it is invoked directly.
 
+Without a bypass, `hook pre-tool-use` allows writes to Git metadata such as
+`.git/info/exclude` without a reservation or a journal entry. Inside the
+worktree, the hook refuses direct edits to `.git/cargo-berth` with exit 2.
+Use cargo-berth commands to change those files.
+
 ## Engine upgrades
 
 Install the new binary once. The installer needs no repository list.

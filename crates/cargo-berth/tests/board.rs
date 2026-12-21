@@ -388,10 +388,9 @@ fn targets_include_the_repository_trunk_and_only_non_released_reservations() {
 
 #[test]
 fn f003_board_json_schema_requires_a_non_nullable_row_target() {
-    let contract: serde_json::Value = serde_json::from_str(include_str!(
-        "../../../docs/cargo-berth/generated/output-contract.json"
-    ))
-    .expect("output contract JSON");
+    let contract: serde_json::Value =
+        serde_json::from_str(include_str!("../generated/output-contract.json"))
+            .expect("output contract JSON");
     let schemas = contract["schemas"].as_object().expect("output schemas");
     let mut checked = 0;
     for schema in schemas.values() {

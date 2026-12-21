@@ -79,7 +79,6 @@ use tui_pane::BarPalette;
 use tui_pane::CellContentExtent;
 use tui_pane::CellFadeProgress;
 use tui_pane::Keymap;
-use tui_pane::PaneFrameLabel;
 use tui_pane::SECTION_HEADER_INDENT;
 use tui_pane::SECTION_ITEM_INDENT;
 use tui_pane::ScanIndicator;
@@ -249,8 +248,6 @@ use crate::constants::SUMMARY_CELL_TITLE;
 use crate::constants::SUMMARY_DISK_LABEL;
 use crate::constants::SUMMARY_DISK_SEPARATOR;
 use crate::constants::SUMMARY_HIDDEN_COLUMNS;
-use crate::constants::SUMMARY_LABEL_BORDER_RESERVE;
-use crate::constants::SUMMARY_LABEL_RIGHT_INSET;
 use crate::constants::SUMMARY_MEMORY_LABEL;
 use crate::constants::SUMMARY_SHARED_COMPILER_CACHE_LABEL;
 use crate::constants::SUMMARY_UNATTRIBUTED_MEMORY_LABEL;
@@ -281,8 +278,6 @@ use crate::roster::RowInk;
 use crate::roster::TrackedGroup;
 use crate::roster::TrackedRow;
 use crate::roster::VisibleRoster;
-use crate::sccache::LabelRunKind;
-use crate::sccache::SccacheStats;
 use crate::settings;
 use crate::theme;
 use crate::tiles::TileContent;
@@ -483,7 +478,7 @@ fn draw_visible_panes(
         app.tiles.sample_motion(time);
     }
     let growth = app.loaded_config.config.tiles.growth();
-    let cells = Cells::from_prepared(prepared, &app.sccache);
+    let cells = Cells::from_prepared(prepared);
     app.tiles.set_view(app.loaded_config.config.tiles.view);
     if contents == TileGridContents::Shown && matches!(app.grid_view, GridView::Expanded { .. }) {
         app.tiles.prepare_covered(area, growth, &cells);
@@ -548,7 +543,7 @@ fn draw_cell_view(frame: &mut Frame, app: &mut App, area: Rect, display_time: Di
         app.free_disk_space,
         display_time,
     );
-    let mut cells = Cells::from_prepared(prepared, &app.sccache);
+    let mut cells = Cells::from_prepared(prepared);
     let command_remains = match &content {
         TileContent::Group(id) => cells.roster.groups().iter().any(|group| &group.id == id),
         TileContent::Summary | TileContent::Empty(_) => true,
@@ -598,7 +593,7 @@ fn restore_grid_after_collapse(
         }
     }
     let prepared = prepare_panes(app, area.height, display_time);
-    let cells = Cells::from_prepared(prepared, &app.sccache);
+    let cells = Cells::from_prepared(prepared);
     tui_pane::draw_tile_grid(
         frame.buffer_mut(),
         &mut app.tiles,
@@ -611,14 +606,14 @@ fn restore_grid_after_collapse(
 }
 
 /// Scrolling changes the source allocation, while the ordinary cell painter draws its rows.
-struct ExpandedCell<'a> {
-    cells:  Cells<'a>,
+struct ExpandedCell {
+    cells:  Cells,
     scroll: Cell<usize>,
     rows:   Cell<usize>,
     shown:  Cell<usize>,
 }
 
-impl TileCells<InvocationId> for ExpandedCell<'_> {
+impl TileCells<InvocationId> for ExpandedCell {
     fn summary_title(&self) -> &str { self.cells.summary_title() }
 
     fn prepare_frame(&self, allocations: impl FnOnce() -> Vec<(TileContent, Rect)>) {
@@ -712,7 +707,6 @@ impl TileCells<InvocationId> for ExpandedCell<'_> {
         self.cells.content_extent(content)
     }
     fn summary_foot(&self) -> SummaryFoot { self.cells.summary_foot() }
-    fn summary_labels(&self, rect: Rect) -> Vec<PaneFrameLabel> { self.cells.summary_labels(rect) }
 }
 
 #[cfg(test)]
@@ -1470,14 +1464,11 @@ mod expanded_view_tests {
 /// Summary frames resolved and painted by this draw's grid snapshot.
 struct DrawnSummaryFrames(Vec<Rect>);
 
-/// What the tile grid's cells hold, borrowed out of [`App`] for one
-/// frame.
-struct Cells<'a> {
+/// The grid uses these cells for one frame.
+struct Cells {
     /// Every command group, which the summary gathers and each group's
     /// own cell draws.
     roster:       Rc<VisibleRoster>,
-    /// What sccache reports, written along the summary cell's top border.
-    sccache:      &'a SccacheStats,
     summary_foot: Rc<SummaryFoot>,
     /// Content-row answers already computed during this draw.
     row_uses:     Rc<RefCell<HashMap<CellMeasurementKey, PreparedCellRows>>>,
@@ -1488,18 +1479,12 @@ struct Cells<'a> {
     view:         GridView,
 }
 
-impl<'a> Cells<'a> {
+impl Cells {
     #[cfg(test)]
-    fn new(
-        roster: &Roster,
-        hidden_commands: &[String],
-        view: &CommandView,
-        sccache: &'a SccacheStats,
-    ) -> Self {
+    fn new(roster: &Roster, hidden_commands: &[String], view: &CommandView) -> Self {
         Self::for_frame(
             roster.clone().visible(hidden_commands),
             view,
-            sccache,
             FreeDiskSpace::Unavailable,
             u16::MAX,
         )
@@ -1510,23 +1495,19 @@ impl<'a> Cells<'a> {
     fn for_frame(
         roster: VisibleRoster,
         view: &CommandView,
-        sccache: &'a SccacheStats,
         free_disk_space: FreeDiskSpace,
         height: u16,
     ) -> Self {
-        Self::from_prepared(
-            PreparedPaneFrame::new(
-                PreparedFrameTables::new(roster, view, height, Rc::default()),
-                free_disk_space,
-                &mut SummaryFootPreparation::default(),
-                DisplayFrameTime::Live,
-            ),
-            sccache,
-        )
+        Self::from_prepared(PreparedPaneFrame::new(
+            PreparedFrameTables::new(roster, view, height, Rc::default()),
+            free_disk_space,
+            &mut SummaryFootPreparation::default(),
+            DisplayFrameTime::Live,
+        ))
     }
 
     /// Keep geometry decisions local to this draw while retaining intrinsic work.
-    fn from_prepared(prepared: PreparedPaneFrame, sccache: &'a SccacheStats) -> Self {
+    fn from_prepared(prepared: PreparedPaneFrame) -> Self {
         let PreparedPaneFrame {
             tables: prepared,
             summary_foot,
@@ -1547,7 +1528,6 @@ impl<'a> Cells<'a> {
         drop(setup);
         Self {
             summary_foot,
-            sccache,
             row_uses: prepared.row_uses,
             allocation: prepared.allocation,
             paintings: prepared.paintings,
@@ -1589,7 +1569,7 @@ impl<'a> Cells<'a> {
     }
 }
 
-impl Cells<'_> {
+impl Cells {
     fn readout_row_ink(&self, content: &TileContent) -> RowPaintInk {
         match content {
             TileContent::Summary => heading_ink(&summary_rows(&self.roster)),
@@ -1612,7 +1592,7 @@ impl Cells<'_> {
     }
 }
 
-impl TileCells<InvocationId> for Cells<'_> {
+impl TileCells<InvocationId> for Cells {
     fn summary_title(&self) -> &str { SUMMARY_CELL_TITLE }
 
     fn prepare_frame(&self, allocations: impl FnOnce() -> Vec<(TileContent, Rect)>) {
@@ -1901,10 +1881,6 @@ impl TileCells<InvocationId> for Cells<'_> {
         );
         drop(repaint);
     }
-
-    fn summary_labels(&self, rect: Rect) -> Vec<PaneFrameLabel> {
-        sccache_label(self.sccache, rect)
-    }
 }
 
 /// Rows one cell paints inside the area above its readout.
@@ -1928,8 +1904,7 @@ fn content_row_use(
     hidden_commands: &[String],
     view: &CommandView,
 ) -> GroupRowUse {
-    let stats = SccacheStats::default();
-    let cells = Cells::new(roster, hidden_commands, view, &stats);
+    let cells = Cells::new(roster, hidden_commands, view);
     cells.prepare_frame(|| vec![(content.clone(), area)]);
     cells.row_use(content, area)
 }
@@ -2490,65 +2465,6 @@ fn memory_total(roster: &VisibleRoster) -> SummaryMemoryTotal {
         },
         (_, 0) => SummaryMemoryTotal::Complete(bytes),
         _ => SummaryMemoryTotal::AtLeast(bytes),
-    }
-}
-
-/// What sccache reports, written along the summary cell's top border.
-///
-/// The border rather than a row inside the cell: the summary is the one
-/// cell competing for rows against the builds themselves, and the top
-/// line is already drawn. It carries [`SUMMARY_CELL_TITLE`] at its left
-/// and has the rest of its length spare.
-///
-/// `None` when no server is running, when nothing has been read yet, or
-/// when the cell is too narrow for even the hit rate --
-/// [`SccacheStats::label`] is what settles which of those it is.
-fn sccache_label(sccache: &SccacheStats, rect: Rect) -> Vec<PaneFrameLabel> {
-    let room = rect
-        .width
-        .saturating_sub(cell_width(SUMMARY_CELL_TITLE))
-        .saturating_sub(SUMMARY_LABEL_BORDER_RESERVE);
-    let Some(runs) = sccache.label(room) else {
-        return Vec::new();
-    };
-    // Set from the right, so the reading stays where the eye last found
-    // it as the grid opens and closes cells around it.
-    let width = runs.iter().fold(0, |total: u16, run| {
-        total.saturating_add(cell_width(&run.text))
-    });
-    let mut x = rect
-        .right()
-        .saturating_sub(SUMMARY_LABEL_RIGHT_INSET)
-        .saturating_sub(width);
-    // A label carries one style, so each run is set as a label of its
-    // own beside the last. They land where they are put: the rung was
-    // chosen to fit the room left over, so no run ever asks for a cell
-    // another has taken.
-    runs.into_iter()
-        .map(|run| {
-            let width = cell_width(&run.text);
-            let area = Rect {
-                x,
-                y: rect.top(),
-                width,
-                height: 1,
-            };
-            x = x.saturating_add(width);
-            PaneFrameLabel {
-                area,
-                text: run.text,
-                style: Style::default().fg(run_color(run.kind)),
-            }
-        })
-        .collect()
-}
-
-/// The colour a run of the sccache label is set in: the figures stand
-/// out from the words naming them.
-fn run_color(kind: LabelRunKind) -> Color {
-    match kind {
-        LabelRunKind::Name => label_color(),
-        LabelRunKind::Value => warning_color(),
     }
 }
 
@@ -8799,8 +8715,7 @@ mod tests {
             let mut roster = entry_roster(now);
             roster.observe(Vec::new(), now + Duration::from_millis(100));
             roster.advance(now + Duration::from_millis(1650), Duration::from_secs(3));
-            let stats = SccacheStats::default();
-            let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+            let cells = Cells::new(&roster, &[], CommandView::long());
             let content = TileContent::Group(cells.roster.groups()[0].id.clone());
             let rect = Rect::new(0, 0, 202, 8);
             let clip = Rect::new(0, 0, 202, 10);
@@ -8921,8 +8836,7 @@ mod tests {
             let mut roster = entry_roster(now);
             roster.observe(Vec::new(), now + Duration::from_millis(100));
             roster.advance(now + Duration::from_millis(1580), Duration::from_secs(3));
-            let stats = SccacheStats::new();
-            let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+            let cells = Cells::new(&roster, &[], CommandView::long());
             assert_eq!(
                 cells.readout_row_ink(&TileContent::Group(roster.groups()[0].id.clone())),
                 RowPaintInk::Finished(RowInk::Ordinary(62))
@@ -8930,7 +8844,7 @@ mod tests {
             assert_eq!(roster.groups()[0].for_painting().lead.faded(), 62);
             roster.advance(now + Duration::from_millis(1650), Duration::from_secs(3));
             let content = TileContent::Group(roster.groups()[0].id.clone());
-            let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+            let cells = Cells::new(&roster, &[], CommandView::long());
             assert_eq!(
                 cells.readout_row_ink(&content),
                 RowPaintInk::Finished(RowInk::Brighten(63))
@@ -8956,8 +8870,7 @@ mod tests {
             let mut roster = entry_roster(now);
             roster.observe(Vec::new(), now + Duration::from_millis(100));
             roster.advance(now + Duration::from_millis(1650), Duration::from_secs(3));
-            let stats = SccacheStats::new();
-            let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+            let cells = Cells::new(&roster, &[], CommandView::long());
             let content = TileContent::Group(roster.groups()[0].id.clone());
             // Production captures the readout before drawing the command cell.
             let readout = cells.readout_row_ink(&content);
@@ -9100,8 +9013,7 @@ mod tests {
         }
 
         fn pid_and_readout_ink(roster: &Roster) -> Result<(Color, Color), &'static str> {
-            let stats = SccacheStats::new();
-            let cells = Cells::new(roster, &[], CommandView::long(), &stats);
+            let cells = Cells::new(roster, &[], CommandView::long());
             let (grid, buffer) = settled_buffer_with_cells(&cells, Rect::new(0, 0, 200, 24));
             let placement = grid
                 .placements(
@@ -9694,13 +9606,12 @@ mod tests {
         group.ancestry = AncestryWalk::LimitCut(vec![ancestor(100, "claude")]);
         let mut roster = Roster::new();
         roster.observe(vec![group], Instant::now());
-        let stats = SccacheStats::new();
         let view = CommandView::new(
             ProcessHierarchy::Hidden,
             ArgumentDetail::Default,
             &DefaultArguments::default(),
         );
-        let cells = Cells::new(&roster, &[], &view, &stats);
+        let cells = Cells::new(&roster, &[], &view);
         let area = Rect::new(0, 0, 160, 30);
         let (grid, buffer) = settled_buffer_with_cells(&cells, area);
         for placement in grid.placements(
@@ -9839,7 +9750,6 @@ mod tests {
             );
             roster.observe(vec![group.clone()], now + Duration::from_millis(100));
             roster.advance(now + Duration::from_millis(2600), Duration::from_secs(3));
-            let stats = SccacheStats::default();
             let mut tables = frame_preparation::PreparedTables::default();
             let mut view = CommandView::long().clone();
             let canvas = Rect::new(3, 5, 170, height + 10);
@@ -9863,17 +9773,14 @@ mod tests {
                     6 => area.x += 2,
                     _ => {},
                 }
-                let cells = Cells::from_prepared(
-                    tables.for_frame(
-                        &mut roster,
-                        &[],
-                        &view,
-                        height,
-                        FreeDiskSpace::Unavailable,
-                        DisplayFrameTime::Live,
-                    ),
-                    &stats,
-                );
+                let cells = Cells::from_prepared(tables.for_frame(
+                    &mut roster,
+                    &[],
+                    &view,
+                    height,
+                    FreeDiskSpace::Unavailable,
+                    DisplayFrameTime::Live,
+                ));
                 for content in [
                     TileContent::Summary,
                     TileContent::Group(cells.roster.groups()[0].id.clone()),
@@ -9924,19 +9831,15 @@ mod tests {
             }));
             let mut roster = Roster::default();
             roster.observe(vec![group], Instant::now());
-            let stats = SccacheStats::default();
             let mut tables = frame_preparation::PreparedTables::default();
-            let cells = Cells::from_prepared(
-                tables.for_frame(
-                    &mut roster,
-                    &[],
-                    CommandView::long(),
-                    height,
-                    FreeDiskSpace::Unavailable,
-                    DisplayFrameTime::Live,
-                ),
-                &stats,
-            );
+            let cells = Cells::from_prepared(tables.for_frame(
+                &mut roster,
+                &[],
+                CommandView::long(),
+                height,
+                FreeDiskSpace::Unavailable,
+                DisplayFrameTime::Live,
+            ));
             let content = TileContent::Group(cells.roster.groups()[0].id.clone());
             let area = Rect::new(5, 7, 160, height);
             let original = Buffer::empty(Rect::new(3, 5, 170, height + 10));
@@ -10008,9 +9911,8 @@ mod tests {
         let mut roster = Roster::default();
         roster.observe(vec![group], Instant::now());
         let content = TileContent::Group(InvocationId::for_test(first_pid));
-        let stats = SccacheStats::default();
         let area = Rect::new(0, 0, width, 22);
-        let cells = Cells::new(&roster, &[], CommandView::short(), &stats);
+        let cells = Cells::new(&roster, &[], CommandView::short());
         let inner = tui_pane::frame_inner(area);
         let mut buffer = Buffer::empty(area);
         tui_pane::draw_tile_cell(
@@ -10993,7 +10895,7 @@ mod tests {
     }
 
     /// Paint every table with the same prepared provider and a hidden-row allocation.
-    fn shot_table_texts(cells: &Cells<'_>, width: u16) -> Vec<String> {
+    fn shot_table_texts(cells: &Cells, width: u16) -> Vec<String> {
         cells
             .roster
             .groups()
@@ -11014,7 +10916,7 @@ mod tests {
     }
 
     fn assert_shot_frame_columns(
-        cells: &Cells<'_>,
+        cells: &Cells,
         view: &CommandView,
         arguments: &[&str],
         pid: u32,
@@ -11073,7 +10975,7 @@ mod tests {
         }
     }
 
-    fn assert_main_state_columns(cells: &Cells<'_>, width: u16, failures: &mut Vec<String>) {
+    fn assert_main_state_columns(cells: &Cells, width: u16, failures: &mut Vec<String>) {
         let width = if width == 48 { 64 } else { width };
         let view = &cells.grids.commands.0.view;
         for group in cells.roster.groups() {
@@ -11307,9 +11209,8 @@ mod tests {
     fn a_forty_column_summary_uses_its_rows_for_the_next_directory() {
         let roster = forty_column_summary_roster();
         let area = Rect::new(0, 0, 40, 49);
-        let sccache = SccacheStats::new();
         let hidden = hidden_commands();
-        let cells = Cells::new(&roster, &hidden, CommandView::short(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::short());
         let (grid, buffer) = settled_buffer_with_cells(&cells, area);
         let placements = grid.placements(
             area,
@@ -11388,11 +11289,9 @@ mod tests {
         let groups = CensusSequence::default().sample(&records);
         let mut roster = Roster::new();
         roster.observe(groups, Instant::now());
-        let stats = SccacheStats::default();
         let cells = Cells::for_frame(
             roster.visible(&[]),
             CommandView::long(),
-            &stats,
             FreeDiskSpace::Unavailable,
             50,
         );
@@ -11548,11 +11447,9 @@ mod tests {
             CounterState::NoCurrentProgress
         ));
 
-        let stats = SccacheStats::default();
         let cells = Cells::for_frame(
             roster.visible(&[]),
             CommandView::long(),
-            &stats,
             FreeDiskSpace::Unavailable,
             50,
         );
@@ -11620,11 +11517,9 @@ mod tests {
             })
             .collect();
         app.roster.observe(groups, Instant::now());
-        let stats = SccacheStats::default();
         let cells = Cells::for_frame(
             app.roster.visible(&[]),
             CommandView::short(),
-            &stats,
             FreeDiskSpace::Unavailable,
             120,
         );
@@ -11787,11 +11682,9 @@ mod tests {
         })
         .collect();
         roster.observe(groups, Instant::now());
-        let stats = SccacheStats::default();
         let cells = Cells::for_frame(
             roster.visible(&[]),
             CommandView::long(),
-            &stats,
             FreeDiskSpace::Unavailable,
             32,
         );
@@ -11816,11 +11709,9 @@ mod tests {
     #[test]
     fn blocked_frames_keep_ordinary_cell_gaps_at_two_hundred_columns() {
         let mut app = subcommand_frame(CommandView::short(), &["clippy", "--locked"], 4_180_000);
-        let stats = SccacheStats::default();
         let cells = Cells::for_frame(
             app.roster.visible(&[]),
             CommandView::short(),
-            &stats,
             FreeDiskSpace::Unavailable,
             120,
         );
@@ -12033,11 +11924,9 @@ mod tests {
             app.roster.observe(groups, Instant::now());
         }
         {
-            let stats = SccacheStats::default();
             let cells = Cells::for_frame(
                 app.roster.visible(&[]),
                 view,
-                &stats,
                 FreeDiskSpace::Unavailable,
                 height,
             );
@@ -12417,12 +12306,10 @@ mod tests {
             })
             .collect();
         roster.observe(vec![group], Instant::now());
-        let stats = SccacheStats::default();
         let area = LARGE_TABLE_TEST_AREA;
         let cells = Cells::for_frame(
             roster.visible(&[]),
             CommandView::short(),
-            &stats,
             FreeDiskSpace::Unavailable,
             area.height.saturating_sub(3),
         );
@@ -12484,8 +12371,7 @@ mod tests {
             ))],
             Instant::now(),
         );
-        let stats = SccacheStats::default();
-        let cells = Cells::new(&roster, &[], CommandView::short(), &stats);
+        let cells = Cells::new(&roster, &[], CommandView::short());
         let content = TileContent::Group(roster.groups()[0].id.clone());
         ROW_USE_LAYOUTS.with(|layouts| layouts.borrow_mut().clear());
         LIMIT_ROW_USE_LAYOUTS.with(|limit| limit.set(true));
@@ -14364,11 +14250,9 @@ mod tests {
     #[test]
     fn a_height_cut_keeps_its_hidden_childs_compiler_column() {
         let mut roster = reading_scope_roster();
-        let stats = SccacheStats::default();
         let cells = Cells::for_frame(
             roster.visible(&[]),
             CommandView::long(),
-            &stats,
             FreeDiskSpace::Unavailable,
             3,
         );
@@ -14491,11 +14375,9 @@ mod tests {
     #[test]
     fn a_summary_alone_uses_its_last_row_for_a_separator_before_its_foot() {
         let mut roster = directory_rich_roster(&[1; 26]);
-        let stats = SccacheStats::new();
         let cells = Cells::for_frame(
             roster.visible(&[]),
             CommandView::short(),
-            &stats,
             FreeDiskSpace::Unavailable,
             46,
         );
@@ -15003,13 +14885,11 @@ mod tests {
             vec![cargo_group(first), cargo_group(second)],
             Instant::now(),
         );
-        let sccache = SccacheStats::new();
         for view in [CommandView::short(), CommandView::long()] {
             let area = Rect::new(0, 0, 46, 16);
             let cells = Cells::for_frame(
                 roster.visible(&[]),
                 view,
-                &sccache,
                 FreeDiskSpace::Unavailable,
                 area.height,
             );
@@ -15036,9 +14916,8 @@ mod tests {
         group.ancestry = AncestryWalk::LimitCut(vec![ancestor(100, "claude")]);
         let mut roster = Roster::new();
         roster.observe(vec![group], Instant::now());
-        let sccache = SccacheStats::new();
         for view in [CommandView::short(), CommandView::long()] {
-            let cells = Cells::new(&roster, &[], view, &sccache);
+            let cells = Cells::new(&roster, &[], view);
             let area = Rect::new(0, 0, 160, 30);
             let (grid, buffer) = settled_buffer_with_cells(&cells, area);
             for placement in grid.placements(
@@ -15088,11 +14967,9 @@ mod tests {
             vec![cargo_group(first), cargo_group(second)],
             Instant::now(),
         );
-        let sccache = SccacheStats::new();
         let cells = Cells::for_frame(
             roster.visible(&[]),
             CommandView::long(),
-            &sccache,
             FreeDiskSpace::Unavailable,
             3,
         );
@@ -15115,8 +14992,7 @@ mod tests {
             vec![cargo_group(first), cargo_group(second)],
             Instant::now(),
         );
-        let sccache = SccacheStats::new();
-        let cells = Cells::new(&roster, &[], CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &[], CommandView::long());
         for (group, reading) in roster.groups().iter().zip(["84%", "58%"]) {
             let area = Rect::new(0, 0, 160, 6);
             let mut buffer = Buffer::empty(area);
@@ -15220,12 +15096,10 @@ mod tests {
             vec![cargo_group(first), cargo_group(second), cargo_group(third)],
             Instant::now(),
         );
-        let sccache = SccacheStats::new();
         let area = Rect::new(1, 1, width - 2, 8);
         let cells = Cells::for_frame(
             roster.visible(&[]),
             view,
-            &sccache,
             FreeDiskSpace::Unavailable,
             area.height,
         );
@@ -15415,10 +15289,9 @@ mod tests {
     #[test]
     fn a_summarys_foot_counts_content_without_surrendered_separators() {
         let roster = directory_rich_roster(&[1, 1, 1, 1]);
-        let sccache = SccacheStats::new();
         for (height, ink) in [(12, success_color()), (11, tui_pane::error_color())] {
             let area = Rect::new(0, 0, 162, height);
-            let cells = Cells::new(&roster, &[], CommandView::long(), &sccache);
+            let cells = Cells::new(&roster, &[], CommandView::long());
             let mut grid = TileGrid::new();
             grid.set_view(TileView::Summary);
             let growth = TileGrowth {
@@ -15511,8 +15384,7 @@ mod tests {
     #[test]
     fn a_summary_can_lend_separators_without_losing_any_process() {
         let roster = directory_rich_roster(&[1, 6, 1, 1]);
-        let sccache = SccacheStats::new();
-        let cells = Cells::new(&roster, &[], CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &[], CommandView::long());
         for (height, drawn) in [(12, 12), (11, 9), (10, 9), (9, 9)] {
             let use_rows = cells.row_use(&TileContent::Summary, Rect::new(0, 0, 160, height));
             assert_eq!(use_rows.drawn, drawn);
@@ -15537,9 +15409,8 @@ mod tests {
                 ancestors.push(shell(200, "bash"));
             }
             let roster = roster_with_ancestry(lead, vec![], ancestors);
-            let sccache = SccacheStats::new();
             for view in [CommandView::short(), CommandView::long()] {
-                let cells = Cells::new(&roster, &[], view, &sccache);
+                let cells = Cells::new(&roster, &[], view);
                 let group = &roster.groups()[0];
                 let area = Rect::new(0, 0, 160, 10);
                 let mut buffer = Buffer::empty(area);
@@ -15577,7 +15448,6 @@ mod tests {
         roster.observe(vec![group], now);
         roster.observe(vec![], now);
         roster.advance(now + Duration::from_secs(1), Duration::from_secs(4));
-        let sccache = SccacheStats::new();
         let area = Rect::new(0, 0, 160, 30);
         let growth = TileGrowth {
             initial_rows:  12,
@@ -15585,7 +15455,7 @@ mod tests {
             widen_summary: false,
         };
         for view in [CommandView::short(), CommandView::long()] {
-            let cells = Cells::new(&roster, &[], view, &sccache);
+            let cells = Cells::new(&roster, &[], view);
             let (mut grid, _) = settled_buffer_with_cells(&cells, area);
             for focus in [1, 2] {
                 grid.focus_cell(focus);
@@ -16061,10 +15931,9 @@ mod tests {
             invocation(500, &[PORT_SUBCOMMAND_NAME, "--release"]),
             vec![invocation(501, &["build"])],
         );
-        let sccache = SccacheStats::new();
         let hidden = Vec::new();
         for view in [CommandView::short(), CommandView::long()] {
-            let cells = Cells::new(&roster, &hidden, view, &sccache);
+            let cells = Cells::new(&roster, &hidden, view);
             let area = Rect::new(0, 0, 160, 16);
             let mut buffer = Buffer::empty(area);
             cells.draw(
@@ -16546,8 +16415,7 @@ mod tests {
         wide.managed = Measurement::Reading(123);
         let mut roster = Roster::new();
         roster.observe(vec![cargo_group(narrow), cargo_group(wide)], Instant::now());
-        let sccache = SccacheStats::new();
-        let cells = Cells::new(&roster, &[], CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &[], CommandView::long());
         for width in [64, 200] {
             let mut buffer = Buffer::empty(Rect::new(0, 0, width, 8));
             for (index, group) in roster.groups().iter().enumerate() {
@@ -16671,8 +16539,7 @@ mod tests {
             ],
             Instant::now(),
         );
-        let sccache = SccacheStats::new();
-        let cells = Cells::new(&roster, &[], CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &[], CommandView::long());
         for width in [38, 62, 198] {
             for content in [
                 TileContent::Summary,
@@ -16737,8 +16604,7 @@ mod tests {
             ],
             Instant::now(),
         );
-        let sccache = SccacheStats::new();
-        let cells = Cells::new(&roster, &[], CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &[], CommandView::long());
         let mut buffer = Buffer::empty(Rect::new(0, 0, 200, 8));
         for (index, group) in roster.groups().iter().enumerate() {
             cells.draw(
@@ -17093,8 +16959,7 @@ mod tests {
     #[test]
     fn the_summary_formats_free_disk_space_after_memory() {
         let roster = memory_roster(&[(4100, Measurement::Reading(BYTES_PER_GIBIBYTE))]);
-        let stats = SccacheStats::new();
-        let mut cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+        let mut cells = Cells::new(&roster, &[], CommandView::long());
         for (disk, expected) in [
             (FreeDiskSpace::Available(0), "mem 1.0G  disk 0.0G"),
             (
@@ -17133,8 +16998,7 @@ mod tests {
 
     fn assert_disk_after_memory_at_widths(widths: impl Iterator<Item = u16>) {
         let roster = memory_roster(&[(4100, Measurement::Reading(BYTES_PER_GIBIBYTE))]);
-        let stats = SccacheStats::new();
-        let mut cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+        let mut cells = Cells::new(&roster, &[], CommandView::long());
         cells.summary_foot = SummaryFootPreparation::default().for_frame(
             &cells.roster,
             FreeDiskSpace::Available(BYTES_PER_GIBIBYTE * 5 / 2),
@@ -18134,7 +17998,6 @@ mod tests {
             vec![make_family(6000, PORT_SUBCOMMAND_NAME), visible],
             Instant::now(),
         );
-        let stats = SccacheStats::default();
         let hidden = hidden_commands();
         let area = Rect::new(0, 0, 160, 15);
         let content = TileContent::Group(InvocationId::for_test(6100));
@@ -18142,7 +18005,6 @@ mod tests {
         Cells::for_frame(
             baseline.visible(&hidden),
             CommandView::long(),
-            &stats,
             FreeDiskSpace::Unavailable,
             area.height,
         )
@@ -18151,7 +18013,6 @@ mod tests {
         Cells::for_frame(
             roster.visible(&hidden),
             CommandView::long(),
-            &stats,
             FreeDiskSpace::Unavailable,
             area.height,
         )
@@ -18190,10 +18051,9 @@ mod tests {
             }],
             now,
         );
-        let stats = SccacheStats::default();
         let area = Rect::new(0, 0, 160, 15);
         let mut buffer = Buffer::empty(area);
-        Cells::new(&roster, &hidden_commands(), CommandView::long(), &stats).draw(
+        Cells::new(&roster, &hidden_commands(), CommandView::long()).draw(
             &mut buffer,
             &TileContent::Group(InvocationId::for_test(6100)),
             area,
@@ -18258,12 +18118,10 @@ mod tests {
                 Measurement::Unavailable(MeasurementAbsence::Unproven)
             );
         }
-        let stats = SccacheStats::default();
         let area = Rect::new(0, 0, 160, 15);
         let cells = Cells::for_frame(
             visible,
             CommandView::long(),
-            &stats,
             FreeDiskSpace::Unavailable,
             area.height,
         );
@@ -18284,13 +18142,7 @@ mod tests {
             let config: Config = toml::from_str(&format!("[commands]\n{key} = [\"build\"]\n"))
                 .unwrap_or_else(|error| panic!("invalid config: {error}"));
             let roster = roster_of(invocation(4100, arguments), Vec::new());
-            let stats = SccacheStats::default();
-            let cells = Cells::new(
-                &roster,
-                &config.commands.hidden,
-                CommandView::long(),
-                &stats,
-            );
+            let cells = Cells::new(&roster, &config.commands.hidden, CommandView::long());
             assert_eq!(cells.demands(&[]).groups.len(), 0, "{key}: {arguments:?}");
             let area = Rect::new(0, 0, 160, 12);
             for content in [
@@ -18368,13 +18220,7 @@ mod tests {
                 ),
                 Vec::new(),
             );
-            let stats = SccacheStats::default();
-            let cells = Cells::new(
-                &roster,
-                &config.commands.hidden,
-                CommandView::long(),
-                &stats,
-            );
+            let cells = Cells::new(&roster, &config.commands.hidden, CommandView::long());
             assert_eq!(
                 cells.demands(&[]).groups[0].id,
                 InvocationId::for_test(4100)
@@ -18419,8 +18265,7 @@ mod tests {
             Instant::now(),
         );
         let hidden = hidden_commands();
-        let stats = SccacheStats::default();
-        let cells = Cells::new(&roster, &hidden, CommandView::long(), &stats);
+        let cells = Cells::new(&roster, &hidden, CommandView::long());
         let area = Rect::new(0, 0, 160, 12);
         for content in [
             TileContent::Summary,
@@ -18485,8 +18330,7 @@ mod tests {
             vec![ancestor(5000, "claude")],
         );
         let hidden = hidden_commands();
-        let stats = SccacheStats::default();
-        let cells = Cells::new(&roster, &hidden, CommandView::long(), &stats);
+        let cells = Cells::new(&roster, &hidden, CommandView::long());
         let area = Rect::new(0, 0, 160, 20);
         let mut buffer = Buffer::empty(area);
         cells.draw(
@@ -18551,7 +18395,6 @@ mod tests {
         let mut roster = Roster::for_test(initial);
         let now = Instant::now();
         let hidden_commands = hidden_commands();
-        let stats = SccacheStats::default();
         for scan in [
             vec![visible.clone(), cargo_group(hidden)],
             vec![nested],
@@ -18562,14 +18405,12 @@ mod tests {
             let expected = Cells::for_frame(
                 baseline.visible(&hidden_commands),
                 CommandView::long(),
-                &stats,
                 FreeDiskSpace::Unavailable,
                 u16::MAX,
             );
             let actual = Cells::for_frame(
                 roster.visible(&hidden_commands),
                 CommandView::long(),
-                &stats,
                 FreeDiskSpace::Unavailable,
                 u16::MAX,
             );
@@ -20568,14 +20409,13 @@ mod tests {
         inner_width: u16,
         view: &CommandView,
     ) -> Buffer {
-        let sccache = SccacheStats::new();
         let hidden_commands = hidden_commands();
-        let cells = Cells::new(roster, &hidden_commands, view, &sccache);
+        let cells = Cells::new(roster, &hidden_commands, view);
         summary_alone_buffer_with_cells(&cells, inner_width)
     }
 
     /// Keep the same frame inputs while the width test changes only its viewport.
-    fn summary_alone_buffer_with_cells(cells: &Cells<'_>, inner_width: u16) -> Buffer {
+    fn summary_alone_buffer_with_cells(cells: &Cells, inner_width: u16) -> Buffer {
         let area = Rect::new(0, 0, inner_width.saturating_add(2), 8);
         let mut buffer = Buffer::empty(area);
         let mut grid = tui_pane::TileGrid::new();
@@ -20698,8 +20538,7 @@ mod tests {
     #[test]
     fn cell_paint_inputs_report_geometry_changes() {
         let roster = directory_rich_roster(&[12; 5]);
-        let stats = SccacheStats::default();
-        let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+        let cells = Cells::new(&roster, &[], CommandView::long());
         let area = Rect::new(0, 0, 160, 40);
         let (mut grid, _) = settled_buffer_with_cells(&cells, area);
         grid.hold_motion_at_half_for_test();
@@ -20738,8 +20577,7 @@ mod tests {
     #[test]
     fn full_repaint_cost_at_forty_rows() {
         let roster = directory_rich_roster(&[12; 5]);
-        let stats = SccacheStats::default();
-        let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+        let cells = Cells::new(&roster, &[], CommandView::long());
         let area = Rect::new(0, 0, 160, 40);
         let (mut grid, _) = settled_buffer_with_cells(&cells, area);
         let growth = TileGrowth {
@@ -20783,9 +20621,8 @@ mod tests {
 
     /// Draw a settled production grid for the command-cell content checks.
     fn settled_cells_buffer(roster: &Roster, area: Rect) -> (TileGrid<InvocationId>, Buffer) {
-        let sccache = SccacheStats::new();
         let hidden_commands = hidden_commands();
-        let cells = Cells::new(roster, &hidden_commands, CommandView::long(), &sccache);
+        let cells = Cells::new(roster, &hidden_commands, CommandView::long());
         settled_buffer_with_cells(&cells, area)
     }
 
@@ -20809,8 +20646,7 @@ mod tests {
             now + Duration::from_secs(1),
             Duration::from_secs(DEFAULT_FADE_SECONDS),
         );
-        let sccache = SccacheStats::new();
-        let cells = Cells::new(&roster, &hidden, CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::long());
         let group = &roster.groups()[0];
         assert!(group.rows().skip(1).any(|row| row.faded() > 0));
         assert_eq!(
@@ -20830,7 +20666,7 @@ mod tests {
             .min()
             .unwrap_or_default();
         assert!(fade > 0);
-        let cells = Cells::new(&roster, &hidden, CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::long());
         assert_eq!(
             cells.readout_row_ink(&TileContent::Group(group.id.clone())),
             RowPaintInk::Finished(RowInk::Ordinary(fade))
@@ -20866,8 +20702,7 @@ mod tests {
         let rows = summary_rows(&visible);
         let fade = rows.iter().map(|row| row.faded()).min().unwrap_or_default();
         assert!(fade > 0, "finished summary rows fade");
-        let sccache = SccacheStats::new();
-        let cells = Cells::new(&roster, &hidden, CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::long());
         assert_eq!(
             cells.readout_row_ink(&TileContent::Summary),
             RowPaintInk::Finished(RowInk::Ordinary(fade))
@@ -20902,7 +20737,7 @@ mod tests {
             }],
             now + Duration::from_secs(1),
         );
-        let cells = Cells::new(&roster, &hidden, CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::long());
         assert_eq!(
             cells.readout_row_ink(&TileContent::Summary),
             RowPaintInk::Live
@@ -20910,9 +20745,9 @@ mod tests {
     }
 
     /// Production cells with the trait's every-row default retained.
-    struct CellsWithoutRowReport<'a>(Cells<'a>);
+    struct CellsWithoutRowReport(Cells);
 
-    impl TileCells<InvocationId> for CellsWithoutRowReport<'_> {
+    impl TileCells<InvocationId> for CellsWithoutRowReport {
         fn prepare_frame(&self, allocations: impl FnOnce() -> Vec<(TileContent, Rect)>) {
             self.0.prepare_frame(allocations);
         }
@@ -20926,8 +20761,6 @@ mod tests {
         fn draw(&self, buffer: &mut Buffer, content: &TileContent, inner: Rect, ground: Color) {
             self.0.draw(buffer, content, inner, ground);
         }
-
-        fn summary_labels(&self, rect: Rect) -> Vec<PaneFrameLabel> { self.0.summary_labels(rect) }
     }
 
     /// A roster with one independently tiled command per requested cell.
@@ -21075,10 +20908,9 @@ mod tests {
         (TileGrid<InvocationId>, Buffer),
         (TileGrid<InvocationId>, Buffer),
     ) {
-        let sccache = SccacheStats::new();
         let hidden_commands = hidden_commands();
-        let production = Cells::new(roster, &hidden_commands, view, &sccache);
-        let mut former = Cells::new(roster, &hidden_commands, view, &sccache);
+        let production = Cells::new(roster, &hidden_commands, view);
+        let mut former = Cells::new(roster, &hidden_commands, view);
         former.grids.summary.0.separation = DirectorySeparation::KeepTogether;
         let without_report = CellsWithoutRowReport(former);
         (
@@ -21276,9 +21108,8 @@ mod tests {
     #[test]
     fn a_near_full_summary_yields_separators_for_hidden_process_rows() {
         let roster = directory_rich_roster(&[4, 5, 4, 5, 4, 5]);
-        let sccache = SccacheStats::new();
         let hidden = hidden_commands();
-        let cells = Cells::new(&roster, &hidden, CommandView::short(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::short());
         let area = Rect::new(0, 0, 200, 64);
         let (grid, buffer) = settled_buffer_with_cells(&cells, area);
         let placements = grid.placements(
@@ -21354,9 +21185,8 @@ mod tests {
     #[test]
     fn near_full_summary_and_command_cells_leave_no_blank_rows_above_the_foot() {
         let roster = directory_rich_roster(&[4, 5, 4, 5, 4, 5]);
-        let sccache = SccacheStats::new();
         let hidden = hidden_commands();
-        let cells = Cells::new(&roster, &hidden, CommandView::short(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::short());
         for height in [63, 64] {
             let area = Rect::new(0, 0, 200, height);
             let (grid, buffer) = settled_buffer_with_cells(&cells, area);
@@ -21419,17 +21249,16 @@ mod tests {
         let roster = directory_rich_roster(&[4, 5, 4, 5, 4, 5]);
         let area = Rect::new(0, 0, 200, 58);
         let target = TileContent::Group(roster.groups()[0].id.clone());
-        let sccache = SccacheStats::new();
         let hidden = hidden_commands();
         let view = CommandView::short();
-        let mut former_cells = Cells::new(&roster, &hidden, view, &sccache);
+        let mut former_cells = Cells::new(&roster, &hidden, view);
         former_cells.grids.summary.0.separation = DirectorySeparation::KeepTogether;
         let (former_grid, former_buffer) =
             settled_buffer_with_cells(&CellsWithoutRowReport(former_cells), area);
         let former = blank_rows_beside_hidden_content(&roster, &former_grid, &former_buffer, area);
         assert!(former.contains(&target));
 
-        let cells = Cells::new(&roster, &hidden, view, &sccache);
+        let cells = Cells::new(&roster, &hidden, view);
         for height in 53..=67 {
             let area = Rect { height, ..area };
             let mut grid = test_cell_grid();
@@ -21440,7 +21269,7 @@ mod tests {
     }
 
     fn assert_no_command_cell_keeps_a_row_beside_hidden_content(
-        cells: &Cells<'_>,
+        cells: &Cells,
         grid: &TileGrid<InvocationId>,
         buffer: &Buffer,
         area: Rect,
@@ -21458,9 +21287,8 @@ mod tests {
     #[test]
     fn a_command_cell_uses_its_spare_row_between_the_last_two_directory_groups() {
         let roster = directory_rich_roster(&[4, 5, 4, 5, 4, 5]);
-        let sccache = SccacheStats::new();
         let hidden = hidden_commands();
-        let cells = Cells::new(&roster, &hidden, CommandView::short(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::short());
         for height in (57..=67).step_by(2) {
             let area = Rect::new(0, 0, 200, height);
             let (grid, buffer) = settled_buffer_with_cells(&cells, area);
@@ -21592,8 +21420,7 @@ mod tests {
     fn painted_and_retained_rows_share_one_measurement() {
         let roster = ancestry_transfer_roster(1);
         let hidden = hidden_commands();
-        let sccache = SccacheStats::new();
-        let cells = Cells::new(&roster, &hidden, CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &hidden, CommandView::long());
         let content = TileContent::Group(roster.groups()[0].id.clone());
         let area = Rect::new(0, 0, 24, 2);
 
@@ -21699,9 +21526,8 @@ mod tests {
         let mut grid = tui_pane::TileGrid::new();
         grid.set_min_tile_width(MIN_CELL_WIDTH);
         grid.set_min_tile_height(MIN_CELL_HEIGHT);
-        let sccache = SccacheStats::new();
         let hidden_commands = hidden_commands();
-        let cells = Cells::new(&roster, &hidden_commands, CommandView::long(), &sccache);
+        let cells = Cells::new(&roster, &hidden_commands, CommandView::long());
         let short = Rect::new(0, 0, 40, 6);
         let mut buffer = Buffer::empty(short);
         tui_pane::draw_tile_grid(
@@ -21952,10 +21778,9 @@ mod tests {
         lead.subtree_resource_use.memory = lead.resource_use.memory;
         let roster = roster_of(lead, Vec::new());
         let empty_roster = Roster::new();
-        let sccache = SccacheStats::new();
         let hidden = hidden_commands();
-        let occupied_cells = Cells::new(&roster, &hidden, CommandView::long(), &sccache);
-        let empty_cells = Cells::new(&empty_roster, &hidden, CommandView::long(), &sccache);
+        let occupied_cells = Cells::new(&roster, &hidden, CommandView::long());
+        let empty_cells = Cells::new(&empty_roster, &hidden, CommandView::long());
         let occupied_values = [
             "~/rust/cargo-liner",
             "4100",
@@ -23679,8 +23504,7 @@ mod tests {
         fn command_frame(row: &TrackedRow, width: u16) -> (Line<'static>, Buffer) {
             let mut roster = Roster::new();
             roster.observe(vec![cargo_group(row.process.clone())], Instant::now());
-            let stats = SccacheStats::default();
-            let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+            let cells = Cells::new(&roster, &[], CommandView::long());
             let area = Rect::new(0, 0, width.saturating_add(2), 6);
             let mut buffer = Buffer::empty(area);
             cells.draw(
@@ -23722,8 +23546,7 @@ mod tests {
             let row = row_at("~/rust/hana", Some(compiling(33, 100)));
             let mut roster = Roster::new();
             roster.observe(vec![cargo_group(row.process.clone())], Instant::now());
-            let stats = SccacheStats::default();
-            let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+            let cells = Cells::new(&roster, &[], CommandView::long());
             let area = Rect::new(0, 0, 80, 3);
             let mut buffer = Buffer::empty(area);
             cells.draw(
@@ -23761,8 +23584,7 @@ mod tests {
                 let row = row_at("~/rust/hana", state);
                 let mut roster = Roster::new();
                 roster.observe(vec![cargo_group(row.process.clone())], Instant::now());
-                let stats = SccacheStats::default();
-                let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+                let cells = Cells::new(&roster, &[], CommandView::long());
                 let content = TileContent::Group(row.process.invocation_id.clone());
                 assert_eq!(
                     cells.demands(&[(content.clone(), 80)]).groups[0].rows,
@@ -23866,8 +23688,7 @@ mod tests {
             let row = row_at("/a/unique-directory", None);
             let mut roster = Roster::new();
             roster.observe(vec![cargo_group(row.process.clone())], Instant::now());
-            let stats = SccacheStats::default();
-            let cells = Cells::new(&roster, &[], CommandView::long(), &stats);
+            let cells = Cells::new(&roster, &[], CommandView::long());
             let content = TileContent::Group(row.process.invocation_id.clone());
             let area = Rect::new(0, 0, 120, 6);
             let mut buffer = Buffer::empty(area);

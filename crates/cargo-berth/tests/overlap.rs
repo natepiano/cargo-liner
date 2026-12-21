@@ -82,8 +82,7 @@ fn assert_publication_status(acquisition: &serde_json::Value, field: &str) {
 }
 
 fn checked_output_contract() -> serde_json::Value {
-    let serialized_contract =
-        include_str!("../../../docs/cargo-berth/generated/output-contract.json");
+    let serialized_contract = include_str!("../generated/output-contract.json");
     serde_json::from_str(serialized_contract).expect("checked-in output contract should decode")
 }
 

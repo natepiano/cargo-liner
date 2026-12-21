@@ -141,5 +141,6 @@ pub(crate) use target::TargetSelectionRequest;
 pub(crate) use target::TargetSource;
 pub(crate) use target::resolve_claim_target;
 pub(crate) use worktree_context::ExistingCoordinationRun;
+pub(crate) use worktree_context::GitFileLocation;
 pub(crate) use worktree_context::RegisteredWorktreeAvailability;
 pub(crate) use worktree_context::WorktreeContext;

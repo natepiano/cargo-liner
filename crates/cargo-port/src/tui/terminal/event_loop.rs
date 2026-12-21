@@ -427,7 +427,6 @@ struct FrameKey {
     operation_animation: OperationAnimation,
     config:              CargoPortConfig,
     keymap:              FrameKeymap,
-    sccache:             SccacheFrameNote,
     toasts:              Vec<ToastFrameKey>,
 }
 
@@ -437,12 +436,6 @@ struct FrameKeymap(Rc<Keymap<App>>);
 
 impl PartialEq for FrameKeymap {
     fn eq(&self, other: &Self) -> bool { Rc::ptr_eq(&self.0, &other.0) }
-}
-
-#[derive(Clone, PartialEq)]
-enum SccacheFrameNote {
-    Unavailable,
-    Reported { label: String, value: String },
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -493,13 +486,6 @@ impl FrameKey {
             },
             config:              app.config.current().clone(),
             keymap:              FrameKeymap(Rc::clone(&app.framework_keymap)),
-            sccache:             app.sccache_status_line.note().map_or(
-                SccacheFrameNote::Unavailable,
-                |note| SccacheFrameNote::Reported {
-                    label: note.label,
-                    value: note.value,
-                },
-            ),
             toasts:              app
                 .framework
                 .toasts

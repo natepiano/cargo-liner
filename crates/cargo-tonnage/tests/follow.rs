@@ -29,10 +29,13 @@ use rustix::fs::inotify;
 use rustix::io::Errno;
 use serde_json::Value;
 
+use self::fixture::HANG_LIMIT;
 use self::support::ServicePaths;
 use self::support::TRACKED_DEPTH;
 use self::support::TonnageProcess;
 
+#[path = "support/fixture.rs"]
+mod fixture;
 #[path = "follow/index.rs"]
 mod index;
 #[path = "follow/measure.rs"]
@@ -41,7 +44,6 @@ mod measure;
 mod namespace_test;
 mod support;
 
-const UPDATE_LIMIT: Duration = Duration::from_secs(5);
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
 const FILE_DATA: [u8; 8192] = [1; 8192];
 
@@ -81,11 +83,17 @@ fn check_mark_refusal() {
     assert_eq!(attempts(), 1);
 
     rewalk(&paths);
-    let deadline = Instant::now() + UPDATE_LIMIT;
+    let deadline = Instant::now() + HANG_LIMIT;
     while attempts() < 2 {
         assert!(
-            file_event(&trace_changes, deadline) || attempts() == 2,
-            "timed out waiting to retry the filesystem mark"
+            file_event(
+                &mut service,
+                &trace_changes,
+                deadline,
+                "retry the filesystem mark"
+            ) || attempts() == 2,
+            "timed out waiting to retry the filesystem mark. Last report: {:?}",
+            paths.read_sizes()
         );
     }
     assert_eq!(attempts(), 2);
@@ -98,10 +106,20 @@ fn check_mark_refusal() {
 }
 
 /// Wait for a change on the watched file or directory.
-fn file_event(notifications: &OwnedFd, deadline: Instant) -> bool {
+fn file_event(
+    service: &mut TonnageProcess,
+    notifications: &OwnedFd,
+    deadline: Instant,
+    operation: &str,
+) -> bool {
     let mut events = [PollFd::new(notifications, PollFlags::IN)];
     loop {
-        let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))
+        service.check_running(operation);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let timeout = Timespec::try_from(remaining.min(SAMPLE_INTERVAL))
             .expect("set the file event deadline");
         let ready = match event::poll(&mut events, Some(&timeout)) {
             Err(Errno::INTR) if Instant::now() < deadline => continue,
@@ -109,7 +127,7 @@ fn file_event(notifications: &OwnedFd, deadline: Instant) -> bool {
             result => result.expect("wait for a file notification"),
         };
         if ready == 0 {
-            return false;
+            continue;
         }
         rustix::io::read(notifications, &mut [0; 4096]).expect("consume the file notification");
         return true;
@@ -150,7 +168,7 @@ fn a_filesystem_watch_keeps_live_sizes_equal_to_du() {
         follow_changes(directory.path(), attribute_blocks);
     } else {
         support::in_namespace("a_filesystem_watch_keeps_live_sizes_equal_to_du", || {
-            let directory = tempfile::tempdir().expect("create the mount point");
+            let directory = fixture::tempdir().expect("create the mount point");
             let _mount = namespace_test::Tmpfs::mount(directory.path());
             follow_changes(directory.path(), |_| {});
         });
@@ -192,22 +210,18 @@ impl LiveDrive {
         mut accepts: impl FnMut(&Value) -> bool,
     ) -> Value {
         loop {
-            assert!(
-                self.service.exited().is_none(),
-                "service exited: {}",
-                self.service.stderr()
-            );
+            self.service.check_running(reason);
             let latest = self.paths.read_sizes();
             if let Some(report) = &latest {
                 let drive = support::single_drive(report, self.root());
                 assert_ne!(drive["state"], "error", "{drive}");
                 if accepts(drive) {
-                    assert!(started.elapsed() <= UPDATE_LIMIT, "{reason}: {drive}");
+                    assert!(started.elapsed() <= HANG_LIMIT, "{reason}: {drive}");
                     return drive.clone();
                 }
             }
             assert!(
-                started.elapsed() < UPDATE_LIMIT,
+                started.elapsed() < HANG_LIMIT,
                 "timed out waiting for {reason}. Latest report: {latest:?}"
             );
             thread::sleep(SAMPLE_INTERVAL);
@@ -465,8 +479,10 @@ fn move_during_rewalk(drive: &mut LiveDrive, trace: &Path, history: &Value) {
     rewalk(&drive.paths);
 
     // Use the lane that the rewalk reads first as the destination.
-    let (from, to) =
-        support::within_response_limit("read the first lane during the rewalk", || {
+    let (from, to) = drive.paths.wait_for_progress(
+        &mut drive.service,
+        "read the first lane during the rewalk",
+        || {
             let log = fs::read_to_string(trace).expect("read the folder trace");
             log[offset..].lines().find_map(|line| {
                 if !line.contains("getdents64(") || !line.contains(" = 0 ") {
@@ -478,7 +494,8 @@ fn move_during_rewalk(drive: &mut LiveDrive, trace: &Path, history: &Value) {
                     line.contains("/right>").then_some(("left", "right"))
                 }
             })
-        });
+        },
+    );
     let destination = drive.root().join(to).join("relocated");
     fs::rename(drive.root().join(from).join("payload"), &destination)
         .expect("move a known folder into the lane already read");

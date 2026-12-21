@@ -33,7 +33,6 @@ crossterm     = { workspace = true, features = ["use-dev-tty"] }
 dirs          = { workspace = true }
 ratatui       = { workspace = true }
 rustix        = { workspace = true, features = ["fs", "param", "process", "time"] }
-sccache_stats = { workspace = true }
 serde         = { workspace = true, features = ["derive"] }
 serde_json    = { workspace = true }
 signal-hook   = { workspace = true }

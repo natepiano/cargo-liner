@@ -34,7 +34,6 @@ use crate::project::RootItem;
 use crate::project::Submodule;
 use crate::project::TestCounts;
 use crate::project::WorkspaceMetadata;
-use crate::sccache::StatsResult as SccacheStatsResult;
 
 pub(crate) enum DetailRelevance<'a> {
     AffectsPath(&'a Path),
@@ -227,13 +226,6 @@ pub(crate) enum BackgroundMsg {
     TestCountsBatch {
         entries: Vec<(AbsolutePath, TestCounts)>,
     },
-    /// Result of an on-demand `sccache --show-stats` request.
-    SccacheStats {
-        request_id: u64,
-        result:     SccacheStatsResult,
-    },
-    /// Periodic `sccache --show-stats` summary for the status-line segment.
-    SccacheSummary(SccacheStatsResult),
     /// `cargo metadata --no-deps --offline` result for one workspace root.
     /// The worker compares the manifest fingerprint before and after the
     /// run, and reports a change as [`CargoMetadataError::ManifestChanged`].
@@ -313,10 +305,6 @@ impl BackgroundMsg {
             // batch the handler bumps generation explicitly (see
             // `handle_test_counts_batch`).
             | Self::TestCountsBatch { .. }
-            // `SccacheStats` and `SccacheSummary` feed on-demand tooling/status
-            // UI without changing project detail.
-            | Self::SccacheStats { .. }
-            | Self::SccacheSummary(_)
             // These repository/PR/crates.io lifecycle `BackgroundMsg` variants
             // update toasts rather than selected-project detail data.
             | Self::RepoFetchQueued { .. }

@@ -461,7 +461,7 @@ mod tests {
             .expect("append to a file");
     }
 
-    fn empty() -> TempDir { tempfile::tempdir().expect("make the folder") }
+    fn empty() -> TempDir { crate::fixture::tempdir().expect("make the folder") }
 
     /// A folder with two folders of one file each.
     fn pair() -> TempDir {

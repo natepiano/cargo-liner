@@ -63,7 +63,6 @@ use crate::render;
 use crate::render::PreparedTables;
 use crate::root_scan::SharedCaptureDirectory;
 use crate::roster::Roster;
-use crate::sccache::SccacheStats;
 use crate::settings;
 use crate::tiles::TileGrid;
 
@@ -222,9 +221,6 @@ pub(crate) struct App {
     /// between one arrangement and the next.
     pub(crate) tiles:             TileGrid,
     pub(crate) grid_view:         GridView,
-    /// What sccache last reported, for the summary cell's top border,
-    /// and where the poll that refreshes it stands.
-    pub(crate) sccache:           SccacheStats,
     /// Available disk bytes from the latest census publication.
     pub(crate) free_disk_space:   FreeDiskSpace,
     /// Message shown on the keymap overlay's selected row after a
@@ -289,7 +285,6 @@ impl App {
             prepared_tables: render::PreparedTables::default(),
             tiles,
             grid_view: GridView::Grid,
-            sccache: SccacheStats::new(),
             free_disk_space: FreeDiskSpace::Unavailable,
             inline_error: None,
             started,

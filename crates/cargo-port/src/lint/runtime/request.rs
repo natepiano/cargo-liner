@@ -41,6 +41,10 @@ pub fn project_is_eligible(
     )
 }
 
+pub(super) fn project_still_runnable(project_root: &Path) -> bool {
+    project_root.is_dir() && project_root.join(CARGO_TOML).is_file()
+}
+
 pub(super) fn should_watch_project(lint: &LintConfig, request: &RegisterProjectRequest) -> bool {
     if !request.abs_path.join(CARGO_TOML).is_file() {
         return false;
