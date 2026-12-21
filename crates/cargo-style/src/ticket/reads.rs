@@ -174,6 +174,33 @@ pub(super) fn read(
     }
 }
 
+fn checkpoint_proofs(
+    repo: &Path,
+    ids: &[String],
+    edits: Vec<AppliedEdit>,
+    target: &str,
+) -> Result<Option<Vec<Value>>, Box<dyn Error>> {
+    if edits.len() != ids.len()
+        || edits.iter().any(|edit| {
+            edit.kind != "rename" || !rename_admission::is_qualified_pair(&edit.before, &edit.after)
+        })
+    {
+        return Ok(None);
+    }
+    // The extension selected these rows. Only local names need the anchor and companions.
+    let reader = BlobReader::open(repo)?;
+    let rows = ids.iter().zip(edits).map(|(id, edit)| {
+                let change = FindingEdit {
+                    kind: edit.kind.into(),
+                    before: edit.before,
+                    after: edit.after,
+                };
+                let applied = rename_applied::checkpoint_edit(&reader, &change, &edit.path, target)?;
+                Some(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}))
+            }).collect::<Option<Vec<_>>>();
+    Ok(rows)
+}
+
 fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
     let request = serde_json::from_str(input)?;
     if matches!(request, Request::Reservation(_)) {
@@ -203,26 +230,9 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             return Err("ticket action does not match read operation".into());
         }
         if let (Some(edits), Some(target)) = (merge_edits, commit.as_deref())
-            && edits.len() == ids.len()
-            && edits.iter().all(|edit| {
-                edit.kind == "rename"
-                    && rename_admission::is_qualified_pair(&edit.before, &edit.after)
-            })
+            && let Some(findings) = checkpoint_proofs(repo, &ids, edits, target)?
         {
-            // The extension selected these rows. Only local names need the anchor and companions.
-            let reader = BlobReader::open(repo)?;
-            let rows = ids.iter().zip(edits).map(|(id, edit)| {
-                let change = FindingEdit {
-                    kind: edit.kind.into(),
-                    before: edit.before,
-                    after: edit.after,
-                };
-                let applied = rename_applied::checkpoint_edit(&reader, &change, &edit.path, target)?;
-                Some(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}))
-            }).collect::<Option<Vec<_>>>();
-            if let Some(findings) = rows {
-                return Ok(json!({"findings":findings}));
-            }
+            return Ok(json!({"findings":findings}));
         }
         let mut source = FindingSource::open(repo)?;
         if let (Some(edit), [id], Some(target)) = (applied_only, ids.as_slice(), commit.as_ref())
