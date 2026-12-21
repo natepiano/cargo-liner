@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::bulk;
 use super::reads;
+use super::reads::AppliedEdit;
 use super::reads::LedgerChanged;
 use crate::finding::FindingRequest;
 use crate::finding_source::FindingSource;
@@ -23,26 +24,43 @@ pub(super) fn merged(
 ) -> Result<Value, Box<dyn Error>> {
     let revision = reads::revision(db)?;
     let mut statement = db.prepare(
-        "SELECT h.finding_id,t.checkpoint FROM held_findings h
+        "SELECT t.checkpoint,h.* FROM held_findings h
         JOIN tickets t ON t.id=h.build_ticket
         WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
     )?;
-    let mut batches = BTreeMap::<String, Vec<String>>::new();
+    let mut batches = BTreeMap::<String, (Vec<String>, Vec<AppliedEdit>)>::new();
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        batches.entry(row.get(1)?).or_default().push(row.get(0)?);
+        let (ids, edits) = batches.entry(row.get(0)?).or_default();
+        ids.push(row.get("finding_id")?);
+        edits.push(AppliedEdit {
+            path:   row.get("path")?,
+            kind:   row.get("kind")?,
+            before: row.get("before")?,
+            after:  row.get("after")?,
+            line:   usize::try_from(row.get::<_, i64>("line")?)?,
+            text:   row.get("text")?,
+        });
     }
     let mut evidence = BTreeMap::new();
-    if !batches.is_empty() {
-        let mut source = FindingSource::open(repo)?;
-        for (commit, ids) in batches {
-            for row in proofs(&mut source, db, policy, revision, commit, ids)? {
-                let id = row["id"]
-                    .as_str()
-                    .ok_or("missing finding identity")?
-                    .to_owned();
-                evidence.insert(id, row);
-            }
+    let mut source = None;
+    for (commit, (ids, edits)) in batches {
+        let findings =
+            if let Some(checked) = reads::checkpoint_proofs(repo, &ids, &edits, &commit, "")? {
+                checked.findings
+            } else {
+                let reader = match &mut source {
+                    Some(reader) => reader,
+                    None => source.insert(FindingSource::open(repo)?),
+                };
+                proofs(reader, db, policy, revision, commit, ids)?
+            };
+        for row in findings {
+            let id = row["id"]
+                .as_str()
+                .ok_or("missing finding identity")?
+                .to_owned();
+            evidence.insert(id, row);
         }
     }
     let mut checks = Vec::new();

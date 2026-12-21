@@ -5,6 +5,7 @@ use std::error::Error;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Once;
 
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
@@ -59,13 +60,13 @@ use crate::tip_view;
 
 /// The caller checks the finding and revision again after this repository read.
 #[derive(Deserialize)]
-struct AppliedEdit {
-    path:   String,
-    kind:   String,
-    before: String,
-    after:  String,
-    line:   usize,
-    text:   String,
+pub(super) struct AppliedEdit {
+    pub(super) path:   String,
+    pub(super) kind:   String,
+    pub(super) before: String,
+    pub(super) after:  String,
+    pub(super) line:   usize,
+    pub(super) text:   String,
 }
 
 #[derive(Deserialize)]
@@ -138,8 +139,9 @@ enum Request {
     },
     #[serde(rename = "yield_path")]
     Path {
-        id:   String,
-        path: String,
+        reservation: Option<NameWordClass>,
+        id:          String,
+        path:        String,
     },
     #[serde(rename = "yield_findings")]
     Findings {
@@ -165,12 +167,13 @@ pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
 #[error("ledger changed during {0}")]
 pub(super) struct LedgerChanged(pub(super) &'static str);
 
-pub(super) fn read(
+pub(crate) fn read(
     ledger: &Path,
     repo: &Path,
     action: &str,
     input: &str,
 ) -> Result<Value, Box<dyn Error>> {
+    select_search_locale();
     match stage_times::record(|| decide(ledger, repo, action, input)) {
         Err(error) if error.is::<LedgerChanged>() => {
             Ok(json!({"status":"changed","message":error.to_string()}))
@@ -179,13 +182,18 @@ pub(super) fn read(
     }
 }
 
-fn checkpoint_proofs(
+pub(super) struct CheckpointProofs {
+    pub(super) findings: Vec<Value>,
+    at_checkpoint:       bool,
+}
+
+pub(super) fn checkpoint_proofs(
     repo: &Path,
     ids: &[String],
     edits: &[AppliedEdit],
     target: &str,
     branch: &str,
-) -> Result<Option<Value>, Box<dyn Error>> {
+) -> Result<Option<CheckpointProofs>, Box<dyn Error>> {
     if edits.len() != ids.len()
         || edits.iter().any(|edit| {
             edit.kind != "rename" || !rename_admission::is_qualified_pair(&edit.before, &edit.after)
@@ -193,7 +201,7 @@ fn checkpoint_proofs(
     {
         return Ok(None);
     }
-    // The extension selected these rows. Only local names need the anchor and companions.
+    // Only local names need the anchor and companions.
     let reader = BlobReader::open(repo)?;
     let paths = edits.iter().map(|edit| edit.path.as_str()).collect();
     let Some(blobs) = reader.checkpoint_blobs(target, &paths) else {
@@ -214,9 +222,10 @@ fn checkpoint_proofs(
         };
         findings.push(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}));
     }
-    Ok(Some(
-        json!({"findings":findings,"at_checkpoint":reader.branch_at_checkpoint(branch, target)}),
-    ))
+    Ok(Some(CheckpointProofs {
+        findings,
+        at_checkpoint: reader.branch_at_checkpoint(branch, target),
+    }))
 }
 
 fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
@@ -229,7 +238,10 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             commit: Some(target),
             ..
         } = &request
-        && let Some(reply) = checkpoint_proofs(
+        && let Some(CheckpointProofs {
+            findings,
+            at_checkpoint,
+        }) = checkpoint_proofs(
             repo,
             ids,
             edits,
@@ -237,10 +249,7 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             merge_branch.as_deref().unwrap_or_default(),
         )?
     {
-        return Ok(reply);
-    }
-    if matches!(request, Request::Reservation(_)) {
-        select_search_locale();
+        return Ok(json!({"findings":findings,"at_checkpoint":at_checkpoint}));
     }
     if let Request::BuildProof { inputs } = request {
         if action != "checkpoint" {
@@ -333,7 +342,29 @@ fn read_snapshot(
                 kept,
             },
         ) => json!(yield_couplings::read(&tx, repo, &commit, &freed, &kept)?),
-        ("yield-path", Request::Path { id, path }) => yields::path(&tx, repo, &id, &path)?,
+        (
+            "yield-path",
+            Request::Path {
+                id,
+                path,
+                reservation,
+            },
+        ) => {
+            let mut reply = yields::path(&tx, repo, &id, &path)?;
+            if let Some(word_class) = reservation
+                && reply["status"] == "ready"
+            {
+                reply["reservation"] = ReservationRequest::after_yield(
+                    &tx,
+                    repo,
+                    id,
+                    path,
+                    serde_json::from_value(reply["freed"].clone())?,
+                    word_class,
+                )?;
+            }
+            reply
+        },
         ("yield-findings", Request::Findings { id, named }) => {
             yields::findings(&tx, repo, &id, &named)?
         },
@@ -455,9 +486,6 @@ fn files_naming(
     files: SearchFiles,
     class: NameWordClass,
 ) -> Result<Value, Box<dyn Error>> {
-    if matches!(class, NameWordClass::PosixAlnum) {
-        select_search_locale();
-    }
     let mut source = FindingSource::open(repo)?;
     let CommitResolution::Resolved(commit) = source.resolve_commit(revision)? else {
         return Err(format!("cannot resolve search commit {revision:?}").into());
@@ -475,10 +503,13 @@ fn files_naming(
     unsafe_code,
     reason = "POSIX name searches use the host character class."
 )]
-fn select_search_locale() {
-    // SAFETY: The ticket command selects the locale before it opens the repository or starts
-    // threads.
-    unsafe {
-        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
-    }
+pub(crate) fn select_search_locale() {
+    static LOCALE: Once = std::sync::Once::new();
+    LOCALE.call_once(|| {
+        // SAFETY: The ticket command selects the locale before it opens the repository or starts
+        // threads.
+        unsafe {
+            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        }
+    });
 }

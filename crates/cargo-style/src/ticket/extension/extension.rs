@@ -28,6 +28,8 @@ mod handoff;
 mod held;
 mod history;
 mod judgment;
+#[path = "../../footprint/ledger_plan.rs"]
+mod ledger_plan;
 #[path = "../listing.rs"]
 mod listing;
 #[path = "../maintenance.rs"]

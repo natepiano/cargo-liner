@@ -4,8 +4,6 @@ use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
-use serde::Deserialize;
-use serde::Serialize;
 use serde_json::Error as JsonError;
 
 use super::paths;
@@ -18,6 +16,19 @@ use crate::finding_source::SearchFiles;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 
+#[path = "ledger_plan.rs"]
+mod ledger_plan;
+#[cfg(test)]
+use self::ledger_plan::PathAttributes;
+#[cfg(test)]
+use self::ledger_plan::ReservationBase;
+#[cfg(test)]
+use self::ledger_plan::ReservationRole;
+#[cfg(test)]
+use self::ledger_plan::ReservedMove;
+use self::ledger_plan::ReservedPath;
+pub(crate) use self::ledger_plan::TicketReservation;
+
 #[path = "reservation_plan.rs"]
 mod reservation_plan;
 pub(crate) use self::reservation_plan::ReservationRequest;
@@ -25,93 +36,6 @@ pub(crate) use self::reservation_plan::ReservationRequest;
 #[cfg(test)]
 #[path = "reservations_tests.rs"]
 mod tests;
-
-/// The saved reservation with its paths, moves, names and roots in ledger order.
-#[derive(Deserialize, Serialize)]
-pub(crate) struct TicketReservation {
-    #[serde(default)]
-    base:       ReservationBase,
-    paths:      Vec<ReservedPath>,
-    #[serde(default)]
-    moves:      Vec<ReservedMove>,
-    #[serde(default)]
-    names:      Vec<String>,
-    #[serde(default)]
-    attributes: PathAttributes,
-    roots:      Vec<String>,
-}
-
-/// The commit used to plan the reservation, if recorded.
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(from = "String")]
-enum ReservationBase {
-    Recorded(String),
-    #[default]
-    Unrecorded,
-}
-
-impl From<String> for ReservationBase {
-    fn from(commit: String) -> Self {
-        if commit.is_empty() {
-            Self::Unrecorded
-        } else {
-            Self::Recorded(commit)
-        }
-    }
-}
-
-impl Serialize for ReservationBase {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Self::Recorded(commit) => commit,
-            Self::Unrecorded => "",
-        })
-    }
-}
-
-/// A path and its role in the reservation.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-struct ReservedPath(String, ReservationRole);
-
-/// The source and destination of a move in the reservation.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct ReservedMove(String, String);
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(from = "bool")]
-#[serde(into = "bool")]
-enum PathAttributes {
-    Scan,
-    #[default]
-    Skip,
-}
-
-impl From<bool> for PathAttributes {
-    fn from(scan: bool) -> Self { if scan { Self::Scan } else { Self::Skip } }
-}
-
-impl From<PathAttributes> for bool {
-    fn from(attributes: PathAttributes) -> Self { matches!(attributes, PathAttributes::Scan) }
-}
-
-// Python sorts paths by the serialized role when two entries share a path.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(rename_all = "lowercase")]
-enum ReservationRole {
-    #[serde(rename = "checkpoint edit")]
-    CheckpointEdit,
-    #[serde(rename = "existing destination")]
-    ExistingDestination,
-    #[serde(rename = "new destination")]
-    NewDestination,
-    #[serde(rename = "recorded need")]
-    RecordedNeed,
-    #[serde(rename = "reference update")]
-    ReferenceUpdate,
-    Source,
-    #[serde(rename = "widened path")]
-    WidenedPath,
-}
 
 impl OpenTicketReservations {
     pub(crate) fn read(connection: &Connection, unit: &str) -> Result<Self, LedgerReadFailure> {
@@ -172,24 +96,6 @@ impl TicketReservation {
         expect(dead_code, reason = "The ticket writer will use the encoder.")
     )]
     pub(crate) fn encode(&self) -> Result<String, JsonError> { facts::spaced_python_json(self) }
-
-    pub(crate) fn reserved_paths(&self) -> HashSet<String> {
-        self.paths
-            .iter()
-            .map(|ReservedPath(path, _)| path.clone())
-            .collect()
-    }
-
-    pub(crate) fn into_open_reservations(self) -> OpenTicketReservations {
-        OpenTicketReservations {
-            paths: self
-                .paths
-                .into_iter()
-                .map(|ReservedPath(path, _)| path)
-                .collect(),
-            roots: self.roots.into_iter().collect(),
-        }
-    }
 
     pub(crate) fn crate_overlaps<'a>(
         &'a self,

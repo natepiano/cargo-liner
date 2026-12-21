@@ -23,6 +23,7 @@ use crate::git_objects;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::source_lines;
+use crate::ticket;
 use crate::tip_view;
 
 #[derive(Deserialize)]
@@ -34,6 +35,11 @@ enum Setup {
     LintSupervision(Supervision),
     LintRecords(Verification),
     TicketCoverage(Box<TicketCoverage>),
+    TicketSnapshot {
+        repo:    PathBuf,
+        ledger:  PathBuf,
+        request: String,
+    },
     TicketPaths(TicketPaths),
     LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
@@ -181,6 +187,7 @@ enum Checkout {
 }
 
 pub(super) fn serve(input: impl Read) -> Result<(), RequestError> {
+    ticket::select_search_locale();
     let mut output = io::stdout().lock();
     let mut readers = HashMap::new();
     for request in serde_json::Deserializer::from_reader(input).into_iter::<Setup>() {
@@ -247,6 +254,20 @@ impl Setup {
             Self::LintRecords(input) => Ok(input.result()),
             Self::TicketCoverage(input) => {
                 serde_json::to_value(input.read()).map_err(|error| error.to_string())
+            },
+            Self::TicketSnapshot {
+                repo,
+                ledger,
+                request,
+            } => {
+                if !repo.is_dir() {
+                    return Ok(
+                        json!({"error":"ticket requires --repo <worktree> --ledger <file>"}),
+                    );
+                }
+                Ok(ticket::read_snapshot(&ledger, &repo, "checkpoint", &request).unwrap_or_else(
+                    |error| json!({"error":crate::error_chain(error.as_ref()).replace(['\r', '\n'], " ")}),
+                ))
             },
             Self::TicketPaths(input) => Ok(input.read()),
             Self::LineCounts(input) => Ok(input.read()),

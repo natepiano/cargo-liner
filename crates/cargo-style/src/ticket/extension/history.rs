@@ -107,11 +107,11 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
                     "{ticket}: changed paths require a ticket base"
                 )));
             }
+            let linked = peers::checkpoints(&mut db.prepare(peers::CHECKPOINTS)?, &ticket)?;
             let style = match style {
                 StyleTip::Resolved(commit) => commit,
-                StyleTip::Synced => history.style_tip(db)?,
+                StyleTip::Synced => history.style_tip(db, linked.is_empty())?,
             };
-            let linked = peers::checkpoints(&mut db.prepare(peers::CHECKPOINTS)?, &ticket)?;
             if !linked.is_empty() {
                 let _ = history.load(&end, &base)?;
             }
@@ -138,7 +138,15 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
                 args.push(&branch);
             }
             args.push("--");
-            let paths = history.git(&args)?;
+            let paths = history.git(&args).map_err(|failure| {
+                if style.ends_with("^{commit}") {
+                    // Keep the Git diagnostic for a missing style branch.
+                    if let Err(error) = history.git(&["rev-parse", "--verify", &style]) {
+                        return error;
+                    }
+                }
+                failure
+            })?;
             if !paths.is_empty() && paths.last() != Some(&0) {
                 return Err(Refused("unreadable changed paths".into()));
             }
@@ -283,7 +291,7 @@ impl History<'_> {
         Ok(json!([answer, change]))
     }
 
-    fn style_tip(&self, db: &Connection) -> Result<String, Failure> {
+    fn style_tip(&self, db: &Connection, resolve_in_log: bool) -> Result<String, Failure> {
         let branch: String = db.query_row(
             "SELECT coalesce((SELECT style_branch FROM sync WHERE id=1),'')",
             [],
@@ -292,7 +300,11 @@ impl History<'_> {
         if branch.is_empty() {
             return Ok(branch);
         }
-        let output = self.git(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
+        let revision = format!("{branch}^{{commit}}");
+        if resolve_in_log && branch.starts_with("refs/heads/") {
+            return Ok(revision);
+        }
+        let output = self.git(&["rev-parse", "--verify", &revision])?;
         Ok(String::from_utf8_lossy(&output).trim().to_owned())
     }
 
