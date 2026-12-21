@@ -206,14 +206,17 @@ fn checkpoint_proofs(
             before: edit.before.clone(),
             after:  edit.after.clone(),
         };
-        let Some(applied) = blobs.get(edit.path.as_str()).and_then(|bytes| {
-            rename_applied::checkpoint_edit(&change, &edit.path, bytes)
-        }) else {
+        let Some(applied) = blobs
+            .get(edit.path.as_str())
+            .and_then(|bytes| rename_applied::checkpoint_edit(&change, &edit.path, bytes))
+        else {
             return Ok(None);
         };
         findings.push(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}));
     }
-    Ok(Some(json!({"findings":findings,"at_checkpoint":reader.branch_at_checkpoint(branch, target)})))
+    Ok(Some(
+        json!({"findings":findings,"at_checkpoint":reader.branch_at_checkpoint(branch, target)}),
+    ))
 }
 
 fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
@@ -226,7 +229,13 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             commit: Some(target),
             ..
         } = &request
-        && let Some(reply) = checkpoint_proofs(repo, ids, edits, target, merge_branch.as_deref().unwrap_or_default())?
+        && let Some(reply) = checkpoint_proofs(
+            repo,
+            ids,
+            edits,
+            target,
+            merge_branch.as_deref().unwrap_or_default(),
+        )?
     {
         return Ok(reply);
     }

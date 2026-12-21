@@ -63,9 +63,14 @@ impl BlobReader {
     pub(crate) fn branch_at_checkpoint(&self, branch: &str, commit: &str) -> bool {
         if !branch.starts_with("refs/heads/")
             || !self.has_stable_objects()
-            || ["GIT_DIR", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY"]
-                .iter()
-                .any(|name| env::var_os(name).is_some())
+            || [
+                "GIT_DIR",
+                "GIT_COMMON_DIR",
+                "GIT_NAMESPACE",
+                "GIT_OBJECT_DIRECTORY",
+            ]
+            .iter()
+            .any(|name| env::var_os(name).is_some())
         {
             return false;
         }
@@ -74,7 +79,9 @@ impl BlobReader {
             return false;
         };
         reference.name().as_bstr() == branch.as_bytes()
-            && reference.try_id().is_some_and(|id| id.to_string() == commit)
+            && reference
+                .try_id()
+                .is_some_and(|id| id.to_string() == commit)
     }
 
     // Check all path encodings once for the whole batch, as raw_file does.

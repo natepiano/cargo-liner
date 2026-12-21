@@ -296,7 +296,8 @@ pub(super) fn prove(repo: &Path, inputs: BuildInputs) -> Result<Value, Box<dyn E
             after:  edit.after.clone(),
         };
         let path = edit.path.as_str();
-        if let Some(blobs) = BlobReader::open(repo)?.checkpoint_blobs(&inputs.target, &[path].into())
+        if let Some(blobs) =
+            BlobReader::open(repo)?.checkpoint_blobs(&inputs.target, &[path].into())
             && let Some(bytes) = blobs.get(path)
             && let Some(applied) = rename_applied::checkpoint_edit(&change, path, bytes)
         {
