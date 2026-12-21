@@ -1052,6 +1052,11 @@ returns exit 2. The message names the recorded target and the missing commit.
 Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
+For both payloads, `object_unknown` returns exit 0. The `message` names the
+unavailable holder worktree or describes the failed check. Only a confirmed
+missing object ID warrants “Restore the missing Git objects.”
+The payload and journal keep the same fields.
+
 `released` has `integrated` for an `integrated` or `rewritten_integration`
 disposition and `released` otherwise.
 

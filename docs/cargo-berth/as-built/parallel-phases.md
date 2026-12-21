@@ -164,6 +164,8 @@ Key end-to-end tests:
 
 ## Calibration / gotchas
 
+- **Missing holder worktree.** Git ancestry alone cannot settle a checkpoint when Berth cannot verify the remaining edits. The reservation keeps its protection. The release message names the holder path and says “Restore access to the holder worktree.” The `object_unknown` status alone does not prove that Git lacks an object.
+
 - **Only a fresh `MergeExtent::Protected` names pending paths.** A `NotDerived` or `Unavailable` extent, even one that retains `Empty` evidence, judges as `ObjectUnknown`, or `TrunkRewritten` when the evidence says so. It never reports a clean phase and never reaches `Outstanding` (`unobserved_and_unavailable_extents_do_not_report_pending_paths`).
 - **Release judges against the stored extent.** It is correct only because the reconcile at the top of `execute` has just written a fresh share to the journal. A release path that skips that reconcile would judge against a stale share.
 - **An unclaimed dirty or committed file keeps every sibling's extent non-empty**, so every sibling stays outstanding until someone claims, commits or reverts it.

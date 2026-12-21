@@ -223,6 +223,26 @@ impl Reservation {
         Ok(Reachability::Ancestor)
     }
 
+    /// Give recovery steps when the absent holder lacks a clean recorded HEAD.
+    pub(crate) fn absent_holder_checkpoint_refusal(&self) -> String {
+        let id = self.id();
+        let root = self.worktree_root();
+        let observation = self.merge_extent().last_observed_key().map_or_else(
+            || "Berth has no record of the pending path count.".to_owned(),
+            |key| {
+                let count =
+                    key.working_tree.tracked_paths.len() + key.working_tree.untracked_paths.len();
+                let noun = if count == 1 { "path" } else { "paths" };
+                format!("The last observation recorded {count} pending {noun}.")
+            },
+        );
+        format!(
+            "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {root}. {observation} \
+             Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree. \
+             If the owner confirms the work landed or is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`."
+        )
+    }
+
     /// Read the last successful observation instead of the immutable claim head.
     pub(crate) const fn recorded_work_head(&self) -> RecordedWorkHead<'_> {
         let Some(key) = self.merge_extent().last_observed_key() else {
