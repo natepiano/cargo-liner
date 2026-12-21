@@ -60,13 +60,13 @@ use crate::tip_view;
 
 /// The caller checks the finding and revision again after this repository read.
 #[derive(Deserialize)]
-struct AppliedEdit {
-    path:   String,
-    kind:   String,
-    before: String,
-    after:  String,
-    line:   usize,
-    text:   String,
+pub(super) struct AppliedEdit {
+    pub(super) path:   String,
+    pub(super) kind:   String,
+    pub(super) before: String,
+    pub(super) after:  String,
+    pub(super) line:   usize,
+    pub(super) text:   String,
 }
 
 #[derive(Deserialize)]
@@ -180,13 +180,18 @@ pub(crate) fn read(
     }
 }
 
-fn checkpoint_proofs(
+pub(super) struct CheckpointProofs {
+    pub(super) findings: Vec<Value>,
+    at_checkpoint:       bool,
+}
+
+pub(super) fn checkpoint_proofs(
     repo: &Path,
     ids: &[String],
     edits: &[AppliedEdit],
     target: &str,
     branch: &str,
-) -> Result<Option<Value>, Box<dyn Error>> {
+) -> Result<Option<CheckpointProofs>, Box<dyn Error>> {
     if edits.len() != ids.len()
         || edits.iter().any(|edit| {
             edit.kind != "rename" || !rename_admission::is_qualified_pair(&edit.before, &edit.after)
@@ -194,7 +199,7 @@ fn checkpoint_proofs(
     {
         return Ok(None);
     }
-    // The extension selected these rows. Only local names need the anchor and companions.
+    // Only local names need the anchor and companions.
     let reader = BlobReader::open(repo)?;
     let paths = edits.iter().map(|edit| edit.path.as_str()).collect();
     let Some(blobs) = reader.checkpoint_blobs(target, &paths) else {
@@ -215,9 +220,10 @@ fn checkpoint_proofs(
         };
         findings.push(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}));
     }
-    Ok(Some(
-        json!({"findings":findings,"at_checkpoint":reader.branch_at_checkpoint(branch, target)}),
-    ))
+    Ok(Some(CheckpointProofs {
+        findings,
+        at_checkpoint: reader.branch_at_checkpoint(branch, target),
+    }))
 }
 
 fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
@@ -230,7 +236,10 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             commit: Some(target),
             ..
         } = &request
-        && let Some(reply) = checkpoint_proofs(
+        && let Some(CheckpointProofs {
+            findings,
+            at_checkpoint,
+        }) = checkpoint_proofs(
             repo,
             ids,
             edits,
@@ -238,7 +247,7 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             merge_branch.as_deref().unwrap_or_default(),
         )?
     {
-        return Ok(reply);
+        return Ok(json!({"findings":findings,"at_checkpoint":at_checkpoint}));
     }
     if matches!(request, Request::Reservation(_)) {
         select_search_locale();
