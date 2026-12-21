@@ -12,12 +12,15 @@ pub(crate) use self::applied_reader::AppliedReading;
 pub(crate) use self::applied_reader::applied_at;
 pub(crate) use self::applied_reader::binding_result;
 pub(crate) use self::qualified::declaration_sites;
+use crate::blob_reader::BlobReader;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::TreeFile;
+use crate::ledger_read::FindingEdit;
 use crate::rename_admission::MissingPolicyFlag;
 use crate::rename_admission::OuterBinding;
 use crate::rename_admission::RenameRefusal;
+use crate::rename_classifiers::RenameIntent;
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -63,6 +66,19 @@ pub(crate) enum AppliedError {
     MissingTicket(String),
     #[error(transparent)]
     MissingPolicy(#[from] MissingPolicyFlag),
+}
+
+pub(crate) fn checkpoint_edit(
+    reader: &BlobReader,
+    edit: &FindingEdit,
+    path: &str,
+    commit: &str,
+) -> Option<RenameApplied> {
+    let RenameIntent::Qualified(rename) = RenameIntent::read(path, edit) else {
+        return None;
+    };
+    let bytes = reader.checkpoint_blob(commit, path)?;
+    Some(qualified::check(&rename, path, &TreeFile::Bytes(&bytes)))
 }
 
 fn read_source<'a>(

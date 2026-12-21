@@ -63,12 +63,22 @@ use crate::stage_times::Miss;
 use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
 use crate::tip_reads;
+use crate::tip_view;
 use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
 use crate::tip_view::WorkspaceReadFailure;
 use crate::tokenizer;
 use crate::tokenizer::Token;
 use crate::tree_changes::TreeChanges;
+
+enum FollowWords {
+    Git,
+    Pending(String),
+    Indexed {
+        tip:   String,
+        paths: HashMap<String, Rc<Vec<String>>>,
+    },
+}
 
 struct ReadTree {
     id:    String,
@@ -91,6 +101,7 @@ pub(crate) struct FindingSource<'a> {
     ancestors:     HashMap<(String, String), bool>,
     patches:       HashMap<(String, String, String), MyersPatch>,
     changes:       HashMap<(String, String), Rc<HashSet<String>>>,
+    follow_words:  FollowWords,
     names:         HashMap<(String, String, SearchFiles), NamingMatches>,
     /// Cell summaries to store after the ledger snapshot proves consistent.
     pending_cells: Vec<PendingCells>,
@@ -305,6 +316,7 @@ impl<'a> FindingSource<'a> {
             ancestors: HashMap::new(),
             patches: HashMap::new(),
             changes: HashMap::new(),
+            follow_words: FollowWords::Git,
             names: HashMap::new(),
             pending_cells: Vec::new(),
             pending_code: HashMap::new(),
@@ -463,6 +475,50 @@ impl<'a> FindingSource<'a> {
         .ok_or_else(missing_path)
     }
 
+    pub(crate) fn index_follow_tip(&mut self, tip: &str) {
+        self.follow_words = FollowWords::Pending(tip.to_owned());
+    }
+
+    // Read small ASCII trees once for all declaration names in a locked proof.
+    // Leave larger trees, unusual paths and missing objects to Git.
+    fn follow_words(&mut self, tip: &str) -> Option<HashMap<String, Rc<Vec<String>>>> {
+        if !self.blob_reader.is_commit_id(tip) {
+            return None;
+        }
+        let TreeBlobs::Listed(entries) = &self.read_tree(tip).ok()?.blobs else {
+            return None;
+        };
+        let entries = Rc::clone(entries);
+        let mut paths = HashMap::<String, Rc<Vec<String>>>::new();
+        let mut remaining = 256 * 1024_usize;
+        for (path, entry) in entries
+            .iter()
+            .filter(|(path, entry)| entry.is_regular_file() && tip_view::is_rust_path(path))
+        {
+            if path.contains('\r') {
+                return None;
+            }
+            let text = self.text(&entry.object).ok()?;
+            remaining = remaining.checked_sub(text.len())?;
+            if !text.is_ascii() || text.contains('\0') {
+                return None;
+            }
+            for word in text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| !word.is_empty())
+            {
+                if let Some(files) = paths.get_mut(word) {
+                    if files.last() != Some(path) {
+                        Rc::make_mut(files).push(path.clone());
+                    }
+                } else {
+                    let _ = paths.insert(word.to_owned(), Rc::new(vec![path.clone()]));
+                }
+            }
+        }
+        Some(paths)
+    }
+
     pub(crate) fn paths_naming(
         &mut self,
         commit: &str,
@@ -474,6 +530,24 @@ impl<'a> FindingSource<'a> {
             NamingSearch::Footprint(files) => files,
         };
         tip_reads::name(commit, name, files);
+        if matches!(search, NamingSearch::DeclarationProof)
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            if matches!(&self.follow_words,FollowWords::Pending(tip) if tip==commit) {
+                self.follow_words = self.follow_words(commit).map_or(FollowWords::Git, |paths| {
+                    FollowWords::Indexed {
+                        tip: commit.to_owned(),
+                        paths,
+                    }
+                });
+            }
+            if let FollowWords::Indexed { tip, paths } = &self.follow_words
+                && tip == commit
+            {
+                return Ok(paths.get(name).cloned().unwrap_or_default());
+            }
+        }
         let matches = match self
             .names
             .entry((commit.to_owned(), name.to_owned(), files))
@@ -481,6 +555,10 @@ impl<'a> FindingSource<'a> {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut arguments = vec!["-l", "-z", "-w", "-F", "-e", name, commit, "--", "*.rs"];
+                if matches!(search, NamingSearch::DeclarationProof) {
+                    // Git otherwise starts a worker per CPU for each declaration name.
+                    arguments.insert(0, "--threads=1");
+                }
                 if files == SearchFiles::RustAndMarkdown {
                     arguments.push("*.md");
                 }

@@ -14,6 +14,7 @@ use serde_json::json;
 
 use super::build;
 use super::build::Decision;
+use super::build_marks::BuildInputs;
 use super::bulk;
 use super::bulk::Person;
 use super::bulk::Release;
@@ -25,9 +26,12 @@ use super::test_files;
 use super::yield_couplings;
 use super::yields;
 use crate::applied_tickets::AppliedTickets;
+use crate::binding;
+use crate::binding::Pair;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::facts;
 use crate::finding;
+use crate::finding::FindingFailure;
 use crate::finding::FindingRequest;
 use crate::finding::RuleFindingReader;
 use crate::finding_source::CommitResolution;
@@ -39,15 +43,28 @@ use crate::finding_source::TreeFile;
 use crate::footprint::NameSearch;
 use crate::footprint::ReservationRequest;
 use crate::ledger_read;
+use crate::ledger_read::FindingEdit;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
 use crate::next::TicketFollow;
+use crate::rename_applied;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
 use crate::tip_view;
+
+/// The caller checks the finding and revision again after this repository read.
+#[derive(Deserialize)]
+struct AppliedEdit {
+    path:   String,
+    kind:   String,
+    before: String,
+    after:  String,
+    line:   usize,
+    text:   String,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -59,6 +76,9 @@ enum Request {
     },
     Candidates {
         decision: Candidates,
+    },
+    BuildProof {
+        inputs: BuildInputs,
     },
     Build {
         decision: Decision,
@@ -97,9 +117,10 @@ enum Request {
         word_class: NameWordClass,
     },
     RenameProofs {
-        policy: Option<PathBuf>,
-        commit: Option<String>,
-        ids:    Vec<String>,
+        applied_only: Option<AppliedEdit>,
+        policy:       Option<PathBuf>,
+        commit:       Option<String>,
+        ids:          Vec<String>,
     },
     OutsideRename {
         rules: PathBuf,
@@ -159,6 +180,12 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
     if matches!(request, Request::Reservation(_)) {
         select_search_locale();
     }
+    if let Request::BuildProof { inputs } = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return build::prove(repo, inputs);
+    }
     if let Request::Follow(follow) = request {
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
@@ -208,15 +235,12 @@ fn read_snapshot(
         (
             "checkpoint",
             Request::RenameProofs {
+                applied_only,
                 ids,
                 policy,
                 commit,
             },
-        ) => {
-            let mut source = FindingSource::open(repo)?;
-            let proof = FindingRequest::rename_proofs(&mut source, &tx, ids, policy, commit)?;
-            serde_json::to_value(proof)?
-        },
+        ) => rename_proofs(&tx, repo, applied_only, ids, policy, commit)?,
         ("checkpoint", Request::WidenOverlap { id, paths }) => {
             ReservationRequest::widen_overlap(&tx, repo, &id, paths)?
         },
@@ -255,6 +279,46 @@ fn read_snapshot(
     };
     tx.commit()?;
     Ok(reply)
+}
+
+fn rename_proofs(
+    db: &Connection,
+    repo: &Path,
+    applied_only: Option<AppliedEdit>,
+    ids: Vec<String>,
+    policy: Option<PathBuf>,
+    commit: Option<String>,
+) -> Result<Value, Box<dyn Error>> {
+    let mut source = FindingSource::open(repo)?;
+    if let (Some(edit), [id], Some(target)) = (applied_only, ids.as_slice(), commit.as_ref())
+        && matches!(
+            binding::read_pair(&edit.kind, &edit.before, &edit.after, edit.line, &edit.text),
+            Pair::NonLocal
+        )
+    {
+        if target.is_empty() || target.starts_with('-') {
+            return Err(FindingFailure::Usage.into());
+        }
+        let CommitResolution::Resolved(tip) = source.resolve_commit(target)? else {
+            return Err(FindingFailure::UnresolvedRenameTarget(target.clone()).into());
+        };
+        let tip = tip.clone();
+        let change = FindingEdit {
+            kind:   edit.kind.into(),
+            before: edit.before,
+            after:  edit.after,
+        };
+        let answer = rename_applied::applied_at(&change, &edit.path, &tip, &mut source)
+            .map_err(|error| FindingFailure::Applied {
+                id: id.clone(),
+                path: edit.path,
+                tip,
+                source: Box::new(error),
+            })?;
+        return Ok(json!({"applied":answer}));
+    }
+    let proof = FindingRequest::rename_proofs(&mut source, db, ids, policy, commit)?;
+    Ok(serde_json::to_value(proof)?)
 }
 
 fn outside(

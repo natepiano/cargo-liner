@@ -1,23 +1,29 @@
 //! Choose build effects from one ledger snapshot.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
-use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::build_marks;
+use super::build_marks::BuildInputs;
+use super::build_marks::Marks;
 use super::bulk;
 use super::reads;
 use super::recheck;
+use crate::blob_reader::BlobReader;
+use crate::finding::FindingFailure;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::ledger_read::FindingEdit;
+use crate::rename_admission;
+use crate::rename_applied;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -26,18 +32,14 @@ pub(super) enum Decision {
         id:     String,
         policy: Option<PathBuf>,
     },
-    MarkUnbuilt {
-        names: Vec<String>,
-        by:    String,
-    },
     MarkBuiltAtMerge {
         names:  Vec<String>,
         merge:  String,
         by:     Option<String>,
         policy: Option<PathBuf>,
     },
-    ReturnToFiled(BTreeMap<String, Option<String>>),
-    RecordPersonApplied(BTreeMap<String, String>),
+    #[serde(untagged)]
+    Marks(Marks),
 }
 
 pub(super) fn read(
@@ -49,8 +51,8 @@ pub(super) fn read(
     let mut effects = Vec::new();
     match decision {
         Decision::MarkBuilt { id, policy } => {
-            if state(db, &id)? != "built" {
-                let (ticket, checkpoint) = merged(db, &id, false)?;
+            if build_marks::state(db, &id)? != "built" {
+                let (ticket, checkpoint) = build_marks::merged(db, &id, false)?;
                 let rows = recheck::proofs(
                     &mut FindingSource::open(repo)?,
                     db,
@@ -61,13 +63,6 @@ pub(super) fn read(
                 )?;
                 return results(revision, &rows, &format!("{ticket} checkpoint"), Some(""));
             }
-        },
-        Decision::MarkUnbuilt { names, by } => {
-            let ids = named(db, &names)?;
-            for id in &ids {
-                merged(db, id, true)?;
-            }
-            effects.push(json!({"unbuilt":{"identities":ids,"person":by}}));
         },
         Decision::MarkBuiltAtMerge {
             names,
@@ -102,19 +97,7 @@ pub(super) fn read(
             reply["commit"] = json!(commit);
             return Ok(reply);
         },
-        Decision::ReturnToFiled(readings) => {
-            for (id, by) in readings {
-                require_built(db, &id)?;
-                let person = by.map_or_else(|| json!("preserve"), |name| json!({"by":name}));
-                effects.push(json!({"refile":{"identity":id,"person":person}}));
-            }
-        },
-        Decision::RecordPersonApplied(readings) => {
-            for (id, by) in readings {
-                require_built(db, &id)?;
-                effects.push(json!({"confirm":{"identity":id,"person":by}}));
-            }
-        },
+        Decision::Marks(marks) => effects = marks.effects(db)?,
     }
     Ok(json!({"revision":revision,"effects":effects}))
 }
@@ -153,82 +136,6 @@ fn results(
     Ok(json!({"revision":revision,"effects":effects}))
 }
 
-fn named(db: &Connection, names: &[String]) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut query = db.prepare("SELECT finding_id FROM held_findings ORDER BY finding_id")?;
-    let ids = query
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut found = BTreeSet::new();
-    for name in names {
-        let start = ids.partition_point(|id| id < name);
-        let count = ids[start..].partition_point(|id| id.starts_with(name));
-        match count {
-            0 => return Err(format!("no finding {name}").into()),
-            1 => {
-                found.insert(ids[start].clone());
-            },
-            _ => return Err(format!("{name} matches {count} findings").into()),
-        }
-    }
-    Ok(found.into_iter().collect())
-}
-
-fn state(db: &Connection, id: &str) -> Result<String, Box<dyn Error>> {
-    db.query_row(
-        "SELECT state FROM held_findings WHERE finding_id=?",
-        [id],
-        |row| row.get(0),
-    )
-    .optional()?
-    .ok_or_else(|| format!("unknown held finding {id}").into())
-}
-
-fn require_built(db: &Connection, id: &str) -> Result<(), Box<dyn Error>> {
-    if state(db, id)? != "built" {
-        return Err(format!("{id}: finding is not built").into());
-    }
-    Ok(())
-}
-
-fn filed(db: &Connection, id: &str, unbuilt: bool) -> Result<String, Box<dyn Error>> {
-    let current = state(db, id)?;
-    if current != "filed" {
-        let target = if unbuilt { "unbuilt" } else { "built" };
-        return Err(format!("{id}: cannot mark a {current} finding {target}").into());
-    }
-    let ticket: String = db.query_row(
-        "SELECT build_ticket FROM held_findings WHERE finding_id=?",
-        [id],
-        |row| row.get(0),
-    )?;
-    if !ticket.is_empty() {
-        let status: String = db
-            .query_row("SELECT state FROM tickets WHERE id=?", [&ticket], |row| {
-                row.get(0)
-            })
-            .optional()?
-            .ok_or_else(|| format!("unknown ticket {ticket}"))?;
-        if !matches!(status.as_str(), "merged" | "dropped") {
-            return Err(format!("{id}: build ticket {ticket} still holds the finding").into());
-        }
-    }
-    Ok(ticket)
-}
-
-fn merged(db: &Connection, id: &str, unbuilt: bool) -> Result<(String, String), Box<dyn Error>> {
-    let ticket = filed(db, id, unbuilt)?;
-    let checkpoint = db
-        .query_row(
-            "SELECT checkpoint FROM tickets WHERE id=? AND state='merged'
-        AND (NOT ? OR kind='proposal')",
-            params![ticket, unbuilt],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| format!("{id}: no merged build ticket"))?;
-    Ok((ticket, checkpoint))
-}
-
 // Check earlier findings before reporting a later history refusal.
 struct MergePlan {
     commit:  String,
@@ -253,7 +160,7 @@ fn at_merge(
     if !source.is_ancestor(&commit, &tip)? {
         return Err(format!("{merge} is not on the synced branch at {tip:.7}").into());
     }
-    let ids = named(db, names)?;
+    let ids = build_marks::named(db, names)?;
     let mut links = BTreeMap::<String, BTreeMap<String, String>>::new();
     let mut judging = BTreeMap::new();
     let mut revisions = BTreeMap::new();
@@ -262,7 +169,7 @@ fn at_merge(
         JOIN tickets j ON j.id=h.ticket WHERE h.finding_id=?",
     )?;
     for id in &ids {
-        let build = filed(db, id, false)?;
+        let build = build_marks::filed(db, id, false)?;
         if !build.is_empty()
             && let Some(checkpoint) = db
                 .query_row(
@@ -294,6 +201,17 @@ fn at_merge(
     }
     let _ = source.confirm_follow_commits(revisions);
     listing_tickets(db, &ids, &mut links)?;
+    check_history(source, merge, commit, ids, &judging, &links)
+}
+
+fn check_history(
+    source: &mut FindingSource<'_>,
+    merge: &str,
+    commit: String,
+    ids: Vec<String>,
+    judging: &BTreeMap<String, [String; 2]>,
+    links: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<MergePlan, Box<dyn Error>> {
     let mut checked = Vec::new();
     for id in ids {
         if let Some(pair) = judging.get(&id) {
@@ -359,4 +277,98 @@ fn listing_tickets(
         }
     }
     Ok(())
+}
+
+pub(super) fn prove(repo: &Path, inputs: BuildInputs) -> Result<Value, Box<dyn Error>> {
+    if inputs.edits.iter().any(|edit| {
+        edit.kind == "rename" && !rename_admission::is_qualified_pair(&edit.before, &edit.after)
+    }) {
+        // A local binding needs the ticket companions and the original anchor.
+        return Ok(json!({"status":"binding_proof"}));
+    }
+    if !inputs.ticket.is_empty()
+        && let [edit] = inputs.edits.as_slice()
+        && edit.kind == "rename"
+    {
+        let change = FindingEdit {
+            kind:   edit.kind.clone().into(),
+            before: edit.before.clone(),
+            after:  edit.after.clone(),
+        };
+        if let Some(applied) = rename_applied::checkpoint_edit(
+            &BlobReader::open(repo)?,
+            &change,
+            &edit.path,
+            &inputs.target,
+        ) {
+            let row = json!({"id":edit.id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied});
+            return results(
+                inputs.revision,
+                &[row],
+                &format!("{} checkpoint", inputs.ticket),
+                Some(""),
+            );
+        }
+    }
+    let mut source = FindingSource::open(repo)?;
+    let merge = inputs.ticket.is_empty();
+    let target = &inputs.target;
+    if !merge && (target.is_empty() || target.starts_with('-')) {
+        return Err(FindingFailure::Usage.into());
+    }
+    let CommitResolution::Resolved(commit) = source.resolve_commit(target)? else {
+        if merge {
+            return Err(format!("{target}: no such commit").into());
+        }
+        return Err(FindingFailure::UnresolvedRenameTarget(target.clone()).into());
+    };
+    let commit = commit.clone();
+    let mut limit = inputs.edits.len();
+    let mut refusal = None;
+    let label = if merge {
+        if !source.is_ancestor(&commit, &inputs.tip)? {
+            return Err(
+                format!("{target} is not on the synced branch at {:.7}", inputs.tip).into(),
+            );
+        }
+        let ids = inputs.edits.iter().map(|e| e.id.clone()).collect();
+        let judging = inputs
+            .edits
+            .iter()
+            .map(|e| (e.id.clone(), e.judging.clone()))
+            .collect();
+        let links = inputs
+            .edits
+            .iter()
+            .map(|e| (e.id.clone(), e.links.clone()))
+            .collect();
+        let plan = check_history(&mut source, target, commit.clone(), ids, &judging, &links)?;
+        limit = plan.ids.len();
+        refusal = plan.refusal;
+        target.clone()
+    } else {
+        format!("{} checkpoint", inputs.ticket)
+    };
+    let mut rows = Vec::with_capacity(limit);
+    for edit in inputs.edits.into_iter().take(limit) {
+        let change = FindingEdit {
+            kind:   edit.kind.into(),
+            before: edit.before,
+            after:  edit.after,
+        };
+        let applied = rename_applied::applied_at(&change, &edit.path, &commit, &mut source)
+            .map_err(|error| FindingFailure::Applied {
+                id:     edit.id.clone(),
+                path:   edit.path,
+                tip:    commit.clone(),
+                source: Box::new(error),
+            })?;
+        rows.push(json!({"id":edit.id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}));
+    }
+    let mut reply = results(inputs.revision, &rows, &label, inputs.by.as_deref())?;
+    if let Some(reason) = refusal {
+        return Err(reason.into());
+    }
+    reply["commit"] = json!(commit);
+    Ok(reply)
 }

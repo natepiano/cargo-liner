@@ -18,6 +18,12 @@ use super::store::WriteError;
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-history" => super::history::decide(db, request),
+        "decide-build-inputs" => super::build_inputs::read(db, request),
+        "decide-withdrawal-pins" => super::withdrawal::pins(db),
+        "decide-withdrawal" => super::withdrawal::plan(db, request),
+        "decide-candidate-owner" | "decide-listing" | "decide-listed-sites" => {
+            super::candidates::read(db, action, request)
+        },
         "decide-checkpoint" => {
             let [request]: [super::checkpoint::Request; 1] = serde_json::from_str(request)?;
             request.read(db)
@@ -50,6 +56,17 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         },
         "decide-merge-pending" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
+            let merged: bool = db
+                .query_row(
+                    "SELECT state='merged' FROM main.tickets WHERE id=?",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| WriteError::Refused(format!("unknown ticket {id}")))?;
+            if !merged {
+                return Ok(Value::Null);
+            }
             let mut query = db.prepare("SELECT finding_id,kind FROM main.held_findings WHERE build_ticket=? AND state='filed' ORDER BY finding_id")?;
             let pending = query
                 .query_map([id], |row| {
@@ -65,7 +82,26 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                  FROM main.sync CROSS JOIN (SELECT COUNT(*) AS total, MIN(created_at) AS oldest
                      FROM main.handoffs WHERE state!='merged') AS pending WHERE sync.id=1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
                 .optional()?.ok_or_else(|| WriteError::Refused("no synced tip; run set-tip first".to_owned()))?;
-            Ok(json!(summary))
+            type Counts = (String, i64, i64, i64, i64);
+            let (rules, tiers): (Vec<Counts>, Vec<String>) = serde_json::from_str(request)?;
+            let (mut done, mut progress, mut current, mut total, mut stale) = (0, 0, 0, 0, 0);
+            for (tier, fresh, old, open, awaiting) in rules {
+                let cells = fresh + old + open + awaiting;
+                if matches!(tier.as_str(), "A" | "B" | "C" | "D") {
+                    progress += 1;
+                    done += i64::from(cells == fresh);
+                }
+                current += fresh;
+                total += cells;
+                stale += old;
+            }
+            let unknown = tiers.iter().filter(|tier| *tier == "unclassified").count();
+            let percent = if total == 0 {
+                0.0
+            } else {
+                100.0 * current as f64 / total as f64
+            };
+            Ok(json!([summary, done, progress, unknown, percent, stale]))
         },
         "decide-fold-members" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;

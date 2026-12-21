@@ -3,6 +3,9 @@
 #[path = "../assignment.rs"]
 mod assignment;
 mod berth;
+mod build_inputs;
+#[path = "../build_marks.rs"]
+mod build_marks;
 mod candidates;
 #[path = "../../coverage/refill.rs"]
 mod cells;
@@ -25,6 +28,10 @@ mod handoff;
 mod held;
 mod history;
 mod judgment;
+#[path = "../../facts/lines.rs"]
+mod lines;
+#[path = "../listing.rs"]
+mod listing;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../merge.rs"]
@@ -49,6 +56,7 @@ mod store;
 mod sync;
 #[path = "../../line_boundaries.rs"]
 mod unicode_tables;
+mod withdrawal;
 
 use std::ffi::c_char;
 use std::ffi::c_int;

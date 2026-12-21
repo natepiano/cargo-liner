@@ -8,11 +8,54 @@ use rusqlite::params;
 use serde_json::Value;
 use serde_json::json;
 
+use super::build_marks::Marks;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-finding-marks" => {
+            let [marks]: [Marks; 1] = serde_json::from_str(input)?;
+            let effects = marks
+                .effects(db)
+                .map_err(|error| Refused(error.to_string()))?;
+            Ok(json!({"effects":effects}))
+        },
+        "decide-finding-open-build" => {
+            let [id, ticket]: [String; 2] = serde_json::from_str(input)?;
+            refuse_build(db, &id, &ticket)?;
+            Ok(Value::Null)
+        },
+        "decide-finding-links" => {
+            let [id, ticket]: [String; 2] = serde_json::from_str(input)?;
+            let mut query = db.prepare("SELECT id,state,checkpoint FROM main.tickets
+                WHERE id=? OR EXISTS(SELECT 1 FROM json_each(finding_ids) WHERE value=?) ORDER BY id")?;
+            let links = query
+                .query_map([ticket, id], |row| {
+                    Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?])
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!(links))
+        },
+        "decide-finding-origin" => {
+            let [id]: [String; 1] = serde_json::from_str(input)?;
+            let origin = db
+                .query_row(
+                    "SELECT checkpoint,base FROM main.tickets WHERE id=?",
+                    [id],
+                    |row| Ok([row.get::<_, String>(0)?, row.get(1)?]),
+                )
+                .optional()?;
+            Ok(json!(origin))
+        },
+        "decide-finding-build" => {
+            let [id]: [String; 1] = serde_json::from_str(input)?;
+            held_rows(db, HeldSelection::Build(id))
+        },
+        "decide-finding-row" => {
+            let [id]: [String; 1] = serde_json::from_str(input)?;
+            held_rows(db, HeldSelection::Identity(id))
+        },
         "decide-finding-hold" => hold(db, input),
         "decide-finding-decline-cells" => decline_cells(db, input),
         "decide-finding-newest" => newest(db, input),
@@ -109,6 +152,8 @@ fn cell(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 pub(super) enum HeldSelection {
+    Identity(String),
+    Build(String),
     Proposal(String),
     Reservation(Vec<String>),
 }
@@ -116,6 +161,11 @@ pub(super) enum HeldSelection {
 // Keep the projection in HeldFindingRow order.
 pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Value, WriteError> {
     let (filter, key) = match selection {
+        HeldSelection::Build(id) => (
+            "WHERE h.build_ticket=? AND h.state='filed' ORDER BY h.finding_id",
+            id,
+        ),
+        HeldSelection::Identity(id) => ("WHERE h.finding_id=?", id),
         HeldSelection::Proposal(path) => (
             "WHERE h.proposal=? ORDER BY h.created_at,h.finding_id",
             path,
