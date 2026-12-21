@@ -481,6 +481,10 @@ impl<'a> FindingSource<'a> {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut arguments = vec!["-l", "-z", "-w", "-F", "-e", name, commit, "--", "*.rs"];
+                if matches!(search, NamingSearch::DeclarationProof) {
+                    // Git otherwise starts a worker per CPU for each declaration name.
+                    arguments.insert(0, "--threads=1");
+                }
                 if files == SearchFiles::RustAndMarkdown {
                     arguments.push("*.md");
                 }
