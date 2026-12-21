@@ -1,5 +1,7 @@
 //! Choose a finding from the rows visible to the ticket writer.
 
+use std::collections::HashMap;
+
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
@@ -309,37 +311,47 @@ fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let mut query = db.prepare(
         "WITH chosen AS (SELECT value AS id,key AS position FROM json_each(?1))
          SELECT finding_id,rule,path,rule_blob,state,position FROM held_findings
-         LEFT JOIN chosen ON finding_id=chosen.id
-         WHERE position IS NOT NULL OR (state NOT IN ('waived','built','withdrawn') AND rule IN
-         (SELECT rule FROM held_findings JOIN chosen ON finding_id=chosen.id))
-         ORDER BY position IS NULL,position",
+         JOIN chosen ON finding_id=chosen.id ORDER BY position",
     )?;
-    let mut rows = query.query([serde_json::to_string(&ids)?])?;
+    let encoded = serde_json::to_string(&ids)?;
+    let mut rows = query.query([&encoded])?;
     let mut newest = db.prepare(NEWEST)?;
     let mut findings = Vec::new();
     let mut judgments = Vec::new();
-    let mut remaining = Vec::new();
+    let mut cells = HashMap::<_, usize>::new();
     while let Some(row) = rows.next()? {
         let rule: String = row.get(1)?;
         let path: String = row.get(2)?;
-        if row.get::<_, Option<i64>>(5)?.is_none() {
-            remaining.push([rule, path]);
-            continue;
-        }
         let id: String = row.get(0)?;
         let state: String = row.get(4)?;
         if matches!(state.as_str(), "built" | "withdrawn") {
             return Err(Refused(format!("{id}: finding already {state}")));
         }
         let pin: String = row.get(3)?;
-        let data = newest
-            .query_row([&rule, &path], |r| r.get::<_, String>(0))
-            .optional()?;
-        judgments.push(serde_json::from_str::<Value>(
-            data.as_deref().unwrap_or("null"),
-        )?);
+        let key = (rule.clone(), path.clone());
+        if let Some(index) = cells.get(&key) {
+            judgments.push(Value::clone(&judgments[*index]));
+        } else {
+            let data = newest
+                .query_row([&rule, &path], |r| r.get::<_, String>(0))
+                .optional()?;
+            let _ = cells.insert(key, judgments.len());
+            judgments.push(serde_json::from_str::<Value>(
+                data.as_deref().unwrap_or("null"),
+            )?);
+        }
         findings.push([id, rule, path, pin]);
     }
+    let mut other = db.prepare(
+        "WITH chosen AS (SELECT value AS id FROM json_each(?1))
+         SELECT DISTINCT rule,path FROM held_findings
+         WHERE state NOT IN ('waived','built','withdrawn')
+         AND finding_id NOT IN (SELECT id FROM chosen)
+         AND rule IN (SELECT rule FROM held_findings JOIN chosen ON finding_id=chosen.id)",
+    )?;
+    let remaining = other
+        .query_map([&encoded], |r| Ok([r.get::<_, String>(0)?, r.get(1)?]))?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(json!({"findings": findings, "judgments": judgments, "remaining": remaining}))
 }
 
