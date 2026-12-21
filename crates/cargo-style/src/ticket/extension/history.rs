@@ -31,7 +31,7 @@ enum Request {
         ticket: String,
         base:   String,
         end:    String,
-        style:  String,
+        style:  StyleTip,
     },
     Deleted {
         ticket: String,
@@ -45,6 +45,13 @@ enum Request {
         end:       String,
         judgments: Vec<Candidate>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StyleTip {
+    Synced,
+    Resolved(String),
 }
 
 #[derive(Deserialize)]
@@ -84,6 +91,13 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
             end,
             style,
         } => {
+            if base.is_empty() {
+                return Err(Refused(format!("{ticket}: changed paths require a ticket base")));
+            }
+            let style = match style {
+                StyleTip::Resolved(commit) => commit,
+                StyleTip::Synced => history.style_tip(db)?,
+            };
             let linked = peers::checkpoints(&mut db.prepare(peers::CHECKPOINTS)?, &ticket)?;
             if !linked.is_empty() {
                 let _ = history.load(&end, &base)?;
@@ -189,6 +203,15 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
 }
 
 impl History<'_> {
+    fn style_tip(&self, db: &Connection) -> Result<String, Failure> {
+        let branch: String = db.query_row("SELECT coalesce((SELECT style_branch FROM sync WHERE id=1),'')", [], |row| row.get(0))?;
+        if branch.is_empty() {
+            return Ok(branch);
+        }
+        let output = self.git(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
+        Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    }
+
     fn git(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
         let output = Command::new("git")
             .arg("-C")
