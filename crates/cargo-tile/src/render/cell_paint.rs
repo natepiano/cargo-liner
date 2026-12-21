@@ -966,7 +966,6 @@ mod cell_paint_tests {
     use crate::render::Rect;
     use crate::render::Roster;
     use crate::render::RunState;
-    use crate::render::SccacheStats;
     use crate::render::TileCells;
     use crate::render::TileContent;
     use crate::render::VisibleParent;
@@ -1001,7 +1000,6 @@ mod cell_paint_tests {
         };
         roster.observe(vec![tests::cargo_group(lead)], now);
         let content = TileContent::Group(roster.visible(&[]).groups()[0].id.clone());
-        let stats = SccacheStats::default();
         let area = Rect::new(0, 0, 160, 24);
         let mut original = Buffer::empty(area);
         original.set_style(area, Style::default().bg(ground));
@@ -1015,7 +1013,7 @@ mod cell_paint_tests {
             FreeDiskSpace::Unavailable,
             DisplayFrameTime::Live,
         );
-        Cells::from_prepared(prepared, &stats).draw(&mut original.clone(), &content, area, ground);
+        Cells::from_prepared(prepared).draw(&mut original.clone(), &content, area, ground);
         roster.observe(Vec::new(), now + Duration::from_millis(100));
 
         for elapsed in [200, 1500, 2150, 3050] {
@@ -1028,7 +1026,7 @@ mod cell_paint_tests {
                 FreeDiskSpace::Unavailable,
                 DisplayFrameTime::Live,
             );
-            let cells = Cells::from_prepared(prepared, &stats);
+            let cells = Cells::from_prepared(prepared);
             let mut actual = original.clone();
             CELL_CONTENT_PAINTS.with(|count| count.set(0));
             render::ROW_FADE_CONTRAST_CHECKS.with(|count| count.set(0));
@@ -1120,7 +1118,6 @@ mod cell_paint_tests {
     fn roster_revisions_keep_only_unchanged_cell_paintings() {
         for (summary, changed_command) in [(false, false), (true, false), (false, true)] {
             let mut app = tests::argument_toggle_app();
-            let stats = SccacheStats::default();
             let mut tables = PreparedTables::default();
             let content = if summary {
                 TileContent::Summary
@@ -1136,7 +1133,7 @@ mod cell_paint_tests {
                 FreeDiskSpace::Unavailable,
                 DisplayFrameTime::Live,
             );
-            let cells = Cells::from_prepared(prepared, &stats);
+            let cells = Cells::from_prepared(prepared);
             let area = Rect::new(0, 0, 160, 80);
             let original = Buffer::empty(area);
             let mut first = original.clone();
@@ -1164,7 +1161,7 @@ mod cell_paint_tests {
                 FreeDiskSpace::Unavailable,
                 DisplayFrameTime::Live,
             );
-            let cells = Cells::from_prepared(prepared, &stats);
+            let cells = Cells::from_prepared(prepared);
             let mut actual = original.clone();
             CELL_CONTENT_PAINTS.with(|count| count.set(0));
             cells.draw(&mut actual, &content, area, Color::Black);
@@ -1387,37 +1384,30 @@ mod cell_paint_tests {
         let mut roster = super::super::Roster::default();
         let now = Instant::now();
         roster.observe(vec![before], now);
-        let stats = SccacheStats::default();
         let mut tables = PreparedTables::default();
         let content = TileContent::Group(roster.visible(&[]).groups()[0].id.clone());
         let view = CommandView::long();
         let area = Rect::new(0, 0, 160, height);
         let original = Buffer::empty(area);
-        let cells = Cells::from_prepared(
-            tables.for_frame(
-                &mut roster,
-                &[],
-                view,
-                80,
-                FreeDiskSpace::Unavailable,
-                DisplayFrameTime::Live,
-            ),
-            &stats,
-        );
+        let cells = Cells::from_prepared(tables.for_frame(
+            &mut roster,
+            &[],
+            view,
+            80,
+            FreeDiskSpace::Unavailable,
+            DisplayFrameTime::Live,
+        ));
         let mut first = original.clone();
         cells.draw(&mut first, &content, area, Color::Black);
         roster.observe(vec![after], now);
-        let cells = Cells::from_prepared(
-            tables.for_frame(
-                &mut roster,
-                &[],
-                view,
-                80,
-                FreeDiskSpace::Unavailable,
-                DisplayFrameTime::Live,
-            ),
-            &stats,
-        );
+        let cells = Cells::from_prepared(tables.for_frame(
+            &mut roster,
+            &[],
+            view,
+            80,
+            FreeDiskSpace::Unavailable,
+            DisplayFrameTime::Live,
+        ));
         // Each frame starts from the grid the painting was recorded over.
         let mut actual = original.clone();
         CELL_CONTENT_PAINTS.with(|count| count.set(0));
@@ -1465,7 +1455,6 @@ mod cell_paint_tests {
         );
         roster.observe(Vec::new(), now + Duration::from_millis(100));
         roster.advance(now + Duration::from_millis(2600), Duration::from_secs(3));
-        let stats = SccacheStats::default();
         let mut tables = PreparedTables::default();
         let content = TileContent::Group(roster.visible(&[]).groups()[0].id.clone());
         let (canvas, area) = match ground {
@@ -1473,17 +1462,14 @@ mod cell_paint_tests {
             _ => (Rect::new(0, 0, 160, 80), Rect::new(0, 0, 160, 80)),
         };
         let original = Buffer::empty(canvas);
-        let cells = Cells::from_prepared(
-            tables.for_frame(
-                &mut roster,
-                &[],
-                CommandView::long(),
-                80,
-                FreeDiskSpace::Unavailable,
-                DisplayFrameTime::Live,
-            ),
-            &stats,
-        );
+        let cells = Cells::from_prepared(tables.for_frame(
+            &mut roster,
+            &[],
+            CommandView::long(),
+            80,
+            FreeDiskSpace::Unavailable,
+            DisplayFrameTime::Live,
+        ));
         let mut first = original.clone();
         cells.draw(&mut first, &content, area, ground);
         let before_ink = roster.visible(&[]).groups()[0].lead.painted_ink();
@@ -1492,17 +1478,14 @@ mod cell_paint_tests {
             before_ink,
             roster.visible(&[]).groups()[0].lead.painted_ink()
         );
-        let cells = Cells::from_prepared(
-            tables.for_frame(
-                &mut roster,
-                &[],
-                CommandView::long(),
-                80,
-                FreeDiskSpace::Unavailable,
-                DisplayFrameTime::Live,
-            ),
-            &stats,
-        );
+        let cells = Cells::from_prepared(tables.for_frame(
+            &mut roster,
+            &[],
+            CommandView::long(),
+            80,
+            FreeDiskSpace::Unavailable,
+            DisplayFrameTime::Live,
+        ));
         let mut actual = original.clone();
         CELL_CONTENT_PAINTS.with(|count| count.set(0));
         cells.draw(&mut actual, &content, area, ground);
@@ -1533,8 +1516,7 @@ mod cell_paint_tests {
     #[test]
     fn untouched_tail_changes_reuse_fitting_cell_paint() {
         let app = tests::argument_toggle_app();
-        let stats = SccacheStats::default();
-        let cells = Cells::new(&app.roster, &[], CommandView::long(), &stats);
+        let cells = Cells::new(&app.roster, &[], CommandView::long());
         let canvas = Rect::new(3, 5, 180, 32);
         for inner in [Rect::new(5, 7, 176, 28), Rect::new(5, 7, 176, 24)] {
             let ground = Color::Black;
@@ -1587,37 +1569,30 @@ mod cell_paint_tests {
         let mut roster = super::super::Roster::default();
         let now = Instant::now();
         roster.observe(vec![before], now);
-        let stats = SccacheStats::default();
         let mut tables = PreparedTables::default();
         let content = TileContent::Group(roster.visible(&[]).groups()[0].id.clone());
         let view = CommandView::long();
         let area = Rect::new(3, 5, 160, 80);
         let original = Buffer::empty(Rect::new(0, 0, 180, 90));
-        let cells = Cells::from_prepared(
-            tables.for_frame(
-                &mut roster,
-                &[],
-                view,
-                80,
-                FreeDiskSpace::Unavailable,
-                DisplayFrameTime::Live,
-            ),
-            &stats,
-        );
+        let cells = Cells::from_prepared(tables.for_frame(
+            &mut roster,
+            &[],
+            view,
+            80,
+            FreeDiskSpace::Unavailable,
+            DisplayFrameTime::Live,
+        ));
         let mut first = original.clone();
         cells.draw(&mut first, &content, area, ground);
         roster.observe(vec![after], now);
-        let cells = Cells::from_prepared(
-            tables.for_frame(
-                &mut roster,
-                &[],
-                view,
-                80,
-                FreeDiskSpace::Unavailable,
-                DisplayFrameTime::Live,
-            ),
-            &stats,
-        );
+        let cells = Cells::from_prepared(tables.for_frame(
+            &mut roster,
+            &[],
+            view,
+            80,
+            FreeDiskSpace::Unavailable,
+            DisplayFrameTime::Live,
+        ));
         let mut actual = original;
         CELL_CONTENT_PAINTS.with(|count| count.set(0));
         cells.draw(&mut actual, &content, area, ground);
@@ -1650,7 +1625,6 @@ mod cell_paint_tests {
     #[test]
     fn summary_memory_changes_keep_the_painting() {
         let mut app = tests::argument_toggle_app();
-        let stats = SccacheStats::default();
         let mut tables = PreparedTables::default();
         let content = TileContent::Summary;
         let view = CommandView::long();
@@ -1661,17 +1635,14 @@ mod cell_paint_tests {
                 shared_compiler_cache: bytes,
                 unattributed:          0,
             });
-            Cells::from_prepared(
-                tables.for_frame(
-                    roster,
-                    &[],
-                    view,
-                    80,
-                    FreeDiskSpace::Unavailable,
-                    DisplayFrameTime::Live,
-                ),
-                &stats,
-            )
+            Cells::from_prepared(tables.for_frame(
+                roster,
+                &[],
+                view,
+                80,
+                FreeDiskSpace::Unavailable,
+                DisplayFrameTime::Live,
+            ))
         };
         let cells = share(&mut app.roster, BYTES_PER_GIBIBYTE);
         let mut first = original.clone();

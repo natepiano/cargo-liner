@@ -123,7 +123,7 @@ pub(super) enum StartupEffect {
     Suppressed,
 }
 
-/// The service profile owns the source of storage and sccache replies.
+/// The service profile owns the source of storage replies.
 #[cfg(test)]
 pub(super) enum BackgroundQuerySource {
     System,

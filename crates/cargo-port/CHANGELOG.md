@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Add file-only `[scan]`, `[watcher]`, `[http]` and `[lint]` operational timing, concurrency and storage thresholds; edit config and restart without rebuilding.
 
+### Removed
+
+- Removed the sccache statistics popup, its Shift+S shortcut and the status line summary.
+
 ### Changed
 
 - Use the shared row press operation for project expansion. Preserve row selection and focus-only clicks.

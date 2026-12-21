@@ -40,7 +40,6 @@ use tui_pane::ResolvedPaneLayout;
 use tui_pane::ScanIndicator;
 use tui_pane::StatusLine;
 use tui_pane::StatusLineGlobal;
-use tui_pane::StatusLineNote;
 use tui_pane::ToastsRenderCtx;
 use tui_pane::accent_color;
 use tui_pane::error_color;
@@ -78,7 +77,6 @@ use super::panes::SyncedDescriptionHeight;
 use super::panes::TargetsContent;
 use super::render_context::PaneRenderCtx;
 use super::render_context::RenderProjectSelection;
-use super::sccache;
 use super::settings;
 use super::settings::SettingsRenderPreparation;
 use super::state::CiStatusLookup;
@@ -416,7 +414,6 @@ pub(super) fn ui(frame: &mut Frame, app: &mut App) {
     render_status_bar(frame, app, outer_layout[1]);
     if app.framework.overlay().is_some()
         || app.overlays.is_finder_open()
-        || app.overlays.is_sccache_open()
         || matches!(
             app.confirmation_modal_state(),
             ConfirmationModalState::Open { .. }
@@ -437,9 +434,6 @@ pub(super) fn ui(frame: &mut Frame, app: &mut App) {
     }
     if app.overlays.is_finder_open() {
         dispatch_finder_render(app, frame);
-    }
-    if app.overlays.is_sccache_open() {
-        sccache::render_sccache_popup(frame, app);
     }
     if let ConfirmationModalState::Open { action, readiness } = app.confirmation_modal_state() {
         let body = confirm_action_body(app, action);
@@ -725,7 +719,6 @@ fn sync_pane_focus(app: &mut App) {
         let focus = RenderFocus {
             pane_focus_state: if app.framework.overlay().is_some()
                 || app.overlays.is_finder_open()
-                || app.overlays.is_sccache_open()
                 || matches!(
                     app.confirmation_modal_state(),
                     ConfirmationModalState::Open { .. }
@@ -745,11 +738,7 @@ fn sync_pane_focus(app: &mut App) {
             PaneId::Output => app.panes.output.focus = focus,
             PaneId::Lints => app.lint.focus = focus,
             PaneId::CiRuns => app.ci.focus = focus,
-            PaneId::Toasts
-            | PaneId::Settings
-            | PaneId::Finder
-            | PaneId::Keymap
-            | PaneId::Sccache => {},
+            PaneId::Toasts | PaneId::Settings | PaneId::Finder | PaneId::Keymap => {},
         }
     }
 }
@@ -931,14 +920,7 @@ pub(super) fn cargo_port_right_text_for_test(
     }
 }
 
-/// Informational right-side segments: the sccache summary while sccache is
-/// reporting one, nothing otherwise.
-fn cargo_port_status_line_notes(app: &App) -> Vec<StatusLineNote> {
-    app.sccache_status_line.note().into_iter().collect()
-}
-
 pub(super) fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let notes = cargo_port_status_line_notes(app);
     let globals = cargo_port_status_line_globals(app);
     let status = StatusLine::new(
         app.animation_started.elapsed().as_secs(),
@@ -947,10 +929,9 @@ pub(super) fn render_status_bar(frame: &mut Frame, app: &App, area: Rect) {
         } else {
             ScanIndicator::Shown
         },
-        &notes,
+        &[],
         &globals,
-    )
-    .with_individual_note_hints();
+    );
     render_framework_status_line::<App, AppGlobalAction>(
         frame,
         area,

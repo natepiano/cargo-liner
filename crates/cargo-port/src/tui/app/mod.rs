@@ -222,7 +222,6 @@ use super::project_list_state::ProjectList;
 use super::render;
 use super::render_context::PaneRenderCtx;
 use super::render_context::RenderProjectSelection;
-use super::sccache::SccacheStatusLine;
 use super::settings;
 use super::settings::SettingOption;
 use super::settings::SettingsRenderPreparation;
@@ -400,10 +399,6 @@ pub(super) struct App {
     pub(super) overlays:             Overlays,
     /// The only owner of a [`ConfirmAction`] and its [`ConfirmationReadiness`].
     confirmation_modal_state:        ConfirmationModalState,
-    /// sccache segment on the right of the status line. Owns the last
-    /// `sccache --show-stats` summary and the poll cycle that refreshes it;
-    /// the segment is absent until sccache reports both fields.
-    pub(super) sccache_status_line:  SccacheStatusLine,
     pub(super) animation_started:    Instant,
     /// Time the project-volume capacity was last requested. This refreshes on
     /// disk-watch updates and at a low fixed cadence for external disk use.
@@ -5623,25 +5618,6 @@ mod tests {
             ));
         }
 
-        #[test]
-        fn esc_with_sccache_open_closes_sccache_and_keeps_run_going() {
-            let project = super::make_project(Some("demo"), "~/demo");
-            let mut app = make_app_with_keymap_toml(&[project], "");
-            app.inflight
-                .set_example_output(vec!["line one".to_string()]);
-            app.inflight.set_example_running(Some("demo".to_string()));
-            app.overlays.open_sccache();
-
-            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-
-            assert!(!app.overlays.is_sccache_open(), "Esc should close sccache");
-            assert!(app.inflight.example_running().is_some());
-            assert!(!matches!(
-                app.inflight.owned_run_termination(),
-                crate::tui::state::OwnedRunTermination::RequestPending { .. }
-            ));
-        }
-
         // ── Keymap UI backed by framework keymap ──────────────────────────
 
         #[test]
@@ -5738,6 +5714,65 @@ mod tests {
             );
             assert!(saved.contains("[overlay]"));
             assert!(saved.contains("start_edit = \"f2\""));
+        }
+
+        fn keymap_warning_text(app: &App) -> Vec<String> {
+            app.framework
+                .toasts
+                .active_now()
+                .into_iter()
+                .filter(|toast| toast.title() == "Keymap warnings")
+                .map(|toast| toast.body().to_owned())
+                .collect()
+        }
+
+        fn assert_old_keymap(entry: &str, expected: &str) {
+            let clean = include_str!("../../../tests/assets/default-keymap.toml");
+            let old = clean
+                .replace("[navigation]", &format!("{entry}\n[navigation]"))
+                .replace(
+                    "[output]\ncancel     = \"escape\"",
+                    "[output]\ncancel = \"z\"",
+                );
+            let assert_binding = |app: &App| {
+                assert_eq!(
+                    app.framework_keymap
+                        .key_for_toml_key(AppPaneId::Output, OutputAction::Cancel.toml_key()),
+                    Some(tui_pane::KeySequence::from(KeyBind::from('z'))),
+                );
+            };
+            let mut app = make_app_with_keymap_toml(&[], clean);
+            fs::write(app.keymap_path(), &old).expect("write old keymap");
+            app.maybe_reload_keymap_from_disk();
+            assert_binding(&app);
+            assert_eq!(keymap_warning_text(&app), [expected], "live reload");
+
+            fs::write(app.keymap_path(), clean).expect("restore clean keymap");
+            app.maybe_reload_keymap_from_disk();
+            let after_exit = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            app.framework.toasts.prune(after_exit);
+            assert_eq!(keymap_warning_text(&app), Vec::<String>::new());
+            drop(app);
+
+            let app = make_app_with_keymap_toml(&[], &old);
+            assert_binding(&app);
+            assert_eq!(keymap_warning_text(&app), [expected], "startup");
+        }
+
+        #[test]
+        fn old_keymap_action_warns_at_startup_and_reload() {
+            assert_old_keymap(
+                "sccache_stats = \"S\"",
+                "unknown action 'sccache_stats' in [global] (ignored)",
+            );
+        }
+
+        #[test]
+        fn old_keymap_scope_warns_at_startup_and_reload() {
+            assert_old_keymap(
+                "[sccache]\ncancel = \"escape\"",
+                "unknown scope [sccache] (ignored)",
+            );
         }
 
         #[test]

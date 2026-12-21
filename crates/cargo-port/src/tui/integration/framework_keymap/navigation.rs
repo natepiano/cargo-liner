@@ -10,7 +10,6 @@ use super::NavAction;
 use super::Navigation;
 use super::input;
 use super::panes;
-use super::sccache;
 
 /// `Navigation<App>` host. Zero-sized because the framework only needs
 /// the type; navigation defaults / dispatch are static methods.
@@ -39,7 +38,6 @@ impl Globals<App> for AppGlobalAction {
             't'                  => Self::OpenTerminal,
             KeyBind::ctrl('r')   => Self::Rescan,
             'c'                  => Self::Clean,
-            'S'                  => Self::SccacheStats,
             ' '                  => Self::PauseSelectedLint,
             KeyBind::shift(' ')  => Self::PauseAllLints,
         }
@@ -56,7 +54,6 @@ pub(super) fn dispatch_app_global(app_global_action: AppGlobalAction, app: &mut 
         AppGlobalAction::OpenTerminal => input::open_terminal(app),
         AppGlobalAction::Rescan => app.rescan(),
         AppGlobalAction::Clean => panes::request_clean(app),
-        AppGlobalAction::SccacheStats => sccache::open_sccache_stats_overlay(app),
         AppGlobalAction::PauseSelectedLint => app.toggle_selected_lint_pause(),
         AppGlobalAction::PauseAllLints => app.toggle_all_lint_pause(),
     }
@@ -80,16 +77,6 @@ mod tests {
         assert_eq!(
             defaults.action_for(&tui_pane::KeyBind::ctrl(tui_pane::KeyBind::shift('c'))),
             None,
-        );
-    }
-
-    #[test]
-    fn app_global_sccache_stats_defaults_to_shift_s() {
-        let defaults = AppGlobalAction::defaults().into_scope_map();
-
-        assert_eq!(
-            defaults.action_for(&tui_pane::KeyBind::from('S')),
-            Some(AppGlobalAction::SccacheStats),
         );
     }
 

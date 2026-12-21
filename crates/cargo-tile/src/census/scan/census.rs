@@ -101,7 +101,6 @@ use crate::progress::capture::CaptureSelection;
 use crate::progress::capture_read::CaptureLookup;
 use crate::registration::RegistrationCandidate;
 use crate::registration::WorkingDirectoryIdentity;
-use crate::sccache::SccacheServer;
 use crate::settings::AssociationSelection;
 use crate::settings::CaptureAssociation;
 use crate::settings::UnusedCapture;
@@ -632,24 +631,6 @@ impl Census {
             return Measurement::Unavailable(MeasurementAbsence::RetainedRate);
         }
         Measurement::Reading(cpu)
-    }
-
-    /// Whether phase one saw an sccache server.
-    ///
-    /// The server is a process named [`SCCACHE_BINARY`] like any other,
-    /// so it lands in `compilers` whether or not a build is running --
-    /// which is what lets this answer while the machine is idle, when a
-    /// hit rate is exactly what a developer is looking at.
-    pub(super) fn sccache(&self) -> SccacheServer {
-        if self
-            .compilers
-            .iter()
-            .any(|&(_, driver)| driver == SCCACHE_BINARY)
-        {
-            SccacheServer::Running
-        } else {
-            SccacheServer::Stopped
-        }
     }
 
     /// Count each cargo invocation's compiler descendants, reporting the

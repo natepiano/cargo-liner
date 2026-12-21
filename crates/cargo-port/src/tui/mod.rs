@@ -16,7 +16,6 @@ mod project_list;
 mod project_list_state;
 mod render;
 mod render_context;
-mod sccache;
 mod settings;
 #[cfg(test)]
 mod settings_readability_tests;

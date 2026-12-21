@@ -34,18 +34,14 @@ impl App {
             .filter(|err| !matches!(err.reason, KeymapErrorReason::UnknownAction))
             .map(ToString::to_string)
             .collect();
-        let mut warnings = result.warnings;
-        warnings.extend(self.framework_keymap.unknown_warnings().iter().cloned());
         if diagnostics.is_empty() {
             self.dismiss_keymap_diagnostics();
         } else {
             self.show_keymap_diagnostics(&diagnostics);
         }
-        if warnings.is_empty() {
-            self.dismiss_keymap_warnings();
-        } else {
-            self.show_keymap_warnings(&warnings);
-        }
+        let mut warnings = result.warnings;
+        self.append_framework_warnings(&mut warnings);
+        self.update_keymap_warnings(&warnings);
         if !result.missing_actions.is_empty() {
             let keymap = Rc::clone(&self.framework_keymap);
             tui_pane::save_keymap_to_disk(self, &keymap);
@@ -85,28 +81,54 @@ impl App {
         let result = keymap::load_keymap_from_str(&contents, vim_mode);
         self.keymap.replace_current(result.keymap);
 
+        let mut warnings = result.warnings;
         if result.errors.is_empty() {
             if let Err(err) = self.rebuild_framework_keymap_from_disk() {
                 self.show_timed_toast("Keymap reload failed", err);
                 return;
             }
             self.dismiss_keymap_diagnostics();
+            self.append_framework_warnings(&mut warnings);
         } else {
             let messages: Vec<String> = result.errors.iter().map(ToString::to_string).collect();
             self.show_keymap_diagnostics(&messages);
         }
-        let mut warnings = result.warnings;
         if !result.missing_actions.is_empty() {
             warnings.push(format!(
                 "Missing keymap entries are using defaults until added:\n{}",
                 result.missing_actions.join(", ")
             ));
         }
-        if warnings.is_empty() {
-            self.dismiss_keymap_warnings();
-        } else {
-            self.show_keymap_warnings(&warnings);
+        self.update_keymap_warnings(&warnings);
+    }
+
+    fn append_framework_warnings(&self, warnings: &mut Vec<String>) {
+        // Both global action sets can report the same unknown key.
+        for message in self.framework_keymap.unknown_warnings() {
+            if !warnings.contains(message) {
+                warnings.push(message.clone());
+            }
         }
+    }
+
+    fn update_keymap_warnings(&mut self, warnings: &[String]) {
+        self.dismiss_keymap_warnings();
+        if warnings.is_empty() {
+            return;
+        }
+        let body = warnings.join("\n");
+        let activation = match self.keymap.path() {
+            KeymapFilePath::Unavailable => ToastActivation::Informational,
+            KeymapFilePath::Resolved(path) => ToastActivation::Opens(CargoPortToastAction::from(
+                AbsolutePath::from(path.to_path_buf()),
+            )),
+        };
+
+        let id =
+            self.framework
+                .toasts
+                .push_persistent("Keymap warnings", body, Warning, activation, 1);
+        self.keymap.set_warnings_id(id);
     }
 
     pub(super) fn show_keymap_diagnostics(&mut self, messages: &[String]) {
@@ -135,23 +157,6 @@ impl App {
         if let KeymapDiagnosticsNotice::Tracked(id) = self.keymap.take_diagnostics_id() {
             self.framework.toasts.dismiss(id);
         }
-    }
-    pub(super) fn show_keymap_warnings(&mut self, messages: &[String]) {
-        self.dismiss_keymap_warnings();
-
-        let body = messages.join("\n");
-        let activation = match self.keymap.path() {
-            KeymapFilePath::Unavailable => ToastActivation::Informational,
-            KeymapFilePath::Resolved(path) => ToastActivation::Opens(CargoPortToastAction::from(
-                AbsolutePath::from(path.to_path_buf()),
-            )),
-        };
-
-        let id =
-            self.framework
-                .toasts
-                .push_persistent("Keymap warnings", body, Warning, activation, 1);
-        self.keymap.set_warnings_id(id);
     }
     pub(super) fn dismiss_keymap_warnings(&mut self) {
         if let KeymapWarningsNotice::Tracked(id) = self.keymap.take_warnings_id() {

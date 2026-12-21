@@ -53,7 +53,6 @@ use crate::tui::panes::CapturedOutputRow;
 use crate::tui::panes::OutputCopyAvailability;
 use crate::tui::panes::PaneBehavior;
 use crate::tui::panes::PaneId;
-use crate::tui::sccache;
 use crate::tui::settings;
 use crate::tui::state::inflight::OwnedRunActivity;
 use crate::tui::terminal;
@@ -165,10 +164,6 @@ fn handle_app_surface_key(app: &mut App, surface: AppSurfaceKey, raw: &KeyEvent,
         app.pending_nav_chord.clear();
         return;
     }
-    if sccache::dispatch_sccache_overlay(app, bind) {
-        app.pending_nav_chord.clear();
-        return;
-    }
     let focused = surface.focused;
     let focused_on_toasts = matches!(focused, FocusedPane::Framework(FrameworkFocusId::Toasts));
     if focused_on_toasts && tui_pane::dispatch_focused_toasts(app, bind) {
@@ -204,7 +199,7 @@ fn classify_output_cancel_preflight(
     code: KeyCode,
     bind: &KeyBind,
 ) -> OutputCancelPreflight {
-    let app_overlay_open = app.overlays.is_finder_open() || app.overlays.is_sccache_open();
+    let app_overlay_open = app.overlays.is_finder_open();
     let can_handle_output_cancel = !app_overlay_open && !focused_text_input_mode(app);
     let is_output_cancel = can_handle_output_cancel
         && app.framework_keymap.is_key_bound_to_toml_key(
@@ -650,13 +645,6 @@ fn scroll_modal_overlay_at(app: &mut App, pos: Position, direction: ScrollDirect
             .scroll_if_contains(pos, direction);
         return true;
     }
-    if app.overlays.is_sccache_open() {
-        app.overlays
-            .sccache_pane
-            .viewport_mut()
-            .scroll_if_contains(pos, direction);
-        return true;
-    }
 
     matches!(
         tui_pane::wheel_framework_overlay(app, pos, direction),
@@ -679,7 +667,6 @@ const fn pane_label(pane: PaneId) -> &'static str {
         PaneId::Settings => "settings",
         PaneId::Finder => "finder",
         PaneId::Keymap => "keymap",
-        PaneId::Sccache => "sccache",
     }
 }
 
@@ -708,10 +695,7 @@ fn handle_mouse_click(app: &mut App, column: u16, row: u16, mode: ClickMode) {
         return;
     }
 
-    if app.framework.overlay().is_some()
-        || app.overlays.is_finder_open()
-        || app.overlays.is_sccache_open()
-    {
+    if app.framework.overlay().is_some() || app.overlays.is_finder_open() {
         return;
     }
 

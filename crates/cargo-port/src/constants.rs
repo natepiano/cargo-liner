@@ -1,5 +1,3 @@
-pub(crate) use sccache_stats::CACHE_HIT_RATE_LABEL as SCCACHE_HIT_RATE_LABEL;
-pub(crate) use sccache_stats::CACHE_SIZE_LABEL as SCCACHE_CACHE_SIZE_LABEL;
 // `crate::config::cache_retention_policy::canonical_cache_size_unit` uses these byte units.
 pub(crate) use tui_pane::BYTES_PER_GIB;
 pub(crate) use tui_pane::BYTES_PER_KIB;

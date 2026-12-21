@@ -25,7 +25,6 @@ mod registration;
 mod render;
 mod root_scan;
 mod roster;
-mod sccache;
 mod settings;
 mod terminal;
 mod theme;

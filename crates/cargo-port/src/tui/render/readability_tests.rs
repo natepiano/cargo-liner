@@ -21,7 +21,6 @@ use crate::project::Package;
 use crate::project::ResolvedBranch;
 use crate::project::RustProject;
 use crate::scan::ProjectStorage;
-use crate::sccache::StatsResult;
 use crate::tui::app::App;
 use crate::tui::panes;
 use crate::tui::panes::DescriptionState;
@@ -37,7 +36,6 @@ use crate::tui::panes::PaneId;
 use crate::tui::panes::QuotaObservation;
 use crate::tui::panes::WorktreeInfo;
 use crate::tui::project_list::ExpandKey;
-use crate::tui::sccache;
 use crate::tui::test_support;
 use crate::tui::test_support::PROJECT;
 use crate::tui::test_support::WIDTH;
@@ -571,21 +569,6 @@ fn narrowing_moves_cpu_focus_to_a_drawn_pane() -> anyhow::Result<()> {
 }
 
 #[test]
-fn status_names_the_disk_cache() -> anyhow::Result<()> {
-    let mut app = test_support::project_app();
-    sccache::apply_summary(
-        &mut app,
-        StatsResult::Ready(vec![
-            "Cache size   101 GiB".to_string(),
-            "Cache hits rate   4.90 %".to_string(),
-        ]),
-    );
-    let buffer = test_support::draw_ui(&mut app, WIDTH)?;
-    test_support::position(&buffer, "Disk cache")?;
-    Ok(())
-}
-
-#[test]
 fn no_lint_runs_appears_once() -> anyhow::Result<()> {
     let mut app = test_support::project_app();
     let buffer = test_support::draw_ui(&mut app, WIDTH)?;
@@ -661,18 +644,16 @@ fn an_open_popup_clears_or_dims_every_background_cell() -> anyhow::Result<()> {
     app.panes.targets.set_content(test_support::target_data());
     for width in [80, WIDTH] {
         test_support::draw_ui(&mut app, width)?;
-        app.overlays.open_sccache();
-        let request = app.overlays.sccache_pane.start_loading();
-        app.overlays.sccache_pane.apply_result(
-            request,
-            StatsResult::Ready(vec!["Cache hits  7".to_string()]),
-        );
+        app.overlays.open_finder();
         let buffer = test_support::draw_ui(&mut app, width)?;
-        let (_, title_y) = test_support::position(&buffer, "Sccache stats")?;
-        let (_, hint_y) = test_support::position(&buffer, "Esc close")?;
-        let inner = app.overlays.sccache_pane.viewport.content_area();
-        let popup =
-            ratatui::layout::Rect::new(inner.x - 1, title_y, inner.width + 2, hint_y - title_y + 2);
+        let (_, title_y) = test_support::position(&buffer, "Find Anything")?;
+        let inner = app.overlays.finder_pane.viewport.content_area();
+        let popup = ratatui::layout::Rect::new(
+            inner.x - 1,
+            title_y,
+            inner.width + 2,
+            inner.bottom() - title_y + 1,
+        );
         for y in buffer.area.y..buffer.area.bottom().saturating_sub(1) {
             for x in buffer.area.x..buffer.area.right() {
                 if !popup.contains((x, y).into()) {
@@ -685,7 +666,7 @@ fn an_open_popup_clears_or_dims_every_background_cell() -> anyhow::Result<()> {
                 }
             }
         }
-        app.overlays.close_sccache();
+        app.overlays.close_finder();
     }
     Ok(())
 }
@@ -694,12 +675,7 @@ fn an_open_popup_clears_or_dims_every_background_cell() -> anyhow::Result<()> {
 fn popup_keeps_the_status_row_and_a_toast() -> anyhow::Result<()> {
     let mut app = test_support::project_app();
     app.show_timed_toast("Repair notice", "The scan is complete");
-    app.overlays.open_sccache();
-    let request = app.overlays.sccache_pane.start_loading();
-    app.overlays.sccache_pane.apply_result(
-        request,
-        StatsResult::Ready(vec!["Cache hits  7".to_string()]),
-    );
+    app.overlays.open_finder();
     let buffer = test_support::draw_ui(&mut app, WIDTH)?;
     test_support::position(&buffer, "Uptime:")?;
     test_support::position(&buffer, "Repair notice")?;

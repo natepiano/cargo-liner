@@ -583,7 +583,6 @@ dependencies = [
  "rayon",
  "reqwest",
  "rustix",
- "sccache_stats",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -635,7 +634,6 @@ dependencies = [
  "libc",
  "ratatui",
  "rustix",
- "sccache_stats",
  "serde",
  "serde_json",
  "signal-hook",
@@ -4624,10 +4622,6 @@ checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
 ]
-
-[[package]]
-name = "sccache_stats"
-version = "0.1.0-dev"
 
 [[package]]
 name = "schannel"

@@ -330,7 +330,6 @@ Press `?` in the TUI to open the global shortcuts overlay.
 - **Rescan projects** - that's what it does.
 - **Restart** - I have this in there for debugging - the make a change, install, restart loop. I don't know if this will be useful to you but it is why Rescan is on ctrl-r.
 - **Show global shortcuts** - this overlay
-- **Show sccache stats** - I mean - you could just run `sccache --show-stats` but hey, `S` is faster. Pure plating - you choose the metal.
 
 ## Keymap editor
 
