@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Bash post hook compares worktree fingerprints and skips paths that edit checks authorized. A worktree marker alone cannot select a session reservation (List 5866).
+
 - Refused `check` and `claim` requests append an `overlap_refused` journal
   record naming the requester, the refused paths and each overlapping holder.
   Recording is best effort and leaves the blocked envelope unchanged if the

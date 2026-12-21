@@ -279,6 +279,7 @@ pub(super) fn prepare_incursion(
     )?;
     hook_repository::require_success(&straying, "straying claim")?;
     let straying_reservation_id = hook_repository::claimed_reservation_id(&straying)?;
+    let payload = hook_repository::begin_bash(&straying_root, INCURSION_SESSION)?;
     for index in 0..path_count {
         fs::write(
             straying_root.join(format!("path-{index}.rs")),
@@ -286,10 +287,7 @@ pub(super) fn prepare_incursion(
         )?;
     }
 
-    let output = hook_repository::run_post_tool_use(
-        &straying_root,
-        &hook_repository::bash_payload(&straying_root, INCURSION_SESSION),
-    )?;
+    let output = hook_repository::run_post_tool_use(&straying_root, &payload)?;
     let incidents = observed_incursions(repository, path_count)?;
     Ok(IncursionObservation {
         output,

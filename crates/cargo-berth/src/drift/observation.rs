@@ -513,16 +513,88 @@ pub(super) fn observe(
     }
 }
 
+pub(crate) struct BashChanges {
+    pub(crate) committed_from: Option<GitObjectId>,
+    pub(crate) changed:        Vec<ReservationScopePath>,
+    pub(crate) current:        WorkingTreeFingerprint,
+}
+
+impl BashChanges {
+    pub(super) fn into_observation(
+        mut self,
+        repository: &RepositorySnapshot,
+        reservations: &RetainedReservationSet,
+        ids: &[ReservationId],
+    ) -> Result<FingerprintObservation, DriftFingerprintError> {
+        if let Some(head) = self.committed_from {
+            let mut observation = observe_full(
+                repository,
+                reservations,
+                ids,
+                DriftComparisonMode::FullPhaseStart,
+            )?;
+            let history = observe_phase_history(repository, std::slice::from_ref(&head))?;
+            let committed = history.committed_by_anchor.get(&head).ok_or_else(|| {
+                DriftFingerprintError::History(
+                    repository.repository_root().to_owned(),
+                    format!("cannot compare Bash call with {head}"),
+                )
+            })?;
+            if let ObservedDriftChanges::Full(changes) = &mut observation.changes {
+                let paths: HashSet<_> = committed.iter().collect();
+                for history in changes.committed.values_mut() {
+                    if let FullReservationPhaseHistory::Compared(files) = history {
+                        files.0.retain(|path| paths.contains(path));
+                    }
+                }
+                if let HeadCommitOwnAttribution::Read(files) = &mut changes.head_commit {
+                    files.0.retain(|path| paths.contains(path));
+                }
+                let dirty: HashSet<_> = self.changed.into_iter().collect();
+                changes.staged.0.retain(|path| dirty.contains(path));
+                changes.unstaged.0.retain(|path| dirty.contains(path));
+                changes.untracked.0.retain(|path| dirty.contains(path));
+            }
+            return Ok(observation);
+        }
+        ordering::normalize_paths(&mut self.changed);
+        let untracked: HashSet<_> = self.current.untracked_paths.iter().collect();
+        let (untracked, tracked) = self
+            .changed
+            .into_iter()
+            .partition(|path| untracked.contains(path));
+        Ok(FingerprintObservation {
+            comparison:  DriftComparisonMode::CheapDelta,
+            changes:     ObservedDriftChanges::Cheap(CheapDeltaChanges {
+                tracked:   CheapTrackedChanges(tracked),
+                untracked: CheapUntrackedChanges(untracked),
+                modified:  self.current.modified_paths().into_iter().cloned().collect(),
+            }),
+            cache_value: self.current,
+        })
+    }
+}
+
+pub(crate) fn bash_fingerprint(repository: &RepositorySnapshot) -> Option<WorkingTreeFingerprint> {
+    current_fingerprint(repository).ok()
+}
+
+fn current_fingerprint(
+    repository: &RepositorySnapshot,
+) -> Result<WorkingTreeFingerprint, DriftFingerprintError> {
+    let status = observe_working_tree_status(repository)?;
+    Ok(WorkingTreeFingerprint {
+        tracked_paths:   status.tracked(),
+        untracked_paths: status.untracked,
+    }
+    .normalized())
+}
+
 fn observe_cheap(
     repository: &RepositorySnapshot,
     previous: &WorkingTreeFingerprint,
 ) -> Result<FingerprintObservation, DriftFingerprintError> {
-    let working_tree_status = observe_working_tree_status(repository)?;
-    let current = WorkingTreeFingerprint {
-        tracked_paths:   working_tree_status.tracked(),
-        untracked_paths: working_tree_status.untracked,
-    }
-    .normalized();
+    let current = current_fingerprint(repository)?;
     let changes = CheapDeltaChanges {
         tracked:   CheapTrackedChanges(symmetric_difference(
             &previous.tracked_paths,

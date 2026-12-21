@@ -36,9 +36,6 @@ mod hook_evidence_templates;
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
 
-#[path = "support/reader_compat_hooks.rs"]
-mod reader_compat_hooks;
-
 #[path = "support/timing.rs"]
 mod timing;
 
@@ -67,13 +64,18 @@ use hook_repository::CONFIGURED_REPOSITORY;
 use hook_repository::GIT_REPOSITORY;
 use hook_repository::HELD_EDIT_REPOSITORY;
 use hook_repository::HELD_EDIT_SESSION;
+use hook_repository::HookFeedback;
+use hook_repository::HookResponseEvent;
 use hook_repository::INITIALIZED_REPOSITORY;
 use hook_repository::UNBORN_REPOSITORY;
 use hook_repository::bash_payload;
+use hook_repository::begin_bash;
 use hook_repository::checkpoint_phase;
 use hook_repository::claimed_reservation_id;
 use hook_repository::dirty_source;
+use hook_repository::expected_hook_feedback;
 use hook_repository::failure;
+use hook_repository::hook_feedback;
 use hook_repository::json_output;
 use hook_repository::require_success;
 use hook_repository::required_array;
@@ -84,10 +86,6 @@ use hook_repository::run_berth_with_session;
 use hook_repository::run_git;
 use hook_repository::run_post_tool_use;
 use hook_repository::run_post_tool_use_with_ambient_session;
-use reader_compat_hooks::HookFeedback;
-use reader_compat_hooks::HookResponseEvent;
-use reader_compat_hooks::expected_hook_feedback;
-use reader_compat_hooks::hook_feedback;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -672,16 +670,16 @@ fn a_rejected_request_states_the_engine_message() -> TestResult {
     )
 }
 
-#[test]
-fn hook_writers_and_reconciliation_use_a_bounded_number_of_lock_acquisitions() -> TestResult {
-    const WRITERS: usize = 2;
-    const PATHS_PER_WRITER: usize = 16;
-
-    let repository = INITIALIZED_REPOSITORY.instantiate();
+fn prepare_hook_writers(
+    repository: &TempDir,
+    writers: usize,
+    paths_per_writer: usize,
+) -> TestResult<Vec<(TempDir, PathBuf)>> {
     let mut worktrees = Vec::new();
-    for index in 0..WRITERS {
-        let worktree = add_worktree(&repository, &format!("parallel-hook-{index}"))?;
-        for path in 0..PATHS_PER_WRITER {
+    for index in 0..writers {
+        let worktree = add_worktree(repository, &format!("parallel-hook-{index}"))?;
+        begin_bash(&worktree.1, &format!("parallel-hook-session-{index}"))?;
+        for path in 0..paths_per_writer {
             fs::write(
                 worktree.1.join(format!("writer-{index}-{path}.rs")),
                 "actual hook write\n",
@@ -689,6 +687,16 @@ fn hook_writers_and_reconciliation_use_a_bounded_number_of_lock_acquisitions() -
         }
         worktrees.push(worktree);
     }
+    Ok(worktrees)
+}
+
+#[test]
+fn hook_writers_and_reconciliation_use_a_bounded_number_of_lock_acquisitions() -> TestResult {
+    const WRITERS: usize = 2;
+    const PATHS_PER_WRITER: usize = 16;
+
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let worktrees = prepare_hook_writers(&repository, WRITERS, PATHS_PER_WRITER)?;
     let holder = File::options()
         .read(true)
         .write(true)
@@ -3192,7 +3200,7 @@ fn post_tool_use_with_nothing_to_report_emits_nothing() -> TestResult {
 
     let output = run_post_tool_use(
         repository.path(),
-        &bash_payload(repository.path(), QUIET_DRIFT_SESSION),
+        &begin_bash(repository.path(), QUIET_DRIFT_SESSION)?,
     )?;
 
     assert_hook_stayed_silent(&output, POST_TOOL_USE_SILENT_CLEAR_ENTRY)?;
@@ -3209,6 +3217,7 @@ fn post_tool_use_states_the_auto_widen_notice() -> TestResult {
     )?;
     require_success(&claimed, "widening claim")?;
     let reservation_id = claimed_reservation_id(&claimed)?;
+    begin_bash(repository.path(), WIDENING_SESSION)?;
     fs::write(repository.path().join("widened.rs"), "// widened\n")?;
 
     let output = run_post_tool_use(
@@ -3269,6 +3278,7 @@ fn a_plan_shrink_after_checkpoint_never_makes_the_next_phases_drift_ambiguous() 
         "/payload/data/acquisition/reservation_id",
         "the next phase's first touch",
     )?;
+    begin_bash(&holder, "director")?;
     fs::write(holder.join(next_path), "// next phase work\n")?;
     fs::write(
         holder.join(next_unclaimed),
@@ -3367,6 +3377,7 @@ fn a_bash_write_after_checkpoint_creates_an_exact_path_hold() -> TestResult {
             "--json",
         ],
     )?;
+    begin_bash(&holder, "director")?;
     let before = journal_events(trunk)?.len();
     fs::write(
         holder.join(plan),
@@ -3396,6 +3407,7 @@ fn a_bash_write_after_checkpoint_creates_one_hold_per_free_path() -> TestResult 
     let (_directory, holder) = add_worktree_without_configuration(&repository, "bash-two-files")?;
     checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
     let paths = ["README.md", "README-next.md"];
+    begin_bash(&holder, "director")?;
     let before = journal_events(trunk)?.len();
     for path in paths {
         fs::write(holder.join(path), "# Phase one as built\n")?;
@@ -3691,9 +3703,10 @@ fn post_tool_use_under_an_unmapped_session_widens_the_only_active_reservation() 
     require_success(&claimed, "the sole reservation")?;
     let reservation_id = claimed_reservation_id(&claimed)?;
     let before = journal_events(root)?;
+    let payload = begin_bash(root, "fresh-bash-session")?;
     fs::write(root.join("bash-write.rs"), "// written by Bash\n")?;
 
-    let output = run_post_tool_use(root, &bash_payload(root, "fresh-bash-session"))?;
+    let output = run_post_tool_use(root, &payload)?;
 
     let feedback = hook_feedback(
         &output,
@@ -3719,6 +3732,8 @@ fn post_tool_use_under_an_unmapped_session_widens_the_only_active_reservation() 
             .iter()
             .any(|event| event["op"] == "claim")
     );
+    let mappings: Value = serde_json::from_slice(&fs::read(root.join(SESSION_MAPPING_PATH))?)?;
+    assert!(mappings["identities"].get("fresh-bash-session").is_none());
     Ok(())
 }
 
@@ -3736,6 +3751,7 @@ fn post_tool_use_under_an_unmapped_session_states_parallel_attribution_once() ->
     ];
     candidates.sort();
     let before = journal_events(root)?;
+    begin_bash(root, "unmapped-director")?;
     fs::write(root.join("unheld.rs"), "// unattributed Bash write\n")?;
     let payload = bash_payload(root, "unmapped-director");
 
@@ -3758,7 +3774,7 @@ fn post_tool_use_under_an_unmapped_session_states_parallel_attribution_once() ->
             .iter()
             .any(|event| event["op"] == "widen" || event["op"] == "claim")
     );
-    let repeated = run_post_tool_use(root, &payload)?;
+    let repeated = run_post_tool_use(root, &bash_payload(root, "another-reader"))?;
     assert_hook_output(&repeated, 0, b"", b"")?;
     assert_eq!(journal_events(root)?, events);
     Ok(())
@@ -3773,6 +3789,7 @@ fn post_tool_use_without_an_identified_run_does_not_widen_an_incumbent() -> Test
     let incumbent_id = claimed_reservation_id(&claimed)?;
     fs::remove_file(root.join(".git/cargo-berth-run-id"))?;
     let before = journal_events(root)?;
+    begin_bash(root, "unidentified-director")?;
     fs::write(root.join("unheld.rs"), "// unidentified Bash write\n")?;
 
     let output = run_post_tool_use(root, &bash_payload(root, "unidentified-director"))?;
@@ -3804,6 +3821,7 @@ fn post_tool_use_without_an_identified_run_does_not_widen_an_incumbent() -> Test
 #[test]
 fn post_tool_use_names_the_paths_a_first_touch_reserved() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
+    begin_bash(repository.path(), WIDENING_SESSION)?;
     fs::write(repository.path().join("first-touch.rs"), "// first touch\n")?;
 
     let output = run_post_tool_use(
@@ -3848,6 +3866,11 @@ fn post_tool_use_defers_a_background_bash_launch() -> TestResult {
     assert!(output.stdout.is_empty(), "{output:?}");
     assert_eq!(journal_events(repository.path())?, before);
 
+    begin_bash(repository.path(), WIDENING_SESSION)?;
+    fs::write(
+        repository.path().join("README.md"),
+        "completed foreground edit",
+    )?;
     payload["tool_response"] = serde_json::json!({"backgroundTaskId": null});
     let output = run_post_tool_use(repository.path(), &payload)?;
     require_success(&output, "foreground write")?;
@@ -3880,6 +3903,7 @@ fn post_tool_use_defers_a_main_worktrees_index_lock() -> TestResult {
 fn post_tool_use_ignores_another_worktrees_index_lock() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let (_worktrees, holder) = add_worktree(&repository, "independent-writer")?;
+    begin_bash(&holder, WIDENING_SESSION)?;
     fs::write(holder.join("README.md"), "independent edit\n")?;
     fs::write(repository.path().join(".git/index.lock"), "")?;
     let before = journal_events(repository.path())?;
@@ -3897,6 +3921,7 @@ fn post_tool_use_ignores_another_worktrees_index_lock() -> TestResult {
 }
 
 fn assert_index_lock_defers_first_touch(repository: &Path, holder: &Path) -> TestResult {
+    begin_bash(holder, WIDENING_SESSION)?;
     fs::write(holder.join("README.md"), "still being written\n")?;
     let git_directory = git_command(BERTH_EXECUTABLE)
         .current_dir(holder)
@@ -4060,6 +4085,7 @@ fn the_holders_post_tool_use_states_its_unavailable_merge_protection() -> TestRe
     let protection_line =
         retained_merge_protection_line(&json_output(&unavailable)?, &reservation_id)?;
 
+    begin_bash(&holder, HOLDER_SESSION)?;
     let output = run_post_tool_use(&holder, &bash_payload(&holder, HOLDER_SESSION))?;
 
     let feedback = hook_feedback(
@@ -4084,6 +4110,7 @@ fn the_holders_post_tool_use_states_its_unavailable_merge_protection() -> TestRe
 #[test]
 fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
     let repository = unreadable_ledger_repository()?;
+    begin_bash(repository.path(), UNREADABLE_DRIFT_SESSION)?;
     let main = bash_payload(repository.path(), UNREADABLE_DRIFT_SESSION);
     let mut subagent = main.clone();
     subagent["agent_id"] = Value::String("unreadable-subagent".to_owned());
@@ -4124,12 +4151,14 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
     Ok(())
 }
 
-/// An exhausted lock deadline after Bash is silent: the next Bash call's drift covers the change.
+/// The hook stays silent when the ledger lock deadline expires.
 ///
 /// The hook reaches the mutation lock in a repository with an unborn trunk.
 #[test]
 fn post_tool_use_stays_silent_when_the_ledger_lock_is_held() -> TestResult {
     let repository = UNBORN_REPOSITORY.instantiate();
+    begin_bash(repository.path(), QUIET_DRIFT_SESSION)?;
+    fs::write(repository.path().join("lock-test.rs"), "write")?;
     let competing_lock = File::options()
         .read(true)
         .write(true)
@@ -4228,6 +4257,7 @@ fn post_tool_use_states_every_incursion_of_one_bash_call() -> TestResult {
 fn post_tool_use_states_the_replay_failure_route() -> TestResult {
     let repository = typed_replay_failure_repository()?;
 
+    begin_bash(repository.path(), REPLAY_DRIFT_SESSION)?;
     let output = run_post_tool_use(
         repository.path(),
         &bash_payload(repository.path(), REPLAY_DRIFT_SESSION),
@@ -4251,6 +4281,7 @@ fn post_tool_use_states_its_stale_session_recovery() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     create_stale_session_mapping(&repository, STALE_DRIFT_SESSION)?;
 
+    begin_bash(repository.path(), STALE_DRIFT_SESSION)?;
     let output = run_post_tool_use(
         repository.path(),
         &bash_payload(repository.path(), STALE_DRIFT_SESSION),
@@ -4274,6 +4305,7 @@ fn post_tool_use_states_its_marker_revalidation() -> TestResult {
         &["claim", "file:marker.rs", "--run", SECOND_RUN, "--json"],
     )?;
     require_success(&marker_seed, "post-tool-use marker seed")?;
+    begin_bash(repository.path(), "unmapped-marker-session")?;
     dirty_source(repository.path(), "marker.rs")?;
     run_git(repository.path(), &["add", "marker.rs"])?;
     run_git(
@@ -4318,6 +4350,7 @@ fn assert_post_tool_use_foreign_session_recovery(repository: &TempDir) -> TestRe
     )?;
     require_success(&holder, "post-tool-use identity holder")?;
     let (_issuing_directory, issuing_root) = add_worktree(repository, "post-tool-use-issuing")?;
+    begin_bash(&issuing_root, session)?;
     let mismatch = run_post_tool_use(&issuing_root, &bash_payload(&issuing_root, session))?;
     let feedback = hook_feedback(
         &mismatch,
@@ -4379,6 +4412,7 @@ fn post_tool_use_runs_drift_under_the_payload_session_not_the_ambient_one() -> T
         "the ambient session should be live enough to be refused when it is adopted: {control_answer}"
     );
 
+    begin_bash(repository.path(), AMBIENT_STALE_SESSION)?;
     let adopted = run_post_tool_use_with_ambient_session(
         repository.path(),
         &bash_payload(repository.path(), AMBIENT_STALE_SESSION),
@@ -4407,6 +4441,7 @@ fn post_tool_use_runs_drift_under_the_payload_session_not_the_ambient_one() -> T
 fn post_tool_use_states_the_unreadable_ledger_message() -> TestResult {
     let repository = unreadable_ledger_repository()?;
 
+    begin_bash(repository.path(), UNREADABLE_DRIFT_SESSION)?;
     let output = run_post_tool_use(
         repository.path(),
         &bash_payload(repository.path(), UNREADABLE_DRIFT_SESSION),
@@ -4889,10 +4924,12 @@ fn post_tool_use_leaves_a_trial_merge_unreserved_and_its_abort_clear() -> TestRe
     let enrolled = run_berth(trial.repository.path(), &["init", "--json"])?;
     require_success(&enrolled, "enroll clean operation worktrees")?;
     let before = journal_events(trial.repository.path())?;
+    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
 
     trial.assert_silent_without_edit_records(&before)?;
 
+    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     run_git(
         &trial.subject_root,
         &["-c", "core.hooksPath=/dev/null", "merge", "--abort"],
@@ -4906,6 +4943,7 @@ fn post_tool_use_leaves_a_trial_merge_unreserved_and_its_abort_clear() -> TestRe
     assert!(!trial.subject_root.join("free.rs").exists());
 
     // The clean abort must not leave drift deferred for this checkout forever.
+    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     fs::write(trial.subject_root.join("after-abort.rs"), "// real edit\n")?;
     let resumed = trial.check()?;
     require_success(&resumed, "post-abort first touch")?;
@@ -4926,6 +4964,7 @@ fn post_tool_use_does_not_charge_a_trial_merge_to_an_active_reservation() -> Tes
     let trial = PendingPeerOperation::new(&PeerOperationSetup::Merge)?;
     trial.claim_subject()?;
     let before = journal_events(trial.repository.path())?;
+    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
 
     trial.assert_silent_without_edit_records(&before)
@@ -4936,6 +4975,7 @@ fn post_tool_use_defers_a_cherry_pick_stopped_on_a_real_conflict() -> TestResult
     let trial = PendingPeerOperation::new(&PeerOperationSetup::ConflictingCherryPick)?;
     trial.claim_subject()?;
     let before = journal_events(trial.repository.path())?;
+    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     let picked = GIT.output(
         &trial.subject_root,
         [
@@ -4962,8 +5002,10 @@ fn post_tool_use_defers_a_cherry_pick_stopped_on_a_real_conflict() -> TestResult
 fn post_commit_judges_a_completed_peer_merge_after_a_cached_clean_check() -> TestResult {
     let trial = PendingPeerOperation::new(&PeerOperationSetup::Merge)?;
     let subject_id = trial.claim_subject()?;
+    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     assert_hook_output(&trial.check()?, 0, b"", b"")?;
     let before = journal_events(trial.repository.path())?;
+    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
     trial.assert_silent_without_edit_records(&before)?;
 
@@ -5326,6 +5368,7 @@ fn post_tool_use_states_lost_evidence_after_the_incursion_was_answered() -> Test
         "PostToolUse in a worktree that does not hold the reservation should omit its alert: {output:?}"
     );
     assert_hand_run_board_states_the_lost_evidence(&straying_root, &evidence, &notice)?;
+    begin_bash(&evidence.reporting_root, EVIDENCE_SESSION)?;
     let output = run_post_tool_use(
         &evidence.reporting_root,
         &bash_payload(&evidence.reporting_root, EVIDENCE_SESSION),
@@ -5381,6 +5424,7 @@ fn hooks_state_the_rewritten_trunk_evidence_recovery() -> TestResult {
     };
     let trunk = ObservedTrunk::Resolved(state.trunk);
     let notice = rewritten_trunk_notice(&evidence, &trunk)?;
+    begin_bash(&evidence.reporting_root, EVIDENCE_SESSION)?;
     for event in [
         HookResponseEvent::PostToolUse,
         HookResponseEvent::SessionStart,
@@ -5448,6 +5492,7 @@ fn hooks_state_the_unresolvable_trunk_evidence_recovery() -> TestResult {
 fn post_tool_use_states_the_unresolvable_trunk_evidence_recovery(
     evidence: &ReleasedWorkEvidence,
 ) -> TestResult {
+    begin_bash(&evidence.reporting_root, EVIDENCE_SESSION)?;
     let output = run_post_tool_use(
         &evidence.reporting_root,
         &bash_payload(&evidence.reporting_root, EVIDENCE_SESSION),
@@ -5784,6 +5829,7 @@ impl CoveredBranchHook {
 fn merging_a_covered_branch_into_its_target_reports_no_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
     fixture.claim_target_session()?;
+    begin_bash(fixture.repository.root(), INCURSION_SESSION)?;
     fixture.merge()?;
     fixture.assert_no_incursion(&fixture.hook()?)
 }
@@ -5792,6 +5838,7 @@ fn merging_a_covered_branch_into_its_target_reports_no_incursion() -> TestResult
 fn a_commit_outside_the_covered_branch_still_reports_the_cover_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
     fixture.claim_target_session()?;
+    begin_bash(fixture.repository.root(), INCURSION_SESSION)?;
     fixture.merge()?;
     fs::write(
         fixture.repository.root().join("integration.txt"),
@@ -5821,6 +5868,7 @@ fn a_commit_outside_the_covered_branch_still_reports_the_cover_incursion() -> Te
 fn a_working_tree_write_after_a_covered_merge_still_reports_the_cover_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
     fixture.claim_target_session()?;
+    begin_bash(fixture.repository.root(), INCURSION_SESSION)?;
     fixture.merge()?;
     fs::write(
         fixture.repository.root().join("integration.txt"),
@@ -5850,6 +5898,7 @@ fn a_covered_merge_keeps_another_holders_incursion_visible() -> TestResult {
     let holder = claimed_reservation_id(&holder)?;
     fs::write(fixture.lane.join("integration.txt"), "other holder work\n")?;
     fixture.claim_target_session()?;
+    begin_bash(fixture.repository.root(), INCURSION_SESSION)?;
     fixture.merge()?;
     let output = fixture.hook()?;
     fixture.assert_incursion(&output, &holder)?;
@@ -5864,6 +5913,7 @@ fn a_covered_merge_keeps_another_holders_incursion_visible() -> TestResult {
 fn unavailable_covered_branch_evidence_still_reports_the_cover_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
     fixture.claim_target_session()?;
+    begin_bash(fixture.repository.root(), INCURSION_SESSION)?;
     fixture.merge()?;
     run_git(
         fixture.repository.root(),
@@ -5881,6 +5931,7 @@ fn unavailable_covered_branch_evidence_still_reports_the_cover_incursion() -> Te
 #[test]
 fn an_unmapped_target_session_merging_a_covered_branch_reports_no_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
+    begin_bash(fixture.repository.root(), INCURSION_SESSION)?;
     fixture.merge()?;
     fixture.assert_no_incursion(&fixture.hook()?)
 }
@@ -5889,6 +5940,7 @@ fn an_unmapped_target_session_merging_a_covered_branch_reports_no_incursion() ->
 fn a_refused_target_run_merging_a_covered_branch_reports_no_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
     fixture.claim_refused_target_session()?;
+    begin_bash(fixture.repository.root(), WIDENING_SESSION)?;
     fixture.fast_forward_covered_contribution()?;
     let output = fixture.refused_hook()?;
     assert!(
@@ -5902,6 +5954,7 @@ fn a_refused_target_run_merging_a_covered_branch_reports_no_incursion() -> TestR
 fn a_refused_target_runs_write_after_a_covered_merge_reports_the_cover_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
     fixture.claim_refused_target_session()?;
+    begin_bash(fixture.repository.root(), WIDENING_SESSION)?;
     fixture.fast_forward_covered_contribution()?;
     fs::write(
         fixture.repository.root().join("integration.txt"),
@@ -5918,6 +5971,7 @@ fn a_refused_target_runs_write_after_a_covered_merge_reports_the_cover_incursion
 fn a_refused_target_runs_outside_commit_still_reports_the_cover_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
     fixture.claim_refused_target_session()?;
+    begin_bash(fixture.repository.root(), WIDENING_SESSION)?;
     fixture.fast_forward_covered_contribution()?;
     fs::write(
         fixture.repository.root().join("integration.txt"),
@@ -5951,6 +6005,7 @@ fn a_refused_target_runs_outside_commit_still_reports_the_cover_incursion() -> T
 fn a_refused_target_run_without_covered_evidence_reports_the_cover_incursion() -> TestResult {
     let fixture = CoveredBranchHook::new()?;
     fixture.claim_refused_target_session()?;
+    begin_bash(fixture.repository.root(), WIDENING_SESSION)?;
     fixture.fast_forward_covered_contribution()?;
     run_git(
         fixture.repository.root(),
@@ -5967,4 +6022,180 @@ fn a_refused_target_run_without_covered_evidence_reports_the_cover_incursion() -
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("SCOPE ACQUISITION REFUSED"), "{output:?}");
     fixture.assert_incursion(&output, &fixture.cover)
+}
+
+fn assert_bash_read(root: &Path, ledger_root: &Path) -> TestResult {
+    let before = journal_events(ledger_root)?;
+    let mappings = fs::read(ledger_root.join(SESSION_MAPPING_PATH))?;
+    let payload = bash_payload(root, "reader");
+    let output = run_post_tool_use(root, &payload)?;
+    require_success(&output, "Bash read")?;
+    assert_eq!(journal_events(ledger_root)?, before);
+    assert_eq!(fs::read(ledger_root.join(SESSION_MAPPING_PATH))?, mappings);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+fn bash_read_without_a_drift_fingerprint_preserves_dirty_work() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    fs::write(root.join("README.md"), "existing tracked edit")?;
+    fs::write(root.join("other.rs"), "existing untracked edit")?;
+    assert_bash_read(root, root)?;
+    let saved = bash_fingerprint(root)?;
+    assert!(saved["files"]["other.rs"].is_object());
+    Ok(())
+}
+
+#[test]
+fn bash_read_with_an_old_drift_fingerprint_preserves_dirty_work() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let claim = run_berth_with_session(root, &["claim", "file:seed.rs", "--json"], HOLDER_SESSION)?;
+    let id = claimed_reservation_id(&claim)?;
+    let primed = run_berth_with_session(
+        root,
+        &["drift", "--full", "--reservation", &id, "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&primed, "clean fingerprint")?;
+    fs::write(root.join("other.rs"), "existing edit")?;
+    begin_bash(root, HOLDER_SESSION)?;
+    assert_bash_read(root, root)
+}
+
+#[test]
+fn bash_read_in_another_worktree_preserves_foreign_work() -> TestResult {
+    let repository = TempDir::new()?;
+    let root = repository.path();
+    hook_repository::build_initialized_repository(root)?;
+    let (_directory, other) = add_worktree_without_configuration(&repository, "reader")?;
+    let holder =
+        run_berth_with_session(root, &["claim", "file:held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&holder, "foreign claim")?;
+    let local = run_berth_with_session(&other, &["claim", "file:local.rs", "--json"], "local")?;
+    require_success(&local, "local claim")?;
+    fs::write(other.join("held.rs"), "existing overlap")?;
+    fs::write(other.join("free.rs"), "existing free path")?;
+    begin_bash(&other, "local")?;
+    assert_bash_read(&other, root)
+}
+
+#[test]
+fn bash_write_widens_only_the_dirty_file_that_changed() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    fs::write(root.join("edited.rs"), "before")?;
+    fs::write(root.join("other.rs"), "unchanged")?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("replacement"), "edited")?;
+    fs::rename(root.join("replacement"), root.join("edited.rs"))?;
+    fs::write(root.join("other.rs"), "unchanged")?;
+    let output = run_post_tool_use(root, &payload)?;
+    require_success(&output, "dirty edit")?;
+    let events = journal_events(root)?;
+    let widens = events
+        .iter()
+        .filter(|event| event["op"] == "widen")
+        .collect::<Vec<_>>();
+    assert_eq!(widens.len(), 1);
+    assert_eq!(
+        widens[0]["added_scopes"],
+        serde_json::json!([{"kind":"file","path":"edited.rs"}])
+    );
+    Ok(())
+}
+
+fn bash_fingerprint(root: &Path) -> TestResult<Value> {
+    Ok(serde_json::from_slice(&fs::read(
+        root.join(".git/cargo-berth-bash.json"),
+    )?)?)
+}
+
+#[test]
+fn bash_read_replaces_an_unreadable_fingerprint_in_silence() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    fs::write(root.join(".git/cargo-berth-bash.json"), "{")?;
+    fs::write(root.join("other.rs"), "existing edit")?;
+    assert_bash_read(root, root)?;
+    assert!(bash_fingerprint(root)?["files"]["other.rs"].is_object());
+    Ok(())
+}
+
+#[test]
+fn codex_shell_write_widens_through_check_without_a_bash_pre_hook() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let claim = run_berth_with_session(root, &["claim", "file:seed.rs", "--json"], "codex.phase")?;
+    let id = claimed_reservation_id(&claim)?;
+    fs::write(root.join("codex.rs"), "Codex shell write")?;
+    let check = run_berth_with_session(root, &["check", "codex.rs", "--json"], "codex.phase")?;
+    require_success(&check, "List 2818 shell check")?;
+    assert!(
+        journal_events(root)?
+            .iter()
+            .any(|event| event["op"] == "widen"
+                && event["reservation_id"] == id
+                && event["added_scopes"] == serde_json::json!([{"kind":"file","path":"codex.rs"}]))
+    );
+    Ok(())
+}
+
+fn assert_hooked_write(root: &Path) -> TestResult {
+    assert_eq!(
+        bash_fingerprint(root)?["hooked"],
+        serde_json::json!(["edited.rs"])
+    );
+    fs::write(root.join("edited.rs"), "authorized edit")?;
+    assert_bash_read(root, root)?;
+    let saved = bash_fingerprint(root)?;
+    assert_eq!(saved["hooked"], serde_json::json!([]));
+    assert!(saved["files"]["edited.rs"].is_object());
+    Ok(())
+}
+
+#[test]
+fn edit_hook_excludes_its_write_from_another_sessions_bash_read() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    begin_bash(root, HELD_EDIT_SESSION)?;
+    let payload = edit_payload(root, "edited.rs", Some(HELD_EDIT_SESSION));
+    require_success(&run_pre_tool_use(root, &payload)?, "Edit authorization")?;
+    assert_hooked_write(root)
+}
+
+#[test]
+fn check_excludes_its_write_from_another_sessions_bash_read() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    begin_bash(root, HELD_EDIT_SESSION)?;
+    let output =
+        run_berth_with_session(root, &["check", "edited.rs", "--json"], HELD_EDIT_SESSION)?;
+    require_success(&output, "Codex authorization")?;
+    assert_hooked_write(root)
+}
+
+#[test]
+fn marker_only_bash_write_widens_without_selecting_a_session() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let before: Value = serde_json::from_slice(&fs::read(root.join(SESSION_MAPPING_PATH))?)?;
+    begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("marker-only.rs"), "new work")?;
+    let output = run_post_tool_use(root, &bash_payload(root, "marker-only"))?;
+    require_success(&output, "marker-only write")?;
+    assert!(
+        journal_events(root)?
+            .iter()
+            .any(|event| event["op"] == "widen"
+                && event["added_scopes"]
+                    == serde_json::json!([{"kind":"file","path":"marker-only.rs"}]))
+    );
+    let after: Value = serde_json::from_slice(&fs::read(root.join(SESSION_MAPPING_PATH))?)?;
+    assert_eq!(after["identities"], before["identities"]);
+    assert_eq!(after["owned_reservations"], before["owned_reservations"]);
+    assert_ne!(after["journal_position"], before["journal_position"]);
+    Ok(())
 }

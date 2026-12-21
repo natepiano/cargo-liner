@@ -6,9 +6,12 @@
 //! pieces that are the same for every event live here; each verb's module holds
 //! only the response fields and decisions that belong to its own event.
 
+mod bash_observation;
 mod context_notice;
 pub(crate) mod post_tool_use;
 pub(crate) mod pre_tool_use;
 mod process_binding;
 pub(crate) mod session_start;
 mod told_record;
+
+pub(crate) use bash_observation::mark_hooked;

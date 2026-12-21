@@ -5,6 +5,12 @@
 
 //! End-to-end ledger durability tests against disposable git repositories.
 
+#[path = "support/reader_compat_hooks.rs"]
+#[expect(dead_code, reason = "This test uses only the Bash helpers.")]
+mod reader_compat_hooks;
+
+use reader_compat_hooks::begin_bash_with;
+
 #[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
@@ -14,6 +20,7 @@ mod ledger_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
+use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
@@ -22,6 +29,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::spawn_hook_verb;
 use ledger_templates::PROJECTION_HISTORY;
 use ledger_templates::PROJECTION_HISTORY_STATE;
 use ledger_templates::RELEASE_ENROLLMENT;
@@ -2613,28 +2621,17 @@ fn drift_and_installed_hooks_report_deferred_maintenance_without_losing_their_an
         1
     );
 
-    let mut hook = berth_command(BERTH_EXECUTABLE)
-        .args(["hook", "post-tool-use"])
-        .env_remove(RUN_ENVIRONMENT)
-        .env_remove(SESSION_ENVIRONMENT)
-        .current_dir(root)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("tool hook starts");
-    hook.stdin
-        .take()
-        .expect("hook input")
-        .write_all(
-            serde_json::to_string(&serde_json::json!({
-                "tool_name": "Bash", "session_id": "retention-lock-reader", "cwd": root
-            }))
-            .expect("hook payload encodes")
-            .as_bytes(),
-        )
-        .expect("hook payload writes");
-    let output = hook.wait_with_output().expect("tool hook finishes");
+    let payload = begin_bash_with(Path::new(BERTH_EXECUTABLE), root, "retention-lock-reader")
+        .expect("Bash baseline succeeds");
+    fs::write(root.join("reader.txt"), "Bash write\n").expect("Bash writes the claimed file");
+    let output = spawn_hook_verb(
+        Path::new(BERTH_EXECUTABLE),
+        root,
+        "post-tool-use",
+        &serde_json::to_vec(&payload).expect("Bash payload encodes"),
+        &AmbientHarnessSession::Absent,
+    )
+    .expect("Bash post hook finishes");
     assert!(
         output.status.success(),
         "{}",
