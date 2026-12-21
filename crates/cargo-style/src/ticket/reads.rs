@@ -19,7 +19,7 @@ use super::bulk::Person;
 use super::bulk::Release;
 use super::candidates::Candidates;
 use super::fold::Member;
-use super::quiet;
+use super::quiet::FollowInputs;
 use super::recheck;
 use super::test_files;
 use super::yield_couplings;
@@ -47,6 +47,7 @@ use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
+use crate::tip_view;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -72,7 +73,7 @@ enum Request {
     BulkRelease(Release),
     TicketRefuse(Person),
     Withdrawal,
-    QuietFollow(quiet::FollowInputs),
+    QuietFollow(FollowInputs),
     Fold {
         id: Option<String>,
     },
@@ -302,8 +303,8 @@ fn name_domain(repo: &Path, revision: &str, files: SearchFiles) -> Result<Value,
     let mut words = BTreeMap::new();
     for (path, entry) in entries.iter() {
         if !entry.is_regular_file()
-            || !(path.ends_with(".rs")
-                || files == SearchFiles::RustAndMarkdown && path.ends_with(".md"))
+            || !(tip_view::is_rust_path(path)
+                || files == SearchFiles::RustAndMarkdown && tip_view::is_markdown_path(path))
         {
             continue;
         }
