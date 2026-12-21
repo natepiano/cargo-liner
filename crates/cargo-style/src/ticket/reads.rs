@@ -173,6 +173,7 @@ pub(crate) fn read(
     action: &str,
     input: &str,
 ) -> Result<Value, Box<dyn Error>> {
+    select_search_locale();
     match stage_times::record(|| decide(ledger, repo, action, input)) {
         Err(error) if error.is::<LedgerChanged>() => {
             Ok(json!({"status":"changed","message":error.to_string()}))
@@ -249,9 +250,6 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
         )?
     {
         return Ok(json!({"findings":findings,"at_checkpoint":at_checkpoint}));
-    }
-    if matches!(request, Request::Reservation(_)) {
-        select_search_locale();
     }
     if let Request::BuildProof { inputs } = request {
         if action != "checkpoint" {
@@ -488,9 +486,6 @@ fn files_naming(
     files: SearchFiles,
     class: NameWordClass,
 ) -> Result<Value, Box<dyn Error>> {
-    if matches!(class, NameWordClass::PosixAlnum) {
-        select_search_locale();
-    }
     let mut source = FindingSource::open(repo)?;
     let CommitResolution::Resolved(commit) = source.resolve_commit(revision)? else {
         return Err(format!("cannot resolve search commit {revision:?}").into());
