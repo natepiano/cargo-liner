@@ -22,6 +22,9 @@ use super::single_names::SingleNames;
 use crate::drive::Drive;
 use crate::drive::DriveWake;
 use crate::file_handle::FileHandle;
+use crate::follow::ChangedTargets;
+use crate::follow::Operation;
+use crate::follow::TargetKind;
 use crate::output::FolderSizes;
 use crate::output::SizeSample;
 use crate::roots;
@@ -344,11 +347,51 @@ impl TrackedFolders {
         parents: FxHashSet<FileHandle>,
     ) -> io::Result<()> {
         self.directories.clear();
+        // The root handle already identifies the parent in this drive view.
+        if let Some(root) = self.folders.get(Path::new(""))
+            && parents.contains(&root.handle)
+        {
+            let handle = root.handle;
+            if depth.tracks_children(Path::new("")) {
+                self.discover(drive, depth)?;
+            }
+            self.directories
+                .insert(handle, DirectoryOwner::Tracked(PathBuf::new()));
+            return Ok(());
+        }
         let paths = drive.find_directories(parents)?;
         if paths.values().any(|path| depth.tracks_children(path)) {
             self.discover(drive, depth)?;
         }
         Ok(())
+    }
+
+    pub(super) fn dirty_moved_folders(&mut self, targets: &ChangedTargets) {
+        // A read can reach a replacement at the old path, even after a round trip.
+        let moved: Vec<_> = self
+            .folders
+            .iter()
+            .filter_map(|(path, folder)| {
+                let events = targets.get(&folder.handle)?;
+                events
+                    .at_parent
+                    .iter()
+                    .any(|event| {
+                        event.kind == TargetKind::Directory
+                            && matches!(event.operation, Operation::MoveFrom | Operation::MoveTo)
+                    })
+                    .then(|| path.clone())
+            })
+            .collect();
+        for path in moved {
+            for (_, folder) in self
+                .folders
+                .range_mut(path.clone()..)
+                .take_while(|(child, _)| child.starts_with(&path))
+            {
+                folder.work.dirty();
+            }
+        }
     }
 
     pub(super) fn dirty_directories(

@@ -89,6 +89,7 @@ enum MeasureStep {
     Continue,
     CompleteFirstWalk,
     Reopen,
+    RetryBatch,
 }
 
 impl MeasureWorker {
@@ -120,6 +121,26 @@ impl MeasureWorker {
             let (wake, pass) = match result {
                 Err(Stopped) => return,
                 Ok(MeasureStep::Reopen) => {
+                    result = self.rewalk();
+                    continue;
+                },
+                Ok(MeasureStep::RetryBatch) => {
+                    let failed = Instant::now();
+                    loop {
+                        let remaining = self.settle.saturating_sub(failed.elapsed());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match DriveWork::receive(received, &DriveWake::After(remaining)) {
+                            DriveWork::Closed => return,
+                            DriveWork::Rewalk { excluded } => {
+                                self.set_exclusions(excluded);
+                                break;
+                            },
+                            // The rewalk covers changes during the delay.
+                            DriveWork::CheckChanges => (),
+                        }
+                    }
                     result = self.rewalk();
                     continue;
                 },
@@ -174,7 +195,13 @@ impl MeasureWorker {
 
     fn walk(&mut self) -> Result<MeasureStep, Stopped> {
         // Subscribe the new view before dropping the old subscription.
-        let opened = self.open();
+        self.walk_opened(self.open())
+    }
+
+    fn walk_opened(
+        &mut self,
+        opened: anyhow::Result<(Drive, DriveWatch)>,
+    ) -> Result<MeasureStep, Stopped> {
         let old = std::mem::replace(
             &mut self.session,
             MeasureSession::Closed {
@@ -233,12 +260,9 @@ impl MeasureWorker {
                     Ok(Changes::Applied) => (),
                     Ok(Changes::Lost) => return Ok(MeasureStep::Reopen),
                     Err(error) => {
-                        return publish_failure(
-                            &self.reporter,
-                            &root.folders,
-                            progress.history(),
-                            &error,
-                        );
+                        self.reporter.diagnostic(&error);
+                        publish_failure(&self.reporter, &root.folders, progress.history(), &error)?;
+                        return Ok(MeasureStep::RetryBatch);
                     },
                 }
             },
@@ -270,12 +294,9 @@ impl MeasureWorker {
                     Ok(Changes::Applied) => (),
                     Ok(Changes::Lost) => return Ok(MeasureStep::Reopen),
                     Err(error) => {
-                        return publish_failure(
-                            &self.reporter,
-                            &root.folders,
-                            progress.history(),
-                            &error,
-                        );
+                        self.reporter.diagnostic(&error);
+                        publish_failure(&self.reporter, &root.folders, progress.history(), &error)?;
+                        return Ok(MeasureStep::RetryBatch);
                     },
                 }
                 // After scan_due, note_changes can process a directory creation
@@ -350,10 +371,12 @@ impl OpenMeasure {
                 links,
                 link_count_changes,
                 directories,
+                targets,
                 ..
             } => {
                 if let DirectoryChanges::Entries(parents) = directories {
                     self.folders.note_topology(&self.drive, depth, parents)?;
+                    self.folders.dirty_moved_folders(&targets);
                 }
                 self.folders.dirty_directories(&self.drive, folders)?;
                 self.folders.dirty_link_holders(&links);
@@ -411,6 +434,7 @@ mod tests {
     use crate::measure::tracked::TrackedFolders;
     use crate::output::DriveState;
     use crate::output::FolderSampleLookup;
+    use crate::output::FolderSizes;
     use crate::output::UnixSeconds;
     use crate::roots::Depth;
 
@@ -465,6 +489,196 @@ mod tests {
             root.watch.take_due(arrival + settle, settle)?,
             BatchDue::Ready(ChangeBatch::Pending { folders, .. }) if folders.contains(&handle)
         ));
+        Ok(())
+    }
+
+    fn reported_bytes(sizes: &FolderSizes, path: &Path) -> anyhow::Result<u64> {
+        let FolderSampleLookup::Present(sample) = sizes.get(path) else {
+            anyhow::bail!("the report omitted {}", path.display());
+        };
+        Ok(sample.bytes())
+    }
+
+    fn du_bytes(path: &Path) -> anyhow::Result<u64> {
+        let output = Command::new("du").args(["-sx", "-B1"]).arg(path).output()?;
+        assert!(output.status.success(), "{output:?}");
+        let line = String::from_utf8(output.stdout)?;
+        Ok(line.split_once('\t').expect("read the du size").0.parse()?)
+    }
+
+    fn inject_move(watch: &DriveWatch, parent: FileHandle, target: FileHandle, destination: &str) {
+        let inject = |operation, name| {
+            watch.inject(
+                TestChange::Target(
+                    target,
+                    TargetChange {
+                        operation,
+                        parent,
+                        name: EventName::Named(name),
+                        kind: TargetKind::Directory,
+                    },
+                ),
+                Instant::now(),
+            );
+        };
+        inject(Operation::MoveFrom, c"a".to_owned());
+        inject(Operation::MoveTo, c"b".to_owned());
+        if destination == "a" {
+            inject(Operation::MoveFrom, c"b".to_owned());
+            inject(Operation::MoveTo, c"a".to_owned());
+        }
+    }
+
+    #[test]
+    fn a_move_between_discovery_and_read_repairs_each_replaced_part() -> anyhow::Result<()> {
+        for (depth, destination, part) in [
+            (Depth::Children, "b", "b"),
+            (Depth::Children, "a", "a"),
+            (Depth::Grandchildren, "b", "b/x"),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            let original = root.join("a");
+            let moved = root.join("b");
+            let child = if depth == Depth::Grandchildren {
+                "x"
+            } else {
+                ""
+            };
+            fs::create_dir_all(original.join(child))?;
+            fs::write(original.join(child).join("file"), [1; 8192])?;
+            let drive = Drive::folder(root)?;
+            let parent = drive.root_handle()?;
+            let target = FileHandle::of_open(File::open(&original)?.as_fd())?;
+            let mut folders = TrackedFolders::default();
+            folders.discover(&drive, depth)?;
+            fs::rename(&original, &moved)?;
+            fs::create_dir_all(original.join(child))?;
+            let limits = MeasureLimits::new(Duration::from_nanos(1), 1.0)?;
+            let pass = MeasurePass::Scheduled;
+            folders.scan_due(&drive, depth, limits, pass)?;
+            if destination == "a" {
+                fs::remove_dir(&original)?;
+                fs::rename(&moved, &original)?;
+            }
+            let (reporter, reports) = Reporter::measure_fixture(root.to_path_buf(), depth);
+            let mut worker = MeasureWorker::new(
+                reporter,
+                limits,
+                Duration::ZERO,
+                depth,
+                FilesystemWatches::default(),
+                Weak::new(),
+            );
+            let watch = DriveWatch::test();
+            // First deliver only the parent change. This leaves the replacement size in the report.
+            watch.inject(TestChange::DirectoryEntry(parent), Instant::now());
+            worker.session = MeasureSession::Open {
+                root:     OpenMeasure {
+                    drive,
+                    watch,
+                    folders,
+                },
+                progress: MeasureProgress::Following(UnixSeconds::now()),
+            };
+            assert!(matches!(worker.step(pass), Ok(MeasureStep::Continue)));
+            let stale = reports.try_recv()?.report.folders;
+            let affected = root.join(part);
+            assert_ne!(
+                reported_bytes(&stale, &affected)?,
+                du_bytes(&affected)?,
+                "{part}"
+            );
+
+            let MeasureSession::Open { root: opened, .. } = &worker.session else {
+                anyhow::bail!("the root closed");
+            };
+            inject_move(&opened.watch, parent, target, destination);
+            assert!(matches!(worker.step(pass), Ok(MeasureStep::Continue)));
+            let updated = reports.try_recv()?.report.folders;
+            for path in affected
+                .ancestors()
+                .take_while(|path| path.starts_with(root))
+            {
+                assert_eq!(
+                    reported_bytes(&updated, path)?,
+                    du_bytes(path)?,
+                    "{}",
+                    path.display()
+                );
+            }
+            if destination == "b" {
+                for path in [original.clone(), original.join(child)] {
+                    assert_eq!(reported_bytes(&updated, &path)?, du_bytes(&path)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_batch_requires_a_rewalk_that_recovers_the_changed_size() -> anyhow::Result<()> {
+        enum Delivery {
+            Settled,
+            Drain,
+        }
+        for delivery in [Delivery::Settled, Delivery::Drain] {
+            let directory = tempfile::tempdir()?;
+            let root = directory.path();
+            // The live mount and the open folder have different devices.
+            let drive = Drive::folder_with_report_path(root, Path::new("/proc"))?;
+            let handle = drive.root_handle()?;
+            let depth = Depth::Root;
+            let limits = MeasureLimits::new(Duration::from_nanos(1), 1.0)?;
+            let mut folders = TrackedFolders::default();
+            folders.discover(&drive, depth)?;
+            let pass = MeasurePass::Scheduled;
+            folders.scan_due(&drive, depth, limits, pass)?;
+            fs::write(root.join("file"), [1; 8192])?;
+            let watch = match delivery {
+                Delivery::Settled => {
+                    let watch = DriveWatch::test();
+                    watch.inject(TestChange::Folder(handle), Instant::now());
+                    watch
+                },
+                Delivery::Drain => {
+                    DriveWatch::test_with_drain(move || vec![TestChange::Folder(handle)])
+                },
+            };
+            let (reporter, reports) = Reporter::measure_fixture(root.to_path_buf(), depth);
+            let mut worker = MeasureWorker::new(
+                reporter,
+                limits,
+                Duration::ZERO,
+                depth,
+                FilesystemWatches::default(),
+                Weak::new(),
+            );
+            worker.session = MeasureSession::Open {
+                root:     OpenMeasure {
+                    drive,
+                    watch,
+                    folders,
+                },
+                progress: MeasureProgress::Rewalking(UnixSeconds::now()),
+            };
+            assert!(matches!(worker.step(pass), Ok(MeasureStep::RetryBatch)));
+            assert!(matches!(
+                reports.try_recv()?.report.state,
+                DriveState::Error { .. }
+            ));
+            let reopened = (Drive::folder(root)?, DriveWatch::test());
+            assert!(matches!(
+                worker.walk_opened(Ok(reopened)),
+                Ok(MeasureStep::Continue)
+            ));
+            let walking = reports.try_recv()?.report;
+            let ready = reports.try_recv()?.report;
+            assert!(matches!(ready.state, DriveState::Ready(_)));
+            let total = du_bytes(root)?;
+            assert_ne!(reported_bytes(&walking.folders, root)?, total);
+            assert_eq!(reported_bytes(&ready.folders, root)?, total);
+        }
         Ok(())
     }
 

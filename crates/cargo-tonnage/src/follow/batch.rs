@@ -61,6 +61,8 @@ pub(crate) type ChangedTargets = FxHashMap<FileHandle, TargetEvents>;
 /// Why the drive needs another walk.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub(crate) enum LostChanges {
+    #[error("fanotify directory move has no target handle")]
+    MissingMoveTarget,
     #[error("fanotify queue overflow")]
     QueueOverflow,
     #[error("malformed fanotify buffer: {0}")]

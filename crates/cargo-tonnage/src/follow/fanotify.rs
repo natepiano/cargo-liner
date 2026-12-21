@@ -180,6 +180,11 @@ fn parse_handles(
     } else {
         TargetKind::Directory
     };
+    let moves = (MaskFlags::FAN_MOVED_FROM | MaskFlags::FAN_MOVED_TO).bits();
+    if kind == TargetKind::Directory && mask & (FAN_RENAME | moves) != 0 && file.is_none() {
+        change(Change::Lost(LostChanges::MissingMoveTarget));
+        return Ok(());
+    }
     if mask & FAN_RENAME != 0 {
         if old_name.is_none() && new_name.is_none() {
             return Err("rename has no usable location".into());
@@ -208,12 +213,9 @@ fn parse_handles(
     if mask & FAN_ONDIR != 0 {
         // A directory can have only its own FID, for example the root of a filesystem.
         if let Some(handle) = folder.or(file) {
-            let changes_path = (MaskFlags::FAN_CREATE
-                | MaskFlags::FAN_DELETE
-                | MaskFlags::FAN_MOVED_FROM
-                | MaskFlags::FAN_MOVED_TO)
-                .bits();
-            if mask & changes_path != 0 {
+            if mask & moves != 0 {
+                change(Change::Lost(LostChanges::MissingMoveTarget));
+            } else if mask & (MaskFlags::FAN_CREATE | MaskFlags::FAN_DELETE).bits() != 0 {
                 change(Change::DirectoryEntry(handle));
             } else {
                 change(Change::Folder(handle));
@@ -269,8 +271,6 @@ fn rename_changes(
                         kind,
                     },
                 ));
-            } else if kind == TargetKind::Directory {
-                change(Change::DirectoryEntry(parent));
             } else {
                 change(Change::Folder(parent));
             }
@@ -496,6 +496,19 @@ mod tests {
         let mut one_sided = Vec::new();
         parse(&rename, &mut |change| one_sided.push(change)).expect("parse a one-sided rename");
         assert_eq!(one_sided, [Change::Folder(first)]);
+        for mask in [
+            super::FAN_RENAME,
+            MaskFlags::FAN_MOVED_FROM.bits(),
+            MaskFlags::FAN_MOVED_TO.bits(),
+        ] {
+            if mask != super::FAN_RENAME {
+                rename[24] = super::FAN_EVENT_INFO_TYPE_DFID_NAME;
+            }
+            rename[8..16].copy_from_slice(&(mask | super::FAN_ONDIR).to_ne_bytes());
+            let mut changes = Vec::new();
+            parse(&rename, &mut |change| changes.push(change)).expect("parse a directory move");
+            assert_eq!(changes, [Change::Lost(LostChanges::MissingMoveTarget)]);
+        }
     }
 
     #[cfg(target_endian = "little")]
