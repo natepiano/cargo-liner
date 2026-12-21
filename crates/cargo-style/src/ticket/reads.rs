@@ -43,6 +43,10 @@ use crate::rule_snapshot::RuleSnapshot;
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Reservation(ReservationRequest),
+    WidenOverlap {
+        id:    String,
+        paths: Vec<String>,
+    },
     Candidates {
         decision: Candidates,
     },
@@ -161,6 +165,9 @@ pub(super) fn read(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        ("checkpoint", Request::WidenOverlap { id, paths }) => {
+            ReservationRequest::widen_overlap(&tx, repo, &id, paths)?
+        },
         ("checkpoint", Request::Reservation(plan)) => plan.read(&tx, repo)?,
         ("checkpoint", Request::Candidates { decision }) => decision.read(&tx, repo)?,
         ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, ledger, decision)?,

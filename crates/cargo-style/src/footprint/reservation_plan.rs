@@ -90,6 +90,67 @@ impl ReservationRequest {
         }
     }
 
+    pub(crate) fn widen_overlap(
+        db: &Connection,
+        repo: &Path,
+        id: &str,
+        paths: Vec<String>,
+    ) -> Result<Value, Box<dyn Error>> {
+        let revision = LedgerRevision::read(db)?;
+        let mut query = db.prepare("SELECT t.id,t.state,t.base,t.branch,r.plan FROM tickets t
+            LEFT JOIN ticket_reservations r ON r.ticket=t.id
+            WHERE t.id<>? AND t.state IN ('assigned','checkpointed','queued') ORDER BY t.created_at,t.id")?;
+        let mut rows = query.query([id])?;
+        let mut source = FindingSource::open(repo)?;
+        let wanted = paths.into_iter().collect();
+        while let Some(row) = rows.next()? {
+            let holder: String = row.get(0)?;
+            let plan: TicketReservation = if row.get::<_, String>(1)? == "queued" {
+                let mut base: String = row.get(2)?;
+                let branch: String = row.get(3)?;
+                if base.is_empty()
+                    && !branch.is_empty()
+                    && let CommitResolution::Resolved(commit) = source.resolve_commit(&branch)?
+                {
+                    base.clone_from(commit);
+                }
+                if base.is_empty() {
+                    let CommitResolution::Resolved(commit) = source.resolve_commit("HEAD")? else {
+                        return Err("cannot resolve HEAD for queued reservations".into());
+                    };
+                    base.clone_from(commit);
+                }
+                let request = Self {
+                    id:         holder.clone(),
+                    change:     Change::Plan,
+                    report:     false,
+                    trees:      None,
+                    checkpoint: None,
+                    freed:      HashSet::new(),
+                    yielded:    Vec::new(),
+                    branch_tip: base,
+                    head:       String::new(),
+                    actual:     Vec::new(),
+                    word_class: NameWordClass::Ascii,
+                };
+                let mut plan = request.plan(db, repo)?;
+                plan.paths
+                    .retain(|path| path.1 != ReservationRole::RecordedNeed);
+                plan
+            } else {
+                let encoded: String = row
+                    .get::<_, Option<String>>(4)?
+                    .ok_or_else(|| format!("{holder}: missing saved reservation"))?;
+                serde_json::from_str(&encoded)?
+            };
+            let common = plan.into_open_reservations().overlaps(&wanted, &[]);
+            if !common.is_empty() {
+                return Ok(json!({"revision":revision,"overlap":[holder,common]}));
+            }
+        }
+        Ok(json!({"revision":revision,"overlap":null}))
+    }
+
     fn plan(self, db: &Connection, repo: &Path) -> Result<TicketReservation, Box<dyn Error>> {
         let id = &self.id;
         let mut query = db.prepare(

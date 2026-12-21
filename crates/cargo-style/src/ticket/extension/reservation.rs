@@ -1,5 +1,6 @@
 //! Check the saved reservations in the order of the open tickets.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use rusqlite::Connection;
@@ -24,10 +25,10 @@ struct SavedPlan {
 struct PublicationPlan {
     #[serde(flatten)]
     reservation: SavedPlan,
-    base: String,
-    moves: Vec<(String, String)>,
-    names: HashSet<String>,
-    attributes: bool,
+    base:        String,
+    moves:       Vec<(String, String)>,
+    names:       HashSet<String>,
+    attributes:  bool,
 }
 
 fn missing(id: &str) -> WriteError { Refused(format!("{id}: missing saved reservation")) }
@@ -57,9 +58,23 @@ fn overlap(
 }
 
 fn widen(db: &Connection, id: &str, paths: Vec<String>, reason: &str) -> Result<Value, WriteError> {
-    let (kind,state,pending):(String,String,bool)=db.query_row(
-        "SELECT kind,state,EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",
-        [id],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?;
+    let (kind, state, pending, unit, revision): (String, String, bool, String, i64) = db
+        .query_row(
+            "SELECT kind,state,EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1),unit,
+         (SELECT revision FROM ledger_revision WHERE id=1) FROM tickets WHERE id=?1",
+            [id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Refused(format!("unknown ticket {id}")))?;
     if pending {
         return Err(Refused(format!("{id}: publication is pending")));
     }
@@ -71,16 +86,17 @@ fn widen(db: &Connection, id: &str, paths: Vec<String>, reason: &str) -> Result<
     if matches!(state.as_str(), "merged" | "dropped") {
         return Err(Refused(format!("{id}: cannot widen a {state} ticket")));
     }
-    let mut query = db.prepare(
-        "SELECT j.value,w.reason FROM json_each(?1) j LEFT JOIN ticket_widened_paths w
-        ON w.ticket=?2 AND w.path=j.value ORDER BY j.key",
-    )?;
-    let mut rows = query.query(rusqlite::params![serde_json::to_string(&paths)?, id])?;
+    let mut statement = db.prepare("SELECT path,reason,widened_by,widened_at FROM ticket_widened_paths WHERE ticket=? ORDER BY path")?;
+    let current = statement
+        .query_map([id], |r| {
+            Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?])
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let reasons: HashMap<_, _> = current.iter().map(|row| (&row[0], &row[1])).collect();
     let mut added = Vec::new();
-    while let Some(row) = rows.next()? {
-        let path: String = row.get(0)?;
-        match row.get::<_, Option<String>>(1)? {
-            Some(old) if old != reason => {
+    for path in paths {
+        match reasons.get(&path) {
+            Some(&old) if old != reason => {
                 return Err(Refused(format!(
                     "{id}: {path} is already widened for another reason: {old}"
                 )));
@@ -89,7 +105,34 @@ fn widen(db: &Connection, id: &str, paths: Vec<String>, reason: &str) -> Result<
             None => added.push(path),
         }
     }
-    Ok(json!(added))
+    let mut plan = Value::Null;
+    let mut overlap = Value::Null;
+    if !added.is_empty() {
+        let queued: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE state='queued' AND id<>?)",
+            [id],
+            |row| row.get(0),
+        )?;
+        overlap = if queued {
+            json!("queued")
+        } else {
+            conflict(db, id, &unit, true, &added.iter().cloned().collect(), &[])?
+        };
+        if state != "queued" {
+            plan = serde_json::from_str(&saved(db, id)?)?;
+            let mut entries: HashSet<(String, String)> =
+                serde_json::from_value(plan["paths"].clone())?;
+            entries.extend(
+                current
+                    .iter()
+                    .map(|row| &row[0])
+                    .chain(&added)
+                    .map(|path| (path.clone(), "widened path".to_owned())),
+            );
+            plan["paths"] = json!(entries);
+        }
+    }
+    Ok(json!([revision, unit, current, added, plan, overlap]))
 }
 
 pub(super) fn conflict(
@@ -177,30 +220,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let (id, paths, reason): (String, Vec<String>, String) = serde_json::from_str(request)?;
             widen(db, &id, paths, &reason)
         },
-        "decide-reservation-holders" => {
-            let (id, paths): (String, HashSet<String>) = serde_json::from_str(request)?;
-            let mut query=db.prepare("SELECT t.id,t.state,r.plan FROM tickets t LEFT JOIN ticket_reservations r ON r.ticket=t.id
-                WHERE t.id<>? AND t.state IN ('assigned','checkpointed','queued') ORDER BY t.created_at,t.id")?;
-            let mut rows = query.query([id])?;
-            let mut checks = Vec::new();
-            while let Some(row) = rows.next()? {
-                let holder: String = row.get(0)?;
-                if row.get::<_, String>(1)? == "queued" {
-                    checks.push(json!([holder, null]));
-                    continue;
-                }
-                let Some(plan) = row.get::<_, Option<String>>(2)? else {
-                    checks.push(json!([holder, []]));
-                    break;
-                };
-                let common = overlap(&plan, &paths, &[])?;
-                if !common.is_empty() {
-                    checks.push(json!([holder, common]));
-                    break;
-                }
-            }
-            Ok(json!(checks))
-        },
         "decide-reservation-need" => {
             let [identity, path]: [String; 2] = serde_json::from_str(request)?;
             need(db, &identity, &path)
@@ -273,8 +292,11 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 [&branch, &id],
                 |row| row.get::<_, bool>(0),
             )?;
-            Ok(json!(assigned && serde_json::from_str::<PublicationPlan>(&saved(db, &id)?)?
-                == serde_json::from_str::<PublicationPlan>(&plan)?))
+            Ok(json!(
+                assigned
+                    && serde_json::from_str::<PublicationPlan>(&saved(db, &id)?)?
+                        == serde_json::from_str::<PublicationPlan>(&plan)?
+            ))
         },
         "decide-reservation-saved" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
