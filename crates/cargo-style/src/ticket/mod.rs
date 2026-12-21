@@ -11,6 +11,7 @@ mod held;
 mod maintenance;
 mod merge;
 mod publication;
+mod quiet;
 mod reads;
 mod recheck;
 mod store;

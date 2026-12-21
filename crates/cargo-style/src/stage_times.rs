@@ -115,11 +115,12 @@ impl Reuse {
 }
 
 struct StageTimes {
-    started:   Instant,
-    boundary:  Instant,
-    active:    Stage,
-    reuse:     BTreeMap<Reuse, Counts>,
-    durations: [Duration; Stage::ALL.len()],
+    started:       Instant,
+    boundary:      Instant,
+    active:        Stage,
+    reuse:         BTreeMap<Reuse, Counts>,
+    proof_seconds: BTreeMap<&'static str, f64>,
+    durations:     [Duration; Stage::ALL.len()],
 }
 
 impl StageTimes {
@@ -133,6 +134,7 @@ impl StageTimes {
                 .into_iter()
                 .map(|store| (store, Counts::default()))
                 .collect(),
+            proof_seconds: BTreeMap::new(),
             durations: [Duration::ZERO; Stage::ALL.len()],
         }
     }
@@ -154,6 +156,7 @@ impl StageTimes {
             schema: STAGE_TIMES_SCHEMA,
             total_seconds: (self.boundary - self.started).as_secs_f64(),
             stages,
+            proof_seconds: self.proof_seconds,
             reuse: self.reuse,
         }
     }
@@ -180,6 +183,8 @@ pub(crate) use during;
 
 #[derive(Serialize)]
 struct Report {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    proof_seconds: BTreeMap<&'static str, f64>,
     reuse:         BTreeMap<Reuse, Counts>,
     schema:        u32,
     total_seconds: f64,
@@ -202,6 +207,21 @@ impl Drop for ResumeStage {
             }
         });
     }
+}
+
+/// Include nested Git and ledger reads in each proof time.
+pub(crate) fn proof<T>(name: &'static str, run: impl FnOnce() -> T) -> T {
+    if !RECORDING.load(Ordering::Relaxed) {
+        return run();
+    }
+    let start = Instant::now();
+    let result = run();
+    ACTIVE.with_borrow_mut(|times| {
+        if let Some(times) = times {
+            *times.proof_seconds.entry(name).or_default() += start.elapsed().as_secs_f64();
+        }
+    });
+    result
 }
 
 /// Write a report after the command returns, including when it refuses the request.

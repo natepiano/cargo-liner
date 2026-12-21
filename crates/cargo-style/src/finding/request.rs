@@ -74,6 +74,7 @@ use crate::same_declaration::RelocationFailure;
 use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
 use crate::sites::CatalogFailure;
+use crate::stage_times;
 
 /// The repository, ledger, and ordered IDs requested by `cargo style finding`.
 pub(crate) struct FindingRequest {
@@ -323,7 +324,9 @@ impl FindingRequest {
             None => RequestedRenameTarget::SyncedTip,
         };
         let target = target.resolve(source)?;
-        let snapshot = LedgerSnapshot::read_renames_in(db, &ids, &target)?;
+        let snapshot = stage_times::proof("snapshot", || {
+            LedgerSnapshot::read_renames_in(db, &ids, &target)
+        })?;
         rename_reply(source, ids, snapshot, &target, &policy)
     }
 
@@ -386,7 +389,8 @@ fn rename_reply(
         .to_owned();
     let mut renames = RenameProofReader::new(policy);
     reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
-        let anchor = FindingAnchor::prove(&finding.anchor, source)?;
+        let anchor =
+            stage_times::proof("anchor", || FindingAnchor::prove(&finding.anchor, source))?;
         let rename = renames.prove(&id, &finding, &anchor, &commit, source)?;
         Ok(FindingAnswer::RenameOnly { id, anchor, rename })
     })
@@ -722,16 +726,20 @@ impl<'a> RenameProofReader<'a> {
         target: &str,
         source: &mut FindingSource<'_>,
     ) -> Result<RenameAnswers, FindingFailure> {
-        let applied = prove_applied(&mut self.applied, id, finding, target, source, self.policy)?;
-        let admission = prove_rename(
-            id,
-            finding,
-            anchor,
-            target,
-            source,
-            self.policy,
-            &applied.companions,
-        )?;
+        let applied = stage_times::proof("applied", || {
+            prove_applied(&mut self.applied, id, finding, target, source, self.policy)
+        })?;
+        let admission = stage_times::proof("admission", || {
+            prove_rename(
+                id,
+                finding,
+                anchor,
+                target,
+                source,
+                self.policy,
+                &applied.companions,
+            )
+        })?;
         Ok(RenameAnswers {
             rename_admission: admission,
             rename_applied:   applied.outcome,

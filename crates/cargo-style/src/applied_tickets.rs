@@ -215,6 +215,15 @@ impl<'a> AppliedTickets<'a> {
             };
             ticket
         } else {
+            if let Some(ticket) = self
+                .comparisons
+                .get(&(build_ticket.to_owned(), path.to_owned()))
+            {
+                return Ok(BuildComparison::Ticket {
+                    ticket: Rc::clone(ticket),
+                    rename: OwnedRename::from(rename),
+                });
+            }
             let projection = Projection::DirectTicket;
             let mut statement = projection.prepare(self.connection)?;
             let mut rows = statement

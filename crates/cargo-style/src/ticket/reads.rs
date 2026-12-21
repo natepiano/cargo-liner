@@ -1,8 +1,10 @@
 //! Read a ticket decision in one ledger snapshot.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
@@ -17,18 +19,23 @@ use super::bulk::Person;
 use super::bulk::Release;
 use super::candidates::Candidates;
 use super::fold::Member;
+use super::quiet::FollowInputs;
 use super::recheck;
 use super::test_files;
 use super::yield_couplings;
 use super::yields;
 use crate::applied_tickets::AppliedTickets;
 use crate::declaration_reading::ApprovalSnapshot;
+use crate::facts;
 use crate::finding;
 use crate::finding::FindingRequest;
 use crate::finding::RuleFindingReader;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::SearchFiles;
+use crate::finding_source::TreeBlobs;
+use crate::finding_source::TreeFile;
 use crate::footprint::NameSearch;
 use crate::footprint::ReservationRequest;
 use crate::ledger_read;
@@ -40,6 +47,7 @@ use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
+use crate::tip_view;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -69,6 +77,7 @@ enum Request {
     BulkRelease(Release),
     TicketRefuse(Person),
     Withdrawal,
+    QuietFollow(FollowInputs),
     Fold {
         id: Option<String>,
     },
@@ -77,6 +86,10 @@ enum Request {
     },
     Unfold,
     Follow(TicketFollow),
+    NameDomain {
+        commit: String,
+        files:  SearchFiles,
+    },
     FilesNaming {
         commit:     String,
         names:      Vec<String>,
@@ -173,6 +186,12 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             Ok(serde_json::to_value(proof)?)
         });
     }
+    if let Request::NameDomain { commit, files } = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return name_domain(repo, &commit, files);
+    }
     if let Request::FilesNaming {
         commit,
         names,
@@ -225,6 +244,7 @@ fn read_snapshot(
             request.release()?.read(&tx, repo, true)?
         },
         ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
+        ("checkpoint", Request::QuietFollow(inputs)) => inputs.read(&tx, repo)?,
         ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,
         ("checkpoint", Request::Unfold) => test_files::unfold(&tx)?,
         (
@@ -273,6 +293,40 @@ fn outside(
         findings.push(row);
     }
     Ok(json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":findings}))
+}
+
+/// Dynamic declaration searches share the words of each blob in a domain.
+fn name_domain(repo: &Path, revision: &str, files: SearchFiles) -> Result<Value, Box<dyn Error>> {
+    let mut source = FindingSource::open(repo)?;
+    let CommitResolution::Resolved(commit) = source.resolve_commit(revision)? else {
+        return Err(format!("cannot resolve search commit {revision:?}").into());
+    };
+    let commit = commit.clone();
+    let TreeBlobs::Listed(entries) = source.tree(&commit)? else {
+        return Err(FindingSourceFailure::UndecodableSyncedTree(commit).into());
+    };
+    let entries = Rc::clone(entries);
+    let mut paths = Vec::new();
+    let mut words = BTreeMap::new();
+    for (path, entry) in entries.iter() {
+        if !entry.is_regular_file()
+            || !(tip_view::is_rust_path(path)
+                || files == SearchFiles::RustAndMarkdown && tip_view::is_markdown_path(path))
+        {
+            continue;
+        }
+        paths.push((path, &entry.object));
+        if words.contains_key(&entry.object) {
+            continue;
+        }
+        let names = match source.raw_file(&commit, path) {
+            Ok(TreeFile::Bytes(bytes)) => Some(facts::ascii_names(bytes)),
+            Ok(_) | Err(FindingSourceFailure::MissingBlob(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        words.insert(entry.object.clone(), names);
+    }
+    Ok(json!({"commit":commit,"paths":paths,"words":words}))
 }
 
 fn files_naming(

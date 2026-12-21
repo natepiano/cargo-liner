@@ -118,10 +118,23 @@ impl TicketFollow {
                 }
             }
             moves.extend(follows);
+            let mut reservations = Vec::new();
+            if !moves.is_empty() {
+                let mut statement = db.prepare(
+                    "SELECT DISTINCT h.build_ticket FROM json_each(?) m
+                     JOIN held_findings h ON h.finding_id=json_extract(m.value,'$.identity')
+                     LEFT JOIN tickets t ON t.id=h.build_ticket
+                     WHERE h.build_ticket!='' AND (t.state IN ('assigned','checkpointed') OR t.id IS NULL)
+                     ORDER BY h.build_ticket")?;
+                let mut affected = statement.query([serde_json::to_string(&moves)?])?;
+                while let Some(row) = affected.next()? {
+                    reservations.push(row.get::<_, String>(0)?);
+                }
+            }
             stage_times::during!(Stage::Reply, || {
                 Ok(
                     json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":rows,
-                    "moves":moves,"renames":renames,"removals":removals}),
+                    "reservations":reservations,"moves":moves,"renames":renames,"removals":removals}),
                 )
             })
         })
