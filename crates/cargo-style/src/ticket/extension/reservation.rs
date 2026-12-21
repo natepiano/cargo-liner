@@ -216,6 +216,18 @@ fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-reservation-plan" => {
+            let [plan]: [super::ledger_plan::PlanRequest<()>; 1] = serde_json::from_str(request)?;
+            let revision = db.query_row(
+                "SELECT revision FROM ledger_revision WHERE id=1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            plan.report(db, json!({"revision":revision}), |_, _, _, _, _| {
+                Err("proposal needs repository data".into())
+            })
+            .map_err(|error| Refused(error.to_string()))
+        },
         "decide-reservation-widen" => {
             let (id, paths, reason): (String, Vec<String>, String) = serde_json::from_str(request)?;
             widen(db, &id, paths, &reason)
