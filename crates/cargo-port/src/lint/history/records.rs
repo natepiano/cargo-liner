@@ -99,10 +99,10 @@ pub(in crate::lint) fn read_history_under(cache_root: &Path, project_root: &Path
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
     use super::*;
+    use crate::lint::latest_lint_record::write_latest_under;
     use crate::lint::run::LintRunDuration;
     use crate::lint::run::LintRunFinishTime;
     use crate::lint::run::run_with_commands;
-    use crate::lint::runtime;
 
     #[test]
     fn reads_newest_first_and_excludes_running_records() {
@@ -141,8 +141,7 @@ mod tests {
             CacheRetentionLimit::Unlimited,
         )
         .expect("append running history");
-        runtime::write_latest_under(cache_dir.path(), project_dir.path(), &running)
-            .expect("write latest");
+        write_latest_under(cache_dir.path(), project_dir.path(), &running).expect("write latest");
 
         let runs = read_history_under(cache_dir.path(), project_dir.path());
         assert_eq!(runs.len(), 1);
@@ -170,8 +169,7 @@ mod tests {
             CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
-        runtime::write_latest_under(cache_dir.path(), project_dir.path(), &completed)
-            .expect("write latest");
+        write_latest_under(cache_dir.path(), project_dir.path(), &completed).expect("write latest");
 
         let runs = read_history_under(cache_dir.path(), project_dir.path());
         assert_eq!(runs.len(), 1);

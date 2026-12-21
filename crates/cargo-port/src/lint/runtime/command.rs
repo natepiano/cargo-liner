@@ -59,10 +59,12 @@ use crate::lint::LintCommandDuration;
 use crate::lint::LintCommandExitCode;
 use crate::lint::LintRunDuration;
 use crate::lint::LintRunFinishTime;
+use crate::lint::cached_status;
 #[cfg(not(windows))]
 use crate::lint::constants::ENV_PROBE_COMMAND;
 #[cfg(not(windows))]
 use crate::lint::constants::ENV_PROBE_NAME;
+use crate::lint::latest_lint_record::write_latest_under;
 use crate::lint::latest_status;
 
 pub(super) struct RunCommandsConfig<'a> {
@@ -319,6 +321,16 @@ enum LatestRunCleanup {
     Retained,
 }
 
+/// The bytes of `latest.json` as they are on disk, or
+/// `PriorLatestRecord::Absent` when the project has none. Paired with
+/// [`restore_latest_under`] to put a record back exactly.
+enum PriorLatestRecord {
+    /// The project had no `latest.json`.
+    Absent,
+    /// The exact bytes of the prior `latest.json`.
+    Bytes(Vec<u8>),
+}
+
 /// `RunFinalizeGuard::drop` calls this function to finalize interrupted runs.
 /// Shutdown, an early return, or a panic can leave a run without a terminal record.
 /// Remove `latest.json` only when `LintRunStatus` is `Running`.
@@ -336,26 +348,6 @@ fn clear_latest_if_running_under(
         return Ok(LatestRunCleanup::Cleared);
     }
     Ok(LatestRunCleanup::Retained)
-}
-
-pub(in crate::lint) fn write_latest_under(
-    cache_root: &Path,
-    project_root: &Path,
-    run: &LintRun,
-) -> io::Result<()> {
-    let json = serde_json::to_vec_pretty(run)
-        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
-    latest_lint_record::write_latest_bytes_under(cache_root, project_root, &json)
-}
-
-/// The bytes of `latest.json` as they are on disk, or
-/// `PriorLatestRecord::Absent` when the project has none. Paired with
-/// [`restore_latest_under`] to put a record back exactly.
-enum PriorLatestRecord {
-    /// The project had no `latest.json`.
-    Absent,
-    /// The exact bytes of the prior `latest.json`.
-    Bytes(Vec<u8>),
 }
 
 /// `latest.json` as it was before a run, saved so a deferral can put it back.
@@ -626,19 +618,7 @@ pub(super) fn publish_status(
     origin: LintRunOrigin,
 ) {
     if let Ok(mut statuses) = status_cache.lock() {
-        let key = paths::project_key(project_root);
-        match status {
-            LintStatus::Passed(_) | LintStatus::Failed(_) | LintStatus::EnvUnavailable(_) => {
-                // `LintStatus::Passed`, `LintStatus::Failed` and `LintStatus::EnvUnavailable` lack
-                // the run's start. Remove the `statuses` entry so the next cache
-                // read hydrates the complete `LintRun` from disk instead of assuming a start.
-                statuses.remove(&key);
-            },
-            LintStatus::NoLog => {
-                statuses.insert(key, CachedLintStatus::NoLog);
-            },
-            LintStatus::Running(..) | LintStatus::Stale | LintStatus::Waiting => {},
-        }
+        cached_status::update_published_status(&mut statuses, project_root, &status);
     }
     let _ = background_tx.send(BackgroundMsg::LintStatus {
         path: AbsolutePath::from(project_root),
@@ -744,9 +724,8 @@ fn run_command(
     let project_root = context.project_root;
     let output_dir = context.output_dir;
     let child_slot = context.child_slot;
-    let log_name = LintCommand::log_name(&command.name, index);
-    let log_path = output_dir.join(format!("{log_name}-latest.log"));
-    let tmp_path = output_dir.join(format!("{log_name}-latest.log.tmp"));
+    let log_path = output_dir.join(LintCommand::rolling_log_file_name(&command.name, index));
+    let tmp_path = log_path.with_extension("log.tmp");
 
     let started = Instant::now();
     let expanded = expand_lint_placeholders(

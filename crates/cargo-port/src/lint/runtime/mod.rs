@@ -35,8 +35,6 @@ use command::RunAttempt;
 use command::RunCommandsConfig;
 use command::publish_status;
 use command::run_commands_for_project;
-#[cfg(test)]
-pub(super) use command::write_latest_under;
 use handle::LintChildOwnership;
 pub use handle::RuntimeHandle;
 pub use handle::StartupLintRequestTime;
