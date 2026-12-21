@@ -12,9 +12,9 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::reads;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::ledger_read::LedgerRevision;
 use crate::rename_admission;
 use crate::sites::Catalog;
 use crate::sites::SiteProjection;
@@ -54,7 +54,7 @@ pub(super) struct Observation {
 
 impl Candidates {
     pub(super) fn read(self, db: &Connection, repo: &Path) -> Result<Value, Box<dyn Error>> {
-        let revision = reads::revision(db)?;
+        let revision = LedgerRevision::read(db)?;
         let mut reply = match self {
             Self::RecordCandidate {
                 ticket,
@@ -84,7 +84,10 @@ impl Candidates {
                 previous,
             } => current.refresh(db, repo, &checkout, previous.as_ref())?,
         };
-        reply["revision"] = json!(revision);
+        // Older listing ledgers have no revision table.
+        if let LedgerRevision::Revision(number) = revision {
+            reply["revision"] = json!(number);
+        }
         Ok(reply)
     }
 }
