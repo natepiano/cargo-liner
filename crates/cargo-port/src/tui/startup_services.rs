@@ -28,6 +28,7 @@ use crate::http::ServiceKind;
 use crate::http::ServiceRecovery;
 use crate::lint;
 use crate::lint::RuntimeHandle;
+use crate::lint::SpawnResult;
 use crate::project::AbsolutePath;
 use crate::project::WorkspaceMetadataStore;
 use crate::scan;
@@ -265,16 +266,20 @@ impl StartupServices {
                 RuntimeHandle::spawn_for_test(cargo_port_config, background_tx)
             },
         };
-        if spawn.handle.is_some() {
-            self.record_real(StartupEffectKind::LintRuntime);
-        }
+        let SpawnResult::Running {
+            handle,
+            #[cfg(test)]
+            supervisor,
+        } = spawn
+        else {
+            return LintRuntimeStartup::default();
+        };
+        self.record_real(StartupEffectKind::LintRuntime);
         #[cfg(test)]
-        if let Some(supervisor) = spawn.supervisor {
-            self.lint_runtime_shutdowns.borrow_mut().push(supervisor);
-        }
+        self.lint_runtime_shutdowns.borrow_mut().push(supervisor);
         LintRuntimeStartup {
-            handle:  spawn.handle,
-            warning: spawn.warning,
+            handle:  Some(handle),
+            warning: None,
         }
     }
 

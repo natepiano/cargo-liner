@@ -3054,9 +3054,8 @@ mod tests {
         }];
 
         let (background_tx, background_rx) = channel::unbounded();
-        let runtime = RuntimeHandle::spawn_for_test(&cargo_port_config, background_tx.clone())
-            .handle
-            .expect("runtime handle");
+        let spawn = RuntimeHandle::spawn_for_test(&cargo_port_config, background_tx.clone());
+        let runtime = spawn.expect_handle();
         let request =
             RegisterProjectRequest::new("~/rust/demo", AbsolutePath::from(project_dir.path()));
         runtime.sync_projects(vec![request.clone()]);
@@ -3166,9 +3165,8 @@ mod tests {
         }];
 
         let (background_tx, background_rx) = channel::unbounded();
-        let runtime = RuntimeHandle::spawn_for_test(&cargo_port_config, background_tx.clone())
-            .handle
-            .expect("runtime handle");
+        let spawn = RuntimeHandle::spawn_for_test(&cargo_port_config, background_tx.clone());
+        let runtime = spawn.expect_handle();
         let request = RegisterProjectRequest::new(
             "~/rust/style-fix",
             AbsolutePath::from(linked_dir.as_path()),
