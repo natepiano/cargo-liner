@@ -28,6 +28,7 @@ use super::yields;
 use crate::applied_tickets::AppliedTickets;
 use crate::binding;
 use crate::binding::Pair;
+use crate::blob_reader::BlobReader;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::facts;
 use crate::finding;
@@ -48,6 +49,7 @@ use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
 use crate::next::TicketFollow;
+use crate::rename_admission;
 use crate::rename_applied;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
@@ -118,6 +120,7 @@ enum Request {
     },
     RenameProofs {
         applied_only: Option<AppliedEdit>,
+        merge_edits:  Option<Vec<AppliedEdit>>,
         policy:       Option<PathBuf>,
         commit:       Option<String>,
         ids:          Vec<String>,
@@ -173,6 +176,33 @@ pub(super) fn read(
         },
         result => result,
     }
+}
+
+fn checkpoint_proofs(
+    repo: &Path,
+    ids: &[String],
+    edits: Vec<AppliedEdit>,
+    target: &str,
+) -> Result<Option<Vec<Value>>, Box<dyn Error>> {
+    if edits.len() != ids.len()
+        || edits.iter().any(|edit| {
+            edit.kind != "rename" || !rename_admission::is_qualified_pair(&edit.before, &edit.after)
+        })
+    {
+        return Ok(None);
+    }
+    // The extension selected these rows. Only local names need the anchor and companions.
+    let reader = BlobReader::open(repo)?;
+    let rows = ids.iter().zip(edits).map(|(id, edit)| {
+                let change = FindingEdit {
+                    kind: edit.kind.into(),
+                    before: edit.before,
+                    after: edit.after,
+                };
+                let applied = rename_applied::checkpoint_edit(&reader, &change, &edit.path, target)?;
+                Some(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}))
+            }).collect::<Option<Vec<_>>>();
+    Ok(rows)
 }
 
 fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
@@ -236,11 +266,12 @@ fn read_snapshot(
             "checkpoint",
             Request::RenameProofs {
                 applied_only,
+                merge_edits,
                 ids,
                 policy,
                 commit,
             },
-        ) => rename_proofs(&tx, repo, applied_only, ids, policy, commit)?,
+        ) => rename_proofs(&tx, repo, applied_only, merge_edits, ids, policy, commit)?,
         ("checkpoint", Request::WidenOverlap { id, paths }) => {
             ReservationRequest::widen_overlap(&tx, repo, &id, paths)?
         },
@@ -285,10 +316,16 @@ fn rename_proofs(
     db: &Connection,
     repo: &Path,
     applied_only: Option<AppliedEdit>,
+    merge_edits: Option<Vec<AppliedEdit>>,
     ids: Vec<String>,
     policy: Option<PathBuf>,
     commit: Option<String>,
 ) -> Result<Value, Box<dyn Error>> {
+    if let (Some(edits), Some(target)) = (merge_edits, commit.as_deref())
+        && let Some(findings) = checkpoint_proofs(repo, &ids, edits, target)?
+    {
+        return Ok(json!({"findings":findings}));
+    }
     let mut source = FindingSource::open(repo)?;
     if let (Some(edit), [id], Some(target)) = (applied_only, ids.as_slice(), commit.as_ref())
         && matches!(
