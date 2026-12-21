@@ -262,11 +262,13 @@ use crate::http::ServiceKind;
 use crate::lint;
 use crate::lint::CacheUsage;
 use crate::lint::CachedLintStatus;
+use crate::lint::LintPause;
 use crate::lint::LintRunOrigin;
 use crate::lint::LintRuns;
 use crate::lint::LintStatus;
 use crate::lint::LintStatusKind;
 use crate::lint::PersistedLintPause;
+use crate::lint::ProjectPause;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::DiskMeasurement;
@@ -1119,10 +1121,10 @@ impl App {
         let Some(project_root) = self.selected_lint_owner_path() else {
             return;
         };
-        if runtime.is_globally_paused() {
+        if runtime.global_pause() == LintPause::Paused {
             return;
         }
-        if runtime.is_project_paused(&project_root) {
+        if runtime.project_pause(&project_root) == ProjectPause::Paused {
             self.resume_project_lints(&project_root);
         } else {
             self.open_confirmation(
@@ -1139,7 +1141,7 @@ impl App {
         let Some(runtime) = self.lint.runtime().cloned() else {
             return;
         };
-        if runtime.is_globally_paused() {
+        if runtime.global_pause() == LintPause::Paused {
             self.resume_all_lints();
         } else {
             self.open_confirmation(ConfirmAction::PauseAllLints, ConfirmationReadiness::Ready);
@@ -1186,7 +1188,9 @@ impl App {
         let Some(runtime) = self.lint.runtime() else {
             return;
         };
-        if runtime.is_globally_paused() || runtime.is_project_paused(project_root) {
+        if runtime.global_pause() == LintPause::Paused
+            || runtime.project_pause(project_root) == ProjectPause::Paused
+        {
             return;
         }
         runtime.pause_project(project_root.to_owned());
@@ -1225,7 +1229,9 @@ impl App {
         let Some(runtime) = self.lint.runtime() else {
             return;
         };
-        if runtime.is_globally_paused() || !runtime.is_project_paused(project_root) {
+        if runtime.global_pause() == LintPause::Paused
+            || runtime.project_pause(project_root) == ProjectPause::Active
+        {
             return;
         }
         runtime.resume_project(project_root.to_owned());

@@ -37,6 +37,7 @@ use super::Mutex;
 use super::Ordering;
 use super::Path;
 use super::PauseState;
+use super::ProjectPause;
 use super::Read;
 use super::Sender;
 use super::Stdio;
@@ -46,7 +47,8 @@ use super::io;
 use super::io::ErrorKind;
 use super::latest_lint_record;
 use super::paths;
-use super::project_still_runnable;
+use super::project_availability;
+use super::request::ProjectAvailability;
 use super::run_origin::LintRunOrigin;
 #[cfg(all(test, not(windows)))]
 use super::status;
@@ -289,6 +291,11 @@ impl Drop for RunFinalizeGuard<'_> {
     }
 }
 
+enum CommandBatchOutcome {
+    AllPassed,
+    SomeFailed,
+}
+
 enum CommandsResult {
     AllPassed,
     SomeFailed,
@@ -388,7 +395,7 @@ pub(super) fn run_commands_for_project(
     child_slot: &ChildSlot,
     origin: LintRunOrigin,
 ) -> io::Result<RunAttempt> {
-    if !project_still_runnable(project_root) {
+    if project_availability(project_root) == ProjectAvailability::Unavailable {
         return Ok(RunAttempt::Ended);
     }
 
@@ -537,13 +544,13 @@ fn execute_commands(
     pause_state: &PauseState,
 ) -> io::Result<CommandsResult> {
     let project_root = context.project_root;
-    // `env_probe` spawns a child, so `project_still_runnable` and
-    // `PauseState::is_project_paused` guard it as they guard `run_command`:
-    // deletion or pause between scheduling and start runs nothing.
-    if !project_still_runnable(project_root) {
+    // Both `env_probe` and `run_command` start a child process.
+    // Check `project_availability` and `PauseState::project_pause` before each start.
+    // A deletion or pause after scheduling must prevent both starts.
+    if project_availability(project_root) == ProjectAvailability::Unavailable {
         return Ok(CommandsResult::ProjectRemoved);
     }
-    if pause_state.is_project_paused(&AbsolutePath::from(project_root)) {
+    if pause_state.project_pause(&AbsolutePath::from(project_root)) == ProjectPause::Paused {
         return Ok(CommandsResult::Interrupted);
     }
     #[cfg(windows)]
@@ -557,12 +564,12 @@ fn execute_commands(
         );
         return Ok(CommandsResult::EnvUnavailable);
     }
-    let mut commands_result = CommandsResult::AllPassed;
+    let mut batch = CommandBatchOutcome::AllPassed;
     for (index, command) in commands.iter().enumerate() {
-        if !project_still_runnable(project_root) {
+        if project_availability(project_root) == ProjectAvailability::Unavailable {
             return Ok(CommandsResult::ProjectRemoved);
         }
-        if pause_state.is_project_paused(&AbsolutePath::from(project_root)) {
+        if pause_state.project_pause(&AbsolutePath::from(project_root)) == ProjectPause::Paused {
             return Ok(CommandsResult::Interrupted);
         }
         let cmd_started = Instant::now();
@@ -581,7 +588,7 @@ fn execute_commands(
         let command_status = match execution.outcome {
             CommandOutcome::Passed => LintCommandStatus::Passed,
             CommandOutcome::Failed => {
-                commands_result = CommandsResult::SomeFailed;
+                batch = CommandBatchOutcome::SomeFailed;
                 LintCommandStatus::Failed
             },
             CommandOutcome::Deferred => {
@@ -601,13 +608,16 @@ fn execute_commands(
         );
         write_latest_under(context.cache_root, project_root, run)?;
     }
-    if !project_still_runnable(project_root) {
+    if project_availability(project_root) == ProjectAvailability::Unavailable {
         return Ok(CommandsResult::ProjectRemoved);
     }
-    if pause_state.is_project_paused(&AbsolutePath::from(project_root)) {
+    if pause_state.project_pause(&AbsolutePath::from(project_root)) == ProjectPause::Paused {
         return Ok(CommandsResult::Interrupted);
     }
-    Ok(commands_result)
+    Ok(match batch {
+        CommandBatchOutcome::AllPassed => CommandsResult::AllPassed,
+        CommandBatchOutcome::SomeFailed => CommandsResult::SomeFailed,
+    })
 }
 
 pub(super) fn publish_status(
