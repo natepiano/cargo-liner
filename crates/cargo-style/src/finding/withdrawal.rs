@@ -266,6 +266,7 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
         }
     }
     let mut changes = Vec::new();
+    let mut previous = HashMap::new();
     let mut judgments = db.prepare("SELECT id,rule_blob FROM active_judgments WHERE rule IN (?,?) AND verdict!='removed' ORDER BY id")?;
     for (rule, pin, generation) in generations {
         let definition = catalog.rule(&rule).ok();
@@ -283,9 +284,17 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
                 }
             }
         }
+        previous.insert(rule.clone(), pin);
         changes.push(json!({"rule":rule,"generation":generation,"current_blob":definition.map_or("",|entry|entry.pin.as_str()),"fresh_judgments":fresh}));
     }
     let mut reply = serde_json::to_value(proof)?;
+    reply["previous_blobs"] = json!(previous);
+    reply["rule_pins"] = json!(
+        catalog
+            .rules()
+            .map(|rule| (&rule.id, &rule.pin))
+            .collect::<HashMap<_, _>>()
+    );
     reply["cancelled"] = json!(cancelled);
     reply["generations"] = Value::Array(changes);
     Ok(reply)
