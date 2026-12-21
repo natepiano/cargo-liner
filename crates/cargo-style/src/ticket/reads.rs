@@ -138,6 +138,7 @@ enum Request {
     },
     #[serde(rename = "yield_path")]
     Path {
+        reservation: Option<NameWordClass>,
         id:   String,
         path: String,
     },
@@ -333,7 +334,17 @@ fn read_snapshot(
                 kept,
             },
         ) => json!(yield_couplings::read(&tx, repo, &commit, &freed, &kept)?),
-        ("yield-path", Request::Path { id, path }) => yields::path(&tx, repo, &id, &path)?,
+        ("yield-path", Request::Path { id, path, reservation }) => {
+            let mut reply = yields::path(&tx, repo, &id, &path)?;
+            if let Some(word_class) = reservation
+                && reply["status"] == "ready"
+            {
+                reply["reservation"] = ReservationRequest::after_yield(
+                    &tx, repo, id, path, serde_json::from_value(reply["freed"].clone())?, word_class,
+                )?;
+            }
+            reply
+        },
         ("yield-findings", Request::Findings { id, named }) => {
             yields::findings(&tx, repo, &id, &named)?
         },

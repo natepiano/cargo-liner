@@ -6,6 +6,7 @@ use std::error::Error;
 use std::path::Path;
 
 use rusqlite::Connection;
+use rusqlite::OptionalExtension as _;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -23,6 +24,7 @@ use crate::finding_source::SearchFiles;
 use crate::finding_source::TreeBlobs;
 use crate::footprint::NameSearch;
 use crate::ledger_read::FindingEdit;
+use crate::ledger_read::FindingKind;
 use crate::ledger_read::LedgerRevision;
 use crate::rename_classifiers;
 use crate::rename_classifiers::FileRenamePlan;
@@ -88,6 +90,36 @@ impl ReservationRequest {
             },
             Err(error) => Err(error),
         }
+    }
+
+    pub(crate) fn after_yield(
+        db: &Connection,
+        repo: &Path,
+        id: String,
+        path: String,
+        freed: HashSet<String>,
+        word_class: NameWordClass,
+    ) -> Result<Value, Box<dyn Error>> {
+        let saved: String = db.query_row(
+            "SELECT plan FROM ticket_reservations WHERE ticket=?",
+            [&id],
+            |row| row.get(0),
+        ).optional()?.ok_or_else(|| format!("{id}: missing saved reservation"))?;
+        let previous = serde_json::from_str(&saved)?;
+        Self {
+            id,
+            change: Change::Update { previous, release: true },
+            report: true,
+            trees: None,
+            checkpoint: None,
+            freed,
+            yielded: vec![path],
+            branch_tip: String::new(),
+            head: String::new(),
+            actual: Vec::new(),
+            word_class,
+        }
+        .read(db, repo)
     }
 
     pub(crate) fn widen_overlap(
@@ -348,10 +380,17 @@ impl TicketReservation {
         }
         let mut moves = Vec::new();
         let mut destinations = Vec::new();
-        let classifiers = RenameClassifiers::new()?;
+        let classifiers = findings
+            .iter()
+            .any(|(_, _, edit)| matches!(edit.kind, FindingKind::Rename | FindingKind::Restructure))
+            .then(RenameClassifiers::new)
+            .transpose()?;
         for (identity, path, edit) in findings {
             self.paths
                 .push(ReservedPath(path.clone(), ReservationRole::Source));
+            let Some(classifiers) = &classifiers else {
+                continue;
+            };
             destinations.extend(classifiers.split_destinations(&path, &edit)?);
             match RenameIntent::read(&path, &edit) {
                 RenameIntent::Unparsed => {
