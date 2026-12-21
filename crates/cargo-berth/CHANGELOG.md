@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- The Bash hook checks HEAD under the ledger lock and tracks commit changes across amendments, repeated tips and retries (List 5866).
 
 - The Bash post hook compares worktree fingerprints and skips paths that edit checks authorized. A worktree marker alone cannot select a session reservation (List 5866).
 

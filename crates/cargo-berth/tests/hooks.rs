@@ -1883,6 +1883,16 @@ impl PausedHookCall {
         event: &str,
         observation: &str,
     ) -> TestResult<Self> {
+        Self::spawn_with_signal(repository_root, payload, event, observation, None)
+    }
+
+    fn spawn_with_signal(
+        repository_root: &Path,
+        payload: &Value,
+        event: &str,
+        observation: &str,
+        signal: Option<&UdpSocket>,
+    ) -> TestResult<Self> {
         let wrapper_directory = TempDir::new()?;
         let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
         fs::write(&wrapper_path, paused_git_wrapper())?;
@@ -1902,10 +1912,20 @@ impl PausedHookCall {
             std::iter::once(wrapper_directory.path().to_path_buf())
                 .chain(std::env::split_paths(&original_path)),
         )?;
-        let mut child = cargo_berth_test_support::TestProcessGroup::spawn(
-            cargo_berth_test_support::use_git_read_subprocess(&mut berth_command(env!(
-                "CARGO_BIN_EXE_cargo-berth"
-            )))
+        let mut command = berth_command(BERTH_EXECUTABLE);
+        if let Some(socket) = signal {
+            let address = socket.local_addr()?;
+            let log = wrapper_directory.path().join("lock");
+            command
+                .env(MUTATION_LOCK_READY_ENVIRONMENT, log)
+                .env(
+                    "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET",
+                    address.to_string(),
+                )
+                .env("CARGO_BERTH_TEST_PAUSE_PORT", address.port().to_string());
+        }
+        cargo_berth_test_support::use_git_read_subprocess(&mut command);
+        command
             .args(["hook", event])
             .current_dir(repository_root)
             .env("PATH", wrapped_path)
@@ -1917,8 +1937,8 @@ impl PausedHookCall {
             .env_remove("CARGO_BERTH_SESSION_ID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-        )?;
+            .stderr(Stdio::piped());
+        let mut child = TestProcessGroup::spawn(&mut command)?;
         let mut stdin = child
             .child_mut()
             .stdin
@@ -1966,9 +1986,21 @@ impl PausedHookCall {
 
 const fn paused_git_wrapper() -> &'static str {
     r#"#!/bin/sh
-if [ "$1" = "--no-optional-locks" ] && [ "$2" = "$CARGO_BERTH_TEST_GIT_OBSERVATION" ] \
-    && { [ "$2" = "diff-tree" ] || { [ "$2" = "rev-parse" ] && [ "$3" = "HEAD" ] && grep -q incoming.rs .git/cargo-berth-bash.json; } || [ "$3" = "--batch-check=%(objectname) %(objecttype)" ]; } \
-    && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
+should_pause() {
+    case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
+        unborn) grep -q incoming.rs .git/cargo-berth-bash.json ;;
+        claim)
+            [ "$2" = rev-parse ] && [ "$3" = HEAD ] &&
+                [ "$(grep -c acquire "${CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH}.acquisitions" 2>/dev/null)" = 2 ] ;;
+        rev-parse) [ "$2" = rev-parse ] && [ "$3" = HEAD ] && grep -q incoming.rs .git/cargo-berth-bash.json ;;
+        diff-tree) [ "$2" = diff-tree ] ;;
+        cat-file) [ "$2" = cat-file ] && [ "$3" = "--batch-check=%(objectname) %(objecttype)" ] ;;
+    esac
+}
+if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] && should_pause "$@"; then
+    if [ "$CARGO_BERTH_TEST_GIT_OBSERVATION" = claim ]; then
+        bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT'
+    fi
     : > "$CARGO_BERTH_TEST_GIT_READY"
     IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE"
 fi
@@ -6292,6 +6324,7 @@ enum BashHolder {
     Empty,
     Own,
     Foreign,
+    Both,
 }
 
 #[derive(Clone, Copy)]
@@ -6320,7 +6353,15 @@ fn assert_clean_bash_move(operation: BashMove, holder: BashHolder) -> TestResult
             )?;
             require_success(&claim, "own reservation")?;
         },
-        BashHolder::Foreign => {
+        BashHolder::Foreign | BashHolder::Both => {
+            if matches!(holder, BashHolder::Both) {
+                let own = run_berth_with_session(
+                    root,
+                    &["claim", "file:own.rs", "--json"],
+                    HELD_EDIT_SESSION,
+                )?;
+                require_success(&own, "local reporting reservation")?;
+            }
             let other = foreign.path().join("foreign");
             GIT.add_worktree_without_hooks(root, &other, "foreign", "HEAD");
             let claim = run_berth_with_session(
@@ -6438,6 +6479,107 @@ fn bash_commit_with_hooks_widens_once() -> TestResult { assert_commit_widens_onc
 #[test]
 fn bash_commit_without_hooks_widens_once() -> TestResult { assert_commit_widens_once(false) }
 
+#[derive(Clone, Copy)]
+enum GitHooks {
+    On,
+    Off,
+}
+
+fn prepare_merge_resolution(root: &Path) -> TestResult {
+    prepare_incoming_branch(root)?;
+    fs::write(root.join("incoming.rs"), "main\n")?;
+    GIT.run_without_hooks(root, ["add", "incoming.rs"]);
+    GIT.run_without_hooks(root, ["commit", "-qm", "main"]);
+    let merge = GIT.output(
+        root,
+        ["-c", "core.hooksPath=/dev/null", "merge", "incoming"],
+    );
+    assert!(!merge.status.success(), "{merge:?}");
+    assert_eq!(
+        git_revision(root, "MERGE_HEAD")?,
+        git_revision(root, "incoming")?
+    );
+    fs::write(root.join("incoming.rs"), "resolved\n")?;
+    GIT.run_without_hooks(root, ["add", "incoming.rs"]);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum BashCommit {
+    CherryPick,
+    Revert,
+    Merge,
+}
+
+fn assert_bash_commit_kind(commit: BashCommit, hooks: GitHooks) -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (arguments, prefix): (&[&str], &str) = match commit {
+        BashCommit::CherryPick => {
+            prepare_incoming_branch(root)?;
+            (&["cherry-pick", "incoming"], "cherry-pick:")
+        },
+        BashCommit::Revert => {
+            commit_fixture_file(root, "incoming.rs")?;
+            (&["revert", "--no-edit", "HEAD"], "revert:")
+        },
+        BashCommit::Merge => {
+            prepare_merge_resolution(root)?;
+            (&["commit", "-qm", "resolve conflict"], "commit (merge):")
+        },
+    };
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    let before = journal_events(root)?;
+    let mut command = git_command(BERTH_EXECUTABLE);
+    command
+        .current_dir(root)
+        .env(CLAUDE_CODE_SESSION_ENVIRONMENT, HELD_EDIT_SESSION);
+    if matches!(hooks, GitHooks::Off) {
+        command.args(["-c", "core.hooksPath=/dev/null"]);
+    }
+    require_success(&command.args(arguments).output()?, prefix)?;
+    let reflog = GIT.output(root, ["reflog", "-1", "--format=%gs"]);
+    require_success(&reflog, "read the HEAD reflog")?;
+    let entry = String::from_utf8(reflog.stdout)?;
+    assert!(entry.starts_with(prefix), "{entry}");
+    match (commit, hooks) {
+        (BashCommit::Merge, GitHooks::On) => assert_single_widen(root, "incoming.rs")?,
+        (_, GitHooks::Off) => assert_eq!(journal_events(root)?, before),
+        (_, GitHooks::On) => assert_only_merge_observations(root, before.len())?,
+    }
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_known_gap_cherry_pick_with_hooks_does_not_widen() -> TestResult {
+    assert_bash_commit_kind(BashCommit::CherryPick, GitHooks::On)
+}
+
+#[test]
+fn bash_known_gap_cherry_pick_without_hooks_does_not_widen() -> TestResult {
+    assert_bash_commit_kind(BashCommit::CherryPick, GitHooks::Off)
+}
+
+#[test]
+fn bash_known_gap_revert_with_hooks_does_not_widen() -> TestResult {
+    assert_bash_commit_kind(BashCommit::Revert, GitHooks::On)
+}
+
+#[test]
+fn bash_known_gap_revert_without_hooks_does_not_widen() -> TestResult {
+    assert_bash_commit_kind(BashCommit::Revert, GitHooks::Off)
+}
+
+#[test]
+fn bash_merge_commit_with_hooks_widens_once() -> TestResult {
+    assert_bash_commit_kind(BashCommit::Merge, GitHooks::On)
+}
+
+#[test]
+fn bash_known_gap_merge_commit_without_hooks_does_not_widen() -> TestResult {
+    assert_bash_commit_kind(BashCommit::Merge, GitHooks::Off)
+}
+
 fn stage_incoming_tree(root: &Path) -> TestResult<Value> {
     prepare_incoming_branch(root)?;
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
@@ -6502,4 +6644,185 @@ fn bash_head_move_widens_only_the_dirty_edit() -> TestResult {
     fs::write(root.join("edit.rs"), "local edit\n")?;
     require_success(&run_post_tool_use(root, &payload)?, "Bash edit")?;
     assert_single_widen(root, "edit.rs")
+}
+
+#[test]
+fn review_1_head_advances_while_first_touch_waits_for_the_lock() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = stage_incoming_tree(root)?;
+    let holder = File::options()
+        .read(true)
+        .write(true)
+        .open(root.join(MUTATION_LOCK_PATH))?;
+    let ready = UdpSocket::bind("127.0.0.1:0")?;
+    ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
+    // Let the marker sweep and reconciliation finish before blocking the claim.
+    let call =
+        PausedHookCall::spawn_with_signal(root, &payload, "post-tool-use", "claim", Some(&ready))?;
+    let mut message = [0; 6];
+    let count = ready.recv(&mut message)?;
+    assert_eq!(&message[..count], b"pause\n");
+    holder.lock()?;
+    fs::write(&call.continue_path, b"continue\n")?;
+    ready.recv(&mut message)?;
+    assert!(bash_fingerprint(root)?["files"]["incoming.rs"].is_object());
+    GIT.run_without_hooks(root, ["update-ref", "HEAD", "incoming"]);
+    holder.unlock()?;
+    require_success(
+        &call.child.wait_with_output()?,
+        "first touch after checkout",
+    )?;
+    assert_no_incoming_claim(root)
+}
+
+fn assert_no_incoming_claim(root: &Path) -> TestResult {
+    if root.join(JOURNAL_PATH).exists() {
+        let events = journal_events(root)?;
+        assert!(
+            !events.iter().any(|event| event["op"] == "claim"
+                && event["scopes"] == serde_json::json!([{"kind":"file","path":"incoming.rs"}])),
+            "{events:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn review_2_message_only_amend_after_fast_forward() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    prepare_incoming_branch(root)?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    GIT.run_without_hooks(root, ["merge", "--ff-only", "incoming"]);
+    GIT.run_without_hooks(root, ["commit", "--amend", "-qm", "new message"]);
+    assert_eq!(
+        git_revision(root, "incoming^{tree}")?,
+        git_revision(root, "HEAD^{tree}")?
+    );
+    require_success(&run_post_tool_use(root, &payload)?, "message-only amend")?;
+    assert_only_merge_observations(root, 1)
+}
+
+fn assert_only_merge_observations(root: &Path, start: usize) -> TestResult {
+    let events = journal_events(root)?;
+    let updates = &events[start..];
+    assert!(
+        updates
+            .iter()
+            .all(|event| event["op"] == "holder_merge_extent_observed"),
+        "{updates:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_3_two_commits_after_target_advances() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    GIT.run_without_hooks(root, ["switch", "-qc", "topic"]);
+    let claim = run_berth_with_claude_code_session(
+        root,
+        &["claim", "file:own.rs", "--target", "main", "--json"],
+        HELD_EDIT_SESSION,
+    )?;
+    require_success(&claim, "claim on topic")?;
+    GIT.run_without_hooks(root, ["switch", "-q", "main"]);
+    commit_fixture_file(root, "target.rs")?;
+    GIT.run_without_hooks(root, ["switch", "-q", "topic"]);
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    commit_fixture_file(root, "first.rs")?;
+    commit_fixture_file(root, "second.rs")?;
+    require_success(&run_post_tool_use(root, &payload)?, "two commits")?;
+    let events = journal_events(root)?;
+    let mut widens = events.iter().filter(|event| event["op"] == "widen");
+    let paths =
+        serde_json::json!([{"kind":"file","path":"first.rs"},{"kind":"file","path":"second.rs"}]);
+    assert_eq!(
+        widens.next().map(|event| &event["added_scopes"]),
+        Some(&paths)
+    );
+    assert!(widens.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn review_4_repeated_head_does_not_hide_caller_commit() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    GIT.run_without_hooks(root, ["switch", "-qc", "topic"]);
+    commit_fixture_file(root, "caller.rs")?;
+    GIT.run_without_hooks(root, ["switch", "-q", "main"]);
+    GIT.run_without_hooks(root, ["merge", "--ff-only", "topic"]);
+    require_success(&run_post_tool_use(root, &payload)?, "repeated HEAD")?;
+    assert_single_widen(root, "caller.rs")
+}
+
+#[test]
+fn review_5_unborn_head_becomes_valid_before_first_touch() -> TestResult {
+    let repository = UNBORN_REPOSITORY.instantiate();
+    let root = repository.path();
+    git_configuration::append_git_configuration(
+        root,
+        "\n[user]\n name = Hook Acceptance Test\n email = hooks@example.invalid\n",
+    )?;
+    GIT.run_without_hooks(root, ["switch", "-qc", "incoming"]);
+    commit_fixture_file(root, "incoming.rs")?;
+    GIT.run_without_hooks(root, ["switch", "--orphan", "main"]);
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    GIT.run_without_hooks(root, ["read-tree", "--reset", "-u", "incoming"]);
+    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "unborn")?;
+    call.wait_until_paused()?;
+    assert!(bash_fingerprint(root)?["head"].is_null());
+    GIT.run_without_hooks(root, ["update-ref", "HEAD", "incoming"]);
+    require_success(&call.continue_and_wait()?, "unborn checkout")?;
+    assert_no_incoming_claim(root)
+}
+
+#[test]
+fn review_6_retry_preserves_the_caller_commit() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    commit_fixture_file(root, "caller.rs")?;
+    let committed = git_revision(root, "HEAD")?;
+    let args = [
+        "commit-tree",
+        "HEAD^{tree}",
+        "-p",
+        "HEAD",
+        "-m",
+        "descendant",
+    ];
+    let descendant = GIT.output(root, args);
+    require_success(&descendant, "create descendant")?;
+    let tip = String::from_utf8(descendant.stdout)?;
+    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "diff-tree")?;
+    call.wait_until_paused()?;
+    assert_eq!(bash_fingerprint(root)?["head"], committed);
+    GIT.run_without_hooks(root, ["update-ref", "HEAD", tip.trim()]);
+    require_success(&call.continue_and_wait()?, "commit before HEAD moves")?;
+    require_success(&run_post_tool_use(root, &payload)?, "next Bash call")?;
+    assert_single_widen(root, "caller.rs")
+}
+
+#[test]
+fn review_7_foreign_paths_with_a_local_reporting_reservation() -> TestResult {
+    assert_clean_bash_move(BashMove::FastForward, BashHolder::Both)?;
+    assert_clean_bash_move(BashMove::Pull, BashHolder::Both)?;
+    assert_clean_bash_move(BashMove::Rebase, BashHolder::Both)
+}
+
+#[test]
+fn bash_custom_reflog_message_does_not_claim() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("custom.rs"), "custom")?;
+    GIT.run_without_hooks(root, ["add", "custom.rs"]);
+    let args = ["-c", "core.hooksPath=/dev/null", "commit", "-qm", "custom"];
+    let output = GIT.output_with_environment(root, &args, "GIT_REFLOG_ACTION", "custom");
+    require_success(&output, "custom commit")?;
+    assert_unchanged_bash_ledger(root, &payload)
 }

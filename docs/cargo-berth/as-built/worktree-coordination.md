@@ -272,19 +272,39 @@ Only new paths, removed paths and paths with changed content enter drift.
 A successful `check` marks the authorized paths for Claude edits, Codex patches and Codex shell writes.
 The next comparison refreshes those paths and excludes them from the Bash changes.
 The hook saves the new fingerprint even when drift blocks the write.
-When HEAD moves, the hook reads the worktree HEAD reflog once.
-It follows the entries from the current HEAD to the saved HEAD.
+The hook saves the HEAD reflog inode, byte count and prefix hash with each fingerprint.
+It checks the complete interval after that position, even when HEAD returns to an earlier commit.
 It counts only entries that start with `commit:`, `commit (amend):` or `commit (initial):`.
-It checks each such commit's own paths and the changed paths that remain dirty.
-A missing or incomplete reflog gives no commit evidence.
+It compares each amend with the commit it replaces and checks each reachable commit against integration history.
+A missing, expired, replaced or broken log gives no commit claim when the hook cannot verify the saved boundary and chain.
+The hook skips custom messages outside the three prefixes and still checks dirty edits.
 A pull, rebase, switch, reset or merge alone gives no commit evidence.
+
+With Git hooks on, neither hook widens the reservation for a caller's `cherry-pick:` entry.
+With Git hooks off, the Bash hook also misses the cherry-picked change.
+With Git hooks on, neither hook widens the reservation for a caller's `revert:` entry.
+With Git hooks off, the Bash hook also misses the reverted change.
+With Git hooks off, the Bash hook misses a conflict resolution that `git commit` records as `commit (merge):`.
+
+| Bash tests in `tests/hooks.rs` | Cases |
+|---|---|
+| Review 1–3 | `review_1_head_advances_while_first_touch_waits_for_the_lock`, `review_2_message_only_amend_after_fast_forward`, `review_3_two_commits_after_target_advances` |
+| Review 4–6 | `review_4_repeated_head_does_not_hide_caller_commit`, `review_5_unborn_head_becomes_valid_before_first_touch`, `review_6_retry_preserves_the_caller_commit` |
+| Fast-forward | `bash_external_fast_forward_empty`, `bash_external_fast_forward_own`, `bash_external_fast_forward_foreign` |
+| Pull | `bash_pull_empty`, `bash_pull_own`, `bash_pull_foreign` |
+| Rebase | `bash_rebase_empty`, `bash_rebase_own`, `bash_rebase_foreign` |
+| Commit and first touch | `bash_commit_with_hooks_widens_once`, `bash_commit_without_hooks_widens_once`, `bash_rechecks_head_before_first_touch` |
+| Other moves | `bash_divergent_switch_and_backward_reset_do_not_widen`, `bash_head_move_widens_only_the_dirty_edit`, `bash_merge_commit_with_hooks_widens_once` |
+| Known gaps | `bash_known_gap_both_head_reads_before_update_ref_claim_incoming_file`, `bash_known_gap_cherry_pick_with_hooks_does_not_widen`, `bash_known_gap_cherry_pick_without_hooks_does_not_widen` |
+| Known gaps | `bash_known_gap_revert_with_hooks_does_not_widen`, `bash_known_gap_revert_without_hooks_does_not_widen`, `bash_known_gap_merge_commit_without_hooks_does_not_widen` |
 
 The reflog cannot identify the process that made a commit.
 Another process can commit in this worktree with hooks off between two Bash calls.
 The hook can attribute that commit to the caller.
 
 The engine reads HEAD again under the ledger lock before first touch or widening.
-If HEAD changed, the engine repeats the observation and keeps only original candidates that remain dirty.
+A failed read prevents acquisition. An unborn branch must still lack a tip.
+If HEAD changes, the engine retries with the original dirty paths that remain dirty and the original commits that remain reachable.
 If HEAD changes again during the retry, the engine skips the claim.
 A checkout mover can run `read-tree -m -u` before `update-ref`.
 If both HEAD reads occur between these commands, the engine can claim the incoming files.

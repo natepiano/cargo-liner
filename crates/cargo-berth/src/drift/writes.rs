@@ -55,6 +55,7 @@ impl CommittedWriteSelection {
         snapshot: &RepositorySnapshot,
         history: &FullPhaseHistoryObservation,
         paths: &[ReservationScopePath],
+        bash: Option<&HashMap<GitObjectId, Vec<ReservationScopePath>>>,
     ) -> Result<Self, DriftFingerprintError> {
         let FullPhaseHistoryObservation::Anchored {
             target,
@@ -91,8 +92,17 @@ impl CommittedWriteSelection {
         let output = git_output::completed_git_output(invocation)?;
         // Dense combined merge diffs name only paths changed relative to every parent:
         // the resolution is the unit's write, while a path copied from a parent is not.
-        let commits = git_output::parse_incursion_path_log(&output.output.stdout)
+        let mut commits = git_output::parse_incursion_path_log(&output.output.stdout)
             .map_err(|error| error.output_at(&output.source))?;
+        if let Some(evidence) = bash {
+            for commit in &mut commits {
+                commit.paths.retain(|path| {
+                    evidence
+                        .get(&commit.commit)
+                        .is_some_and(|paths| paths.contains(path))
+                });
+            }
+        }
         if no_new_target_history {
             return Ok(Self::writes_from_first_parent_intervals(
                 ancestry,

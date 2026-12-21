@@ -50,10 +50,11 @@ use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
 use crate::git;
+use crate::git::BashHeadFailure;
+use crate::git::ReferenceLookup;
 use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
-use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger;
@@ -104,7 +105,7 @@ enum PreparedDriftExecution {
 }
 
 struct ObservedDriftExecution {
-    bash_head:                   Option<GitObjectId>,
+    bash_head:                   Option<ReferenceLookup>,
     initial_reservations:        RetainedReservationSet,
     initial_subjects:            ResolvedDriftSubjects,
     cache_path:                  Option<PathBuf>,
@@ -115,7 +116,7 @@ struct ObservedDriftExecution {
 }
 
 enum DriftTransactionRejection {
-    BashHeadChanged,
+    BashHead(BashHeadFailure),
     CoordinationIdentity(CoordinationIdentityValidationError),
     Replay(ReservationReplayError),
     Selection(DriftSelectionError),
@@ -124,7 +125,9 @@ enum DriftTransactionRejection {
 impl From<DriftTransactionRejection> for DriftExecutionError {
     fn from(rejection: DriftTransactionRejection) -> Self {
         match rejection {
-            DriftTransactionRejection::BashHeadChanged => Self::Claim(ClaimError::BashHeadChanged),
+            DriftTransactionRejection::BashHead(reason) => {
+                Self::Claim(ClaimError::BashHead(reason))
+            },
             DriftTransactionRejection::CoordinationIdentity(error) => error.into(),
             DriftTransactionRejection::Replay(error) => Self::Replay(error),
             DriftTransactionRejection::Selection(error) => Self::Selection(error),
@@ -133,7 +136,7 @@ impl From<DriftTransactionRejection> for DriftExecutionError {
 }
 
 struct DriftMutationContext<'observation> {
-    bash_head:                            Option<&'observation GitObjectId>,
+    bash_head:                            Option<&'observation ReferenceLookup>,
     request:                              DriftRequest,
     ledger:                               &'observation Ledger,
     worktree_context:                     &'observation WorktreeContext,
@@ -171,7 +174,7 @@ fn execute_with_observation(
     let candidates = bash
         .as_ref()
         .filter(|_| retry)
-        .map(|changes| changes.changed.clone());
+        .map(|changes| (changes.changed.clone(), changes.commits.clone()));
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
@@ -235,19 +238,23 @@ fn execute_with_observation(
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path),
-        Err(DriftExecutionError::Claim(ClaimError::BashHeadChanged)) => {
-            // Repeat preparation outside the lock. Never reuse the old phase or commit evidence.
-            if let Some(mut changed) = candidates
+        Err(DriftExecutionError::Claim(ClaimError::BashHead(reason))) => {
+            if matches!(reason, git::BashHeadFailure::Unreadable) {
+                return check_bash(recovery_command_line);
+            }
+            // Repeat preparation outside the lock. Revalidate the original commits against the new
+            // tip.
+            if let Some((mut changed, commits)) = candidates
                 && let Ok(fresh) = git::RepositorySnapshot::discover(&invocation_directory)
                 && let Ok(head) = fresh.head_object_id()
                 && let Some(current) = observation::bash_fingerprint(&fresh)
             {
                 let dirty = current.modified_paths();
                 changed.retain(|path| dirty.contains(path));
-                if !changed.is_empty() {
+                if !changed.is_empty() || !commits.is_empty() {
                     let changes = BashChanges {
-                        head: Some(head.clone()),
-                        commits: Vec::new(),
+                        head: ReferenceLookup::Present(head.clone()),
+                        commits,
                         changed,
                         current,
                     };
@@ -466,7 +473,7 @@ fn prepare_drift_execution(
     let cache_path =
         fingerprint::fingerprint_cache_path(worktree_context.common_git_directory(), worktree_id);
     let direct = bash.is_none();
-    let bash_head = bash.as_ref().and_then(|changes| changes.head.clone());
+    let bash_head = bash.as_ref().map(|changes| changes.head.clone());
     let observation = match bash {
         Some(changes) => changes.into_observation(
             repository,
@@ -802,7 +809,7 @@ fn prepare_worktree_comparison(
 
 fn claim_post_write_paths(
     observation: &FingerprintObservation,
-    bash_head: Option<GitObjectId>,
+    bash_head: Option<ReferenceLookup>,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<PostWritePathAttribution, DriftExecutionError> {
@@ -944,20 +951,16 @@ fn transact_classification(
     let journal_mutation_actor = context
         .resolved_edit_authorization
         .journal_mutation_actor_for(actor_run);
-    let outcome = context.ledger.transact_reconciliation(
+    let outcome = context.ledger.transact_guarded_reconciliation(
         journal_mutation_actor.worktree_id,
         journal_mutation_actor.coordination_run_id,
+        || {
+            context
+                .bash_head
+                .and_then(|head| head.failure(context.worktree_context.repository_root()))
+                .map(DriftTransactionRejection::BashHead)
+        },
         |state| {
-            if let Some(head) = context.bash_head
-                && git::head_object_id(context.worktree_context.repository_root())
-                    .ok()
-                    .as_ref()
-                    != Some(head)
-            {
-                return ReconciliationValidation::Reject(
-                    DriftTransactionRejection::BashHeadChanged,
-                );
-            }
             let reservations = match state.reservations() {
                 Ok(reservations) => reservations
                     .clone()
@@ -1038,6 +1041,7 @@ fn transact_classification(
             }
         },
         |report, _, failures| Ok::<_, Infallible>((report, failures.head_maintenance.clone())),
+        |output, _, _| Ok(output),
     );
     finish_classification(outcome)
 }

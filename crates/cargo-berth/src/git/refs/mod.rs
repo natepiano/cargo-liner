@@ -154,6 +154,37 @@ pub(crate) enum ReferenceLookup {
     Missing,
 }
 
+#[derive(Debug)]
+pub(crate) enum BashHeadFailure {
+    Changed,
+    Unreadable,
+}
+
+impl ReferenceLookup {
+    pub(crate) fn bash(repository: &super::RepositorySnapshot) -> Option<Self> {
+        if let Ok(id) = repository.head_object_id() {
+            return Some(Self::Present(id.clone()));
+        }
+        let HeadAttachment::Branch { full_ref } = repository.head_attachment().ok()? else {
+            return None;
+        };
+        let lookup = reference_lookup(repository.repository_root(), full_ref.as_str()).ok()?;
+        (lookup == Self::Missing).then_some(lookup)
+    }
+
+    pub(crate) fn failure(&self, root: &Path) -> Option<BashHeadFailure> {
+        let current = match self {
+            Self::Present(_) => head_object_id(root).ok().map(Self::Present),
+            Self::Missing => super::RepositorySnapshot::discover(root)
+                .ok()
+                .and_then(|repository| Self::bash(&repository)),
+        };
+        current.map_or(Some(BashHeadFailure::Unreadable), |head| {
+            (head != *self).then_some(BashHeadFailure::Changed)
+        })
+    }
+}
+
 /// Resolve a full reference while preserving Git failures separately from a missing reference.
 pub(crate) fn reference_lookup(
     repository_root: &Path,

@@ -47,9 +47,10 @@ use crate::edge::CycleFreeOrderingOperation;
 use crate::edge::OrderingCycle;
 use crate::edge::OrderingDeclarationError;
 use crate::git;
+use crate::git::BashHeadFailure;
+use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
-use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
@@ -754,7 +755,7 @@ pub(in crate::verb) enum FirstTouchObservation {
 }
 
 struct FirstTouchValidationContext {
-    bash_head:             Option<GitObjectId>,
+    bash_head:             Option<ReferenceLookup>,
     repository:            Arc<RepositorySnapshot>,
     run_validation:        ClaimRunValidation,
     edit_identity:         FirstTouchEditIdentity,
@@ -783,7 +784,7 @@ struct FirstTouchReservationReuseContext<'ledger> {
 }
 
 enum FirstTouchClaimRejection {
-    BashHeadChanged,
+    BashHead(BashHeadFailure),
     FullReconciliationRequired,
     Blocked {
         scopes:    ReservationScopeSet,
@@ -1034,7 +1035,7 @@ fn normalized_claim_scopes(
 
 /// Whether first touch starts an operation or continues check's immutable object evidence.
 enum FirstTouchRepositoryObservation<'check> {
-    NewOperation(Option<GitObjectId>),
+    NewOperation(Option<ReferenceLookup>),
     WithinCheck {
         repository:  &'check RepositorySnapshot,
         ledger:      &'check Ledger,
@@ -1103,7 +1104,7 @@ impl FirstTouchRepositoryObservation<'_> {
 
 /// Acquire, widen, or reuse the acting run's one first-touch reservation.
 pub(crate) fn acquire_first_touch(
-    bash_head: Option<GitObjectId>,
+    bash_head: Option<ReferenceLookup>,
     request: FirstTouchClaimRequest,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
@@ -1397,6 +1398,13 @@ fn transact_first_touch(
     let execution = ledger.transact_with_committed_action_and_consume_locked_outcome(
         validation_context.worktree_id,
         coordination_run_id,
+        || {
+            validation_context
+                .bash_head
+                .as_ref()
+                .and_then(|head| head.failure(worktree_context.repository_root()))
+                .map(FirstTouchClaimRejection::BashHead)
+        },
         |state| {
             let validation = validate_first_touch_transaction(
                 &state,
@@ -1541,8 +1549,8 @@ fn first_touch_execution_from_outcome(
                 session_mapping_publication,
             ))
         },
-        LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::BashHeadChanged) => {
-            Err(ClaimError::BashHeadChanged)
+        LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::BashHead(reason)) => {
+            Err(ClaimError::BashHead(reason))
         },
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::Blocked {
             scopes,
@@ -1920,12 +1928,9 @@ fn validate_first_touch_transaction(
     context: &FirstTouchValidationContext,
 ) -> CommittedActionValidation<FirstTouchClaimRejection, CommittedReservationAcquisition> {
     if let Some(head) = &context.bash_head
-        && git::head_object_id(context.worktree_context.repository_root())
-            .ok()
-            .as_ref()
-            != Some(head)
+        && let Some(reason) = head.failure(context.worktree_context.repository_root())
     {
-        return CommittedActionValidation::Reject(FirstTouchClaimRejection::BashHeadChanged);
+        return CommittedActionValidation::Reject(FirstTouchClaimRejection::BashHead(reason));
     }
     let reservations = match state.reservations() {
         Ok(reservations) => reservations,
@@ -3224,6 +3229,7 @@ fn acquire_named(
     let result = ledger.transact_with_committed_action_and_consume_locked_outcome(
         actor.worktree_id,
         actor.coordination_run_id,
+        || None,
         |state| match validate_named(&state, reservation_id, scopes.clone(), &context, intent) {
             Ok(validation) => validation,
             Err(rejection) => CommittedActionValidation::Reject(rejection),

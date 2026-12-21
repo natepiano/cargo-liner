@@ -27,6 +27,7 @@ use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::Reachability;
+use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::git::TrunkMergeIndex;
 use crate::ids::GitObjectId;
@@ -120,6 +121,7 @@ pub(super) struct CheapDeltaChanges {
 }
 
 pub(super) struct FullPhaseStartChanges {
+    bash:        Option<HashMap<GitObjectId, Vec<ReservationScopePath>>>,
     committed:   HashMap<ReservationId, FullReservationPhaseHistory>,
     authorship:  CommittedHistoryAuthorship,
     head_commit: HeadCommitOwnAttribution,
@@ -204,6 +206,7 @@ impl ObservedDriftChanges {
             snapshot,
             &changes.history,
             &paths,
+            changes.bash.as_ref(),
         )?
         else {
             return Ok(());
@@ -224,7 +227,10 @@ impl ObservedDriftChanges {
             }
         }
         if let HeadCommitOwnAttribution::Read(head) = &mut changes.head_commit {
-            head.0.retain(|path| head_paths.contains(path));
+            head.0.retain(|path| match &changes.bash {
+                Some(_) => by_phase_start.values().any(|paths| paths.contains(path)),
+                None => head_paths.contains(path),
+            });
         }
         Ok(())
     }
@@ -514,8 +520,8 @@ pub(super) fn observe(
 }
 
 pub(crate) struct BashChanges {
-    pub(crate) head:    Option<GitObjectId>,
-    pub(crate) commits: Vec<GitObjectId>,
+    pub(crate) head:    ReferenceLookup,
+    pub(crate) commits: Vec<(GitObjectId, Option<GitObjectId>)>,
     pub(crate) changed: Vec<ReservationScopePath>,
     pub(crate) current: WorkingTreeFingerprint,
 }
@@ -536,13 +542,26 @@ impl BashChanges {
             )?;
             let output =
                 git_output::completed_git_output(repository.bash_commit_diffs(&self.commits))?;
-            let paths: HashSet<_> =
-                git_output::parse_phase_committed_paths(&output.output.stdout, &self.commits)
-                    .map_err(|error| error.output_at(&output.source))?
-                    .into_values()
-                    .flatten()
-                    .collect();
+            let commits: Vec<_> = self.commits.into_iter().map(|(id, _)| id).collect();
+            let mut evidence =
+                git_output::parse_phase_committed_paths(&output.output.stdout, &commits)
+                    .map_err(|error| error.output_at(&output.source))?;
+            if let ReferenceLookup::Present(tip) = &self.head {
+                let reachable = git::reachability_to_target(repository, &commits, tip).map_err(
+                    DriftFingerprintError::query_at(
+                        "check Bash ancestry",
+                        repository.repository_root(),
+                    ),
+                )?;
+                for (id, state) in commits.iter().zip(reachable) {
+                    if state != Reachability::Ancestor {
+                        evidence.remove(id);
+                    }
+                }
+            }
+            let paths: HashSet<_> = evidence.values().flatten().cloned().collect();
             if let ObservedDriftChanges::Full(changes) = &mut observation.changes {
+                changes.bash = Some(evidence);
                 for history in changes.committed.values_mut() {
                     if let FullReservationPhaseHistory::Compared(files) = history {
                         files.0.retain(|path| paths.contains(path));
@@ -708,6 +727,7 @@ fn observe_full(
     Ok(FingerprintObservation {
         comparison,
         changes: ObservedDriftChanges::Full(FullPhaseStartChanges {
+            bash: None,
             committed,
             authorship: CommittedHistoryAuthorship::Unclassified,
             head_commit,

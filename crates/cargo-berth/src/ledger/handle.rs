@@ -1210,6 +1210,7 @@ impl Ledger {
         self.transact_with_committed_action_and_consume_locked_outcome(
             worktree_id,
             coordination_run_id,
+            || None,
             validate,
             commit_action,
             |outcome| outcome,
@@ -1227,6 +1228,7 @@ impl Ledger {
         &self,
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
+        locked_rejection: impl FnOnce() -> Option<Rejection>,
         mut validate: impl FnMut(
             ReplayedLedgerState<'_>,
         ) -> CommittedActionValidation<Rejection, CommittedAction>,
@@ -1248,6 +1250,8 @@ impl Ledger {
             })
             .map_err(LedgerTransactionError::from)
             .map_err(LedgerCommittedActionError::Transaction)?;
+        let validation =
+            locked_rejection().map_or(validation, PreparedCommittedActionValidation::Reject);
         self.conclude(transaction, |transaction| {
             let mut session_mapping_publication = SessionIdentityMappingPublication::Published;
             let (operations, action) = match validation {
@@ -1362,6 +1366,44 @@ impl Ledger {
         &self,
         worktree_id: WorktreeId,
         coordination_run_id: CoordinationRunId,
+        validate: impl FnMut(
+            ReplayedLedgerState<'_>,
+        ) -> ReconciliationValidation<Rejection, CommittedAction>,
+        commit_action: impl FnOnce(
+            CommittedAction,
+            &ReplayedLedgerState<'_>,
+            &RecoverableReconciliationAppendFailures,
+        ) -> Result<CommittedActionOutput, CommittedActionError>,
+        finish: impl FnOnce(
+            CommittedActionOutput,
+            &ReplayedLedgerState<'_>,
+            &RecoverableReconciliationAppendFailures,
+        ) -> Result<Output, CommittedActionError>,
+    ) -> Result<
+        LedgerReconciliationOutcome<Rejection, Output>,
+        LedgerCommittedActionError<CommittedActionError>,
+    > {
+        self.transact_guarded_reconciliation(
+            worktree_id,
+            coordination_run_id,
+            || None,
+            validate,
+            commit_action,
+            finish,
+        )
+    }
+
+    pub(crate) fn transact_guarded_reconciliation<
+        Rejection,
+        CommittedAction,
+        CommittedActionOutput,
+        CommittedActionError,
+        Output,
+    >(
+        &self,
+        worktree_id: WorktreeId,
+        coordination_run_id: CoordinationRunId,
+        locked_rejection: impl FnOnce() -> Option<Rejection>,
         mut validate: impl FnMut(
             ReplayedLedgerState<'_>,
         ) -> ReconciliationValidation<Rejection, CommittedAction>,
@@ -1403,6 +1445,8 @@ impl Ledger {
             )
             .map_err(LedgerTransactionError::from)
             .map_err(LedgerCommittedActionError::Transaction)?;
+        let validation =
+            locked_rejection().map_or(validation, PreparedReconciliationValidation::Reject);
         self.conclude_then(
             transaction,
             |transaction| match validation {
@@ -4015,6 +4059,7 @@ mod tests {
         let output = ledger.transact_with_committed_action_and_consume_locked_outcome(
             WorktreeId::new(),
             CoordinationRunId::new(),
+            || None,
             |_| CommittedActionValidation::<(), _>::AlreadySatisfied("selected reservation"),
             |selection| {
                 assert!(matches!(

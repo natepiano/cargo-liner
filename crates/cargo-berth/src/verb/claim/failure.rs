@@ -14,6 +14,7 @@ use crate::config::ConfigError;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingCycle;
+use crate::git::BashHeadFailure;
 use crate::git::GitError;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::ReservationId;
@@ -62,7 +63,7 @@ pub(super) enum ClaimRejection {
 
 #[derive(Debug)]
 pub(crate) enum ClaimError {
-    BashHeadChanged,
+    BashHead(BashHeadFailure),
     FullReconciliationRequired(PathBuf),
     CapacityRecovery(Box<ReconcileError>),
     InvalidTarget(TargetRefusal),
@@ -96,7 +97,7 @@ pub(crate) enum ClaimError {
 impl Display for ClaimError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BashHeadChanged => formatter.write_str("HEAD changed during the Bash claim"),
+            Self::BashHead(reason) => write!(formatter, "Bash HEAD validation failed ({reason:?})"),
             Self::FullReconciliationRequired(root) => {
                 write!(
                     formatter,

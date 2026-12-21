@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
 use std::io::ErrorKind;
+use std::io::Read;
 use std::io::Seek;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -18,6 +19,7 @@ use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::drift;
 use crate::drift::BashChanges;
+use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::git::WorktreeSettlement;
 use crate::ids::GitObjectId;
@@ -34,6 +36,7 @@ pub(super) enum Outcome {
 #[derive(Deserialize, Serialize)]
 struct Observation {
     head:   Option<GitObjectId>,
+    cursor: Option<(u64, usize, String)>,
     hooked: HashSet<ReservationScopePath>,
     files:  Files,
 }
@@ -83,9 +86,7 @@ impl Content {
         } else {
             return None;
         };
-        let blob = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
-            .ok()?
-            .to_string();
+        let blob = digest(&bytes)?;
         Some(Self::Present { key, blob })
     }
 
@@ -166,7 +167,24 @@ pub(super) fn observe() -> Outcome {
 fn compare(repository: &RepositorySnapshot) -> Option<Outcome> {
     let mut storage = Storage::open(repository, true)?;
     let saved = storage.read();
-    let head = repository.head_object_id().ok().cloned();
+    let observed = ReferenceLookup::bash(repository)?;
+    let head = match &observed {
+        ReferenceLookup::Present(id) => Some(id.clone()),
+        ReferenceLookup::Missing => None,
+    };
+    let mut log = Vec::new();
+    let cursor = File::open(
+        repository
+            .context()
+            .administrative_directory()
+            .join("logs/HEAD"),
+    )
+    .ok()
+    .and_then(|mut file| {
+        let inode = file.metadata().ok()?.ino();
+        file.read_to_end(&mut log).ok()?;
+        Some((inode, log.len(), digest(&log)?))
+    });
     let current = drift::bash_fingerprint(repository)?;
     let mut files = Files::new();
     let mut changed = Vec::new();
@@ -185,48 +203,56 @@ fn compare(repository: &RepositorySnapshot) -> Option<Outcome> {
     // Advance even if drift later refuses the write. The next caller must not inherit it.
     let next = Observation {
         head,
+        cursor,
         files,
         hooked: HashSet::new(),
     };
     storage.save(&next)?;
     let before = saved?;
-    let commits = if before.head == next.head {
+    let commits = bash_commits(&before, &next, &log).unwrap_or_default();
+    if before.head == next.head {
         changed.extend(
             before
                 .files
                 .into_keys()
                 .filter(|path| !next.files.contains_key(path) && !before.hooked.contains(path)),
         );
-        Vec::new()
-    } else {
-        bash_commits(repository, before.head.as_ref(), next.head.as_ref()).unwrap_or_default()
-    };
+    }
     if changed.is_empty() && commits.is_empty() {
         return Some(Outcome::Unchanged);
     }
     Some(Outcome::Changed(BashChanges {
-        head: next.head,
+        head: observed,
         commits,
         changed,
         current,
     }))
 }
 
-// Require a continuous chain. A missing or expired entry cannot prove a commit.
-fn bash_commits(
-    repository: &RepositorySnapshot,
-    before: Option<&GitObjectId>,
-    now: Option<&GitObjectId>,
-) -> Option<Vec<GitObjectId>> {
-    let mut expected = now?.to_string();
-    let start = before.map_or_else(|| "0".repeat(expected.len()), ToString::to_string);
-    let log = fs::read(
-        repository
-            .context()
-            .administrative_directory()
-            .join("logs/HEAD"),
+fn digest(bytes: &[u8]) -> Option<String> {
+    Some(
+        gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, bytes)
+            .ok()?
+            .to_string(),
     )
-    .ok()?;
+}
+
+// The saved prefix distinguishes repeated visits to the same HEAD.
+fn bash_commits(
+    before: &Observation,
+    now: &Observation,
+    log: &[u8],
+) -> Option<Vec<(GitObjectId, Option<GitObjectId>)>> {
+    let (inode, offset, hash) = before.cursor.as_ref()?;
+    if *inode != now.cursor.as_ref()?.0 || digest(log.get(..*offset)?)? != *hash {
+        return None;
+    }
+    let log = log.get(*offset..)?;
+    let mut expected = now.head.as_ref()?.to_string();
+    let start = before
+        .head
+        .as_ref()
+        .map_or_else(|| "0".repeat(expected.len()), ToString::to_string);
     let mut commits = Vec::new();
     for line in log
         .split(|byte| *byte == b'\n')
@@ -247,12 +273,14 @@ fn bash_commits(
             || message.starts_with(b"commit (amend):")
             || message.starts_with(b"commit (initial):")
         {
-            commits.push(expected.parse().ok()?);
-        }
-        if old == start {
-            return Some(commits);
+            let parent = if message.starts_with(b"commit (amend):") {
+                Some(old.parse().ok()?)
+            } else {
+                None
+            };
+            commits.push((expected.parse().ok()?, parent));
         }
         old.clone_into(&mut expected);
     }
-    None
+    (expected == start).then_some(commits)
 }

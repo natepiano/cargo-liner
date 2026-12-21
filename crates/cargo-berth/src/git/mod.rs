@@ -96,6 +96,7 @@ pub(crate) use reachability::reachability_to_target;
 pub(crate) use reachability::reachable_commits;
 pub(crate) use reachability::reservation_checkpoint_commits;
 pub(crate) use read::has_complete_history;
+pub(crate) use refs::BashHeadFailure;
 pub(crate) use refs::DeferredMaintenance;
 pub(crate) use refs::HeadAttachment;
 pub(crate) use refs::IntegrationProofRef;
