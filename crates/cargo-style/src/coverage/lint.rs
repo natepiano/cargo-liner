@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use serde::Deserialize;
+use serde::Serialize;
 use sha2::Digest as _;
 use sha2::Sha256;
 use toml::Table;
@@ -20,16 +21,16 @@ use crate::finding_source::SourceText;
 use crate::finding_source::TreeEntries;
 use crate::outside_reads;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum LintTool {
+pub(crate) enum LintTool {
     Clippy,
     Rustfmt,
     Mend,
 }
 
 impl LintTool {
-    pub(super) const fn name(self) -> &'static str {
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Clippy => "clippy",
             Self::Rustfmt => "rustfmt",
@@ -98,7 +99,7 @@ impl LintCoverage {
     }
 }
 
-pub(super) fn config_digest(
+pub(crate) fn config_digest(
     source: &mut FindingSource<'_>,
     tree: &TreeEntries,
     tool: LintTool,

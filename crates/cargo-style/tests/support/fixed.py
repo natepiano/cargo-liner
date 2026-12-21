@@ -74,8 +74,9 @@ def restore(root, name):
     resolved_root = root.resolve()
     links = []
     for relative, (kind, value) in data["files"].items():
-        path = root / relative
-        if not path.resolve().is_relative_to(resolved_root) or ".." in Path(relative).parts:
+        entry = Path(relative)
+        path = root / entry
+        if ".." in entry.parts or not path.resolve().is_relative_to(resolved_root):
             raise ValueError(relative)
         match kind:
             case "directory":

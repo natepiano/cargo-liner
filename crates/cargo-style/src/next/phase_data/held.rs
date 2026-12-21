@@ -9,13 +9,13 @@ use serde::Serialize;
 use super::PhaseDataFailure;
 use super::rule_texts::PinnedRuleText;
 use crate::finding_source::FindingSource;
+use crate::footprint;
 use crate::ledger_read::held::HeldRow;
 use crate::ledger_read::held::HeldState;
 use crate::ledger_read::held::RenameDisposition;
 use crate::queue::reply::Ticket;
 use crate::queue::reply::TicketWork;
 use crate::sites;
-use crate::tip_view;
 
 /// A held finding with the fields that the phase text reads.
 #[derive(Serialize)]
@@ -153,7 +153,7 @@ pub(super) fn ticket_waived<'a>(
             let cell = if manifest_rules.contains(row.rule.as_str()) {
                 directories
                     .iter()
-                    .find(|directory| tip_view::under(&row.path, directory))
+                    .find(|directory| footprint::under(&row.path, directory))
                     .map_or(".", String::as_str)
             } else {
                 row.path.as_str()

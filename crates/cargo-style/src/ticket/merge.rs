@@ -62,6 +62,7 @@ struct Release {
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     match action {
+        "build-change" => change_build(db, serde_json::from_str(input)?),
         "merge" => merge(db, serde_json::from_str(input)?),
         "share-checkpoint" => share(db, serde_json::from_str(input)?),
         "release-berth" => release(db, serde_json::from_str(input)?),
@@ -133,15 +134,7 @@ fn merge(db: &Connection, request: Merge) -> Result<Reply, WriteError> {
 fn record(db: &Connection, check: Check, now: &str) -> Result<(), WriteError> {
     let identity = check.identity.as_str();
     match check.outcome {
-        Outcome::Applied => {
-            db.execute(
-                "DELETE FROM main.rename_dispositions WHERE finding_id=?",
-                [identity],
-            )?;
-            db.execute("UPDATE main.held_findings SET state='built',person_read_by='',
-                built_at=CASE WHEN built_at='' THEN ?1 ELSE built_at END,updated_at=?1 WHERE finding_id=?2",
-                [now,identity])?;
-        },
+        Outcome::Applied => mark_built(db, identity, "", now)?,
         Outcome::Unchecked => (),
         outcome => {
             if let Outcome::Blocked(disposition) = outcome {
@@ -163,36 +156,55 @@ fn share(db: &Connection, mut ids: Vec<String>) -> Result<Reply, WriteError> {
         return Ok(Reply::Matching);
     };
     let members = serde_json::to_string(&ids)?;
-    let count:i64=db.query_row("SELECT count(*) FROM main.tickets t JOIN main.tickets first ON first.id=?1
-        WHERE t.id IN (SELECT value FROM json_each(?2)) AND t.kind='proposal' AND t.crate='.'
-        AND t.family IN ('names','values') AND t.family=first.family AND t.state IN ('checkpointed','merged')
-        AND t.base!='' AND t.branch!='' AND t.checkpoint!='' AND t.base=first.base AND t.branch=first.branch
-        AND t.checkpoint=first.checkpoint AND json_array_length(t.rules)=1 AND json_extract(t.rules,'$[0]')=json_extract(first.rules,'$[0]')",
-        [batch,&members], |r| r.get(0))?;
-    if usize::try_from(count) != Ok(ids.len()) {
-        return Err(Refused("workspace proof requires matching tickets".into()));
-    }
-    let (existing, matching): (i64, i64) = db.query_row(
-        "WITH members AS (SELECT value FROM json_each(?2))
-        SELECT count(*),count(*) FILTER (WHERE batch=?1 AND ticket IN members)
-        FROM main.bulk_workspace_tickets WHERE batch=?1 OR batch IN
-        (SELECT batch FROM main.bulk_workspace_tickets WHERE ticket IN members)",
-        [batch, &members],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if existing != 0 {
-        if existing == count && matching == count {
-            return Ok(Reply::Matching);
-        }
-        return Err(Refused(
-            "workspace ticket already belongs to another proof group".into(),
-        ));
+    if shared(
+        db,
+        batch,
+        &members,
+        ids.len(),
+        "workspace proof requires matching tickets",
+    )? {
+        return Ok(Reply::Matching);
     }
     db.execute(
         "INSERT INTO main.bulk_workspace_tickets(ticket,batch) SELECT value,? FROM json_each(?)",
         [batch, &members],
     )?;
     Ok(Reply::Applied)
+}
+
+pub(super) fn shared(
+    db: &Connection,
+    batch: &str,
+    members: &str,
+    size: usize,
+    invalid: &str,
+) -> Result<bool, WriteError> {
+    let count:i64=db.query_row("SELECT count(*) FROM main.tickets t JOIN main.tickets first ON first.id=?1
+        WHERE t.id IN (SELECT value FROM json_each(?2)) AND t.kind='proposal' AND t.crate='.'
+        AND t.family IN ('names','values') AND t.family=first.family AND t.state IN ('checkpointed','merged')
+        AND t.base!='' AND t.branch!='' AND t.checkpoint!='' AND t.base=first.base AND t.branch=first.branch
+        AND t.checkpoint=first.checkpoint AND json_array_length(t.rules)=1 AND json_extract(t.rules,'$[0]')=json_extract(first.rules,'$[0]')",
+        [batch,members], |r| r.get(0))?;
+    if usize::try_from(count) != Ok(size) {
+        return Err(Refused(invalid.into()));
+    }
+    let (existing, matching): (i64, i64) = db.query_row(
+        "WITH members AS (SELECT value FROM json_each(?2))
+        SELECT count(*),count(*) FILTER (WHERE batch=?1 AND ticket IN members)
+        FROM main.bulk_workspace_tickets WHERE batch=?1 OR batch IN
+        (SELECT batch FROM main.bulk_workspace_tickets WHERE ticket IN members)",
+        [batch, members],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if existing != 0 {
+        if existing == count && matching == count {
+            return Ok(true);
+        }
+        return Err(Refused(
+            "workspace ticket already belongs to another proof group".into(),
+        ));
+    }
+    Ok(false)
 }
 
 fn release(db: &Connection, request: Release) -> Result<Reply, WriteError> {
@@ -210,4 +222,108 @@ fn release(db: &Connection, request: Release) -> Result<Reply, WriteError> {
         [request.id],
     )?;
     Ok(Reply::Applied)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildChange {
+    revision:    i64,
+    recorded_at: String,
+    effect:      BuildEffect,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum BuildEffect {
+    Recheck(Vec<Check>),
+    Block {
+        identity:    String,
+        disposition: Disposition,
+    },
+    Gate {
+        ticket:   String,
+        refusals: Vec<(String, String)>,
+    },
+    Built {
+        identity: String,
+        person:   String,
+    },
+    Unbuilt {
+        identities: Vec<String>,
+        person:     String,
+    },
+    Refile {
+        identity: String,
+        person:   Reading,
+    },
+    Confirm {
+        identity: String,
+        person:   String,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reading {
+    Preserve,
+    By(String),
+}
+
+fn change_build(db: &Connection, request: BuildChange) -> Result<Reply, WriteError> {
+    publication::check_revision(db, request.revision)?;
+    let now = &request.recorded_at;
+    match request.effect {
+        BuildEffect::Recheck(checks) => {
+            for check in checks {
+                record(db, check, now)?;
+            }
+        },
+        BuildEffect::Block {
+            identity,
+            disposition,
+        } => edits::save_disposition(db, &identity, &disposition)?,
+        BuildEffect::Gate { ticket, refusals } => {
+            let ids: Vec<_> = refusals.iter().map(|(id, _)| id).collect();
+            db.execute("DELETE FROM main.rename_gate_refusals WHERE ticket=? AND finding_id NOT IN (SELECT value FROM json_each(?))", [&ticket,&serde_json::to_string(&ids)?])?;
+            for (id, reason) in refusals {
+                db.execute("INSERT INTO main.rename_gate_refusals VALUES (?,?,?) ON CONFLICT(ticket,finding_id)
+                    DO UPDATE SET reason=excluded.reason WHERE reason!=excluded.reason", [&ticket,&id,&reason])?;
+            }
+        },
+        BuildEffect::Built { identity, person } => mark_built(db, &identity, &person, now)?,
+        BuildEffect::Unbuilt { identities, person } => {
+            for id in identities {
+                db.execute("UPDATE main.held_findings SET build_ticket='',person_read_by=?,updated_at=? WHERE finding_id=?", [&person,now,&id])?;
+            }
+        },
+        BuildEffect::Refile { identity, person } => {
+            db.execute("UPDATE main.held_findings SET state='filed',build_ticket='',built_at='',updated_at=? WHERE finding_id=?", [now,&identity])?;
+            if let Reading::By(by) = person {
+                db.execute(
+                    "UPDATE main.held_findings SET person_read_by=? WHERE finding_id=?",
+                    [by, identity],
+                )?;
+            }
+        },
+        BuildEffect::Confirm { identity, person } => {
+            db.execute(
+                "UPDATE main.held_findings SET person_read_by=?,updated_at=? WHERE finding_id=?",
+                [&person, now, &identity],
+            )?;
+        },
+    }
+    Ok(Reply::Applied)
+}
+
+fn mark_built(db: &Connection, id: &str, person: &str, now: &str) -> Result<(), WriteError> {
+    db.execute(
+        "DELETE FROM main.rename_dispositions WHERE finding_id=?",
+        [id],
+    )?;
+    db.execute(
+        "UPDATE main.held_findings SET state='built',person_read_by=?,
+        built_at=CASE WHEN built_at='' THEN ? ELSE built_at END,updated_at=? WHERE finding_id=?",
+        [person, now, now, id],
+    )?;
+    Ok(())
 }

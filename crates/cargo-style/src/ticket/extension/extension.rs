@@ -2,18 +2,59 @@
 
 #[path = "../assignment.rs"]
 mod assignment;
+mod berth;
+mod build_inputs;
+#[path = "../build_marks.rs"]
+mod build_marks;
+mod candidates;
+#[path = "../../coverage/refill.rs"]
+mod cells;
+mod checkpoint;
+mod coverage;
 #[path = "../create.rs"]
 mod create;
+mod decisions;
 #[path = "../edits.rs"]
 mod edits;
-#[path = "../merge.rs"]
-mod merge;
+#[path = "../../facts/python_json.rs"]
+mod facts;
+mod findings;
+#[path = "../fold.rs"]
+mod fold;
+#[path = "../../footprint/refill.rs"]
+mod footprints;
+mod handoff;
+#[path = "../held.rs"]
+mod held;
+mod history;
+mod judgment;
+#[path = "../listing.rs"]
+mod listing;
 #[path = "../maintenance.rs"]
 mod maintenance;
+#[path = "../merge.rs"]
+mod merge;
+#[path = "../../footprint/paths.rs"]
+mod paths;
+#[path = "../../ledger_read/peers.rs"]
+mod peers;
+mod pins;
+mod pipeline;
 #[path = "../publication.rs"]
 mod publication;
+mod record;
+#[path = "../../fact_store/refill.rs"]
+mod refill;
+mod reservation;
+mod schema;
+mod staff;
+mod status;
 #[path = "../store.rs"]
 mod store;
+mod sync;
+#[path = "../unfold.rs"]
+mod unfold;
+mod withdrawal;
 
 use std::ffi::c_char;
 use std::ffi::c_int;
@@ -24,6 +65,7 @@ use rusqlite::Error;
 use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
+use store::WriteError;
 
 /// SQLite calls this entry point when the adapter loads the extension.
 ///
@@ -52,6 +94,18 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let request: String = context.get(1)?;
     // SAFETY: The callback owns the connection reference until it returns to SQLite.
     let connection = unsafe { context.get_connection()? };
+    if action.starts_with("decide-") {
+        let answer = match decisions::decide(&connection, &action, &request) {
+            Ok(result) => serde_json::json!({"result": result}),
+            Err(WriteError::Refused(reason)) => serde_json::json!({"refused": reason}),
+            Err(error) => return Err(sql_error(error)),
+        };
+        return Ok(answer.to_string());
+    }
+    if action.starts_with("lookup-") {
+        let result = refill::read(&connection, &action, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
+    }
     // SAFETY: The reference is live. The database name is a static C string.
     let state = unsafe { ffi::sqlite3_txn_state(connection.handle(), c"main".as_ptr()) };
     if state != ffi::SQLITE_TXN_WRITE || connection.is_autocommit() {
@@ -59,7 +113,35 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
             "ticket writes require a write transaction".into(),
         ));
     }
-    let reply = store::write(&connection, &action, &request)
-        .map_err(|error| Error::UserFunctionError(Box::new(error)))?;
+    if action.starts_with("save-") {
+        let result = refill::write(&connection, &action, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
+    }
+    if action == "drop-candidates" {
+        let [idea]: [String; 1] = serde_json::from_str(&request)
+            .map_err(|error| Error::UserFunctionError(Box::new(error)))?;
+        let count = connection.execute("DELETE FROM rule_candidates WHERE idea=?", [idea])?;
+        return Ok(serde_json::json!({"status":"removed","count":count}).to_string());
+    }
+    let reply = match action.as_str() {
+        name if name.starts_with("berth-") => berth::write(&connection, name, &request),
+        "schema" => schema::open(&connection),
+        "tip-done" | "split" => status::write(&connection, &action, &request),
+        "set-tip" | "wait-sync" | "clear-sync" | "ack-sync" => {
+            sync::write(&connection, &action, &request)
+        },
+        "migrate-staff" => staff::migrate(&connection, &request),
+        "candidate" | "listed-sites" | "lint" => candidates::write(&connection, &action, &request),
+        "generation" | "record" | "correct" => judgment::write(&connection, &action, &request),
+        _ => store::write(&connection, &action, &request),
+    }
+    .map_err(sql_error)?;
     serde_json::to_string(&reply).map_err(|error| Error::UserFunctionError(Box::new(error)))
+}
+
+fn sql_error(error: WriteError) -> Error {
+    match error {
+        WriteError::Database(source) => source,
+        other => Error::UserFunctionError(Box::new(other)),
+    }
 }

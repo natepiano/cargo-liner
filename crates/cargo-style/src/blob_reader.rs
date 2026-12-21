@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::env;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 
 use gix::Blob;
 use gix::ObjectId;
@@ -15,6 +16,7 @@ use gix::odb::pack::index;
 use gix::odb::pack::multi_index;
 use gix::odb::store::structure::IndexState;
 use gix::odb::store::structure::Record;
+use gix::traverse::tree::Recorder;
 use rayon::prelude::*;
 
 use crate::cache_constants::PARSE_COUNT_ENV;
@@ -34,14 +36,14 @@ use crate::stage_times::during;
 use crate::tree_inventory::TreeInventory;
 
 /// One repository, shared by the reader threads.
-pub(crate) struct BlobReader<'a> {
-    path:         &'a Path,
+pub(crate) struct BlobReader {
+    path:         PathBuf,
     repository:   ThreadSafeRepository,
     replacements: ReplacementRefs,
 }
 
-impl<'a> BlobReader<'a> {
-    pub(crate) fn open(path: &'a Path) -> Result<Self, ReaderError> {
+impl BlobReader {
+    pub(crate) fn open(path: &Path) -> Result<Self, ReaderError> {
         let (repository, replacements) = during!(Stage::Git, || {
             let repository = gix::open(path).map_err(|source| ReaderError::Open {
                 path: path.to_owned(),
@@ -51,10 +53,32 @@ impl<'a> BlobReader<'a> {
             Ok::<_, ReaderError>((repository.into_sync(), replacements))
         })?;
         Ok(Self {
-            path,
+            path: path.to_owned(),
             repository,
             replacements,
         })
+    }
+
+    // A single build proof needs one blob. Check all path encodings as raw_file does.
+    pub(crate) fn checkpoint_blob(&self, commit: &str, path: &str) -> Option<Vec<u8>> {
+        if !self.has_stable_objects() || commit.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return None;
+        }
+        let repo = self.repository.to_thread_local();
+        let id = ObjectId::from_hex(commit.as_bytes()).ok()?;
+        if id.kind() != repo.object_hash() {
+            return None;
+        }
+        let tree = repo.find_commit(id).ok()?.tree().ok()?;
+        let mut recorder = Recorder::default();
+        tree.traverse().breadthfirst(&mut recorder).ok()?;
+        let mut blob = None;
+        for entry in recorder.records {
+            if std::str::from_utf8(&entry.filepath).ok()? == path && entry.mode.is_blob() {
+                blob = Some(entry.oid);
+            }
+        }
+        Some(repo.find_blob(blob?).ok()?.detach().data)
     }
 
     /// Read each tree once, including directories, links, and submodules.
@@ -71,7 +95,7 @@ impl<'a> BlobReader<'a> {
     pub(crate) fn inventory(&self, commit: &str) -> Result<TreeInventory, ReaderError> {
         during!(Stage::Git, || {
             if self.replacements.can_change_tree() {
-                TreeInventory::read_git(self.path, commit)
+                TreeInventory::read_git(&self.path, commit)
             } else {
                 TreeInventory::read(&self.repository.to_thread_local(), commit)
             }
@@ -93,6 +117,19 @@ impl<'a> BlobReader<'a> {
     /// Whether object ids name their contents: no replacement ref can change a tree or blob.
     pub(crate) fn has_stable_objects(&self) -> bool { !self.replacements.can_change_tree() }
 
+    /// Git must resolve names, tags and replacement refs.
+    pub(crate) fn is_commit_id(&self, revision: &str) -> bool {
+        let Ok(id) = ObjectId::from_hex(revision.as_bytes()) else {
+            return false;
+        };
+        self.has_stable_objects()
+            && !revision.bytes().any(|byte| byte.is_ascii_uppercase())
+            && during!(Stage::Git, || {
+                let repo = self.repository.to_thread_local();
+                id.kind() == repo.object_hash() && repo.find_commit(id).is_ok()
+            })
+    }
+
     pub(crate) fn history_reader(&self) -> HistoryReader {
         HistoryReader::open(
             self.repository.to_thread_local(),
@@ -105,7 +142,7 @@ impl<'a> BlobReader<'a> {
         during!(Stage::Git, || {
             let (repository, id) = self.blob_lookup(blob)?;
             if self.replacements.can_change_blob(id) {
-                return Ok(git_blob(self.path, id)?
+                return Ok(git_blob(&self.path, id)?
                     .as_deref()
                     .map_or(BlobSource::Missing, unparsed_source));
             }
@@ -118,7 +155,7 @@ impl<'a> BlobReader<'a> {
         during!(Stage::Git, || {
             let (repository, id) = self.blob_lookup(blob)?;
             if self.replacements.can_change_blob(id) {
-                return git_blob(self.path, id);
+                return git_blob(&self.path, id);
             }
             Ok(read_blob_object(&repository, id)?.map(|blob| blob.detach().data))
         })

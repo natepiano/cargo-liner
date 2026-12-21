@@ -63,12 +63,22 @@ use crate::stage_times::Miss;
 use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
 use crate::tip_reads;
+use crate::tip_view;
 use crate::tip_view::RepositoryTip;
 use crate::tip_view::TipReading;
 use crate::tip_view::WorkspaceReadFailure;
 use crate::tokenizer;
 use crate::tokenizer::Token;
 use crate::tree_changes::TreeChanges;
+
+enum FollowWords {
+    Git,
+    Pending(String),
+    Indexed {
+        tip:   String,
+        paths: HashMap<String, Rc<Vec<String>>>,
+    },
+}
 
 struct ReadTree {
     id:    String,
@@ -79,7 +89,7 @@ struct ReadTree {
 /// Git reads shared by the finding proofs in one request.
 pub(crate) struct FindingSource<'a> {
     repo:          &'a Path,
-    blob_reader:   BlobReader<'a>,
+    blob_reader:   BlobReader,
     fact_cache:    FactCache,
     commits:       HashMap<String, CommitResolution>,
     trees:         RetainedReads<String, ReadTree>,
@@ -91,6 +101,7 @@ pub(crate) struct FindingSource<'a> {
     ancestors:     HashMap<(String, String), bool>,
     patches:       HashMap<(String, String, String), MyersPatch>,
     changes:       HashMap<(String, String), Rc<HashSet<String>>>,
+    follow_words:  FollowWords,
     names:         HashMap<(String, String, SearchFiles), NamingMatches>,
     /// Cell summaries to store after the ledger snapshot proves consistent.
     pending_cells: Vec<PendingCells>,
@@ -270,6 +281,12 @@ pub(crate) struct TreeEntry {
     pub(crate) kind:   EntryKind,
 }
 
+impl TreeEntry {
+    pub(crate) fn is_regular_file(&self) -> bool {
+        matches!(self.mode.as_str(), "100644" | "100755")
+    }
+}
+
 #[derive(PartialEq, Eq)]
 pub(crate) enum EntryKind {
     Blob,
@@ -299,6 +316,7 @@ impl<'a> FindingSource<'a> {
             ancestors: HashMap::new(),
             patches: HashMap::new(),
             changes: HashMap::new(),
+            follow_words: FollowWords::Git,
             names: HashMap::new(),
             pending_cells: Vec::new(),
             pending_code: HashMap::new(),
@@ -387,6 +405,9 @@ impl<'a> FindingSource<'a> {
         }
         let commit = match self.commits.entry(revision.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) if self.blob_reader.is_commit_id(revision) => {
+                entry.insert(CommitResolution::Resolved(revision.to_owned()))
+            },
             Entry::Vacant(entry) => {
                 let peel = format!("{revision}^{{commit}}");
                 let output = git(
@@ -454,6 +475,50 @@ impl<'a> FindingSource<'a> {
         .ok_or_else(missing_path)
     }
 
+    pub(crate) fn index_follow_tip(&mut self, tip: &str) {
+        self.follow_words = FollowWords::Pending(tip.to_owned());
+    }
+
+    // Read small ASCII trees once for all declaration names in a locked proof.
+    // Leave larger trees, unusual paths and missing objects to Git.
+    fn follow_words(&mut self, tip: &str) -> Option<HashMap<String, Rc<Vec<String>>>> {
+        if !self.blob_reader.is_commit_id(tip) {
+            return None;
+        }
+        let TreeBlobs::Listed(entries) = &self.read_tree(tip).ok()?.blobs else {
+            return None;
+        };
+        let entries = Rc::clone(entries);
+        let mut paths = HashMap::<String, Rc<Vec<String>>>::new();
+        let mut remaining = 256 * 1024_usize;
+        for (path, entry) in entries
+            .iter()
+            .filter(|(path, entry)| entry.is_regular_file() && tip_view::is_rust_path(path))
+        {
+            if path.contains('\r') {
+                return None;
+            }
+            let text = self.text(&entry.object).ok()?;
+            remaining = remaining.checked_sub(text.len())?;
+            if !text.is_ascii() || text.contains('\0') {
+                return None;
+            }
+            for word in text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| !word.is_empty())
+            {
+                if let Some(files) = paths.get_mut(word) {
+                    if files.last() != Some(path) {
+                        Rc::make_mut(files).push(path.clone());
+                    }
+                } else {
+                    let _ = paths.insert(word.to_owned(), Rc::new(vec![path.clone()]));
+                }
+            }
+        }
+        Some(paths)
+    }
+
     pub(crate) fn paths_naming(
         &mut self,
         commit: &str,
@@ -465,6 +530,24 @@ impl<'a> FindingSource<'a> {
             NamingSearch::Footprint(files) => files,
         };
         tip_reads::name(commit, name, files);
+        if matches!(search, NamingSearch::DeclarationProof)
+            && !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            if matches!(&self.follow_words,FollowWords::Pending(tip) if tip==commit) {
+                self.follow_words = self.follow_words(commit).map_or(FollowWords::Git, |paths| {
+                    FollowWords::Indexed {
+                        tip: commit.to_owned(),
+                        paths,
+                    }
+                });
+            }
+            if let FollowWords::Indexed { tip, paths } = &self.follow_words
+                && tip == commit
+            {
+                return Ok(paths.get(name).cloned().unwrap_or_default());
+            }
+        }
         let matches = match self
             .names
             .entry((commit.to_owned(), name.to_owned(), files))
@@ -472,6 +555,10 @@ impl<'a> FindingSource<'a> {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let mut arguments = vec!["-l", "-z", "-w", "-F", "-e", name, commit, "--", "*.rs"];
+                if matches!(search, NamingSearch::DeclarationProof) {
+                    // Git otherwise starts a worker per CPU for each declaration name.
+                    arguments.insert(0, "--threads=1");
+                }
                 if files == SearchFiles::RustAndMarkdown {
                     arguments.push("*.md");
                 }
@@ -656,6 +743,12 @@ impl<'a> FindingSource<'a> {
         })
     }
 
+    pub(crate) fn discard_follow_memo(&mut self, id: &str) {
+        if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
+            rows.discard(id);
+        }
+    }
+
     pub(crate) fn keep_follow_memo(&mut self, memo: MemoUpdate) {
         if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos
             && rows.keep(memo).is_err()
@@ -713,7 +806,7 @@ impl<'a> FindingSource<'a> {
     /// Store cell summaries after a consistent ledger read. Code identities survive a failed
     /// read because they depend only on the blobs.
     pub(crate) fn read_ledger<R, E: From<LedgerReadFailure>>(
-        &mut self,
+        mut self,
         ledger: &Path,
         mut read: impl FnMut(&mut Self, &Connection) -> Result<R, E>,
     ) -> Result<R, E> {
@@ -723,14 +816,15 @@ impl<'a> FindingSource<'a> {
                 if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
                     *rows = PendingMemos::default();
                 }
-                read(self, connection)
+                read(&mut self, connection)
             })
         });
         let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
         let store_history = result.is_ok() && self.can_memo_history();
         let store_cells = store_history && !self.pending_cells.is_empty();
-        let store_memos =
-            store_history && matches!(follow_memos, FollowMemoWrites::Collecting { .. });
+        let store_memos = store_history
+            && matches!(&follow_memos, FollowMemoWrites::Collecting { rows, .. }
+                if !rows.is_empty() || stage_times::during!(Stage::Cache, || self.fact_cache.has_old_answers()));
         if store_cells || store_memos || !self.pending_code.is_empty() {
             stage_times::during!(Stage::Cache, || {
                 let mut writer = self.blob_reader.writable_fact_cache();
@@ -749,10 +843,8 @@ impl<'a> FindingSource<'a> {
                 }
                 writer.store_code_identities(&std::mem::take(&mut self.pending_code));
                 writer.finish();
-                self.fact_cache = self.blob_reader.existing_fact_cache();
             });
         }
-        self.pending_cells.clear();
         result
     }
 
@@ -1611,7 +1703,7 @@ mod tests {
                  INSERT INTO schema_version VALUES (52);",
             )?;
 
-            let mut source = FindingSource::open(&repo)?;
+            let source = FindingSource::open(&repo)?;
             let identity = source.read_code_identity(&blob)?;
             assert!(matches!(identity, BlobCodeIdentity::Digest(_)));
             let result = source.read_ledger(&ledger, |source, connection| {

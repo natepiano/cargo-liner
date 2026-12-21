@@ -1,7 +1,17 @@
 //! Check independent ticket writes and writes in the caller's transaction.
 
+#[path = "support/bulk.rs"]
+mod bulk;
+#[path = "support/git_command.rs"]
+mod git_command;
 #[path = "support/process.rs"]
 mod process;
+#[path = "support/test_files.rs"]
+mod test_files;
+#[path = "support/yield_couplings.rs"]
+mod yield_couplings;
+#[path = "support/yield_decisions.rs"]
+mod yield_decisions;
 
 use std::path::Path;
 use std::process::Output;
@@ -148,7 +158,18 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
 fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
     let root = fixture_tempdir("ticket-host-");
     let database = root.path().join("ledger.sqlite");
-    Connection::open(&database)?.execute_batch(SCHEMA)?;
+    {
+        let ledger = Connection::open(&database)?;
+        ledger.execute_batch(SCHEMA)?;
+        ledger.execute_batch(
+            "CREATE TABLE rule_candidates(ticket,unit,path,line,idea,created_at,
+                PRIMARY KEY(ticket,path,line,idea));
+             CREATE TABLE listed_rules(rule,rule_blob,tip,PRIMARY KEY(rule,rule_blob,tip));
+             CREATE TABLE listed_sites(rule,rule_blob,tip,path,line,text,
+                PRIMARY KEY(rule,rule_blob,tip,path,line,text),
+                FOREIGN KEY(rule,rule_blob,tip) REFERENCES listed_rules ON DELETE CASCADE);",
+        )?;
+    }
     let mut build = FixtureCommand::new(env!("CARGO"));
     build
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -229,6 +250,13 @@ db.execute("SAVEPOINT add_ticket")
 assert write("add", draft)["status"] == "queued"
 assert write("add", draft)["status"] == "matching"
 assert db.execute("SELECT build_ticket FROM held_findings").fetchone() == ("1",)
+candidate = dict(ticket="1", unit="names", path="a.rs", line=1, idea="test", now="now")
+write("candidate", json.dumps(candidate))
+write("candidate", json.dumps(candidate))
+assert db.execute("SELECT idea FROM rule_candidates").fetchall() == [("test",)]
+listing = dict(tip="tip", pins=[["rule", "pin"]], sites=[["rule", "pin", "a.rs", 1, "text"]])
+write("listed-sites", json.dumps(listing))
+assert db.execute("SELECT text FROM listed_sites").fetchall() == [("text",)]
 other = sqlite3.connect(ledger, timeout=0)
 try:
     other.execute("BEGIN IMMEDIATE")
@@ -243,6 +271,8 @@ assert other.execute("SELECT value FROM ticket_counter").fetchone() == (1,)
 assert other.execute("SELECT revision FROM ledger_revision").fetchone() == (0,)
 assert other.execute("SELECT build_ticket FROM held_findings").fetchone() == ("",)
 for table in ("tickets", "ticket_proposals", "ticket_batch_owners", "rule_texts"):
+    assert not other.execute("SELECT * FROM " + table).fetchall(), table
+for table in ("rule_candidates", "listed_rules", "listed_sites"):
     assert not other.execute("SELECT * FROM " + table).fetchall(), table
 other.close()
 db.close()
@@ -427,7 +457,7 @@ fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
         (
             "other.md".into(),
             r#"["other"]"#.into(),
-            r#"{"other":"two"}"#.into(),
+            r#"{"other": "two"}"#.into(),
             r#"["d"]"#.into()
         )
     );
@@ -473,6 +503,8 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     db.execute_batch("INSERT INTO judgments VALUES('1','b.rs');")?;
     let request = edit(&json!({"action":"yield-path","path":"b.rs"}));
     successful(&call(&path, "yield-path", &request)?)?;
+    let remaining: String = db.query_row("SELECT finding_ids FROM tickets", [], |r| r.get(0))?;
+    assert_eq!(remaining, r#"["finding", "c", "d"]"#);
     let mut release = edit(
         &json!({"action":"refuse","entries":[{"identity":"c","reason":"first"},{"identity":"finding","reason":"second"}],
         "decision_rules":{"proposal.md":"rule","other.md":"other"}}),
@@ -810,5 +842,143 @@ fn ticket_maintenance_acquires_a_blocked_need_with_its_reservation() -> TestResu
         )?,
         1
     );
+    Ok(())
+}
+
+#[test]
+fn merged_recheck_preserves_unchecked_claims_and_replaces_gate_rows() -> TestResult<()> {
+    let root = fixture_tempdir("recheck-");
+    let path = root.path().join("db");
+    let db = Connection::open(&path)?;
+    db.execute_batch(SCHEMA)?;
+    db.execute_batch("CREATE TABLE rename_gate_refusals(ticket,finding_id,reason,PRIMARY KEY(ticket,finding_id));
+        CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
+        ALTER TABLE held_findings ADD COLUMN person_read_by TEXT DEFAULT 'reader';
+        ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
+        UPDATE held_findings SET build_ticket='1';
+        INSERT INTO held_findings(finding_id,state,build_ticket) VALUES('other','filed','1');")?;
+    let block =
+        json!({"kind":"blocked","name":"new","line":2,"text":"let new = 1;","reason":"conflict"});
+    let write = |effect: Value| -> TestResult<()> {
+        successful(&call(
+            &path,
+            "build-change",
+            &json!({"revision":0,"recorded_at":"now","effect":effect}),
+        )?)?;
+        Ok(())
+    };
+    write(json!({"block":{"identity":"finding","disposition":block}}))?;
+    for refusals in [
+        json!([["finding", "first"], ["other", "second"]]),
+        json!([["other", "changed"]]),
+    ] {
+        write(json!({"gate":{"ticket":"1","refusals":refusals}}))?;
+    }
+    let rows: String = db.query_row(
+        "SELECT group_concat(ticket||finding_id||reason) FROM rename_gate_refusals",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, "1otherchanged");
+    for (outcome, count) in [
+        (json!("unchecked"), 2),
+        (json!({"blocked":block}), 0),
+        (json!("not_applied"), 0),
+        (json!("applied"), 2),
+    ] {
+        db.execute("UPDATE held_findings SET build_ticket='1'", [])?;
+        write(
+            json!({"recheck":[{"identity":"finding","outcome":outcome},{"identity":"other","outcome":outcome}]}),
+        )?;
+        let claims: i64 = db.query_row(
+            "SELECT count(*) FROM held_findings WHERE build_ticket='1'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(claims, count);
+    }
+    let built:i64=db.query_row("SELECT count(*) FROM held_findings WHERE state='built' AND person_read_by='' AND built_at='now' AND NOT EXISTS(SELECT 1 FROM rename_dispositions)",[],|row|row.get(0))?;
+    assert_eq!(built, 2);
+    let empty = successful(&call(
+        &path,
+        "checkpoint",
+        &json!({"operation":"recheck_merged"}),
+    )?)?;
+    assert_eq!(empty["effect"]["recheck"], json!([]));
+    Ok(())
+}
+
+#[test]
+fn candidate_decisions_check_the_ticket_and_exact_idea() -> TestResult<()> {
+    let root = fixture_tempdir("candidate-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch("CREATE TABLE rule_candidates(ticket,unit,path,line,idea,created_at);
+        INSERT INTO rule_candidates VALUES('1','names','a',1,'idea',''),('1','names','b',2,'idea',''),('1','names','c',1,'idea.','');")?;
+    let request = |ticket: &str, file: &str, line: i64, idea: &str| json!({"operation":"candidates","decision":{"record_candidate":{"ticket":ticket,"path":file,"line":line,"idea":idea}}});
+    let valid = request("1", "./src//./lib.rs", 3, "idea\r\n");
+    for _ in 0..2 {
+        let answer = successful(&call(&path, "checkpoint", &valid)?)?;
+        assert_eq!(
+            answer["candidate"],
+            json!({"ticket":"1","unit":"names","path":"src/lib.rs","line":3,"idea":"idea\r\n"})
+        );
+    }
+    let invalid = "candidate requires a positive line and one line of text";
+    for (input, reason) in [
+        (request("1", "x", 0, "idea"), invalid),
+        (request("1", "x", 1, " \u{1f}"), invalid),
+        (request("1", "x", 1, "one\u{2028}two"), invalid),
+        (
+            request("1", "/x", 1, "idea"),
+            "path must be relative to the repository: /x",
+        ),
+        (
+            request("1", "x/../z", 1, "idea"),
+            "path must be relative to the repository: x/../z",
+        ),
+        (request("35001", "x", 1, "idea"), "unknown ticket 35001"),
+        (
+            json!({"operation":"candidates","decision":{"drop_candidates":{"idea":"isn't"}}}),
+            "no rule candidate has the idea \"isn't\"",
+        ),
+    ] {
+        let output = call(&path, "checkpoint", &input)?;
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8(output.stderr)?.trim(), reason);
+    }
+    let drop_request =
+        json!({"operation":"candidates","decision":{"drop_candidates":{"idea":"idea"}}});
+    assert_eq!(
+        successful(&call(&path, "checkpoint", &drop_request)?)?["count"],
+        2
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM rule_candidates", [], |row| row
+            .get::<_, i64>(0))?,
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn candidate_decisions_preserve_legacy_and_matching_listings() -> TestResult<()> {
+    let root = fixture_tempdir("candidate-cache-");
+    let path = root.path().join("db");
+    let db = Connection::open(&path)?;
+    db.execute_batch(
+        "CREATE TABLE listed_rules(rule,rule_blob,tip); CREATE TABLE refill_candidates(catalog);",
+    )?;
+    let mut current = json!({"commit":"tip","catalog":"rules","pins":[],"regex_tool":"tool"});
+    let read = |observation: &Value, previous: &Value| -> TestResult<Value> {
+        let request = json!({"operation":"candidates","decision":{"refresh_candidate_sites":{"checkout":".","current":observation,"previous":previous}}});
+        successful(&call(&path, "checkpoint", &request)?)
+    };
+    assert_eq!(read(&current, &Value::Null)?["status"], "empty");
+    current["pins"] = json!([["a", "blob"]]);
+    db.execute_batch("INSERT INTO listed_rules VALUES('a','blob','tip'); INSERT INTO refill_candidates VALUES('other')")?;
+    assert_eq!(read(&current, &Value::Null)?["status"], "legacy");
+    db.execute_batch("INSERT INTO refill_candidates VALUES('rules')")?;
+    assert_eq!(read(&current, &current)?["status"], "matching");
     Ok(())
 }

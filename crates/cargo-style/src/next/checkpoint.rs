@@ -14,6 +14,7 @@ use crate::error_chain;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
+use crate::footprint;
 use crate::footprint::TicketReservation;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::tickets::StoredTicket;
@@ -414,7 +415,7 @@ impl PipelineFootprint {
     }
 }
 
-fn overlap(
+pub(crate) fn overlap(
     waiting: &HashSet<String>,
     selected: &HashSet<String>,
     crates: &[String],
@@ -435,7 +436,7 @@ fn protected(files: &HashSet<String>, crates: &[String]) -> Result<HashSet<Strin
         .iter()
         .filter(|path| !WORKSPACE_BUILD_INPUTS.contains(&path.as_str()))
     {
-        let Some(member) = crates.iter().find(|member| tip_view::under(path, member)) else {
+        let Some(member) = crates.iter().find(|member| footprint::under(path, member)) else {
             if tip_view::is_rust_path(path) {
                 return Err(footprint_error(&format!("unknown crate for {path}")));
             }

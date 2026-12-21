@@ -197,7 +197,7 @@ fn render_cpu_pane_body(
 ) -> PaneFrameChrome {
     let mode = pane_render_ctx.color_mode;
     let inner = tui_pane::frame_inner(area);
-    let mut chrome = PaneFrameChrome {
+    let mut pane_frame_chrome = PaneFrameChrome {
         title: cpu_panel_title().to_string(),
         focused: pane.focus.is_focused(),
         ..PaneFrameChrome::default()
@@ -206,7 +206,7 @@ fn render_cpu_pane_body(
     if inner.height == 0 {
         pane.viewport.clear_surface();
         pane.clear_row_rects();
-        return chrome;
+        return pane_frame_chrome;
     }
 
     render_cpu_sample_phase(
@@ -215,10 +215,10 @@ fn render_cpu_pane_body(
         area,
         pane,
         &pane_render_ctx.config.current().cpu,
-        &mut chrome,
+        &mut pane_frame_chrome,
         mode,
     );
-    chrome
+    pane_frame_chrome
 }
 
 fn render_cpu_sample_phase(

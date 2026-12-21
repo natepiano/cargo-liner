@@ -59,6 +59,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
     match action {
         "withdraw-superseded" => withdraw(db, serde_json::from_str(input)?),
         "finding-need" => need(db, serde_json::from_str(input)?),
+        "handoff" => handoff(db, serde_json::from_str(input)?),
         _ => Err(Refused(format!("unknown maintenance action {action}"))),
     }
 }
@@ -183,5 +184,62 @@ fn need(db: &Connection, request: Need) -> Result<Reply, WriteError> {
         "INSERT INTO main.finding_needs VALUES (?,?,?)",
         [id, path, &request.recorded_at],
     )?;
+    Ok(Reply::Applied)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Handoff {
+    revision:    i64,
+    recorded_at: String,
+    change:      HandoffChange,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HandoffChange {
+    Add(String),
+    Send(String, String),
+    Reroute(String, String),
+    Merge(String, String),
+    BranchPoint(String),
+}
+
+fn handoff(db: &Connection, request: Handoff) -> Result<Reply, WriteError> {
+    publication::check_revision(db, request.revision)?;
+    let now = request.recorded_at;
+    let changed = match request.change {
+        HandoffChange::Add(checkpoint) => {
+            db.execute(
+                "INSERT INTO main.handoffs VALUES (?1,'pending','','',?2,?2)
+                 ON CONFLICT(checkpoint) DO NOTHING",
+                params![checkpoint, now],
+            )?;
+            return Ok(Reply::Applied);
+        },
+        HandoffChange::Send(checkpoint, to) => db.execute(
+            "UPDATE main.handoffs SET state='sent',sent_to=?1,updated_at=?2
+             WHERE checkpoint=?3 AND state='pending' AND ?1<>''",
+            params![to, now, checkpoint],
+        )?,
+        HandoffChange::Reroute(checkpoint, to) => db.execute(
+            "UPDATE main.handoffs SET sent_to=?1,updated_at=?2
+             WHERE checkpoint=?3 AND state='sent' AND ?1<>''",
+            params![to, now, checkpoint],
+        )?,
+        HandoffChange::Merge(checkpoint, commit) => db.execute(
+            "UPDATE main.handoffs SET state='merged',merge_commit=?1,updated_at=?2
+             WHERE checkpoint=?3 AND state IN ('pending','sent') AND ?1<>''",
+            params![commit, now, checkpoint],
+        )?,
+        HandoffChange::BranchPoint(branch) => db.execute(
+            "INSERT INTO main.reconciliation VALUES (1,?1)
+             ON CONFLICT(id) DO UPDATE SET branch_point=excluded.branch_point",
+            [branch],
+        )?,
+    };
+    if changed != 1 {
+        return Err(Refused("hand-off changed before the write".into()));
+    }
     Ok(Reply::Applied)
 }

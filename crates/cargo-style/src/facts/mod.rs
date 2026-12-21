@@ -1,9 +1,10 @@
 //! Read and render the facts of one Git blob.
 
+mod lines;
+mod python_json;
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::fmt::Write;
-use std::io;
 use std::rc::Rc;
 
 use gix::ObjectId;
@@ -11,11 +12,12 @@ use gix::ObjectId;
 use libc::LC_CTYPE;
 use serde::Serialize;
 use serde_json::Error;
-use serde_json::ser::Formatter;
 use sha2::Digest;
 use sha2::Sha256;
 
-use crate::constants::CARRIAGE_RETURN_LINE_FEED;
+pub(crate) use self::lines::line_count;
+pub(crate) use self::python_json::python_ascii_json;
+pub(crate) use self::python_json::spaced_python_json;
 use crate::constants::MODULE_SITES_FACT;
 use crate::declarations;
 use crate::declarations::DeclaredFile;
@@ -35,7 +37,6 @@ use crate::tokenizer;
 use crate::tokenizer::CommentSpan;
 use crate::tokenizer::Token;
 use crate::tokenizer::TokenKind;
-use crate::unicode_tables::LINE_BOUNDARIES;
 
 /// One output line for one requested blob fact.
 #[derive(Serialize)]
@@ -322,65 +323,6 @@ pub(crate) fn python_json_digest(value: &impl Serialize) -> Result<String, Error
     )?)?))
 }
 
-/// Encode JSON with Python's default separators and ASCII escapes.
-pub(crate) fn spaced_python_json(value: &impl Serialize) -> Result<String, Error> {
-    let mut json = Vec::new();
-    value.serialize(&mut serde_json::Serializer::with_formatter(
-        &mut json,
-        PythonSeparators,
-    ))?;
-    let serialized = String::from_utf8(json)
-        .map_err(io::Error::other)
-        .map_err(Error::io)?;
-    python_ascii_json(&serialized)
-}
-
-struct PythonSeparators;
-
-impl Formatter for PythonSeparators {
-    fn begin_array_value<W: io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-
-    fn begin_object_key<W: io::Write + ?Sized>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        self.begin_array_value(writer, first)
-    }
-
-    fn begin_object_value<W: io::Write + ?Sized>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
-    }
-}
-
-/// Apply Python's ASCII escapes to serialized JSON.
-pub(crate) fn python_ascii_json(serialized: &str) -> Result<String, Error> {
-    let mut ascii = String::with_capacity(serialized.len());
-    for character in serialized.chars() {
-        if character <= '~' {
-            ascii.push(character);
-        } else {
-            // Python ensure_ascii escapes all non-ASCII code units, including DEL.
-            for unit in character.encode_utf16(&mut [0; 2]) {
-                write!(ascii, "\\u{unit:04x}")
-                    .map_err(std::io::Error::other)
-                    .map_err(Error::io)?;
-            }
-        }
-    }
-    Ok(ascii)
-}
-
 pub(crate) fn hexadecimal(bytes: &[u8]) -> String {
     const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes
@@ -391,22 +333,6 @@ pub(crate) fn hexadecimal(bytes: &[u8]) -> String {
 }
 
 pub(crate) fn source_digest(text: &str) -> String { hexadecimal(&Sha256::digest(text.as_bytes())) }
-
-/// Python `len(text.replace("\r\n", "\n").replace("\r", "\n").splitlines())`.
-fn line_count(text: &[char]) -> usize {
-    let boundaries = text
-        .iter()
-        .filter(|&&character| tokenizer::in_table(LINE_BOUNDARIES, character))
-        .count();
-    let carriage_return_pairs = text
-        .windows(CARRIAGE_RETURN_LINE_FEED.len())
-        .filter(|pair| *pair == CARRIAGE_RETURN_LINE_FEED)
-        .count();
-    let unended_last_line = text
-        .last()
-        .is_some_and(|&character| !tokenizer::in_table(LINE_BOUNDARIES, character));
-    boundaries - carriage_return_pairs + usize::from(unended_last_line)
-}
 
 #[allow(
     unsafe_code,
@@ -421,7 +347,7 @@ unsafe extern "C" {
     unsafe_code,
     reason = "The C iswalnum function preserves the host POSIX word class."
 )]
-fn names(text: &str) -> BTreeSet<String> {
+pub(crate) fn names(text: &str) -> BTreeSet<String> {
     text.split(|character| {
         // SAFETY: Each Rust character is a valid code point for the host wide-character classifier.
         character != '_' && unsafe { iswalnum(u32::from(character)) } == 0
@@ -432,7 +358,7 @@ fn names(text: &str) -> BTreeSet<String> {
 }
 
 /// ASCII words remain readable when other bytes are not UTF-8.
-fn ascii_names(data: &[u8]) -> BTreeSet<String> {
+pub(crate) fn ascii_names(data: &[u8]) -> BTreeSet<String> {
     data.split(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
         .filter(|word| !word.is_empty())
         .map(|word| String::from_utf8_lossy(word).into_owned())

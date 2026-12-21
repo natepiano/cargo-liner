@@ -7,13 +7,15 @@ use std::rc::Rc;
 use rusqlite::Connection;
 use rusqlite::Row;
 use rusqlite::Statement;
+use serde::Deserialize;
+use serde::Serialize;
 
+use crate::footprint;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 use crate::ledger_read::OriginalJudgment;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
-use crate::tip_view;
 
 #[derive(Hash)]
 pub(crate) struct SiteEvidence {
@@ -94,7 +96,8 @@ impl JudgmentVerdict {
     pub(crate) const fn is_removed(&self) -> bool { matches!(self, Self::Removed) }
 }
 
-#[derive(Hash, Clone, Copy, PartialEq, Eq)]
+#[derive(Hash, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum InputScope {
     File,
     Module,
@@ -108,7 +111,8 @@ enum DeclaredScope {
     File,
 }
 
-#[derive(Hash)]
+#[derive(Hash, Deserialize)]
+#[serde(untagged)]
 pub(crate) enum ReadScope {
     Inferred,
     Explicit(Vec<String>),
@@ -260,7 +264,7 @@ impl<'a> SiteRows<'a> {
             .rows
             .iter()
             .rev()
-            .filter(|row| tip_view::under(path, &row.path))
+            .filter(|row| footprint::under(path, &row.path))
             .max_by_key(|row| row.path.chars().count())
             .cloned()
         else {

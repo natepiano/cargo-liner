@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::Row;
+use serde::Deserialize;
 
 use super::LedgerReadFailure;
 use super::invalid_row;
@@ -59,7 +60,8 @@ pub(crate) enum DecisionFindingState {
     Withdrawn(Withdrawal),
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(crate) enum Withdrawal {
     RuleBodyChanged(String),
     FoldUndone(String),
@@ -80,6 +82,22 @@ impl DecisionRows {
 
     pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
         Self::read_ordered(connection, "", "h.created_at,h.finding_id", [])
+    }
+
+    pub(crate) fn read_for_proposal_withdrawal(
+        connection: &Connection,
+        pending_issues: &str,
+    ) -> Result<Self, LedgerReadFailure> {
+        Self::read_ordered(
+            connection,
+            "WHERE h.proposal IN (
+                SELECT DISTINCT proposal FROM held_findings
+                WHERE state='withdrawn' AND proposal<>''
+                UNION SELECT value FROM json_each(?1)
+            )",
+            "h.proposal,h.finding_id",
+            [pending_issues],
+        )
     }
 
     /// Read changed-body findings and unfiled findings with a candidate judgment.

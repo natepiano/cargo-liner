@@ -197,40 +197,75 @@ pub(super) fn restamp(
     Ok(())
 }
 
-fn restore(db: &Connection, request: &Restore) -> Result<Reply, WriteError> {
-    let id = &request.id;
-    check_revision(db, request.revision)?;
-    let ids: String = db.query_row(
-        "SELECT finding_ids FROM main.tickets t WHERE id=? AND state='dropped'
-         AND checkpoint!='' AND kind='proposal' AND NOT EXISTS (
-         SELECT 1 FROM main.tickets WHERE unit=t.unit AND state IN ('queued','assigned','checkpointed'))",
-        [id], |row| row.get(0),
+pub(super) fn restorable(db: &Connection, id: &str) -> Result<Vec<String>, WriteError> {
+    let (ids, refusal, busy): (String, String, bool) = db.query_row(
+        "SELECT finding_ids, CASE
+          WHEN state IS NOT 'dropped' THEN 'restore requires a dropped ticket'
+          WHEN coalesce(checkpoint,'')='' THEN 'no recorded checkpoint to restore'
+          WHEN kind IS NOT 'proposal' OR json_array_length(finding_ids)=0 THEN 'restore requires proposal findings'
+          ELSE '' END,
+          EXISTS(SELECT 1 FROM main.tickets WHERE unit=t.unit AND state IN ('queued','assigned','checkpointed'))
+         FROM main.tickets t WHERE id=?",
+        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if !refusal.is_empty() {
+        return Err(Refused(format!("{id}: {refusal}")));
+    }
+    let ids = serde_json::from_str::<Vec<String>>(&ids)?;
+    let mut check = db.prepare(
+        "SELECT h.state, CASE
+          WHEN h.rule IS NULL OR h.path IS NULL OR h.rule NOT IN (SELECT value FROM json_each(t.rules))
+            OR h.path NOT IN (SELECT value FROM json_each(t.files))
+            THEN 'not in the ticket''s recorded files and rules'
+          WHEN h.state IS NULL OR h.state NOT IN ('filed','withdrawn') OR h.build_ticket IS NOT ''
+            THEN 'not released by the ticket''s withdrawal'
+          WHEN h.proposal IS NULL OR NOT (h.proposal IN (SELECT proposal FROM main.ticket_proposals WHERE ticket=t.id)
+                  OR (h.proposal=t.proposal AND t.proposal IS NOT '' AND NOT EXISTS
+                      (SELECT 1 FROM main.ticket_proposals WHERE ticket=t.id)))
+            THEN 'not in the ticket''s recorded decisions'
+          WHEN h.updated_at IS NULL OR h.updated_at IS NOT t.updated_at OR h.withdrawn_by IS NOT 0 OR h.duplicate_of IS NOT ''
+            OR h.declaration_gone_at IS NOT '' OR h.built_at IS NOT ''
+            THEN 'withdrawal does not match the ticket''s cancellation'
+          WHEN h.state='withdrawn' AND NOT EXISTS
+            (SELECT 1 FROM main.rule_body_withdrawals WHERE finding_id=h.finding_id)
+            THEN 'no rule-body withdrawal proof'
+          ELSE '' END
+         FROM main.held_findings h JOIN main.tickets t ON t.id=?1 WHERE h.finding_id=?2",
     )?;
     let mut withdrawn = false;
-    for identity in serde_json::from_str::<Vec<String>>(&ids)? {
-        let state: String = db.query_row(
-            "SELECT h.state FROM main.held_findings h JOIN main.tickets t ON t.id=?1
-             WHERE h.finding_id=?2 AND h.build_ticket='' AND h.updated_at=t.updated_at
-             AND h.withdrawn_by=0 AND h.duplicate_of='' AND h.declaration_gone_at='' AND h.built_at=''
-             AND h.rule IN (SELECT value FROM json_each(t.rules))
-             AND h.path IN (SELECT value FROM json_each(t.files))
-             AND (h.proposal IN (SELECT proposal FROM main.ticket_proposals WHERE ticket=t.id)
-                  OR (h.proposal=t.proposal AND t.proposal!='' AND NOT EXISTS
-                      (SELECT 1 FROM main.ticket_proposals WHERE ticket=t.id)))
-             AND (h.state='filed' OR (h.state='withdrawn' AND EXISTS
-                  (SELECT 1 FROM main.rule_body_withdrawals WHERE finding_id=h.finding_id)))",
-            [id,&identity], |r| r.get(0),
-        )?;
+    for identity in &ids {
+        let (state, reason): (String, String) = check
+            .query_row([id, identity.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?
+            .ok_or_else(|| Refused(format!("unknown held finding {identity}")))?;
+        if !reason.is_empty() {
+            return Err(Refused(format!("{identity}: {reason}")));
+        }
         withdrawn |= state == "withdrawn";
-        db.execute(
-            "UPDATE main.held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
-            [id,&request.recorded_at,&identity],
-        )?;
     }
     if !withdrawn {
         return Err(Refused(format!(
             "{id}: no findings prove rule-body withdrawal"
         )));
+    }
+    if busy {
+        return Err(Refused(format!(
+            "{id}: cannot restore while its unit has open tickets"
+        )));
+    }
+    Ok(ids)
+}
+
+fn restore(db: &Connection, request: &Restore) -> Result<Reply, WriteError> {
+    let id = &request.id;
+    check_revision(db, request.revision)?;
+    for identity in restorable(db, id)? {
+        db.execute(
+            "UPDATE main.held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
+            [id,&request.recorded_at,&identity],
+        )?;
     }
     db.execute(
         "UPDATE main.tickets SET state='checkpointed',updated_at=? WHERE id=?",
