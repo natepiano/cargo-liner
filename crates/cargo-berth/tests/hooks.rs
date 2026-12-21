@@ -4242,6 +4242,47 @@ fn post_tool_use_states_the_incursion_resolve_instruction() -> TestResult {
     )
 }
 
+/// A front end decides whether the run stops from `berth.stop`, never from the prose, so an
+/// incursion states a stop there and a widening states none.
+#[test]
+fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    assert_eq!(
+        post_tool_use_stop_verdict(&incursion.output)?,
+        Value::Bool(true),
+        "an incursion should state a stop in its verdict field"
+    );
+
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let claimed = run_berth_with_session(
+        repository.path(),
+        &["claim", "file:seed.rs", "--json"],
+        WIDENING_SESSION,
+    )?;
+    require_success(&claimed, "verdict widening claim")?;
+    begin_bash(repository.path(), WIDENING_SESSION)?;
+    fs::write(repository.path().join("widened.rs"), "// widened\n")?;
+    let widening = run_post_tool_use(
+        repository.path(),
+        &bash_payload(repository.path(), WIDENING_SESSION),
+    )?;
+    assert_eq!(
+        post_tool_use_stop_verdict(&widening)?,
+        Value::Bool(false),
+        "a widening should state no stop in its verdict field"
+    );
+    Ok(())
+}
+
+/// Read the `berth.stop` verdict one `PostToolUse` response states.
+fn post_tool_use_stop_verdict(output: &Output) -> TestResult<Value> {
+    let response: Value = serde_json::from_slice(&output.stdout)?;
+    response
+        .pointer("/hookSpecificOutput/berth/stop")
+        .cloned()
+        .ok_or_else(|| failure(format!("the response should state berth.stop: {response}")))
+}
+
 #[test]
 fn post_tool_use_states_every_incursion_of_one_bash_call() -> TestResult {
     let incursion = incursion_after_bash(4)?;

@@ -422,12 +422,28 @@ enum MaintenanceNotice {
     Deferred(Box<DeferredMaintenance>),
 }
 
+/// Whether one `PostToolUse` feedback tells the run to stop changing this worktree.
+///
+/// Front ends that can stop a run read this from the response instead of from the prose, so a
+/// change to the wording never changes which feedback stops the run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FeedbackEffect {
+    /// The feedback names a condition the run must resolve before it changes anything more.
+    Stop,
+    /// The feedback informs the run, and the run continues.
+    Notice,
+}
+
 /// Trusted rendering produced inside the installed `PostToolUse` engine process.
 pub(crate) enum PostToolUseRendering {
     /// The hook has no feedback to publish.
     NoFeedback,
     /// The hook can publish this complete typed feedback without another validator process.
-    Feedback { summary: String, detail: String },
+    Feedback {
+        summary: String,
+        detail:  String,
+        effect:  FeedbackEffect,
+    },
     /// What the response carries is decided by the live state of the reported incursions.
     ///
     /// A drift answer alone cannot say whether an incursion it observed still needs an
@@ -4122,7 +4138,9 @@ impl OutputEnvelope {
             PostToolUseRendering::NoFeedback => {
                 self.presentation = EnvelopePresentation::nothing_to_show();
             },
-            PostToolUseRendering::Feedback { summary, detail } => {
+            PostToolUseRendering::Feedback {
+                summary, detail, ..
+            } => {
                 self.presentation
                     .replace_with(presentation::engine_message_block(&summary, &detail));
             },
@@ -4242,6 +4260,7 @@ impl OutputEnvelope {
                 PostToolUseRendering::Feedback {
                     summary: block.summary,
                     detail:  block.detail,
+                    effect:  FeedbackEffect::Stop,
                 }
             },
             OutputFacts::CoordinationIdentity(rejection) => {
@@ -4253,6 +4272,7 @@ impl OutputEnvelope {
                 PostToolUseRendering::Feedback {
                     summary: block.summary,
                     detail:  block.detail,
+                    effect:  FeedbackEffect::Notice,
                 }
             },
             OutputFacts::FirstTouchReservationSelection(
@@ -4261,6 +4281,7 @@ impl OutputEnvelope {
                 summary: "cargo-berth could not select one active reservation for first-touch attribution."
                     .to_owned(),
                 detail:  format!("DRIFT ATTRIBUTION REQUIRED: {}", self.message),
+                effect:  FeedbackEffect::Stop,
             },
             OutputFacts::NoFacts if matches!(self.status, OutputStatus::Unconfigured) => {
                 PostToolUseRendering::NoFeedback
@@ -4283,6 +4304,7 @@ impl OutputEnvelope {
             | OutputFacts::Identity(_) => PostToolUseRendering::Feedback {
                 summary: "cargo-berth rejected an unexpected PostToolUse response.".to_owned(),
                 detail:  self.message.clone(),
+                effect:  FeedbackEffect::Notice,
             },
         }
     }
@@ -4304,10 +4326,16 @@ impl OutputEnvelope {
                     "cargo-berth released a reservation automatically.".to_owned()
                 },
                 detail:  notice,
+                effect:  FeedbackEffect::Notice,
             },
-            PostToolUseRendering::Feedback { summary, detail } => PostToolUseRendering::Feedback {
+            PostToolUseRendering::Feedback {
+                summary,
+                detail,
+                effect,
+            } => PostToolUseRendering::Feedback {
                 summary,
                 detail: format!("{detail}\n{notice}"),
+                effect,
             },
             PostToolUseRendering::FeedbackDecidedByLiveIncursionState => {
                 PostToolUseRendering::FeedbackDecidedByLiveIncursionState
@@ -4339,11 +4367,13 @@ impl OutputEnvelope {
                 PostToolUseRendering::Feedback {
                     summary: stated_block.summary,
                     detail:  stated_block.detail,
+                    effect:  FeedbackEffect::Notice,
                 }
             },
             EnvelopePresentation::NotProvided => PostToolUseRendering::Feedback {
                 summary: UNSTATED_CONDITION_SUMMARY.to_owned(),
                 detail:  self.message.clone(),
+                effect:  FeedbackEffect::Notice,
             },
         }
     }
@@ -4503,6 +4533,7 @@ fn unverifiable_live_incursion_rendering() -> PostToolUseRendering {
     PostToolUseRendering::Feedback {
         summary: block.summary,
         detail:  block.detail,
+        effect:  FeedbackEffect::Stop,
     }
 }
 
@@ -5613,11 +5644,15 @@ fn post_tool_use_feedback(
         .chain(protection_alerts.iter().map(|alert| alert.summary()))
         .collect::<Vec<_>>()
         .join("\n");
-    let stops = !immediate_stop_messages.is_empty();
+    let effect = if immediate_stop_messages.is_empty() {
+        FeedbackEffect::Notice
+    } else {
+        FeedbackEffect::Stop
+    };
     immediate_stop_messages.extend(notice_messages);
     immediate_stop_messages.extend(protection_alerts.iter().map(ToString::to_string));
     let detail = immediate_stop_messages.join("\n");
-    let summary = if stops {
+    let summary = if matches!(effect, FeedbackEffect::Stop) {
         "cargo-berth detected drift that requires an immediate stop.".to_owned()
     } else if protection_alerts
         .iter()
@@ -5627,7 +5662,11 @@ fn post_tool_use_feedback(
     } else {
         stated_lines
     };
-    PostToolUseRendering::Feedback { summary, detail }
+    PostToolUseRendering::Feedback {
+        summary,
+        detail,
+        effect,
+    }
 }
 
 /// State what one post-write first touch did with the changed paths.
