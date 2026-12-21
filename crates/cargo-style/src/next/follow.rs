@@ -156,6 +156,17 @@ pub(super) struct FollowReader {
 }
 
 impl FollowReader {
+    pub(super) fn locked(
+        pins: RuleSnapshot,
+        approvals: ApprovalSnapshot,
+        built: Vec<BuiltRow>,
+    ) -> Self {
+        Self {
+            memos:  FollowMemos::disabled(),
+            reader: RuleFindingReader::new(pins, approvals, built),
+        }
+    }
+
     pub(super) fn new(
         pins: &RuleSnapshot,
         approvals: ApprovalSnapshot,

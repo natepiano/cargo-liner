@@ -491,22 +491,29 @@ impl<'a> FindingSource<'a> {
         let entries = Rc::clone(entries);
         let mut paths = HashMap::<String, Rc<Vec<String>>>::new();
         let mut remaining = 256 * 1024_usize;
-        for (path, _) in entries
+        for (path, entry) in entries
             .iter()
             .filter(|(path, entry)| entry.is_regular_file() && tip_view::is_rust_path(path))
         {
             if path.contains('\r') {
                 return None;
             }
-            let TreeFile::Bytes(bytes) = self.raw_file(tip, path).ok()? else {
-                return None;
-            };
-            remaining = remaining.checked_sub(bytes.len())?;
-            if !bytes.is_ascii() || bytes.contains(&0) {
+            let text = self.text(&entry.object).ok()?;
+            remaining = remaining.checked_sub(text.len())?;
+            if !text.is_ascii() || text.contains('\0') {
                 return None;
             }
-            for word in facts::ascii_names(bytes) {
-                Rc::make_mut(paths.entry(word).or_default()).push(path.clone());
+            for word in text
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|word| !word.is_empty())
+            {
+                if let Some(files) = paths.get_mut(word) {
+                    if files.last() != Some(path) {
+                        Rc::make_mut(files).push(path.clone());
+                    }
+                } else {
+                    let _ = paths.insert(word.to_owned(), Rc::new(vec![path.clone()]));
+                }
             }
         }
         Some(paths)

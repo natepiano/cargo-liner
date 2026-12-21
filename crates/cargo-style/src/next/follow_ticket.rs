@@ -73,7 +73,11 @@ impl TicketFollow {
             None => ApprovalSnapshot::default(),
         };
         stage_times::during!(Stage::Selection, || {
-            let mut reader = FollowReader::new(&pins, approvals, built);
+            let mut reader = if self.revalidate {
+                FollowReader::locked(pins, approvals, built)
+            } else {
+                FollowReader::new(&pins, approvals, built)
+            };
             let mut grouped = Vec::with_capacity(sites.len());
             for (index, site) in sites.into_iter().enumerate() {
                 let FindingLookup::Held(held) = site else {
