@@ -121,6 +121,7 @@ enum Request {
     RenameProofs {
         applied_only: Option<AppliedEdit>,
         merge_edits:  Option<Vec<AppliedEdit>>,
+        merge_branch: Option<String>,
         policy:       Option<PathBuf>,
         commit:       Option<String>,
         ids:          Vec<String>,
@@ -183,7 +184,8 @@ fn checkpoint_proofs(
     ids: &[String],
     edits: Vec<AppliedEdit>,
     target: &str,
-) -> Result<Option<Vec<Value>>, Box<dyn Error>> {
+    branch: &str,
+) -> Result<Option<Value>, Box<dyn Error>> {
     if edits.len() != ids.len()
         || edits.iter().any(|edit| {
             edit.kind != "rename" || !rename_admission::is_qualified_pair(&edit.before, &edit.after)
@@ -202,11 +204,22 @@ fn checkpoint_proofs(
                 let applied = rename_applied::checkpoint_edit(&reader, &change, &edit.path, target)?;
                 Some(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}))
             }).collect::<Option<Vec<_>>>();
-    Ok(rows)
+    Ok(rows.map(|findings| {
+        json!({"findings":findings,"at_checkpoint":reader.branch_at_checkpoint(branch, target)})
+    }))
 }
 
 fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
-    let request = serde_json::from_str(input)?;
+    let mut request = serde_json::from_str(input)?;
+    if action == "checkpoint"
+        && let Request::RenameProofs {
+            merge_edits, merge_branch, ids, commit: Some(target), ..
+        } = &mut request
+        && let Some(edits) = merge_edits.take()
+        && let Some(reply) = checkpoint_proofs(repo, ids, edits, target, merge_branch.as_deref().unwrap_or_default())?
+    {
+        return Ok(reply);
+    }
     if matches!(request, Request::Reservation(_)) {
         select_search_locale();
     }
@@ -266,12 +279,12 @@ fn read_snapshot(
             "checkpoint",
             Request::RenameProofs {
                 applied_only,
-                merge_edits,
                 ids,
                 policy,
                 commit,
+                ..
             },
-        ) => rename_proofs(&tx, repo, applied_only, merge_edits, ids, policy, commit)?,
+        ) => rename_proofs(&tx, repo, applied_only, ids, policy, commit)?,
         ("checkpoint", Request::WidenOverlap { id, paths }) => {
             ReservationRequest::widen_overlap(&tx, repo, &id, paths)?
         },
@@ -316,16 +329,10 @@ fn rename_proofs(
     db: &Connection,
     repo: &Path,
     applied_only: Option<AppliedEdit>,
-    merge_edits: Option<Vec<AppliedEdit>>,
     ids: Vec<String>,
     policy: Option<PathBuf>,
     commit: Option<String>,
 ) -> Result<Value, Box<dyn Error>> {
-    if let (Some(edits), Some(target)) = (merge_edits, commit.as_deref())
-        && let Some(findings) = checkpoint_proofs(repo, &ids, edits, target)?
-    {
-        return Ok(json!({"findings":findings}));
-    }
     let mut source = FindingSource::open(repo)?;
     if let (Some(edit), [id], Some(target)) = (applied_only, ids.as_slice(), commit.as_ref())
         && matches!(

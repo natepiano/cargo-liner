@@ -59,6 +59,24 @@ impl BlobReader {
         })
     }
 
+    /// The blob proof already opened this commit. Leave symbolic and indirect names to Git.
+    pub(crate) fn branch_at_checkpoint(&self, branch: &str, commit: &str) -> bool {
+        if !branch.starts_with("refs/heads/")
+            || !self.has_stable_objects()
+            || ["GIT_DIR", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_OBJECT_DIRECTORY"]
+                .iter()
+                .any(|name| env::var_os(name).is_some())
+        {
+            return false;
+        }
+        let repo = self.repository.to_thread_local();
+        let Ok(reference) = repo.find_reference(branch) else {
+            return false;
+        };
+        reference.name().as_bstr() == branch.as_bytes()
+            && reference.try_id().is_some_and(|id| id.to_string() == commit)
+    }
+
     // A single build proof needs one blob. Check all path encodings as raw_file does.
     pub(crate) fn checkpoint_blob(&self, commit: &str, path: &str) -> Option<Vec<u8>> {
         if !self.has_stable_objects() || commit.bytes().any(|byte| byte.is_ascii_uppercase()) {
