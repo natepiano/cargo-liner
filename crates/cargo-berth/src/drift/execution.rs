@@ -53,6 +53,7 @@ use crate::git;
 use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
+use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger;
@@ -103,6 +104,7 @@ enum PreparedDriftExecution {
 }
 
 struct ObservedDriftExecution {
+    bash_head:                   Option<GitObjectId>,
     initial_reservations:        RetainedReservationSet,
     initial_subjects:            ResolvedDriftSubjects,
     cache_path:                  Option<PathBuf>,
@@ -113,6 +115,7 @@ struct ObservedDriftExecution {
 }
 
 enum DriftTransactionRejection {
+    BashHeadChanged,
     CoordinationIdentity(CoordinationIdentityValidationError),
     Replay(ReservationReplayError),
     Selection(DriftSelectionError),
@@ -121,6 +124,7 @@ enum DriftTransactionRejection {
 impl From<DriftTransactionRejection> for DriftExecutionError {
     fn from(rejection: DriftTransactionRejection) -> Self {
         match rejection {
+            DriftTransactionRejection::BashHeadChanged => Self::Claim(ClaimError::BashHeadChanged),
             DriftTransactionRejection::CoordinationIdentity(error) => error.into(),
             DriftTransactionRejection::Replay(error) => Self::Replay(error),
             DriftTransactionRejection::Selection(error) => Self::Selection(error),
@@ -129,6 +133,7 @@ impl From<DriftTransactionRejection> for DriftExecutionError {
 }
 
 struct DriftMutationContext<'observation> {
+    bash_head:                            Option<&'observation GitObjectId>,
     request:                              DriftRequest,
     ledger:                               &'observation Ledger,
     worktree_context:                     &'observation WorktreeContext,
@@ -146,7 +151,7 @@ pub(crate) fn execute(
     request: DriftRequest,
     recovery_command_line: &RecoveryCommandLine,
 ) -> OutputEnvelope {
-    execute_with_observation(request, recovery_command_line, None)
+    execute_with_observation(request, recovery_command_line, None, false)
 }
 
 pub(crate) fn execute_bash(
@@ -154,14 +159,19 @@ pub(crate) fn execute_bash(
     recovery: &RecoveryCommandLine,
     changes: BashChanges,
 ) -> OutputEnvelope {
-    execute_with_observation(request, recovery, Some(changes))
+    execute_with_observation(request, recovery, Some(changes), true)
 }
 
 fn execute_with_observation(
     request: DriftRequest,
     recovery_command_line: &RecoveryCommandLine,
     bash: Option<BashChanges>,
+    retry: bool,
 ) -> OutputEnvelope {
+    let candidates = bash
+        .as_ref()
+        .filter(|_| retry)
+        .map(|changes| changes.changed.clone());
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
@@ -225,6 +235,32 @@ fn execute_with_observation(
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path),
+        Err(DriftExecutionError::Claim(ClaimError::BashHeadChanged)) => {
+            // Repeat preparation outside the lock. Never reuse the old phase or commit evidence.
+            if let Some(mut changed) = candidates
+                && let Ok(fresh) = git::RepositorySnapshot::discover(&invocation_directory)
+                && let Ok(head) = fresh.head_object_id()
+                && let Some(current) = observation::bash_fingerprint(&fresh)
+            {
+                let dirty = current.modified_paths();
+                changed.retain(|path| dirty.contains(path));
+                if !changed.is_empty() {
+                    let changes = BashChanges {
+                        head: Some(head.clone()),
+                        commits: Vec::new(),
+                        changed,
+                        current,
+                    };
+                    return execute_with_observation(
+                        request,
+                        recovery_command_line,
+                        Some(changes),
+                        false,
+                    );
+                }
+            }
+            check_bash(recovery_command_line)
+        },
         Err(error) => drift_error(error, &repository, &ledger),
     };
     // `alert_routing` uses `EngineAnswerOccasion::current`: hook-driven drift answers one
@@ -430,6 +466,7 @@ fn prepare_drift_execution(
     let cache_path =
         fingerprint::fingerprint_cache_path(worktree_context.common_git_directory(), worktree_id);
     let direct = bash.is_none();
+    let bash_head = bash.as_ref().and_then(|changes| changes.head.clone());
     let observation = match bash {
         Some(changes) => changes.into_observation(
             repository,
@@ -446,6 +483,7 @@ fn prepare_drift_execution(
     };
     Ok(PreparedDriftExecution::Observed(Box::new(
         ObservedDriftExecution {
+            bash_head,
             initial_reservations,
             initial_subjects,
             cache_path: direct.then_some(cache_path),
@@ -468,6 +506,7 @@ fn execute_inner(
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
     let worktree_context = repository.context();
     let ObservedDriftExecution {
+        bash_head,
         initial_reservations,
         initial_subjects,
         cache_path,
@@ -494,6 +533,10 @@ fn execute_inner(
         }
         return Ok(Enrollment::Enrolled(report));
     }
+    let first_touch_required = matches!(
+        initial_subjects.post_write_first_touch,
+        PostWriteFirstTouchRequirement::Required
+    );
     // This branch returns before `transact_classification` decides refusal, stating
     // `DriftScopeAcquisition::Permitted` without asking. Two facts make that right; both are
     // needed.
@@ -511,14 +554,13 @@ fn execute_inner(
     // means no `Active` reservation exists here at all. Occupancy requires an `Active` holder,
     // so there is no incumbent for the question to find. Widening the reporting filter to ask
     // about the run would break that implication and this branch with it.
-    if initial_subjects.reporting.is_empty()
-        && matches!(
-            initial_subjects.post_write_first_touch,
-            PostWriteFirstTouchRequirement::Required
-        )
-    {
-        let attribution =
-            claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?;
+    if initial_subjects.reporting.is_empty() && first_touch_required {
+        let attribution = claim_post_write_paths(
+            &observation,
+            bash_head,
+            recovery_command_line,
+            capacity_recovery,
+        )?;
         let report = DriftReport {
             comparison:        observation.comparison,
             path_attribution:  attribution.outcome,
@@ -544,6 +586,7 @@ fn execute_inner(
         path_case,
     )?;
     let drift_mutation_context = DriftMutationContext {
+        bash_head: bash_head.as_ref(),
         request,
         ledger,
         worktree_context,
@@ -576,14 +619,13 @@ fn execute_inner(
     // the lock that decides refusal, so such a run is never refused and never told it was.
     let acquisition_permitted =
         matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted);
-    if acquisition_permitted
-        && matches!(
-            initial_subjects.post_write_first_touch,
-            PostWriteFirstTouchRequirement::Required
-        )
-    {
-        let attribution =
-            claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?;
+    if acquisition_permitted && first_touch_required {
+        let attribution = claim_post_write_paths(
+            &observation,
+            bash_head,
+            recovery_command_line,
+            capacity_recovery,
+        )?;
         report.path_attribution = attribution.outcome;
         report.results.extend(attribution.results);
     }
@@ -760,6 +802,7 @@ fn prepare_worktree_comparison(
 
 fn claim_post_write_paths(
     observation: &FingerprintObservation,
+    bash_head: Option<GitObjectId>,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<PostWritePathAttribution, DriftExecutionError> {
@@ -777,6 +820,7 @@ fn claim_post_write_paths(
         .map_err(PostWriteClaimRejection::InvalidDeclaredScopes)
         .map_err(DriftExecutionError::PostWriteClaimRejected)?;
     let acquisition = claim::acquire_first_touch(
+        bash_head,
         FirstTouchClaimRequest {
             declared_scopes,
             conflict_handling: FirstTouchConflictHandling::ProtectFreePaths,
@@ -904,6 +948,16 @@ fn transact_classification(
         journal_mutation_actor.worktree_id,
         journal_mutation_actor.coordination_run_id,
         |state| {
+            if let Some(head) = context.bash_head
+                && git::head_object_id(context.worktree_context.repository_root())
+                    .ok()
+                    .as_ref()
+                    != Some(head)
+            {
+                return ReconciliationValidation::Reject(
+                    DriftTransactionRejection::BashHeadChanged,
+                );
+            }
             let reservations = match state.reservations() {
                 Ok(reservations) => reservations
                     .clone()

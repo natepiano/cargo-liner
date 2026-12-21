@@ -272,7 +272,24 @@ Only new paths, removed paths and paths with changed content enter drift.
 A successful `check` marks the authorized paths for Claude edits, Codex patches and Codex shell writes.
 The next comparison refreshes those paths and excludes them from the Bash changes.
 The hook saves the new fingerprint even when drift blocks the write.
-If HEAD moves, the engine also checks the paths that changed between the two commits.
+When HEAD moves, the hook reads the worktree HEAD reflog once.
+It follows the entries from the current HEAD to the saved HEAD.
+It counts only entries that start with `commit:`, `commit (amend):` or `commit (initial):`.
+It checks each such commit's own paths and the changed paths that remain dirty.
+A missing or incomplete reflog gives no commit evidence.
+A pull, rebase, switch, reset or merge alone gives no commit evidence.
+
+The reflog cannot identify the process that made a commit.
+Another process can commit in this worktree with hooks off between two Bash calls.
+The hook can attribute that commit to the caller.
+
+The engine reads HEAD again under the ledger lock before first touch or widening.
+If HEAD changed, the engine repeats the observation and keeps only original candidates that remain dirty.
+If HEAD changes again during the retry, the engine skips the claim.
+A checkout mover can run `read-tree -m -u` before `update-ref`.
+If both HEAD reads occur between these commands, the engine can claim the incoming files.
+The index looks the same after a real `git add`.
+This gap remains until the mover fix in List 5889 reaches main.
 The comparison can include other writes in the same worktree since the last foreground call.
 Background calls skip the comparison.
 A read checks the ledger and the session identity without changing reservations.

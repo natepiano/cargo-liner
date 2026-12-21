@@ -1166,6 +1166,21 @@ pub(crate) fn phase_committed_path_diffs(
         },
     );
     let _ = writeln!(input, "{target}");
+    query_path_diffs(repository_root, &input)
+}
+
+impl super::RepositorySnapshot {
+    /// Read each commit's own changes without the intervening branch moves.
+    pub(crate) fn bash_commit_diffs(&self, commits: &[GitObjectId]) -> Result<GitReply, GitError> {
+        let mut input = String::new();
+        for commit in commits {
+            let _ = writeln!(input, "{commit}");
+        }
+        query_path_diffs(self.repository_root(), &input)
+    }
+}
+
+fn query_path_diffs(repository_root: &Path, input: &str) -> Result<GitReply, GitError> {
     let arguments = [
         GIT_DIFF_TREE_COMMAND.to_owned(),
         GIT_STDIN_ARG.to_owned(),

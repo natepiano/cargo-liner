@@ -1967,7 +1967,7 @@ impl PausedHookCall {
 const fn paused_git_wrapper() -> &'static str {
     r#"#!/bin/sh
 if [ "$1" = "--no-optional-locks" ] && [ "$2" = "$CARGO_BERTH_TEST_GIT_OBSERVATION" ] \
-    && { [ "$2" = "diff-tree" ] || [ "$3" = "--batch-check=%(objectname) %(objecttype)" ]; } \
+    && { [ "$2" = "diff-tree" ] || { [ "$2" = "rev-parse" ] && [ "$3" = "HEAD" ] && grep -q incoming.rs .git/cargo-berth-bash.json; } || [ "$3" = "--batch-check=%(objectname) %(objecttype)" ]; } \
     && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
     : > "$CARGO_BERTH_TEST_GIT_READY"
     IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE"
@@ -5790,6 +5790,30 @@ impl CoveredBranchHook {
         )
     }
 
+    // Give the caller a real write. The integration branch also contains this commit.
+    fn commit_covered_path(&self) -> TestResult {
+        let root = self.repository.root();
+        fs::write(root.join("integration.txt"), "shared contribution\n")?;
+        GIT.run_without_hooks(root, ["add", "integration.txt"]);
+        require_success(
+            &GIT.output_with_environment(
+                root,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "-qm",
+                    "shared contribution",
+                ],
+                "GIT_COMMITTER_DATE",
+                "2030-01-02T00:00:00Z",
+            ),
+            "shared contribution",
+        )?;
+        GIT.run_without_hooks(root, ["update-ref", "refs/heads/integration", "HEAD"]);
+        Ok(())
+    }
+
     fn merge(&self) -> TestResult {
         run_git(
             self.repository.root(),
@@ -5941,6 +5965,8 @@ fn a_covered_merge_keeps_another_holders_incursion_visible() -> TestResult {
     fixture.claim_target_session()?;
     begin_bash(fixture.repository.root(), INCURSION_SESSION)?;
     fixture.merge()?;
+    fixture.assert_no_incursion(&fixture.hook()?)?;
+    fixture.commit_covered_path()?;
     let output = fixture.hook()?;
     fixture.assert_incursion(&output, &holder)?;
     assert!(
@@ -5956,6 +5982,8 @@ fn unavailable_covered_branch_evidence_still_reports_the_cover_incursion() -> Te
     fixture.claim_target_session()?;
     begin_bash(fixture.repository.root(), INCURSION_SESSION)?;
     fixture.merge()?;
+    fixture.assert_no_incursion(&fixture.hook()?)?;
+    fixture.commit_covered_path()?;
     run_git(
         fixture.repository.root(),
         &[
@@ -5983,6 +6011,8 @@ fn a_refused_target_run_merging_a_covered_branch_reports_no_incursion() -> TestR
     fixture.claim_refused_target_session()?;
     begin_bash(fixture.repository.root(), WIDENING_SESSION)?;
     fixture.fast_forward_covered_contribution()?;
+    fixture.assert_no_incursion(&fixture.refused_hook()?)?;
+    fixture.commit_covered_path()?;
     let output = fixture.refused_hook()?;
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("cannot acquire work here."),
@@ -6048,6 +6078,8 @@ fn a_refused_target_run_without_covered_evidence_reports_the_cover_incursion() -
     fixture.claim_refused_target_session()?;
     begin_bash(fixture.repository.root(), WIDENING_SESSION)?;
     fixture.fast_forward_covered_contribution()?;
+    fixture.assert_no_incursion(&fixture.refused_hook()?)?;
+    fixture.commit_covered_path()?;
     run_git(
         fixture.repository.root(),
         &[
@@ -6239,4 +6271,235 @@ fn marker_only_bash_write_widens_without_selecting_a_session() -> TestResult {
     assert_eq!(after["owned_reservations"], before["owned_reservations"]);
     assert_ne!(after["journal_position"], before["journal_position"]);
     Ok(())
+}
+
+fn prepare_incoming_branch(root: &Path) -> TestResult {
+    GIT.run_without_hooks(root, ["switch", "-qc", "incoming"]);
+    commit_fixture_file(root, "incoming.rs")?;
+    GIT.run_without_hooks(root, ["switch", "-q", "main"]);
+    Ok(())
+}
+
+fn commit_fixture_file(root: &Path, path: &str) -> TestResult {
+    fs::write(root.join(path), "new file\n")?;
+    GIT.run_without_hooks(root, ["add", path]);
+    GIT.run_without_hooks(root, ["commit", "-qm", path]);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum BashHolder {
+    Empty,
+    Own,
+    Foreign,
+}
+
+#[derive(Clone, Copy)]
+enum BashMove {
+    FastForward,
+    Pull,
+    Rebase,
+}
+
+fn assert_clean_bash_move(operation: BashMove, holder: BashHolder) -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    prepare_incoming_branch(root)?;
+    if matches!(operation, BashMove::Rebase) {
+        GIT.run_without_hooks(root, ["switch", "-qc", "topic"]);
+        commit_fixture_file(root, "topic.rs")?;
+    }
+    let foreign = TempDir::new()?;
+    match holder {
+        BashHolder::Empty => {},
+        BashHolder::Own => {
+            let claim = run_berth_with_claude_code_session(
+                root,
+                &["claim", "file:own.rs", "--json"],
+                HELD_EDIT_SESSION,
+            )?;
+            require_success(&claim, "own reservation")?;
+        },
+        BashHolder::Foreign => {
+            let other = foreign.path().join("foreign");
+            GIT.add_worktree_without_hooks(root, &other, "foreign", "HEAD");
+            let claim = run_berth_with_session(
+                &other,
+                &["claim", "file:incoming.rs", "--json"],
+                HOLDER_SESSION,
+            )?;
+            require_success(&claim, "foreign reservation")?;
+        },
+    }
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    let before = git_revision(root, "HEAD")?;
+    match operation {
+        BashMove::FastForward => GIT.run_without_hooks(root, ["merge", "--ff-only", "incoming"]),
+        BashMove::Pull => GIT.run_without_hooks(root, ["pull", "--ff-only", ".", "incoming"]),
+        BashMove::Rebase => GIT.run_without_hooks(root, ["rebase", "incoming"]),
+    }
+    assert_ne!(before, git_revision(root, "HEAD")?);
+    assert_unchanged_bash_ledger(root, &payload)?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn assert_unchanged_bash_ledger(root: &Path, payload: &Value) -> TestResult {
+    let journal = fs::read(root.join(JOURNAL_PATH)).ok();
+    let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).ok();
+    let output = run_post_tool_use(root, payload)?;
+    require_success(&output, "Bash after a HEAD move")?;
+    assert_eq!(bash_fingerprint(root)?["head"], git_revision(root, "HEAD")?);
+    assert_eq!(fs::read(root.join(JOURNAL_PATH)).ok(), journal);
+    assert_eq!(fs::read(root.join(SESSION_MAPPING_PATH)).ok(), mappings);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+fn bash_external_fast_forward_empty() -> TestResult {
+    assert_clean_bash_move(BashMove::FastForward, BashHolder::Empty)
+}
+
+#[test]
+fn bash_external_fast_forward_own() -> TestResult {
+    assert_clean_bash_move(BashMove::FastForward, BashHolder::Own)
+}
+
+#[test]
+fn bash_external_fast_forward_foreign() -> TestResult {
+    assert_clean_bash_move(BashMove::FastForward, BashHolder::Foreign)
+}
+
+#[test]
+fn bash_pull_empty() -> TestResult { assert_clean_bash_move(BashMove::Pull, BashHolder::Empty) }
+
+#[test]
+fn bash_pull_own() -> TestResult { assert_clean_bash_move(BashMove::Pull, BashHolder::Own) }
+
+#[test]
+fn bash_pull_foreign() -> TestResult { assert_clean_bash_move(BashMove::Pull, BashHolder::Foreign) }
+
+#[test]
+fn bash_rebase_empty() -> TestResult { assert_clean_bash_move(BashMove::Rebase, BashHolder::Empty) }
+
+#[test]
+fn bash_rebase_own() -> TestResult { assert_clean_bash_move(BashMove::Rebase, BashHolder::Own) }
+
+#[test]
+fn bash_rebase_foreign() -> TestResult {
+    assert_clean_bash_move(BashMove::Rebase, BashHolder::Foreign)
+}
+
+fn assert_commit_widens_once(hooks: bool) -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    if hooks {
+        fs::write(root.join("added.rs"), "new file\n")?;
+        run_git(root, &["add", "added.rs"])?;
+        let output = git_command(BERTH_EXECUTABLE)
+            .args(["commit", "-qm", "add file"])
+            .current_dir(root)
+            .env(CLAUDE_CODE_SESSION_ENVIRONMENT, HELD_EDIT_SESSION)
+            .output()?;
+        require_success(&output, "managed commit")?;
+    } else {
+        commit_fixture_file(root, "added.rs")?;
+    }
+    assert_eq!(
+        journal_events(root)?
+            .iter()
+            .any(|event| event["op"] == "widen"),
+        hooks
+    );
+    require_success(&run_post_tool_use(root, &payload)?, "Bash commit")?;
+    assert_single_widen(root, "added.rs")?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn assert_single_widen(root: &Path, path: &str) -> TestResult {
+    let events = journal_events(root)?;
+    let widens: Vec<_> = events
+        .iter()
+        .filter(|event| event["op"] == "widen")
+        .collect();
+    assert_eq!(widens.len(), 1, "{events:?}");
+    assert_eq!(
+        widens[0]["added_scopes"],
+        serde_json::json!([{"kind":"file","path":path}])
+    );
+    assert!(!events.iter().any(|event| event["op"] == "incursion"));
+    Ok(())
+}
+
+#[test]
+fn bash_commit_with_hooks_widens_once() -> TestResult { assert_commit_widens_once(true) }
+
+#[test]
+fn bash_commit_without_hooks_widens_once() -> TestResult { assert_commit_widens_once(false) }
+
+fn stage_incoming_tree(root: &Path) -> TestResult<Value> {
+    prepare_incoming_branch(root)?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    GIT.run_without_hooks(root, ["read-tree", "-m", "-u", "HEAD", "incoming"]);
+    Ok(payload)
+}
+
+#[test]
+fn bash_rechecks_head_before_first_touch() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = stage_incoming_tree(root)?;
+    let before = fs::read(root.join(JOURNAL_PATH)).ok();
+    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "rev-parse")?;
+    call.wait_until_paused()?;
+    assert!(bash_fingerprint(root)?["files"]["incoming.rs"].is_object());
+    GIT.run_without_hooks(root, ["update-ref", "HEAD", "incoming"]);
+    require_success(&call.continue_and_wait()?, "Bash during checkout")?;
+    assert_eq!(fs::read(root.join(JOURNAL_PATH)).ok(), before);
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_known_gap_both_head_reads_before_update_ref_claim_incoming_file() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = stage_incoming_tree(root)?;
+    require_success(
+        &run_post_tool_use(root, &payload)?,
+        "Bash before update-ref",
+    )?;
+    let events = journal_events(root)?;
+    assert!(
+        events.iter().any(|event| event["op"] == "claim"
+            && event["scopes"] == serde_json::json!([{"kind":"file","path":"incoming.rs"}])),
+        "{events:?}"
+    );
+    GIT.run_without_hooks(root, ["update-ref", "HEAD", "incoming"]);
+    Ok(())
+}
+
+#[test]
+fn bash_divergent_switch_and_backward_reset_do_not_widen() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    prepare_incoming_branch(root)?;
+    commit_fixture_file(root, "local.rs")?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    GIT.run_without_hooks(root, ["switch", "-q", "incoming"]);
+    assert_unchanged_bash_ledger(root, &payload)?;
+    GIT.run_without_hooks(root, ["reset", "--hard", "HEAD^"]);
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_head_move_widens_only_the_dirty_edit() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    prepare_incoming_branch(root)?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    GIT.run_without_hooks(root, ["merge", "--ff-only", "incoming"]);
+    fs::write(root.join("edit.rs"), "local edit\n")?;
+    require_success(&run_post_tool_use(root, &payload)?, "Bash edit")?;
+    assert_single_widen(root, "edit.rs")
 }
