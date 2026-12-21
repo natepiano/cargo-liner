@@ -70,7 +70,26 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                  FROM main.sync CROSS JOIN (SELECT COUNT(*) AS total, MIN(created_at) AS oldest
                      FROM main.handoffs WHERE state!='merged') AS pending WHERE sync.id=1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
                 .optional()?.ok_or_else(|| WriteError::Refused("no synced tip; run set-tip first".to_owned()))?;
-            Ok(json!(summary))
+            type Counts = (String, i64, i64, i64, i64);
+            let (rules, tiers): (Vec<Counts>, Vec<String>) = serde_json::from_str(request)?;
+            let (mut done, mut progress, mut current, mut total, mut stale) = (0, 0, 0, 0, 0);
+            for (tier, fresh, old, open, awaiting) in rules {
+                let cells = fresh + old + open + awaiting;
+                if matches!(tier.as_str(), "A" | "B" | "C" | "D") {
+                    progress += 1;
+                    done += i64::from(cells == fresh);
+                }
+                current += fresh;
+                total += cells;
+                stale += old;
+            }
+            let unknown = tiers.iter().filter(|tier| *tier == "unclassified").count();
+            let percent = if total == 0 {
+                0.0
+            } else {
+                100.0 * current as f64 / total as f64
+            };
+            Ok(json!([summary, done, progress, unknown, percent, stale]))
         },
         "decide-fold-members" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
