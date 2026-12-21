@@ -907,6 +907,10 @@ impl<'a> FindingSource<'a> {
         Ok(&self.read_tree(commit)?.blobs)
     }
 
+    pub(crate) fn branch_at_checkpoint(&self, branch: &str, commit: &str) -> bool {
+        self.blob_reader.branch_at_checkpoint(branch, commit)
+    }
+
     pub(crate) fn tree_id(&mut self, commit: &str) -> Result<&str, FindingSourceFailure> {
         tip_reads::whole(commit);
         Ok(&self.read_tree(commit)?.id)

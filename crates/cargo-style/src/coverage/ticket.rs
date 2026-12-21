@@ -103,6 +103,8 @@ enum Selection {
         commit:    String,
         family:    String,
         judgments: Vec<CheckpointInput>,
+        #[serde(default)]
+        branch:    String,
     },
     #[serde(untagged)]
     Ledger(LedgerSelection),
@@ -225,7 +227,8 @@ enum TicketResult {
         ancestors: Vec<String>,
     },
     Checkpoint {
-        carried: Vec<(i64, InputScope, String)>,
+        carried:      Vec<(i64, InputScope, String)>,
+        at_style_tip: bool,
     },
     Coverage(Box<RawValue>),
     Decline {
@@ -323,10 +326,18 @@ impl TicketCoverage {
                 commit,
                 family,
                 judgments,
+                branch,
             } => {
                 return stage_times::during!(Stage::Selection, || {
                     Ok(TicketReply::Inputs {
-                        result: checkpoint(&mut source, &native, commit, family, judgments)?,
+                        result: checkpoint(
+                            &mut source,
+                            &native,
+                            commit,
+                            family,
+                            judgments,
+                            branch,
+                        )?,
                         rules:  native.rules().map(Rule::catalog_entry).collect(),
                     })
                 });
@@ -656,6 +667,7 @@ fn checkpoint(
     commit: &str,
     family: &str,
     judgments: &[CheckpointInput],
+    branch: &str,
 ) -> Result<TicketResult, CoverageError> {
     let tip = source.tip(commit)?;
     let mut comparison = InputComparison::default();
@@ -682,7 +694,10 @@ fn checkpoint(
             carried.push((row.id, scope, value));
         }
     }
-    Ok(TicketResult::Checkpoint { carried })
+    Ok(TicketResult::Checkpoint {
+        carried,
+        at_style_tip: source.branch_at_checkpoint(branch, commit),
+    })
 }
 
 #[derive(Deserialize)]
