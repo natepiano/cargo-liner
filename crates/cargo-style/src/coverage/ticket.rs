@@ -938,13 +938,14 @@ impl CoverageFilter {
         let catalog = CoverageCatalog::from_native(native);
         let selected = self.selected_rules(&catalog, native)?;
 
+        let pins;
+        let sites;
         let mut report = if selected.iter().all(|(_, rule)| rule.policy.tier == Tier::A) {
             self.lint_report(connection, source, synced, native, selected)?
         } else {
-            let pins =
-                RuleSnapshot::from_catalog(native, &ledger_read::historical_pins(connection)?);
+            pins = RuleSnapshot::from_catalog(native, &ledger_read::historical_pins(connection)?);
             let tip = source.tip(synced)?;
-            let sites = native.membership(
+            sites = native.membership(
                 repo,
                 connection,
                 synced,
