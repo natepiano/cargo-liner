@@ -33,6 +33,9 @@ use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use rusqlite::TransactionBehavior;
 
+pub(crate) use self::reads::read as read_snapshot;
+pub(crate) use self::reads::select_search_locale;
+
 pub(crate) const SUBCOMMAND: &str = "ticket";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -73,7 +76,7 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     };
     if matches!(action, "yield-path" | "yield-findings" | "checkpoint") && reads::requested(&input)?
     {
-        let reply = reads::read(&PathBuf::from(ledger), &PathBuf::from(repo), action, &input)
+        let reply = read_snapshot(&PathBuf::from(ledger), &PathBuf::from(repo), action, &input)
             .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "))?;
         println!("{}", serde_json::to_string(&reply)?);
         return Ok(());

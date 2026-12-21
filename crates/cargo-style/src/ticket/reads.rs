@@ -165,7 +165,7 @@ pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
 #[error("ledger changed during {0}")]
 pub(super) struct LedgerChanged(pub(super) &'static str);
 
-pub(super) fn read(
+pub(crate) fn read(
     ledger: &Path,
     repo: &Path,
     action: &str,
@@ -475,10 +475,13 @@ fn files_naming(
     unsafe_code,
     reason = "POSIX name searches use the host character class."
 )]
-fn select_search_locale() {
-    // SAFETY: The ticket command selects the locale before it opens the repository or starts
-    // threads.
-    unsafe {
-        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
-    }
+pub(crate) fn select_search_locale() {
+    static LOCALE: std::sync::Once = std::sync::Once::new();
+    LOCALE.call_once(|| {
+        // SAFETY: The ticket command selects the locale before it opens the repository or starts
+        // threads.
+        unsafe {
+            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        }
+    });
 }
