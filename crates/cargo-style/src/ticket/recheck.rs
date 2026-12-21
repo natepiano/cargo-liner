@@ -38,7 +38,7 @@ pub(super) fn merged(
             kind:   row.get(3)?,
             before: row.get(4)?,
             after:  row.get(5)?,
-            line:   row.get(6)?,
+            line:   usize::try_from(row.get::<_, i64>(6)?)?,
             text:   row.get(7)?,
         });
     }
