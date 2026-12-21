@@ -40,17 +40,9 @@ The fitting rule removes both side spaces together.
 A shortened title keeps a blank cell before its corner or joint.
 `pane/rules.rs` preserves a divider label before shortening it with `…`.
 
-`pane/popup.rs` defines `PopupFrame`, `PopupAreas`, and `PopupBorder`.
-`PopupBorder::ColorMode` selects a plain colored border and a thick NoColor border.
-`PopupBorder::Thick` selects a thick border in either mode.
-
-```rust
-pub fn render_with_border(self, frame: &mut Frame, border: PopupBorder) -> PopupAreas;
-```
-
-The method belongs to `PopupFrame`.
-Its default rendering methods use `PopupBorder::ColorMode`.
-A popup that needs a thick border in both modes selects Thick explicitly.
+`PopupFrame::render_with_areas` returns both rectangles in `PopupAreas`.
+`PopupFrame::render` returns only the inner rectangle.
+Both methods draw a plain border in `ColorMode::Colored` and a thick border in `ColorMode::NoColor`.
 
 `ViewportOverflow::for_paged_content` measures drawn content.
 Page labels describe the drawn page, not a stale logical offset.
@@ -59,11 +51,9 @@ Consumers must measure the same wrapped or stacked rows they render.
 
 ## Status-line fitting
 
-`bar/status_line.rs` keeps hint fitting private through `HintFit`.
-The default policy preserves whole hint groups.
-`StatusLine::with_individual_note_hints()` allows individual hints to drop when notes need room.
-That policy keeps at least three blank cells before notes.
-Applications opt in explicitly; the presence of notes alone does not select the policy.
+`bar/status_line.rs` draws navigation and center hints as whole groups.
+If a group does not fit, the status line omits that group.
+This rule applies with or without notes.
 
 `with_hint_notes` styles mode notes as enabled shortcut text.
 `StatusLineGlobal::fixed` uses the shared hint renderer for modal keys.
