@@ -1120,19 +1120,20 @@ impl LintEvidence<'_> {
     fn read(self, tool: LintTool, tree: &str, digest: &str) -> Result<LintCoverage, CoverageError> {
         match self {
             Self::Ledger(db) => LintCoverage::read(db, tool, tree, digest),
-            Self::Workspace(workspace) => {
-                if let Some(run) = workspace
-                    .runs
-                    .iter()
-                    .find(|run| run.tool == tool.name() && run.config == digest)
-                {
-                    LintCoverage::matched(run.passed, &run.diagnostics, &run.pins)
-                } else if workspace.seen.iter().any(|name| name == tool.name()) {
-                    Ok(LintCoverage::Stale)
-                } else {
-                    Ok(LintCoverage::NeverRun)
-                }
-            },
+            Self::Workspace(workspace) => workspace
+                .runs
+                .iter()
+                .find(|run| run.tool == tool.name() && run.config == digest)
+                .map_or_else(
+                    || {
+                        if workspace.seen.iter().any(|name| name == tool.name()) {
+                            Ok(LintCoverage::Stale)
+                        } else {
+                            Ok(LintCoverage::NeverRun)
+                        }
+                    },
+                    |run| LintCoverage::matched(run.passed, &run.diagnostics, &run.pins),
+                ),
         }
     }
 }
