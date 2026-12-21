@@ -62,6 +62,13 @@ enum Selection {
         family:    String,
         judgments: Vec<CheckpointInput>,
     },
+    #[serde(untagged)]
+    Ledger(LedgerSelection),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LedgerSelection {
     Decline {
         commit:  String,
         current: CurrentFindings,
@@ -170,23 +177,22 @@ impl TicketCoverage {
             Some(&self.checkout)
         ))?;
         let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
-        if let Selection::Checkpoint {
-            commit,
-            family,
-            judgments,
-        } = &self.selection
-        {
-            return stage_times::during!(Stage::Selection, || {
-                Ok(TicketReply::Inputs {
-                    result: checkpoint(&mut source, &native, commit, family, judgments)?,
-                    rules:  native.rules().map(Rule::catalog_entry).collect(),
-                })
-            });
-        }
-        if let Selection::Decline {
-            commit, current, ..
-        } = &self.selection
-        {
+        let selection = match &self.selection {
+            Selection::Ledger(selection) => selection,
+            Selection::Checkpoint {
+                commit,
+                family,
+                judgments,
+            } => {
+                return stage_times::during!(Stage::Selection, || {
+                    Ok(TicketReply::Inputs {
+                        result: checkpoint(&mut source, &native, commit, family, judgments)?,
+                        rules:  native.rules().map(Rule::catalog_entry).collect(),
+                    })
+                });
+            },
+        };
+        if let LedgerSelection::Decline { commit, current } = selection {
             let tip = stage_times::during!(Stage::Git, || source.tip(commit))?;
             if let Some(result) =
                 stage_times::during!(Stage::Selection, || current.decide(&native, commit, &tip))
@@ -197,27 +203,27 @@ impl TicketCoverage {
                 });
             }
         }
-        self.read_snapshot(&mut source, &native)
+        self.read_snapshot(&mut source, &native, selection)
     }
 
     fn read_snapshot(
         &self,
         source: &mut FindingSource<'_>,
         native: &Catalog,
+        selection: &LedgerSelection,
     ) -> Result<TicketReply, CoverageError> {
         source.read_ledger(&self.ledger, |source, connection| {
             stage_times::during!(Stage::Selection, || {
                 let revision = LedgerRevision::read(connection)?;
-                let result = match &self.selection {
-                    Selection::Checkpoint { .. } => return Err(CoverageError::Usage),
-                    Selection::Decline { current, .. } => decline(
+                let result = match selection {
+                    LedgerSelection::Decline { current, .. } => decline(
                         connection,
                         source,
                         native,
                         &ledger_read::read_synced_tip(connection)?,
                         current,
                     )?,
-                    Selection::Coverage {
+                    LedgerSelection::Coverage {
                         rule,
                         member,
                         cells,
@@ -254,7 +260,7 @@ impl TicketCoverage {
                             stage_times::during!(Stage::Reply, || serde_json::from_slice(&reply))?;
                         TicketResult::Coverage(report.coverage)
                     },
-                    Selection::Repeated { base, cells } => {
+                    LedgerSelection::Repeated { base, cells } => {
                         let synced = ledger_read::read_synced_tip(connection)?;
                         let pins = RuleSnapshot::from_catalog(
                             native,
