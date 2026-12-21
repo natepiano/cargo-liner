@@ -5,6 +5,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::fs::FileType;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -85,6 +86,43 @@ fn is_git_directory(directory: &Path) -> bool {
         && directory.join("HEAD").is_file()
         && directory.join("objects").is_dir()
         && directory.join("refs").is_dir()
+}
+
+/// Some filesystems preserve the caller's spelling when they resolve a directory.
+fn is_case_alias(directory: &Path, name: &OsStr, expected: &str) -> bool {
+    name != expected
+        && name.eq_ignore_ascii_case(OsStr::new(expected))
+        && matches!(
+            (fs::metadata(directory.join(name)), fs::metadata(directory.join(expected))),
+            (Ok(actual), Ok(named)) if actual.dev() == named.dev() && actual.ino() == named.ino()
+        )
+}
+
+/// The location of a resolved file inside the selected worktree.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum GitFileLocation {
+    Worktree,
+    Metadata,
+    Ledger,
+}
+
+impl GitFileLocation {
+    fn resolve(directory: &Path, relative_path: &Path) -> Self {
+        if let Some(name) = relative_path.iter().next()
+            && is_case_alias(directory, name, LEDGER_DIRECTORY_NAME)
+        {
+            return Self::Ledger;
+        }
+        Self::within_git(relative_path)
+    }
+
+    fn within_git(relative_path: &Path) -> Self {
+        if relative_path.starts_with(LEDGER_DIRECTORY_NAME) {
+            Self::Ledger
+        } else {
+            Self::Metadata
+        }
+    }
 }
 
 /// Repository and administrative paths discovered without executing git.
@@ -346,6 +384,32 @@ impl WorktreeContext {
     /// Return the administrative directory for this worktree.
     pub(crate) fn administrative_directory(&self) -> &Path { &self.administrative_directory.0 }
 
+    /// Check the known Git directory first. Verify nested repositories with the discovery rules.
+    pub(crate) fn git_file_location(&self, resolved_path: &Path) -> GitFileLocation {
+        // A linked worktree can itself sit inside the common Git directory.
+        if self
+            .common_git_directory()
+            .starts_with(self.repository_root())
+            && let Ok(relative_path) = resolved_path.strip_prefix(self.common_git_directory())
+        {
+            return GitFileLocation::resolve(self.common_git_directory(), relative_path);
+        }
+        for ancestor in resolved_path.ancestors().skip(1) {
+            if ancestor == self.repository_root() {
+                break;
+            }
+            if let Some(name) = ancestor.file_name()
+                && let Some(parent) = ancestor.parent()
+                && (name == GIT_DIRECTORY_NAME || is_case_alias(parent, name, GIT_DIRECTORY_NAME))
+                && is_git_directory(ancestor)
+                && let Ok(relative_path) = resolved_path.strip_prefix(ancestor)
+            {
+                return GitFileLocation::resolve(ancestor, relative_path);
+            }
+        }
+        GitFileLocation::Worktree
+    }
+
     /// Return the common git directory shared by every linked worktree.
     pub(crate) fn common_git_directory(&self) -> &Path { &self.common_git_directory }
 
@@ -583,6 +647,8 @@ mod tests {
     use super::CoordinationRunMarkerRemoval;
     use super::DiscoveryCeilings;
     use super::GIT_DIRECTORY_NAME;
+    use super::GitFileLocation;
+    use super::LEDGER_DIRECTORY_NAME;
     use super::WorktreeContext;
     use super::read_git_administrative_layout;
     use super::read_git_directory_file;
@@ -590,6 +656,20 @@ mod tests {
     use crate::ids::WorktreeKind;
     use crate::ledger::LedgerError;
     use crate::ledger::test_support;
+
+    #[test]
+    fn git_folder_ledger_boundary() {
+        let ledger = Path::new(LEDGER_DIRECTORY_NAME);
+        assert_eq!(GitFileLocation::within_git(ledger), GitFileLocation::Ledger);
+        assert_eq!(
+            GitFileLocation::within_git(&ledger.join("new")),
+            GitFileLocation::Ledger
+        );
+        assert_eq!(
+            GitFileLocation::within_git(Path::new(&format!("{LEDGER_DIRECTORY_NAME}-notes"))),
+            GitFileLocation::Metadata
+        );
+    }
 
     #[test]
     fn worktree_context_failures_name_the_administrative_paths() {

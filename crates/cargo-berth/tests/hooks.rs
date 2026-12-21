@@ -107,6 +107,7 @@ use std::io::Error as IoError;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
@@ -250,6 +251,128 @@ enum FrozenArgvToken<'token> {
 }
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+fn git_edit(root: &Path, path: &str) -> TestResult<Output> {
+    run_pre_tool_use(root, &edit_payload(root, path, Some("git-edit")))
+}
+
+fn ledger_listing(root: &Path) -> TestResult<Vec<PathBuf>> {
+    let mut paths = fs::read_dir(root.join(".git/cargo-berth"))?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    paths.sort();
+    Ok(paths)
+}
+
+#[test]
+fn git_folder_enrolled() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let seed = run_berth(
+        root,
+        &["claim", "file:seed.rs", "--run", FIRST_RUN, "--json"],
+    )?;
+    require_success(&seed, "seed the journal")?;
+    let journal = fs::read(root.join(JOURNAL_PATH))?;
+    let listing = ledger_listing(root)?;
+    let output = git_edit(root, ".git/info/exclude")?;
+    assert_eq!(fs::read(root.join(JOURNAL_PATH))?, journal);
+    assert_eq!(ledger_listing(root)?, listing);
+    assert_hook_output(&output, 0, b"", b"")
+}
+
+#[test]
+fn git_folder_unenrolled() -> TestResult {
+    let repository = GIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let output = git_edit(root, ".git/info/exclude")?;
+    assert!(!root.join(".git/cargo-berth").try_exists()?);
+    assert_hook_output(&output, 0, b"", b"")
+}
+
+#[test]
+fn git_folder_ledger() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    symlink(".git", root.join("metadata"))?;
+    for path in [JOURNAL_PATH, "metadata/info/../cargo-berth/journal.ndjson"] {
+        let refusal = format!(
+            "cargo-berth refused the edit to {JOURNAL_PATH}. cargo-berth writes these files itself. Use cargo-berth commands.\n"
+        );
+        assert_hook_output(&git_edit(root, path)?, 2, b"", refusal.as_bytes())?;
+    }
+    Ok(())
+}
+
+#[test]
+fn git_folder_sibling() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    assert_hook_output(
+        &git_edit(repository.path(), ".git/cargo-berth-notes")?,
+        0,
+        b"",
+        b"",
+    )
+}
+
+#[test]
+fn git_folder_inbound_link() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    symlink(".git/refs", root.join("alias"))?;
+    assert_hook_output(&git_edit(root, "alias/../info/new-file")?, 0, b"", b"")
+}
+
+#[test]
+fn git_folder_outbound_link() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    symlink("../README.md", root.join(".git/readme"))?;
+    assert_hook_output(&git_edit(root, ".git/readme")?, 0, b"", b"")?;
+    assert!(fs::read_to_string(root.join(JOURNAL_PATH))?.contains("README.md"));
+    Ok(())
+}
+
+#[test]
+fn git_folder_case() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let output = git_edit(root, ".GIT/info/exclude")?;
+    if root.join(".GIT").is_dir() {
+        assert_hook_output(&output, 0, b"", b"")
+    } else {
+        assert_refusal_states(
+            &output,
+            "invalid repository-relative reservation scope path",
+            ".GIT",
+        )
+    }
+}
+
+#[test]
+fn git_folder_linked_worktree() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let (_directory, linked) = add_worktree(&repository, "git-edit")?;
+    assert_refusal_states(
+        &git_edit(&linked, ".git")?,
+        "invalid repository-relative reservation scope path: .git",
+        "linked worktree file",
+    )?;
+    for path in [".git/worktrees/git-edit/HEAD", JOURNAL_PATH] {
+        let mut payload = edit_payload(&linked, ".git", Some("git-edit"));
+        payload["tool_input"]["file_path"] = serde_json::json!(repository.path().join(path));
+        assert_hook_output(&run_pre_tool_use(&linked, &payload)?, 0, b"", b"")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn git_folder_nested() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    run_git(root, &["init", "--quiet", "vendor"])?;
+    assert_hook_output(&git_edit(root, "vendor/.git/info/exclude")?, 0, b"", b"")
+}
 
 #[test]
 fn silent_allow_emits_nothing() -> TestResult {
