@@ -26,6 +26,7 @@ use crate::gate::permit::EnvironmentBypassRetentionOutcome;
 use crate::ledger;
 use crate::ledger::AncestorCanonicalizationError;
 use crate::ledger::BypassedAction;
+use crate::ledger::GitFileLocation;
 use crate::ledger::LedgerError;
 use crate::ledger::ScopeKind;
 use crate::ledger::WorktreeContext;
@@ -92,7 +93,9 @@ enum ResolvedEditTarget {
         repository_root:          PathBuf,
         repository_relative_path: String,
     },
-    /// No repository selected by the hook working directory contains the named path.
+    /// Only cargo-berth commands can write the ledger.
+    Ledger(PathBuf),
+    /// The resolved file needs no reservation.
     OutsideCoordinationDomain,
     /// The hook could not establish where the named path sits, so it refuses the edit.
     Unresolved { reason: String },
@@ -213,15 +216,23 @@ pub(crate) fn execute() -> ExitCode {
         PreToolUseEditAuthorizationRequest::Requested(request) => request,
         PreToolUseEditAuthorizationRequest::NotRequested { reason } => return refuse(&reason),
     };
-    let (repository_root, repository_relative_path) =
-        match payload_edit_target.resolve(&working_directory_selection) {
-            ResolvedEditTarget::WithinRepository {
-                repository_root,
-                repository_relative_path,
-            } => (repository_root, repository_relative_path),
-            ResolvedEditTarget::OutsideCoordinationDomain => return ExitCode::SUCCESS,
-            ResolvedEditTarget::Unresolved { reason } => return refuse(&reason),
-        };
+    let (repository_root, repository_relative_path) = match payload_edit_target
+        .resolve(&working_directory_selection)
+    {
+        ResolvedEditTarget::WithinRepository {
+            repository_root,
+            repository_relative_path,
+        } => (repository_root, repository_relative_path),
+        ResolvedEditTarget::OutsideCoordinationDomain => return ExitCode::SUCCESS,
+        ResolvedEditTarget::Ledger(path) => {
+            write_stderr_line(&format!(
+                "cargo-berth refused the edit to {}. cargo-berth writes these files itself. Use cargo-berth commands.",
+                path.display()
+            ));
+            return ExitCode::from(BLOCKING_EXIT_CODE);
+        },
+        ResolvedEditTarget::Unresolved { reason } => return refuse(&reason),
+    };
     if let Err(error) = std::env::set_current_dir(&repository_root) {
         return refuse(&format!(
             "cannot enter repository working directory {}: {error}",
@@ -304,13 +315,7 @@ fn resolve_named_edit_target(
             };
         },
     };
-    place_in_repository(
-        edit_path,
-        &CoordinationDomain::around(
-            worktree_context.repository_root(),
-            &normalized_working_directory,
-        ),
-    )
+    place_in_repository(edit_path, &worktree_context, &normalized_working_directory)
 }
 
 /// The repository the hook resolved, in the filesystem's namespace and the payload's.
@@ -369,7 +374,8 @@ impl CoordinationDomain {
 /// skip the gate is the regression this ordering exists to prevent.
 fn place_in_repository(
     payload_edit_path: &Path,
-    coordination_domain: &CoordinationDomain,
+    worktree_context: &WorktreeContext,
+    working_directory: &Path,
 ) -> ResolvedEditTarget {
     let resolved_edit_path =
         match ledger::canonicalize_through_nearest_existing_ancestor(payload_edit_path) {
@@ -380,17 +386,20 @@ fn place_in_repository(
                 };
             },
         };
-    resolved_edit_path
-        .strip_prefix(&coordination_domain.repository_root)
-        .map_or_else(
-            |_| place_within_payload_namespace(payload_edit_path, coordination_domain),
-            |repository_relative_path| {
-                repository_relative_edit_target(
-                    &coordination_domain.repository_root,
-                    repository_relative_path,
-                )
-            },
-        )
+    let repository_root = worktree_context.repository_root();
+    let Ok(relative_path) = resolved_edit_path.strip_prefix(repository_root) else {
+        return place_within_payload_namespace(
+            payload_edit_path,
+            &CoordinationDomain::around(repository_root, working_directory),
+        );
+    };
+    match worktree_context.git_file_location(&resolved_edit_path) {
+        GitFileLocation::Worktree => {
+            repository_relative_edit_target(repository_root, relative_path)
+        },
+        GitFileLocation::Metadata => ResolvedEditTarget::OutsideCoordinationDomain,
+        GitFileLocation::Ledger => ResolvedEditTarget::Ledger(relative_path.to_owned()),
+    }
 }
 
 fn edit_ancestor_failure(path: &Path, error: &AncestorCanonicalizationError) -> String {
