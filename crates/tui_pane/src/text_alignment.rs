@@ -1,6 +1,39 @@
+use ratatui::style::Color;
 use ratatui::style::Style;
+use ratatui::text::Line;
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
+
+use crate::label_color;
+
+/// Align the label on the left without a colon. Align the text on the right in `value_color`.
+#[must_use]
+pub fn value_line(
+    label: &str,
+    value_text: String,
+    value_color: Color,
+    width: u16,
+) -> Line<'static> {
+    value_span_line(
+        label,
+        Span::styled(value_text, Style::default().fg(value_color)),
+        width,
+    )
+}
+
+/// Align a label and a styled span at opposite ends of a line with one space on each side.
+#[must_use]
+pub fn value_span_line(label: &str, value: Span<'static>, width: u16) -> Line<'static> {
+    let space_count = usize::from(width)
+        .saturating_sub(label.len().saturating_add(value.width()).saturating_add(2));
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(label.to_string(), Style::default().fg(label_color())),
+        Span::raw(" ".repeat(space_count)),
+        value,
+        Span::raw(" "),
+    ])
+}
 
 /// Measure the width of text in terminal cells.
 #[must_use]
