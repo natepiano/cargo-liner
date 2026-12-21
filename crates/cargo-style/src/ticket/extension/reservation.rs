@@ -10,6 +10,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::findings::HeldSelection;
+use super::ledger_plan::PlanRequest;
 use super::paths::OpenTicketReservations;
 use super::peers;
 use super::store::WriteError;
@@ -217,7 +218,7 @@ fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-reservation-plan" => {
-            let [plan]: [super::ledger_plan::PlanRequest<()>; 1] = serde_json::from_str(request)?;
+            let [plan]: [PlanRequest<()>; 1] = serde_json::from_str(request)?;
             let revision = db.query_row(
                 "SELECT revision FROM ledger_revision WHERE id=1",
                 [],

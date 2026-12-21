@@ -6,6 +6,7 @@ use std::error::Error;
 use std::path::Path;
 
 use rusqlite::Connection;
+use rusqlite::Row;
 use serde_json::Value;
 use serde_json::json;
 
@@ -107,7 +108,7 @@ fn repo_proposal(
     &mut TicketReservation,
     &ReservationRequest,
     &Connection,
-    &rusqlite::Row<'_>,
+    &Row<'_>,
     String,
 ) -> Result<(), Box<dyn Error>> {
     move |plan, request, db, row, base| {

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::error::Error;
 
 use rusqlite::Connection;
+use rusqlite::Row;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -171,7 +172,7 @@ impl<W> PlanRequest<W> {
             &mut TicketReservation,
             &Self,
             &Connection,
-            &rusqlite::Row<'_>,
+            &Row<'_>,
             String,
         ) -> Result<(), Box<dyn Error>>,
     ) -> Result<Value, Box<dyn Error>> {
@@ -196,7 +197,7 @@ impl<W> PlanRequest<W> {
             &mut TicketReservation,
             &Self,
             &Connection,
-            &rusqlite::Row<'_>,
+            &Row<'_>,
             String,
         ) -> Result<(), Box<dyn Error>>,
     ) -> Result<TicketReservation, Box<dyn Error>> {
